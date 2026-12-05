@@ -121,8 +121,12 @@ missing key, and the binding takes its duplicate outcome whatever the row's
 size. When a command deletes a parent whose `cascade` reaches protected
 children, each child is checked by `read`. A child the principal may not read
 is still deleted with the parent, but neither it nor the cascade's discovery
-of it counts against the command's read limits, so padding the visible reads
-up to the limit cannot reveal a hidden child. Those parts stay bounded by the
+of it counts against the command's read-state size. Against the count limits
+(read targets, read dependencies, entity mutations, index deltas and index
+work) every cascade counts at its declared maximum plus one children, whether
+or not the parent has any, so padding the visible reads or writes up to a
+limit cannot reveal a hidden child. A delete past a count limit answers
+`ResourceLimit` even with no children. Those parts stay bounded by the
 cascade's declared maximum and the contract's graph bound. If deleting the children would take the command past
 its write limit while any of them is hidden, the delete takes the cascade's
 declared refusal, the same outcome as too many children, and writes nothing. It

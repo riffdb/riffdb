@@ -45973,6 +45973,15 @@ work_packages:
       hidden_cascade_children_never_tip_the_read_state_bound, RED at 62adc2203 with ResourceLimit
       for one hidden child at the margin where none deleted the folder, GREEN with the same answer
       for 0, 1 and 12 hidden children at the margin and one byte past it.
+      Amendment 6 (OBL-0424-15): hidden_cascade_children_never_tip_a_count_bound, over generated
+      contracts that pad one cascade delete with up to 4,089 reads and with up to 4,095 visible index
+      deltas, RED with InternalDefect for 12 hidden children at the read-target margin (4,089) and
+      at the index-delta margin (4,095) where none deleted the folder, GREEN with the margins at the
+      reserve (4,077 reads, 4,079 deltas), the same answer for 0, 1 and 12 hidden children at each,
+      and ResourceLimit for all three one past it.
+      a_childless_cascade_beside_other_mutations_commits (DEL-010), RED with the coordinator stopped
+      after a childless cascade delete beside a create that sorts first, GREEN with both deletes
+      committed.
       crates/riffdb-storage-api snapshot builder tests
       held_cascade_predecessors_are_charged_outside_the_read_state_and_a_cut_off_withholds_its_binding
       and cascade_discovery_entries_are_charged_outside_the_read_state cover the uncharged held,
@@ -46113,6 +46122,20 @@ work_packages:
       dependency, are left out of the read snapshot, transaction-current and materialization
       charges; the range target, epoch and dependency stay charged, and the dependency count bound
       still applies.
+    - (Amendment 6) SnapshotRequest::with_cascade_discovery_ranges sums the marked ranges' entry
+      limits into the cascade reserve. The snapshot builder checks visible targets plus the reserve
+      against the read-target bound, and counts a dependency first installed by a cascade
+      predecessor against the reserve and every other against the bound less the reserve. The
+      evaluated command and the runtime count non-cascade mutations plus the reserve against the
+      entity-mutation bound; the runtime answers ResourceLimit before the hidden-child refusal, so a
+      visible-only overflow never becomes a cascade refusal. Index derivation charges each delete
+      binding's relationships at maximum plus one rows of the child entity (one delta per index,
+      their index-epoch targets and state bytes, and the work), derives the discovered children
+      uncharged, and answers a bound passed with a reserve as ResourceLimit without a stop.
+    - (DEL-010) A cascade that discovers no child has no children-before-parent graph, so the
+      runtime sorts its mutations canonically, matching the storage boundary's order check, which
+      applies whenever the snapshot holds no cascade predecessor. Before, such a delete beside a
+      mutation that sorts earlier failed as Integrity and stopped the coordinator.
     - (ADR-0039 Amendment 1) CheckedReserveDecision::OwnWriteSetExceedsCap replaces
       CapacityUnavailable. The per-command sizing is the only producer of
       ExceedsAcceptedAggregateCap, so it maps to the non-retryable ResourceLimit with no stop, fence
@@ -46136,11 +46159,12 @@ work_packages:
       its delete record. The cut-off bounds those bytes at the staged write bound per command, and
       the collection graph bound keeps them lower today.
     - Cascade discovery entries and hidden cascade predecessors are outside the read-state charge
-      (Amendment 5). They stay bounded by each relationship's declared maximum plus one, DEL-004's
-      256 cascade instances, and the read-target and dependency count bounds. Those two count
-      bounds (4096 each) still count hidden children, so a command whose visible targets alone
-      came within 256 of 4096 could still reach them with hidden children; this package does not
-      prove a compiled plan cannot.
+      (Amendment 5). They stay bounded by each relationship's declared maximum plus one and DEL-004's
+      256 cascade instances; the count bounds charge them at that reserve (Amendment 6).
+    - Found while building the Amendment 6 proof, and not investigated, a bulk cascade delete of
+      one folder beside 256 top-level creates fails to compile with InvalidIr spanning the created
+      entity's aggregate name, while 255 creates compile. Which bound applies, and whether the
+      diagnostic should be a located BoundExceeded, is unverified.
 - id: WP-1023
   name: Indexed selection chooses only among candidates the principal's Update policy admits
   tier: guarantee

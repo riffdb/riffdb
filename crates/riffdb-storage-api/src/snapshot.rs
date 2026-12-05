@@ -999,6 +999,10 @@ pub struct SnapshotRequest {
     /// Canonical range positions whose entries are cascade discovery,
     /// charged outside the read-state bound (ADR-0424 Amendment 5).
     discovery_ranges: Vec<usize>,
+    /// The discovery ranges' summed entry limits (`maximum + 1` each): the
+    /// cascade children reserved against the read-target and dependency
+    /// counts in place of those discovered (ADR-0424 Amendment 6).
+    cascade_reserve: usize,
     indexed_selection: Option<IndexedSelectionRequest>,
 }
 
@@ -1087,6 +1091,7 @@ impl SnapshotRequest {
             range_targets,
             range_entry_limits,
             discovery_ranges: Vec::new(),
+            cascade_reserve: 0,
             indexed_selection: None,
         })
     }
@@ -1096,10 +1101,16 @@ impl SnapshotRequest {
     /// outside the read-state bound, bounded instead by each range's
     /// compiler-declared `maximum + 1` entry limit.
     ///
+    /// Their summed entry limits are reserved against the read-target and
+    /// dependency counts in place of the children discovered (ADR-0424
+    /// Amendment 6).
+    ///
     /// # Errors
     ///
     /// Returns `IdentityMismatch` for a target that is not one of this
-    /// request's ranges or a request that already marks its ranges.
+    /// request's ranges or a request that already marks its ranges, and
+    /// `LimitExceeded` when the request holds more cascade targets than its
+    /// reserve.
     pub fn with_cascade_discovery_ranges(
         mut self,
         targets: &[IndexRangeTarget],
@@ -1119,8 +1130,45 @@ impl SnapshotRequest {
         if positions.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(StorageValueError::Duplicate);
         }
+        let reserve = positions.iter().try_fold(0usize, |total, position| {
+            total
+                .checked_add(self.range_entry_limits[*position])
+                .ok_or(StorageValueError::SizeOverflow)
+        })?;
+        if self.cascade_targets.len() > reserve {
+            return Err(StorageValueError::LimitExceeded);
+        }
         self.discovery_ranges = positions;
+        self.cascade_reserve = reserve;
         Ok(self)
+    }
+
+    /// The cascade children reserved against the read-target and dependency
+    /// counts: the discovery ranges' summed `maximum + 1` entry limits
+    /// (ADR-0424 Amendment 6), or zero for a request with no discovery.
+    #[must_use]
+    pub const fn cascade_reserve(&self) -> usize {
+        self.cascade_reserve
+    }
+
+    /// Checks the visible read targets plus the cascade reserve against the
+    /// read-target bound (ADR-0424 Amendment 6). A request with no reserve
+    /// was already checked whole at construction.
+    fn check_cascade_reserve(&self) -> Result<(), StorageValueError> {
+        if self.cascade_reserve == 0 {
+            return Ok(());
+        }
+        let total = self
+            .binding_targets
+            .len()
+            .checked_add(self.root_validation_targets.len())
+            .and_then(|value| value.checked_add(self.range_targets.len()))
+            .and_then(|value| value.checked_add(self.cascade_reserve))
+            .ok_or(StorageValueError::SizeOverflow)?;
+        if total > MAX_COMMAND_READ_TARGETS {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        Ok(())
     }
 
     /// Whether the range at canonical `position` is cascade discovery,
@@ -1207,12 +1255,15 @@ struct CascadeWithholding {
     /// Canonical range positions whose entries are cascade discovery,
     /// charged outside the read-state bound (ADR-0424 Amendment 5).
     discovery_ranges: Vec<usize>,
+    /// The request's cascade reserve (ADR-0424 Amendment 6).
+    reserve: usize,
 }
 
 impl CascadeWithholding {
     fn for_request(request: &SnapshotRequest) -> Self {
         Self {
             discovery_ranges: request.discovery_ranges.clone(),
+            reserve: request.cascade_reserve,
             ..Self::default()
         }
     }
@@ -1284,6 +1335,10 @@ pub struct ReadSnapshotBuilder<'request> {
     cascade_predecessors: Vec<EntityObservation>,
     ranges: Vec<IndexRangeObservation>,
     dependencies: Vec<ReadDependency>,
+    /// Dependencies first installed by a cascade predecessor, counted against
+    /// the request's cascade reserve rather than the dependency bound
+    /// (ADR-0424 Amendment 6).
+    cascade_dependencies: usize,
     semantic_bytes: usize,
     cascade_withholding: CascadeWithholding,
 }
@@ -1325,6 +1380,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
         if semantic_bytes > MAX_READ_SNAPSHOT_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
+        request.check_cascade_reserve()?;
         Ok(Self {
             request,
             observed_through,
@@ -1333,6 +1389,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             cascade_predecessors: Vec::new(),
             ranges: Vec::new(),
             dependencies: Vec::new(),
+            cascade_dependencies: 0,
             semantic_bytes,
             cascade_withholding: CascadeWithholding::for_request(request),
         })
@@ -1727,7 +1784,19 @@ impl<'request> ReadSnapshotBuilder<'request> {
             }
             Ok(_) => Err(StorageValueError::IdentityMismatch),
             Err(index) => {
-                if self.dependencies.len() == MAX_READ_DEPENDENCIES {
+                // With a cascade reserve, a cascade predecessor's dependency
+                // counts against the reserve and every other one against the
+                // bound less the reserve (ADR-0424 Amendment 6).
+                let reserve = self.request.cascade_reserve();
+                let full = if reserve == 0 {
+                    self.dependencies.len() == MAX_READ_DEPENDENCIES
+                } else if self.in_cascade_phase() {
+                    self.cascade_dependencies >= reserve
+                } else {
+                    self.dependencies.len() - self.cascade_dependencies + reserve
+                        >= MAX_READ_DEPENDENCIES
+                };
+                if full {
                     return Err(StorageValueError::LimitExceeded);
                 }
                 Ok(PreparedDependencyInsert::Insert {
@@ -1773,8 +1842,18 @@ impl<'request> ReadSnapshotBuilder<'request> {
         prepared: PreparedDependencyInsert,
     ) {
         if let PreparedDependencyInsert::Insert { index, .. } = prepared {
+            if self.in_cascade_phase() {
+                self.cascade_dependencies += 1;
+            }
             self.dependencies.insert(index, dependency);
         }
+    }
+
+    /// Whether the next retained observation is a cascade predecessor.
+    fn in_cascade_phase(&self) -> bool {
+        self.bindings.len() == self.request.binding_targets().len()
+            && self.root_validations.len() == self.request.root_validation_targets().len()
+            && self.cascade_predecessors.len() < self.request.cascade_targets().len()
     }
 }
 
@@ -1909,6 +1988,7 @@ impl ReadSnapshot {
         validate_entity_positions(request.binding_targets(), &bindings)?;
         validate_entity_positions(request.root_validation_targets(), &root_validations)?;
         validate_entity_positions(request.cascade_targets(), &cascade_predecessors)?;
+        request.check_cascade_reserve()?;
         if request.range_targets().len() != ranges.len()
             || request
                 .range_targets()
@@ -2148,6 +2228,13 @@ impl ReadSnapshot {
         &self.cascade_withholding.held
     }
 
+    /// The cascade children reserved against the count bounds in place of
+    /// those discovered (ADR-0424 Amendment 6), or zero.
+    #[must_use]
+    pub const fn cascade_reserve(&self) -> usize {
+        self.cascade_withholding.reserve
+    }
+
     /// Cascade predecessors past a cut-off, never read, ascending.
     #[must_use]
     pub fn unread_cascade_positions(&self) -> &[usize] {
@@ -2239,6 +2326,7 @@ impl ReadSnapshot {
             hidden: self.hidden_positions(),
             held_cascade: self.cascade_withholding.held.clone(),
             unread_cascade: self.cascade_withholding.unread.clone(),
+            cascade_reserve: self.cascade_withholding.reserve,
         }
     }
 }
@@ -2372,9 +2460,17 @@ pub struct ValidationReadRequest {
     hidden: Vec<EntityObservationPosition>,
     held_cascade: Vec<usize>,
     unread_cascade: Vec<usize>,
+    cascade_reserve: usize,
 }
 
 impl ValidationReadRequest {
+    /// The cascade children reserved against the count bounds in place of
+    /// those discovered (ADR-0424 Amendment 6), or zero.
+    #[must_use]
+    pub const fn cascade_reserve(&self) -> usize {
+        self.cascade_reserve
+    }
+
     /// Whether the cascade predecessor at `index` was never read because its
     /// binding was cut off at the staged write bound (ADR-0424 Amendment 2):
     /// the transaction-current read answers it absent without reading it.
@@ -2971,8 +3067,11 @@ impl TransactionCurrentState {
         }) {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let charged_cascade = (0..cascade_predecessors.len())
+            .map(|index| request.charges_cascade_predecessor(index))
+            .collect::<Vec<_>>();
         let semantic_bytes = transaction_current_semantic_bytes(
-            &|index| request.charges_cascade_predecessor(index),
+            &charged_cascade,
             &bindings,
             &root_validations,
             &cascade_predecessors,
@@ -3130,14 +3229,17 @@ impl TransactionCurrentState {
             EntityObservationPosition::CascadePredecessor,
             &mut mapper,
         )?;
-        let semantic_bytes = transaction_current_semantic_bytes(
-            &|index| {
+        let charged_cascade = (0..cascade_predecessors.len())
+            .map(|index| {
                 held_cascade.binary_search(&index).is_err()
                     && unread_cascade.binary_search(&index).is_err()
                     && !hidden.iter().any(|(position, _)| {
                         *position == EntityObservationPosition::CascadePredecessor(index)
                     })
-            },
+            })
+            .collect::<Vec<_>>();
+        let semantic_bytes = transaction_current_semantic_bytes(
+            &charged_cascade,
             &bindings,
             &root_validations,
             &cascade_predecessors,
@@ -3211,7 +3313,7 @@ where
 }
 
 fn transaction_current_semantic_bytes(
-    charges_cascade_predecessor: &dyn Fn(usize) -> bool,
+    charged_cascade: &[bool],
     bindings: &[EntityObservation],
     root_validations: &[EntityObservation],
     cascade_predecessors: &[EntityObservation],
@@ -3228,7 +3330,7 @@ fn transaction_current_semantic_bytes(
     let entity_bytes = cascade_predecessors.iter().enumerate().try_fold(
         entity_bytes,
         |total, (index, observation)| {
-            let bytes = if charges_cascade_predecessor(index) {
+            let bytes = if charged_cascade.get(index).copied().unwrap_or(true) {
                 observation.semantic_bytes()?
             } else {
                 0

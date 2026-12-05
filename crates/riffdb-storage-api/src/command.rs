@@ -912,6 +912,10 @@ pub struct EvaluatedCommandBuilder<'snapshot> {
     outcome: Option<DeclaredOutcome>,
     prior_mutation_key: Option<Vec<u8>>,
     semantic_bytes: usize,
+    /// Mutations charged against the entity-mutation bound: cascade children
+    /// count at the snapshot's reserve, from the start (ADR-0424
+    /// Amendment 6).
+    charged_mutations: usize,
 }
 
 impl<'snapshot> EvaluatedCommandBuilder<'snapshot> {
@@ -939,12 +943,17 @@ impl<'snapshot> EvaluatedCommandBuilder<'snapshot> {
             outcome: None,
             prior_mutation_key: None,
             semantic_bytes,
+            charged_mutations: snapshot.cascade_reserve(),
         })
     }
 
     /// Charges and retains the next canonically ordered mutation.
     pub fn push_mutation(&mut self, mutation: EntityMutation) -> Result<(), StorageValueError> {
-        if self.mutations.len() >= self.budget.maximum_mutations {
+        let reserved = self.snapshot.cascade_reserve() > 0
+            && is_cascade_predecessor(self.snapshot, mutation.target());
+        if self.mutations.len() >= self.budget.maximum_mutations
+            || (!reserved && self.charged_mutations >= self.budget.maximum_mutations)
+        {
             return Err(StorageValueError::LimitExceeded);
         }
         if self
@@ -969,6 +978,9 @@ impl<'snapshot> EvaluatedCommandBuilder<'snapshot> {
         self.mutations.push(mutation);
         self.prior_mutation_key = Some(key);
         self.semantic_bytes = next;
+        if !reserved {
+            self.charged_mutations += 1;
+        }
         Ok(())
     }
 
@@ -1077,7 +1089,9 @@ impl EvaluatedCommand {
     ) -> Result<Self, StorageValueError> {
         let validation_request = snapshot.validation_request();
         validate_evaluated_snapshot_budget(snapshot, &validation_request, budget)?;
-        if mutations.len() > budget.maximum_mutations || event_intents.len() > budget.maximum_events
+        if mutations.len() > budget.maximum_mutations
+            || !mutations_within_budget(snapshot, &mutations, budget)
+            || event_intents.len() > budget.maximum_events
         {
             return Err(StorageValueError::LimitExceeded);
         }
@@ -1585,20 +1599,82 @@ fn evaluated_fixed_semantic_bytes(
         .ok_or(StorageValueError::SizeOverflow)
 }
 
+/// Whether `mutations` fit the entity-mutation bound with every cascade
+/// child counted at the snapshot's cascade reserve instead (ADR-0424
+/// Amendment 6), so the answer depends only on visible mutations and the
+/// declared maxima.
+#[must_use]
+pub fn mutations_within_budget(
+    snapshot: &ReadSnapshot,
+    mutations: &[EntityMutation],
+    budget: EvaluationBudget,
+) -> bool {
+    let reserve = snapshot.cascade_reserve();
+    if reserve == 0 {
+        return mutations.len() <= budget.maximum_mutations;
+    }
+    mutations
+        .iter()
+        .filter(|mutation| !is_cascade_predecessor(snapshot, mutation.target()))
+        .count()
+        .checked_add(reserve)
+        .is_some_and(|charged| charged <= budget.maximum_mutations)
+}
+
+fn is_cascade_predecessor(snapshot: &ReadSnapshot, target: &EntityTarget) -> bool {
+    snapshot
+        .cascade_predecessors()
+        .iter()
+        .any(|observation| observation.target() == target)
+}
+
 fn validate_evaluated_snapshot_budget(
     snapshot: &ReadSnapshot,
     validation_request: &ValidationReadRequest,
     budget: EvaluationBudget,
 ) -> Result<(), StorageValueError> {
+    // Cascade children count at the reserve, in place of those discovered
+    // (ADR-0424 Amendment 6).
+    let reserve = validation_request.cascade_reserve();
+    let cascade_count = if reserve == 0 {
+        validation_request.cascade_targets().len()
+    } else {
+        reserve
+    };
     let target_count = validation_request
         .binding_targets()
         .len()
         .checked_add(validation_request.root_validation_targets().len())
-        .and_then(|value| value.checked_add(validation_request.cascade_targets().len()))
+        .and_then(|value| value.checked_add(cascade_count))
         .and_then(|value| value.checked_add(validation_request.range_targets().len()))
         .ok_or(StorageValueError::SizeOverflow)?;
+    let dependencies = snapshot.read_dependencies().as_slice().len();
+    let dependency_count = if reserve == 0 {
+        dependencies
+    } else {
+        let visible = validation_request
+            .binding_targets()
+            .iter()
+            .chain(validation_request.root_validation_targets())
+            .collect::<std::collections::BTreeSet<_>>();
+        let cascade_only = validation_request
+            .cascade_targets()
+            .iter()
+            .filter(|target| {
+                !visible.contains(target)
+                    && snapshot
+                        .read_dependencies()
+                        .entity_expectation(target)
+                        .is_some()
+            })
+            .count();
+        dependencies
+            .checked_sub(cascade_only)
+            .and_then(|value| value.checked_add(reserve))
+            .ok_or(StorageValueError::SizeOverflow)?
+    };
     if target_count > budget.maximum_read_targets
-        || snapshot.read_dependencies().as_slice().len() > budget.maximum_read_dependencies
+        || dependency_count > budget.maximum_read_dependencies
     {
         return Err(StorageValueError::LimitExceeded);
     }

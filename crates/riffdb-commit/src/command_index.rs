@@ -66,6 +66,9 @@ const MAX_INDEX_EPOCH_POSITION_BYTES_V1: usize = 9;
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct CommandIndexError {
     storage: Option<StorageError>,
+    /// A visible count plus a cascade's reserve passed an index bound
+    /// (ADR-0424 Amendment 6): the command fails at the resource limit.
+    resource_limit: bool,
 }
 
 /// Coordinator-owned outcome of the bounded reverse-index discovery read.
@@ -257,12 +260,29 @@ pub(super) fn derive_delete_range_target(
 
 impl CommandIndexError {
     pub(super) const fn internal_defect() -> Self {
-        Self { storage: None }
+        Self {
+            storage: None,
+            resource_limit: false,
+        }
+    }
+
+    const fn resource_limit() -> Self {
+        Self {
+            storage: None,
+            resource_limit: true,
+        }
+    }
+
+    /// Whether a visible count plus a cascade's reserve passed an index
+    /// bound (ADR-0424 Amendment 6).
+    pub(super) const fn is_resource_limit(&self) -> bool {
+        self.resource_limit
     }
 
     fn storage(error: StorageError) -> Self {
         Self {
             storage: Some(error),
+            resource_limit: false,
         }
     }
 
@@ -524,14 +544,19 @@ pub(super) fn prepare_command_body(
             intra_command_unique_conflict: false,
         }
     } else {
-        derive_grammar_v1_indexes(
+        match derive_grammar_v1_indexes(
             attempt.resolved_plan(),
             attempt.input_facts(),
             attempt.evaluated(),
             &current,
             &mutation_positions,
             attempt.commit_context().pending().partition_key(),
-        )?
+        ) {
+            Ok(indexes) => indexes,
+            // Staging derives it again and fails at the resource limit.
+            Err(error) if error.is_resource_limit() => return Ok(None),
+            Err(error) => return Err(error),
+        }
     };
     let capsule = crate::command_records::prepare_sequence_free_capsule(
         attempt.resolved_plan(),
@@ -1425,6 +1450,96 @@ struct IndexDerivationBuilder {
     validation_positions: usize,
     index_work_units: usize,
     affected_current_semantic_bytes: usize,
+    /// Index deltas charged against the bound: a cascade's reserve from the
+    /// start, then each visible delta (ADR-0424 Amendment 6).
+    charged_deltas: usize,
+    /// Whether a cascade reserve is charged, so a passed bound is a
+    /// resource-limit failure rather than a broken static proof.
+    reserved: bool,
+    /// Whether cascade children are being derived: their work is covered by
+    /// the reserve and charges nothing more.
+    deriving_cascade: bool,
+}
+
+/// The index work a cascade's children may derive, reserved at its declared
+/// maximum in place of the children discovered (ADR-0424 Amendment 6).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CascadeIndexReserve {
+    /// `maximum + 1` per relationship and root.
+    targets: usize,
+    /// Each reserved child's one delta per index of its entity.
+    deltas: usize,
+    /// One index-epoch target per index of each relationship's child entity.
+    generation_targets: usize,
+    /// Those targets' affected-epoch state bytes.
+    generation_bytes: usize,
+}
+
+/// The cascade reserve of every delete binding's cascade relationships,
+/// from the plan, the schema and the submitted roots alone.
+fn cascade_index_reserve(
+    resolved: &ResolvedExecutablePlan,
+    facts: &riffdb_invariant::CommandTargetFacts,
+    command_partition: &PartitionKey,
+) -> Result<CascadeIndexReserve, CommandIndexError> {
+    let plan = resolved.plan();
+    let schema = resolved.bundle().bundle().schema();
+    let mut reserve = CascadeIndexReserve::default();
+    let add = |total: usize, value: usize| {
+        total
+            .checked_add(value)
+            .ok_or_else(CommandIndexError::internal_defect)
+    };
+    for plan_index in facts.binding_plan_indices() {
+        let binding = plan
+            .bindings()
+            .get(*plan_index as usize)
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        if binding.mode() != BindingMode::Delete {
+            continue;
+        }
+        let check = plan
+            .delete_checks()
+            .iter()
+            .find(|check| check.binding() == binding.id())
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        let DeleteCheckModeV1::Cascade { relationships } = check.mode() else {
+            continue;
+        };
+        for relationship in relationships {
+            let limit = usize::from(relationship.maximum())
+                .checked_add(1)
+                .ok_or_else(CommandIndexError::internal_defect)?;
+            let child = schema
+                .entity(relationship.source_entity())
+                .ok_or_else(CommandIndexError::internal_defect)?;
+            let indexes = child.indexes().len();
+            let partition = owning_partition_key(
+                schema,
+                command_partition,
+                schema
+                    .aggregate_for_entity(child.id())
+                    .ok_or_else(CommandIndexError::internal_defect)?,
+            )?;
+            let target_bytes = partition
+                .as_bytes()
+                .len()
+                .checked_add(INDEX_RANGE_TARGET_FIXED_BYTES_V1)
+                .and_then(|bytes| bytes.checked_add(MAX_INDEX_EPOCH_POSITION_BYTES_V1))
+                .and_then(|bytes| bytes.checked_mul(indexes))
+                .ok_or_else(CommandIndexError::internal_defect)?;
+            reserve.targets = add(reserve.targets, limit)?;
+            reserve.deltas = add(
+                reserve.deltas,
+                limit
+                    .checked_mul(indexes)
+                    .ok_or_else(CommandIndexError::internal_defect)?,
+            )?;
+            reserve.generation_targets = add(reserve.generation_targets, indexes)?;
+            reserve.generation_bytes = add(reserve.generation_bytes, target_bytes)?;
+        }
+    }
+    Ok(reserve)
 }
 
 impl IndexDerivationBuilder {
@@ -1452,16 +1567,76 @@ impl IndexDerivationBuilder {
             validation_positions,
             index_work_units: validation_positions,
             affected_current_semantic_bytes: AFFECTED_CURRENT_STATE_FIXED_BYTES_V1,
+            charged_deltas: 0,
+            reserved: false,
+            deriving_cascade: false,
         })
     }
 
+    /// Charges a cascade's whole reserve before any visible work, so every
+    /// later bound depends only on visible work and the declared maxima
+    /// (ADR-0424 Amendment 6).
+    fn charge_cascade_reserve(
+        &mut self,
+        reserve: CascadeIndexReserve,
+    ) -> Result<(), CommandIndexError> {
+        if reserve == CascadeIndexReserve::default() {
+            return Ok(());
+        }
+        self.reserved = true;
+        let positions = self
+            .validation_positions
+            .checked_add(reserve.generation_targets)
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        let bytes = self
+            .affected_current_semantic_bytes
+            .checked_add(reserve.generation_bytes)
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        if reserve.deltas > MAX_INDEX_DELTAS
+            || positions > MAX_INDEX_VALIDATION_POSITIONS
+            || bytes > MAX_READ_SNAPSHOT_BYTES
+        {
+            return Err(CommandIndexError::resource_limit());
+        }
+        let work = reserve
+            .deltas
+            .checked_add(
+                reserve
+                    .generation_targets
+                    .checked_mul(2)
+                    .ok_or_else(CommandIndexError::internal_defect)?,
+            )
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        self.charge_work(work)?;
+        self.charged_deltas = reserve.deltas;
+        self.validation_positions = positions;
+        self.affected_current_semantic_bytes = bytes;
+        Ok(())
+    }
+
+    /// A passed bound: a resource-limit failure once a cascade reserve is charged,
+    /// a broken static proof otherwise.
+    const fn over_limit(&self) -> CommandIndexError {
+        if self.reserved {
+            CommandIndexError::resource_limit()
+        } else {
+            CommandIndexError::internal_defect()
+        }
+    }
+
     fn push_entry(&mut self, mutation: IndexEntryMutationV1) -> Result<(), CommandIndexError> {
-        if self.entry_mutations.len() >= MAX_INDEX_DELTAS
-            || self.entry_keys.contains(mutation.key())
+        if self.entry_keys.contains(mutation.key())
+            || self.entry_mutations.len() >= MAX_INDEX_DELTAS
         {
             return Err(CommandIndexError::internal_defect());
         }
-        self.charge_work(1)?;
+        if !self.deriving_cascade {
+            if self.charged_deltas >= MAX_INDEX_DELTAS {
+                return Err(self.over_limit());
+            }
+            self.charge_work(1)?;
+            self.charged_deltas += 1;
+        }
         self.entry_keys.insert(mutation.key().clone());
         self.entry_mutations.push(mutation);
         Ok(())
@@ -1474,12 +1649,17 @@ impl IndexDerivationBuilder {
         if self.affected_targets.len() >= MAX_AFFECTED_INDEX_EPOCH_TARGETS {
             return Err(CommandIndexError::internal_defect());
         }
+        if self.deriving_cascade {
+            // Reserved at the declared maximum (ADR-0424 Amendment 6).
+            self.affected_targets.insert(target);
+            return Ok(());
+        }
         let next_positions = self
             .validation_positions
             .checked_add(1)
             .ok_or_else(CommandIndexError::internal_defect)?;
         if next_positions > MAX_INDEX_VALIDATION_POSITIONS {
-            return Err(CommandIndexError::internal_defect());
+            return Err(self.over_limit());
         }
         let observation_bytes = target
             .partition_key()
@@ -1493,7 +1673,7 @@ impl IndexDerivationBuilder {
             .checked_add(observation_bytes)
             .ok_or_else(CommandIndexError::internal_defect)?;
         if next_bytes > MAX_READ_SNAPSHOT_BYTES {
-            return Err(CommandIndexError::internal_defect());
+            return Err(self.over_limit());
         }
         self.charge_work(2)?;
         self.affected_targets.insert(target);
@@ -1521,7 +1701,7 @@ impl IndexDerivationBuilder {
             .checked_add(1)
             .ok_or_else(CommandIndexError::internal_defect)?;
         if next_positions > MAX_INDEX_VALIDATION_POSITIONS {
-            return Err(CommandIndexError::internal_defect());
+            return Err(self.over_limit());
         }
         let observation_bytes = target
             .prefix()
@@ -1536,7 +1716,7 @@ impl IndexDerivationBuilder {
             .checked_add(observation_bytes)
             .ok_or_else(CommandIndexError::internal_defect)?;
         if next_bytes > MAX_READ_SNAPSHOT_BYTES {
-            return Err(CommandIndexError::internal_defect());
+            return Err(self.over_limit());
         }
         self.charge_work(1)?;
         self.unique_targets.insert(target);
@@ -1551,7 +1731,7 @@ impl IndexDerivationBuilder {
             .checked_add(units)
             .ok_or_else(CommandIndexError::internal_defect)?;
         if next > MAX_INDEX_WORK_UNITS {
-            return Err(CommandIndexError::internal_defect());
+            return Err(self.over_limit());
         }
         self.index_work_units = next;
         Ok(())
@@ -1830,15 +2010,31 @@ fn derive_grammar_v1_indexes(
         }
     }
 
+    // A cascade's children are charged at its declared maximum, in place of
+    // those discovered (ADR-0424 Amendment 6).
+    let reserve = if request.cascade_reserve() == 0 {
+        CascadeIndexReserve::default()
+    } else {
+        cascade_index_reserve(resolved, facts, command_partition)?
+    };
+    if reserve.targets != request.cascade_reserve() {
+        return Err(CommandIndexError::internal_defect());
+    }
+    let cascade_positions = if reserve.targets == 0 {
+        request.cascade_targets().len()
+    } else {
+        reserve.targets
+    };
     let mut builder = IndexDerivationBuilder::new(
         request
             .binding_targets()
             .len()
-            .checked_add(request.cascade_targets().len())
+            .checked_add(cascade_positions)
             .ok_or_else(CommandIndexError::internal_defect)?,
         request.root_validation_targets().len(),
         request.range_targets().len(),
     )?;
+    builder.charge_cascade_reserve(reserve)?;
     let schema_binding = resolved.active_schema_binding();
     for (binding_position, plan_index) in facts.binding_plan_indices().iter().enumerate() {
         let Some(mutation_position) = mutation_positions[binding_position] else {
@@ -2002,6 +2198,7 @@ fn derive_grammar_v1_indexes(
             }
         }
     }
+    builder.deriving_cascade = builder.reserved;
     for (target, observation) in request
         .cascade_targets()
         .iter()

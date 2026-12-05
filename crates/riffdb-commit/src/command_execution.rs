@@ -6874,6 +6874,11 @@ fn command_index_failure(
     error: CommandIndexError,
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> CommandDriverContinuation {
+    // A visible count plus a cascade's reserve past an index bound answers
+    // `ResourceLimit` and writes nothing (ADR-0424 Amendment 6).
+    if error.is_resource_limit() {
+        return own_write_set_exceeds_cap();
+    }
     match error.into_storage() {
         Some(error) => proven_storage_failure(error, lifecycle),
         None => internal_defect(lifecycle),

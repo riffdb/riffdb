@@ -226,7 +226,11 @@ application therefore use the same paths as any other bounded collection delete.
 Duplicate collection keys or distinct mutable bindings resolving to the same entity target reject
 the whole command with a typed validation error without stopping the commit coordinator. Commands
 whose materialized read state or scan page exceeds the fixed storage size limits fail with
-`ExecutionFailureCode::ResourceLimit` rather than stopping the coordinator. A command whose own
+`ExecutionFailureCode::ResourceLimit` rather than stopping the coordinator. A cascade delete
+counts each cascade relationship at its declared maximum plus one children against the command's
+read-target, read-dependency, entity-mutation, index-delta and index-work limits, whether or not
+the parent has children, so a delete with many other reads or writes can answer `ResourceLimit`
+with no children at all. A command whose own
 write set exceeds the 16 MiB staged-write cap fails with the non-retryable `ResourceLimit` error
 and writes nothing, since no retry can fit. The cap applies to a conservative encoded bound computed
 before any sequence is assigned, in which each prior image a mutation replaces or deletes counts

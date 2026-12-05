@@ -1447,7 +1447,10 @@ fn execute_collection_decision_command(
                 .ok_or(ExecutionFault::Integrity)?,
         )?);
     }
-    if !cascaded {
+    // A cascade that discovered no child has no children-before-parent
+    // graph: its mutations take the canonical order like any other command
+    // (DEL-010).
+    if !cascaded || snapshot.cascade_predecessors().is_empty() {
         mutations.sort_unstable_by_key(|mutation| mutation_order_key(mutation.target()));
     }
     let mut mutation_targets = BTreeSet::new();
@@ -1471,6 +1474,12 @@ fn execute_collection_decision_command(
         DecisionCommonSuffix::Success(outcome) => outcome,
         DecisionCommonSuffix::Rejected(result) => return Ok(*result),
     };
+    // The entity-mutation bound counts cascade children at the declared
+    // reserve, so its refusal depends only on visible mutations and never
+    // takes the hidden-child cascade refusal below (ADR-0424 Amendment 6).
+    if !riffdb_storage_api::mutations_within_budget(snapshot, &mutations, budget) {
+        return Err(ExecutionFault::ResourceLimit);
+    }
     let hidden_cascade =
         hidden_cascade_binding_index(snapshot, &facts, &delete_evidence, &mutations)?;
     match (
@@ -3394,7 +3403,10 @@ fn execute_collection_command(
         )?);
     }
 
-    if !delete_evidence.has_cascade {
+    // A cascade that discovered no child has no children-before-parent
+    // graph: its mutations take the canonical order like any other command
+    // (DEL-010).
+    if !delete_evidence.has_cascade || snapshot.cascade_predecessors().is_empty() {
         mutations.sort_unstable_by_key(|mutation| mutation_order_key(mutation.target()));
     }
     let mut mutation_targets = BTreeSet::new();
@@ -3422,6 +3434,12 @@ fn execute_collection_command(
         service_values: context.service_values(),
     };
     let outcome = construct_outcome(outcome, &mut evaluator.batch(&values))?;
+    // The entity-mutation bound counts cascade children at the declared
+    // reserve, so its refusal depends only on visible mutations and never
+    // takes the hidden-child cascade refusal below (ADR-0424 Amendment 6).
+    if !riffdb_storage_api::mutations_within_budget(snapshot, &mutations, budget) {
+        return Err(ExecutionFault::ResourceLimit);
+    }
     let hidden_cascade =
         hidden_cascade_binding_index(snapshot, &facts, &delete_evidence, &mutations)?;
     match (

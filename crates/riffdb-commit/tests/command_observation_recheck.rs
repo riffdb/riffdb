@@ -557,10 +557,27 @@ struct RecheckDatabase {
 
 impl RecheckDatabase {
     fn create(label: &str, capability_seed: u8) -> Self {
+        Self::create_with(label, capability_seed, None)
+    }
+
+    /// The fixture contract, with `generated` (a command's name and source)
+    /// added to it when given.
+    fn create_with(
+        label: &str,
+        capability_seed: u8,
+        generated: Option<(&'static str, &str)>,
+    ) -> Self {
         let scratch = ScratchDir::new(&format!("observation-recheck-{label}")).expect("scratch");
         let path = scratch.join("recheck.redb");
+        let source = match generated {
+            Some((_, command)) => {
+                let end = SOURCE.rfind('}').expect("contract end");
+                format!("{}{command}\n{}", &SOURCE[..end], &SOURCE[end..])
+            }
+            None => SOURCE.to_owned(),
+        };
         let checked_bundle = ValidatedContractBundle::from_compiler_bundle(
-            compile_contract_source(SOURCE).expect("compile ObservationRecheck"),
+            compile_contract_source(&source).expect("compile ObservationRecheck"),
         )
         .expect("validate bundle");
 
@@ -628,6 +645,7 @@ impl RecheckDatabase {
         ));
         let plans = COMMANDS
             .into_iter()
+            .chain(generated.map(|(name, _)| name))
             .map(|name| {
                 let plan = checked_bundle
                     .bundle()
@@ -781,7 +799,19 @@ impl Harness {
     }
 
     fn new(label: &str, capability_seed: u8) -> Self {
-        let database = RecheckDatabase::create(label, capability_seed);
+        Self::with_database(RecheckDatabase::create(label, capability_seed))
+    }
+
+    /// A harness whose contract adds the generated command `name`.
+    fn with_generated(label: &str, capability_seed: u8, name: &'static str, source: &str) -> Self {
+        Self::with_database(RecheckDatabase::create_with(
+            label,
+            capability_seed,
+            Some((name, source)),
+        ))
+    }
+
+    fn with_database(database: RecheckDatabase) -> Self {
         let (controller, pauses) = RedbTestController::checkpoint_schedule();
         let ports = database.open_with_controller(controller);
         let reads = ports.shared_ports();
@@ -2215,4 +2245,255 @@ fn hidden_cascade_children_never_tip_the_read_state_bound() {
             "{hidden} hidden children changed the answer past the margin"
         );
     }
+}
+
+/// A delete of one folder after `reads` reads of one small `Big` row: every
+/// read is one visible read target.
+fn delete_beside_reads_source(reads: usize) -> String {
+    let mut source = String::from(
+        "  bulk command DeleteBesideReads {\n    input request_key: string<128>\n    \
+         input org_id: uuid\n    input pad: uuid\n    input folder_ids: list<uuid, 1..1>\n    \
+         idempotency_key request_key\n",
+    );
+    for read in 0..reads {
+        source.push_str(&format!(
+            "    read Big(org_id, pad) as pad{read} else PadMissing {{}}\n"
+        ));
+    }
+    source.push_str(
+        "    for folder_id in folder_ids {\n      delete Folder(org_id, folder_id) as folder \
+         else FolderMissing {}\n        cascade TooManyPages {}\n    }\n    \
+         return FolderDeleted {}\n  }\n",
+    );
+    source
+}
+
+/// Index declarations of a `Wide` row: one delta each when it is created.
+const WIDE_INDEXES: [&str; 20] = [
+    "(a)",
+    "(b)",
+    "(c)",
+    "(a, b)",
+    "(b, a)",
+    "(a, c)",
+    "(c, a)",
+    "(b, c)",
+    "(c, b)",
+    "(a, b, c)",
+    "(a, c, b)",
+    "(b, a, c)",
+    "(b, c, a)",
+    "(c, a, b)",
+    "(c, b, a)",
+    "(org_id, a)",
+    "(org_id, b)",
+    "(org_id, c)",
+    "(org_id, b, a)",
+    "(org_id, c, a)",
+];
+
+/// A delete of one folder beside creates deriving `deltas` visible index
+/// deltas: a `Wide` row derives 20 and a `Narrow` row one. A command stays
+/// within 256 mutation instances, so its deltas come from wide rows.
+fn delete_beside_creates_source(deltas: usize) -> String {
+    let (wides, narrows) = (deltas / WIDE_INDEXES.len(), deltas % WIDE_INDEXES.len());
+    let mut source =
+        String::from("  entity Wide {\n    key (org_id: uuid, a: uuid, b: uuid, c: uuid)\n");
+    for (ordinal, index) in WIDE_INDEXES.iter().enumerate() {
+        source.push_str(&format!("    index w{ordinal} {index}\n"));
+    }
+    source.push_str(
+        "  }\n  aggregate Wides {\n    root Wide\n    partition_by org_id\n    \
+         conflict_key (org_id)\n  }\n  entity Narrow {\n    \
+         key (org_id: uuid, narrow_id: uuid)\n    index n0 (narrow_id)\n  }\n  \
+         aggregate Narrows {\n    root Narrow\n    partition_by org_id\n    \
+         conflict_key (org_id)\n  }\n  bulk command DeleteBesideCreates {\n    \
+         input request_key: string<128>\n    input org_id: uuid\n    \
+         input folder_ids: list<uuid, 1..1>\n",
+    );
+    for wide in 0..wides {
+        source.push_str(&format!(
+            "    input wide{wide}a: uuid\n    input wide{wide}b: uuid\n    input wide{wide}c: uuid\n"
+        ));
+    }
+    for narrow in 0..narrows {
+        source.push_str(&format!("    input narrow{narrow}: uuid\n"));
+    }
+    source.push_str("    idempotency_key request_key\n");
+    for wide in 0..wides {
+        source.push_str(&format!(
+            "    create Wide(org_id, wide{wide}a, wide{wide}b, wide{wide}c) as made_wide{wide} \
+             else WideExists {{}}\n"
+        ));
+    }
+    for narrow in 0..narrows {
+        source.push_str(&format!(
+            "    create Narrow(org_id, narrow{narrow}) as made_narrow{narrow} else NarrowExists {{}}\n"
+        ));
+    }
+    source.push_str(
+        "    for folder_id in folder_ids {\n      delete Folder(org_id, folder_id) as folder \
+         else FolderMissing {}\n        cascade TooManyPages {}\n    }\n    \
+         return FolderDeleted {}\n  }\n",
+    );
+    source
+}
+
+/// A `'static` input name for a generated command.
+fn input_name(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+/// Padded deletes in a fresh database whose contract pads the delete by
+/// `padding`, one per entry of `hidden_counts`, each removing a fresh folder
+/// holding that many hidden pages: its outcome, or the execution
+/// failure it ends with.
+fn padded_deletes(padding: usize, hidden_counts: &[u8], by_creates: bool) -> Vec<String> {
+    let (name, source) = if by_creates {
+        ("DeleteBesideCreates", delete_beside_creates_source(padding))
+    } else {
+        ("DeleteBesideReads", delete_beside_reads_source(padding))
+    };
+    let harness = Harness::with_generated(&format!("count-margin-{padding}"), 0x6f, name, &source);
+    harness.expect_outcome(
+        "CreateBig",
+        vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            ("big_id", CanonicalValue::Uuid([0x5f; 16])),
+            ("body", CanonicalValue::string("b").expect("body")),
+        ],
+        "BigCreated",
+    );
+    hidden_counts
+        .iter()
+        .enumerate()
+        .map(|(case, hidden)| {
+            let folders = [0x10 + case as u8];
+            for folder in &folders {
+                harness.create_folder(*folder, "f", 0, true, "p");
+            }
+            for page in 0..*hidden {
+                harness.expect_outcome(
+                    "CreatePage",
+                    vec![
+                        ("org_id", CanonicalValue::Uuid(ORG)),
+                        ("folder_id", CanonicalValue::Uuid([folders[0]; 16])),
+                        ("page_id", CanonicalValue::Uuid([page; 16])),
+                        ("open", CanonicalValue::Bool(false)),
+                        ("body", CanonicalValue::string("p").expect("body")),
+                    ],
+                    "PageCreated",
+                );
+            }
+            let mut fields = vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                (
+                    "folder_ids",
+                    CanonicalValue::list(
+                        folders
+                            .iter()
+                            .map(|folder| CanonicalValue::Uuid([*folder; 16]))
+                            .collect(),
+                    )
+                    .expect("folder ids"),
+                ),
+            ];
+            if by_creates {
+                let row = |ordinal: usize| {
+                    let mut key = [case as u8; 16];
+                    key[..8].copy_from_slice(&(ordinal as u64).to_be_bytes());
+                    CanonicalValue::Uuid(key)
+                };
+                for wide in 0..padding / WIDE_INDEXES.len() {
+                    for part in ["a", "b", "c"] {
+                        fields.push((input_name(format!("wide{wide}{part}")), row(wide)));
+                    }
+                }
+                for narrow in 0..padding % WIDE_INDEXES.len() {
+                    fields.push((input_name(format!("narrow{narrow}")), row(0x1000 + narrow)));
+                }
+            } else {
+                fields.push(("pad", CanonicalValue::Uuid([0x5f; 16])));
+            }
+            match harness.execute(harness.prepare(name, fields)) {
+                Ok(result) => outcome_or_failure(&harness, name, &result),
+                Err(error) => format!("{:?}", error.kind()),
+            }
+        })
+        .collect()
+}
+
+/// The fixture contract with the padded delete added, as source.
+fn padded_source(padding: usize, by_creates: bool) -> String {
+    let command = if by_creates {
+        delete_beside_creates_source(padding)
+    } else {
+        delete_beside_reads_source(padding)
+    };
+    let end = SOURCE.rfind('}').expect("contract end");
+    format!("{}{command}\n{}", &SOURCE[..end], &SOURCE[end..])
+}
+
+/// The largest padding in `fits..over` whose delete with no hidden child
+/// still deletes, by bisection over fresh databases. The search stops below
+/// the first padding the compiler refuses.
+fn count_margin(mut fits: usize, mut over: usize, by_creates: bool) -> usize {
+    while compile_contract_source(&padded_source(over - 1, by_creates)).is_err() {
+        over -= 1;
+    }
+    assert_eq!(padded_deletes(fits, &[0], by_creates), ["FolderDeleted"]);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if padded_deletes(middle, &[0], by_creates) == ["FolderDeleted"] {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    fits
+}
+
+/// ADR-0424 Amendment 6: a cascade's children count against the read-target
+/// and index-delta bounds at its declared maximum, in place of those
+/// discovered. A visible delete padded to the largest read-target count, and
+/// then to the largest index-delta count, that still deletes with no hidden
+/// child gives the same answer with 1 and with 12 hidden children, and one
+/// more padding refuses all three alike. RED before Amendment 6: one hidden
+/// child passed the bound where none deleted the folder.
+// req: RAP-007
+#[test]
+fn hidden_cascade_children_never_tip_a_count_bound() {
+    // The folder cascade reserves `16 + 1` pages: 17 read targets beside the
+    // folder and its discovery range, and 17 deltas of the page's one index.
+    for (by_creates, expected) in [(false, 4_096 - 17 - 2), (true, 4_096 - 17)] {
+        let margin = count_margin(3_900, 4_096, by_creates);
+        assert_eq!(
+            margin, expected,
+            "the reserve sets the margin (creates: {by_creates})"
+        );
+        assert_eq!(
+            padded_deletes(margin, &[0, 1, 12], by_creates),
+            ["FolderDeleted", "FolderDeleted", "FolderDeleted"],
+            "hidden children changed the answer at the margin (creates: {by_creates})"
+        );
+        let past = padded_deletes(margin + 1, &[0, 1, 12], by_creates);
+        assert!(
+            past.iter().all(|answer| answer == "ResourceLimit"),
+            "hidden children changed the answer past the margin (creates: {by_creates}): {past:?}"
+        );
+    }
+}
+/// A cascade delete that finds no child commits beside mutations whose
+/// canonical order differs from their statement order, and the coordinator
+/// keeps serving. RED before the fix: the runtime left a cascade's mutations
+/// in statement order while the storage boundary required canonical order
+/// whenever no child was found, so the delete failed as an integrity defect
+/// and stopped the coordinator.
+// req: DEL-010
+#[test]
+fn a_childless_cascade_beside_other_mutations_commits() {
+    assert_eq!(
+        padded_deletes(WIDE_INDEXES.len() + 1, &[0, 0], true),
+        ["FolderDeleted", "FolderDeleted"]
+    );
 }

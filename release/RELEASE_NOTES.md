@@ -200,8 +200,12 @@ are not part of the `v0.2.5` artifacts.
     missing key, protected or not, and takes its duplicate outcome whatever
     the row's size. A cascade child the principal may not read is still
     deleted with its parent, but neither it nor its discovery counts against
-    the command's read limits, so padding visible reads cannot count hidden
-    children (ADR-0424 Amendment 5). If deleting hidden
+    the command's read-state size (ADR-0424 Amendment 5). Against the
+    read-target, read-dependency, entity-mutation, index-delta and index-work
+    limits, every cascade counts at its declared maximum plus one children,
+    so padding visible reads or writes cannot count hidden children, and a
+    cascade delete past one of those limits answers `ResourceLimit` even when
+    the parent has no children (ADR-0424 Amendment 6). If deleting hidden
     children would pass the command's write limit, the delete takes the
     cascade's declared refusal and writes nothing, instead of `ResourceLimit`
     or `StorageUnavailable` (ADR-0424 Amendment 2). That refusal is the only
@@ -214,6 +218,9 @@ are not part of the `v0.2.5` artifacts.
     takes the cascade's declared refusal, with nothing written, instead of
     `AuthorizationDenied`, which disclosed that a hidden child existed
     (ADR-0424 Amendment 4).
+  - Fix: a cascade delete that finds no children, beside other writes, no
+    longer fails as an `InternalDefect` that stops the commit coordinator;
+    its writes take the canonical order and commit.
   - Fix: a `bulk` cascade delete whose evaluation ends in `ResourceLimit` now
     records and returns that execution failure instead of stopping as an
     `InternalDefect`.

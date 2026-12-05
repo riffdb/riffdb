@@ -69,6 +69,10 @@ obligations:
     package: WP-1022
     proof: hidden_cascade_children_never_tip_the_read_state_bound
     says: 'Amendment 5: cascade discovery and hidden cascade predecessors are charged outside the read-state bound, so a visible delete padded to the bound gives the same answer with 0, 1 and 12 hidden children.'
+  - id: OBL-0424-15
+    package: WP-1022
+    proof: hidden_cascade_children_never_tip_a_count_bound
+    says: 'Amendment 6: a cascade reserves its declared maximum against the count bounds, so a visible delete padded to the largest read-target count, and to the largest index-delta count, that still deletes with no hidden child gives the same answer with 0, 1 and 12 hidden children, and one more refuses all three with ResourceLimit.'
 review_triggers:
   - A runtime evaluation, outcome, event, execution failure or diagnostic of a command can depend on a protected row before decision 1 has authorized its observation.
   - A hidden row is answered other than by its binding's declared absence outcome, or, for an initialized binding or a root-validation read, other than by AuthorizationDenied with nothing persisted.
