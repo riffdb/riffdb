@@ -850,3 +850,84 @@ fn reserved_query_module_name_points_at_the_module_in_the_manifest() {
     );
     assert!(rendered.contains("symbol: riffdb_checkout"), "{rendered}");
 }
+
+/// `riffdb contract explain` locates a compile failure the way every other
+/// authoring command does: the source path as given, then `line:column`; JSON
+/// keeps the byte span and v2 adds the location. Standard input has no path
+/// and is labelled `<contract>`.
+// req: CMP-010
+#[test]
+fn contract_explain_locates_a_diagnostic_at_its_path_line_and_column() {
+    let root = tempfile::TempDir::new().unwrap();
+    let source = "contract Probe version 1 {\n  entity Item {\n    key (organization_id: uuid, item_id: uuid)\n    index by_code (organization_id, missing, item_id)\n  }\n  aggregate Items {\n    root Item\n    partition_by organization_id\n    conflict_key (organization_id, item_id)\n  }\n}\n";
+    let start = source.find("missing").unwrap();
+    std::fs::create_dir(root.path().join("riffdb")).unwrap();
+    std::fs::write(root.path().join("riffdb/probe.riff"), source).unwrap();
+
+    for path in ["riffdb/probe.riff", "./riffdb/probe.riff"] {
+        let human = run(root.path(), &["contract", "explain", path]);
+        assert_eq!(human.status.code(), Some(2));
+        let stderr = String::from_utf8(human.stderr).unwrap();
+        assert!(
+            stderr.contains("RDB-C004") && stderr.contains("  --> riffdb/probe.riff:4:37\n"),
+            "{path}: {stderr}"
+        );
+    }
+
+    // An absolute path outside the working directory shows only its file name.
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let outside = elsewhere.path().join("outside.riff");
+    std::fs::write(&outside, source).unwrap();
+    let human = run(
+        root.path(),
+        &["contract", "explain", outside.to_str().unwrap()],
+    );
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(stderr.contains("  --> outside.riff:4:37\n"), "{stderr}");
+    assert!(
+        !stderr.contains(elsewhere.path().to_str().unwrap()),
+        "{stderr}"
+    );
+
+    let json = run(
+        root.path(),
+        &[
+            "--output",
+            "json-v2",
+            "contract",
+            "explain",
+            "riffdb/probe.riff",
+        ],
+    );
+    assert_eq!(json.status.code(), Some(2));
+    let diagnostics: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let entry = &diagnostics["diagnostics"][0];
+    assert_eq!(entry["code"], "RDB-C004", "{entry}");
+    assert_eq!(entry["path"], "riffdb/probe.riff", "{entry}");
+    assert_eq!(
+        entry["span"],
+        serde_json::json!({"start": start, "end": start + "missing".len()})
+    );
+    assert_eq!(
+        entry["location"],
+        serde_json::json!({
+            "start": {"line": 4, "column": 37},
+            "end": {"line": 4, "column": 44}
+        })
+    );
+
+    let mut piped = Command::new(env!("CARGO_BIN_EXE_riffdb"))
+        .env_clear()
+        .env("RIFFDB_FORCE_STANDALONE_DEV", "1")
+        .current_dir(root.path())
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .args(["contract", "explain", "-"])
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut piped.stdin.take().unwrap(), source.as_bytes()).unwrap();
+    let output = piped.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("  --> <contract>:4:37\n"), "{stderr}");
+}

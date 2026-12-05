@@ -9162,8 +9162,8 @@ async fn contract_command(
         // reports the structure the compiler derived. It contacts no server and
         // needs no credential, so it stays usable while a contract is being
         // written.
-        ContractCommand::Explain { source } => {
-            let source = match read_text(&source, stdin) {
+        ContractCommand::Explain { source: source_path } => {
+            let source = match read_text(&source_path, stdin) {
                 Ok(source) => source,
                 Err(error) => return input_terminal(CommandIdentity::ContractExplain, error),
             };
@@ -9171,11 +9171,12 @@ async fn contract_command(
                 Ok(bundle) => crate::output::render_contract_explanation(
                     crate::contract_explain::render_contract_explain(&bundle),
                 ),
-                Err(error) => riffdb_diagnostics::AuthoringSourcePath::new("<contract>")
-                    .ok()
-                    .and_then(|path| {
-                        riffdb_diagnostics::AuthoringDiagnostics::from_contract(path, &error).ok()
-                    })
+                Err(error) => {
+                    crate::contract_explain::contract_explain_diagnostics(
+                        &source_path,
+                        &source,
+                        &error,
+                    )
                     .map_or_else(
                         || {
                             local_error(
@@ -9187,7 +9188,8 @@ async fn contract_command(
                         |diagnostics| {
                             authoring_error(CommandIdentity::ContractExplain, &diagnostics)
                         },
-                    ),
+                    )
+                }
             }
         }
     }

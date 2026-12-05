@@ -16,9 +16,60 @@ use riffdb_contract_ir::{
     Instruction, ValueTypeTag,
 };
 use riffdb_types::{EntityTypeId, FieldId};
+use std::ffi::OsStr;
+use std::path::{Component, Path};
 
 /// SPEC DEL-004 bounds one cascaded delete's whole discovered graph.
 const MAX_CASCADE_GRAPH: u32 = 256;
+
+/// Label for a contract read from standard input, which has no path.
+const STDIN_CONTRACT_PATH: &str = "<contract>";
+
+/// Authoring diagnostics for a contract `riffdb contract explain` could not
+/// compile, located the way every other local authoring command locates them:
+/// the source path, then `line:column` indexed from the exact text compiled.
+/// JSON output keeps the half-open byte span beside the location.
+///
+/// A path under the current directory is shown relative to it; any other
+/// path is shown by its file name, so no absolute local path is echoed.
+pub(crate) fn contract_explain_diagnostics(
+    source_path: &OsStr,
+    source: &str,
+    error: &riffdb_contract_compiler::CompilationError,
+) -> Option<riffdb_diagnostics::AuthoringDiagnostics> {
+    let path = explain_source_path(source_path);
+    crate::scaffold::contract_authoring_diagnostics(&path, source, error).or_else(|| {
+        crate::scaffold::contract_authoring_diagnostics(STDIN_CONTRACT_PATH, source, error)
+    })
+}
+
+fn explain_source_path(source_path: &OsStr) -> String {
+    if source_path.as_encoded_bytes() == b"-" {
+        return STDIN_CONTRACT_PATH.to_owned();
+    }
+    let path = Path::new(source_path);
+    let relative = if path.is_absolute() {
+        std::env::current_dir()
+            .ok()
+            .and_then(|directory| path.strip_prefix(directory).ok().map(Path::to_path_buf))
+    } else {
+        Some(path.to_path_buf())
+    };
+    let normal = relative.and_then(|relative| {
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => parts.push(part.to_str()?),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
+    });
+    normal
+        .or_else(|| path.file_name()?.to_str().map(str::to_owned))
+        .unwrap_or_else(|| STDIN_CONTRACT_PATH.to_owned())
+}
 
 /// Renders one compiled contract's aggregate structure as human text.
 #[must_use]

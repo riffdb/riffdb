@@ -19,14 +19,22 @@ Example:
 
 ```text
 RDB-QP003 [query_plan] query has no bounded index access plan
-  --> riffdb/queries/list_items.riffq:104..179
+  --> riffdb/queries/list_items.riffq:6:5
   symbol: ListItems.Item
   cause: missing_index
   fixes: add_index
   files: no_files_changed; retry: correct_source
 ```
 
-The byte range points into the caller-owned local file. RiffDB does not copy
+Human output gives the path, then the 1-based line and column of the span's
+start, indexed from the exact text the compiler read; it falls back to the
+half-open byte range (`:104..179`) only when no source text is available. JSON
+output always carries the byte `span`, and `--output json-v2` adds the start and
+end `location`. `riffdb contract explain` locates its diagnostics the same way:
+a path under the current directory is shown relative to it, any other path by
+its file name, and standard input as `<contract>`.
+
+The location points into the caller-owned local file. RiffDB does not copy
 source snippets, literals, command inputs, credentials, application values,
 hidden schema, engine errors, or arbitrary library prose into the diagnostic,
 logs, evidence, or MCP output.
