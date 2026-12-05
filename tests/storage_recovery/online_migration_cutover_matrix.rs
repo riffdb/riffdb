@@ -59,11 +59,12 @@ use riffdb_storage_api::{
     CapabilityBootstrapResult, CapabilityGrantV1, CapabilityPermissionKindV1,
     CapabilityPermissionV1, CapabilityPermissionsV1, CapabilityRequestedRecordV1,
     ChangelogLineageV3, ContractMigrationAdmissionV1, ContractMigrationArtifactsV1,
-    ContractMigrationReceiptFailureV1, EvidencePageLimit, OnlineContractMigrationReceiptV1,
-    OnlineMigrationDeltaStagePort, OnlineMigrationPhaseV1, OnlineMigrationReplicationEventV1,
-    PartitionScopeV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
-    ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
-    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+    ContractMigrationReceiptFailureV1, EvidencePageLimit, OfflineMaintenanceReceiptPersistencePort,
+    OnlineContractMigrationReceiptV1, OnlineMigrationDeltaStagePort, OnlineMigrationPhaseV1,
+    OnlineMigrationReplicationEventV1, PartitionScopeV1, ReadableCapabilityDigestInventory,
+    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
+    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+    StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
     RedbCommitProfile, RedbMaintenanceStorage, RedbOnlineMigrationController, RedbOperationalPorts,
@@ -2010,11 +2011,252 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retired_pre_migration_backup_is_refused_as_retired() {
     let fixture = ClusterFixture::new("retire-pre-migration");
+    let (mut primary, mut client, admin_meta, name) =
+        succeeded_pre_migration_backup(&fixture).await;
+    let published = fixture.backups("primary").join(name.as_str());
+
+    let retire = RetireOfflineBackup::new(
+        generate_offline_maintenance_operation_id().expect("operation id"),
+        name.clone(),
+    );
+    client
+        .retire_offline_backup_with_retry(&retire, one_attempt(), &admin_meta)
+        .await
+        .expect("RetireOfflineBackup of a succeeded migration's pre-migration backup");
+    // Retirement is offline: the listener closes and reopens around it.
+    drop(client);
+    let (mut client, retired) =
+        offline_operation_terminal(&fixture, retire.operation_id(), &admin_meta).await;
+    assert_eq!(
+        retired.phase,
+        v1::OfflineMaintenancePhase::Succeeded as i32,
+        "the pre-migration backup was not retired: {retired:?}"
+    );
+    assert!(!published.exists(), "a retired backup is still published");
+
+    let restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id().expect("operation id"),
+        name.clone(),
+        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+    );
+    let answer = client
+        .restore_offline_backup_with_retry(&restore, one_attempt(), &admin_meta)
+        .await
+        .map(drop);
+    expect_retired_at_backup_name("RestoreOfflineBackup", answer);
+    expect_no_offline_receipt(&mut client, restore.operation_id(), &admin_meta).await;
+    let again = RetireOfflineBackup::new(
+        generate_offline_maintenance_operation_id().expect("operation id"),
+        name,
+    );
+    let answer = client
+        .retire_offline_backup_with_retry(&again, one_attempt(), &admin_meta)
+        .await
+        .map(drop);
+    expect_retired_at_backup_name("RetireOfflineBackup", answer);
+    expect_no_offline_receipt(&mut client, again.operation_id(), &admin_meta).await;
+    drop(client);
+    fixture.stop(&mut primary);
+
+    let mut restarted = fixture.start("primary", None);
+    fixture.stop(&mut restarted);
+}
+
+const RETIRE_CRASH_DATABASE: &str = "RIFFDB_PRE_MIGRATION_RETIRE_CRASH_DATABASE";
+const RETIRE_CRASH_BACKUPS: &str = "RIFFDB_PRE_MIGRATION_RETIRE_CRASH_BACKUPS";
+const RETIRE_CRASH_OPERATION: &str = "RIFFDB_PRE_MIGRATION_RETIRE_CRASH_OPERATION";
+const RETIRE_CRASH_ACTION: &str = "RIFFDB_PRE_MIGRATION_RETIRE_CRASH_ACTION";
+const RETIRE_CRASH_FAILPOINT: &str = "RIFFDB_PRE_MIGRATION_RETIRE_CRASH_FAILPOINT";
+
+// ADR-0050 pre-migration backup retirement amendment: a retirement of a
+// succeeded migration's `pre-migration-<id>` backup that a crash interrupts
+// is resumed by the restarted `riffdbd` through its own receipt (the
+// `Retirement` resume route, since no create receipt binds it) and
+// completes. `riffdbd` has no maintenance failpoint hook, so the crash is a
+// child process that runs the production storage retirement step over the
+// stopped daemon's own stores and aborts at the exact boundary: before the
+// move, after the move, and part-way through deleting the moved inventory.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_pre_migration_retirement_resumes_after_a_crash() {
+    if let Ok(database) = std::env::var(RETIRE_CRASH_DATABASE) {
+        retire_crash_child(&database);
+    }
+    for (label, action, failpoint) in [
+        ("retire-crash-before-move", "publish", "before-publication"),
+        ("retire-crash-after-move", "publish", "after-publication"),
+        ("retire-crash-mid-delete", "delete", "after-manifest-delete"),
+    ] {
+        let fixture = ClusterFixture::new(label);
+        let (mut primary, client, admin_meta, name) =
+            succeeded_pre_migration_backup(&fixture).await;
+        drop(client);
+        fixture.stop(&mut primary);
+        let published = fixture.backups("primary").join(name.as_str());
+
+        // The retirement's durable receipt, offline (or validating, after
+        // its move) as the driver leaves it, bound to the migration.
+        let operation = generate_offline_maintenance_operation_id().expect("operation id");
+        let (mut storage, _) =
+            RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
+                .expect("open the stopped daemon's maintenance stores");
+        let (origin, manifest) = storage
+            .prepare_backup_retirement(&name)
+            .expect("the succeeded migration is the backup's one origin");
+        let mut retirement = riffdb_storage_api::OfflineMaintenanceReceiptV2::accepted_retirement(
+            operation,
+            name.clone(),
+            riffdb_types::offline_maintenance_input_hash(
+                riffdb_types::OfflineMaintenanceOperationKind::RetireBackup,
+                &name,
+                riffdb_types::OfflineMaintenanceReplacementConfirmation::NotProvided,
+            ),
+            riffdb_storage_api::OfflineMaintenanceAdmissionV1::new(
+                ActorId::new("operator-1").expect("actor"),
+                ActorKind::Human,
+                CapabilityId::from_unix_milliseconds_and_random(3, [0x33; 10]).expect("capability"),
+                None,
+            ),
+            riffdb_storage_api::OfflineBackupRetirementEvidenceV2::new(origin, manifest),
+        )
+        .expect("accepted retirement");
+        storage
+            .create_or_read_retire_receipt(&retirement)
+            .expect("persist the retirement");
+        let advance =
+            |retirement: &mut riffdb_storage_api::OfflineMaintenanceReceiptV2,
+             phase: riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1| {
+                retirement
+                    .advance(
+                        riffdb_storage_api::OfflineMaintenanceReceiptTransitionV1::phase(phase),
+                    )
+                    .expect("advance the retirement");
+            };
+        advance(
+            &mut retirement,
+            riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::Draining,
+        );
+        advance(
+            &mut retirement,
+            riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::Offline,
+        );
+        storage
+            .replace_retire_receipt(&retirement)
+            .expect("persist the offline retirement");
+        if action == "delete" {
+            storage
+                .publish_backup_retirement(operation)
+                .expect("move the backup");
+            advance(
+                &mut retirement,
+                riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::ArtifactPublished,
+            );
+            advance(
+                &mut retirement,
+                riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::Validating,
+            );
+            storage
+                .replace_retire_receipt(&retirement)
+                .expect("persist the validating retirement");
+        }
+        drop(storage);
+
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg("an_interrupted_pre_migration_retirement_resumes_after_a_crash")
+            .arg("--nocapture")
+            .env(RETIRE_CRASH_DATABASE, fixture.database("primary"))
+            .env(RETIRE_CRASH_BACKUPS, fixture.backups("primary"))
+            .env(
+                RETIRE_CRASH_OPERATION,
+                operation
+                    .into_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            )
+            .env(RETIRE_CRASH_ACTION, action)
+            .env(RETIRE_CRASH_FAILPOINT, failpoint)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run the crashing retirement child");
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "{label}: the retirement child did not abort at {failpoint}"
+        );
+
+        // The restarted daemon resumes the retirement through its receipt.
+        let mut restarted = fixture.start("primary", None);
+        let (client, resumed) = offline_operation_terminal(&fixture, operation, &admin_meta).await;
+        assert_eq!(
+            resumed.phase,
+            v1::OfflineMaintenancePhase::Succeeded as i32,
+            "{label}: the interrupted retirement did not complete: {resumed:?}"
+        );
+        assert!(
+            !published.exists(),
+            "{label}: the resumed retirement left the backup published"
+        );
+        drop(client);
+        fixture.stop(&mut restarted);
+        let mut again = fixture.start("primary", None);
+        fixture.stop(&mut again);
+    }
+}
+
+/// The crashing child of
+/// `an_interrupted_pre_migration_retirement_resumes_after_a_crash`: runs one
+/// retirement storage step with an abort armed at its boundary.
+fn retire_crash_child(database: &str) -> ! {
+    use riffdb_storage_redb::{RedbMaintenanceFailpoint as F, RedbMaintenanceTestController};
+    let variable = |key: &str| std::env::var(key).expect("retirement child environment");
+    let failpoint = match variable(RETIRE_CRASH_FAILPOINT).as_str() {
+        "before-publication" => F::BeforeRetirementPublication,
+        "after-publication" => F::AfterRetirementPublication,
+        "after-manifest-delete" => F::AfterRetirementManifestDelete,
+        _ => panic!("unknown retirement failpoint"),
+    };
+    let hex = variable(RETIRE_CRASH_OPERATION);
+    let mut bytes = [0_u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).expect("operation hex");
+    }
+    let operation = riffdb_types::OfflineMaintenanceOperationId::from_bytes(bytes)
+        .expect("retirement operation");
+    let (mut storage, _) = RedbMaintenanceStorage::open_with_test_controller(
+        database,
+        variable(RETIRE_CRASH_BACKUPS),
+        RedbMaintenanceTestController::abort_at(failpoint),
+    )
+    .expect("the child opens the interrupted retirement");
+    let result = match variable(RETIRE_CRASH_ACTION).as_str() {
+        "publish" => storage.publish_backup_retirement(operation),
+        "delete" => storage.delete_published_backup_retirement(operation),
+        _ => panic!("unknown retirement action"),
+    };
+    panic!("the armed retirement child did not abort: {result:?}");
+}
+
+/// Runs a Gate A online contract migration on a fresh primary to `Succeeded`
+/// and returns the serving primary, its client, the operator metadata and
+/// the `pre-migration-<id>` backup the migration kept.
+async fn succeeded_pre_migration_backup(
+    fixture: &ClusterFixture,
+) -> (
+    ChildProcessController,
+    RiffDbClient,
+    CallMetadata,
+    BackupNameV1,
+) {
     let mut init_proc = fixture.start("primary", None);
     fixture.stop(&mut init_proc);
 
     let (_, admin_meta) = fixture.seed_primary_bootstrap();
-    let mut primary = fixture.start("primary", None);
+    let primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
 
     deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
@@ -2072,52 +2314,7 @@ async fn a_retired_pre_migration_backup_is_refused_as_retired() {
         published.is_dir(),
         "the succeeded migration did not keep its backup"
     );
-
-    let retire = RetireOfflineBackup::new(
-        generate_offline_maintenance_operation_id().expect("operation id"),
-        name.clone(),
-    );
-    client
-        .retire_offline_backup_with_retry(&retire, one_attempt(), &admin_meta)
-        .await
-        .expect("RetireOfflineBackup of a succeeded migration's pre-migration backup");
-    // Retirement is offline: the listener closes and reopens around it.
-    drop(client);
-    let (mut client, retired) =
-        offline_operation_terminal(&fixture, retire.operation_id(), &admin_meta).await;
-    assert_eq!(
-        retired.phase,
-        v1::OfflineMaintenancePhase::Succeeded as i32,
-        "the pre-migration backup was not retired: {retired:?}"
-    );
-    assert!(!published.exists(), "a retired backup is still published");
-
-    let restore = RestoreOfflineBackup::new(
-        generate_offline_maintenance_operation_id().expect("operation id"),
-        name.clone(),
-        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
-    );
-    let answer = client
-        .restore_offline_backup_with_retry(&restore, one_attempt(), &admin_meta)
-        .await
-        .map(drop);
-    expect_retired_at_backup_name("RestoreOfflineBackup", answer);
-    expect_no_offline_receipt(&mut client, restore.operation_id(), &admin_meta).await;
-    let again = RetireOfflineBackup::new(
-        generate_offline_maintenance_operation_id().expect("operation id"),
-        name,
-    );
-    let answer = client
-        .retire_offline_backup_with_retry(&again, one_attempt(), &admin_meta)
-        .await
-        .map(drop);
-    expect_retired_at_backup_name("RetireOfflineBackup", answer);
-    expect_no_offline_receipt(&mut client, again.operation_id(), &admin_meta).await;
-    drop(client);
-    fixture.stop(&mut primary);
-
-    let mut restarted = fixture.start("primary", None);
-    fixture.stop(&mut restarted);
+    (primary, client, admin_meta, name)
 }
 
 fn one_attempt() -> AttemptBudget {
