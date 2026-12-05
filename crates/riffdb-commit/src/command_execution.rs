@@ -6875,7 +6875,13 @@ fn command_index_failure(
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> CommandDriverContinuation {
     // A visible count plus a cascade's reserve past an index bound answers
-    // `ResourceLimit` and writes nothing (ADR-0424 Amendment 6).
+    // `ResourceLimit` and writes nothing (ADR-0424 Amendment 6). Unlike the
+    // runtime's bounds, which fail during evaluation and persist a replayable
+    // execution failure, index derivation runs in staging after evaluation,
+    // where no failure record is written, as for an own write set over the
+    // staged cap (ADR-0039 Amendment 1). The answer is not stored, so a retry
+    // under the same key derives it again; it depends only on visible inputs
+    // and declared maxima, so every retry gets the same answer.
     if error.is_resource_limit() {
         return own_write_set_exceeds_cap();
     }

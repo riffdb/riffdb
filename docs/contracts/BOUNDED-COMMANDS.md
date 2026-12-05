@@ -228,8 +228,9 @@ the whole command with a typed validation error without stopping the commit coor
 whose materialized read state or scan page exceeds the fixed storage size limits fail with
 `ExecutionFailureCode::ResourceLimit` rather than stopping the coordinator. A cascade delete
 counts each cascade relationship at its declared maximum plus one children against the command's
-read-target, read-dependency, entity-mutation, index-delta and index-work limits, whether or not
-the parent has children, so a delete with many other reads or writes can answer `ResourceLimit`
+read-target, read-dependency, entity-mutation, index-delta, index-work and index validation-position
+limits, and against its affected index-epoch targets and their state bytes, whether or not the
+parent has children, so a delete with many other reads or writes can answer `ResourceLimit`
 with no children at all. A command whose own
 write set exceeds the 16 MiB staged-write cap fails with the non-retryable `ResourceLimit` error
 and writes nothing, since no retry can fit. The cap applies to a conservative encoded bound computed
