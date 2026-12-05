@@ -571,6 +571,11 @@ unwrap, integer overflow or sign error, inexact decimal rescale, bound
 violation, invalid list element, or noncanonical UUID string. It never rounds,
 truncates, clamps, substitutes a fallback, or skips a row.
 
+`require` and `set` expressions follow the contract expression depth rule: a
+leaf is one level, each operator adds one, parentheses add none, and the limit
+is 32, so at most 31 comparisons can be joined with `&&`. A deeper expression is
+refused with `RDB-S006` at the migration file's line and column.
+
 Enum changes require one exhaustive mapping entry for every predecessor
 variant. Mapping targets must exist in the successor enum:
 

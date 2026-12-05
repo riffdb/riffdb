@@ -441,3 +441,125 @@ fn predicate_at_the_expression_depth_bound_compiles_on_a_worker_stack() {
         .join()
         .expect("compiler thread does not panic");
 }
+
+fn riffdb(root: &std::path::Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_riffdb"))
+        .env_clear()
+        .env("RIFFDB_CREDENTIAL_FILE", root.join("credential"))
+        .env("RIFFDB_FORCE_STANDALONE_DEV", "1")
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .args(arguments)
+        .output()
+        .expect("run riffdb")
+}
+
+/// Checks a `migration-demo` workspace whose v1-to-v2 migration has a
+/// `require` clause of `terms` copies of `term` joined by `joiner`.
+fn check_migration_require(
+    terms: usize,
+    term: &str,
+    joiner: &str,
+) -> (std::process::Output, String) {
+    use std::fs;
+
+    let root = tempfile::TempDir::new().expect("temporary directory");
+    let created = riffdb(
+        root.path(),
+        &["new", "migration-demo", "--directory", "app"],
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let app = root.path().join("app");
+    fs::remove_file(app.join("riffdb.application.lock.json")).expect("remove lock");
+    let contract = app.join("riffdb/contract.riff");
+    let genesis_source = fs::read_to_string(&contract).expect("genesis contract");
+    let genesis = compile_contract_source(&genesis_source).expect("genesis compiles");
+    fs::create_dir_all(app.join("retained")).expect("retained directory");
+    fs::write(app.join("retained/v1.bundle"), genesis.canonical_bytes()).expect("bundle");
+    let predicate = vec![term; terms].join(joiner);
+    let migration = format!(
+        "migration {} from 1 to 2 {{\n  transform Item {{\n    require {predicate}\n  }}\n}}\n",
+        genesis.lineage(),
+    );
+    assert!(migration.len() < riffdb_contract_syntax::limits::MAX_MIGRATION_SOURCE_BYTES);
+    fs::write(app.join("riffdb/deep.riffm"), &migration).expect("migration");
+    fs::write(
+        &contract,
+        genesis_source.replacen("version 1", "version 2", 1),
+    )
+    .expect("v2 contract");
+    let manifest = app.join("riffdb.application.json");
+    let mut source: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("manifest JSON");
+    source["contract"]["version"] = serde_json::json!(2);
+    source["migrations"] = serde_json::json!([
+        { "source": "riffdb/deep.riffm", "parent_bundle": "retained/v1.bundle" }
+    ]);
+    fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&source).expect("manifest bytes"),
+    )
+    .expect("write manifest");
+    let output = riffdb(
+        &app,
+        &[
+            "--output",
+            "json-v2",
+            "application",
+            "check",
+            "--source-only",
+        ],
+    );
+    (output, migration)
+}
+
+/// A migration `require` clause is parsed by its own precedence-climbing
+/// parser, which bounded neither chain length nor tree depth. An 8,000-term
+/// `&&` chain, inside the 1 MiB migration source and 131,072-token bounds,
+/// became an 8,000-level tree that aborted `riffdb application check` with a
+/// stack overflow. It is refused with the contract nesting diagnostic
+/// `RDB-S006` at the expression that crossed 32 levels, located in the
+/// migration file.
+// req: CMP-012, CMP-010
+#[test]
+fn long_migration_require_chain_is_refused_not_a_stack_overflow() {
+    let (output, migration) = check_migration_require(8_000, "old.title == \"a\"", " && ");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "status={:?}\nstderr={stderr}",
+        output.status
+    );
+    let diagnostics: serde_json::Value =
+        serde_json::from_slice(&output.stderr).unwrap_or_else(|_| panic!("JSON: {stderr}"));
+    let entry = &diagnostics["diagnostics"][0];
+    assert_eq!(entry["code"], "RDB-S006", "{entry}");
+    assert_eq!(entry["path"], "riffdb/deep.riffm", "{entry}");
+    // A comparison is two levels and each `&&` adds one, so 31 terms are
+    // exactly 32 levels; the `&&` joining the 32nd term crosses the bound and
+    // the diagnostic spans the expression it would have built.
+    let start = migration.find("old.title").expect("first term");
+    let term = "old.title == \"a\"".len();
+    let end = start + 32 * term + 31 * " && ".len();
+    assert_eq!(
+        entry["span"],
+        serde_json::json!({ "start": start, "end": end }),
+        "{entry}"
+    );
+}
+
+/// The migration bound is the contract one: 31 conjoined comparisons, exactly
+/// 32 levels, parse, so the check proceeds past the parser.
+// req: CMP-010
+#[test]
+fn migration_require_at_the_nesting_bound_parses() {
+    let (output, _) = check_migration_require(31, "old.title == \"a\"", " && ");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("RDB-S006"), "stderr={stderr}");
+    assert!(!stderr.contains("\"stage\":\"syntax\""), "stderr={stderr}");
+}

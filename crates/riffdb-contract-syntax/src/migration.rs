@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use crate::ast::{BinaryOperator, Expression, Literal, Path, Span, Spanned, UnaryOperator};
 use crate::diagnostic::{SyntaxDiagnostic, SyntaxDiagnosticCode, SyntaxDiagnostics};
 use crate::lexer::{SpannedToken, Token, lex};
-use crate::limits::{MAX_DECLARATION_ITEMS, MAX_LIST_ITEMS, MAX_MIGRATION_SOURCE_BYTES};
+use crate::limits::{
+    MAX_DECLARATION_ITEMS, MAX_LIST_ITEMS, MAX_MIGRATION_SOURCE_BYTES, MAX_NESTING_DEPTH,
+};
 
 /// One parsed migration source document.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -553,9 +555,27 @@ impl Parser {
     }
 }
 
+/// Precedence-climbing parser for one migration expression.
+///
+/// Depth counts levels exactly as the contract parser and checked expression
+/// IR do: a leaf is one level, each unary or binary operator adds one, and
+/// parentheses add none (the lexer bounds their nesting separately). An
+/// expression deeper than `MAX_NESTING_DEPTH` is refused with `RDB-S006` at
+/// the operator that crossed the bound, so a long `&&` chain never becomes a
+/// tree that later recursion over it could overflow.
 struct ExpressionParser<'a> {
     tokens: &'a [SpannedToken],
     cursor: usize,
+}
+
+/// A parsed expression and its depth under the contract rule.
+type Parsed = (Spanned<Expression>, usize);
+
+fn bounded(expression: Spanned<Expression>, depth: usize) -> Result<Parsed, SyntaxDiagnostics> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(failure(SyntaxDiagnosticCode::NestingLimit, expression.span));
+    }
+    Ok((expression, depth))
 }
 
 impl<'a> ExpressionParser<'a> {
@@ -564,7 +584,7 @@ impl<'a> ExpressionParser<'a> {
     }
 
     fn parse(mut self) -> Result<Spanned<Expression>, SyntaxDiagnostics> {
-        let expression = self.precedence(0)?;
+        let (expression, _) = self.precedence(0)?;
         if self.cursor != self.tokens.len() {
             return Err(failure(
                 SyntaxDiagnosticCode::UnexpectedToken,
@@ -574,29 +594,32 @@ impl<'a> ExpressionParser<'a> {
         Ok(expression)
     }
 
-    fn precedence(&mut self, minimum: u8) -> Result<Spanned<Expression>, SyntaxDiagnostics> {
-        let mut left = self.prefix()?;
+    fn precedence(&mut self, minimum: u8) -> Result<Parsed, SyntaxDiagnostics> {
+        let (mut left, mut depth) = self.prefix()?;
         while let Some((operator, precedence)) = self.binary() {
             if precedence < minimum {
                 break;
             }
             let operator_span = self.tokens[self.cursor].span;
             self.cursor += 1;
-            let right = self.precedence(precedence.saturating_add(1))?;
+            let (right, right_depth) = self.precedence(precedence.saturating_add(1))?;
             let span = left.span.cover(right.span);
-            left = Spanned::new(
-                Expression::Binary {
-                    left: Box::new(left),
-                    operator: Spanned::new(operator, operator_span),
-                    right: Box::new(right),
-                },
-                span,
-            );
+            (left, depth) = bounded(
+                Spanned::new(
+                    Expression::Binary {
+                        left: Box::new(left),
+                        operator: Spanned::new(operator, operator_span),
+                        right: Box::new(right),
+                    },
+                    span,
+                ),
+                depth.max(right_depth).saturating_add(1),
+            )?;
         }
-        Ok(left)
+        Ok((left, depth))
     }
 
-    fn prefix(&mut self) -> Result<Spanned<Expression>, SyntaxDiagnostics> {
+    fn prefix(&mut self) -> Result<Parsed, SyntaxDiagnostics> {
         let token = self
             .tokens
             .get(self.cursor)
@@ -610,19 +633,22 @@ impl<'a> ExpressionParser<'a> {
                 } else {
                     UnaryOperator::Negate
                 };
-                let operand = self.prefix()?;
+                let (operand, operand_depth) = self.prefix()?;
                 let span = token.span.cover(operand.span);
-                Ok(Spanned::new(
-                    Expression::Unary {
-                        operator: Spanned::new(operator, token.span),
-                        operand: Box::new(operand),
-                    },
-                    span,
-                ))
+                bounded(
+                    Spanned::new(
+                        Expression::Unary {
+                            operator: Spanned::new(operator, token.span),
+                            operand: Box::new(operand),
+                        },
+                        span,
+                    ),
+                    operand_depth.saturating_add(1),
+                )
             }
             Token::LeftParen => {
                 self.cursor += 1;
-                let expression = self.precedence(0)?;
+                let (expression, depth) = self.precedence(0)?;
                 let close = self
                     .tokens
                     .get(self.cursor)
@@ -632,12 +658,12 @@ impl<'a> ExpressionParser<'a> {
                 }
                 self.cursor += 1;
                 let span = token.span.cover(close.span);
-                Ok(Spanned::new(
-                    Expression::Parenthesized(Box::new(expression)),
-                    span,
+                Ok((
+                    Spanned::new(Expression::Parenthesized(Box::new(expression)), span),
+                    depth,
                 ))
             }
-            _ if token_identifier(&token.value).is_some() => self.path(),
+            _ if token_identifier(&token.value).is_some() => Ok((self.path()?, 1)),
             Token::True
             | Token::False
             | Token::Null
@@ -654,9 +680,12 @@ impl<'a> ExpressionParser<'a> {
                     Token::StringLiteral(value) => Literal::String(value),
                     _ => unreachable!("literal alternatives are exhaustive"),
                 };
-                Ok(Spanned::new(
-                    Expression::Literal(Spanned::new(literal, token.span)),
-                    token.span,
+                Ok((
+                    Spanned::new(
+                        Expression::Literal(Spanned::new(literal, token.span)),
+                        token.span,
+                    ),
+                    1,
                 ))
             }
             _ => Err(failure(SyntaxDiagnosticCode::UnexpectedToken, token.span)),
