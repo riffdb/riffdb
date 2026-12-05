@@ -28,6 +28,11 @@ fn transactions(log: &std::path::Path) -> Vec<u64> {
         .collect()
 }
 
+/// A follower makes a held backlog of 64 writes durable in at most three
+/// transactions once the backlog has been delivered. A batch takes only the
+/// frames the transport has already delivered and never waits for one
+/// (ADR-0415 decision 1), so the test releases the hold only after the
+/// follower has received every write.
 // req: REP-002, REP-004
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follower_makes_a_held_backlog_durable_in_at_most_three_transactions() {
