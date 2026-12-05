@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# req: TEST-003
+# Builds the binaries of other packages that a test target runs as child
+# processes, the `riffdb` CLI and the `riffdb-mcp` stdio bridge, and exports
+# their paths as RIFFDB_TEST_RIFFDB_BIN and RIFFDB_TEST_RIFFDB_MCP_BIN.
+#
+# Cargo gives a test only its own package's binaries (CARGO_BIN_EXE_*). A
+# test that finds no sibling binary builds one itself, which inside nextest's
+# per-test limit is a cold compile on a loaded runner. As a nextest setup
+# script this build runs once, before the tests and outside their limits.
+#
+# With NEXTEST_ENV set, the lines are appended to that file instead of
+# printed.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+lines=()
+while IFS= read -r line; do
+  lines+=("$line")
+done < <(
+  "${CARGO:-cargo}" build --locked --quiet --message-format=json \
+    -p riffdb-cli --bin riffdb -p riffdb-mcp-stdio --bin riffdb-mcp |
+    python3 -I -c '
+import json, sys
+names = {"riffdb": "RIFFDB_TEST_RIFFDB_BIN", "riffdb-mcp": "RIFFDB_TEST_RIFFDB_MCP_BIN"}
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("reason") != "compiler-artifact" or not message.get("executable"):
+        continue
+    name = message["target"]["name"]
+    if name in names:
+        print(names.pop(name) + "=" + message["executable"])
+if names:
+    sys.exit("nextest-sibling-binaries: not built: " + ", ".join(sorted(names)))
+'
+)
+
+if [[ ${#lines[@]} -ne 2 ]]; then
+  printf '%s\n' 'nextest-sibling-binaries: expected two binaries' >&2
+  exit 1
+fi
+if [[ -n "${NEXTEST_ENV:-}" ]]; then
+  printf '%s\n' "${lines[@]}" >>"$NEXTEST_ENV"
+else
+  printf '%s\n' "${lines[@]}"
+fi

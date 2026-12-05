@@ -869,9 +869,14 @@ async fn client_acknowledges_a_pulled_batch_in_one_call() -> TestResult<()> {
     Ok(())
 }
 
-/// The `riffdb` binary from this build, beside `riffdbd`, or built into an
-/// isolated target directory when this run did not build it.
+/// The `riffdb` binary the nextest setup built, else the one from this build
+/// beside `riffdbd`, else one built into an isolated target directory (a
+/// plain `cargo test` run that did not build it).
 fn riffdb_cli(scratch: &Path) -> TestResult<PathBuf> {
+    // Built before the run by scripts/nextest-sibling-binaries.
+    if let Some(built) = std::env::var_os("RIFFDB_TEST_RIFFDB_BIN") {
+        return Ok(PathBuf::from(built));
+    }
     let riffdbd = PathBuf::from(env!("CARGO_BIN_EXE_riffdbd"));
     let sibling = riffdbd
         .parent()
@@ -1664,9 +1669,14 @@ fn mcp_refused(response: &serde_json::Value) -> bool {
     response.get("error").is_some() || response["result"]["isError"] == serde_json::json!(true)
 }
 
-/// The `riffdb-mcp` stdio bridge from this build, beside `riffdbd`, or built
-/// into an isolated target directory when this run did not build it.
+/// The `riffdb-mcp` stdio bridge the nextest setup built, else the one from
+/// this build beside `riffdbd`, else one built into an isolated target
+/// directory (a plain `cargo test` run that did not build it).
 fn riffdb_mcp(scratch: &Path) -> TestResult<PathBuf> {
+    // Built before the run by scripts/nextest-sibling-binaries.
+    if let Some(built) = std::env::var_os("RIFFDB_TEST_RIFFDB_MCP_BIN") {
+        return Ok(PathBuf::from(built));
+    }
     let riffdbd = PathBuf::from(env!("CARGO_BIN_EXE_riffdbd"));
     let sibling = riffdbd
         .parent()
