@@ -1769,17 +1769,20 @@ fn replace_replication(fixture: &Fixture, name: &str, section: &str) {
     }
 }
 
-/// Reads `process`'s lines until its failure line, which it returns,
-/// failing if it becomes ready first or at `deadline`.
-fn expect_refused_start(process: &ChildProcessController, deadline: Instant) -> String {
-    loop {
+/// Reads `process`'s lines until its failure line, which it returns once the
+/// refused daemon has exited unsuccessfully of its own accord, failing if it
+/// becomes ready first or at `deadline`. A refused daemon holds its data
+/// directory until it exits, so the next daemon started on that directory
+/// must not race its shutdown.
+fn expect_refused_start(mut process: ChildProcessController, deadline: Instant) -> String {
+    let line = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
             !remaining.is_zero(),
             "the daemon neither started nor failed"
         );
         match process.wait_for_readiness("riffdb", remaining) {
-            Ok(line) if line.starts_with("riffdbd-test-failure-v1") => return line,
+            Ok(line) if line.starts_with("riffdbd-test-failure-v1") => break line,
             Ok(line) => assert!(
                 !line.starts_with("riffdbd-ready-v1"),
                 "the daemon started: {line}"
@@ -1787,7 +1790,16 @@ fn expect_refused_start(process: &ChildProcessController, deadline: Instant) -> 
             Err(ChildProcessError::UnexpectedReadiness) => {}
             Err(error) => panic!("waiting for the refusal: {error:?}"),
         }
-    }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let exit = process
+        .wait_for_exit(remaining)
+        .unwrap_or_else(|error| panic!("the refused daemon did not exit: {error:?}"));
+    assert!(
+        !exit.status.success(),
+        "a refused daemon exited successfully"
+    );
+    line
 }
 
 /// ADR-0387 decision 11: a control plane governs exactly the one database it
@@ -1836,17 +1848,10 @@ async fn a_control_plane_governs_only_its_database_and_a_member_never_starts_wit
     };
 
     // A plane naming another database: refused, and nothing created.
-    let mut refused = seed(&[("RIFFDB_TEST_CONTROL_DATABASE", "other")]);
+    let refused = seed(&[("RIFFDB_TEST_CONTROL_DATABASE", "other")]);
     assert_eq!(
-        expect_refused_start(&refused, deadline),
+        expect_refused_start(refused, deadline),
         "riffdbd-test-failure-v1\tkind=config reason=control_plane_database"
-    );
-    assert!(
-        !refused
-            .wait_for_exit(GROUP_TIMEOUT)
-            .unwrap()
-            .status
-            .success()
     );
     assert!(
         !control.exists(),
@@ -1870,17 +1875,10 @@ async fn a_control_plane_governs_only_its_database_and_a_member_never_starts_wit
         .unwrap()
         .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
         .unwrap();
-    let mut unplanned = ChildProcessController::spawn(&plain).unwrap();
+    let unplanned = ChildProcessController::spawn(&plain).unwrap();
     assert_eq!(
-        expect_refused_start(&unplanned, deadline),
+        expect_refused_start(unplanned, deadline),
         "riffdbd-test-failure-v1\tkind=config reason=control_store_without_control_plane"
-    );
-    assert!(
-        !unplanned
-            .wait_for_exit(GROUP_TIMEOUT)
-            .unwrap()
-            .status
-            .success()
     );
     assert!(control.exists(), "the refusal changed nothing");
 }
@@ -1946,16 +1944,8 @@ async fn a_configured_acknowledgement_disagreeing_with_the_replicated_policy_ref
         ),
     ] {
         replace_replication(&fixture, "primary", section);
-        let mut refused = seed(policy);
-        assert_eq!(expect_refused_start(&refused, deadline), refusal, "{case}");
-        assert!(
-            !refused
-                .wait_for_exit(GROUP_TIMEOUT)
-                .unwrap()
-                .status
-                .success(),
-            "{case}"
-        );
+        let refused = seed(policy);
+        assert_eq!(expect_refused_start(refused, deadline), refusal, "{case}");
         assert!(!control.exists(), "{case} created the control store");
     }
 
@@ -1978,13 +1968,6 @@ async fn a_configured_acknowledgement_disagreeing_with_the_replicated_policy_ref
     // The store has applied quorum:2 by now; a configuration that disagrees
     // with it is refused whatever the seed setting says.
     replace_replication(&fixture, "primary", "commit_acknowledgement = \"local\"\n");
-    let mut restarted = seed("local");
-    assert_eq!(expect_refused_start(&restarted, deadline), refusal);
-    assert!(
-        !restarted
-            .wait_for_exit(GROUP_TIMEOUT)
-            .unwrap()
-            .status
-            .success()
-    );
+    let restarted = seed("local");
+    assert_eq!(expect_refused_start(restarted, deadline), refusal);
 }

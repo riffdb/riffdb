@@ -918,7 +918,9 @@ async fn a_member_answered_foreign_lineage_neither_crosses_nor_rebuilds() {
             break;
         }
     }
-    let refused = voters.records(3, "RDB-LOG-0309");
+    // The report is emitted before the follower ends; the log file's writer
+    // thread may land it a moment later.
+    let refused = voters.await_records(3, "RDB-LOG-0309", deadline);
     assert_eq!(refused.len(), 1, "one report, at once: {refused:?}");
     assert_eq!(refused[0]["attributes"]["reason"], "foreign_lineage");
     assert_eq!(refused[0]["attributes"]["retry"], false);

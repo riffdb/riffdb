@@ -641,7 +641,7 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
     let refused = |name: &str, mode: Option<&str>, reason: &str| {
         let process = fixture.spawn(name, mode);
         assert_eq!(
-            expect_refused_start(&process, deadline),
+            expect_refused_start(process, deadline),
             format!("riffdbd-test-failure-v1\tkind=config reason={reason}")
         );
     };
@@ -775,7 +775,7 @@ async fn a_joiner_bootstraps_from_a_primary_awaiting_its_first_deployment() {
     let refused = |reason: &str| {
         let process = fixture.spawn("follower", Some("follower"));
         assert_eq!(
-            expect_refused_start(&process, deadline),
+            expect_refused_start(process, deadline),
             format!("riffdbd-test-failure-v1\tkind=config reason={reason}")
         );
     };
@@ -918,7 +918,7 @@ async fn a_joiner_refuses_a_stale_join_file_and_rejoins_from_a_regenerated_one()
         &format!("join_file = {older:?}\n"),
     );
     let refused = fixture.spawn("follower", Some("follower"));
-    assert_eq!(expect_refused_start(&refused, deadline), stale);
+    assert_eq!(expect_refused_start(refused, deadline), stale);
     assert!(
         join_marker(&fixture, "follower").exists(),
         "steps (c) and (d) ran before the refusal"
@@ -977,7 +977,7 @@ async fn a_joiner_refuses_a_stale_join_file_and_rejoins_from_a_regenerated_one()
     );
     let refused = fixture.spawn("peer", Some("follower"));
     assert_eq!(
-        expect_refused_start(&refused, (Instant::now() + GROUP_TIMEOUT).min(deadline)),
+        expect_refused_start(refused, (Instant::now() + GROUP_TIMEOUT).min(deadline)),
         stale
     );
     assert!(

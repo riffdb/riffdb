@@ -33,6 +33,9 @@ pub(super) fn hold(id: u64) -> [u8; 16] {
 }
 /// Each node's fixture name, by node id.
 const NAMES: [&str; 4] = ["primary", "follower", "peer", "learner"];
+/// How long a node's log writer may trail the event it reports, on a loaded
+/// host.
+const RECORD_LAG_BOUND: Duration = Duration::from_secs(10);
 
 pub(super) fn name(id: u64) -> &'static str {
     NAMES[usize::try_from(id - 1).unwrap()]
@@ -319,6 +322,33 @@ impl Voters {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|record| record["event_code"] == code)
         .collect()
+    }
+
+    /// Node `id`'s `code` records once at least one is written. A record is
+    /// emitted before the event a test observes on the node's stdout, but the
+    /// log file's writer thread lands it asynchronously, so a single read
+    /// right after that event can miss it. Fails if none is written within
+    /// [`RECORD_LAG_BOUND`] or by `deadline`.
+    pub(super) fn await_records(
+        &self,
+        id: u64,
+        code: &str,
+        deadline: Instant,
+    ) -> Vec<serde_json::Value> {
+        let started = Instant::now();
+        let bound = (started + RECORD_LAG_BOUND).min(deadline);
+        loop {
+            let records = self.records(id, code);
+            if !records.is_empty() {
+                return records;
+            }
+            assert!(
+                Instant::now() < bound,
+                "node {id} wrote no {code} record within {:?}",
+                started.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The file that holds a pending attachment's open while it exists.
