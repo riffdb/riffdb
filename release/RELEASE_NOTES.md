@@ -197,6 +197,18 @@ are not part of the `v0.2.5` artifacts.
     added. See "What a command may observe" in
     `docs/security/ROW-POLICIES.md`.
 
+- **Fix: a relationship row policy finds its rows when the aggregate root key
+  is wider than `partition_by` (`WP-1022`).** A policy rule such as
+  `exists DocumentGrant.by_document_subject(organization_id, document_id,
+  principal.id)` probed the wrong partition when the aggregate root was keyed
+  by more fields than it is partitioned by (for example key
+  `(organization_id, document_id)`, `partition_by organization_id`). The
+  probe failed, so the rule denied a principal that held the grant row, on
+  command, query and event paths alike. The probe now reads the partition
+  the related rows are stored under. Policies whose root key equals the
+  partition key were not affected. No contract, request or stored format
+  changes.
+
 - **Breaking: an event-stream acknowledgement carries a batch of leases
   (`ADR-0421`, `WP-1017`).** A consumer acknowledges a whole pull in one
   request: 1 to 64 leases of one consumer, in strictly ascending `EventId`
