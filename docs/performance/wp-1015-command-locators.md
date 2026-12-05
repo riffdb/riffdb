@@ -547,6 +547,13 @@ a device-counter pass ran first.
 throughput misses its gate by 0.05 points.** The third run missed the same
 criterion. WP-1015 stays `awaiting_performance_gate`.
 
+The third and fourth runs started shortly after the host booted, with the
+host's background jobs still enabled: filesystem trim, scrub, log rotation,
+package and snap refresh timers. A snap refresh ran at boot on the day of both
+runs. Each pair interleaved main and wp1015, so such noise reached both sides,
+but it may have widened main's spread or shifted single runs. Later runs check
+first that the host is quiet.
+
 ### Gated results
 
 | Criterion | main median [min to max] | wp1015 median [min to max] | main spread | Delta | Result |
