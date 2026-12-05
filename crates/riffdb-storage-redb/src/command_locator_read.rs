@@ -378,6 +378,16 @@ pub(crate) fn segment_from_row<V: LocatorView>(
     bytes: Vec<u8>,
 ) -> Result<Option<Arc<StoredCommandSegmentV1>>, StorageError> {
     let first = crate::keys::decode_application_sequence_key(key).map_err(|_| corrupt())?;
+    // Row bytes equal to a cached segment's exact stored bytes are that
+    // segment: the equality proves it, so the row's shape needs no scan (the
+    // writer's tail lookup of the segment it just seeded).
+    if let Some(scope) = scope
+        && let Some(cached) = payload_cache().candidate(scope, first)
+        && let CachedBody::Segment(segment) = &cached.body
+        && cached.stored[..] == bytes[..]
+    {
+        return Ok(Some(Arc::clone(segment)));
+    }
     if !is_segment_row(&bytes)? {
         return Ok(None);
     }
