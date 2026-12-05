@@ -757,18 +757,6 @@ fn finish_checked_group_commit(
     }
 }
 
-impl<S> CheckedStagedCommand<S>
-where
-    S: NonEmptyCommandBatch + riffdb_storage_api::TransactionLocalCommandBatch,
-{
-    pub(super) fn read_transaction_local_snapshot(
-        &self,
-        request: riffdb_storage_api::SnapshotRequest,
-    ) -> Result<riffdb_storage_api::ReadSnapshot, StorageError> {
-        self.staged.read_transaction_local_snapshot(request)
-    }
-}
-
 impl<S> riffdb_storage_api::TransactionLocalCommandBatch for CheckedStagedCommand<S>
 where
     S: NonEmptyCommandBatch + riffdb_storage_api::TransactionLocalCommandBatch,
@@ -780,11 +768,13 @@ where
         self.staged.read_transaction_local_snapshot(request)
     }
 
-    fn read_transaction_local_policy(
+    fn read_transaction_local_decided_snapshot(
         &self,
-        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
-    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
-        self.staged.read_transaction_local_policy(request)
+        request: riffdb_storage_api::SnapshotRequest,
+        decider: &mut dyn riffdb_storage_api::SnapshotObservationDecider,
+    ) -> Result<riffdb_storage_api::ReadSnapshot, StorageError> {
+        self.staged
+            .read_transaction_local_decided_snapshot(request, decider)
     }
 }
 

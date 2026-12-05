@@ -881,6 +881,27 @@ impl SnapshotReader for SequenceSnapshotReader {
         assert_eq!(request, expected);
         Ok(snapshot)
     }
+
+    fn read_decided_snapshot_group(
+        &self,
+        requests: Vec<(
+            SnapshotRequest,
+            Option<&mut dyn riffdb_storage_api::SnapshotObservationDecider>,
+        )>,
+    ) -> Result<Vec<ReadSnapshot>, StorageError> {
+        requests
+            .into_iter()
+            .map(|(request, decider)| {
+                let snapshot = self.read_snapshot(request.clone())?;
+                if let Some(decider) = decider {
+                    crate::command_observation_policy::decide_scripted_snapshot(
+                        &request, &snapshot, decider,
+                    )?;
+                }
+                Ok(snapshot)
+            })
+            .collect()
+    }
 }
 
 #[test]

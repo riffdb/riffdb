@@ -258,10 +258,9 @@ where
     } else {
         snapshots
             .read_snapshot(snapshot_request.clone())
-            .map(|snapshot| (snapshot, Vec::new()))
             .map_err(ProtectedReadError::Storage)
     };
-    let (raw_snapshot, hidden) = match read {
+    let raw_snapshot = match read {
         Ok(read) => read,
         Err(ProtectedReadError::Storage(error))
             if error.kind() == StorageErrorKind::LimitExceeded =>
@@ -293,7 +292,7 @@ where
         input_facts.partition_key().clone(),
     );
     let materialized = resolved_plan
-        .materialize_command_snapshot_hiding(raw_snapshot, &hidden)
+        .materialize_command_snapshot(raw_snapshot)
         .map_err(|error| match error.kind() {
             CommandSnapshotMaterializationErrorKind::ContractMismatch {
                 active_contract_version,
@@ -337,64 +336,28 @@ enum ProtectedReadError {
     Integrity,
 }
 
-/// Builds the observation-authority evidence request inside the snapshot's
-/// read view and keeps the pending decision for after the view closes.
-struct ObservationRequestDerivation<'a> {
-    resolved_plan: &'a ResolvedExecutablePlan,
-    row_policy: Option<&'a riffdb_policy::AuthorizedCommandRowPolicyContextV1>,
-    pending: Option<crate::command_observation_policy::PendingObservationAuthority>,
-}
-
-impl riffdb_storage_api::SnapshotPolicyRequest for ObservationRequestDerivation<'_> {
-    fn policy_request(
-        &mut self,
-        snapshot: &ReadSnapshot,
-    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyRequestV1, StorageError> {
-        let invariant = || StorageError::new(StorageErrorKind::InvariantViolation, None);
-        let observations = self
-            .resolved_plan
-            .command_policy_observations(snapshot)
-            .map_err(|_| invariant())?;
-        let authority = crate::command_observation_policy::PendingObservationAuthority::new(
-            self.resolved_plan,
-            self.row_policy,
-            observations,
-        )
-        .map_err(|_| invariant())?;
-        let request = authority.request().cloned().ok_or_else(invariant)?;
-        self.pending = Some(authority);
-        Ok(request)
-    }
-}
-
-/// Reads the rows, the stored capability record and the policy's
-/// relationship evidence in one read view, and decides observation authority
-/// over that view (ADR-0424 decisions 1, 2 and 5). The one view is the proof.
+/// Reads the rows and decides each protected one, with the stored
+/// capability record and the policy's relationship evidence, in one read view
+/// (ADR-0424 decisions 1, 2 and 5, Amendment 1). The one view is the proof.
 fn read_protected_snapshot<R>(
     snapshots: &R,
     resolved_plan: &ResolvedExecutablePlan,
     row_policy: Option<&riffdb_policy::AuthorizedCommandRowPolicyContextV1>,
     request: SnapshotRequest,
-) -> Result<(ReadSnapshot, Vec<usize>), ProtectedReadError>
+) -> Result<ReadSnapshot, ProtectedReadError>
 where
     R: SnapshotReader + ?Sized,
 {
-    use crate::command_observation_policy::ObservationVerdict;
-    let mut derive = ObservationRequestDerivation {
-        resolved_plan,
-        row_policy,
-        pending: None,
-    };
-    let (snapshot, state) = snapshots
-        .read_snapshot_with_policy(request, &mut derive)
-        .map_err(ProtectedReadError::Storage)?;
-    let authority = derive.pending.ok_or(ProtectedReadError::Integrity)?;
-    match authority
-        .decide(row_policy, Some(&state), true)
-        .map_err(|_| ProtectedReadError::Integrity)?
-    {
+    use crate::command_observation_policy::{ObservationDecider, ObservationVerdict};
+    let mut decider = ObservationDecider::for_read_only(resolved_plan, row_policy);
+    let snapshot = snapshots
+        .read_decided_snapshot_group(vec![(request, Some(&mut decider))])
+        .map_err(ProtectedReadError::Storage)?
+        .pop()
+        .ok_or(ProtectedReadError::Integrity)?;
+    match decider.into_read().verdict {
         ObservationVerdict::Refused => Err(ProtectedReadError::Refused),
-        ObservationVerdict::Proceed(decisions) => Ok((snapshot, decisions.hidden_bindings())),
+        ObservationVerdict::Proceed(_) => Ok(snapshot),
     }
 }
 

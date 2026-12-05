@@ -313,33 +313,11 @@ enum CommandEvaluationTaskInput {
     WriterPrivate(Vec<(AcquiredCommandAttempt, WriterPrivateCapture)>),
 }
 
-/// One writer-private snapshot and the row-policy evidence (ADR-0424) read
-/// in the same private writer transaction, so evaluation masks rows against
-/// evidence from the same state the rows came from.
+/// One writer-private snapshot whose protected rows were decided in the same
+/// private writer transaction that read them (ADR-0424 Amendment 1); the
+/// decisions travel with the attempt.
 struct WriterPrivateCapture {
     snapshot: ReadSnapshot,
-    policy: Option<(
-        riffdb_storage_api::TransactionCurrentPolicyRequestV1,
-        riffdb_storage_api::TransactionCurrentPolicyStateV1,
-    )>,
-}
-
-impl WriterPrivateCapture {
-    fn evidence(
-        policy: &Option<(
-            riffdb_storage_api::TransactionCurrentPolicyRequestV1,
-            riffdb_storage_api::TransactionCurrentPolicyStateV1,
-        )>,
-        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
-    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
-        match policy {
-            Some((captured, state)) if captured == request => Ok(state.clone()),
-            _ => Err(StorageError::new(
-                riffdb_storage_api::StorageErrorKind::InvariantViolation,
-                None,
-            )),
-        }
-    }
 }
 
 enum CommandEvaluationTask {
@@ -428,14 +406,18 @@ impl CommandEvaluationPool {
                                 completion,
                             } => {
                                 let results = match input {
-                                    CommandEvaluationTaskInput::Published(attempts) => {
-                                        let requests = attempts
-                                            .iter()
-                                            .map(|(attempt, _)| {
-                                                attempt.transaction_local_snapshot_request()
-                                            })
-                                            .collect();
-                                        match repository.read_snapshot_group(requests) {
+                                    CommandEvaluationTaskInput::Published(mut attempts) => {
+                                        let group = {
+                                            let mut members = attempts
+                                                .iter_mut()
+                                                .map(|(attempt, _)| attempt)
+                                                .collect::<Vec<_>>();
+                                            AcquiredCommandAttempt::read_published_group(
+                                                &mut members,
+                                                repository.as_ref(),
+                                            )
+                                        };
+                                        match group {
                                             Ok(snapshots) if snapshots.len() == attempts.len() => {
                                                 attempts
                                                     .into_iter()
@@ -467,10 +449,21 @@ impl CommandEvaluationPool {
                                                 // snapshot does not fail healthy peers in the same group.
                                                 attempts
                                                     .into_iter()
-                                                    .map(|(attempt, durable)| {
-                                                        let request = attempt
-                                                            .transaction_local_snapshot_request();
-                                                        match repository.read_snapshot(request) {
+                                                    .map(|(mut attempt, durable)| {
+                                                        let single =
+                                                            AcquiredCommandAttempt::read_published_group(
+                                                                &mut [&mut attempt],
+                                                                repository.as_ref(),
+                                                            )
+                                                            .and_then(|mut snapshots| {
+                                                                snapshots.pop().ok_or_else(|| {
+                                                                    StorageError::new(
+                                                                        riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                                                                        None,
+                                                                    )
+                                                                })
+                                                            });
+                                                        match single {
                                                             Ok(snapshot) => {
                                                                 evaluate_acquired_command_attempt_after_lookup_and_snapshot(
                                                                     attempt,
@@ -504,16 +497,9 @@ impl CommandEvaluationPool {
                                     CommandEvaluationTaskInput::WriterPrivate(attempts) => attempts
                                         .into_iter()
                                         .map(|(attempt, capture)| {
-                                            let WriterPrivateCapture { snapshot, policy } =
-                                                capture;
+                                            let WriterPrivateCapture { snapshot } = capture;
                                             evaluate_transaction_local_acquired_command_attempt(
-                                                attempt,
-                                                snapshot,
-                                                &|request| {
-                                                    WriterPrivateCapture::evidence(
-                                                        &policy, request,
-                                                    )
-                                                },
+                                                attempt, snapshot,
                                             )
                                             .and_then(prepare_evaluated_resolution)
                                         })
@@ -2339,9 +2325,7 @@ where
 {
     let mut captured = Vec::with_capacity(attempts.len());
     while let Some((index, mut attempt)) = attempts.pop_front() {
-        let discovery = match batch
-            .read_transaction_local_snapshot(attempt.transaction_local_snapshot_request())
-        {
+        let discovery = match attempt.read_transaction_local_discovery(batch) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return Err(Box::new(WriterPrivateSnapshotCaptureFailure {
@@ -2356,9 +2340,7 @@ where
                 }));
             }
         };
-        let snapshot = match attempt.complete_transaction_local_snapshot(discovery, |request| {
-            batch.read_transaction_local_snapshot(request)
-        }) {
+        let snapshot = match attempt.complete_transaction_local_snapshot(discovery, batch) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return Err(Box::new(WriterPrivateSnapshotCaptureFailure {
@@ -2373,33 +2355,7 @@ where
                 }));
             }
         };
-        let policy = match attempt
-            .transaction_local_policy_request(&snapshot)
-            .and_then(|request| {
-                request
-                    .map(|request| {
-                        batch
-                            .read_transaction_local_policy(&request)
-                            .map(|state| (request, state))
-                            .map_err(CommandAttemptError::SnapshotRead)
-                    })
-                    .transpose()
-            }) {
-            Ok(policy) => policy,
-            Err(error) => {
-                return Err(Box::new(WriterPrivateSnapshotCaptureFailure {
-                    failed_index: index,
-                    failed: attempt,
-                    error,
-                    fallback: captured
-                        .into_iter()
-                        .map(|(index, attempt, _)| (index, attempt))
-                        .chain(attempts)
-                        .collect(),
-                }));
-            }
-        };
-        captured.push((index, attempt, WriterPrivateCapture { snapshot, policy }));
+        captured.push((index, attempt, WriterPrivateCapture { snapshot }));
     }
     Ok(captured)
 }
@@ -3741,9 +3697,7 @@ where
         } else {
             let (first_index, mut first) = first_slot.take().expect("nonparallel serial group");
             let evaluation_started = Instant::now();
-            let first_snapshot = match empty
-                .read_transaction_local_snapshot(first.transaction_local_snapshot_request())
-            {
+            let first_snapshot = match first.read_transaction_local_discovery(&empty) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     empty.rollback();
@@ -3772,9 +3726,8 @@ where
                 }
             };
             let first_snapshot = match first
-                .complete_transaction_local_snapshot(first_snapshot, |request| {
-                    empty.read_transaction_local_snapshot(request)
-                }) {
+                .complete_transaction_local_snapshot(first_snapshot, &empty)
+            {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     empty.rollback();
@@ -3801,67 +3754,17 @@ where
                     return completed.into();
                 }
             };
-            let first = match evaluate_transaction_local_acquired_command_attempt(
-                first,
-                first_snapshot,
-                &|request| empty.read_transaction_local_policy(request),
-            ) {
-                Ok(CommandAttemptResolution::Evaluated(attempt)) => attempt,
-                Ok(CommandAttemptResolution::ExecutionFault(fault)) => {
-                    empty.rollback();
-                    let mut fallback =
-                        vec![(first_index, fault.recover_pending_after_proven_rollback())];
-                    fallback.extend(acquired.into_iter().map(|(index, attempt)| {
-                        (index, attempt.into_pending_without_evaluation())
-                    }));
-                    return drive_pending_items(
-                        port,
-                        conflicts,
-                        administration_clock,
-                        provenance,
-                        durability,
-                        lifecycle,
-                        telemetry,
-                        fallback,
-                    )
-                    .await
-                    .into();
-                }
-                Ok(
-                    CommandAttemptResolution::OutcomeReplay(_)
-                    | CommandAttemptResolution::ExecutionFailureReplay(_)
-                    | CommandAttemptResolution::InputMismatch,
-                ) => {
-                    empty.rollback();
-                    lifecycle.stop();
-                    return std::iter::once((
-                        first_index,
-                        Err(CommandExecutionError::without_detail(
-                            CommandExecutionErrorKind::InternalDefect,
-                        )),
-                    ))
-                    .chain(acquired.into_iter().map(|(index, attempt)| {
-                        drop(attempt);
-                        (
-                            index,
-                            Err(CommandExecutionError::without_detail(
-                                CommandExecutionErrorKind::CoordinatorStopped,
-                            )),
-                        )
-                    }))
-                    .collect::<Vec<_>>()
-                    .into();
-                }
-                Err(error) => {
-                    empty.rollback();
-                    let mut completed =
-                        vec![(first_index, Err(command_attempt_failure(error, lifecycle)))];
-                    let fallback = acquired
-                        .into_iter()
-                        .map(|(index, attempt)| (index, attempt.into_pending_without_evaluation()))
-                        .collect();
-                    completed.extend(
-                        drive_pending_items(
+            let first =
+                match evaluate_transaction_local_acquired_command_attempt(first, first_snapshot) {
+                    Ok(CommandAttemptResolution::Evaluated(attempt)) => attempt,
+                    Ok(CommandAttemptResolution::ExecutionFault(fault)) => {
+                        empty.rollback();
+                        let mut fallback =
+                            vec![(first_index, fault.recover_pending_after_proven_rollback())];
+                        fallback.extend(acquired.into_iter().map(|(index, attempt)| {
+                            (index, attempt.into_pending_without_evaluation())
+                        }));
+                        return drive_pending_items(
                             port,
                             conflicts,
                             administration_clock,
@@ -3871,11 +3774,60 @@ where
                             telemetry,
                             fallback,
                         )
-                        .await,
-                    );
-                    return completed.into();
-                }
-            };
+                        .await
+                        .into();
+                    }
+                    Ok(
+                        CommandAttemptResolution::OutcomeReplay(_)
+                        | CommandAttemptResolution::ExecutionFailureReplay(_)
+                        | CommandAttemptResolution::InputMismatch,
+                    ) => {
+                        empty.rollback();
+                        lifecycle.stop();
+                        return std::iter::once((
+                            first_index,
+                            Err(CommandExecutionError::without_detail(
+                                CommandExecutionErrorKind::InternalDefect,
+                            )),
+                        ))
+                        .chain(acquired.into_iter().map(|(index, attempt)| {
+                            drop(attempt);
+                            (
+                                index,
+                                Err(CommandExecutionError::without_detail(
+                                    CommandExecutionErrorKind::CoordinatorStopped,
+                                )),
+                            )
+                        }))
+                        .collect::<Vec<_>>()
+                        .into();
+                    }
+                    Err(error) => {
+                        empty.rollback();
+                        let mut completed =
+                            vec![(first_index, Err(command_attempt_failure(error, lifecycle)))];
+                        let fallback = acquired
+                            .into_iter()
+                            .map(|(index, attempt)| {
+                                (index, attempt.into_pending_without_evaluation())
+                            })
+                            .collect();
+                        completed.extend(
+                            drive_pending_items(
+                                port,
+                                conflicts,
+                                administration_clock,
+                                provenance,
+                                durability,
+                                lifecycle,
+                                telemetry,
+                                fallback,
+                            )
+                            .await,
+                        );
+                        return completed.into();
+                    }
+                };
             let evaluation_step = evaluation_started.elapsed();
             crate::writer_census::charge_nanos(
                 crate::writer_census::EXEC_EVALUATE,
@@ -4162,9 +4114,7 @@ where
                 break;
             };
             let evaluation_started = Instant::now();
-            let snapshot = match staged
-                .read_transaction_local_snapshot(attempt.transaction_local_snapshot_request())
-            {
+            let snapshot = match attempt.read_transaction_local_discovery(&staged) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     let previous = match staged.rollback_into_retries() {
@@ -4218,14 +4168,9 @@ where
                     return completed.into();
                 }
             };
-            let completed_snapshot = attempt
-                .complete_transaction_local_snapshot(snapshot, |request| {
-                    staged.read_transaction_local_snapshot(request)
-                });
+            let completed_snapshot = attempt.complete_transaction_local_snapshot(snapshot, &staged);
             let evaluated = match completed_snapshot.and_then(|snapshot| {
-                evaluate_transaction_local_acquired_command_attempt(attempt, snapshot, &|request| {
-                    staged.read_transaction_local_policy(request)
-                })
+                evaluate_transaction_local_acquired_command_attempt(attempt, snapshot)
             }) {
                 Ok(CommandAttemptResolution::Evaluated(attempt)) => attempt,
                 Ok(CommandAttemptResolution::ExecutionFault(fault)) => {

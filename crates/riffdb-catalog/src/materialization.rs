@@ -16,8 +16,8 @@ use riffdb_contract_ir::{
 };
 use riffdb_invariant::derive_input_command_facts;
 use riffdb_storage_api::{
-    EntityObservation, EntityObservationPosition, ReadDependencies, ReadDependency, ReadSnapshot,
-    StorageValueError, StoredEntityRecordV1, TransactionCurrentState,
+    EntityObservation, EntityObservationPosition, EntityTarget, ReadDependencies, ReadDependency,
+    ReadSnapshot, StorageValueError, StoredEntityRecordV1, TransactionCurrentState,
 };
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, ContractVersion, EntityKey, MAX_CANONICAL_DOCUMENT_BYTES,
@@ -139,7 +139,6 @@ pub struct MaterializedCommandSnapshot {
     snapshot: ReadSnapshot,
     masks: SnapshotMasks,
     positions: SnapshotPositionMap,
-    hidden_bindings: Box<[usize]>,
 }
 
 impl MaterializedCommandSnapshot {
@@ -164,8 +163,7 @@ impl MaterializedCommandSnapshot {
             return Ok(TransactionCurrentMaterialization::DependencyChanged);
         }
         // Unchanged dependencies prove every hidden row is still the exact
-        // version the snapshot hid, so the same row-policy mask applies.
-        let raw = raw.mask_bindings_absent(&self.hidden_bindings)?;
+        // version the snapshot hid; the read answered it absent already.
         verify_current_against_normalized(
             &self.resolved_plan,
             &self.positions,
@@ -237,7 +235,6 @@ pub struct CommandSnapshotResourceLimitEvidence {
     resolved_plan: ResolvedExecutablePlan,
     raw_snapshot: ReadSnapshot,
     positions: SnapshotPositionMap,
-    hidden_bindings: Box<[usize]>,
 }
 
 impl CommandSnapshotResourceLimitEvidence {
@@ -263,11 +260,7 @@ impl CommandSnapshotResourceLimitEvidence {
         }
         verify_current_against_raw(&self.raw_snapshot, &raw)?;
         validate_snapshot_shape(&self.resolved_plan, &self.positions, &self.raw_snapshot)?;
-        let masked = self
-            .raw_snapshot
-            .clone()
-            .mask_bindings_absent(&self.hidden_bindings)?;
-        match analyze_snapshot(&self.resolved_plan, &self.positions, &masked)? {
+        match analyze_snapshot(&self.resolved_plan, &self.positions, &self.raw_snapshot)? {
             SnapshotAnalysis::Ready(_) => Err(CommandSnapshotMaterializationError::integrity()),
             SnapshotAnalysis::ResourceLimit => Ok(ResourceLimitRecheck::Confirmed),
         }
@@ -291,62 +284,48 @@ pub enum ResourceLimitRecheck {
 
 impl ResolvedExecutablePlan {
     /// Validates, charges, and normalizes one storage-owned raw command snapshot.
+    ///
+    /// Rows a row policy hides were already answered absent and charged as
+    /// missing keys by the read view that read them (ADR-0424 Amendment 1).
     pub fn materialize_command_snapshot(
         self,
         raw: ReadSnapshot,
     ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
-        self.materialize_command_snapshot_hiding(raw, &[])
-    }
-
-    /// Validates and normalizes one read-only snapshot after answering the
-    /// listed binding positions as absent (ADR-0424 decision 2).
-    pub fn materialize_command_snapshot_hiding(
-        self,
-        raw: ReadSnapshot,
-        hidden_bindings: &[usize],
-    ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
         let positions = SnapshotPositionMap::ordinary(&self);
-        self.materialize_command_snapshot_with_positions(positions, raw, hidden_bindings)
+        self.materialize_command_snapshot_with_positions(positions, raw)
     }
 
-    /// Lists every present source-binding and root-validation observation of
-    /// a read-only snapshot with its lineage-normalized fields, for row-policy
-    /// observation authority before materialization (ADR-0424 decision 1).
+    /// The observation positions of one snapshot request, for deciding its
+    /// present rows inside the read view (ADR-0424 Amendment 1).
     ///
-    /// Each record is normalized on its own and is not charged against the
-    /// snapshot materialization limits, so a row a policy later hides cannot
-    /// make the command's answer depend on its size.
-    pub fn command_policy_observations(
+    /// `input` is the canonical command input of a mutation; `None` gives a
+    /// read-only command's ordinary positions. `request` is the exact request
+    /// being read, after any indexed-selection resolution.
+    pub fn command_policy_positions(
         &self,
-        raw: &ReadSnapshot,
-    ) -> Result<Vec<CommandPolicyObservationV1>, CommandSnapshotMaterializationError> {
-        let positions = SnapshotPositionMap::ordinary(self);
-        policy_observations(self, &positions, raw)
+        input: Option<&CanonicalRecord>,
+        request: &riffdb_storage_api::SnapshotRequest,
+    ) -> Result<CommandPolicyPositions, CommandSnapshotMaterializationError> {
+        let positions = match input {
+            Some(input) => SnapshotPositionMap::from_input_request(self, input, request)?,
+            None => SnapshotPositionMap::ordinary(self),
+        };
+        Ok(CommandPolicyPositions { positions })
     }
 
-    /// Lists the policy observations of a mutation snapshot using its exact
-    /// input-derived binding positions; see [`Self::command_policy_observations`].
-    pub fn command_policy_observations_for_input(
+    /// One present binding or root-validation row with its lineage-normalized
+    /// fields, for row-policy observation authority (ADR-0424 decision 1).
+    ///
+    /// The record is normalized on its own and is not charged against the
+    /// snapshot limits, so a row a policy hides cannot make the command's
+    /// answer depend on its size.
+    pub fn command_policy_observation(
         &self,
-        input: &CanonicalRecord,
-        raw: &ReadSnapshot,
-    ) -> Result<Vec<CommandPolicyObservationV1>, CommandSnapshotMaterializationError> {
-        let positions = SnapshotPositionMap::from_input(self, input, raw)?;
-        policy_observations(self, &positions, raw)
-    }
-
-    /// Validates and normalizes a mutation snapshot after answering the
-    /// listed binding positions as absent (ADR-0424 decision 2). The hidden
-    /// rows' read dependencies are retained, and transaction-current
-    /// materialization reapplies the same mask after proving them unchanged.
-    pub fn materialize_command_snapshot_for_input_hiding(
-        self,
-        input: &CanonicalRecord,
-        raw: ReadSnapshot,
-        hidden_bindings: &[usize],
-    ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
-        let positions = SnapshotPositionMap::from_input(&self, input, &raw)?;
-        self.materialize_command_snapshot_with_positions(positions, raw, hidden_bindings)
+        positions: &CommandPolicyPositions,
+        position: EntityObservationPosition,
+        record: &StoredEntityRecordV1,
+    ) -> Result<CommandPolicyObservationV1, CommandSnapshotMaterializationError> {
+        policy_observation(self, &positions.positions, position, record)
     }
 
     /// Validates and normalizes a mutation snapshot using its exact input-derived
@@ -362,36 +341,25 @@ impl ResolvedExecutablePlan {
         raw: ReadSnapshot,
     ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
         let positions = SnapshotPositionMap::from_input(&self, input, &raw)?;
-        self.materialize_command_snapshot_with_positions(positions, raw, &[])
+        self.materialize_command_snapshot_with_positions(positions, raw)
     }
 
     fn materialize_command_snapshot_with_positions(
         self,
         mut positions: SnapshotPositionMap,
         raw: ReadSnapshot,
-        hidden_bindings: &[usize],
     ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
-        let hidden_bindings: Box<[usize]> = hidden_bindings.into();
         positions.retain_cascade_positions(&raw)?;
         validate_snapshot_shape(&self, &positions, &raw)?;
-        // The structural proof covers the rows as read; the row-policy mask is
-        // applied afterwards, so a hidden row is never charged or normalized.
-        let masked = if hidden_bindings.is_empty() {
-            None
-        } else {
-            Some(raw.clone().mask_bindings_absent(&hidden_bindings)?)
-        };
-        match analyze_snapshot(&self, &positions, masked.as_ref().unwrap_or(&raw))? {
+        match analyze_snapshot(&self, &positions, &raw)? {
             SnapshotAnalysis::Ready(masks) => {
-                let evaluated = masked.unwrap_or(raw);
-                let snapshot = normalize_snapshot(&self, &positions, &masks, evaluated)?;
+                let snapshot = normalize_snapshot(&self, &positions, &masks, raw)?;
                 Ok(CommandSnapshotMaterialization::Ready(
                     MaterializedCommandSnapshot {
                         resolved_plan: self,
                         snapshot,
                         masks,
                         positions,
-                        hidden_bindings,
                     },
                 ))
             }
@@ -400,10 +368,21 @@ impl ResolvedExecutablePlan {
                     resolved_plan: self,
                     raw_snapshot: raw,
                     positions,
-                    hidden_bindings,
                 },
             )),
         }
+    }
+}
+
+/// The observation positions of one snapshot request; see
+/// [`ResolvedExecutablePlan::command_policy_positions`].
+pub struct CommandPolicyPositions {
+    positions: SnapshotPositionMap,
+}
+
+impl fmt::Debug for CommandPolicyPositions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CommandPolicyPositions([REDACTED])")
     }
 }
 
@@ -455,50 +434,35 @@ impl fmt::Debug for CommandPolicyObservationV1 {
     }
 }
 
-fn policy_observations(
+fn policy_observation(
     resolved: &ResolvedExecutablePlan,
     positions: &SnapshotPositionMap,
-    raw: &ReadSnapshot,
-) -> Result<Vec<CommandPolicyObservationV1>, CommandSnapshotMaterializationError> {
-    let bindings = raw
-        .bindings()
-        .iter()
-        .enumerate()
-        .map(|(index, observation)| (EntityObservationPosition::Binding(index), observation));
-    let roots = raw
-        .root_validations()
-        .iter()
-        .enumerate()
-        .map(|(index, observation)| {
-            (
-                EntityObservationPosition::RootValidation(index),
-                observation,
-            )
-        });
-    let mut observations = Vec::new();
-    for (position, observation) in bindings.chain(roots) {
-        let EntityObservation::Present(record) = observation else {
-            continue;
-        };
-        let entity = entity_at_position(resolved, positions, position)?;
-        let analysis = analyze_record(resolved, positions, position, entity, record)?;
-        let mut fields = record.fields().fields().to_vec();
-        if let Some(mask) = analysis.mask.as_ref() {
-            for (field_position, field) in entity.record().fields().iter().enumerate() {
-                if mask.contains(field_position) {
-                    fields.push((field.id(), CanonicalValue::Null));
-                }
+    position: EntityObservationPosition,
+    record: &StoredEntityRecordV1,
+) -> Result<CommandPolicyObservationV1, CommandSnapshotMaterializationError> {
+    if matches!(position, EntityObservationPosition::CascadePredecessor(_)) {
+        return Err(CommandSnapshotMaterializationError::integrity());
+    }
+    let entity = entity_at_position(resolved, positions, position)?;
+    if record.target().entity_type_id() != entity.id() {
+        return Err(CommandSnapshotMaterializationError::integrity());
+    }
+    let analysis = analyze_record(resolved, positions, position, entity, record)?;
+    let mut fields = record.fields().fields().to_vec();
+    if let Some(mask) = analysis.mask.as_ref() {
+        for (field_position, field) in entity.record().fields().iter().enumerate() {
+            if mask.contains(field_position) {
+                fields.push((field.id(), CanonicalValue::Null));
             }
         }
-        observations.push(CommandPolicyObservationV1 {
-            position,
-            plan_index: positions.plan_index(position)?,
-            entity_type: entity.id(),
-            fields: CanonicalRecord::new(fields)
-                .map_err(|_| CommandSnapshotMaterializationError::integrity())?,
-        });
     }
-    Ok(observations)
+    Ok(CommandPolicyObservationV1 {
+        position,
+        plan_index: positions.plan_index(position)?,
+        entity_type: entity.id(),
+        fields: CanonicalRecord::new(fields)
+            .map_err(|_| CommandSnapshotMaterializationError::integrity())?,
+    })
 }
 
 struct InsertedNullMask {
@@ -600,6 +564,63 @@ impl SnapshotPositionMap {
         input: &CanonicalRecord,
         snapshot: &ReadSnapshot,
     ) -> Result<Self, CommandSnapshotMaterializationError> {
+        Self::from_input_selecting(resolved, input, |selection, _| {
+            selection
+                .selected_key(snapshot)
+                .map(Option::<&EntityKey>::cloned)
+                .map_err(|_| CommandSnapshotMaterializationError::integrity())
+        })
+    }
+
+    /// Positions of the exact request a read view reads: an indexed selection
+    /// is already resolved there, so its selected key is the request's
+    /// selected binding target when it has one.
+    fn from_input_request(
+        resolved: &ResolvedExecutablePlan,
+        input: &CanonicalRecord,
+        request: &riffdb_storage_api::SnapshotRequest,
+    ) -> Result<Self, CommandSnapshotMaterializationError> {
+        let map = Self::from_input_selecting(resolved, input, |_, input_facts| {
+            let (binding, _) = resolved
+                .plan()
+                .indexed_selection()
+                .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
+            let unresolved = input_facts.binding_entity_keys().len();
+            match request.binding_targets().len() {
+                count if count == unresolved => Ok(None),
+                count if Some(count) == unresolved.checked_add(1) => request
+                    .binding_targets()
+                    .get(binding.id().get() as usize)
+                    .map(|target| Some(target.key().clone()))
+                    .ok_or_else(CommandSnapshotMaterializationError::integrity),
+                _ => Err(CommandSnapshotMaterializationError::integrity()),
+            }
+        })?;
+        let keys_match = |keys: &Option<Box<[EntityKey]>>, targets: &[EntityTarget]| {
+            keys.as_ref().is_some_and(|keys| {
+                keys.len() == targets.len()
+                    && keys
+                        .iter()
+                        .zip(targets)
+                        .all(|(key, target)| key == target.key())
+            })
+        };
+        if !keys_match(&map.binding_keys, request.binding_targets())
+            || !keys_match(&map.root_keys, request.root_validation_targets())
+        {
+            return Err(CommandSnapshotMaterializationError::integrity());
+        }
+        Ok(map)
+    }
+
+    fn from_input_selecting(
+        resolved: &ResolvedExecutablePlan,
+        input: &CanonicalRecord,
+        select: impl FnOnce(
+            &riffdb_storage_api::IndexedSelectionRequest,
+            &riffdb_invariant::InputDerivedCommandFacts,
+        ) -> Result<Option<EntityKey>, CommandSnapshotMaterializationError>,
+    ) -> Result<Self, CommandSnapshotMaterializationError> {
         let input_facts = derive_input_command_facts(resolved.plan(), input.clone())
             .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
         let selected_facts;
@@ -614,9 +635,8 @@ impl SnapshotPositionMap {
                         .ok_or_else(CommandSnapshotMaterializationError::integrity)?,
                 )
                 .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
-                let selected = selection
-                    .selected_key(snapshot)
-                    .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
+                let selected = select(&selection, &input_facts)?;
+                let selected = selected.as_ref();
                 selected_facts = riffdb_invariant::resolve_selected_command_targets(
                     resolved.plan(),
                     resolved.bundle().bundle().schema(),
@@ -812,13 +832,34 @@ fn validate_snapshot_shape(
         }
     }
 
+    // A binding or root-validation row the read view hid answers absent and
+    // retains its present version as its dependency (ADR-0424 Amendment 1).
+    let hidden_or_observed = |observation: &EntityObservation| match observation {
+        EntityObservation::Absent(target) => {
+            match snapshot.read_dependencies().entity_expectation(target) {
+                Some(expected @ riffdb_storage_api::ExpectedEntityState::Present(_)) => {
+                    ReadDependency::EntityObservation {
+                        target: target.clone(),
+                        expected,
+                    }
+                }
+                _ => ReadDependency::from_entity(observation),
+            }
+        }
+        EntityObservation::Present(_) => ReadDependency::from_entity(observation),
+    };
     let reconstructed = ReadDependencies::new(
         snapshot
             .bindings()
             .iter()
             .chain(snapshot.root_validations())
-            .chain(snapshot.cascade_predecessors())
-            .map(ReadDependency::from_entity)
+            .map(hidden_or_observed)
+            .chain(
+                snapshot
+                    .cascade_predecessors()
+                    .iter()
+                    .map(ReadDependency::from_entity),
+            )
             .chain(snapshot.ranges().iter().map(ReadDependency::from_range)),
     )?;
     if &reconstructed != snapshot.read_dependencies() {
@@ -1390,23 +1431,7 @@ fn compare_current_dependencies(
     current: &TransactionCurrentState,
 ) -> Result<bool, CommandSnapshotMaterializationError> {
     validate_current_shape(snapshot, current)?;
-    let current_dependencies = ReadDependencies::new(
-        current
-            .bindings()
-            .iter()
-            .chain(current.root_validations())
-            .chain(current.cascade_predecessors())
-            .map(ReadDependency::from_entity)
-            .chain(
-                current
-                    .ranges()
-                    .iter()
-                    .map(|range| ReadDependency::IndexRangeEpoch {
-                        target: range.target().clone(),
-                        expected: range.epoch(),
-                    }),
-            ),
-    )?;
+    let current_dependencies = current.read_dependencies()?;
     Ok(&current_dependencies != snapshot.read_dependencies())
 }
 

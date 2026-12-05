@@ -26,18 +26,19 @@ use riffdb_storage_api::{
     DeferredCommandEpoch, DeferredCommandEpochPort, DeferredNonEmptyCommandBatch,
     DetachedCommandGroupBatch, DetachedCommandRecordV1, DetachedCommandReservationV1,
     DurabilityMode, EmptyCommandBatch, EntityChainHeadV1, EntityChainStateV1, EntityObservation,
-    EntityTarget, ExecutionFailureAdmissionRechecked, ExecutionFailureAdmissionResult,
-    ExecutionFailureAwaitingDecision, ExecutionFailureTransitionPort,
-    ExecutionFailureTransitionRequestV1, IdempotencyIdentity, IdempotencyIdentityKey,
-    IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochPosition, IndexRangeEntry,
-    IndexRangeTarget, MAX_INDEX_SCAN_INSPECTED_ENTRIES, NonEmptyCommandBatch, PartitionIndexTarget,
-    ProvenanceIdCollision, ReadDependencies, ReadDependency, ReadSnapshot, ReadSnapshotBuilder,
-    SnapshotRequest, StagedBatchMetrics, StagedCommandAuditLinkEvidenceV1, StagedCommandEvidenceV1,
-    StorageError, StorageErrorKind, StorageValueError, StoredAdmissionStateV1,
-    StoredCommandCapsuleV2, StoredCommandSegmentV1, StoredEventRouteV1, StoredExecutionFailedV1,
-    StoredIndexEpochV1, StoredOutboxIntentV1, StoredOutcomeV1, StoredPendingAdmissionV1,
-    StoredVectorEvidenceV1, TransactionCurrentPolicyRequestV1, TransactionCurrentPolicyStateV1,
-    TransactionCurrentState, TransactionCurrentStateBuilder, TransactionCurrentVectorEvidenceV1,
+    EntityObservationPosition, EntityTarget, ExecutionFailureAdmissionRechecked,
+    ExecutionFailureAdmissionResult, ExecutionFailureAwaitingDecision,
+    ExecutionFailureTransitionPort, ExecutionFailureTransitionRequestV1, IdempotencyIdentity,
+    IdempotencyIdentityKey, IdempotencyLookupCandidatesV1, IndexEntryMutationV1,
+    IndexEpochPosition, IndexRangeEntry, IndexRangeTarget, MAX_INDEX_SCAN_INSPECTED_ENTRIES,
+    NonEmptyCommandBatch, PartitionIndexTarget, ProvenanceIdCollision, ReadDependencies,
+    ReadDependency, ReadSnapshot, ReadSnapshotBuilder, SnapshotRequest, StagedBatchMetrics,
+    StagedCommandAuditLinkEvidenceV1, StagedCommandEvidenceV1, StorageError, StorageErrorKind,
+    StorageValueError, StoredAdmissionStateV1, StoredCommandCapsuleV2, StoredCommandSegmentV1,
+    StoredEventRouteV1, StoredExecutionFailedV1, StoredIndexEpochV1, StoredOutboxIntentV1,
+    StoredOutcomeV1, StoredPendingAdmissionV1, StoredVectorEvidenceV1,
+    TransactionCurrentPolicyRequestV1, TransactionCurrentPolicyStateV1, TransactionCurrentState,
+    TransactionCurrentStateBuilder, TransactionCurrentVectorEvidenceV1,
     TransactionLocalCommandBatch, UniqueIndexOccupancy, UniqueOccupancyKind,
     UnpublishedAuditedBatchV1, ValidationReadRequest, VectorEvidenceIndexEntryV1,
     VectorEvidenceIndexPageV1, VectorEvidenceIndexRepository, VectorEvidenceIndexScanRequestV1,
@@ -668,14 +669,15 @@ impl TransactionLocalCommandBatch for RedbEmptyBatch {
         &self,
         request: SnapshotRequest,
     ) -> Result<ReadSnapshot, StorageError> {
-        read_transaction_local_snapshot(&self.core, request)
+        read_transaction_local_snapshot(&self.core, request, None)
     }
 
-    fn read_transaction_local_policy(
+    fn read_transaction_local_decided_snapshot(
         &self,
-        request: &TransactionCurrentPolicyRequestV1,
-    ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
-        transaction_current_policy_state(&self.core, request)
+        request: SnapshotRequest,
+        decider: &mut dyn riffdb_storage_api::SnapshotObservationDecider,
+    ) -> Result<ReadSnapshot, StorageError> {
+        read_transaction_local_snapshot(&self.core, request, Some(decider))
     }
 }
 
@@ -1014,21 +1016,36 @@ impl TransactionLocalCommandBatch for RedbNonEmptyBatch {
         &self,
         request: SnapshotRequest,
     ) -> Result<ReadSnapshot, StorageError> {
-        read_transaction_local_snapshot(&self.core, request)
+        read_transaction_local_snapshot(&self.core, request, None)
     }
 
-    fn read_transaction_local_policy(
+    fn read_transaction_local_decided_snapshot(
         &self,
+        request: SnapshotRequest,
+        decider: &mut dyn riffdb_storage_api::SnapshotObservationDecider,
+    ) -> Result<ReadSnapshot, StorageError> {
+        read_transaction_local_snapshot(&self.core, request, Some(decider))
+    }
+}
+
+/// Row-policy evidence read in one batch's private transaction state.
+struct BatchPolicyEvidence<'a>(&'a BatchCore);
+
+impl riffdb_storage_api::SnapshotPolicyEvidence for BatchPolicyEvidence<'_> {
+    fn read_policy_evidence(
+        &mut self,
         request: &TransactionCurrentPolicyRequestV1,
     ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
-        transaction_current_policy_state(&self.core, request)
+        transaction_current_policy_state(self.0, request)
     }
 }
 
 fn read_transaction_local_snapshot(
     core: &BatchCore,
     request: SnapshotRequest,
+    mut decider: Option<&mut dyn riffdb_storage_api::SnapshotObservationDecider>,
 ) -> Result<ReadSnapshot, StorageError> {
+    let mut evidence = BatchPolicyEvidence(core);
     let observed_through = core
         .staged
         .last()
@@ -1118,17 +1135,28 @@ fn read_transaction_local_snapshot(
         } else {
             epoch
         };
+        if let Some(decider) = decider.as_mut() {
+            decider.begin(&resolved)?;
+        }
         let mut snapshot =
             ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
-        for target in resolved.binding_targets() {
-            snapshot
-                .push_binding(entity_observation_from_access(&core.access, target)?.0)
-                .map_err(materialization_value)?;
+        for (index, target) in resolved.binding_targets().iter().enumerate() {
+            crate::reads::push_decided_entity(
+                &mut snapshot,
+                EntityObservationPosition::Binding(index),
+                entity_observation_from_access(&core.access, target)?.0,
+                &mut decider,
+                &mut evidence,
+            )?;
         }
-        for target in resolved.root_validation_targets() {
-            snapshot
-                .push_root_validation(entity_observation_from_access(&core.access, target)?.0)
-                .map_err(materialization_value)?;
+        for (index, target) in resolved.root_validation_targets().iter().enumerate() {
+            crate::reads::push_decided_entity(
+                &mut snapshot,
+                EntityObservationPosition::RootValidation(index),
+                entity_observation_from_access(&core.access, target)?.0,
+                &mut decider,
+                &mut evidence,
+            )?;
         }
         let mut range = snapshot
             .begin_range(range_target, range_epoch)
@@ -1137,6 +1165,9 @@ fn read_transaction_local_snapshot(
             range.push_entry(entry).map_err(materialization_value)?;
         }
         range.finish().map_err(materialization_value)?;
+        if let Some(decider) = decider.as_mut() {
+            decider.finish(&mut evidence)?;
+        }
         let snapshot = snapshot.finish().map_err(materialization_value)?;
         selection
             .selected_key(&snapshot)
@@ -1150,18 +1181,29 @@ fn read_transaction_local_snapshot(
         );
         return Ok(snapshot);
     }
+    if let Some(decider) = decider.as_mut() {
+        decider.begin(&request)?;
+    }
     let mut snapshot =
         ReadSnapshotBuilder::new(&request, observed_through).map_err(materialization_value)?;
 
-    for target in request.binding_targets() {
-        snapshot
-            .push_binding(entity_observation_from_access(&core.access, target)?.0)
-            .map_err(materialization_value)?;
+    for (index, target) in request.binding_targets().iter().enumerate() {
+        crate::reads::push_decided_entity(
+            &mut snapshot,
+            EntityObservationPosition::Binding(index),
+            entity_observation_from_access(&core.access, target)?.0,
+            &mut decider,
+            &mut evidence,
+        )?;
     }
-    for target in request.root_validation_targets() {
-        snapshot
-            .push_root_validation(entity_observation_from_access(&core.access, target)?.0)
-            .map_err(materialization_value)?;
+    for (index, target) in request.root_validation_targets().iter().enumerate() {
+        crate::reads::push_decided_entity(
+            &mut snapshot,
+            EntityObservationPosition::RootValidation(index),
+            entity_observation_from_access(&core.access, target)?.0,
+            &mut decider,
+            &mut evidence,
+        )?;
     }
     for target in request.cascade_targets() {
         snapshot
@@ -1177,9 +1219,19 @@ fn read_transaction_local_snapshot(
                 || epoch_position_from_access(&core.access, target.generation_target()),
                 Ok,
             )?;
-        let mut range = snapshot
+        let range = snapshot
             .begin_range(target.clone(), epoch)
             .map_err(materialization_value)?;
+        // A hidden delete binding's check reads no entries: its range is
+        // answered empty with its real epoch, as for a missing key.
+        if decider
+            .as_ref()
+            .is_some_and(|decider| !decider.reads_range_entries(target))
+        {
+            range.finish().map_err(materialization_value)?;
+            continue;
+        }
+        let mut range = range;
         let prefix = target.prefix().as_bytes();
         let upper = exclusive_prefix_end(prefix)
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
@@ -1219,6 +1271,9 @@ fn read_transaction_local_snapshot(
             retained += 1;
         }
         range.finish().map_err(materialization_value)?;
+    }
+    if let Some(decider) = decider.as_mut() {
+        decider.finish(&mut evidence)?;
     }
     snapshot.finish().map_err(materialization_value)
 }
@@ -3583,10 +3638,8 @@ fn dependencies_from_current(
 ) -> Result<ReadDependencies, StorageError> {
     ReadDependencies::new(
         current
-            .bindings()
-            .iter()
-            .chain(current.root_validations())
-            .map(ReadDependency::from_entity)
+            .binding_and_root_positions()
+            .filter_map(|position| current.entity_dependency(position))
             .chain(
                 current
                     .ranges()

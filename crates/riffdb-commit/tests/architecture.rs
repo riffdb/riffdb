@@ -687,7 +687,7 @@ fn transaction_local_serial_group_reuses_one_writer_transaction_from_snapshot_to
         "the first command must stage on the transaction that supplied its snapshot"
     );
     let snapshot = body
-        .find("empty.read_transaction_local_snapshot(")
+        .find("first.read_transaction_local_discovery(&empty)")
         .expect("first transaction-local snapshot");
     let first_stage = body
         .find("stage_first_evaluated_command_on_empty(")
@@ -1100,9 +1100,9 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
         "pub(crate) fn evaluate_acquired_command_attempt(",
         ".acquire_mut(",
         ".lookup_admission(acquired.lookup_candidates().clone())",
-        ".read_snapshot(state.snapshot_request.clone())",
+        "read_published(&mut state, snapshots, request, false)?",
         "if !snapshot_matches_request(&state.snapshot_request, &raw_snapshot)",
-        ".materialize_command_snapshot_for_input_hiding(",
+        ".materialize_command_snapshot_for_input(",
         "state.completed_attempts >= MAX_COMMAND_EVALUATION_ATTEMPTS_V1",
         "state.completed_attempts = state",
         "let execution = catch_unwind(AssertUnwindSafe(|| {",
@@ -1167,12 +1167,12 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
         .find("if !snapshot_matches_request(&state.snapshot_request, &raw_snapshot)")
         .expect("exact adapter target check");
     let materialization = production_source
-        .find(".materialize_command_snapshot_for_input_hiding(")
+        .find(".materialize_command_snapshot_for_input(&state.normalized_input, raw_snapshot)")
         .expect("catalog materialization");
-    // ADR-0424: observation authority decides the hidden rows after the
-    // attempt slot is consumed and before the snapshot is materialized.
+    // ADR-0424: the read view decided the hidden rows; the attempt consumes
+    // those decisions after its slot and before the snapshot is materialized.
     let observation = production_source
-        .find("let hidden = observation_authority(&mut state, &raw_snapshot, policy)?;")
+        .find("    observation_authority(&mut state)?;")
         .expect("observation authority before materialization");
     assert!(observation < materialization);
     let attempt_counter = production_source
@@ -1214,7 +1214,7 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
         .find("check_request_control(state.deadline, &state.cancellation)?;")
         .expect("post-Pending control point");
     let snapshot_read = checked_evaluation
-        .find(".read_snapshot(state.snapshot_request.clone())")
+        .find("read_published(&mut state, snapshots, request, false)?")
         .expect("snapshot read");
     assert!(lower < post_lookup_control);
     assert!(post_lookup_control < snapshot_read);
@@ -2219,7 +2219,7 @@ fn prepared_command_workers_carry_no_commit_or_storage_authority() {
         execution,
         "fn capture_writer_private_snapshots<B>(\n    batch: &B,",
     );
-    assert!(private_capture.contains("read_transaction_local_snapshot"));
+    assert!(private_capture.contains("read_transaction_local_discovery"));
     assert!(private_capture.contains("complete_transaction_local_snapshot"));
     for forbidden in [
         "assign_sequence",

@@ -1003,6 +1003,17 @@ impl CommandSnapshotRequestProof {
     }
 }
 
+/// The admission-derived snapshot request for `facts`, for attempt tests.
+#[cfg(test)]
+pub(crate) fn snapshot_request_for_test(
+    resolved_plan: &ResolvedExecutablePlan,
+    facts: &InputDerivedCommandFacts,
+) -> SnapshotRequest {
+    lower_snapshot(resolved_plan, facts)
+        .expect("admission snapshot request")
+        .request
+}
+
 #[cfg(test)]
 impl CommandExecutionCandidate {
     pub(crate) const fn resolved_plan(&self) -> &ResolvedExecutablePlan {

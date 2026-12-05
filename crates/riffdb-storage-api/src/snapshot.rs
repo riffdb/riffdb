@@ -686,6 +686,20 @@ impl ReadDependencies {
         &self.0
     }
 
+    /// The retained expectation for one entity target, if any.
+    #[must_use]
+    pub fn entity_expectation(&self, target: &EntityTarget) -> Option<ExpectedEntityState> {
+        let probe = target.canonical_target_key();
+        let index = self
+            .0
+            .binary_search_by(|dependency| dependency.target_key().cmp(&probe))
+            .ok()?;
+        match &self.0[index] {
+            ReadDependency::EntityObservation { expected, .. } => Some(*expected),
+            ReadDependency::IndexRangeEpoch { .. } => None,
+        }
+    }
+
     /// Returns the exact expected state for one entity target when present.
     #[must_use]
     pub fn expected_entity_state(&self, requested: &EntityTarget) -> Option<ExpectedEntityState> {
@@ -1226,6 +1240,75 @@ impl<'request> ReadSnapshotBuilder<'request> {
         self.retain_entity_observation(observation, false)
     }
 
+    /// Retains the next source binding as a row its binding policy hides
+    /// (ADR-0424 Amendment 1).
+    ///
+    /// The snapshot answers it absent and charges it exactly as a missing
+    /// key, while its real version dependency is retained outside the charge
+    /// so a later change to the row still revalidates.
+    pub fn push_hidden_binding(
+        &mut self,
+        observation: EntityObservation,
+    ) -> Result<(), StorageValueError> {
+        let expected = self
+            .request
+            .binding_targets()
+            .get(self.bindings.len())
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        if observation.target() != expected {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let absent = self.retain_hidden_observation(observation)?;
+        self.bindings.push(absent);
+        Ok(())
+    }
+
+    /// Retains the next root validation as a hidden row; see
+    /// [`Self::push_hidden_binding`].
+    pub fn push_hidden_root_validation(
+        &mut self,
+        observation: EntityObservation,
+    ) -> Result<(), StorageValueError> {
+        if self.bindings.len() != self.request.binding_targets().len() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let expected = self
+            .request
+            .root_validation_targets()
+            .get(self.root_validations.len())
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        if observation.target() != expected {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let absent = self.retain_hidden_observation(observation)?;
+        self.root_validations.push(absent);
+        Ok(())
+    }
+
+    /// Charges one hidden present row as a missing key and installs its real
+    /// version dependency.
+    fn retain_hidden_observation(
+        &mut self,
+        observation: EntityObservation,
+    ) -> Result<EntityObservation, StorageValueError> {
+        let EntityObservation::Present(record) = &observation else {
+            return Err(StorageValueError::IdentityMismatch);
+        };
+        let absent = EntityObservation::Absent(record.target().clone());
+        let dependency = ReadDependency::from_entity(&observation);
+        let prepared = self.prepare_dependency(&dependency)?;
+        let charged = match prepared {
+            PreparedDependencyInsert::Existing => PreparedDependencyInsert::Existing,
+            PreparedDependencyInsert::Insert { index, .. } => PreparedDependencyInsert::Insert {
+                index,
+                semantic_bytes: ReadDependency::from_entity(&absent).semantic_bytes()?,
+            },
+        };
+        self.retain_charge(absent.semantic_bytes()?, charged)?;
+        self.install_dependency(dependency, prepared);
+        Ok(absent)
+    }
+
     /// Retains the next discovered cascade predecessor after charging it.
     pub fn push_cascade_predecessor(
         &mut self,
@@ -1321,7 +1404,19 @@ impl<'request> ReadSnapshotBuilder<'request> {
     ) -> Result<(), StorageValueError> {
         let dependency = ReadDependency::from_entity(&observation);
         let prepared_dependency = self.prepare_dependency(&dependency)?;
-        self.retain_charge(observation.semantic_bytes()?, prepared_dependency)?;
+        // A dependency first installed by a hidden row was charged at
+        // absent size; the first visible row of the same target pays the
+        // difference, so the total matches `read_snapshot_semantic_bytes`.
+        let mut observation_bytes = observation.semantic_bytes()?;
+        if let (PreparedDependencyInsert::Existing, EntityObservation::Present(record)) =
+            (prepared_dependency, &observation)
+            && !self.has_present_observation(record.target())
+        {
+            observation_bytes = observation_bytes
+                .checked_add(hidden_dependency_discount())
+                .ok_or(StorageValueError::SizeOverflow)?;
+        }
+        self.retain_charge(observation_bytes, prepared_dependency)?;
         self.install_dependency(dependency, prepared_dependency);
         if binding {
             self.bindings.push(observation);
@@ -1331,6 +1426,16 @@ impl<'request> ReadSnapshotBuilder<'request> {
             self.cascade_predecessors.push(observation);
         }
         Ok(())
+    }
+
+    fn has_present_observation(&self, target: &EntityTarget) -> bool {
+        self.bindings
+            .iter()
+            .chain(&self.root_validations)
+            .chain(&self.cascade_predecessors)
+            .any(|observation| {
+                matches!(observation, EntityObservation::Present(record) if record.target() == target)
+            })
     }
 
     fn prepare_dependency(
@@ -1680,44 +1785,37 @@ impl ReadSnapshot {
         })
     }
 
-    /// Answers the listed present binding observations as absent.
-    ///
-    /// This is the row-policy mask of ADR-0424 decision 2: the runtime sees a
-    /// hidden row exactly as a missing key, while the original read
-    /// dependencies (the hidden row's version) are retained verbatim so a later
-    /// change to the row still revalidates. Positions must be ascending and
-    /// unique and must name present binding observations.
-    pub fn mask_bindings_absent(self, positions: &[usize]) -> Result<Self, StorageValueError> {
-        let Self {
-            plan,
-            observed_through,
-            mut bindings,
-            root_validations,
-            cascade_predecessors,
-            ranges,
-            read_dependencies,
-            semantic_bytes: _,
-        } = self;
-        mask_observations_absent(&mut bindings, positions)?;
-        let semantic_bytes = read_snapshot_semantic_bytes(
-            &plan,
-            observed_through,
-            &bindings,
-            &root_validations,
-            &cascade_predecessors,
-            &ranges,
-            &read_dependencies,
-        )?;
-        Ok(Self {
-            plan,
-            observed_through,
-            bindings,
-            root_validations,
-            cascade_predecessors,
-            ranges,
-            read_dependencies,
-            semantic_bytes,
-        })
+    /// The binding and root-validation positions the read view answered as
+    /// hidden rows (ADR-0424 Amendment 1): absent observations whose
+    /// retained dependency is a present version.
+    #[must_use]
+    pub fn hidden_positions(&self) -> Vec<EntityObservationPosition> {
+        let bindings = self
+            .bindings
+            .iter()
+            .enumerate()
+            .map(|(index, observation)| (EntityObservationPosition::Binding(index), observation));
+        let roots = self
+            .root_validations
+            .iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                (
+                    EntityObservationPosition::RootValidation(index),
+                    observation,
+                )
+            });
+        bindings
+            .chain(roots)
+            .filter(|(_, observation)| {
+                matches!(observation, EntityObservation::Absent(_))
+                    && self
+                        .read_dependencies
+                        .entity_expectation(observation.target())
+                        .is_some_and(|expected| matches!(expected, ExpectedEntityState::Present(_)))
+            })
+            .map(|(position, _)| position)
+            .collect()
     }
 
     /// Constructs the transaction-current read request for this exact snapshot.
@@ -1745,6 +1843,7 @@ impl ReadSnapshot {
                 .iter()
                 .map(|item| item.target().clone())
                 .collect(),
+            hidden: self.hidden_positions(),
         }
     }
 }
@@ -1793,14 +1892,48 @@ fn read_snapshot_semantic_bytes(
                 .ok_or(StorageValueError::SizeOverflow)
         })?;
     let fixed_bytes = snapshot_fixed_semantic_bytes_for_plan(plan, observed_through)?;
+    // A present version retained only for hidden rows is charged at absent
+    // size (ADR-0424 Amendment 1).
+    let present_targets = bindings
+        .iter()
+        .chain(root_validations)
+        .chain(cascade_predecessors)
+        .filter(|observation| matches!(observation, EntityObservation::Present(_)))
+        .map(EntityObservation::target)
+        .collect::<std::collections::BTreeSet<_>>();
+    let hidden_discount = read_dependencies
+        .0
+        .iter()
+        .filter(|dependency| {
+            matches!(
+                dependency,
+                ReadDependency::EntityObservation {
+                    target,
+                    expected: ExpectedEntityState::Present(_),
+                } if !present_targets.contains(target)
+            )
+        })
+        .count()
+        .checked_mul(hidden_dependency_discount())
+        .ok_or(StorageValueError::SizeOverflow)?;
+    let dependency_bytes = read_dependencies
+        .semantic_bytes()?
+        .checked_sub(hidden_discount)
+        .ok_or(StorageValueError::SizeOverflow)?;
     let total = observation_bytes
-        .checked_add(read_dependencies.semantic_bytes()?)
+        .checked_add(dependency_bytes)
         .and_then(|value| value.checked_add(fixed_bytes))
         .ok_or(StorageValueError::SizeOverflow)?;
     if total > MAX_READ_SNAPSHOT_BYTES {
         return Err(StorageValueError::LimitExceeded);
     }
     Ok(total)
+}
+
+/// The bytes a hidden row's retained present version is not charged: a
+/// present expectation carries an 8-byte version an absent one lacks.
+const fn hidden_dependency_discount() -> usize {
+    8
 }
 
 /// Structurally checked transaction-current read targets.
@@ -1811,6 +1944,7 @@ pub struct ValidationReadRequest {
     root_validation_targets: Vec<EntityTarget>,
     cascade_targets: Vec<EntityTarget>,
     range_targets: Vec<IndexRangeTarget>,
+    hidden: Vec<EntityObservationPosition>,
 }
 
 impl ValidationReadRequest {
@@ -1842,6 +1976,14 @@ impl ValidationReadRequest {
     #[must_use]
     pub fn range_targets(&self) -> &[IndexRangeTarget] {
         &self.range_targets
+    }
+
+    /// Borrows the binding and root-validation positions the snapshot
+    /// answered as hidden rows, in ascending order. The transaction-current
+    /// read charges them as absent and keeps only their versions.
+    #[must_use]
+    pub fn hidden_positions(&self) -> &[EntityObservationPosition] {
+        &self.hidden
     }
 
     pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
@@ -2129,6 +2271,7 @@ pub struct TransactionCurrentState {
     root_validations: Vec<EntityObservation>,
     cascade_predecessors: Vec<EntityObservation>,
     ranges: Vec<CurrentRangeObservation>,
+    hidden: Vec<(EntityObservationPosition, ExpectedEntityState)>,
     semantic_bytes: usize,
 }
 
@@ -2143,6 +2286,7 @@ pub struct TransactionCurrentStateBuilder<'request> {
     root_validations: Vec<EntityObservation>,
     cascade_predecessors: Vec<EntityObservation>,
     ranges: Vec<CurrentRangeObservation>,
+    hidden: Vec<(EntityObservationPosition, ExpectedEntityState)>,
     semantic_bytes: usize,
 }
 
@@ -2156,6 +2300,7 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
             root_validations: Vec::new(),
             cascade_predecessors: Vec::new(),
             ranges: Vec::new(),
+            hidden: Vec::new(),
             semantic_bytes: transaction_current_fixed_semantic_bytes(),
         }
     }
@@ -2173,6 +2318,8 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
         if observation.target() != expected {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let position = EntityObservationPosition::Binding(self.bindings.len());
+        let observation = conceal_current(self.request, position, observation, &mut self.hidden);
         self.retain_charge(observation.semantic_bytes()?)?;
         self.bindings.push(observation);
         Ok(())
@@ -2194,6 +2341,8 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
         if observation.target() != expected {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let position = EntityObservationPosition::RootValidation(self.root_validations.len());
+        let observation = conceal_current(self.request, position, observation, &mut self.hidden);
         self.retain_charge(observation.semantic_bytes()?)?;
         self.root_validations.push(observation);
         Ok(())
@@ -2260,6 +2409,7 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
             root_validations: self.root_validations,
             cascade_predecessors: self.cascade_predecessors,
             ranges: self.ranges,
+            hidden: self.hidden,
             semantic_bytes: self.semantic_bytes,
         })
     }
@@ -2308,6 +2458,31 @@ impl TransactionCurrentState {
         {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let mut hidden = Vec::new();
+        let bindings = bindings
+            .into_iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                conceal_current(
+                    request,
+                    EntityObservationPosition::Binding(index),
+                    observation,
+                    &mut hidden,
+                )
+            })
+            .collect::<Vec<_>>();
+        let root_validations = root_validations
+            .into_iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                conceal_current(
+                    request,
+                    EntityObservationPosition::RootValidation(index),
+                    observation,
+                    &mut hidden,
+                )
+            })
+            .collect::<Vec<_>>();
         let semantic_bytes = transaction_current_semantic_bytes(
             &bindings,
             &root_validations,
@@ -2319,6 +2494,7 @@ impl TransactionCurrentState {
             root_validations,
             cascade_predecessors,
             ranges,
+            hidden,
             semantic_bytes,
         })
     }
@@ -2353,31 +2529,57 @@ impl TransactionCurrentState {
         self.semantic_bytes
     }
 
-    /// Answers the listed present binding observations as absent, mirroring
-    /// [`ReadSnapshot::mask_bindings_absent`] for the transaction-current
-    /// state of a command whose snapshot hid those rows (ADR-0424).
-    pub fn mask_bindings_absent(self, positions: &[usize]) -> Result<Self, StorageValueError> {
-        let Self {
-            mut bindings,
-            root_validations,
-            cascade_predecessors,
-            ranges,
-            semantic_bytes: _,
-        } = self;
-        mask_observations_absent(&mut bindings, positions)?;
-        let semantic_bytes = transaction_current_semantic_bytes(
-            &bindings,
-            &root_validations,
-            &cascade_predecessors,
-            &ranges,
-        )?;
-        Ok(Self {
-            bindings,
-            root_validations,
-            cascade_predecessors,
-            ranges,
-            semantic_bytes,
-        })
+    /// The dependencies this transaction-current state proves, comparable
+    /// with [`ReadSnapshot::read_dependencies`]. A hidden row contributes its
+    /// current version although its observation answers absent.
+    pub fn read_dependencies(&self) -> Result<ReadDependencies, StorageValueError> {
+        let cascades =
+            (0..self.cascade_predecessors.len()).map(EntityObservationPosition::CascadePredecessor);
+        ReadDependencies::new(
+            self.binding_and_root_positions()
+                .chain(cascades)
+                .filter_map(|position| self.entity_dependency(position))
+                .chain(
+                    self.ranges
+                        .iter()
+                        .map(|range| ReadDependency::IndexRangeEpoch {
+                            target: range.target().clone(),
+                            expected: range.epoch(),
+                        }),
+                ),
+        )
+    }
+
+    /// Every binding and root-validation position, in dense order.
+    pub fn binding_and_root_positions(&self) -> impl Iterator<Item = EntityObservationPosition> {
+        (0..self.bindings.len())
+            .map(EntityObservationPosition::Binding)
+            .chain((0..self.root_validations.len()).map(EntityObservationPosition::RootValidation))
+    }
+
+    /// The dependency the observation at `position` proves; a hidden row's is
+    /// its current version.
+    #[must_use]
+    pub fn entity_dependency(&self, position: EntityObservationPosition) -> Option<ReadDependency> {
+        let observation = match position {
+            EntityObservationPosition::Binding(index) => self.bindings.get(index),
+            EntityObservationPosition::RootValidation(index) => self.root_validations.get(index),
+            EntityObservationPosition::CascadePredecessor(index) => {
+                self.cascade_predecessors.get(index)
+            }
+        }?;
+        Some(
+            match self
+                .hidden
+                .binary_search_by_key(&position, |(hidden, _)| *hidden)
+            {
+                Ok(index) => ReadDependency::EntityObservation {
+                    target: observation.target().clone(),
+                    expected: self.hidden[index].1,
+                },
+                Err(_) => ReadDependency::from_entity(observation),
+            },
+        )
     }
 
     /// Transforms present current records while preserving validation structure.
@@ -2400,6 +2602,7 @@ impl TransactionCurrentState {
             root_validations,
             cascade_predecessors,
             ranges,
+            hidden,
             semantic_bytes: _,
         } = self;
         let bindings = try_map_present_observations(
@@ -2429,28 +2632,30 @@ impl TransactionCurrentState {
             root_validations,
             cascade_predecessors,
             ranges,
+            hidden,
             semantic_bytes,
         })
     }
 }
 
-fn mask_observations_absent(
-    observations: &mut [EntityObservation],
-    positions: &[usize],
-) -> Result<(), StorageValueError> {
-    if positions.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(StorageValueError::IdentityMismatch);
+/// Answers a present row the validation request names as hidden as absent,
+/// keeping only its version (ADR-0424 Amendment 1).
+fn conceal_current(
+    request: &ValidationReadRequest,
+    position: EntityObservationPosition,
+    observation: EntityObservation,
+    hidden: &mut Vec<(EntityObservationPosition, ExpectedEntityState)>,
+) -> EntityObservation {
+    match observation {
+        EntityObservation::Present(record) if request.hidden.binary_search(&position).is_ok() => {
+            hidden.push((
+                position,
+                ExpectedEntityState::Present(record.entity_version()),
+            ));
+            EntityObservation::Absent(record.target().clone())
+        }
+        observation => observation,
     }
-    for position in positions {
-        let observation = observations
-            .get_mut(*position)
-            .ok_or(StorageValueError::IdentityMismatch)?;
-        let EntityObservation::Present(record) = observation else {
-            return Err(StorageValueError::IdentityMismatch);
-        };
-        *observation = EntityObservation::Absent(record.target().clone());
-    }
-    Ok(())
 }
 
 fn try_map_present_observations<E, F>(
@@ -2541,59 +2746,95 @@ pub trait SnapshotReader {
             .collect()
     }
 
-    /// Materializes one snapshot and, in the same engine read view, the
-    /// stored capability record and the row-policy relationship evidence the
-    /// caller derives from that snapshot's rows (ADR-0424 decision 5).
+    /// Materializes a bounded FIFO group of command snapshots, deciding each
+    /// present binding and root-validation row of a request that carries a
+    /// decider inside the engine read view that read it (ADR-0424
+    /// Amendment 1).
     ///
-    /// `policy` sees the complete snapshot before the read view closes and
-    /// returns the closed [`crate::TransactionCurrentPolicyRequestV1`] for it
-    /// (see [`SnapshotPolicyRequest`]).
-    /// A backend that cannot prove one read view refuses; the default refuses.
-    fn read_snapshot_with_policy(
+    /// A row the decider hides is retained through
+    /// [`ReadSnapshotBuilder::push_hidden_binding`] or
+    /// [`ReadSnapshotBuilder::push_hidden_root_validation`], and a range the
+    /// decider does not read is answered empty with its real epoch. The
+    /// evidence the decider asks for is read in the same view. A backend that
+    /// cannot decide inside one read view refuses; the default refuses any
+    /// request that carries a decider.
+    fn read_decided_snapshot_group(
         &self,
-        request: SnapshotRequest,
-        policy: &mut dyn SnapshotPolicyRequest,
-    ) -> Result<(ReadSnapshot, crate::TransactionCurrentPolicyStateV1), StorageError> {
-        let _ = (request, policy);
-        Err(StorageError::new(
-            StorageErrorKind::InvariantViolation,
-            None,
-        ))
-    }
-
-    /// Reads the stored capability record and exact row-policy relationship
-    /// evidence from the latest committed read view.
-    ///
-    /// The command lane uses this only to mask a snapshot before evaluation;
-    /// the transaction-current verifier re-proves every decision inside the
-    /// write transaction (ADR-0424 decision 4). The default refuses.
-    fn read_policy_evidence(
-        &self,
-        request: &crate::TransactionCurrentPolicyRequestV1,
-    ) -> Result<crate::TransactionCurrentPolicyStateV1, StorageError> {
-        let _ = request;
-        Err(StorageError::new(
-            StorageErrorKind::InvariantViolation,
-            None,
-        ))
+        requests: Vec<(SnapshotRequest, Option<&mut dyn SnapshotObservationDecider>)>,
+    ) -> Result<Vec<ReadSnapshot>, StorageError> {
+        if requests.iter().any(|(_, decider)| decider.is_some()) {
+            return Err(StorageError::new(
+                StorageErrorKind::InvariantViolation,
+                None,
+            ));
+        }
+        self.read_snapshot_group(requests.into_iter().map(|(request, _)| request).collect())
     }
 }
 
-/// Derives the closed row-policy evidence request for one materialized
-/// snapshot, inside the read view that produced it (ADR-0424 decision 5).
-///
-/// It receives only the snapshot and returns only the closed request: it can
-/// neither read nor write storage, so it is not a transaction callback.
-pub trait SnapshotPolicyRequest {
-    /// Returns the request for `snapshot`'s rows.
+/// Whether the read view answers one present row as itself or as a missing
+/// key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotRowVisibility {
+    /// The row is retained and charged as read.
+    Visible,
+    /// The row is answered and charged as a missing key; its version is
+    /// retained as a dependency outside the charge.
+    Hidden,
+}
+
+/// Reads the stored capability record and exact row-policy relationship
+/// evidence for one closed request inside the decider's read view.
+pub trait SnapshotPolicyEvidence {
+    /// Reads the evidence for `request` in the read view being decided.
     ///
     /// # Errors
     ///
-    /// Returns an error when the snapshot does not match the caller's plan.
-    fn policy_request(
+    /// Returns the storage error of the read.
+    fn read_policy_evidence(
         &mut self,
-        snapshot: &ReadSnapshot,
-    ) -> Result<crate::TransactionCurrentPolicyRequestV1, StorageError>;
+        request: &crate::TransactionCurrentPolicyRequestV1,
+    ) -> Result<crate::TransactionCurrentPolicyStateV1, StorageError>;
+}
+
+/// Decides, inside the read view that reads a command snapshot, which present
+/// rows the caller's row policy hides (ADR-0424 Amendment 1).
+///
+/// It sees only each row and the closed policy evidence it asks for, and
+/// returns only a visibility: it can neither write storage nor choose what
+/// is read, so it is not a transaction callback.
+pub trait SnapshotObservationDecider {
+    /// Starts one read of exactly `request` (after any indexed-selection
+    /// resolution), before any row is decided.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request does not match the caller's plan.
+    fn begin(&mut self, request: &SnapshotRequest) -> Result<(), StorageError>;
+
+    /// Decides one present binding or root-validation row, in request order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row or its evidence cannot be decided; the
+    /// read then fails without retaining a snapshot.
+    fn decide(
+        &mut self,
+        position: EntityObservationPosition,
+        record: &StoredEntityRecordV1,
+        evidence: &mut dyn SnapshotPolicyEvidence,
+    ) -> Result<SnapshotRowVisibility, StorageError>;
+
+    /// Whether the entries of one range are read; `false` answers the range
+    /// empty with its real epoch, as for a missing key's delete check.
+    fn reads_range_entries(&self, target: &IndexRangeTarget) -> bool;
+
+    /// Finishes the read inside the same view, after every row was decided.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the decisions cannot be completed.
+    fn finish(&mut self, evidence: &mut dyn SnapshotPolicyEvidence) -> Result<(), StorageError>;
 }
 
 fn validate_entity_positions(
@@ -3112,6 +3353,120 @@ mod builder_tests {
         range_builder.push_entry(entry).expect("range entry");
         range_builder.finish().expect("retain range");
         assert_eq!(builder.finish().expect("built snapshot"), direct);
+    }
+
+    // req: RAP-007
+    #[test]
+    fn a_hidden_row_is_charged_as_a_missing_key_and_keeps_its_version() {
+        let plan = plan();
+        let hidden_target = target(1);
+        let visible_target = target(2);
+        let request = SnapshotRequest::new(
+            plan.clone(),
+            vec![hidden_target.clone(), visible_target.clone()],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("request");
+        let visible = present(&plan, visible_target, 64);
+
+        let mut missing = ReadSnapshotBuilder::new(&request, None).expect("builder");
+        missing
+            .push_binding(EntityObservation::Absent(hidden_target.clone()))
+            .expect("missing key");
+        missing.push_binding(visible.clone()).expect("visible row");
+        let missing = missing.finish().expect("missing snapshot");
+
+        let large = present(&plan, hidden_target.clone(), BULK_BYTES);
+        let mut hidden = ReadSnapshotBuilder::new(&request, None).expect("builder");
+        hidden.push_hidden_binding(large).expect("hidden row");
+        hidden.push_binding(visible).expect("visible row");
+        let hidden = hidden.finish().expect("hidden snapshot");
+
+        // The runtime sees and is charged exactly what a missing key gives.
+        assert_eq!(hidden.bindings(), missing.bindings());
+        assert_eq!(hidden.semantic_bytes(), missing.semantic_bytes());
+        // The real version stays a dependency for validation.
+        assert_eq!(
+            hidden
+                .read_dependencies()
+                .entity_expectation(&hidden_target),
+            Some(ExpectedEntityState::Present(EntityVersion::first()))
+        );
+        assert_eq!(
+            hidden.hidden_positions(),
+            vec![EntityObservationPosition::Binding(0)]
+        );
+        // Every recomputation keeps the same charge.
+        let remapped = hidden
+            .clone()
+            .try_map_present_records::<StorageValueError, _>(|_, record| Ok(record))
+            .expect("identity map");
+        assert_eq!(remapped.semantic_bytes(), missing.semantic_bytes());
+
+        let validation = hidden.validation_request();
+        assert_eq!(
+            validation.hidden_positions(),
+            &[EntityObservationPosition::Binding(0)]
+        );
+        let current = TransactionCurrentState::new(
+            &validation,
+            vec![
+                present(&plan, hidden_target.clone(), BULK_BYTES),
+                present(&plan, target(2), 64),
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("current state");
+        assert_eq!(
+            current.bindings()[0],
+            EntityObservation::Absent(hidden_target)
+        );
+        assert_eq!(
+            &current.read_dependencies().expect("current dependencies"),
+            hidden.read_dependencies()
+        );
+        let missing_current = TransactionCurrentState::new(
+            &missing.validation_request(),
+            vec![
+                EntityObservation::Absent(target(1)),
+                present(&plan, target(2), 64),
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("missing current state");
+        assert_eq!(current.semantic_bytes(), missing_current.semantic_bytes());
+    }
+
+    #[test]
+    fn a_visible_row_after_a_hidden_row_of_the_same_target_pays_the_full_charge() {
+        let plan = plan();
+        let shared = target(1);
+        let request = SnapshotRequest::new(
+            plan.clone(),
+            vec![shared.clone(), shared.clone()],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("request");
+        let row = present(&plan, shared, 64);
+        let mut builder = ReadSnapshotBuilder::new(&request, None).expect("builder");
+        builder
+            .push_hidden_binding(row.clone())
+            .expect("hidden row");
+        builder.push_binding(row.clone()).expect("visible row");
+        let built = builder.finish().expect("snapshot");
+        let recomputed = built
+            .clone()
+            .try_map_present_records::<StorageValueError, _>(|_, record| Ok(record))
+            .expect("identity map");
+        assert_eq!(built.semantic_bytes(), recomputed.semantic_bytes());
+        assert_eq!(
+            built.hidden_positions(),
+            vec![EntityObservationPosition::Binding(0)]
+        );
     }
 
     #[test]

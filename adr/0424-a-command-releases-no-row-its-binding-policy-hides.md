@@ -45,6 +45,14 @@ obligations:
     package: WP-1022
     proof: a_capability_without_the_binding_operation_is_refused_before_any_read
     says: 'A capability whose row-policy grant lacks an operation a binding needs, or has no grant, is refused AuthorizationDenied whether the row is present, hidden or missing, and a revoked capability is refused the same way.'
+  - id: OBL-0424-9
+    package: WP-1022
+    proof: a_hidden_read_row_answers_absent_whatever_its_size
+    says: 'Amendment 1: a read binding of a hidden 1 MB row beside sixteen visible 1 MB rows answers the missing-key outcome, while the same command over a visible 1 MB row answers ResourceLimit.'
+  - id: OBL-0424-10
+    package: WP-1022
+    proof: a_hidden_delete_row_answers_absent_whatever_its_cascade_holds
+    says: 'Amendment 1: a delete binding of a hidden cascade parent whose children exceed the read-state bound answers the missing-key outcome, while the same delete over the visible parent answers ResourceLimit.'
 review_triggers:
   - A runtime evaluation, outcome, event, execution failure or diagnostic of a command can depend on a protected row before decision 1 has authorized its observation.
   - A hidden row is answered other than by its binding's declared absence outcome, or, for an initialized binding or a root-validation read, other than by AuthorizationDenied with nothing persisted.

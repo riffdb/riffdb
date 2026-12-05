@@ -339,15 +339,17 @@ pub trait TransactionLocalCommandBatch {
         request: SnapshotRequest,
     ) -> Result<ReadSnapshot, StorageError>;
 
-    /// Reads the stored capability and exact row-policy relationship evidence
-    /// from this batch's private transaction state, for masking a
-    /// transaction-local snapshot before evaluation (ADR-0424). The default
+    /// Reads one snapshot as [`Self::read_transaction_local_snapshot`] does,
+    /// deciding each present binding and root-validation row inside this
+    /// batch's private transaction state (ADR-0424 Amendment 1); see
+    /// [`crate::SnapshotReader::read_decided_snapshot_group`]. The default
     /// refuses.
-    fn read_transaction_local_policy(
+    fn read_transaction_local_decided_snapshot(
         &self,
-        request: &TransactionCurrentPolicyRequestV1,
-    ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
-        let _ = request;
+        request: SnapshotRequest,
+        decider: &mut dyn crate::SnapshotObservationDecider,
+    ) -> Result<ReadSnapshot, StorageError> {
+        let _ = (request, decider);
         Err(StorageError::new(
             crate::StorageErrorKind::InvariantViolation,
             None,

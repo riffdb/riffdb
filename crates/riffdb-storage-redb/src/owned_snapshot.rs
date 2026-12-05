@@ -441,32 +441,30 @@ impl SnapshotReader for RedbOwnedSnapshot {
         read_snapshot_from_access(request, observed, &self.access)
     }
 
-    fn read_snapshot_with_policy(
+    fn read_decided_snapshot_group(
         &self,
-        request: SnapshotRequest,
-        policy: &mut dyn riffdb_storage_api::SnapshotPolicyRequest,
-    ) -> Result<
-        (
-            ReadSnapshot,
-            riffdb_storage_api::TransactionCurrentPolicyStateV1,
-        ),
-        StorageError,
-    > {
+        requests: Vec<(
+            SnapshotRequest,
+            Option<&mut dyn riffdb_storage_api::SnapshotObservationDecider>,
+        )>,
+    ) -> Result<Vec<ReadSnapshot>, StorageError> {
+        if requests.is_empty() || requests.len() > riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS
+        {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
         self.verify_snapshot_custody()?;
         let observed = self.access.application_frontier()?;
-        let snapshot = read_snapshot_from_access(request, observed, &self.access)?;
-        let policy_request = policy.policy_request(&snapshot)?;
-        let state =
-            crate::application::policy_state_from_read_access(&self.access, &policy_request)?;
-        Ok((snapshot, state))
-    }
-
-    fn read_policy_evidence(
-        &self,
-        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
-    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
-        self.verify_snapshot_custody()?;
-        crate::application::policy_state_from_read_access(&self.access, request)
+        requests
+            .into_iter()
+            .map(|(request, decider)| {
+                crate::reads::read_decided_snapshot_from_access(
+                    request,
+                    observed,
+                    &self.access,
+                    decider,
+                )
+            })
+            .collect()
     }
 }
 

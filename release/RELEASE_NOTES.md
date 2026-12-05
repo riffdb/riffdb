@@ -192,6 +192,10 @@ are not part of the `v0.2.5` artifacts.
   - A grant or revocation committed between a command's evaluation and its
     commit rolls the command back and runs it again, so the answer matches
     visibility at commit.
+  - A hidden row is checked while it is read and counts against the command's
+    read limits exactly as a missing key does (ADR-0424 Amendment 1). A large
+    hidden row, or a hidden `delete` parent with many cascade children, can no
+    longer turn the answer into `ResourceLimit`.
   - Outcomes stored before this change replay unchanged to the principal that
     received them. No request field, CLI flag, MCP argument or SDK option is
     added. See "What a command may observe" in

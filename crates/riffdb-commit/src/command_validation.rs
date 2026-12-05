@@ -31,10 +31,9 @@ use riffdb_storage_api::{
     CommandCandidateAwaitingCapacity, CommandCandidateAwaitingValidation,
     CommandCandidateCapacityReserved, CommandCandidateSequenceAssigned, CommandCandidateStateRead,
     CommandWriteSetPlanV1, EmptyCommandBatch, EntityMutation, EntityObservation, EntityTarget,
-    EvaluatedCommand, ExecutablePlanRef, NonEmptyCommandBatch, ReadDependencies, ReadDependency,
-    StorageError, StoredCapabilityRecordV1, StoredEntityRecordV1, StoredExecutionFailedV1,
-    StoredOutcomeV1, TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1,
-    TransactionCurrentState,
+    EvaluatedCommand, ExecutablePlanRef, NonEmptyCommandBatch, ReadDependencies, StorageError,
+    StoredCapabilityRecordV1, StoredEntityRecordV1, StoredExecutionFailedV1, StoredOutcomeV1,
+    TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1, TransactionCurrentState,
 };
 use riffdb_types::{CanonicalRecord, CanonicalValue, FieldId, LogicalTime};
 
@@ -1876,24 +1875,9 @@ fn validate_evaluated_output(
 pub(super) fn dependencies_from_current(
     current: &TransactionCurrentState,
 ) -> Result<ReadDependencies, CommandValidationError> {
-    ReadDependencies::new(
-        current
-            .bindings()
-            .iter()
-            .chain(current.root_validations())
-            .chain(current.cascade_predecessors())
-            .map(ReadDependency::from_entity)
-            .chain(
-                current
-                    .ranges()
-                    .iter()
-                    .map(|range| ReadDependency::IndexRangeEpoch {
-                        target: range.target().clone(),
-                        expected: range.epoch(),
-                    }),
-            ),
-    )
-    .map_err(|_| CommandValidationError::integrity())
+    current
+        .read_dependencies()
+        .map_err(|_| CommandValidationError::integrity())
 }
 
 fn prove_mutation_coverage(

@@ -1056,25 +1056,14 @@ impl SnapshotReader for RedbSharedPorts {
         SnapshotReader::read_snapshot_group(&self.operational(), requests)
     }
 
-    fn read_snapshot_with_policy(
+    fn read_decided_snapshot_group(
         &self,
-        request: SnapshotRequest,
-        policy: &mut dyn riffdb_storage_api::SnapshotPolicyRequest,
-    ) -> Result<
-        (
-            ReadSnapshot,
-            riffdb_storage_api::TransactionCurrentPolicyStateV1,
-        ),
-        StorageError,
-    > {
-        SnapshotReader::read_snapshot_with_policy(&self.operational(), request, policy)
-    }
-
-    fn read_policy_evidence(
-        &self,
-        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
-    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
-        SnapshotReader::read_policy_evidence(&self.operational(), request)
+        requests: Vec<(
+            SnapshotRequest,
+            Option<&mut dyn riffdb_storage_api::SnapshotObservationDecider>,
+        )>,
+    ) -> Result<Vec<ReadSnapshot>, StorageError> {
+        SnapshotReader::read_decided_snapshot_group(&self.operational(), requests)
     }
 }
 

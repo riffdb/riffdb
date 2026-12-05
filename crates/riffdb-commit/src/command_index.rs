@@ -277,62 +277,86 @@ pub(super) fn derive_delete_ranges(
     if facts.binding_plan_indices().len() != facts.binding_entity_keys().len() {
         return Err(CommandIndexError::internal_defect());
     }
-    let schema = resolved.bundle().bundle().schema();
     let mut ranges = Vec::new();
     for (plan_index, key) in facts
         .binding_plan_indices()
         .iter()
         .zip(facts.binding_entity_keys())
     {
-        let binding = plan
+        let plan_index = *plan_index as usize;
+        if plan
             .bindings()
-            .get(*plan_index as usize)
-            .ok_or_else(CommandIndexError::internal_defect)?;
-        if binding.mode() != BindingMode::Delete {
+            .get(plan_index)
+            .ok_or_else(CommandIndexError::internal_defect)?
+            .mode()
+            != BindingMode::Delete
+        {
             continue;
         }
-        let check = plan
-            .delete_checks()
-            .iter()
-            .find(|check| check.binding() == binding.id())
-            .ok_or_else(CommandIndexError::internal_defect)?;
-        let specifications = match check.mode() {
-            DeleteCheckModeV1::NoInbound => Vec::new(),
-            DeleteCheckModeV1::Restrict {
-                source_entity,
-                index_id,
-            } => vec![(source_entity, index_id, 1)],
-            DeleteCheckModeV1::Cascade { relationships } => relationships
-                .into_iter()
-                .map(|relationship| {
-                    relationship
-                        .maximum()
-                        .checked_add(1)
-                        .map(|limit| (relationship.source_entity(), relationship.index_id(), limit))
-                        .ok_or_else(CommandIndexError::internal_defect)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        };
-        let values = binding
-            .key_schema()
-            .decode_entity(key)
-            .map_err(|_| CommandIndexError::internal_defect())?;
-        for (source_entity, index_id, entry_limit) in specifications {
-            let target = derive_delete_range_target(
-                schema,
-                facts.partition_key(),
-                source_entity,
-                index_id,
-                &values,
-            )?;
-            ranges.push((target, entry_limit));
-        }
+        ranges.extend(delete_binding_ranges(
+            resolved,
+            facts.partition_key(),
+            plan_index,
+            key,
+        )?);
     }
     ranges.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     if ranges.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(CommandIndexError::internal_defect());
     }
     Ok(ranges)
+}
+
+/// The compiler-sealed reverse-index ranges, with entry limits, of one
+/// delete binding's delete check over the row `key`.
+pub(super) fn delete_binding_ranges(
+    resolved: &ResolvedExecutablePlan,
+    partition_key: &PartitionKey,
+    plan_index: usize,
+    key: &riffdb_types::EntityKey,
+) -> Result<Vec<(IndexRangeTarget, u16)>, CommandIndexError> {
+    let plan = resolved.plan();
+    let schema = resolved.bundle().bundle().schema();
+    let binding = plan
+        .bindings()
+        .get(plan_index)
+        .ok_or_else(CommandIndexError::internal_defect)?;
+    if binding.mode() != BindingMode::Delete {
+        return Err(CommandIndexError::internal_defect());
+    }
+    let check = plan
+        .delete_checks()
+        .iter()
+        .find(|check| check.binding() == binding.id())
+        .ok_or_else(CommandIndexError::internal_defect)?;
+    let specifications = match check.mode() {
+        DeleteCheckModeV1::NoInbound => Vec::new(),
+        DeleteCheckModeV1::Restrict {
+            source_entity,
+            index_id,
+        } => vec![(source_entity, index_id, 1)],
+        DeleteCheckModeV1::Cascade { relationships } => relationships
+            .into_iter()
+            .map(|relationship| {
+                relationship
+                    .maximum()
+                    .checked_add(1)
+                    .map(|limit| (relationship.source_entity(), relationship.index_id(), limit))
+                    .ok_or_else(CommandIndexError::internal_defect)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    let values = binding
+        .key_schema()
+        .decode_entity(key)
+        .map_err(|_| CommandIndexError::internal_defect())?;
+    specifications
+        .into_iter()
+        .map(|(source_entity, index_id, entry_limit)| {
+            derive_delete_range_target(schema, partition_key, source_entity, index_id, &values)
+                .map(|target| (target, entry_limit))
+        })
+        .collect()
 }
 
 pub(super) struct DerivedCommandIndexes {

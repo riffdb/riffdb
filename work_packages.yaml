@@ -45933,6 +45933,81 @@ work_packages:
     interface_safety: No request field, flag, tool argument, option or contract construct can skip, narrow or choose the answer of observation authority.
     scale: One bounded policy evaluation and at most one indexed probe per protected observation, at evaluation and at commit; no scan.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-05'
+    requirements_satisfied: [RAP-007, RAP-008, RAP-011]
+    evidence: >-
+      Through a real riffdbd under group durability (tests/grpc/p1_riffdbd_restart.rs):
+      a_read_only_command_does_not_return_a_row_its_read_policy_hides,
+      a_mutating_command_does_not_return_a_row_its_read_policy_hides,
+      a_rejection_after_a_hidden_mutate_row_answers_as_absence,
+      a_hidden_row_and_an_absent_row_answer_identically,
+      another_principal_cannot_obtain_a_stored_outcome_holding_a_protected_row and
+      a_capability_without_the_binding_operation_is_refused_before_any_read (OBL-0424-1 to 4, 7
+      and 8). tests/public_guarantees/command_row_policy_agreement.rs
+      command_row_policy_agrees_across_grpc_mcp_cli_and_driver gives one answer on verified-TLS
+      gRPC, the hosted MCP command tool, the CLI and riffdb-driverd (OBL-0424-6). Through the
+      production coordinator and evaluation pool (crates/riffdb-commit/tests/command_observation_recheck.rs):
+      a_visibility_change_before_commit_reevaluates_the_command, with a storage pause and no sleeps,
+      one changed recheck per direction (OBL-0424-5);
+      a_hidden_read_row_answers_absent_whatever_its_size and
+      a_hidden_delete_row_answers_absent_whatever_its_cascade_holds (OBL-0424-9 and 10,
+      Amendment 1), RED at c445b5471 where the hidden row answered ResourceLimit, GREEN with the
+      decision taken in the read view, and each with a visible-row control that still answers
+      ResourceLimit. crates/riffdb-policy/tests/relationship_lookup_partition.rs proves the
+      relationship-probe partition fix the exit gate exposed.
+    decisions_taken:
+    - (provisional) Coverage refusal (decision 3) sits in from_admission, after the idempotency
+      lookup and before any snapshot read.
+    - (provisional) A changed observation decision at commit reuses the DependencyChanged
+      rejection, so the command rolls back and reevaluates.
+    - (provisional) Indexed-selection binding rows are not decided (decision 7); a missing
+      row-policy context with no present protected observation defers to the admission refusal and
+      the commit-time denial.
+    - (provisional) Role compilation grants Read on a protected root read with accessed fields.
+    - (superseded by Amendment 1) The first landing read policy evidence beside the snapshot
+      (WriterPrivateCapture in the writer lane, the latest committed view in the published lane)
+      through a SnapshotPolicyRequest port and masked hidden bindings after the shape proof. Its
+      ResourceLimit hazard was confirmed by the RED proofs and is closed by the amendment.
+    - (provisional, c1) A plan binding or validating an entity whose row policy has an indexed
+      exists is not detach-eligible. Relationship rows are policy evidence outside the read set, so
+      such a command stages after its group's earlier members, where the verifier sees their
+      writes. A fixture-only process counter of changed rechecks proves the reevaluation.
+    - (provisional) The relationship probe encodes its partition by evaluating the aggregate's
+      partition expression over the root-key arguments, one constructor for command, query and
+      event contexts; tests/public_guarantees gains lock_and_deploy_bound, since a row-policy role
+      cannot be provisioned at deploy.
+    - (provisional, Amendment 1) The storage port is SnapshotObservationDecider, called per present
+      binding and root-validation row inside the read view, with evidence through a closed
+      SnapshotPolicyEvidence reader rather than a closure (the semantic API stays free of
+      callbacks). SnapshotReader::read_decided_snapshot_group and
+      TransactionLocalCommandBatch::read_transaction_local_decided_snapshot refuse by default.
+      Storage sees two answers, Visible and Hidden, and a refused row is answered Hidden to storage
+      (charged as absent, no dependent reads) and the decider refuses the command afterwards.
+    - (provisional, Amendment 1) Hidden positions are not a stored snapshot field. A hidden row is
+      an absent observation whose retained dependency is a present version, and
+      ReadSnapshot::hidden_positions derives them for the validation request. A retained present
+      version observed only by hidden rows is charged at absent size, in the builder and in every
+      recomputation.
+    - (provisional, Amendment 1) A hidden delete binding keeps its delete ranges with their real
+      epochs and empty entries, exactly as a missing key's delete check is read and validated; its
+      own row dependency plus those epochs is its read set.
+    - (provisional, Amendment 1) The transaction-current read charges a hidden row as absent and
+      keeps only its version; TransactionCurrentState::read_dependencies supplies that version to
+      the dependency comparison.
+    - (c1, Amendment 1) A published-lane cascade reread that finds hidden a delete binding its
+      discovery showed is a visibility change between two reads. It stops the read before any
+      predecessor is charged, spends the attempt as a changed decision (decision 4, the
+      DependencyChanged budget) and evaluates again from a fresh discovery; a visibility that
+      changes on every attempt ends RetryBudgetExhausted. The writer-private lane reads both in one
+      transaction, so the same signal there is an Integrity defect. Proven in
+      crates/riffdb-commit/src/command_attempt_discovery_tests.rs (RED with the old Unavailable
+      answer).
+    hazards:
+    - The decider retains the policy-relevant fields of each protected row, hidden ones included,
+      for the commit-time recheck; that memory is bounded by the plan's target count and the record
+      size limit, not by the 16 MiB snapshot charge.
 - id: WP-1023
   name: Indexed selection chooses only among candidates the principal's Update policy admits
   tier: guarantee

@@ -85,6 +85,10 @@ that fails the check is:
   later requirement, expression, event, execution failure, or outcome sees the
   row. A `require ... else OutOfStock { available: item.available }` after a
   hidden `mutate` returns the binding's `else` outcome, not `OutOfStock`.
+  The check runs while the row is read, so the row also counts against the
+  command's read limits exactly as a missing key does. A large hidden row
+  never turns the answer into `ResourceLimit`, and a hidden `delete` binding's
+  delete check reads none of the row's children.
 - `mutate` or `delete` of a row the principal may still `read`: the command is
   refused with `AuthorizationDenied`, since the row's existence is already
   visible to that principal.
