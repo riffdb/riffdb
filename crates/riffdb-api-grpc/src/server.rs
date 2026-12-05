@@ -6542,9 +6542,19 @@ mod tests {
         security_fetches: AtomicUsize,
         security: CheckedGrpcSecurityContext,
         retry_security: CheckedGrpcRestoreRetrySecurityContext,
+        refusal: Option<PublicError>,
     }
 
     impl RejectingMaintenanceRoute {
+        /// A route in `DeploymentRequired`: maintenance is withheld with the
+        /// ADR-0062 Amendment 1 refusal.
+        fn without_contract(security: CheckedGrpcSecurityContext) -> Self {
+            Self {
+                refusal: Some(PublicError::no_active_contract()),
+                ..Self::new(security)
+            }
+        }
+
         fn new(security: CheckedGrpcSecurityContext) -> Self {
             let retry_security = CheckedGrpcRestoreRetrySecurityContext::new(
                 Arc::clone(&security.authenticator),
@@ -6557,6 +6567,7 @@ mod tests {
                 security_fetches: AtomicUsize::new(0),
                 security,
                 retry_security,
+                refusal: None,
             }
         }
     }
@@ -6593,7 +6604,7 @@ mod tests {
         }
 
         fn offline_maintenance_refusal(&self) -> Option<PublicError> {
-            None
+            self.refusal.clone()
         }
 
         fn admit_recovery_restore(
@@ -7153,6 +7164,74 @@ mod tests {
         );
         assert_eq!(route.security_fetches.load(Ordering::SeqCst), 0);
         assert_eq!(authenticator.0.load(Ordering::SeqCst), 0);
+    }
+
+    // ADR-0062 Amendment 3 at the handler's own admission, which runs when
+    // no pre-admission ran: without a contract, a credential the route
+    // cannot authenticate, or none, gets `UNAUTHENTICATED` and no contract
+    // detail, and no service is admitted that could write a receipt.
+    // req: SEC-001
+    #[tokio::test]
+    async fn handler_admission_without_a_contract_authenticates_before_refusing() {
+        let authenticator = Arc::new(CountingAuthenticator(AtomicUsize::new(0)));
+        let security = CheckedGrpcSecurityContext::new(
+            authenticator.clone(),
+            test_authentication_context(),
+            Arc::new(test_bootstrap_keys()),
+        );
+        let route = Arc::new(RejectingMaintenanceRoute::without_contract(security));
+        let adapter = GrpcApplication::new(
+            route.clone(),
+            GrpcRequestLimits::new(Duration::from_secs(30)).expect("valid request limit"),
+        );
+        let request = || {
+            Request::new(v1::CreateOfflineBackupRequest {
+                request_id: request_id().into_bytes().to_vec(),
+                operation_id: OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(
+                    3, [9; 10],
+                )
+                .expect("valid maintenance operation ID")
+                .into_bytes()
+                .to_vec(),
+                backup_name: "nightly".to_owned(),
+            })
+        };
+
+        let mut unknown = request();
+        unknown.metadata_mut().insert(
+            AUTHORIZATION_METADATA_KEY,
+            MetadataValue::try_from(format!("Bearer {}", "A".repeat(43)))
+                .expect("bounded bearer metadata"),
+        );
+        let status = AdminService::create_offline_backup(&adapter, unknown)
+            .await
+            .expect_err("an unknown credential is refused");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert!(status.details().is_empty(), "no contract detail");
+        assert_eq!(authenticator.0.load(Ordering::SeqCst), 1);
+
+        let status = AdminService::create_offline_backup(&adapter, request())
+            .await
+            .expect_err("a missing credential is refused");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert!(status.details().is_empty(), "no contract detail");
+        assert_eq!(
+            authenticator.0.load(Ordering::SeqCst),
+            1,
+            "no credential reaches the authenticator"
+        );
+        assert_eq!(
+            route
+                .ready_admissions
+                .lock()
+                .expect("ready admission recorder")
+                .as_slice(),
+            &[
+                GrpcOfflineMaintenanceOperation::CreateBackup,
+                GrpcOfflineMaintenanceOperation::CreateBackup
+            ],
+            "the handler's own admission ran and admitted nothing"
+        );
     }
 
     #[tokio::test]

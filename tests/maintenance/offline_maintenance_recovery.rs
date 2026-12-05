@@ -1418,6 +1418,7 @@ async fn recovery_archive_denial(
     let authorization: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
         format!("Bearer {token}").parse()?;
     timeout(PROCESS_START_TIMEOUT, async {
+        let mut attempt = 0_u32;
         loop {
             let operation_id = generate_offline_maintenance_operation_id()?.into_bytes();
             let Ok(channel) = Endpoint::from_shared(format!("http://{address}"))?
@@ -1426,12 +1427,12 @@ async fn recovery_archive_denial(
                 .connect()
                 .await
             else {
-                tokio::task::yield_now().await;
+                startup_backoff(&mut attempt).await;
                 continue;
             };
             let mut grpc = tonic::client::Grpc::new(channel);
             if grpc.ready().await.is_err() {
-                tokio::task::yield_now().await;
+                startup_backoff(&mut attempt).await;
                 continue;
             }
             let mut request = tonic::Request::new(v1::RestoreArchivedBackupRequest {
@@ -1462,7 +1463,7 @@ async fn recovery_archive_denial(
                     ));
                 }
                 Err(status) if status.code() == tonic::Code::Unavailable => {
-                    tokio::task::yield_now().await;
+                    startup_backoff(&mut attempt).await;
                     continue;
                 }
                 Err(status) => status,
@@ -1486,6 +1487,16 @@ async fn recovery_archive_denial(
     })
     .await
     .map_err(|_| test_failure("a recovery archive restore was never answered"))?
+}
+
+/// Waits before retrying a call to a recovery port that is still starting:
+/// 10 ms, doubling to at most 250 ms. The caller bounds the total wait.
+async fn startup_backoff(attempt: &mut u32) {
+    let delay = Duration::from_millis(10)
+        .saturating_mul(1_u32 << (*attempt).min(5))
+        .min(Duration::from_millis(250));
+    *attempt = attempt.saturating_add(1);
+    tokio::time::sleep(delay).await;
 }
 
 /// `bytes` with every occurrence of `identity` zeroed.
@@ -1660,11 +1671,12 @@ async fn retire_of_a_missing_or_retired_name_is_a_typed_refusal_that_keeps_servi
     Ok(())
 }
 
-// ADR-0062 Amendments 1 and 2: a just-bootstrapped database with no contract
-// refuses every offline-maintenance RPC before any receipt, read,
-// authentication or authorization with the non-retryable `ContractMismatch`
-// that names no version. Nothing is written, and the same create succeeds once the first
-// contract deploys.
+// ADR-0062 Amendments 1 to 3: a just-bootstrapped database with no contract
+// authenticates every offline-maintenance RPC first. An unknown credential,
+// or none, gets `UNAUTHENTICATED`; an authenticated caller gets the
+// non-retryable `ContractMismatch` that names no version, before any
+// receipt, read or authorization. Nothing is written, and the same create
+// succeeds once the first contract deploys.
 // req: REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_retryable()
@@ -1776,33 +1788,70 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
 
     // Amendment 3: the refusal follows authentication. A credential the
     // database never issued, or none at all, gets `UNAUTHENTICATED` and
-    // learns nothing about the contract.
+    // learns nothing about the contract, on the pre-admitted create and on
+    // both restore routes' fallback answer. The operation identities are the
+    // refused starts' own, so the receipt check below covers these too.
     let stranger = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS + 1, &SystemEntropy)?;
-    let stranger = CallMetadata::authenticated(bearer_credential(&stranger)?);
-    let answer = timeout(
-        RPC_TIMEOUT,
-        client.create_offline_backup(
-            create_backup_request(fresh_request_id_bytes()?, create_id, &name),
-            &stranger,
-        ),
-    )
-    .await;
-    expect_unauthenticated(
-        "CreateOfflineBackup with an unknown credential",
-        answer.map(|answer| answer.map(drop)),
-    )?;
-    let answer = timeout(
-        RPC_TIMEOUT,
-        create_offline_backup_without_credential(
-            address,
-            create_backup_request(fresh_request_id_bytes()?, create_id, &name),
-        ),
-    )
-    .await;
-    expect_unauthenticated(
-        "CreateOfflineBackup with no credential",
-        answer.map(|answer| answer.map(drop)),
-    )?;
+    let stranger = format!("Bearer {}", bootstrap_token_text(&stranger)?);
+    for (caller, authorization) in [
+        ("an unknown credential", Some(stranger.as_str())),
+        ("no credential", None),
+    ] {
+        let answer = timeout(
+            RPC_TIMEOUT,
+            raw_admin_call::<_, v1::CreateOfflineBackupResponse>(
+                address,
+                "/riffdb.v1.AdminService/CreateOfflineBackup",
+                create_backup_request(fresh_request_id_bytes()?, create_id, &name),
+                authorization,
+            ),
+        )
+        .await;
+        expect_unauthenticated(
+            &format!("CreateOfflineBackup with {caller}"),
+            answer.map(|answer| answer.map(drop)),
+        )?;
+        let answer = timeout(
+            RPC_TIMEOUT,
+            raw_admin_call::<_, v1::RestoreOfflineBackupResponse>(
+                address,
+                "/riffdb.v1.AdminService/RestoreOfflineBackup",
+                v1::RestoreOfflineBackupRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    operation_id: restore_id.into_bytes().to_vec(),
+                    backup_name: name.as_str().to_owned(),
+                    replacement_confirmation: confirmation as i32,
+                },
+                authorization,
+            ),
+        )
+        .await;
+        expect_unauthenticated(
+            &format!("RestoreOfflineBackup with {caller}"),
+            answer.map(|answer| answer.map(drop)),
+        )?;
+        let answer = timeout(
+            RPC_TIMEOUT,
+            raw_admin_call::<_, v1::RestoreArchivedBackupResponse>(
+                address,
+                "/riffdb.v1.AdminService/RestoreArchivedBackup",
+                v1::RestoreArchivedBackupRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    operation_id: archive_id.into_bytes().to_vec(),
+                    backup_name: name.as_str().to_owned(),
+                    replacement_confirmation: confirmation as i32,
+                    archive_name: "before-first-contract".to_owned(),
+                    stop_at_sequence: None,
+                },
+                authorization,
+            ),
+        )
+        .await;
+        expect_unauthenticated(
+            &format!("RestoreArchivedBackup with {caller}"),
+            answer.map(|answer| answer.map(drop)),
+        )?;
+    }
 
     // Deploy the first contract: nothing was written for any refusal, and
     // the same create now succeeds.
@@ -1864,12 +1913,20 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
     Ok(())
 }
 
-/// Sends `CreateOfflineBackup` over a raw gRPC channel with no
-/// `authorization` metadata, which the typed client cannot express.
-async fn create_offline_backup_without_credential(
+/// Sends one `AdminService` call over a raw gRPC channel with the given
+/// `authorization` value, or with none, which the typed client cannot
+/// express.
+async fn raw_admin_call<Req, Resp>(
     address: SocketAddr,
-    request: v1::CreateOfflineBackupRequest,
-) -> Result<v1::CreateOfflineBackupResponse, ClientError> {
+    path: &'static str,
+    request: Req,
+    authorization: Option<&str>,
+) -> Result<Resp, ClientError>
+where
+    Req: Send + Sync + 'static,
+    Resp: Send + Sync + 'static,
+    tonic_prost::ProstCodec<Req, Resp>: tonic::codec::Codec<Encode = Req, Decode = Resp> + Default,
+{
     let channel = Endpoint::from_shared(format!("http://{address}"))
         .map_err(|_| ClientError::ConnectionFailure)?
         .connect_timeout(RPC_TIMEOUT)
@@ -1881,11 +1938,16 @@ async fn create_offline_backup_without_credential(
     grpc.ready()
         .await
         .map_err(|_| ClientError::ConnectionFailure)?;
+    let mut request = tonic::Request::new(request);
+    if let Some(authorization) = authorization {
+        let value = authorization
+            .parse()
+            .map_err(|_| ClientError::ConnectionFailure)?;
+        request.metadata_mut().insert("authorization", value);
+    }
     grpc.unary(
-        tonic::Request::new(request),
-        tonic::codegen::http::uri::PathAndQuery::from_static(
-            "/riffdb.v1.AdminService/CreateOfflineBackup",
-        ),
+        request,
+        tonic::codegen::http::uri::PathAndQuery::from_static(path),
         tonic_prost::ProstCodec::default(),
     )
     .await
