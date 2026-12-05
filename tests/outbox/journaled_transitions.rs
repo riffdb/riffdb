@@ -586,16 +586,30 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     let started = Instant::now();
     tokio::time::sleep(LOAD).await;
     stop.store(true, Ordering::Release);
-    let allocated = writing.await??;
+    // Every failure past here names what was measured before it, so a
+    // failing run explains itself (lag, drain, connections).
+    let mut measured = Measured::default();
+    let allocated = writing
+        .await
+        .map_err(|error| measured.failed("the writers panicked", error))?
+        .map_err(|error| measured.failed("the writers failed", error))?;
     let elapsed = started.elapsed();
     let rate = allocated.len() as f64 / elapsed.as_secs_f64();
+    measured.load = Some((allocated.len(), elapsed));
     let partition = allocated.iter().filter(|entry| entry.client == 0).count();
     consumer_expected.store(u64::try_from(partition)?, Ordering::Release);
 
     // The backlog empties within its bound once the load stops.
     let drain_started = Instant::now();
-    database.wait_for_outbox_idle(address).await?;
+    database
+        .wait_for_outbox_idle(address)
+        .await
+        .map_err(|error| {
+            measured.drained = Some(drain_started.elapsed());
+            measured.failed("the outbox never went idle", error)
+        })?;
     let drained = drain_started.elapsed();
+    measured.drained = Some(drained);
     let expected_partition = {
         let mut sequences = allocated
             .iter()
@@ -607,7 +621,10 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     };
     // The consumer's outcome is a defect beside the delivery measurements,
     // so a failing consumer still reports how delivery fared.
-    let consumer_defect = match consuming.await? {
+    let consumer_defect = match consuming
+        .await
+        .map_err(|error| measured.failed("the consumer panicked", error))?
+    {
         Err(error) => Some(error.to_string()),
         Ok((consumed, Some(shortfall))) => {
             let acknowledged = consumed
@@ -645,9 +662,15 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
         }
     };
 
-    let (stdout, stderr) = daemon.shutdown()?;
-    let sink = sink.finish()?;
-    let lags = delivered_exactly_once(&allocated, &sink.received)?;
+    let (stdout, stderr) = daemon
+        .shutdown()
+        .map_err(|error| measured.failed("the daemon did not shut down", error))?;
+    let sink = sink
+        .finish()
+        .map_err(|error| measured.failed("the sink did not finish", error))?;
+    measured.sink = Some((sink.connections, sink.received.len(), sink.service));
+    let lags = delivered_exactly_once(&allocated, &sink.received)
+        .map_err(|error| measured.failed("delivery was not exactly once", error))?;
     let p99 = percentile(&lags, 0.99);
     let max = lags.last().copied().unwrap_or_default();
     eprintln!(
@@ -741,9 +764,38 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
         defects.push("the journal rotated before an extent was full".to_owned());
     }
     if !defects.is_empty() {
-        return Err(failure(defects.join("; ")));
+        measured.lag = Some((p99, max));
+        return Err(measured.failed("sustained delivery", defects.join("; ")));
     }
     Ok(())
+}
+
+/// What the sustained case measured before it failed: its load, the
+/// backlog's drain, the sink's connections and the delivery lag.
+#[derive(Default)]
+struct Measured {
+    /// Allocations and the load's duration.
+    load: Option<(usize, Duration)>,
+    /// Time from the end of the load to an idle outbox (or to the failure).
+    drained: Option<Duration>,
+    /// Sink connections, deliveries and service time.
+    sink: Option<(u64, usize, Duration)>,
+    /// Lag p99 and max.
+    lag: Option<(Duration, Duration)>,
+}
+impl Measured {
+    fn failed(
+        &self,
+        what: &str,
+        error: impl std::fmt::Display,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        failure(format!(
+            "{what}: {error}; measured: load {:?} ({CLIENTS} clients), backlog drain {:?} \
+             (bound {BACKLOG_EMPTIES_WITHIN:?}), sink connections/deliveries/service {:?}, \
+             lag p99/max {:?} (bounds {MAX_P99_LAG:?}/{MAX_LAG:?})",
+            self.load, self.drained, self.sink, self.lag
+        ))
+    }
 }
 
 /// The last outbox transition frame census line, as `label -> value`.
