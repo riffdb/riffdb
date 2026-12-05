@@ -505,10 +505,11 @@ async fn a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write() {
 // A committed swap slowed after `Activating` past the 3 s park ceiling
 // delays the parked writes without failing them: each is answered on the
 // successor once it releases, over gRPC and over HTTP ingress alike. A
-// write whose own deadline passes while it is parked gets the deadline
-// outcome, never `StorageUnavailable` and never a transport cancellation,
-// whether it is a unary call or an operation on a multiplexed application
-// session, which no transport timer bounds.
+// write whose own deadline passes while it is parked is never committed and
+// never answered `StorageUnavailable`. On a multiplexed application session,
+// which no transport timer bounds, it gets the deadline outcome. A unary call
+// gets the deadline outcome or, when the client's own timer for the same
+// deadline fires first, the client's uncertain transport expiry.
 // req: MIG-022
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

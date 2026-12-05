@@ -1202,8 +1202,12 @@ async fn commands_behind_transition_syncs(
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ordered_writer_seldom_waits_behind_a_transition_only_sync() -> TestResult<()> {
-    let per_thousand = |(behind, commands): (u64, u64)| {
-        i64::try_from(behind * 1_000 / commands).unwrap_or(i64::MAX)
+    let per_thousand = |(behind, commands): (u64, u64)| -> TestResult<i64> {
+        let ratio = behind
+            .checked_mul(1_000)
+            .and_then(|scaled| scaled.checked_div(commands))
+            .ok_or_else(|| failure("a round synced no ordered command"))?;
+        Ok(i64::try_from(ratio).unwrap_or(i64::MAX))
     };
     let mut differences = Vec::with_capacity(HOLD_PAIRS);
     for pair in 0..HOLD_PAIRS {
@@ -1218,7 +1222,7 @@ async fn an_ordered_writer_seldom_waits_behind_a_transition_only_sync() -> TestR
                         HOLD_ROUND_LOAD,
                     )
                     .await?,
-                ));
+                )?);
             } else {
                 baseline = Some(per_thousand(
                     commands_behind_transition_syncs(
@@ -1227,7 +1231,7 @@ async fn an_ordered_writer_seldom_waits_behind_a_transition_only_sync() -> TestR
                         HOLD_ROUND_LOAD,
                     )
                     .await?,
-                ));
+                )?);
             }
         }
         let (Some(baseline), Some(held)) = (baseline, held) else {
