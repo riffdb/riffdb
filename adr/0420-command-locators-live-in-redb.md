@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-03
 accepted: "2026-12-03"
-acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at cc23a321e; Amendment 1 accepted in session, 2026-12-04, exact text as it stands at 69d0dc8e6; Amendment 2 accepted in session, 2026-12-04, exact text as it stands at f3a527f6b; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at cdc9b62d4; Amendment 4 accepted in session, 2026-12-05, exact text as it stands at 15616ff2f; Amendment 5 accepted in session, 2026-12-05, exact text as it stands at 4fa5c5914'
+acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at cc23a321e; Amendment 1 accepted in session, 2026-12-04, exact text as it stands at 69d0dc8e6; Amendment 2 accepted in session, 2026-12-04, exact text as it stands at f3a527f6b; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at cdc9b62d4; Amendment 4 accepted in session, 2026-12-05, exact text as it stands at 15616ff2f; Amendment 5 accepted in session, 2026-12-05, exact text as it stands at 4fa5c5914; Amendment 6 accepted in session, 2026-12-05, exact text as it stands at 643296663'
 requires: [ADR-0327, ADR-0244, ADR-0263, ADR-0335, ADR-0417, ADR-0418, ADR-0399, ADR-0182, ADR-0104, ADR-0165]
 amends:
   - ADR-0327 decisions 1 to 3 and 5 to 10, by replacing snapshot-owned in-memory locator generations and the process locator pool with redb rows read through each reader's composite view; OBL-0327-1 and OBL-0327-2 stand, OBL-0327-3 to 6 are withdrawn (decision 11).
@@ -338,7 +338,7 @@ materialization rather than on the foreground write path".
    excepts a direct commit's fold. No durable shape beyond the watermark key, no frame, and
    no interface changes.
 
-### Amendment 6: Hardened defers its rows in a deferred-rows map (proposed)
+### Amendment 6: Hardened defers its rows in a deferred-rows map (accepted 2026-12-05)
 
 Implementing Amendment 5 found that a Hardened store has no composite overlay. Its readers
 read the committed redb root directly, no composite view is published, and the overlay
