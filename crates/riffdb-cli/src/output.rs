@@ -1919,9 +1919,15 @@ impl Terminal {
         }
     }
 
-    #[cfg(test)]
-    fn json_bytes(&self) -> Option<&[u8]> {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn json_bytes(&self) -> Option<&[u8]> {
         self.json.as_deref().ok()
+    }
+
+    /// The process exit status this terminal ends the command with.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn exit_status(&self) -> u8 {
+        self.exit
     }
 }
 

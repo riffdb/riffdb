@@ -9,7 +9,7 @@ include = ["Cargo.toml", "assets/**", "src/**"]
 
 [features]
 default = []
-test-fixtures = []
+test-fixtures = ["riffdb-storage-redb/test-fixtures"]
 
 [dependencies]
 riffdb-outbox = { version = "0.2.5", path = "../riffdb-outbox", default-features = false }

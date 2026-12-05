@@ -92,3 +92,48 @@ fn a_prune_storage_failure_is_not_reported_as_fencing() {
     assert_eq!(progress["history_pruned"], false, "{json}");
     assert!(!json.to_string().contains(root.path().to_str().unwrap()));
 }
+
+/// A prune that fails after a sub-range committed reports the watermark it
+/// moved: the store holds three commands, the failpoint reports the first
+/// sub-range's commit as unknown after it commits, and the refusal is a
+/// storage failure, never fencing, with `history_pruned: true` and the
+/// watermark from 0 to 2. Deterministic: the failpoint, not timing, decides
+/// where the prune stops.
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn a_prune_failing_after_a_committed_sub_range_reports_history_pruned() {
+    use riffdb_storage_redb::{RedbTestController, RedbTestOperation};
+    let root = tempfile::TempDir::new().expect("temporary directory");
+    let database = root.path().join("database.redb");
+    let database_id =
+        DatabaseId::from_unix_milliseconds_and_random(2, [0x43; 10]).expect("database ID");
+    riffdb_storage_redb::prunable_history_store_fixture(&database, database_id, 3)
+        .expect("plant three prunable commands");
+
+    let (exit, json) = riffdb_cli::test_fixtures::retention_prune_with_test_controller(
+        &database,
+        "2",
+        RedbTestController::return_unknown_after_commit(RedbTestOperation::RetentionPruneSubrange),
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&json.expect("rendered output")).expect("json output");
+    assert_eq!(exit, 2, "{json}");
+    let error = &json["error"];
+    assert_eq!(
+        error["code"], "retention_prune_failed",
+        "a failure after a committed sub-range is reported as fencing: {json}"
+    );
+    assert_eq!(error["storage_error"], "commit_status_unknown", "{json}");
+    let progress = &error["prune_progress"];
+    assert_eq!(progress["requested_target"], "2", "{json}");
+    assert_eq!(progress["watermark_before"], "0", "{json}");
+    assert_eq!(progress["watermark_after"], "2", "{json}");
+    assert_eq!(progress["history_pruned"], true, "{json}");
+    assert!(!json.to_string().contains(root.path().to_str().unwrap()));
+
+    // The committed sub-range is durable: a plain prune to the same target
+    // finds nothing left to do.
+    let (exit, json) = prune(&database, "2");
+    assert_eq!(exit, Some(0), "{json}");
+    assert_eq!(json["result"]["watermark_sequence"], "2", "{json}");
+}

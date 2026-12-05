@@ -122,10 +122,15 @@ mod fresh_store_fixture;
 #[cfg(feature = "test-fixtures")]
 mod primary_fence_attribution_fixtures;
 #[cfg(feature = "test-fixtures")]
+mod prunable_history_fixture;
+#[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use primary_fence_attribution_fixtures::{
     PrimaryFenceAttributionPlantFixture, plant_primary_fence_attribution_fixture,
 };
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use prunable_history_fixture::prunable_history_store_fixture;
 #[cfg(feature = "test-fixtures")]
 mod primary_fence_lineage_fixtures;
 #[cfg(feature = "test-fixtures")]
