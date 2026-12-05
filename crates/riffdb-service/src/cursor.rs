@@ -504,13 +504,15 @@ where
             if inner.entries.contains_key(&token) {
                 continue;
             }
-            // Prefer the newest same-binding entry so concurrent replacements
-            // chain off the latest live token rather than token-byte order.
+            // A replacement supersedes the binding's published cursor, the one
+            // the client holds, never a concurrent registration still awaiting
+            // its own publication: if that one fails, the published cursor must
+            // still be the one a later publication replaces.
             let supersedes = if replace {
                 inner
                     .entries
                     .iter()
-                    .filter(|(_, entry)| entry.binding == binding)
+                    .filter(|(_, entry)| entry.published && entry.binding == binding)
                     .max_by_key(|(_, entry)| entry.created_at)
                     .map(|(existing, _)| *existing)
             } else {
@@ -519,7 +521,7 @@ where
             let evicted = self.make_room(
                 &mut inner,
                 &binding.principal,
-                supersedes,
+                replace.then_some(&binding),
                 retained_bytes,
                 &shared,
             )?;
@@ -661,16 +663,21 @@ where
     /// Evicts oldest entries so one new registration for `principal` fits both
     /// count limits and global/per-principal retained byte budgets (`P-12`).
     ///
-    /// The entry in `retain` is the prior token the new registration
-    /// supersedes. It stays resolvable until publication (so a failed
-    /// invocation cannot destroy a client's valid cursor), but publication
-    /// replaces it, so it is neither charged nor evicted here: counting it
-    /// would evict other cursors for bytes the refresh is about to release.
-    /// Shared parts count once each against the global budget, whichever
-    /// cursors hold them; a principal's budget counts only its private bytes.
+    /// Entries bound to `spared`, the replacing registration's own binding,
+    /// are neither charged nor evicted: its published cursor stays resolvable
+    /// until a replacement publishes (so a failed invocation cannot destroy a
+    /// client's valid cursor) and is then replaced, and a concurrent
+    /// registration for the binding still awaiting publication either
+    /// publishes, replacing it in turn, or is removed by its own guard.
+    /// Counting them would evict other cursors for bytes publication is about
+    /// to release. Shared parts count once each against the global budget,
+    /// whichever cursors hold them; a principal's budget counts only its
+    /// private bytes.
     ///
-    /// Charges are computed once and updated as entries go, so the work is
-    /// bounded by the live entries times the evictions. Under byte pressure
+    /// When the incoming cursor fits, this is one pass over the entries plus
+    /// one map of distinct shared parts; nothing is sorted. Otherwise the
+    /// entries are sorted once, each entry's parts are mapped once, and each
+    /// eviction costs only the evicted entry's parts. Under byte pressure
     /// alone, a cursor whose every shared part the incoming cursor also holds
     /// frees almost nothing, so it is passed over while any other candidate
     /// remains.
@@ -678,15 +685,52 @@ where
         &self,
         inner: &mut CursorRegistryInner<Principal, Lookup, State>,
         principal: &Principal,
-        retain: Option<CursorToken>,
+        spared: Option<&CursorBinding<Principal, Lookup>>,
         incoming_bytes: usize,
         incoming_shared: &SharedRetention,
     ) -> Result<bool, CursorRegistrationError> {
+        let counted = |entry: &CursorEntry<Principal, Lookup, State>| {
+            spared.is_none_or(|binding| &entry.binding != binding)
+        };
+        let principal_fits = |count: usize, bytes: usize| {
+            count < MAX_LIVE_CURSORS_PER_PRINCIPAL
+                && bytes.saturating_add(incoming_bytes) <= MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
+        };
+        let (mut principal_count, mut principal_bytes, live) =
+            inner.entries.values().filter(|entry| counted(entry)).fold(
+                (0_usize, 0_usize, 0_usize),
+                |(count, bytes, live), entry| {
+                    if &entry.binding.principal == principal {
+                        (
+                            count + 1,
+                            bytes.saturating_add(entry.retained_bytes),
+                            live + 1,
+                        )
+                    } else {
+                        (count, bytes, live + 1)
+                    }
+                },
+            );
+        if principal_fits(principal_count, principal_bytes)
+            && live < MAX_LIVE_CURSORS
+            && charged_bytes(
+                std::iter::once((incoming_bytes, incoming_shared)).chain(
+                    inner
+                        .entries
+                        .values()
+                        .filter(|entry| counted(entry))
+                        .map(|entry| (entry.retained_bytes, &entry.shared)),
+                ),
+            ) <= MAX_LIVE_CURSOR_BYTES
+        {
+            return Ok(false);
+        }
+
         // Oldest first; on equal ticks, the first token in token order.
         let mut ordered = inner
             .entries
             .iter()
-            .filter(|(token, _)| Some(**token) != retain)
+            .filter(|(_, entry)| counted(entry))
             .map(|(token, entry)| (entry.created_at, *token))
             .collect::<Vec<_>>();
         ordered.sort_unstable();
@@ -701,20 +745,8 @@ where
             });
 
         let mut evicted = false;
-        let (mut principal_count, mut principal_bytes) =
-            callers
-                .iter()
-                .fold((0_usize, 0_usize), |(count, bytes), token| {
-                    let private = inner
-                        .entries
-                        .get(token)
-                        .map_or(0, |entry| entry.retained_bytes);
-                    (count + 1, bytes.saturating_add(private))
-                });
         let mut caller_victims = callers.iter();
-        while principal_count >= MAX_LIVE_CURSORS_PER_PRINCIPAL
-            || principal_bytes.saturating_add(incoming_bytes) > MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
-        {
+        while !principal_fits(principal_count, principal_bytes) {
             let token = caller_victims
                 .next()
                 .ok_or(CursorRegistrationError::ExceedsBudget)?;
@@ -750,45 +782,59 @@ where
             .map(|part| part.identity())
             .collect::<std::collections::BTreeSet<_>>();
         let mut live = 0_usize;
-        for (token, entry) in &inner.entries {
-            if Some(*token) == retain {
-                continue;
-            }
+        for entry in inner.entries.values().filter(|entry| counted(entry)) {
             live += 1;
             charged = charged.saturating_add(entry.retained_bytes);
             hold(&entry.shared, &mut charged);
         }
         // The calling principal's own cursors go first, then everyone else's.
-        let mut victims = callers
+        // Count pressure takes the next in that order; byte pressure alone
+        // takes the next that frees a part the incoming cursor does not hold,
+        // decided once per candidate, and only then the rest in order.
+        let victims = callers
             .into_iter()
             .chain(others)
             .filter(|token| inner.entries.contains_key(token))
             .collect::<Vec<_>>();
+        let (freeing, holding): (Vec<_>, Vec<_>) = (0..victims.len()).partition(|&index| {
+            inner.entries.get(&victims[index]).is_some_and(|entry| {
+                let parts = entry.shared.parts();
+                parts.is_empty()
+                    || parts
+                        .iter()
+                        .any(|part| !incoming.contains(&part.identity()))
+            })
+        });
+        let preferred = freeing.into_iter().chain(holding).collect::<Vec<_>>();
+        let mut taken = vec![false; victims.len()];
+        let (mut next_in_order, mut next_preferred) = (0_usize, 0_usize);
         loop {
             let count_exceeded = live >= MAX_LIVE_CURSORS;
             if !count_exceeded && charged <= MAX_LIVE_CURSOR_BYTES {
                 break;
             }
-            let frees_shared = |token: &CursorToken| {
-                inner.entries.get(token).is_some_and(|entry| {
-                    let parts = entry.shared.parts();
-                    parts.is_empty()
-                        || parts
-                            .iter()
-                            .any(|part| !incoming.contains(&part.identity()))
-                })
-            };
-            let position = if count_exceeded {
-                (!victims.is_empty()).then_some(0)
+            let index = if count_exceeded {
+                while taken.get(next_in_order).copied().unwrap_or(false) {
+                    next_in_order += 1;
+                }
+                next_in_order
             } else {
-                victims
-                    .iter()
-                    .position(frees_shared)
-                    .or_else(|| (!victims.is_empty()).then_some(0))
+                while preferred
+                    .get(next_preferred)
+                    .is_some_and(|&index| taken[index])
+                {
+                    next_preferred += 1;
+                }
+                preferred
+                    .get(next_preferred)
+                    .copied()
+                    .unwrap_or(victims.len())
             };
-            let position = position.ok_or(CursorRegistrationError::ExceedsBudget)?;
-            let token = victims.remove(position);
-            let Some(entry) = inner.entries.remove(&token) else {
+            let token = victims
+                .get(index)
+                .ok_or(CursorRegistrationError::ExceedsBudget)?;
+            taken[index] = true;
+            let Some(entry) = inner.entries.remove(token) else {
                 continue;
             };
             live -= 1;
@@ -3255,7 +3301,7 @@ mod tests {
                 .make_room(
                     &mut inner,
                     &u16::MAX,
-                    Some(token(0)),
+                    Some(&binding(0, 0)),
                     0,
                     &SharedRetention::default(),
                 )
@@ -4861,5 +4907,264 @@ mod tests {
             1_024 + retention_of(std::slice::from_ref(&second_view)).bytes(),
             "the charge is exactly the pinned bytes of the live cursor"
         );
+    }
+
+    /// Two concurrent retries of one published cursor's query both supersede
+    /// the published cursor, never each other, and neither charges nor evicts
+    /// it: when both fail, the client's published cursor still resolves.
+    // req: QRY-002
+    #[test]
+    fn failed_concurrent_retries_keep_the_published_cursor() {
+        let clock = Arc::new(FixedClock::at(0));
+        let registry: CursorRegistry<u32, u32, u32, _, _> =
+            CursorRegistry::new(SequentialGenerator::new(), Arc::clone(&clock));
+        // Three frontiers of one large view: each fits, no two together do.
+        let published_view = delta_snapshot(110_000);
+        let first_retry_view = delta_snapshot(110_000);
+        let second_retry_view = delta_snapshot(110_000);
+
+        let published = registry
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 1),
+                10,
+                1_024,
+                retention_of(std::slice::from_ref(&published_view)),
+            )
+            .expect("the published cursor fits");
+        registry.publish_exclusive(
+            published.token(),
+            published.binding.clone(),
+            Arc::clone(&published.state),
+        );
+        clock.set_tick(CursorTick(1_000));
+        let first_retry = registry
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 1),
+                11,
+                1_024,
+                retention_of(std::slice::from_ref(&first_retry_view)),
+            )
+            .expect("the first retry fits");
+        clock.set_tick(CursorTick(2_000));
+        let second_retry = registry
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 1),
+                12,
+                1_024,
+                retention_of(std::slice::from_ref(&second_retry_view)),
+            )
+            .unwrap_or_else(|_| panic!("the second retry fits"));
+        // Both retries fail: their guards remove only their own tokens.
+        registry.remove(first_retry.token());
+        registry.remove(second_retry.token());
+        assert_eq!(
+            *registry
+                .resolve(published.token(), &CursorBinding::new(1, 1))
+                .expect("the client's published cursor survives failed retries"),
+            10
+        );
+        assert_eq!(registry.active_count().expect("count"), 1);
+
+        assert_eq!(first_retry.supersedes(), Some(published.token()));
+        assert_eq!(
+            second_retry.supersedes(),
+            Some(published.token()),
+            "a retry supersedes the published cursor, not a concurrent retry"
+        );
+        assert!(
+            !second_retry.evicted(),
+            "a retry evicts no same-binding cursor"
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ScheduleStep {
+        Register(usize),
+        Publish(usize),
+        Drop(usize),
+        Evict(usize),
+    }
+
+    /// Every interleaving of `first` and `second`, each kept in its own order.
+    fn interleavings(first: &[ScheduleStep], second: &[ScheduleStep]) -> Vec<Vec<ScheduleStep>> {
+        match (first.split_first(), second.split_first()) {
+            (None, _) => vec![second.to_vec()],
+            (_, None) => vec![first.to_vec()],
+            (Some((head, rest)), Some((other_head, other_rest))) => {
+                let mut schedules = Vec::new();
+                for mut tail in interleavings(rest, second) {
+                    tail.insert(0, *head);
+                    schedules.push(tail);
+                }
+                for mut tail in interleavings(first, other_rest) {
+                    tail.insert(0, *other_head);
+                    schedules.push(tail);
+                }
+                schedules
+            }
+        }
+    }
+
+    /// Two registrations for one binding, each registering and then publishing
+    /// or being dropped, optionally evicted by capacity in between, in every
+    /// interleaving, with and without a published cursor already live. After
+    /// every step the live set matches the model: publishing one leaves a
+    /// concurrent unpublished registration live, dropping that one leaves the
+    /// published one, at most one published cursor survives for the binding,
+    /// an evicted cursor never returns, a registration supersedes only the
+    /// published cursor, and the charge is the sum over the live cursors.
+    // req: QRY-002, OQ-020
+    #[test]
+    fn every_register_publish_drop_evict_schedule_of_two_same_binding_registrations() {
+        use ScheduleStep::{Drop, Evict, Publish, Register};
+        // Index 0 is the already-published cursor; 1 and 2 the registrations.
+        let views = (0..3).map(|_| delta_snapshot(16)).collect::<Vec<_>>();
+        let charge_of =
+            |index: usize| 1_024 + retention_of(std::slice::from_ref(&views[index])).bytes();
+        let lifecycles = |index: usize| {
+            [
+                vec![Register(index), Publish(index)],
+                vec![Register(index), Drop(index)],
+                vec![Register(index), Evict(index), Publish(index)],
+                vec![Register(index), Evict(index), Drop(index)],
+            ]
+        };
+        let mut schedules_run = 0_usize;
+        for already_published in [false, true] {
+            for first in lifecycles(1) {
+                for second in lifecycles(2) {
+                    for schedule in interleavings(&first, &second) {
+                        run_same_binding_schedule(already_published, &schedule, &views, &charge_of);
+                        schedules_run += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            schedules_run > 300,
+            "every interleaving runs: {schedules_run}"
+        );
+    }
+
+    fn run_same_binding_schedule(
+        already_published: bool,
+        schedule: &[ScheduleStep],
+        views: &[Arc<riffdb_columnar::ColumnarSnapshot>],
+        charge_of: &dyn Fn(usize) -> usize,
+    ) {
+        use ScheduleStep::{Drop, Evict, Publish, Register};
+        let clock = Arc::new(FixedClock::at(0));
+        let registry: CursorRegistry<u32, u32, u32, _, _> =
+            CursorRegistry::new(SequentialGenerator::new(), Arc::clone(&clock));
+        let binding = CursorBinding::new(1, 1);
+        // Model: per index, its token, and whether it is live and published.
+        let mut tokens = [None::<CursorToken>; 3];
+        let mut live = [false; 3];
+        let mut published = [false; 3];
+        let register = |index: usize| {
+            registry
+                .register_replacing_with_retention(
+                    binding.clone(),
+                    u32::try_from(index).expect("index"),
+                    1_024,
+                    retention_of(std::slice::from_ref(&views[index])),
+                )
+                .expect("a small cursor registers")
+        };
+        if already_published {
+            let registration = register(0);
+            registry.publish_exclusive(
+                registration.token(),
+                binding.clone(),
+                Arc::clone(&registration.state),
+            );
+            tokens[0] = Some(registration.token());
+            (live[0], published[0]) = (true, true);
+        }
+        let mut states = [None::<Arc<u32>>, None, None];
+        for (tick, step) in schedule.iter().enumerate() {
+            clock.set_tick(CursorTick(1_000 * (tick as u64 + 1)));
+            match *step {
+                Register(index) => {
+                    let expected_supersedes = (0..3).find(|&other| live[other] && published[other]);
+                    let registration = register(index);
+                    assert_eq!(
+                        registration.supersedes(),
+                        expected_supersedes.and_then(|other| tokens[other]),
+                        "{schedule:?}: a registration supersedes only the published cursor"
+                    );
+                    assert!(!registration.evicted(), "{schedule:?}");
+                    tokens[index] = Some(registration.token());
+                    states[index] = Some(Arc::clone(&registration.state));
+                    live[index] = true;
+                }
+                Publish(index) => {
+                    registry.publish_exclusive(
+                        tokens[index].expect("registered"),
+                        binding.clone(),
+                        Arc::clone(states[index].as_ref().expect("registered")),
+                    );
+                    // Publication replaces the binding's other published
+                    // cursor even when capacity already evicted this one, as
+                    // an eviction just after publication would.
+                    for other in 0..3 {
+                        if other != index && published[other] {
+                            live[other] = false;
+                            published[other] = false;
+                        }
+                    }
+                    published[index] = live[index];
+                }
+                Drop(index) => {
+                    // A guard removes only its own unpublished token.
+                    registry.remove(tokens[index].expect("registered"));
+                    live[index] = false;
+                }
+                Evict(index) => {
+                    // Capacity eviction removes the entry under the lock.
+                    registry
+                        .inner
+                        .lock()
+                        .expect("registry")
+                        .entries
+                        .remove(&tokens[index].expect("registered"));
+                    live[index] = false;
+                }
+            }
+            for index in 0..3 {
+                let Some(token) = tokens[index] else {
+                    continue;
+                };
+                assert_eq!(
+                    registry.resolve(token, &binding).is_ok(),
+                    live[index],
+                    "{schedule:?} after {step:?}: cursor {index} liveness"
+                );
+            }
+            let inner = registry.inner.lock().expect("registry");
+            let published_live = inner
+                .entries
+                .values()
+                .filter(|entry| entry.binding == binding && entry.published)
+                .count();
+            drop(inner);
+            assert!(
+                published_live <= 1,
+                "{schedule:?} after {step:?}: at most one published cursor per binding"
+            );
+            assert_eq!(
+                registry.active_count().expect("count") as usize,
+                live.iter().filter(|live| **live).count(),
+                "{schedule:?} after {step:?}"
+            );
+            assert_eq!(
+                live_charge(&registry),
+                (0..3)
+                    .filter(|&index| live[index])
+                    .map(charge_of)
+                    .sum::<usize>(),
+                "{schedule:?} after {step:?}: the charge is the sum over the live cursors"
+            );
+        }
     }
 }
