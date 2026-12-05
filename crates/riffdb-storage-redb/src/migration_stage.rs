@@ -2232,6 +2232,8 @@ fn immutable_history_digest(
         ]
         .into_iter()
         .any(|namespace| namespace.metadata_key() == Some(key.value()))
+            // ADR-0420 Amendment 5: the fold advances its watermark freely.
+            || crate::layout::is_engine_derived_meta_key(key.value())
         {
             continue;
         }

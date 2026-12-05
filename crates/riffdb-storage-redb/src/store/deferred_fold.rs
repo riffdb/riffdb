@@ -1,0 +1,186 @@
+//! ADR-0420 Amendments 5 and 6: the fold of a direct commit's deferred rows,
+//! and their re-derivation when a store opens.
+
+use super::*;
+use crate::deferred_rows::{DeferredTable, RunBuilder, Snapshot};
+
+#[cfg(test)]
+thread_local! {
+    /// Opens on this thread start no background fold; a deterministic test
+    /// folds explicitly.
+    pub(crate) static SUPPRESS_BACKGROUND_FOLD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+impl SharedRedb {
+    /// Folds the oldest runs of the published map, at most one batch, into
+    /// redb in one transaction that advances the `META` fold watermark, and
+    /// publishes the map without them with its root (Amendment 5 item 2).
+    /// Returns whether anything was folded.
+    pub(crate) fn fold_deferred_rows_once(&self) -> Result<bool, StorageError> {
+        let _lease = self.mutation_gate.acquire()?;
+        self.fold_deferred_rows_once_under_lease()
+    }
+
+    /// As [`Self::fold_deferred_rows_once`] for a caller that holds the
+    /// mutation lease.
+    pub(crate) fn fold_deferred_rows_once_under_lease(&self) -> Result<bool, StorageError> {
+        if self.write_fenced.load(Ordering::Acquire) {
+            return Err(self.fenced_write_refusal());
+        }
+        // Under the lease the published map is the current root's.
+        let published = self.deferred_rows.current()?;
+        let Some(plan) = published.fold_plan(self.deferred_rows.limits.fold_batch_entries()) else {
+            return Ok(false);
+        };
+        let mut transaction = self.database.begin_write().map_err(transaction_error)?;
+        transaction.set_two_phase_commit(self.application_commit_profile.uses_two_phase());
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        if let Err(error) = crate::deferred_rows::apply_changes(&transaction, &plan.changes)
+            .and_then(|()| crate::deferred_rows::write_watermark(&transaction, plan.watermark))
+        {
+            drop(transaction.abort());
+            if error.kind() == StorageErrorKind::CorruptData {
+                self.fence_writes(None);
+            }
+            return Err(error);
+        }
+        self.deferred_rows.stage(plan.remaining)?;
+        let committed = self.commit_durable(transaction);
+        let unconsumed = self.deferred_rows.take_staged();
+        committed?;
+        if unconsumed?.is_some() {
+            self.fence_writes(None);
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        self.deferred_rows.note_fold(plan.committed_entries);
+        if let Err(error) = self.refresh_durable_read_frontier() {
+            self.fence_writes(error.capacity_refusal());
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Folds every deferred row (a graceful close, or a handle that does not
+    /// defer). Bounded: the map never exceeds the writer-wait trigger.
+    pub(crate) fn fold_all_deferred_rows(&self) -> Result<(), StorageError> {
+        while self.fold_deferred_rows_once()? {}
+        Ok(())
+    }
+
+    /// As [`Self::fold_all_deferred_rows`] under the caller's mutation lease.
+    pub(crate) fn fold_all_deferred_rows_under_lease(&self) -> Result<(), StorageError> {
+        while self.fold_deferred_rows_once_under_lease()? {}
+        Ok(())
+    }
+
+    /// Amendment 5 item 3: derives the rows of every segment and standalone
+    /// intent past the fold watermark into the map, from `COMMITS`, `OUTBOX`
+    /// and the current `OUTBOX_STATUS`. The suffix is bounded by the fold's
+    /// writer-wait trigger, so this does no history-proportional work.
+    pub(crate) fn recover_deferred_rows(&self) -> Result<(), StorageError> {
+        let read = self.database.begin_read().map_err(transaction_error)?;
+        let meta = match read.open_table(META) {
+            Ok(meta) => meta,
+            // An uninitialized store has deferred nothing.
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(error) => return Err(table_error(error)),
+        };
+        let Some(watermark) = crate::deferred_rows::read_watermark(&meta)? else {
+            return Ok(());
+        };
+        drop(meta);
+        let Some(first) = watermark.checked_add(1).and_then(CommitSequence::new) else {
+            return Ok(());
+        };
+        let max_run = self.deferred_rows.limits.max_run_entries();
+        let commits = read.open_table(COMMITS).map_err(table_error)?;
+        let statuses = read.open_table(OUTBOX_STATUS).map_err(table_error)?;
+        let pending = |run: &mut RunBuilder, event_key: &[u8]| -> Result<(), StorageError> {
+            let status = statuses.get(event_key).map_err(precommit_storage_error)?;
+            if let Some(state) =
+                crate::outbox_pending::state_for_status(status.as_ref().map(|row| row.value()))?
+            {
+                run.put(
+                    DeferredTable::OutboxPending,
+                    &crate::outbox_pending::encode_key(state, event_key),
+                    &crate::outbox_pending::VALUE,
+                )?;
+            }
+            Ok(())
+        };
+        let mut snapshot = Snapshot::default().with_watermark(Some(watermark));
+        let mut run = RunBuilder::default();
+        let mut run_rows = 0_usize;
+        let start = crate::keys::encode_application_sequence_key(first);
+        for entry in commits
+            .range::<&[u8]>(start.as_slice()..)
+            .map_err(precommit_storage_error)?
+        {
+            let (_, value) = entry.map_err(precommit_storage_error)?;
+            let resolved = crate::history_stub::resolve_commits_value(value.value())?;
+            let Some(segment) = crate::command_locators::decode_commits_segment(&resolved)? else {
+                continue;
+            };
+            let rows = crate::command_locators::segment_rows(&segment)?;
+            for (key, value) in &rows {
+                run.put(DeferredTable::CommandLocators, key, value)?;
+            }
+            for event_key in crate::outbox_pending::segment_event_keys(&rows) {
+                pending(&mut run, &event_key)?;
+            }
+            run.note_segment(segment.last_commit_sequence().get());
+            run_rows = run_rows.saturating_add(rows.len().saturating_mul(2));
+            if run_rows >= max_run / 2 {
+                snapshot = snapshot.with_run(std::mem::take(&mut run).finish(), max_run);
+                run_rows = 0;
+            }
+        }
+        let intents = read
+            .open_table(crate::layout::OUTBOX)
+            .map_err(table_error)?;
+        let lower = crate::keys::encode_event_key(riffdb_types::EventId::new(first, 0));
+        for entry in intents
+            .range::<&[u8]>(lower.as_slice()..)
+            .map_err(precommit_storage_error)?
+        {
+            let (key, _) = entry.map_err(precommit_storage_error)?;
+            pending(&mut run, key.value())?;
+        }
+        snapshot = snapshot.with_run(run.finish(), max_run);
+        drop((commits, statuses, intents, read));
+        self.publish_deferred_rows_without_commit(snapshot)?;
+        self.refresh_durable_read_frontier()
+    }
+
+    /// Opens the deferred-rows lifecycle of this handle: re-derives the
+    /// suffix, then a Hardened source handle defers and folds in the
+    /// background, a private validation handle only reads, and any other
+    /// handle (Standard, offline, follower) folds the suffix now, since its
+    /// writers write rows in their own transactions.
+    pub(crate) fn open_deferred_rows(self: &Arc<Self>) -> Result<(), StorageError> {
+        self.recover_deferred_rows()?;
+        // A private validation handle never writes: it reads the map.
+        if self.open_mode.is_private_validation() {
+            return Ok(());
+        }
+        if !(self.is_source_mode()
+            && self.application_commit_profile == RedbCommitProfile::Hardened)
+        {
+            return self.fold_all_deferred_rows();
+        }
+        self.deferred_rows.enable();
+        #[cfg(test)]
+        if SUPPRESS_BACKGROUND_FOLD.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        crate::deferred_rows::spawn_fold_thread(self)?;
+        // A recovered suffix past the start trigger folds now.
+        if self.deferred_rows.needs_fold()? {
+            self.deferred_rows.request_fold();
+        }
+        Ok(())
+    }
+}

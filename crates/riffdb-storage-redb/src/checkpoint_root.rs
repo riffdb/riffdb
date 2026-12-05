@@ -510,6 +510,8 @@ pub(crate) struct CheckpointRoot {
     // A resolver holds no shared engine.
     history_resolver: Option<crate::history_stub::SnapshotHistoryResolverRef>,
     engine: Option<CheckpointEngineCustody>,
+    /// ADR-0420 Amendment 6: the deferred-rows map published with this root.
+    deferred: crate::deferred_rows::Snapshot,
     // Cached handles, transaction and engine disappear before this owner;
     // tracking covers residual weak ownership.
     allocation_control: riffdb_types::OwnedCapacitySharedV1<RootAllocationControl>,
@@ -613,6 +615,7 @@ impl CheckpointRoot {
             transaction,
             history_resolver: None,
             engine: None,
+            deferred: crate::deferred_rows::Snapshot::default(),
             allocation_control: riffdb_types::OwnedCapacitySharedV1::new(RootAllocationControl {
                 provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(
                 ),
@@ -628,6 +631,17 @@ impl CheckpointRoot {
         self.engine = Some(engine.into());
         self.history_resolver = resolver;
         self
+    }
+
+    /// Attaches the deferred-rows map published with this root's epoch.
+    pub(crate) fn with_deferred_rows(mut self, deferred: crate::deferred_rows::Snapshot) -> Self {
+        self.deferred = deferred;
+        self
+    }
+
+    /// The deferred-rows map published with this root (ADR-0420 Amendment 6).
+    pub(crate) fn deferred_rows(&self) -> &crate::deferred_rows::Snapshot {
+        &self.deferred
     }
 
     pub(crate) fn resolve_command_segment_value<'a>(
@@ -737,6 +751,13 @@ impl CheckpointRoot {
         table: JournalTable,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, JournalIoError> {
+        if let Some(deferred) = crate::deferred_rows::DeferredTable::of(table)
+            && !self.deferred.is_empty()
+        {
+            let base = self.read_value_inner(table, key)?;
+            return crate::deferred_rows::merge_point(self.deferred.point(deferred, key), base)
+                .map_err(|_| JournalIoError::Corrupt);
+        }
         if crate::query_diagnostics::query_execute_diagnostics_enabled()
             && crate::journal::byte_table_definition(table).is_some()
         {

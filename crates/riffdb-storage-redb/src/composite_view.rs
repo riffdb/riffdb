@@ -553,6 +553,16 @@ impl RedbCompositeMutationStage {
                 })
                 .map_err(invalid_shape)
             });
+        // ADR-0420 Amendment 6: the checkpoint's deferred-rows map.
+        let rows = crate::deferred_rows::merge_range(
+            self.root.deferred_rows(),
+            journal_table(table),
+            start_inclusive,
+            end_exclusive,
+            false,
+            rows,
+            || StorageValueError::InvalidShape,
+        );
         self.stage
             .merge_bounded(
                 table,
@@ -884,6 +894,16 @@ impl RedbCompositeReadView {
                 })
                 .map_err(invalid_shape)
             });
+        // ADR-0420 Amendment 6: the checkpoint's deferred-rows map.
+        let rows = crate::deferred_rows::merge_range(
+            self.root.deferred_rows(),
+            journal_table(table),
+            start_inclusive,
+            end_exclusive,
+            false,
+            rows,
+            || StorageValueError::InvalidShape,
+        );
         self.overlay
             .merge_bounded(
                 table,
@@ -927,6 +947,15 @@ impl RedbCompositeReadView {
                 })
                 .map_err(invalid_shape)
             });
+        let rows = crate::deferred_rows::merge_range(
+            self.root.deferred_rows(),
+            journal_table(table),
+            start_inclusive,
+            end_exclusive,
+            true,
+            rows,
+            || StorageValueError::InvalidShape,
+        );
         self.overlay
             .merge_bounded_reverse(
                 table,

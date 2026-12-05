@@ -15,6 +15,7 @@
 mod support;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use riffdb_proto::v1;
 use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 
@@ -25,6 +26,9 @@ const ORDERED_PER_ROUND: u64 = 320;
 const LOWERED_SCHEDULED_TRANSITIONS: u64 = 512;
 const COMMITS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("commits");
 const COMMAND_LOCATORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("command_locators");
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// ADR-0420 Amendment 5: the last sequence whose deferred rows redb holds.
+const FOLD_WATERMARK: &str = "command_row_fold_watermark/v1";
 /// Allocations, each emitting one event no destination delivers.
 const ALLOCATIONS: u64 = 64;
 /// Kind byte of a provenance row: exactly one per command.
@@ -168,39 +172,126 @@ async fn a_checkpoint_writes_exactly_the_rows_its_writer_derived() -> TestResult
     Ok(())
 }
 
-// req: TXN-042, REC-001
-/// ADR-0420 Amendment 4: a Hardened commit writes the locator rows its
-/// writer derived from each segment's manifest instead of decoding the
-/// segment it just built, and they are exactly the rows of the segment, so
-/// every acknowledged command's retry resolves from its own row after a
-/// reopen.
+// req: TXN-042, REC-001, REC-005
+/// ADR-0420 Amendment 5 item 5 (OBL-0420-12): a Hardened daemon's direct
+/// commits defer their locator and pending-outbox rows, so a kill after
+/// acknowledged commits and before their fold leaves them above the `META`
+/// fold watermark with no rows in redb. The reopen re-derives them: every
+/// acknowledged command's retry replays, the commands' provenance resolves,
+/// and every pending outbox entry is counted. After the next fold, at the
+/// clean close, the table holds exactly one provenance row per command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_hardened_commit_writes_exactly_the_rows_its_writer_derived() -> TestResult<()> {
-    let mut database = Database::hardened("locator-hardened-writer-rows")?;
+async fn a_hardened_reopen_derives_the_rows_past_the_fold_watermark() -> TestResult<()> {
+    let mut database = Database::hardened("locator-hardened-fold-watermark")?;
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database.bootstrap_and_deploy(address).await?;
-    let acknowledged = database.write(address, ORDERED_PER_ROUND, false).await?;
-    daemon.shutdown()?;
-    let evidence = database.derivation_evidence()?;
-    let count = |line: &str| evidence.iter().filter(|seen| seen.as_str() == line).count();
-    let decoded = count("direct_segment decoded");
-    if decoded != 0 {
+    let mut acknowledged = database.write(address, ORDERED_PER_ROUND, false).await?;
+    acknowledged.extend(database.allocate(address, ALLOCATIONS).await?);
+    // Killed, not closed: nothing folds the rows these commands deferred.
+    drop(daemon);
+    let lowest = acknowledged
+        .iter()
+        .map(|entry| entry.commit_sequence)
+        .min()
+        .ok_or_else(|| failure("no command was acknowledged"))?;
+    let (watermark, provenance) = fold_state(&database.database)?;
+    let Some(watermark) = watermark else {
+        return Err(failure(
+            "the killed Hardened store has no fold watermark: its commits wrote their rows",
+        ));
+    };
+    if watermark >= lowest {
         return Err(failure(format!(
-            "the Hardened writer decoded {decoded} segment(s) it had just built"
+            "the fold watermark {watermark} covers acknowledged sequence {lowest}"
         )));
     }
-    if count("direct_segment writer_rows") == 0 {
-        return Err(failure("no Hardened commit wrote its writer's rows"));
-    }
-    if locators_match_commits(&database.database, "after Hardened commits")? == 0 {
-        return Err(failure("the Hardened commits wrote no command"));
+    if let Some(row) = provenance.iter().find(|first| **first > watermark) {
+        return Err(failure(format!(
+            "segment {row} above the watermark {watermark} has a provenance row before its fold"
+        )));
     }
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database.verify_recovered(address, &acknowledged).await?;
+    let metadata = database.authenticated()?;
+    let mut client = database.connect(address).await?;
+    for entry in &acknowledged {
+        let traced = rpc(
+            "provenance of an acknowledged command",
+            client.trace_provenance(
+                v1::TraceProvenanceRequest {
+                    request_id: request_id()?,
+                    selector: Some(v1::ProvenanceSelection {
+                        selection: Some(v1::provenance_selection::Selection::CommitSequence(
+                            entry.commit_sequence,
+                        )),
+                    }),
+                },
+                &metadata,
+            ),
+        )
+        .await?;
+        match traced.result {
+            Some(v1::trace_provenance_response::Result::Found(provenance))
+                if provenance.commit_sequence == entry.commit_sequence => {}
+            other => {
+                return Err(failure(format!(
+                    "the provenance of command {} at {} did not resolve: {other:?}",
+                    entry.index, entry.commit_sequence
+                )));
+            }
+        }
+    }
+    let stats = database.stats(address).await?;
+    if stats.pending_outbox_deliveries != Some(ALLOCATIONS) {
+        return Err(failure(format!(
+            "the reopened store counts {:?} pending outbox deliveries, not {ALLOCATIONS}",
+            stats.pending_outbox_deliveries
+        )));
+    }
     daemon.shutdown()?;
+    let materialized = locators_match_commits(&database.database, "after the fold")?;
+    let highest = acknowledged
+        .iter()
+        .map(|entry| entry.commit_sequence)
+        .max()
+        .unwrap_or(0);
+    if materialized < highest {
+        return Err(failure(format!(
+            "the fold left acknowledged sequence {highest} past the rows' tail {materialized}"
+        )));
+    }
+    if fold_state(&database.database)?.0 != Some(materialized) {
+        return Err(failure("the clean close left rows unfolded"));
+    }
     Ok(())
+}
+
+/// The closed store's fold watermark and the first sequences of the
+/// segments that have a provenance row.
+fn fold_state(path: &std::path::Path) -> TestResult<(Option<u64>, BTreeSet<u64>)> {
+    let engine = redb::Database::open(path)?;
+    let read = engine.begin_read()?;
+    let meta = read.open_table(META)?;
+    let watermark = match meta.get(FOLD_WATERMARK)? {
+        None => None,
+        Some(value) => match value.value() {
+            [1, sequence @ ..] if sequence.len() == 8 => {
+                Some(u64::from_be_bytes(sequence.try_into()?))
+            }
+            _ => return Err(failure("the fold watermark is malformed")),
+        },
+    };
+    let locators = read.open_table(COMMAND_LOCATORS)?;
+    let mut provenance = BTreeSet::new();
+    for entry in locators.iter()? {
+        let (key, value) = entry?;
+        if key.value().first() == Some(&PROVENANCE_KIND) {
+            provenance.insert(u64::from_be_bytes(value.value()[2..10].try_into()?));
+        }
+    }
+    Ok((watermark, provenance))
 }
 
 /// Lines of the database's derivation evidence that began a count of the

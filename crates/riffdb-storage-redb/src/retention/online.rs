@@ -964,6 +964,9 @@ impl RedbOperationalPorts {
         let mut materializing = digesting;
         let mut deleting = digesting;
         let result = (|| {
+            // ADR-0420 Amendment 5 item 4: a step covers only sequences at or
+            // below the fold watermark, so it first folds through its last.
+            write.fold_deferred_through(plan.last)?;
             let (content_digest, counts) = digest_and_count_range(write, plan.first, plan.last)?;
             materializing = std::time::Instant::now();
             let range_size = plan

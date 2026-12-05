@@ -436,6 +436,13 @@ pub fn recovery_authority_snapshot_v1(
         if excluded {
             continue;
         }
+        // ADR-0420 Amendment 5: the fold watermark records how far redb
+        // holds the engine-derived rows, which this snapshot leaves out with
+        // their tables; whether a command's rows were deferred or written
+        // directly is not authority.
+        if crate::layout::is_engine_derived_meta_key(key.value()) {
+            continue;
+        }
         hash_component(&mut hasher, key.value().as_bytes());
         hash_component(&mut hasher, value.value());
     }

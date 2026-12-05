@@ -98,6 +98,7 @@ mod command_prefix;
 mod command_segment_preparation;
 mod compaction;
 mod control_store;
+mod deferred_rows;
 mod derivation_evidence;
 mod source_turn_evidence;
 pub use control_store::{

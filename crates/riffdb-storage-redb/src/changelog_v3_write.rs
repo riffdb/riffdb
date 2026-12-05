@@ -38,6 +38,8 @@ pub(crate) struct PreparedImmediateReceipt {
     transaction: WriteTransaction,
     footprint: crate::source_continuation::SourceContinuationFootprint,
     source_usage: crate::source_usage_footprint::SourceUsageFootprint,
+    /// ADR-0420 Amendment 6: the deferred-rows map to publish with this root.
+    deferred: Option<crate::deferred_rows::Snapshot>,
 }
 
 impl PreparedImmediateReceipt {
@@ -86,6 +88,7 @@ impl PreparedImmediateReceipt {
             transaction,
             footprint,
             source_usage,
+            deferred: None,
         })
     }
 
@@ -93,11 +96,22 @@ impl PreparedImmediateReceipt {
     /// Command locators are rows of this same transaction (ADR-0420), so no
     /// commit depends on any in-memory directory's readiness.
     pub(crate) fn commit(self, shared: &SharedRedb) -> Result<(), StorageError> {
-        shared.commit_with_source_usage_footprint(
+        // ADR-0420 Amendment 6: a staged map is installed only with this
+        // commit's root; whatever the outcome, none outlives this call.
+        if let Some(deferred) = self.deferred {
+            shared.deferred_rows.stage(deferred)?;
+        }
+        let committed = shared.commit_with_source_usage_footprint(
             self.transaction,
             self.footprint,
             self.source_usage,
-        )?;
+        );
+        let unconsumed = shared.deferred_rows.take_staged();
+        committed?;
+        if unconsumed?.is_some() {
+            shared.fence_writes(None);
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
         #[cfg(test)]
         crash_edge("committed");
         Ok(())
@@ -150,6 +164,9 @@ pub(crate) struct CapturedImmediateWrite {
     tables: BTreeSet<&'static str>,
     source: ChangelogAttributionV3,
     footprint: crate::source_continuation::SourceContinuationFootprint,
+    /// ADR-0420 Amendments 5 and 6: when set, this direct transaction defers
+    /// its locator and pending-outbox rows to the deferred-rows map.
+    deferred: Option<std::cell::RefCell<crate::deferred_rows::Stage>>,
 }
 
 impl CapturedImmediateWrite {
@@ -234,7 +251,197 @@ impl CapturedImmediateWrite {
             tables,
             source,
             footprint,
+            deferred: None,
         })
+    }
+
+    /// Defers this transaction's locator and pending-outbox rows to the
+    /// deferred-rows map, from `base`, the map published with the root this
+    /// transaction began from (ADR-0420 Amendments 5 and 6).
+    pub(crate) fn defer_derived_rows(&mut self, stage: crate::deferred_rows::Stage) {
+        self.deferred = Some(std::cell::RefCell::new(stage));
+    }
+
+    fn deferral(
+        &self,
+    ) -> Result<Option<std::cell::RefMut<'_, crate::deferred_rows::Stage>>, StorageError> {
+        self.deferred
+            .as_ref()
+            .map(|stage| {
+                stage
+                    .try_borrow_mut()
+                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
+            })
+            .transpose()
+    }
+
+    /// Merges a range of this transaction's `table` with the deferred rows
+    /// it and the map hold; any other table's range is returned unchanged.
+    pub(crate) fn merge_deferred_range<I>(
+        &self,
+        table: crate::journal::JournalTable,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        rows: I,
+        max_rows: usize,
+    ) -> Result<Vec<crate::deferred_rows::Row>, StorageError>
+    where
+        I: Iterator<Item = Result<crate::deferred_rows::Row, StorageError>>,
+    {
+        let corrupt = || storage_error(StorageErrorKind::CorruptData);
+        match self.deferral()? {
+            Some(stage) => stage
+                .merge(table, start, end, reverse, rows, corrupt)
+                .take(max_rows)
+                .collect(),
+            None => rows.take(max_rows).collect(),
+        }
+    }
+
+    /// A prune step covers only sequences at or below the fold watermark
+    /// (Amendment 5 item 4): it first folds, in this transaction, every
+    /// deferred row up to `through`.
+    pub(crate) fn fold_deferred_through(&self, through: u64) -> Result<(), StorageError> {
+        if let Some(mut stage) = self.deferral()? {
+            stage.fold_through(&self.transaction, through)?;
+        }
+        Ok(())
+    }
+
+    /// A segment's derived rows: staged when this transaction defers and the
+    /// segment lies above the watermark, otherwise written here.
+    fn derive_segment_rows(
+        &self,
+        first_sequence: u64,
+        last_sequence: u64,
+        rows: &[crate::command_locators::LocatorRow],
+    ) -> Result<(), StorageError> {
+        use crate::deferred_rows::DeferredTable;
+        let event_keys = crate::outbox_pending::segment_event_keys(rows);
+        let Some(mut stage) = self.deferral()? else {
+            crate::command_locators::insert_segment_rows(&self.transaction, rows)?;
+            return crate::outbox_pending::insert_pending(&self.transaction, &event_keys);
+        };
+        match stage.watermark() {
+            None => {
+                let start = first_sequence
+                    .checked_sub(1)
+                    .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+                crate::deferred_rows::write_watermark(&self.transaction, start)?;
+                stage.start_at(start);
+            }
+            Some(watermark) if first_sequence <= watermark => {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            Some(_) => {}
+        }
+        let run = stage.run_mut();
+        for (key, value) in rows {
+            run.put(DeferredTable::CommandLocators, key, value)?;
+        }
+        for event_key in &event_keys {
+            run.put(
+                DeferredTable::OutboxPending,
+                &crate::outbox_pending::encode_key(crate::outbox_pending::STATE_PENDING, event_key),
+                &crate::outbox_pending::VALUE,
+            )?;
+        }
+        run.note_segment(last_sequence);
+        Ok(())
+    }
+
+    /// Fresh standalone intents enter state 1: staged above the watermark,
+    /// otherwise written here (ADR-0420 Amendment 1).
+    pub(crate) fn derive_pending_intents(
+        &self,
+        event_keys: &[Vec<u8>],
+    ) -> Result<(), StorageError> {
+        use crate::deferred_rows::DeferredTable;
+        let mut stage = self.deferral()?;
+        let mut direct = Vec::new();
+        for event_key in event_keys {
+            let sequence = crate::keys::decode_event_key(event_key)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
+                .commit_sequence()
+                .get();
+            match stage.as_mut() {
+                Some(stage)
+                    if stage
+                        .watermark()
+                        .is_some_and(|watermark| sequence > watermark) =>
+                {
+                    stage.run_mut().put(
+                        DeferredTable::OutboxPending,
+                        &crate::outbox_pending::encode_key(
+                            crate::outbox_pending::STATE_PENDING,
+                            event_key,
+                        ),
+                        &crate::outbox_pending::VALUE,
+                    )?;
+                }
+                _ => direct.push(event_key.clone()),
+            }
+        }
+        drop(stage);
+        crate::outbox_pending::insert_pending(&self.transaction, &direct)
+    }
+
+    /// One materialized status put moves its event's pending-outbox row
+    /// (ADR-0420 Amendment 1): in the map when the event lies above the
+    /// watermark, whose row the map then holds, otherwise in redb.
+    pub(crate) fn derive_status_change(
+        &self,
+        event_key: &[u8],
+        prior: Option<&[u8]>,
+        next: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        use crate::deferred_rows::DeferredTable;
+        let sequence = crate::keys::decode_event_key(event_key)
+            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
+            .commit_sequence()
+            .get();
+        let mut stage = self.deferral()?;
+        let Some(stage) = stage.as_mut().filter(|stage| {
+            stage
+                .watermark()
+                .is_some_and(|watermark| sequence > watermark)
+        }) else {
+            return crate::outbox_pending::apply_status_change(
+                &self.transaction,
+                event_key,
+                prior,
+                next,
+            );
+        };
+        let (delete, put) = crate::outbox_pending::status_change(prior, next)?;
+        if let Some(state) = delete {
+            let key = crate::outbox_pending::encode_key(state, event_key);
+            let present = match stage.point(DeferredTable::OutboxPending, &key) {
+                Some(change) => change.is_some(),
+                None => self
+                    .transaction
+                    .open_table(crate::layout::OUTBOX_PENDING)
+                    .map_err(table_error)?
+                    .get(key.as_slice())
+                    .map_err(precommit_storage_error)?
+                    .is_some(),
+            };
+            if !present {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            stage
+                .run_mut()
+                .tombstone(DeferredTable::OutboxPending, &key);
+        }
+        if let Some(state) = put {
+            stage.run_mut().put(
+                DeferredTable::OutboxPending,
+                &crate::outbox_pending::encode_key(state, event_key),
+                &crate::outbox_pending::VALUE,
+            )?;
+        }
+        Ok(())
     }
 
     /// ADR-0420 locator and pending-outbox rows are engine-derived and never
@@ -284,10 +491,12 @@ impl CapturedImmediateWrite {
             )?
             .stage(&self.transaction)?;
         }
+        let deferred = self.deferred.and_then(|stage| stage.into_inner().finish());
         Ok(PreparedImmediateReceipt {
             transaction: self.transaction,
             footprint,
             source_usage,
+            deferred,
         })
     }
 
@@ -352,7 +561,18 @@ impl CapturedImmediateWrite {
         table: crate::journal::JournalTable,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, crate::journal::JournalIoError> {
-        crate::journal::read_write_value(&self.transaction, table, key)
+        let base = crate::journal::read_write_value(&self.transaction, table, key)?;
+        let Some(deferred) = crate::deferred_rows::DeferredTable::of(table) else {
+            return Ok(base);
+        };
+        let stage = self
+            .deferral()
+            .map_err(|_| crate::journal::JournalIoError::Corrupt)?;
+        match stage {
+            Some(stage) => crate::deferred_rows::merge_point(stage.point(deferred, key), base)
+                .map_err(|_| crate::journal::JournalIoError::Corrupt),
+            None => Ok(base),
+        }
     }
 
     /// Reuses the existing journal mutation validator for direct command
@@ -362,28 +582,94 @@ impl CapturedImmediateWrite {
         &self,
         mutation: &crate::journal::JournalMutation,
     ) -> Result<(), StorageError> {
+        use crate::journal::JournalTable;
         self.capture_journal_mutation(mutation)?;
-        crate::journal::apply_mutation(&self.transaction, mutation)
-            .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
-        if mutation.table() == crate::journal::JournalTable::Commits && mutation.value().is_some() {
-            crate::derivation_evidence::direct_segment(false);
+        let deferring = self.deferred.is_some()
+            && matches!(
+                mutation.table(),
+                JournalTable::Commits | JournalTable::Outbox | JournalTable::OutboxStatus
+            );
+        if !deferring {
+            crate::journal::apply_mutation(&self.transaction, mutation)
+                .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
+            if mutation.table() == JournalTable::Commits && mutation.value().is_some() {
+                crate::derivation_evidence::direct_segment(false);
+            }
+            return Ok(());
         }
-        Ok(())
+        let derive = || -> Result<(), StorageError> {
+            let prior = crate::journal::read_write_value(
+                &self.transaction,
+                mutation.table(),
+                mutation.key(),
+            )
+            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            crate::journal::apply_mutation_underived(&self.transaction, mutation)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            match (mutation.table(), prior.is_some(), mutation.value()) {
+                (JournalTable::Commits, false, Some(value)) => {
+                    let resolved = crate::history_stub::resolve_commits_value(value)?;
+                    if let Some(segment) =
+                        crate::command_locators::decode_commits_segment(&resolved)?
+                    {
+                        let rows = crate::command_locators::segment_rows(&segment)?;
+                        self.derive_segment_rows(
+                            segment.first_commit_sequence().get(),
+                            segment.last_commit_sequence().get(),
+                            &rows,
+                        )?;
+                    }
+                    crate::derivation_evidence::direct_segment(false);
+                    Ok(())
+                }
+                (JournalTable::Outbox, false, Some(_)) => {
+                    self.derive_pending_intents(&[mutation.key().to_vec()])
+                }
+                (JournalTable::OutboxStatus, _, next) => {
+                    self.derive_status_change(mutation.key(), prior.as_deref(), next)
+                }
+                _ => Ok(()),
+            }
+        };
+        derive().map_err(|error| self.capture.refuse(error.kind()))
     }
 
     /// As [`Self::apply_journal_mutation`] for a command segment this
-    /// transaction's writer built, writing the locator rows it derived from
-    /// the segment's manifest instead of decoding the segment again.
+    /// transaction's writer built, with the locator rows it derived from the
+    /// segment's manifest instead of decoding the segment again. A deferring
+    /// transaction stages them (ADR-0420 Amendment 5 item 1).
     pub(crate) fn apply_command_segment(
         &self,
         mutation: &crate::journal::JournalMutation,
         rows: &[crate::command_locators::LocatorRow],
+        sequences: (u64, u64),
     ) -> Result<(), StorageError> {
         self.capture_journal_mutation(mutation)?;
-        crate::journal::apply_commits_put_with_rows(&self.transaction, mutation, rows)
-            .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
-        crate::derivation_evidence::direct_segment(true);
-        Ok(())
+        if self.deferred.is_none() {
+            crate::journal::apply_commits_put_with_rows(&self.transaction, mutation, rows)
+                .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
+            crate::derivation_evidence::direct_segment(true);
+            return Ok(());
+        }
+        if mutation.table() != crate::journal::JournalTable::Commits || mutation.value().is_none() {
+            return Err(self.capture.refuse(StorageErrorKind::CorruptData));
+        }
+        let derive = || -> Result<(), StorageError> {
+            let prior = crate::journal::read_write_value(
+                &self.transaction,
+                mutation.table(),
+                mutation.key(),
+            )
+            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            crate::journal::apply_mutation_underived(&self.transaction, mutation)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            if prior.is_none() {
+                self.derive_segment_rows(sequences.0, sequences.1, rows)?;
+            }
+            crate::derivation_evidence::direct_segment(true);
+            Ok(())
+        };
+        derive().map_err(|error| self.capture.refuse(error.kind()))
     }
 
     /// Records the mutation's exact transaction-current before image.

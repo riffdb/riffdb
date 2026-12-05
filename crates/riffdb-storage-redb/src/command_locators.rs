@@ -228,17 +228,28 @@ pub(crate) fn commits_value_rows(value: &[u8]) -> Result<Option<Vec<LocatorRow>>
 pub(crate) fn canonical_segment_rows(
     bytes: &[u8],
 ) -> Result<Option<Vec<LocatorRow>>, StorageError> {
+    decode_commits_segment(bytes)?
+        .map(|segment| segment_rows(&segment))
+        .transpose()
+}
+
+/// The segment canonical (never stub) COMMITS bytes hold; `None` for a
+/// legacy commit record that is not a segment.
+pub(crate) fn decode_commits_segment(
+    bytes: &[u8],
+) -> Result<Option<StoredCommandSegmentV1>, StorageError> {
     if riffdb_storage_api::locator_segment_decode_work_bound_v1(bytes)
         .map_err(|_| corrupt())?
         .is_none()
     {
         return Ok(None);
     }
-    let segment = crate::command_prefix::decode_segment(bytes)
-        .map_err(|_| corrupt())?
-        .into_parts()
-        .0;
-    segment_rows(&segment).map(Some)
+    Ok(Some(
+        crate::command_prefix::decode_segment(bytes)
+            .map_err(|_| corrupt())?
+            .into_parts()
+            .0,
+    ))
 }
 
 /// Inserts rows without a pre-read. A prior value that differs from the new

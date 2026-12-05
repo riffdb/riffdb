@@ -111,8 +111,7 @@ impl<'a> OutboxWrite<'a> {
             require_prior(expected, previous.as_deref(), event_id)?;
             // ADR-0420 Amendment 1: the direct transition moves the event's
             // pending-outbox row in this same transaction, outside capture.
-            crate::outbox_pending::apply_status_change(
-                transaction.command_locator_transaction(),
+            transaction.derive_status_change(
                 &key,
                 previous.as_deref(),
                 Some(encoded.as_bytes()),

@@ -1443,12 +1443,16 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
         .0;
     // ADR-0420: the sealed receipt commits through the one source-usage root
     // fence and binds no locator generation or capability.
+    // ADR-0420 Amendment 6: the receipt stages its deferred-rows map for
+    // that one commit to install, and takes back whatever the commit left,
+    // whatever its outcome.
     assert_eq!(
         sealed_commit
-            .matches("shared.commit_with_source_usage_footprint(self.transaction,self.footprint,self.source_usage,)?")
+            .matches("letcommitted=shared.commit_with_source_usage_footprint(self.transaction,self.footprint,self.source_usage,);")
             .count(),
         1
     );
+    assert!(sealed_commit.contains("letunconsumed=shared.deferred_rows.take_staged();committed?;"));
     assert!(!sealed_commit.contains("generation"));
     assert!(!sealed_commit.contains("capability"));
     assert!(!sealed_commit.contains("transaction.commit()"));
@@ -1473,8 +1477,10 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
     assert!(!finish.contains(".commit("));
     // ADR-0420: the receipt carries no locator predecessor; locator rows are
     // written by the same transaction.
+    // ADR-0420 Amendment 6: it carries the deferred-rows map its commit
+    // installs.
     assert!(finish.contains(
-        "PreparedImmediateReceipt{transaction:self.transaction,footprint,source_usage,}"
+        "PreparedImmediateReceipt{transaction:self.transaction,footprint,source_usage,deferred,}"
     ));
     assert!(!finish.contains("locator_predecessor"));
     assert!(finish.contains("letmutations=self.capture.finish()?"));

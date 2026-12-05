@@ -81,6 +81,12 @@ pub(crate) fn state_of(status: &[u8]) -> Result<Option<u8>, StorageError> {
     })
 }
 
+/// The row the status `transaction` holds for an event names (absence
+/// names state 1; `Delivered` names none).
+pub(crate) fn state_for_status(status: Option<&[u8]>) -> Result<Option<u8>, StorageError> {
+    prior_state(status)
+}
+
 /// The row a prior status row (or its absence) names.
 fn prior_state(prior: Option<&[u8]>) -> Result<Option<u8>, StorageError> {
     prior.map_or(Ok(Some(STATE_PENDING)), state_of)

@@ -670,6 +670,18 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["3872bc10942dad0d3b6ccf2f38484adb52f05a647033b36e13a1b5e42fdfc504"],
     ),
     (
+        // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold of a
+        // Hardened direct commit's deferred rows. Under the mutation lease and
+        // the write fence it writes only the engine-derived COMMAND_LOCATORS
+        // and OUTBOX_PENDING rows and the engine-derived `META` fold
+        // watermark key, refusing a differing prior row as corruption, in
+        // one durable commit; it opens no Source table.
+        "store/deferred_fold.rs",
+        "fold_deferred_rows_once_under_lease",
+        1,
+        &["9595c173f2ad345a4003ab5108a969aefcb8a467a4dd1d04e60f5903a0d35844"],
+    ),
+    (
         // Renewed for WP-978 (ADR-0399): the legacy-fixture source creation
         // arm is deleted; Fresh V3 initialization is unchanged.
         // Renewed for the WP-1016 review: a write fence names its cause
@@ -799,8 +811,14 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // before-image capture, now one shared helper; it opens only the
         // COMMITS and engine-derived tables the decoding path already did.
         // No source-table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 Amendments 5 and 6): a Hardened
+        // direct commit stages its COMMAND_LOCATORS and OUTBOX_PENDING rows in
+        // the deferred-rows map instead of writing them, and its first
+        // deferring segment writes the engine-derived `META` fold watermark
+        // key; status changes at or below the watermark still write
+        // OUTBOX_PENDING directly. No source-table recipe changed.
         "changelog_v3_write.rs",
-        "97127c873dc878c548dea532f991e4e5ff3a153a41419bc76140b94ed3114392",
+        "5bef8cf9537b759d500aaae59d57bc96a52bd88335188c6ba04e9c24161b559d",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -813,8 +831,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // creates the engine-derived OUTBOX_PENDING table, named with
         // COMMAND_LOCATORS in ENGINE_DERIVED_TABLES; no source-table recipe
         // changed.
+        // Renewed for WP-1015 (ADR-0420 Amendment 5): names the
+        // engine-derived `META` fold watermark key; no table recipe changed.
         "layout.rs",
-        "0b81ea9193e3d9d2d9001057fbcfc1eb078fd64221a9388f213e2c6d0c9b00fe",
+        "c80d0d519a67990e514044b06ae453f0392e2d02c2ce71c02ca184fb65a807ac",
     ),
     (
         // Renewed for WP-998 (ADR-0399): the `cut` module declaration is
@@ -935,9 +955,24 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // checkpoint to write without decoding the segment again; no table
         // recipe changed. Renewed for ADR-0420 Amendment 4: a direct commit
         // passes the writer's derived rows with its segment instead of
-        // decoding it; no table recipe changed.
+        // decoding it; no table recipe changed. Renewed for ADR-0420
+        // Amendments 5 and 6: a Hardened direct write waits off the lease for
+        // fold capacity and stages its derived rows in the deferred-rows map,
+        // readers merge that map over the root, and the fold's own writer is
+        // pinned separately (`store/deferred_fold.rs`); a graceful close
+        // waits, after its lease, for the fold to hold the store for no pass.
+        // No table recipe changed.
         "store.rs",
-        "c607106790213196cdf4c27987a1f9c818051dd3f5f998c8b037d52de41f1a2b",
+        "fe4e6f70604431d029d1b36b92d62a2303fcfdf2c1b8d41732b5a47204a81711",
+    ),
+    (
+        // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
+        // table helpers. `apply_changes` writes only the engine-derived
+        // COMMAND_LOCATORS and OUTBOX_PENDING rows, refusing a differing prior
+        // row, and `write_watermark` only the engine-derived `META` fold
+        // watermark key; neither opens a Source table.
+        "deferred_rows.rs",
+        "7dc4246c1eeb25bff237c4ecb17d1813c5d3fd282f38d137006c7874262cbc17",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
@@ -960,8 +995,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // `ReplicationSourceHolds` rows and open no Source table.
         // Renewed for WP-1015 (ADR-0420 decision 5): locator generation,
         // capability, builder and sidecar code left; no table recipe changed.
+        // Renewed for ADR-0420 Amendment 5: the close barrier folds every
+        // deferred row through the pinned fold writer before the lifecycle
+        // record; no table recipe here changed.
         "store_graceful_close.rs",
-        "dd89cb018a8a4516611402695cfe04cb2175d6d59cbeeb4347b8917a6cba9672",
+        "5cc4fbd9b4ef46c8633c6d05482dc2dec1453c43479ac04010311a1178b649b0",
     ),
     (
         "validated_prefix.rs",

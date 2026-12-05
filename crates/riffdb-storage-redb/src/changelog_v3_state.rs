@@ -84,8 +84,8 @@ fn validate_inventory(root: &CheckpointRoot, catalog: [u8; 32]) -> Result<(), St
     let meta = root.open_table(META).map_err(table_error)?;
     for row in meta.iter().map_err(precommit_storage_error)? {
         let (key, _) = row.map_err(precommit_storage_error)?;
-        let known =
-            crate::catalog_dispatch::lookup(catalog, "meta", key.value().as_bytes())?.is_some();
+        let known = crate::layout::is_engine_derived_meta_key(key.value())
+            || crate::catalog_dispatch::lookup(catalog, "meta", key.value().as_bytes())?.is_some();
         if !known {
             return Err(super::corrupt());
         }

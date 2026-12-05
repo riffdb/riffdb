@@ -95,6 +95,9 @@ impl SharedRedb {
         custody: SourceCommitCustody<'_, '_>,
     ) -> Result<(), StorageError> {
         custody.require_for_shared(self)?;
+        // ADR-0420 Amendment 6: the deferred-rows map this thread staged for
+        // this commit; installed with its root, dropped on any failure.
+        let deferred = self.deferred_rows.take_staged()?;
         #[cfg(feature = "test-fixtures")]
         if custody.source_changed()
             && let Some(controller) = &self.test_controller
@@ -171,6 +174,10 @@ impl SharedRedb {
         {
             controller.wait_after_engine_commit_before_root_publication();
         }
+        let installed = match (&committed, deferred) {
+            (Ok(()), Some(deferred)) => self.deferred_rows.install(deferred),
+            _ => Ok(()),
+        };
         let publication_wait = self.durable_root_publication_wait.lock();
         #[cfg(not(test))]
         PROCESS_DURABLE_ROOT_PUBLICATION_FLOOR.fetch_max(stable_successor, Ordering::AcqRel);
@@ -194,7 +201,8 @@ impl SharedRedb {
             self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
-        if publication_wait_poisoned {
+        if publication_wait_poisoned || installed.is_err() {
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         if self
@@ -207,6 +215,52 @@ impl SharedRedb {
             self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::SequenceExhausted));
         }
+        Ok(())
+    }
+}
+
+impl SharedRedb {
+    /// Publishes `deferred` as the map of the current root under a fresh even
+    /// epoch, with no engine commit: an open's re-derived suffix (ADR-0420
+    /// Amendment 5 item 3). Every root captured earlier is retired by the
+    /// epoch change, so none is read again without the map.
+    pub(crate) fn publish_deferred_rows_without_commit(
+        &self,
+        deferred: crate::deferred_rows::Snapshot,
+    ) -> Result<(), StorageError> {
+        let publication = self.durable_root_publication.load(Ordering::Acquire);
+        if !publication.is_multiple_of(2) {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        #[cfg(not(test))]
+        let base_publication =
+            publication.max(PROCESS_DURABLE_ROOT_PUBLICATION_FLOOR.load(Ordering::Acquire));
+        #[cfg(test)]
+        let base_publication = publication;
+        let stable_successor = base_publication
+            .checked_add(2)
+            .ok_or_else(|| storage_error(StorageErrorKind::SequenceExhausted))?;
+        self.durable_root_publication
+            .compare_exchange(
+                publication,
+                stable_successor - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        let installed = self.deferred_rows.install(deferred);
+        let publication_wait = self.durable_root_publication_wait.lock();
+        #[cfg(not(test))]
+        PROCESS_DURABLE_ROOT_PUBLICATION_FLOOR.fetch_max(stable_successor, Ordering::AcqRel);
+        self.durable_root_publication
+            .store(stable_successor, Ordering::Release);
+        self.durable_root_publication_changed.notify_all();
+        if publication_wait.is_err() || installed.is_err() {
+            self.fence_writes(None);
+            return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
+        }
+        drop(publication_wait);
+        self.retire_current_read_root();
         Ok(())
     }
 }

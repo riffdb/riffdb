@@ -726,6 +726,7 @@ impl RedbStore {
                 journal_checkpoint_finished: std::sync::Condvar::new(),
                 terminal_execution_failure_rows: AtomicU64::new(0),
                 checkpoint_count_rows_walked: AtomicU64::new(0),
+                deferred_rows: crate::deferred_rows::DeferredRows::default(),
                 changelog_port,
             }),
         };
@@ -748,6 +749,8 @@ impl RedbStore {
             store.recover_durability_journal()?;
         }
         store.cache_verified_retention_watermark()?;
+        // ADR-0420 Amendments 5 and 6: rows past the fold watermark.
+        store.shared.open_deferred_rows()?;
         Ok(store)
     }
 }

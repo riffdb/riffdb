@@ -945,10 +945,7 @@ fn materialize_uncapsulated_command_rows(
         .iter()
         .map(|event_id| encode_event_key(*event_id).to_vec())
         .collect::<Vec<_>>();
-    crate::outbox_pending::insert_pending(
-        transaction.command_locator_transaction(),
-        &pending_keys,
-    )?;
+    transaction.derive_pending_intents(&pending_keys)?;
     if let Some(journal) = journal {
         access.record_journal_mutations(journal)?;
     }

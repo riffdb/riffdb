@@ -122,6 +122,8 @@ impl SharedRedb {
         // Materialize every acknowledged published suffix before inspecting
         // checkpoint bytes. Failure leaves lifecycle DIRTY.
         self.checkpoint_published_journal_suffix_for_barrier()?;
+        // ADR-0420 Amendment 5: a clean close leaves no deferred row.
+        self.fold_all_deferred_rows_under_lease()?;
         self.before_test_commit(RedbTestOperation::GracefulCloseBarrierSuffix)?;
         // Even a never-written database needs the selected recyclable extent
         // header named by ADR-0157. Initializing the runtime creates that

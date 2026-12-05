@@ -7536,6 +7536,51 @@ fn apply_byte_mutation_with_canonical(
     canonical: Option<SegmentRowsSource<'_>>,
     expected_hash: Option<[u8; 32]>,
 ) -> Result<(), JournalIoError> {
+    apply_byte_mutation_deriving(
+        transaction,
+        definition,
+        key,
+        value,
+        canonical,
+        expected_hash,
+        true,
+    )
+}
+
+/// Applies one `COMMITS`, `OUTBOX` or `OUTBOX_STATUS` mutation with its
+/// before-image check and none of its ADR-0420 rows: a direct commit whose
+/// writer defers them to the deferred-rows map (Amendments 5 and 6). Every
+/// other table applies as [`apply_mutation`] does.
+pub(crate) fn apply_mutation_underived(
+    transaction: &redb::WriteTransaction,
+    mutation: &JournalMutation,
+) -> Result<(), JournalIoError> {
+    let definition = match mutation.table() {
+        JournalTable::Commits => COMMITS,
+        JournalTable::Outbox => crate::layout::OUTBOX,
+        JournalTable::OutboxStatus => crate::layout::OUTBOX_STATUS,
+        _ => return apply_mutation(transaction, mutation),
+    };
+    apply_byte_mutation_deriving(
+        transaction,
+        definition,
+        mutation.key(),
+        mutation.value(),
+        None,
+        mutation.expected_hash(),
+        false,
+    )
+}
+
+fn apply_byte_mutation_deriving(
+    transaction: &redb::WriteTransaction,
+    definition: TableDefinition<&[u8], &[u8]>,
+    key: &[u8],
+    value: Option<&[u8]>,
+    canonical: Option<SegmentRowsSource<'_>>,
+    expected_hash: Option<[u8; 32]>,
+    derive: bool,
+) -> Result<(), JournalIoError> {
     let name = redb::TableHandle::name(&definition);
     let is_commits = name == redb::TableHandle::name(&COMMITS);
     let is_intent = name == redb::TableHandle::name(&crate::layout::OUTBOX);
@@ -7597,6 +7642,9 @@ fn apply_byte_mutation_with_canonical(
             )
             .map_err(|_| JournalIoError::Corrupt)?;
         }
+    }
+    if !derive {
+        return Ok(());
     }
     if is_intent && !prior_present && value.is_some() {
         crate::outbox_pending::insert_pending(transaction, &[key.to_vec()])

@@ -30,6 +30,11 @@ std::thread_local! {
 /// Closed V3 metadata shape validation for shared identity probes. This neither
 /// grants activation nor replaces the complete, cross-bound root check below.
 pub(crate) fn validate_metadata_entry(key: &str, value: &[u8]) -> Result<bool, StorageError> {
+    // ADR-0420 Amendment 5: engine-derived, outside the catalog.
+    if crate::layout::is_engine_derived_meta_key(key) {
+        crate::deferred_rows::decode_watermark(value)?;
+        return Ok(true);
+    }
     if riffdb_storage_api::AuthoritativeNamespaceV3::ProjectionSourceAllocator.metadata_key()
         == Some(key)
     {

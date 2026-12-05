@@ -31,6 +31,8 @@ mod provider_read_range;
 pub(crate) use provider_read_access::{ProviderSourceBytesV1, copy_provider_bytes_v1};
 pub(crate) use provider_read_range::{ProviderSourcePageBytesV1, copy_provider_range_v1};
 
+#[path = "store/deferred_fold.rs"]
+pub(crate) mod deferred_fold;
 #[path = "store/maintenance_writer.rs"]
 mod maintenance_writer;
 pub(crate) use maintenance_writer::JournaledTransition;
@@ -693,6 +695,9 @@ pub(crate) struct SharedRedb {
     /// zero for the whole life of a handle whose checkpoints are all built from
     /// table metadata (test observability; pins the O(1) claim).
     checkpoint_count_rows_walked: AtomicU64,
+    /// ADR-0420 Amendments 5 and 6: rows a direct commit deferred, published
+    /// with each root epoch, and the fold that writes them.
+    pub(crate) deferred_rows: crate::deferred_rows::DeferredRows,
     /// The ADR-0100 changelog publication observer.
     ///
     /// Set once, at the single open site, and never replaced: the publication
@@ -1507,9 +1512,12 @@ impl SharedRedb {
                 return Err(storage_error(StorageErrorKind::LimitExceeded));
             }
             let transaction = self.database.begin_read().map_err(transaction_error)?;
+            // ADR-0420 Amendment 6: the map is installed while the epoch is
+            // odd, so one read between two equal even epochs is this root's.
+            let deferred = self.deferred_rows.current()?;
             let after = self.durable_root_publication.load(Ordering::Acquire);
             if version == after && after.is_multiple_of(2) {
-                let root = CheckpointRoot::new(transaction, after)?;
+                let root = CheckpointRoot::new(transaction, after)?.with_deferred_rows(deferred);
                 let root = CheckpointRootOwner::new(self.retain_snapshot_root(root)?);
                 extent_roots.push(CheckpointRoot::downgrade_for_tracking(&root));
                 return Ok(root);
@@ -2244,13 +2252,13 @@ impl RedbReadAccess {
                 )
                 .map(|page| page.rows().to_vec());
         }
-        self.cached_byte_table(table)?
+        let rows = self
+            .cached_byte_table(table)?
             .range::<&[u8]>((
                 std::ops::Bound::Included(start_inclusive),
                 end_exclusive.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
             ))
             .map_err(precommit_storage_error)?
-            .take(max_rows)
             .map(|row| {
                 row.map(|(key, value)| {
                     (
@@ -2259,8 +2267,27 @@ impl RedbReadAccess {
                     )
                 })
                 .map_err(precommit_storage_error)
-            })
-            .collect()
+            });
+        // ADR-0420 Amendment 6: the two engine-derived tables merge the
+        // deferred-rows map published with this root.
+        crate::deferred_rows::merge_range(
+            self.deferred_rows(),
+            table,
+            start_inclusive,
+            end_exclusive,
+            false,
+            rows,
+            || storage_error(StorageErrorKind::CorruptData),
+        )
+        .take(max_rows)
+        .collect()
+    }
+
+    fn deferred_rows(&self) -> &crate::deferred_rows::Snapshot {
+        match self {
+            Self::Current(root) | Self::Durable(root) => root.deferred_rows(),
+            Self::Composite(view) => view.checkpoint_root().deferred_rows(),
+        }
     }
 
     pub(crate) fn read_range_reverse(
@@ -2288,14 +2315,14 @@ impl RedbReadAccess {
                 )
                 .map(|page| page.rows().to_vec());
         }
-        self.cached_byte_table(table)?
+        let rows = self
+            .cached_byte_table(table)?
             .range::<&[u8]>((
                 std::ops::Bound::Included(start_inclusive),
                 std::ops::Bound::Excluded(end_exclusive),
             ))
             .map_err(precommit_storage_error)?
             .rev()
-            .take(max_rows)
             .map(|row| {
                 row.map(|(key, value)| {
                     (
@@ -2304,8 +2331,18 @@ impl RedbReadAccess {
                     )
                 })
                 .map_err(precommit_storage_error)
-            })
-            .collect()
+            });
+        crate::deferred_rows::merge_range(
+            self.deferred_rows(),
+            table,
+            start_inclusive,
+            Some(end_exclusive),
+            true,
+            rows,
+            || storage_error(StorageErrorKind::CorruptData),
+        )
+        .take(max_rows)
+        .collect()
     }
 
     pub(crate) fn application_frontier(&self) -> Result<Option<CommitSequence>, StorageError> {
@@ -3050,6 +3087,12 @@ impl RedbStore {
         if receipt.lifecycle() != crate::GracefulLifecycleOutcomeV1::CleanCommitted {
             self.shared.note_clean_close_write_failure();
         }
+        // ADR-0420 Amendment 6: a fold pass that waited for this lease finds
+        // nothing to fold; once it releases the store, dropping the last
+        // handle closes the file. The close outcome is already decided, so a
+        // pass still running at the bound only delays that.
+        drop(_lease);
+        let _ = self.shared.deferred_rows.await_fold_idle();
         receipt
     }
 
@@ -3581,6 +3624,11 @@ impl RedbOperationalPorts {
         let stage = |stage| self.shared.outbox_stage_census.measure(Some(source), stage);
         let wait_span = stage(Stage::GateWait);
         let began = std::time::Instant::now();
+        // ADR-0420 Amendment 5 item 2: at the overlay trigger a direct writer
+        // waits, off the lease, for the fold of its deferred rows.
+        if self.shared.deferred_rows.enabled() {
+            self.shared.deferred_rows.await_capacity()?;
+        }
         let lease = self.shared.mutation_gate.acquire()?;
         let gate_acquired = std::time::Instant::now();
         drop(wait_span);
@@ -3680,7 +3728,7 @@ impl RedbOperationalPorts {
             OperationalWriteTransaction::from_checked_drain(transaction, source, footprint)
                 .map(Box::new)
         }
-        let transaction = match box_checked_drain(transaction, source, footprint) {
+        let mut transaction = match box_checked_drain(transaction, source, footprint) {
             Ok(transaction) => transaction,
             Err(error) => {
                 if let Some(runtime) = journal_checkpoint {
@@ -3690,6 +3738,14 @@ impl RedbOperationalPorts {
                 return Err(error);
             }
         };
+        // ADR-0420 Amendments 5 and 6: under this lease the published map is
+        // exactly the one paired with the root this transaction began from.
+        if self.shared.deferred_rows.enabled() {
+            transaction.defer_derived_rows(crate::deferred_rows::Stage::new(
+                self.shared.deferred_rows.current()?,
+                &self.shared.deferred_rows.limits,
+            ));
+        }
         Ok(Some(RedbWriteAccess {
             shared: Arc::clone(&self.shared),
             transaction: Some(transaction),
@@ -4347,7 +4403,10 @@ impl RedbWriteAccess {
         self.record_command_mutation(&mutation)?;
         let rows: crate::composite_view::StagedLocatorRows = Arc::from(locator_rows);
         if let Some(transaction) = self.transaction.as_ref() {
-            transaction.apply_command_segment(&mutation, &rows)?;
+            let first = crate::keys::decode_application_sequence_key(&key)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            let last = summary.last_commit_sequence.unwrap_or(first);
+            transaction.apply_command_segment(&mutation, &rows, (first.get(), last.get()))?;
         }
         if let Some(stage) = self.composite_stage.as_ref() {
             let mut stage = stage
@@ -4392,17 +4451,14 @@ impl RedbWriteAccess {
         }
         let definition = crate::journal::byte_table_definition(table)
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-        let table = self
-            .transaction()?
-            .open_table(definition)
-            .map_err(table_error)?;
-        table
+        let transaction = self.transaction()?;
+        let opened = transaction.open_table(definition).map_err(table_error)?;
+        let rows = opened
             .range::<&[u8]>((
                 std::ops::Bound::Included(start_inclusive),
                 std::ops::Bound::Excluded(end_exclusive),
             ))
             .map_err(precommit_storage_error)?
-            .take(max_rows)
             .map(|row| {
                 row.map(|(key, value)| {
                     (
@@ -4411,8 +4467,16 @@ impl RedbWriteAccess {
                     )
                 })
                 .map_err(precommit_storage_error)
-            })
-            .collect()
+            });
+        // ADR-0420 Amendment 6: the writer's own reads merge its deferred rows.
+        transaction.merge_deferred_range(
+            table,
+            start_inclusive,
+            Some(end_exclusive),
+            false,
+            rows,
+            max_rows,
+        )
     }
 
     pub(crate) fn read_checkpoint_byte_value(
@@ -7086,6 +7150,7 @@ fn frame_changelog_binding(
 
 impl Drop for SharedRedb {
     fn drop(&mut self) {
+        self.deferred_rows.shutdown();
         drop(
             self.idle_journal_lane
                 .get_mut()

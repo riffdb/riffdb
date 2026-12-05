@@ -224,6 +224,17 @@ pub(crate) const META_CHANGELOG_V2_ROTATION_RECEIPT: &str = "changelog_v2_rotati
 /// Private clean-close lifecycle evidence (ADR-0157).
 pub(crate) const META_CLEAN_CLOSE_LIFECYCLE: &str = "clean_close_certificate/v1";
 
+/// ADR-0420 Amendment 5 item 2: the last commit sequence whose deferred
+/// `COMMAND_LOCATORS` and `OUTBOX_PENDING` rows redb holds. Engine-derived
+/// and outside the authoritative catalog, as those tables are; absent while
+/// no direct commit has deferred a row.
+pub(crate) const META_COMMAND_ROW_FOLD_WATERMARK: &str = "command_row_fold_watermark/v1";
+
+/// Whether `key` is an engine-derived `META` key outside the catalog.
+pub(crate) fn is_engine_derived_meta_key(key: &str) -> bool {
+    key == META_COMMAND_ROW_FOLD_WATERMARK
+}
+
 pub(crate) const META_KEYS: [&str; 13] = [
     META_FORMAT_VERSION,
     META_DATABASE_ID,

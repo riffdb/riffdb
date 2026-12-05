@@ -6,6 +6,11 @@
 //! When the walk covers the whole of `COMMITS`, `OUTBOX` and `OUTBOX_STATUS`
 //! (no checkpoint skip), the derived tables' lengths must equal the rows the
 //! walk proved, so no row may name a missing segment or event.
+//!
+//! ADR-0420 Amendment 5: a direct commit's rows above the `META` fold
+//! watermark may not be in redb yet; the open that follows re-derives them.
+//! For a segment or event above it, each row present must still be exactly
+//! the derived one, and only present rows count toward the lengths.
 
 use redb::{ReadTransaction, ReadableTableMetadata};
 use riffdb_storage_api::{StorageError, StructuralFindingCode};
@@ -18,6 +23,36 @@ use crate::layout::{COMMAND_LOCATORS, OUTBOX_PENDING, OUTBOX_STATUS};
 pub(super) struct DerivedRowTally {
     locator_rows: u64,
     pending_rows: u64,
+    /// The fold watermark, read once from the validation snapshot.
+    watermark: Option<Option<u64>>,
+}
+
+impl DerivedRowTally {
+    /// Whether rows of commit `sequence` may still be deferred.
+    fn deferred(
+        &mut self,
+        transaction: &ReadTransaction,
+        sequence: u64,
+    ) -> Result<bool, StorageError> {
+        let watermark = match self.watermark {
+            Some(watermark) => watermark,
+            None => {
+                let meta = transaction
+                    .open_table(crate::layout::META)
+                    .map_err(table_error)?;
+                let watermark = crate::deferred_rows::read_watermark(&meta)?;
+                self.watermark = Some(watermark);
+                watermark
+            }
+        };
+        Ok(watermark.is_some_and(|watermark| sequence > watermark))
+    }
+}
+
+fn event_sequence(event_key: &[u8]) -> Result<u64, StorageError> {
+    crate::keys::decode_event_key(event_key)
+        .map(|event| event.commit_sequence().get())
+        .map_err(|_| StorageError::new(riffdb_storage_api::StorageErrorKind::CorruptData, None))
 }
 
 /// Verifies one `COMMITS` value's derived rows: every locator row of its
@@ -28,27 +63,30 @@ pub(super) fn check_commits_row(
     value: &[u8],
     tally: &mut DerivedRowTally,
 ) -> Result<Option<StructuralFindingCode>, StorageError> {
-    let Some(rows) = crate::command_locators::commits_value_rows(value)? else {
+    let resolved = crate::history_stub::resolve_commits_value(value)?;
+    let Some(segment) = crate::command_locators::decode_commits_segment(&resolved)? else {
         return Ok(None);
     };
+    let rows = crate::command_locators::segment_rows(&segment)?;
+    let deferred = tally.deferred(transaction, segment.last_commit_sequence().get())?;
     let locators = transaction
         .open_table(COMMAND_LOCATORS)
         .map_err(table_error)?;
+    let mut present = 0_u64;
     for (key, expected) in &rows {
         match locators
             .get(key.as_slice())
             .map_err(precommit_storage_error)?
         {
+            None if deferred => {}
             None => return Ok(Some(StructuralFindingCode::MissingCrossLink)),
             Some(stored) if stored.value() != expected.as_slice() => {
                 return Ok(Some(StructuralFindingCode::CrossLinkMismatch));
             }
-            Some(_) => {}
+            Some(_) => present = present.saturating_add(1),
         }
     }
-    tally.locator_rows = tally
-        .locator_rows
-        .saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+    tally.locator_rows = tally.locator_rows.saturating_add(present);
     for event_key in crate::outbox_pending::segment_event_keys(&rows) {
         if let Some(code) = check_event(transaction, &event_key, tally)? {
             return Ok(Some(code));
@@ -72,6 +110,8 @@ fn check_event(
     event_key: &[u8],
     tally: &mut DerivedRowTally,
 ) -> Result<Option<StructuralFindingCode>, StorageError> {
+    let deferred = tally.deferred(transaction, event_sequence(event_key)?)?;
+    let mut found = true;
     let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
     let pending = transaction
         .open_table(OUTBOX_PENDING)
@@ -114,6 +154,9 @@ fn check_event(
             .get(key.as_slice())
             .map_err(precommit_storage_error)?;
         match (row, Some(state) == expected) {
+            (None, true) if deferred => {
+                found = false;
+            }
             (None, true) => return Ok(Some(StructuralFindingCode::MissingCrossLink)),
             (Some(row), true) if crate::outbox_pending::decode_value(row.value()).is_err() => {
                 return Ok(Some(StructuralFindingCode::CrossLinkMismatch));
@@ -122,7 +165,7 @@ fn check_event(
             _ => {}
         }
     }
-    if expected.is_some() {
+    if expected.is_some() && found {
         tally.pending_rows = tally.pending_rows.saturating_add(1);
     }
     Ok(None)
