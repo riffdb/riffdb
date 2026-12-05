@@ -34,6 +34,12 @@ use crate::journal::JournalTable;
 pub(crate) const FOLD_START_ENTRIES: usize = 65_536;
 /// At most this many entries of committed runs fold in one transaction.
 pub(crate) const FOLD_BATCH_MAX_ENTRIES: usize = 131_072;
+/// ADR-0420 Amendment 7 item 2: a Standard store folds its checkpoints'
+/// locator rows once the map holds this many, about four checkpoint batches.
+pub(crate) const STANDARD_FOLD_START_ENTRIES: usize = 524_288;
+/// A Standard fold writes everything the start bound admits in one sorted
+/// transaction: a run is at most half a batch, so twice the bound.
+pub(crate) const STANDARD_FOLD_BATCH_MAX_ENTRIES: usize = 2 * STANDARD_FOLD_START_ENTRIES;
 /// ADR-0417's overlay trigger (ADR-0420 decision 3): at this many map bytes
 /// a direct writer waits for the fold before it begins.
 pub(crate) const WRITER_WAIT_BYTES: usize = 128 * 1024 * 1024;
@@ -353,6 +359,14 @@ impl Snapshot {
         self.inner.bytes
     }
 
+    /// Whether any run holds an entry of `table`.
+    pub(crate) fn holds(&self, table: DeferredTable) -> bool {
+        self.inner
+            .runs
+            .iter()
+            .any(|run| !run.tables[table.slot()].is_empty())
+    }
+
     #[cfg(test)]
     pub(crate) fn runs(&self) -> usize {
         self.inner.runs.len()
@@ -434,6 +448,9 @@ impl Snapshot {
                 }
             }
         }
+        // Amendment 7 item 2: written sorted by key. The sort is stable, so
+        // of two changes to one key the newer run's still lands last.
+        changes.sort_by(|left, right| (left.0.slot(), &left.1).cmp(&(right.0.slot(), &right.1)));
         let mut remaining = Vec::with_capacity(runs.len() - take);
         for run in &runs[take..] {
             let moved = run.tables[DeferredTable::OutboxPending.slot()]
@@ -751,6 +768,14 @@ impl Limits {
     pub(crate) fn writer_wait_bytes(&self) -> usize {
         self.writer_wait_bytes.load(AtomicOrdering::Acquire)
     }
+
+    /// A Standard source handle's limits (Amendment 7 item 2).
+    pub(crate) fn use_standard(&self) {
+        self.fold_start_entries
+            .store(STANDARD_FOLD_START_ENTRIES, AtomicOrdering::Release);
+        self.fold_batch_entries
+            .store(STANDARD_FOLD_BATCH_MAX_ENTRIES, AtomicOrdering::Release);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -794,6 +819,10 @@ pub(crate) struct DeferredRows {
     /// Whether this handle's direct commits defer their rows: a Hardened
     /// source handle.
     enabled: AtomicBool,
+    /// Whether this handle's checkpoints defer their locator rows and fold
+    /// the map in their own transaction: a Standard source handle
+    /// (Amendment 7).
+    checkpoints_defer: AtomicBool,
     /// Whether a background fold thread serves this handle; a deterministic
     /// test folds explicitly instead.
     background: AtomicBool,
@@ -893,6 +922,14 @@ impl DeferredRows {
 
     pub(crate) fn enable(&self) {
         self.enabled.store(true, AtomicOrdering::Release);
+    }
+
+    pub(crate) fn checkpoints_defer(&self) -> bool {
+        self.checkpoints_defer.load(AtomicOrdering::Acquire)
+    }
+
+    pub(crate) fn defer_checkpoints(&self) {
+        self.checkpoints_defer.store(true, AtomicOrdering::Release);
     }
 
     #[cfg(test)]
@@ -1248,6 +1285,27 @@ impl Stage {
 
     pub(crate) fn watermark(&self) -> Option<u64> {
         self.watermark
+    }
+
+    /// Entries of the map this transaction began from that it has not folded.
+    pub(crate) fn base_entries(&self) -> usize {
+        self.base.entries()
+    }
+
+    /// Advances the watermark to `sequence` in this transaction, which has
+    /// written the rows of every segment through it.
+    pub(crate) fn advance_to(
+        &mut self,
+        transaction: &redb::WriteTransaction,
+        sequence: u64,
+    ) -> Result<(), StorageError> {
+        if !self.base.is_empty() || self.watermark.is_some_and(|watermark| watermark > sequence) {
+            return Err(invariant());
+        }
+        write_watermark(transaction, sequence)?;
+        self.watermark = Some(sequence);
+        self.changed = true;
+        Ok(())
     }
 
     /// The newest change this transaction or the map holds for `key`.

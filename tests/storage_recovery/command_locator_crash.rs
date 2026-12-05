@@ -5,7 +5,9 @@
 //! rows become durable in the redb transaction that writes its `COMMITS`
 //! row, so a kill around a checkpoint's commit or its header leaves exactly
 //! the rows of every acknowledged command, and none without one, across two
-//! reopens.
+//! reopens. Under ADR-0420 Amendments 5 and 7 a direct commit's rows and a
+//! Standard checkpoint's locator rows above the fold watermark wait in the
+//! deferred-rows map, so a killed store owes rows only through the watermark.
 // req: TXN-042, REC-001, REC-005
 #[allow(
     dead_code,
@@ -31,6 +33,9 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const FOLD_WATERMARK: &str = "command_row_fold_watermark/v1";
 /// Allocations, each emitting one event no destination delivers.
 const ALLOCATIONS: u64 = 64;
+/// Rounds the Standard watermark proof writes: enough transitions for several
+/// lowered scheduled checkpoints, far below the fold's start bound.
+const STANDARD_FOLD_ROUNDS: usize = 6;
 /// Kind byte of a provenance row: exactly one per command.
 const PROVENANCE_KIND: u8 = 2;
 
@@ -86,8 +91,12 @@ async fn crash_at(point: &str) -> TestResult<()> {
             "the daemon died with marker {marker:?}, not at {armed}"
         )));
     }
-    // The killed store holds rows only beside their commands.
-    locators_match_commits(&database.database, "after the kill")?;
+    // The killed store holds rows only beside their commands, and every
+    // segment at or below the fold watermark has its rows; a Standard
+    // checkpoint's later rows wait in the deferred-rows map (ADR-0420
+    // Amendment 7) and the reopen re-derives them.
+    let (watermark, _) = fold_state(&database.database)?;
+    locators_match_commits_through(&database.database, "after the kill", watermark)?;
     for reopen in 1..=2 {
         let daemon = database.spawn(None)?;
         let address = daemon.address()?;
@@ -268,6 +277,112 @@ async fn a_hardened_reopen_derives_the_rows_past_the_fold_watermark() -> TestRes
     Ok(())
 }
 
+// req: TXN-042, REC-001, REC-005
+/// ADR-0420 Amendment 7 (OBL-0420-13): a Standard checkpoint stages its
+/// locator rows in the deferred-rows map. A daemon killed after checkpoints
+/// and before their fold leaves checkpointed segments above the fold
+/// watermark with no rows in redb. The reopen re-derives them: every
+/// acknowledged command's retry replays and its provenance resolves, and
+/// after the fold at the clean close the table holds exactly one provenance
+/// row per command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standard_reopen_derives_the_rows_past_the_fold_watermark() -> TestResult<()> {
+    let mut database = Database::new("locator-standard-fold-watermark", Profile::Standard)?;
+    let daemon = database.spawn_with_scheduled_transitions(LOWERED_SCHEDULED_TRANSITIONS)?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = Vec::new();
+    for _ in 0..STANDARD_FOLD_ROUNDS {
+        acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
+    }
+    // Killed, not closed: nothing folds the rows the checkpoints deferred.
+    drop(daemon);
+    let (watermark, provenance) = fold_state(&database.database)?;
+    let Some(watermark) = watermark else {
+        return Err(failure(
+            "the killed Standard store has no fold watermark: its checkpoints wrote their rows",
+        ));
+    };
+    let checkpointed = checkpointed_segments(&database.database)?;
+    let deferred = checkpointed.range(watermark + 1..).count();
+    if deferred == 0 {
+        return Err(failure(format!(
+            "no checkpointed segment lies above the fold watermark {watermark}"
+        )));
+    }
+    if let Some(row) = provenance.iter().find(|first| **first > watermark) {
+        return Err(failure(format!(
+            "segment {row} above the watermark {watermark} has a provenance row before its fold"
+        )));
+    }
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    let metadata = database.authenticated()?;
+    let mut client = database.connect(address).await?;
+    for entry in &acknowledged {
+        let traced = rpc(
+            "provenance of an acknowledged command",
+            client.trace_provenance(
+                v1::TraceProvenanceRequest {
+                    request_id: request_id()?,
+                    selector: Some(v1::ProvenanceSelection {
+                        selection: Some(v1::provenance_selection::Selection::CommitSequence(
+                            entry.commit_sequence,
+                        )),
+                    }),
+                },
+                &metadata,
+            ),
+        )
+        .await?;
+        match traced.result {
+            Some(v1::trace_provenance_response::Result::Found(provenance))
+                if provenance.commit_sequence == entry.commit_sequence => {}
+            other => {
+                return Err(failure(format!(
+                    "the provenance of command {} at {} did not resolve: {other:?}",
+                    entry.index, entry.commit_sequence
+                )));
+            }
+        }
+    }
+    daemon.shutdown()?;
+    let materialized = locators_match_commits(&database.database, "after the fold")?;
+    let highest = acknowledged
+        .iter()
+        .map(|entry| entry.commit_sequence)
+        .max()
+        .unwrap_or(0);
+    if materialized < highest {
+        return Err(failure(format!(
+            "the fold left acknowledged sequence {highest} past the rows' tail {materialized}"
+        )));
+    }
+    let (folded, _) = fold_state(&database.database)?;
+    if folded.is_none_or(|folded| folded < materialized) {
+        return Err(failure(format!(
+            "the clean close left rows unfolded: watermark {folded:?}, rows through {materialized}"
+        )));
+    }
+    Ok(())
+}
+
+/// The first sequences of the segments the closed store's `COMMITS` holds.
+fn checkpointed_segments(path: &std::path::Path) -> TestResult<BTreeSet<u64>> {
+    let engine = redb::Database::open(path)?;
+    let read = engine.begin_read()?;
+    let commits = read.open_table(COMMITS)?;
+    let mut firsts = BTreeSet::new();
+    for entry in commits.iter()? {
+        let (key, _) = entry?;
+        if let Ok(bytes) = <[u8; 8]>::try_from(key.value()) {
+            firsts.insert(u64::from_be_bytes(bytes));
+        }
+    }
+    Ok(firsts)
+}
+
 /// The closed store's fold watermark and the first sequences of the
 /// segments that have a provenance row.
 fn fold_state(path: &std::path::Path) -> TestResult<(Option<u64>, BTreeSet<u64>)> {
@@ -343,6 +458,17 @@ async fn readiness_after_a_restart_walks_no_outbox_backlog() -> TestResult<()> {
 /// contiguous ordinals that tile the sequence space. Returns the last
 /// materialized sequence.
 fn locators_match_commits(path: &std::path::Path, moment: &str) -> TestResult<u64> {
+    locators_match_commits_through(path, moment, None)
+}
+
+/// As [`locators_match_commits`], requiring rows only of the segments at or
+/// below `watermark` when one is given: the rows of a later segment may
+/// still be deferred (ADR-0420 Amendments 5 and 7).
+fn locators_match_commits_through(
+    path: &std::path::Path,
+    moment: &str,
+    watermark: Option<u64>,
+) -> TestResult<u64> {
     let engine = redb::Database::open(path)?;
     let read = engine.begin_read()?;
     let commits = read.open_table(COMMITS)?;
@@ -384,7 +510,10 @@ fn locators_match_commits(path: &std::path::Path, moment: &str) -> TestResult<u6
     }
     let mut next = None;
     let mut tail = 0;
-    for first in &segments {
+    let required = segments
+        .iter()
+        .filter(|first| watermark.is_none_or(|watermark| **first <= watermark));
+    for first in required {
         if next.is_some_and(|next| next != *first) {
             return Err(failure(format!(
                 "{moment}: segment {first} does not follow the previous segment's rows"

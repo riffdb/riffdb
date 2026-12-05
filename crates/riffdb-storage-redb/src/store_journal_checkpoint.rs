@@ -51,8 +51,11 @@ impl SharedRedb {
         // Segments written with the writer's rows and decoded ones (Amendment 3).
         let mut segment_rows_by_source = [0_usize; 2];
         // ADR-0420 decision 2: the batch's segment locator rows, inserted in
-        // key order once per batch rather than segment by segment.
+        // key order once per batch rather than segment by segment, or, on a
+        // deferring Standard store, staged in the map for the fold
+        // (Amendment 7 item 1).
         let mut locator_rows = Vec::new();
+        let mut deferral = self.checkpoint_deferral(&transaction)?;
         // The batch is one redb transaction: no state between two of its frames
         // is durable or visible. The physical roots, including the terminal
         // receipt the history index resolves, are therefore validated in full
@@ -252,7 +255,13 @@ impl SharedRedb {
                 } else {
                     // A mutation of the locator table itself (a prune's
                     // explicit deletes) sees every row staged before it.
+                    // Under deferral every earlier row is folded first, so
+                    // the mutation meets no row the map still holds
+                    // (Amendment 5 item 4).
                     if mutation.table() == CompositeTableV1::CommandLocators {
+                        if let Some(stage) = deferral.as_mut() {
+                            stage.fold_through(&transaction, u64::MAX)?;
+                        }
                         insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
                     }
                     crate::journal::apply_validated_composite_mutation(&transaction, mutation)
@@ -306,7 +315,31 @@ impl SharedRedb {
             last_administration_sequence = frame.covered_administration_sequence;
             last_hash = frame.frame_hash;
         }
-        insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
+        match deferral.as_mut() {
+            // Amendment 7 item 2: at the start bound the map folds in this
+            // transaction with this batch's rows, all sorted, and the
+            // watermark covers the batch.
+            Some(stage)
+                if !locator_rows.is_empty()
+                    && stage.base_entries().saturating_add(locator_rows.len())
+                        >= self.deferred_rows.limits.fold_start_entries() =>
+            {
+                stage.fold_through(&transaction, u64::MAX)?;
+                insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
+                let last = batch
+                    .last_sequence
+                    .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+                stage.advance_to(&transaction, last.get())?;
+            }
+            Some(stage) if !locator_rows.is_empty() => stage_locator_rows(
+                &transaction,
+                stage,
+                batch.checkpoint_sequence,
+                batch.last_sequence,
+                &locator_rows,
+            )?,
+            _ => insert_sorted_locator_rows(&transaction, &mut locator_rows)?,
+        }
         if last_sequence != batch.last_sequence
             || last_administration_sequence != batch.last_administration_sequence
             || last_hash != batch.last_hash
@@ -365,7 +398,18 @@ impl SharedRedb {
             crate::journal::transition_kill::TransitionKillStep::DuringCheckpointCommit,
             batch.frames.iter().map(|frame| frame.frame_hash),
         );
-        self.commit_with_source_footprint(transaction, footprint)?;
+        // The map this batch changed is installed only with its root
+        // (Amendment 6 item 1); none outlives the commit.
+        if let Some(snapshot) = deferral.and_then(crate::deferred_rows::Stage::finish) {
+            self.deferred_rows.stage(snapshot)?;
+        }
+        let committed = self.commit_with_source_footprint(transaction, footprint);
+        let unconsumed = self.deferred_rows.take_staged();
+        committed?;
+        if unconsumed?.is_some() {
+            self.fence_writes(None);
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
         crate::journal::transition_kill::reach_checkpoint(
             crate::journal::transition_kill::TransitionKillStep::AfterCheckpointCommit,
             batch.frames.iter().map(|frame| frame.frame_hash),
@@ -455,6 +499,84 @@ fn frame_locator(frame: &super::ValidatedCheckpointFrame) -> crate::history_stub
         generation: frame.extent_generation,
         placement: frame.placement,
     }
+}
+
+impl SharedRedb {
+    /// Amendment 7: a Standard direct transaction's fold of every deferred
+    /// row, in `transaction`, before it writes anything; `None` when the
+    /// handle's checkpoints do not defer or the map is empty.
+    pub(crate) fn fold_for_standard_direct(
+        &self,
+        transaction: &redb::WriteTransaction,
+    ) -> Result<Option<crate::deferred_rows::Stage>, StorageError> {
+        if self.deferred_rows.enabled() || !self.deferred_rows.checkpoints_defer() {
+            return Ok(None);
+        }
+        // Under the lease, with no checkpoint running, the published map
+        // is the current root's.
+        let published = self.deferred_rows.current()?;
+        if published.is_empty() {
+            return Ok(None);
+        }
+        let mut stage = crate::deferred_rows::Stage::new(published, &self.deferred_rows.limits);
+        stage.fold_through(transaction, u64::MAX)?;
+        Ok(Some(stage))
+    }
+
+    /// The deferral a Standard checkpoint batch stages its locator rows in
+    /// (Amendment 7). A map holding pending-outbox rows (re-derived at open)
+    /// is folded in this transaction first, since the batch writes its
+    /// pending-outbox rows itself; so is one past the writer-wait bytes.
+    fn checkpoint_deferral(
+        &self,
+        transaction: &redb::WriteTransaction,
+    ) -> Result<Option<crate::deferred_rows::Stage>, StorageError> {
+        if !self.deferred_rows.checkpoints_defer() {
+            return Ok(None);
+        }
+        // Under the lease the published map is the current root's.
+        let published = self.deferred_rows.current()?;
+        let fold_first = published.holds(crate::deferred_rows::DeferredTable::OutboxPending)
+            || published.bytes() >= self.deferred_rows.limits.writer_wait_bytes();
+        let mut stage = crate::deferred_rows::Stage::new(published, &self.deferred_rows.limits);
+        if fold_first {
+            stage.fold_through(transaction, u64::MAX)?;
+        }
+        Ok(Some(stage))
+    }
+}
+
+/// Stages a batch's locator rows as one run of the map, covering the batch's
+/// last sequence. The first deferral writes the watermark below the batch.
+fn stage_locator_rows(
+    transaction: &redb::WriteTransaction,
+    stage: &mut crate::deferred_rows::Stage,
+    predecessor: Option<riffdb_types::CommitSequence>,
+    last: Option<riffdb_types::CommitSequence>,
+    rows: &[crate::command_locators::LocatorRow],
+) -> Result<(), StorageError> {
+    let last = last.ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    match stage.watermark() {
+        None => {
+            let start = predecessor.map_or(0, riffdb_types::CommitSequence::get);
+            crate::deferred_rows::write_watermark(transaction, start)?;
+            stage.start_at(start);
+        }
+        Some(watermark) if last.get() <= watermark => {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        Some(_) => {}
+    }
+    let run = stage.run_mut();
+    for (key, value) in rows {
+        run.put(
+            crate::deferred_rows::DeferredTable::CommandLocators,
+            key,
+            value,
+        )?;
+    }
+    run.note_segment(last.get());
+    Ok(())
 }
 
 /// Inserts the buffered locator rows in key order and empties the buffer, so

@@ -3678,6 +3678,23 @@ impl RedbOperationalPorts {
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        // ADR-0420 Amendment 7: a Standard direct transaction first folds
+        // every row its checkpoints deferred, before the drained suffix or
+        // its own mutations, so nothing it writes or deletes meets a row the
+        // map still holds. The folded map is installed with its root.
+        let standard_fold = match self.shared.fold_for_standard_direct(&transaction) {
+            Ok(folded) => folded,
+            Err(error) => {
+                let _ = transaction.abort();
+                if let Some(runtime) = journal_checkpoint {
+                    let _ = self.shared.restore_journal_runtime(runtime);
+                }
+                if error.kind() == StorageErrorKind::CorruptData {
+                    self.shared.fence_writes(None);
+                }
+                return Err(error);
+            }
+        };
         let footprint = if let Some(runtime) = journal_checkpoint.as_ref() {
             match self.shared.apply_published_journal_suffix_with_limits(
                 &transaction,
@@ -3745,6 +3762,8 @@ impl RedbOperationalPorts {
                 self.shared.deferred_rows.current()?,
                 &self.shared.deferred_rows.limits,
             ));
+        } else if let Some(folded) = standard_fold {
+            transaction.defer_derived_rows(folded);
         }
         Ok(Some(RedbWriteAccess {
             shared: Arc::clone(&self.shared),

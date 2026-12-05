@@ -1,5 +1,6 @@
-//! ADR-0420 Amendments 5 and 6: the fold of a direct commit's deferred rows,
-//! and their re-derivation when a store opens.
+//! ADR-0420 Amendments 5 to 7: the fold of a direct commit's deferred rows
+//! and a Standard checkpoint's locator rows, and their re-derivation when a
+//! store opens.
 
 use super::*;
 use crate::deferred_rows::{DeferredTable, RunBuilder, Snapshot};
@@ -157,19 +158,27 @@ impl SharedRedb {
 
     /// Opens the deferred-rows lifecycle of this handle: re-derives the
     /// suffix, then a Hardened source handle defers and folds in the
-    /// background, a private validation handle only reads, and any other
-    /// handle (Standard, offline, follower) folds the suffix now, since its
-    /// writers write rows in their own transactions.
+    /// background, a Standard source handle's checkpoints defer and fold
+    /// (Amendment 7), a private validation handle
+    /// only reads, and any other handle (offline, follower) folds the suffix
+    /// now, since its writers write rows in their own transactions.
     pub(crate) fn open_deferred_rows(self: &Arc<Self>) -> Result<(), StorageError> {
+        if self.is_source_mode() && self.application_commit_profile != RedbCommitProfile::Hardened {
+            self.deferred_rows.limits.use_standard();
+        }
         self.recover_deferred_rows()?;
         // A private validation handle never writes: it reads the map.
         if self.open_mode.is_private_validation() {
             return Ok(());
         }
-        if !(self.is_source_mode()
-            && self.application_commit_profile == RedbCommitProfile::Hardened)
-        {
+        if !self.is_source_mode() {
             return self.fold_all_deferred_rows();
+        }
+        // Amendment 7: a Standard checkpoint folds the map in its own
+        // transaction, so no fold thread commits beside the checkpoint's.
+        if self.application_commit_profile != RedbCommitProfile::Hardened {
+            self.deferred_rows.defer_checkpoints();
+            return Ok(());
         }
         self.deferred_rows.enable();
         #[cfg(test)]

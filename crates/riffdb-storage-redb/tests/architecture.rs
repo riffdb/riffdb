@@ -1353,7 +1353,10 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert_eq!(checkpoint.matches("self.database.begin_write()").count(), 1);
     assert_eq!(
         checkpoint
-            .matches("self.commit_with_source_footprint(transaction,footprint)?")
+            .matches(
+                "letcommitted=self.commit_with_source_footprint(transaction,footprint);\
+                 letunconsumed=self.deferred_rows.take_staged();committed?;"
+            )
             .count(),
         1
     );

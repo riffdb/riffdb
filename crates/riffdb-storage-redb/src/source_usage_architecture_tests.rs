@@ -965,8 +965,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed after rebasing WP-1015 onto main e8accb508: main's not-a-store
         // preflight refusal and WP-1015's deferred-rows close wait merge; no
         // table recipe changed.
+        // Renewed for ADR-0420 Amendment 7: a Standard direct transaction folds
+        // every row its checkpoints deferred, in its own transaction, before the
+        // drained suffix or its own mutations, and installs the folded map with
+        // its root; no table recipe changed.
         "store.rs",
-        "3277bfd07d50bfc84d7d1bc377509d388ed0627262ff7ef7b999ab80039fe3aa",
+        "c61f9f702084420cf243dc381e944a674b7e75a48cb72b744e8efcfba03ba306",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
@@ -976,8 +980,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // watermark key; neither opens a Source table.
         // Renewed for the close-wait test hooks (ADR-0420 Amendment 6):
         // cfg(test) hold and close-waiter state only; no table recipe changed.
+        // Renewed for ADR-0420 Amendment 7: Standard fold limits, a checkpoint-
+        // deferral flag, a fold writes its changes sorted by key, and a stage
+        // can advance the watermark over rows its transaction wrote; no table
+        // recipe changed.
         "deferred_rows.rs",
-        "01a7c97ce02f2479561de7c5a914030ff813bf55b0478a12e6f8741d7f61d0f5",
+        "947d526eb53d85cfb3b294302f423e63aca55a7847128ff2e88099642171c8b8",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

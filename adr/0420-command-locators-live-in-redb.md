@@ -59,6 +59,10 @@ obligations:
     package: WP-1015
     proof: a_hardened_reopen_derives_the_rows_past_the_fold_watermark
     says: Amendment 5 item 5.
+  - id: OBL-0420-13
+    package: WP-1015
+    proof: a_standard_reopen_derives_the_rows_past_the_fold_watermark
+    says: Amendment 7 item 4.
 review_triggers:
   - A locator answer, including absence, comes from anything other than the reader's own composite view, or a cache entry answers absence.
   - A command's locator rows can become durable in a different redb transaction or journal frame from the command, other than a direct commit's fold (Amendment 5) or a Standard checkpoint's locator fold (Amendment 7), or a frame carries a derived locator put.

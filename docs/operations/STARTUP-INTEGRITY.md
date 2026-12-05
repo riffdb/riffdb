@@ -53,14 +53,21 @@ to database file size unless the engine's two-phase root slots themselves fail
 validation and fall back to full repair.
 
 Command locators are rows of the `command_locators` table in `database.redb`.
-Each command's rows, which locate its idempotency, provenance, audit and event
-members, are written in the same redb transaction as its
-`COMMITS` segment or stub: at journal checkpoint, Hardened and direct-lane
-commit, follower materialization, and restore. Commands still in the
-unmaterialized journal suffix answer from the journal overlay. Startup builds,
-loads or folds no locator directory, and there is no locator sidecar file, so a
-reopened store serves command writes and exact outcome and provenance reads at
-readiness whatever its retained history. Every lookup reads through the caller's
+Each command's rows locate its idempotency, provenance, audit and event
+members. Follower materialization and restore write them in the same redb
+transaction as the command's `COMMITS` segment or stub. A Hardened or
+direct-lane commit, and a Standard journal checkpoint, instead hold them in a
+bounded in-memory map that every read merges, published with the redb root
+that holds their segments. A background fold, or for Standard a later
+checkpoint once the map holds 524,288 rows, writes them in one sorted
+transaction and advances a fold watermark in `META`. A clean close folds every
+row. Commands still in the unmaterialized journal suffix answer from the
+journal overlay. After an abrupt stop, opening the store derives the rows of
+the segments past the watermark from their stored bytes. That work is bounded
+by the map, not by history. Startup builds or loads no locator directory, and
+there is no locator sidecar file, so a reopened store serves command writes and
+exact outcome and provenance reads at readiness whatever its retained
+history. Every lookup reads through the caller's
 own pinned view; a row for a later, pruned or reused key never answers an older
 or newer view. The `outbox_pending` table, derived the same way from outbox
 intents and their statuses, holds one row per undelivered event keyed by its
