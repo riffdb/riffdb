@@ -1493,8 +1493,10 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
         })
         .map(|(body, _)| body)
         .expect("evaluated-command continuation");
-    let capacity_refusal =
-        "resolve_checked_reserve_decision(indexed.reserve_capacity(), lifecycle)";
+    // A cascade refusal reruns the same attempt on its own snapshot before
+    // any other reserve decision resolves (ADR-0424 Amendment 2 item 4).
+    assert!(evaluated.contains("CheckedReserveDecision::CascadeRefusal(rerun) => {"));
+    let capacity_refusal = "resolve_checked_reserve_decision(other, lifecycle)";
     assert!(evaluated.contains(capacity_refusal));
     assert!(
         evaluated

@@ -446,10 +446,6 @@ pub(crate) struct ObservationDecider<'a> {
     /// The delete bindings whose predecessors this read decides, in cascade
     /// target order; empty for a read that continues no discovery.
     cascade_groups: &'a [CascadeGroup],
-    /// Delete binding slots an earlier attempt of the command could not
-    /// stage with their hidden predecessors: cut off at their first hidden
-    /// predecessor.
-    forced_cut_offs: &'a [usize],
     cascade: Vec<CascadeGroupState>,
     cascade_bytes: usize,
     held_hidden_bytes: usize,
@@ -494,7 +490,6 @@ impl<'a> ObservationDecider<'a> {
         partition: &'a PartitionKey,
         shown_deletes: Option<&'a [usize]>,
         cascade_groups: &'a [CascadeGroup],
-        forced_cut_offs: &'a [usize],
     ) -> Self {
         let mut decider = Self::new(
             resolved,
@@ -505,7 +500,6 @@ impl<'a> ObservationDecider<'a> {
             shown_deletes,
         );
         decider.cascade_groups = cascade_groups;
-        decider.forced_cut_offs = forced_cut_offs;
         decider
     }
 
@@ -536,7 +530,6 @@ impl<'a> ObservationDecider<'a> {
             binds_protected: plan_binds_protected(resolved),
             shown_deletes,
             cascade_groups: &[],
-            forced_cut_offs: &[],
             cascade: Vec::new(),
             cascade_bytes: 0,
             held_hidden_bytes: 0,
@@ -566,6 +559,15 @@ impl<'a> ObservationDecider<'a> {
     /// The decisions of the finished read. Decided cascade predecessors are
     /// rechecked like any protected observation.
     pub(crate) fn into_read(self) -> ObservationRead {
+        #[cfg(feature = "test-fixtures")]
+        if let (Some(context), false) = (self.context, self.cascade_groups.is_empty()) {
+            count_cascade_read(
+                context
+                    .internal_authority()
+                    .internal_principal()
+                    .capability_id(),
+            );
+        }
         let verdict = if !self.binds_protected && self.entries.is_empty() {
             ObservationVerdict::Proceed(ObservationDecisions::default())
         } else if self.refused {
@@ -820,17 +822,6 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
             .checked_add(semantic_bytes)
             .ok_or_else(invariant)?;
         let mut cut_offs = Vec::new();
-        let slot = self.cascade_groups[group].slot;
-        if hidden && !self.cascade[group].cut && self.forced_cut_offs.contains(&slot) {
-            let state = &mut self.cascade[group];
-            state.cut = true;
-            self.cascade_bytes -= state.bytes;
-            self.held_hidden_bytes -= state.hidden_bytes;
-            cut_offs.push(SnapshotCascadeCutOff {
-                binding: slot,
-                positions: self.cascade_groups[group].positions.clone(),
-            });
-        }
         while self.cascade_bytes > MAX_STAGED_WRITE_BYTES {
             let Some(cut) = (0..=group).rev().find(|candidate| {
                 let state = &self.cascade[*candidate];
@@ -1025,6 +1016,41 @@ fn count_changed_recheck(capability: riffdb_types::CapabilityId) {
 #[must_use]
 pub fn changed_observation_rechecks_for_test(capability: riffdb_types::CapabilityId) -> u64 {
     CHANGED_RECHECKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(candidate, _)| *candidate == capability)
+        .map_or(0, |(_, count)| *count)
+}
+
+#[cfg(feature = "test-fixtures")]
+static CASCADE_READS: std::sync::Mutex<Vec<(riffdb_types::CapabilityId, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "test-fixtures")]
+fn count_cascade_read(capability: riffdb_types::CapabilityId) {
+    let mut counts = CASCADE_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match counts
+        .iter_mut()
+        .find(|(candidate, _)| *candidate == capability)
+    {
+        Some((_, count)) => *count += 1,
+        None => counts.push((capability, 1)),
+    }
+}
+
+/// Count of decided cascade predecessor reads under `capability`. Each
+/// attempt of a delete reads its cascade once, so this is fixture-only
+/// evidence of how many read sets a command's answer was decided across;
+/// keyed by capability so tests running on other threads never share a
+/// count.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+#[must_use]
+pub fn cascade_reads_for_test(capability: riffdb_types::CapabilityId) -> u64 {
+    CASCADE_READS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()

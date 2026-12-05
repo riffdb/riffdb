@@ -45899,7 +45899,7 @@ work_packages:
     transaction-current verifier and on the execution-failure path (decision 4), give the read-only
     lane the same check in one read view (decision 5), and land the decision 9 SPEC text.
   requirements: [RAP-007, RAP-008, RAP-011]
-  required_adrs: [ADR-0424, ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
+  required_adrs: [ADR-0424, ADR-0039, ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
   allowed_paths:
   - SPEC.md
   - work_packages.yaml
@@ -45917,7 +45917,7 @@ work_packages:
   - docs/**
   - release/RELEASE_NOTES.md
   deliverables:
-  - "Decisions 1 and 2: per-binding observation authority and the masked materialized snapshot in riffdb-commit, with the runtime unchanged."
+  - "Decisions 1 and 2: per-binding observation authority and the masked materialized snapshot in riffdb-commit, with the runtime policy-free: Amendment 2 adds to it only create occupancy from a retained dependency and the cascade refusal of a binding that holds a hidden predecessor."
   - "Decision 3: the pre-read coverage refusal, and role compilation's Read requirement for protected roots read with accessed fields."
   - "Decision 4: recheck_row_policy and the generalized execution-failure check re-proving every observation decision, with rollback and reevaluation on a changed decision."
   - "Decision 5: the read-only preparation's row-policy context and the same-view capability and relationship-evidence read in the snapshot port."
@@ -45963,7 +45963,10 @@ work_packages:
       other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refusal for the
       coordinator's write-bound conditions, all four RED at b3080bb53 (ResourceLimit for the create
       and the visible delete, InternalDefect for both over-bound deletes) and GREEN with the
-      amendment. crates/riffdb-storage-api snapshot builder test
+      amendment. a_cascade_refusal_rests_on_the_read_set_it_is_validated_against proves the
+      staging refusal is answered from its own attempt's one cascade read, RED at ebb07e754 with two
+      reads (the earlier retry carried a forced cut-off into a fresh read), and that a shrink queued
+      behind the refused delete commits after it. crates/riffdb-storage-api snapshot builder test
       a_held_cascade_predecessor_is_charged_absent_and_a_cut_off_withholds_its_binding covers the
       held charge, the cut-off and the transaction-current answer.
       ADR-0039 Amendment 1 (accepted 2026-12-05): a_write_set_over_the_cap_on_its_own_answers_resource_limit
@@ -46057,19 +46060,26 @@ work_packages:
       collection graph bound (16 MiB of declared value bytes) keeps this cut-off from triggering
       for any contract today, so it bounds held memory rather than deciding answers; the two
       checks below decide them.
-    - (Amendment 2, coordinator ruling 4) No answer depends on a hidden size. When the runtime's
+    - (Amendment 2, coordinator ruling 4) The only answer a hidden size can change is the cascade
+      refusal, which item 4 accepts as an inference. A caller who can delete can bound a hidden
+      subtree's aggregate size by varying the visible children. When the runtime's
       evaluated-command bound refuses a write set holding a hidden predecessor, the runtime
       answers the cascade refusal of the first delete binding, in binding order, whose deleted
       children include a held predecessor, with no mutation. When the sequence-free write set
-      cannot stage (its encoded upper bound, which charges each entity image twice, passes the
-      staged write bound) and the attempt holds a hidden predecessor, the commit crate rolls the
-      candidate back and evaluates again with that binding cut off (a DependencyChanged-budget
-      retry), so it answers the cascade refusal, never ResourceLimit, StorageUnavailable or a
-      partial write. Binding order picks the binding when two hold hidden predecessors.
-    - (Amendment 2) The ADR's second proof says hidden children exceed the read-state bound. The
-      collection graph bound and the staged write bound keep hidden children alone below it for a
-      delete that succeeds, so the proof is read as the command's visible reads plus its hidden
-      children exceeding the bound while the children fit the write bound.
+      cannot stage (its encoded upper bound, which charges each prior image twice, passes the
+      staged write bound) and a delete binding's deleted children include a held hidden
+      predecessor, the commit crate rolls back only that candidate and runs the runtime again on
+      the same attempt's snapshot with that binding cut off. Its held predecessors are released to
+      absent with their versions kept as dependencies, and the new candidate is staged on the same
+      batch prior and validated against that read set. No state carries to another attempt and no
+      attempt is spent, so it answers the cascade refusal, never ResourceLimit,
+      StorageUnavailable, RetryBudgetExhausted or a partial write. Binding order picks the binding
+      when two hold hidden predecessors.
+    - (Amendment 2) The ADR's second proof says hidden children exceed the read-state bound. Item 4
+      answers the cascade refusal once hidden children pass the staged write bound, which equals
+      the read-state bound, so the original case is unreachable. The proof is read as the
+      command's visible reads plus its hidden children exceeding the read-state bound, as ADR-0424
+      Amendment 3 (accepted 2026-12-05) restates it, and OBL-0424-12 says it.
     - (Amendment 2) An attempt that lowered its cascade kept the cascade request as its
       snapshot request, so a later attempt of it (the cascade-refusal retry above) reread that
       request as its discovery and stopped as an Integrity defect. Each attempt now starts from

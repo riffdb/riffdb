@@ -64,10 +64,6 @@ pub(crate) struct PendingCommandCore {
     /// The delete bindings whose predecessors `snapshot_request` reads, in
     /// cascade target order (ADR-0424 Amendment 2); empty before discovery.
     cascade_groups: Vec<crate::command_observation_policy::CascadeGroup>,
-    /// Delete binding slots whose cascade holds a hidden predecessor and
-    /// whose write set could not stage: later reads cut them off, so each
-    /// answers its cascade refusal (ADR-0424 Amendment 2 item 4).
-    forced_cascade_cut_offs: Vec<usize>,
     binding_modes: Vec<BindingMode>,
     lookup_candidates: IdempotencyLookupCandidatesV1,
     #[expect(
@@ -191,7 +187,6 @@ impl PendingCommandAttempts {
                 discovery_request: snapshot_request.clone(),
                 snapshot_request,
                 cascade_groups: Vec::new(),
-                forced_cascade_cut_offs: Vec::new(),
                 binding_modes,
                 lookup_candidates,
                 invocation_request_id,
@@ -624,6 +619,13 @@ impl PostApplyCommandEvidence {
     }
 }
 
+/// A candidate rolled back for its cascade refusal, with the same attempt
+/// evaluated again on its own snapshot with that cascade cut off.
+pub(super) struct CascadeRefusalRerun<P> {
+    pub(super) prior: P,
+    pub(super) resolution: Result<CommandAttemptResolution, CommandAttemptError>,
+}
+
 impl fmt::Debug for PostApplyCommandEvidence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PostApplyCommandEvidence([REDACTED])")
@@ -635,55 +637,90 @@ impl ProvenanceBoundCommandAttempt {
         &self.intent
     }
 
-    /// The first delete binding slot, in binding order, whose deleted
-    /// children include a predecessor the caller's policy hides and that no
-    /// earlier attempt has cut off (ADR-0424 Amendment 2 item 4).
+    /// The first delete binding slot, in binding order, not yet cut off,
+    /// whose deleted children include a predecessor the caller's policy
+    /// hides (ADR-0424 Amendment 2 item 4).
     pub(super) fn hidden_cascade_slot(&self) -> Option<usize> {
         let state = &self.attempt.state;
-        let held = self
-            .attempt
-            .materialized_snapshot()
-            .snapshot()
-            .held_cascade_positions();
-        if held.is_empty() || self.attempt.evaluated.mutations().is_empty() {
+        let snapshot = self.attempt.materialized_snapshot().snapshot();
+        let held = snapshot.held_cascade_positions();
+        if held.is_empty() {
             return None;
         }
+        let deleted = self
+            .attempt
+            .evaluated
+            .mutations()
+            .iter()
+            .filter(|mutation| mutation.is_delete())
+            .map(riffdb_storage_api::EntityMutation::target)
+            .collect::<std::collections::BTreeSet<_>>();
         state
             .cascade_groups
             .iter()
-            .filter(|group| !state.forced_cascade_cut_offs.contains(&group.slot))
+            .filter(|group| {
+                snapshot
+                    .cascade_cut_off_bindings()
+                    .binary_search(&group.slot)
+                    .is_err()
+            })
             .find(|group| {
-                held.iter()
-                    .any(|position| group.positions.contains(position))
+                held.iter().any(|position| {
+                    group.positions.contains(position)
+                        && snapshot
+                            .cascade_predecessors()
+                            .get(*position)
+                            .is_some_and(|child| deleted.contains(child.target()))
+                })
             })
             .map(|group| group.slot)
     }
 
     /// Rolls back a candidate whose write set cannot stage while it holds a
-    /// hidden cascade predecessor, and evaluates the command again with the
-    /// binding at `slot` cut off, so it answers that binding's cascade
-    /// refusal, never a storage capacity failure.
+    /// hidden cascade predecessor, and evaluates the command again on this
+    /// attempt's own snapshot with the binding at `slot` cut off: its held
+    /// predecessors are released to their versions, which stay read
+    /// dependencies, so the binding answers its cascade refusal from the
+    /// read set the new candidate is validated against (ADR-0424 Amendment 2
+    /// item 4). The rerun is the same attempt; nothing carries to another.
     pub(super) fn reject_for_cascade_refusal<C>(
         self,
         candidate: C,
         slot: usize,
-    ) -> RolledBackCandidateDisposition
+    ) -> Option<CascadeRefusalRerun<C::Prior>>
     where
         C: riffdb_storage_api::CommandCandidateAwaitingCapacity,
     {
-        match self.reject_after_index_read_and_rollback(
-            candidate,
-            CandidateValidationRejection::DependencyChanged,
-        ) {
-            RolledBackCandidateDisposition::Retry { mut state, .. } => {
-                state.forced_cascade_cut_offs.push(slot);
-                RolledBackCandidateDisposition::Retry {
-                    state,
-                    reason: CandidateValidationRejection::DependencyChanged,
-                }
-            }
-            _ => RolledBackCandidateDisposition::Integrity,
+        let abandoned = candidate.reject(CandidateValidationRejection::DependencyChanged);
+        let (prior, storage_intent) = abandoned.into_parts();
+        let Self { attempt, intent } = self;
+        if *storage_intent != intent {
+            return None;
         }
+        drop(storage_intent);
+        drop(intent);
+        let EvaluatedCommandAttempt {
+            state,
+            lease,
+            snapshot,
+            evaluated,
+            prepared_body,
+        } = attempt;
+        drop(prepared_body);
+        drop(evaluated);
+        let cut_off = state
+            .cascade_groups
+            .iter()
+            .find(|group| group.slot == slot)
+            .map(|group| riffdb_storage_api::SnapshotCascadeCutOff {
+                binding: group.slot,
+                positions: group.positions.clone(),
+            })?;
+        let snapshot = snapshot.with_cascade_cut_off(&cut_off).ok()?;
+        Some(CascadeRefusalRerun {
+            prior,
+            resolution: evaluate_materialized_snapshot(state, lease, snapshot),
+        })
     }
 
     /// Produces the one narrow clone transferred into storage candidate admission.
@@ -1553,7 +1590,6 @@ fn observation_decider<'a>(
         state.input_facts.partition_key(),
         shown_deletes,
         cascade_groups,
-        &state.forced_cascade_cut_offs,
     )
 }
 
@@ -1919,7 +1955,15 @@ fn finish_acquired_evaluation(
             ));
         }
     };
+    evaluate_materialized_snapshot(state, lease, snapshot)
+}
 
+/// Runs the deterministic runtime over one materialized snapshot.
+fn evaluate_materialized_snapshot(
+    state: PendingCommandAttempts,
+    lease: CommandMutationAuthority,
+    snapshot: MaterializedCommandSnapshot,
+) -> Result<CommandAttemptResolution, CommandAttemptError> {
     let context = transaction_context(&state.commit_context);
     let evaluate_started = crate::writer_census::stage_start();
     let execution = catch_unwind(AssertUnwindSafe(|| {
@@ -2841,7 +2885,6 @@ contract AttemptMaterialization version {version} {{
                 discovery_request: snapshot_request.clone(),
                 snapshot_request,
                 cascade_groups: Vec::new(),
-                forced_cascade_cut_offs: Vec::new(),
                 binding_modes,
                 lookup_candidates,
                 invocation_request_id: request_id(2),
@@ -3008,7 +3051,6 @@ contract AttemptMaterialization version {version} {{
                     discovery_request: snapshot_request.clone(),
                     snapshot_request,
                     cascade_groups: Vec::new(),
-                    forced_cascade_cut_offs: Vec::new(),
                     binding_modes,
                     lookup_candidates,
                     invocation_request_id: request_id(2),

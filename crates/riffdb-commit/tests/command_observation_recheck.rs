@@ -34,7 +34,7 @@ use riffdb_commit::{
     CommandIdempotencyInspector, CommandRequestControl, CommittedOutcomeDisposition,
     CoordinatorWorkloadCapacity, PostEvaluationAuthorizationError, PostEvaluationCommandAuthorizer,
     ProvenanceIdSource, ProvenanceIdSourceError, RunningCommandCoordinator, ServiceUuidV7Source,
-    ServiceUuidV7SourceError, changed_observation_rechecks_for_test,
+    ServiceUuidV7SourceError, cascade_reads_for_test, changed_observation_rechecks_for_test,
     hidden_cascade_high_water_for_test,
 };
 use riffdb_conflict::{ConflictManagerConfig, ShardedConflictManager};
@@ -1807,7 +1807,7 @@ fn other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refu
     );
 }
 
-// req: RAP-011
+// req: TXN-041
 #[test]
 fn a_write_set_over_the_cap_on_its_own_answers_resource_limit() {
     let harness = Harness::new("write-set-cap", 0x58);
@@ -1840,4 +1840,63 @@ fn a_write_set_over_the_cap_on_its_own_answers_resource_limit() {
         sequence_before.get() + 1,
         "the refused delete assigned no sequence"
     );
+}
+
+// req: RAP-007, RAP-011
+#[test]
+fn a_cascade_refusal_rests_on_the_read_set_it_is_validated_against() {
+    let harness = Harness::new("refusal-read-set", 0x59);
+    let megabyte = "p".repeat(MEGABYTE);
+    harness.create_bigs(12, "b");
+    // Nine hidden 1 MB children fit the evaluated bound, but their delete
+    // records cannot stage: the delete answers its cascade refusal from the
+    // one read set its attempt took, never from a later attempt's read
+    // carrying a cut-off decided on an earlier one.
+    harness.create_folder(0x79, "f", 9, false, &megabyte);
+    let before = cascade_reads_for_test(harness.capability());
+    assert_eq!(harness.delete_folders(&[0x79]), "TooManyPages");
+    assert_eq!(
+        cascade_reads_for_test(harness.capability()) - before,
+        1,
+        "the refusal must rest on its own attempt's read set"
+    );
+
+    // The delete is staged first, against nine large children, and cannot
+    // stage; the shrink of one of them is queued behind it. The refusal is
+    // validated against the read set it was decided on, so it commits ahead
+    // of the shrink; it can never commit after a shrink that changed it.
+    harness.create_folder(0x7a, "f", 9, false, &megabyte);
+    let before = cascade_reads_for_test(harness.capability());
+    let [held, replayed, deleted, shrunk] = harness.execute_queued_behind_held_writer(
+        harness.holder(0x16),
+        harness.delete_folders_preparation(&[0x7a]),
+        harness.prepare(
+            "ShrinkPage",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("folder_id", CanonicalValue::Uuid([0x7a; 16])),
+                ("page_id", CanonicalValue::Uuid([0; 16])),
+            ],
+        ),
+    );
+    assert_holder_and_replay(&harness, &held, &replayed);
+    assert_eq!(
+        harness.database.outcome_name("ShrinkPage", &shrunk),
+        "PageShrunk"
+    );
+    match outcome_or_failure(&harness, "DeleteFolder", &deleted).as_str() {
+        "FolderDeleted" => {}
+        "TooManyPages" => {
+            assert!(
+                committed_sequence(&deleted) < committed_sequence(&shrunk),
+                "a refusal decided before the shrink must not commit after it"
+            );
+            assert_eq!(
+                cascade_reads_for_test(harness.capability()) - before,
+                1,
+                "the refusal must rest on its own attempt's read set"
+            );
+        }
+        other => panic!("the delete answered {other}"),
+    }
 }

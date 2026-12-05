@@ -124,9 +124,12 @@ is still deleted with the parent, but it counts against the command's read
 limits as a missing key. If deleting the children would take the command past
 its write limit while any of them is hidden, the delete takes the cascade's
 declared refusal, the same outcome as too many children, and writes nothing. It
-never answers `ResourceLimit` or a storage failure there, so a hidden child's
-size never changes the answer. A cascade whose children are all visible keeps
-its existing limits.
+never answers `ResourceLimit` or a storage failure there. The cascade refusal
+is the only answer hidden children can change, and it is an accepted
+inference: a caller who can delete can bound a hidden subtree's aggregate size
+by varying the visible children and watching for the refusal. It still never
+learns which children are hidden, their fields, or their count. A cascade
+whose children are all visible keeps its existing limits.
 
 Commands may still learn that a key is occupied: from a `create` binding's
 duplicate outcome, an initialized binding's refusal, a unique conflict, a

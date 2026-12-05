@@ -815,9 +815,10 @@ pub(super) enum CheckedReserveDecision<P, C> {
         retry: Box<PendingCommandAttempts>,
     },
     /// The write set cannot stage while a cascade holds a hidden
-    /// predecessor: the candidate is rolled back and the command evaluated
-    /// again with that cascade cut off (ADR-0424 Amendment 2 item 4).
-    CascadeRefusal(crate::command_attempt::RolledBackCandidateDisposition),
+    /// predecessor: the candidate is rolled back to `prior` and the same
+    /// attempt evaluated again on its own snapshot with that cascade cut off
+    /// (ADR-0424 Amendment 2 item 4).
+    CascadeRefusal(Box<crate::command_attempt::CascadeRefusalRerun<P>>),
     ProvenanceIdCollision,
     EpochExhausted,
     StorageFailure(StorageError),
@@ -950,9 +951,10 @@ where
             SequenceFreeWriteSetPreparation::Ready(write_plan) => *write_plan,
             SequenceFreeWriteSetPreparation::CapacityUnavailable => {
                 if let Some(slot) = checked.hidden_cascade_slot() {
-                    return CheckedReserveDecision::CascadeRefusal(
-                        checked.reject_for_cascade_refusal(slot),
-                    );
+                    return match checked.reject_for_cascade_refusal(slot) {
+                        Some(rerun) => CheckedReserveDecision::CascadeRefusal(Box::new(rerun)),
+                        None => CheckedReserveDecision::Integrity,
+                    };
                 }
                 drop(checked);
                 return CheckedReserveDecision::OwnWriteSetExceedsCap;

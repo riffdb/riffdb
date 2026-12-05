@@ -1966,6 +1966,77 @@ impl ReadSnapshot {
         })
     }
 
+    /// Cuts off one cascade binding of a finished snapshot whose write set
+    /// could not stage while it held a hidden predecessor (ADR-0424
+    /// Amendment 2 item 4). Its held predecessors are released to their
+    /// versions, which stay read dependencies, and the binding is recorded as
+    /// cut off, so the runtime answers its cascade refusal from this same
+    /// read set.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` for a binding or range outside the snapshot,
+    /// or the recomputed charge's error.
+    pub fn with_cascade_cut_off(
+        self,
+        cut_off: &SnapshotCascadeCutOff,
+    ) -> Result<Self, StorageValueError> {
+        let Self {
+            plan,
+            observed_through,
+            bindings,
+            root_validations,
+            mut cascade_predecessors,
+            ranges,
+            read_dependencies,
+            semantic_bytes: _,
+            mut cascade_withholding,
+        } = self;
+        let positions = cut_off.positions.clone();
+        if positions.start > positions.end
+            || positions.end > cascade_predecessors.len()
+            || cut_off.binding >= bindings.len()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        for position in positions {
+            if let Ok(index) = cascade_withholding.held.binary_search(&position) {
+                cascade_withholding.held.remove(index);
+                let target = cascade_predecessors[position].target().clone();
+                cascade_predecessors[position] = EntityObservation::Absent(target);
+            }
+        }
+        if let Err(index) = cascade_withholding
+            .cut_off_bindings
+            .binary_search(&cut_off.binding)
+        {
+            cascade_withholding
+                .cut_off_bindings
+                .insert(index, cut_off.binding);
+        }
+        let semantic_bytes = read_snapshot_semantic_bytes(
+            &plan,
+            observed_through,
+            &bindings,
+            &root_validations,
+            &cascade_predecessors,
+            &ranges,
+            &read_dependencies,
+            &cascade_withholding,
+        )?;
+        Ok(Self {
+            plan,
+            observed_through,
+            bindings,
+            root_validations,
+            cascade_predecessors,
+            ranges,
+            read_dependencies,
+            semantic_bytes,
+            cascade_withholding,
+        })
+    }
+
     /// Cascade predecessors the caller's policy hides, held for their delete
     /// records outside the read charge (ADR-0424 Amendment 2), ascending.
     #[must_use]

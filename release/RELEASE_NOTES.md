@@ -202,7 +202,9 @@ are not part of the `v0.2.5` artifacts.
     deleted with its parent but counts as a missing key. If deleting hidden
     children would pass the command's write limit, the delete takes the
     cascade's declared refusal and writes nothing, instead of `ResourceLimit`
-    or `StorageUnavailable` (ADR-0424 Amendment 2).
+    or `StorageUnavailable` (ADR-0424 Amendment 2). That refusal is the only
+    answer hidden children can change: a caller who can delete can bound a
+    hidden subtree's aggregate size by varying the visible children.
   - Fix: a `bulk` cascade delete whose evaluation ends in `ResourceLimit` now
     records and returns that execution failure instead of stopping as an
     `InternalDefect`.

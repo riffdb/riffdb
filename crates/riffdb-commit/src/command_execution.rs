@@ -5872,9 +5872,34 @@ where
             return proven_storage_failure(error, lifecycle);
         }
     };
-    let reserved = match resolve_checked_reserve_decision(indexed.reserve_capacity(), lifecycle) {
-        Ok(reserved) => reserved,
-        Err(result) => return result,
+    let reserved = match indexed.reserve_capacity() {
+        CheckedReserveDecision::CascadeRefusal(rerun) => {
+            return match cascade_refusal_rerun(
+                port,
+                administration_clock,
+                lifecycle,
+                telemetry,
+                *rerun,
+            ) {
+                Ok((prior, attempt)) => {
+                    drop(prior);
+                    continue_evaluated_command(
+                        port,
+                        provenance,
+                        administration_clock,
+                        durability,
+                        lifecycle,
+                        telemetry,
+                        attempt,
+                    )
+                }
+                Err(continuation) => continuation,
+            };
+        }
+        other => match resolve_checked_reserve_decision(other, lifecycle) {
+            Ok(reserved) => reserved,
+            Err(result) => return result,
+        },
     };
     let assigned = match reserved.assign_sequence() {
         CheckedAssignDecision::Assigned(assigned) => assigned,
@@ -5989,6 +6014,7 @@ where
     let attempt = bind_evaluated_command_provenance(provenance, lifecycle, attempt)?;
     finish_first_bound_command_candidate(
         port,
+        provenance,
         administration_clock,
         durability,
         lifecycle,
@@ -6079,6 +6105,7 @@ where
     };
     finish_first_bound_command_candidate(
         port,
+        provenance,
         administration_clock,
         durability,
         lifecycle,
@@ -6207,14 +6234,18 @@ where
     let reserved = match indexed.reserve_capacity() {
         CheckedReserveDecision::Reserved(reserved) => reserved,
         CheckedReserveDecision::OwnWriteSetExceedsCap => return Err(own_write_set_exceeds_cap()),
-        CheckedReserveDecision::CascadeRefusal(rejected) => {
-            return Err(after_rollback(
+        CheckedReserveDecision::CascadeRefusal(rerun) => {
+            let (prior, attempt) =
+                cascade_refusal_rerun(port, administration_clock, lifecycle, telemetry, *rerun)?;
+            return detach_evaluated_command_on_empty(
                 port,
+                prior,
+                provenance,
                 administration_clock,
                 lifecycle,
                 telemetry,
-                rejected,
-            ));
+                attempt,
+            );
         }
         CheckedReserveDecision::BatchFull { prior, retry } => {
             return Ok(DetachEvaluatedOutcome::BatchFull { prior, retry });
@@ -6269,6 +6300,7 @@ fn bind_evaluated_command_provenance(
 #[allow(clippy::too_many_arguments)]
 fn finish_first_bound_command_candidate<P>(
     port: &P,
+    provenance: &dyn ProvenanceIdSource,
     administration_clock: Option<&dyn crate::AdministrationClock>,
     durability: CoordinatorDurability,
     lifecycle: &dyn CommandExecutionLifecycle,
@@ -6364,7 +6396,23 @@ where
             return Err(proven_storage_failure(error, lifecycle));
         }
     };
-    let reserved = resolve_checked_reserve_decision(indexed.reserve_capacity(), lifecycle)?;
+    let reserved = match indexed.reserve_capacity() {
+        CheckedReserveDecision::CascadeRefusal(rerun) => {
+            let (prior, attempt) =
+                cascade_refusal_rerun(port, administration_clock, lifecycle, telemetry, *rerun)?;
+            return stage_first_evaluated_command_on_empty(
+                port,
+                prior,
+                provenance,
+                administration_clock,
+                durability,
+                lifecycle,
+                telemetry,
+                attempt,
+            );
+        }
+        other => resolve_checked_reserve_decision(other, lifecycle)?,
+    };
     let assigned = match reserved.assign_sequence() {
         CheckedAssignDecision::Assigned(assigned) => assigned,
         CheckedAssignDecision::StorageFailure(error) => {
@@ -6539,6 +6587,20 @@ where
         CheckedReserveDecision::BatchFull { prior, retry } => {
             return Ok(AppendEvaluatedOutcome::BatchFull { prior, retry });
         }
+        CheckedReserveDecision::CascadeRefusal(rerun) => {
+            let (prior, attempt) =
+                cascade_refusal_rerun(port, administration_clock, lifecycle, telemetry, *rerun)?;
+            return append_evaluated_command(
+                port,
+                prior,
+                provenance,
+                administration_clock,
+                durability,
+                lifecycle,
+                telemetry,
+                attempt,
+            );
+        }
         other => resolve_checked_reserve_decision(other, lifecycle)?,
     };
     let assigned = match reserved.assign_sequence() {
@@ -6564,6 +6626,41 @@ where
     staged_result
 }
 
+/// Takes the same attempt rerun for its cascade refusal (ADR-0424 Amendment
+/// 2 item 4) back to its storage chain, on `prior`. A rerun that did not
+/// evaluate drops `prior` before it answers.
+fn cascade_refusal_rerun<P, B>(
+    port: &P,
+    administration_clock: Option<&dyn crate::AdministrationClock>,
+    lifecycle: &dyn CommandExecutionLifecycle,
+    telemetry: &dyn CommitTelemetry,
+    rerun: crate::command_attempt::CascadeRefusalRerun<B>,
+) -> Result<(B, EvaluatedCommandAttempt), CommandDriverContinuation>
+where
+    P: ExecutionFailureTransitionPort + AdmissionRepository,
+{
+    let crate::command_attempt::CascadeRefusalRerun { prior, resolution } = rerun;
+    match resolution {
+        Ok(CommandAttemptResolution::Evaluated(attempt)) => Ok((prior, attempt)),
+        Ok(resolution) => {
+            drop(prior);
+            Err(continuation_from_attempt_resolution(
+                port,
+                administration_clock,
+                lifecycle,
+                telemetry,
+                resolution,
+            ))
+        }
+        Err(error) => {
+            drop(prior);
+            Err(CommandDriverContinuation::Failed(command_attempt_failure(
+                error, lifecycle,
+            )))
+        }
+    }
+}
+
 fn resolve_checked_reserve_decision<P, C>(
     decision: CheckedReserveDecision<P, C>,
     lifecycle: &dyn CommandExecutionLifecycle,
@@ -6571,11 +6668,7 @@ fn resolve_checked_reserve_decision<P, C>(
     match decision {
         CheckedReserveDecision::Reserved(reserved) => Ok(reserved),
         CheckedReserveDecision::OwnWriteSetExceedsCap => Err(own_write_set_exceeds_cap()),
-        // Only a retry is a cascade refusal's disposition.
-        CheckedReserveDecision::CascadeRefusal(RolledBackCandidateDisposition::Retry {
-            state,
-            ..
-        }) => Err(CommandDriverContinuation::Retry(state)),
+        // Every caller reruns a cascade refusal before resolving the rest.
         CheckedReserveDecision::CascadeRefusal(_) => Err(internal_defect(lifecycle)),
         CheckedReserveDecision::BatchFull { .. } => Err(capacity_unavailable()),
         CheckedReserveDecision::StorageFailure(error) => {

@@ -227,9 +227,11 @@ Duplicate collection keys or distinct mutable bindings resolving to the same ent
 the whole command with a typed validation error without stopping the commit coordinator. Commands
 whose materialized read state or scan page exceeds the fixed storage size limits fail with
 `ExecutionFailureCode::ResourceLimit` rather than stopping the coordinator. A command whose own
-write set, sized before any sequence is assigned, exceeds the 16 MiB staged-write cap fails with
-the non-retryable `ResourceLimit` error and writes nothing, since no retry can fit; group or
-storage capacity pressure from other commands still answers the retryable `StorageUnavailable`.
+write set exceeds the 16 MiB staged-write cap fails with the non-retryable `ResourceLimit` error
+and writes nothing, since no retry can fit. The cap applies to a conservative encoded bound computed
+before any sequence is assigned, in which each prior image a mutation replaces or deletes counts
+twice, so a write set can be refused below 16 MiB of actual records. Group or storage capacity
+pressure from other commands still answers the retryable `StorageUnavailable`.
 All expanded effects,
 the typed outcome, events, provenance, idempotency record, and commit record are one atomic command
 result. A crash or retry can expose only the complete persisted result or complete absence; an

@@ -154,6 +154,51 @@ impl MaterializedCommandSnapshot {
         &self.snapshot
     }
 
+    /// Cuts off one cascade binding whose write set could not stage while it
+    /// held a hidden predecessor (ADR-0424 Amendment 2 item 4): its held
+    /// predecessors are released to their versions, which stay read
+    /// dependencies, and the runtime answers that binding's cascade refusal
+    /// from this same read set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an integrity error for a binding or range outside the
+    /// snapshot.
+    pub fn with_cascade_cut_off(
+        self,
+        cut_off: &riffdb_storage_api::SnapshotCascadeCutOff,
+    ) -> Result<Self, CommandSnapshotMaterializationError> {
+        let Self {
+            resolved_plan,
+            snapshot,
+            mut masks,
+            positions,
+        } = self;
+        let released = snapshot
+            .held_cascade_positions()
+            .iter()
+            .copied()
+            .filter(|position| cut_off.positions.contains(position))
+            .collect::<Vec<_>>();
+        let snapshot = snapshot
+            .with_cascade_cut_off(cut_off)
+            .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
+        for position in released {
+            // A released predecessor is withheld like any hidden row: the
+            // runtime sees it absent and no lineage analysis applies.
+            *masks
+                .cascade_predecessors
+                .get_mut(position)
+                .ok_or_else(CommandSnapshotMaterializationError::integrity)? = None;
+        }
+        Ok(Self {
+            resolved_plan,
+            snapshot,
+            masks,
+            positions,
+        })
+    }
+
     /// Compares dependencies first, proves raw equality, and reapplies retained masks.
     pub fn materialize_transaction_current(
         &self,
