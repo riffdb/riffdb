@@ -440,6 +440,12 @@ pub(crate) struct ObservationDecider<'a> {
     partition: Option<&'a PartitionKey>,
     require_capability: bool,
     binds_protected: bool,
+    /// The plan index of each binding position the input derives, for a
+    /// mutation whose binding targets the input alone determines (no indexed
+    /// selection). A read that decides only create occupancy maps its
+    /// binding positions through these instead of deriving the policy
+    /// position map, which it never otherwise needs.
+    input_binding_plan_indices: Option<&'a [u32]>,
     /// The delete bindings the attempt's cascade discovery showed, when this
     /// read continues that discovery; `None` for a first read.
     shown_deletes: Option<&'a [usize]>,
@@ -490,6 +496,7 @@ impl<'a> ObservationDecider<'a> {
         partition: &'a PartitionKey,
         shown_deletes: Option<&'a [usize]>,
         cascade_groups: &'a [CascadeGroup],
+        input_binding_plan_indices: &'a [u32],
     ) -> Self {
         let mut decider = Self::new(
             resolved,
@@ -500,6 +507,9 @@ impl<'a> ObservationDecider<'a> {
             shown_deletes,
         );
         decider.cascade_groups = cascade_groups;
+        if resolved.plan().indexed_selection().is_none() {
+            decider.input_binding_plan_indices = Some(input_binding_plan_indices);
+        }
         decider
     }
 
@@ -528,6 +538,7 @@ impl<'a> ObservationDecider<'a> {
             partition,
             require_capability,
             binds_protected: plan_binds_protected(resolved),
+            input_binding_plan_indices: None,
             shown_deletes,
             cascade_groups: &[],
             cascade: Vec::new(),
@@ -627,7 +638,14 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         request: &SnapshotRequest,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<(), StorageError> {
-        self.positions = if self.decides() {
+        // A read that decides only create occupancy needs no policy position
+        // map: its binding positions come from the input's facts.
+        let occupancy_only = !self.binds_protected
+            && self.cascade_groups.is_empty()
+            && self
+                .input_binding_plan_indices
+                .is_some_and(|indices| indices.len() == request.binding_targets().len());
+        self.positions = if self.decides() && !occupancy_only {
             Some(
                 self.resolved
                     .command_policy_positions(self.input, request)
@@ -671,16 +689,19 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         record: &StoredEntityRecordV1,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<SnapshotRowVisibility, StorageError> {
-        let positions = self.positions.as_ref().ok_or_else(invariant)?;
         // A create binding's present row enters as occupancy only, its
         // version retained and its fields unread, so it answers the
         // duplicate outcome whatever its size or visibility (Amendment 2
         // item 2).
-        if let EntityObservationPosition::Binding(_) = position {
-            let plan_index = self
-                .resolved
-                .command_policy_plan_index(positions, position)
-                .ok_or_else(invariant)?;
+        if let EntityObservationPosition::Binding(index) = position {
+            let plan_index = match (&self.positions, self.input_binding_plan_indices) {
+                (Some(positions), _) => self
+                    .resolved
+                    .command_policy_plan_index(positions, position)
+                    .ok_or_else(invariant)?,
+                (None, Some(indices)) => *indices.get(index).ok_or_else(invariant)? as usize,
+                (None, None) => return Err(invariant()),
+            };
             if self
                 .resolved
                 .plan()
@@ -698,7 +719,11 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         }
         let observation = self
             .resolved
-            .command_policy_observation(positions, position, record)
+            .command_policy_observation(
+                self.positions.as_ref().ok_or_else(invariant)?,
+                position,
+                record,
+            )
             .map_err(|_| invariant())?;
         let plan_index = observation.plan_index();
         let Some(mut entry) = select_entry(self.resolved, observation).map_err(|()| invariant())?

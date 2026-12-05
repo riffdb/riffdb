@@ -1590,6 +1590,7 @@ fn observation_decider<'a>(
         state.input_facts.partition_key(),
         shown_deletes,
         cascade_groups,
+        state.input_facts.binding_plan_indices(),
     )
 }
 
