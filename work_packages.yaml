@@ -46804,3 +46804,49 @@ work_packages:
     - None identified; the 4,096 waiter ceiling and 256 inbound-permit pool remain unchanged and
       now bound authenticated callers only, while slot-free swap waits remain bounded by the
       listener and per-peer pre-authentication connection pools and stream limits.
+- id: WP-1030
+  name: One command writes at most 4 MiB and its journal frame is admitted before its sequence
+  tier: guarantee
+  depends_on: [WP-1022]
+  objective: After exact acceptance of ADR-0039 Amendment 2, cap one command's write set at 4 MiB
+    with a closed typed origin (decision 1), add the by-construction frame and journal-mutation
+    bounds to the charge (decision 2), admit each command against a per-epoch frame ledger at redb
+    reserve_capacity with BatchFull and ExceedsEmptyFrame (decision 3), refuse at compilation every
+    command whose declared write graph can pass 4 MiB with an 8 MiB input-and-write graph
+    (decision 6), advance the writer identity (decision 7), and land the SPEC text.
+  requirements: [TXN-041, BLK-017, BLK-058, DEL-004]
+  required_adrs: [ADR-0039, ADR-0098, ADR-0107, ADR-0126, ADR-0147, ADR-0176, ADR-0177, ADR-0317, ADR-0399, ADR-0424]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0039-v2-index-migration-integration.md
+  - adr/form-sections-v1.yaml
+  - crates/riffdb-commit/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-contract-compiler/**
+  - crates/riffdb-types/**
+  - crates/riffdb-server/**
+  - crates/riffdb-proto/fixtures/**
+  - fixtures/**
+  - tests/**
+  - docs/**
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - "Decision 1: MAX_COMMAND_WRITE_BYTES and the closed per-command origin for the semantic and encoded comparisons, answered as ResourceLimit."
+  - "Decision 2: the frame bound and journal-mutation count bound in CommandWriteSetChargeV1, with the epoch base, computed by construction."
+  - "Decision 3: the per-epoch frame ledger at redb reserve_capacity, CandidateCapacityResult::ExceedsEmptyFrame, and BatchFull only on a non-empty epoch with a fresh-epoch retry."
+  - "Decisions 6 and 7: the compiler write-graph diagnostic, MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1 at 8 MiB, and the advanced writer identity refusing earlier stores with RDB-FORMAT-0101."
+  - "The SPEC text, BOUNDED-COMMANDS.md, ERRORS.md, COMMAND-BATCHES.md and the release notes; riffdb application check across the downstream adapter repositories."
+  - "The Amendment 2 proofs, the public-boundary ones RED on main first."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1030
+  - ./scripts/ci-all
+  exit_gate: Under group durability, several 2-3 MB commands in one epoch each commit with no
+    OutcomeUnknown and no fenced coordinator, a command over 4 MiB or past the frame mutation bound
+    answers ResourceLimit with nothing written, and the same holds on the Compact profile.
+  standing_design_tests:
+    interface_safety: No request field, option, profile setting or contract clause can raise the per-command cap, choose the answer, or skip frame admission.
+    scale: One constant-time ledger comparison per reserved command; the bounds come from the frozen plan's counts, never from scanning staged bytes.
+  human_review_triggers: *id001
