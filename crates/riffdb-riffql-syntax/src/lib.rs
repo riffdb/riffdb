@@ -37,6 +37,11 @@ pub const MAX_IDENTIFIER_BYTES: usize = 256;
 pub const MAX_SYNTAX_ITEMS: usize = 131_072;
 /// Maximum delimiter/expression nesting.
 pub const MAX_NESTING: usize = 32;
+/// Maximum levels in one expression tree, counting a leaf as one and each
+/// operator or presence guard as one more, the same rule and value as checked
+/// contract expression IR. A longer `&&`/`||` chain is refused with
+/// `RDB-QS006` rather than built as a tree every later walker recurses over.
+pub const MAX_EXPRESSION_DEPTH: usize = 32;
 /// Maximum bindings in one query.
 pub const MAX_BINDINGS: usize = 4_096;
 /// Maximum compiler-owned candidate sources in one binding.

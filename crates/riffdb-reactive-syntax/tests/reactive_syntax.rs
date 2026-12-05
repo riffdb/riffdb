@@ -58,3 +58,58 @@ fn unsupported_forms_do_not_fall_through_to_an_ambient_language() {
         DiagnosticCode::UnsupportedForm
     );
 }
+
+/// A predicate is at most `MAX_PREDICATE_DEPTH` levels deep: an operand is one
+/// level and each comparison, `&&` or `||` one more. A chain one comparison
+/// longer is refused at its span instead of being built as a tree every later
+/// walker recurses over. Both run on a 2 MiB thread, an async worker's stack.
+// req: RQL-001
+#[test]
+fn predicate_depth_is_bounded_at_the_parser() {
+    let chain = |comparisons: usize| {
+        let predicate = vec!["event.priority >= $minimum_priority"; comparisons].join(" && ");
+        SOURCE.replace(
+            "where event.priority >= $minimum_priority;",
+            &format!("where {predicate};"),
+        )
+    };
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            // A comparison is two levels and each `&&` adds one: 31 comparisons
+            // are exactly 32 levels.
+            assert_eq!(riffdb_reactive_syntax::MAX_PREDICATE_DEPTH, 32);
+            let at_bound = parse_module(&chain(31)).expect("predicate at the depth bound");
+            let canonical = format_module(&at_bound);
+            assert_eq!(
+                format_module(&parse_module(&canonical).expect("canonical source")),
+                canonical
+            );
+
+            let source = chain(32);
+            let diagnostics = parse_module(&source).expect_err("predicate past the depth bound");
+            assert_eq!(diagnostics.len(), 1);
+            let diagnostic = diagnostics[0];
+            assert_eq!(diagnostic.code(), DiagnosticCode::LimitExceeded);
+            let start = source
+                .find("event.priority >= $minimum_priority &&")
+                .expect("chain");
+            assert_eq!(diagnostic.span().start() as usize, start);
+            let end = start
+                + vec!["event.priority >= $minimum_priority"; 32]
+                    .join(" && ")
+                    .len();
+            assert_eq!(diagnostic.span().end() as usize, end);
+
+            // Thousands of chained terms stay inside the node bound but are
+            // refused at the same depth, never recursed over.
+            let long = chain(1_000);
+            assert_eq!(
+                parse_module(&long).expect_err("long chain")[0].code(),
+                DiagnosticCode::LimitExceeded
+            );
+        })
+        .expect("spawn parser thread")
+        .join()
+        .expect("bounded predicate parsing does not panic");
+}

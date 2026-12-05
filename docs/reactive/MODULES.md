@@ -33,6 +33,9 @@ reactive TicketActivity version 1 {
 - A stream has one complete partition binding shared by every selected event.
 - Event types and payload fields are explicit. Predicates can use only selected
   fields and typed parameters.
+- A predicate is at most 32 levels deep: an operand is one level and each
+  comparison, `&&`, or `||` one more, so 31 chained comparisons fit. A deeper
+  predicate is refused with `RDB-RS001` spanning it.
 - Ordered predicates compare Decimal and Money values numerically within the
   declared type, booleans with `false` before `true`, and byte strings
   lexicographically.

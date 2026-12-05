@@ -4,7 +4,7 @@ use crate::{
     BinaryOperator, Binding, CandidateBinding, CandidateSetExpression, CandidateSource,
     Cardinality, DiagnosticCode, Direction, Document, ExpansionDriver, Expression, FieldSelection,
     Identifier, Literal, MAX_AGGREGATE_BINDINGS, MAX_AGGREGATE_GROUP_KEYS, MAX_AGGREGATE_MEASURES,
-    MAX_BINDINGS, MAX_CANDIDATE_SOURCES, MAX_COLLECTION_ITEMS, MAX_NESTING,
+    MAX_BINDINGS, MAX_CANDIDATE_SOURCES, MAX_COLLECTION_ITEMS, MAX_EXPRESSION_DEPTH, MAX_NESTING,
     MAX_PROJECTED_CAUSAL_WAIT_MS, MAX_PROJECTED_LAG_MS, MAX_SYNTAX_ITEMS, NullPlacement, OrderTerm,
     Parameter, ParseDiagnostic, ParseDiagnostics, Path, ProjectedFreshness, ProjectedSource,
     QueryBody, RIFFQL_LANGUAGE_VERSION, RIFFQL_LANGUAGE_VERSION_BOUNDED_LIMIT_V1,
@@ -15,6 +15,9 @@ use crate::{
     RIFFQL_LANGUAGE_VERSION_TOKENIZED_TEXT_V1, Selection, Span, Spanned, Take,
     TokenizedMatchClause, TokenizedMatchKind, TokenizedRanking, TypeReference, UnaryOperator,
 };
+
+// The expression-depth help text names this value.
+const _: () = assert!(MAX_EXPRESSION_DEPTH == 32);
 
 /// Parses one UTF-8 RiffQL source document in a supported language version.
 pub fn parse_query(source: &str) -> Result<Document, ParseDiagnostics> {
@@ -1379,12 +1382,28 @@ impl Parser {
         &mut self,
         minimum_precedence: u8,
     ) -> Result<Spanned<Expression>, ParseDiagnostics> {
+        self.bounded_expression(minimum_precedence)
+            .map(|(expression, _)| expression)
+    }
+
+    /// Parses one expression and returns it with its tree depth.
+    ///
+    /// Precedence climbing builds a left-associative chain iteratively, so the
+    /// tree it produces can be far deeper than the parser's own recursion.
+    /// Every later walker (formatter, planner, drop) recurses over that tree,
+    /// so the depth is bounded here, counting a leaf as one level and each
+    /// operator or presence guard as one more, as checked contract IR does.
+    fn bounded_expression(
+        &mut self,
+        minimum_precedence: u8,
+    ) -> Result<(Spanned<Expression>, usize), ParseDiagnostics> {
         let start = self.current_start();
-        let mut left = self.primary()?;
+        let (mut left, mut depth) = self.primary()?;
         loop {
             if minimum_precedence <= 3
                 && let Some((operator, span)) = self.take_null_operator()
             {
+                depth = self.expression_depth(depth.saturating_add(1), start)?;
                 self.node()?;
                 left = Spanned {
                     value: Expression::Unary {
@@ -1405,7 +1424,8 @@ impl Parser {
                 break;
             }
             self.index += 1;
-            let right = self.expression(precedence + 1)?;
+            let (right, right_depth) = self.bounded_expression(precedence + 1)?;
+            depth = self.expression_depth(depth.max(right_depth).saturating_add(1), start)?;
             self.node()?;
             left = Spanned {
                 value: Expression::Binary {
@@ -1419,20 +1439,37 @@ impl Parser {
                 span: self.span_from(start),
             };
         }
-        Ok(left)
+        Ok((left, depth))
     }
 
-    fn primary(&mut self) -> Result<Spanned<Expression>, ParseDiagnostics> {
+    /// Refuses an expression deeper than [`MAX_EXPRESSION_DEPTH`] at its span.
+    fn expression_depth(&self, depth: usize, start: usize) -> Result<usize, ParseDiagnostics> {
+        if depth > MAX_EXPRESSION_DEPTH {
+            return Err(ParseDiagnostics::one(ParseDiagnostic::new(
+                DiagnosticCode::NestingTooDeep,
+                self.span_from(start),
+                "RiffQL expression depth limit exceeded",
+                Some(
+                    "an expression is at most 32 levels deep, about 31 chained `&&` or `||` terms; compare one field with a `Set<...>` parameter using `in`, or split the query",
+                ),
+            )));
+        }
+        Ok(depth)
+    }
+
+    fn primary(&mut self) -> Result<(Spanned<Expression>, usize), ParseDiagnostics> {
         let start = self.current_start();
+        let mut depth = 1;
         let value = match self.peek_kind() {
             Some(TokenKind::Ident(word)) if word == "when" => {
                 self.index += 1;
                 let parameter = self.parameter_name()?;
                 self.enter_nesting()?;
                 self.expect(TokenKind::LeftBrace)?;
-                let predicate = self.expression(0)?;
+                let (predicate, predicate_depth) = self.bounded_expression(0)?;
                 self.expect(TokenKind::RightBrace)?;
                 self.leave_nesting();
+                depth = self.expression_depth(predicate_depth.saturating_add(1), start)?;
                 Expression::PresenceGuard {
                     parameter,
                     predicate: Box::new(predicate),
@@ -1446,6 +1483,7 @@ impl Parser {
                     value: Expression::Path(self.path()?),
                     span: self.span_from(operand_start),
                 };
+                depth = 2;
                 Expression::Unary {
                     operator: Spanned {
                         value: UnaryOperator::Exists,
@@ -1511,13 +1549,16 @@ impl Parser {
             Some(TokenKind::LeftParen) => {
                 self.enter_nesting()?;
                 self.index += 1;
-                let expression = self.expression(0)?;
+                let (expression, depth) = self.bounded_expression(0)?;
                 self.expect(TokenKind::RightParen)?;
                 self.leave_nesting();
-                return Ok(Spanned {
-                    value: expression.value,
-                    span: self.span_from(start),
-                });
+                return Ok((
+                    Spanned {
+                        value: expression.value,
+                        span: self.span_from(start),
+                    },
+                    depth,
+                ));
             }
             Some(_) => {
                 return Err(self.error(
@@ -1529,10 +1570,13 @@ impl Parser {
             None => return Err(self.unexpected_end()),
         };
         self.node()?;
-        Ok(Spanned {
-            value,
-            span: self.span_from(start),
-        })
+        Ok((
+            Spanned {
+                value,
+                span: self.span_from(start),
+            },
+            depth,
+        ))
     }
 
     fn literal(&mut self) -> Result<Spanned<Literal>, ParseDiagnostics> {

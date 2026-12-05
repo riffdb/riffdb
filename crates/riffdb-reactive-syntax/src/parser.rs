@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::{
     Argument, BinaryOperator, Diagnostic, DiagnosticCode, EventSelection, Expression, Hydration,
-    Limits, Literal, MAX_PREDICATE_NODES, MAX_REACTIVE_DEFINITIONS, MAX_REACTIVE_NESTING,
-    MAX_REACTIVE_PARAMETERS, MAX_REACTIVE_SOURCE_BYTES, MAX_REACTIVE_TOKENS,
+    Limits, Literal, MAX_PREDICATE_DEPTH, MAX_PREDICATE_NODES, MAX_REACTIVE_DEFINITIONS,
+    MAX_REACTIVE_NESTING, MAX_REACTIVE_PARAMETERS, MAX_REACTIVE_SOURCE_BYTES, MAX_REACTIVE_TOKENS,
     MAX_STREAM_EVENT_TYPES, MAX_STREAM_SELECTED_FIELDS, MAX_SUBSCRIPTION_HYDRATIONS,
     MAX_SUBSCRIPTION_REACTIONS, Module, Operand, Parameter, PartitionBinding, Reaction, Span,
     Stream, StreamBinding, Subscription, UpdateMode, Watch,
@@ -690,25 +690,31 @@ impl Parser {
     }
 
     fn expression(&mut self) -> Result<Expression, Diagnostic> {
-        self.or_expression()
+        self.or_expression().map(|(expression, _)| expression)
     }
-    fn or_expression(&mut self) -> Result<Expression, Diagnostic> {
-        let mut left = self.and_expression()?;
+    // Each level returns its tree depth (a comparison is two levels, each
+    // `&&`/`||` one more, parentheses none). An `&&`/`||` chain is built
+    // iteratively but every later walker recurses over it, so the depth is
+    // bounded by `MAX_PREDICATE_DEPTH` here.
+    fn or_expression(&mut self) -> Result<(Expression, usize), Diagnostic> {
+        let (mut left, mut depth) = self.and_expression()?;
         while self.take(&TokenKind::Or).is_some() {
-            let right = self.and_expression()?;
+            let (right, right_depth) = self.and_expression()?;
             left = self.binary(left, BinaryOperator::Or, right)?;
+            depth = predicate_depth(&left, depth.max(right_depth).saturating_add(1))?;
         }
-        Ok(left)
+        Ok((left, depth))
     }
-    fn and_expression(&mut self) -> Result<Expression, Diagnostic> {
-        let mut left = self.comparison()?;
+    fn and_expression(&mut self) -> Result<(Expression, usize), Diagnostic> {
+        let (mut left, mut depth) = self.comparison()?;
         while self.take(&TokenKind::And).is_some() {
-            let right = self.comparison()?;
+            let (right, right_depth) = self.comparison()?;
             left = self.binary(left, BinaryOperator::And, right)?;
+            depth = predicate_depth(&left, depth.max(right_depth).saturating_add(1))?;
         }
-        Ok(left)
+        Ok((left, depth))
     }
-    fn comparison(&mut self) -> Result<Expression, Diagnostic> {
+    fn comparison(&mut self) -> Result<(Expression, usize), Diagnostic> {
         if self.take(&TokenKind::LeftParen).is_some() {
             self.depth += 1;
             if self.depth > MAX_REACTIVE_NESTING {
@@ -717,7 +723,7 @@ impl Parser {
                     self.peek().span,
                 ));
             }
-            let value = self.expression()?;
+            let value = self.or_expression()?;
             self.expect(TokenKind::RightParen)?;
             self.depth -= 1;
             return Ok(value);
@@ -739,7 +745,7 @@ impl Parser {
         };
         self.advance();
         let right = self.expression_operand()?;
-        self.binary(left, operator, right)
+        Ok((self.binary(left, operator, right)?, 2))
     }
     fn expression_operand(&mut self) -> Result<Expression, Diagnostic> {
         self.predicate_nodes += 1;
@@ -867,4 +873,15 @@ impl Parser {
         self.take(&expected)
             .ok_or_else(|| Diagnostic::new(DiagnosticCode::UnexpectedToken, self.peek().span))
     }
+}
+
+/// Refuses a predicate deeper than [`MAX_PREDICATE_DEPTH`] at its span.
+fn predicate_depth(expression: &Expression, depth: usize) -> Result<usize, Diagnostic> {
+    if depth > MAX_PREDICATE_DEPTH {
+        return Err(Diagnostic::new(
+            DiagnosticCode::LimitExceeded,
+            expression.span(),
+        ));
+    }
+    Ok(depth)
 }

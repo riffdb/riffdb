@@ -360,8 +360,8 @@ const DEEP_CHAIN_CHILD: &str = "RIFFDB_LANGUAGE_REGRESSION_DEEP_CHAIN_CHILD";
 ///
 /// The compilation runs in a re-executed copy of this test so the abort is
 /// observed as a failed child rather than taking down the harness.
+// req: RQL-001, CMP-012
 #[test]
-#[ignore = "RED: a long && chain in a RiffQL predicate overflows the stack during module compilation; fix needs surface change"]
 fn long_predicate_operator_chain_is_refused_not_a_stack_overflow() {
     if std::env::var_os(DEEP_CHAIN_CHILD).is_some() {
         let mut predicate = String::from("organization_id == $organization_id");
@@ -405,4 +405,39 @@ fn long_predicate_operator_chain_is_refused_not_a_stack_overflow() {
         "status={:?}\nstdout={stdout}\nstderr={stderr}",
         output.status
     );
+}
+
+/// A predicate at the expression depth bound (31 conjoined comparisons) is
+/// accepted by the parser, formats and reparses canonically, and reaches the
+/// planner's own answer (this shape has no index, so `RDB-QP003`) through
+/// every recursive walker on a 2 MiB async-worker stack.
+// req: RQL-001
+#[test]
+fn predicate_at_the_expression_depth_bound_compiles_on_a_worker_stack() {
+    let mut predicate = String::from("organization_id == $organization_id");
+    for index in 1..31 {
+        predicate.push_str(&format!(" && state != \"s{index}\""));
+    }
+    let query = format!(
+        "query UsersInState($organization_id: User.organization_id) {{\n  many users from User\n    where {predicate}\n    order by user_id asc\n    take 10\n  return Found {{ users: users {{ user_id state }} }}\n  outcomes Found\n}}\n"
+    );
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let document = riffdb_riffql_syntax::parse_query(&query).expect("parses at the bound");
+            let canonical = riffdb_riffql_syntax::format_query(&document);
+            let reparsed =
+                riffdb_riffql_syntax::parse_query(&canonical).expect("canonical reparses");
+            assert_eq!(riffdb_riffql_syntax::format_query(&reparsed), canonical);
+            let error = compile_directory_query(&query).expect_err("no index serves `!=`");
+            let Some(riffdb_query_module::QueryCompilationDiagnostics::Planner(diagnostics)) =
+                error.diagnostics()
+            else {
+                panic!("the planner answers, not the parser: {error:?}");
+            };
+            assert_eq!(diagnostics.as_slice()[0].code().as_str(), "RDB-QP003");
+        })
+        .expect("spawn compiler thread")
+        .join()
+        .expect("compiler thread does not panic");
 }

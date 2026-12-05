@@ -32,6 +32,10 @@ pub const MAX_STREAM_EVENT_TYPES: usize = 32;
 pub const MAX_STREAM_SELECTED_FIELDS: usize = 256;
 /// Maximum predicate expression nodes.
 pub const MAX_PREDICATE_NODES: usize = 4_096;
+/// Maximum levels in one predicate tree, counting an operand as one and each
+/// comparison, `&&` or `||` as one more: the same rule and value as checked
+/// contract expression IR and RiffQL expressions.
+pub const MAX_PREDICATE_DEPTH: usize = 32;
 /// Maximum hydration queries in one contextual subscription.
 pub const MAX_SUBSCRIPTION_HYDRATIONS: usize = 16;
 /// Maximum named reactions in one contextual subscription.

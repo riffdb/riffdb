@@ -116,6 +116,12 @@ scan, or arbitrary join.
 
 The parser accepts at most 1 MiB of UTF-8 source, 131,072 tokens/AST nodes,
 32 nesting levels, 4,096 bindings, and 1,024 items in any local collection.
+One expression is at most 32 levels deep: a parameter, path, or literal is one
+level, each operator, `is null`, `exists`, or `when` guard adds one, and
+parentheses add none. A `where` clause of 31 comparisons joined by `&&` is
+exactly 32 levels; a longer `&&`/`||` chain is refused with `RDB-QS006`
+spanning the expression, so compare one field with a `Set<...>` parameter using
+`in`, or split the query. Contract expressions use the same rule and limit.
 Diagnostics are value-free and use stable `RDB-QS001` through `RDB-QS009`
 codes.
 
