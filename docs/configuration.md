@@ -660,6 +660,21 @@ reference, and must never be deleted by hand. The offline `riffdb retention`
 operations remain available on a stopped database; see
 [Backup and Restore](backup-restore.md).
 
+A refused offline `riffdb retention status`, `hold add`, `hold remove`,
+`projection-detach`, `projection-reattach` or `prune`, or
+`riffdb storage compact`, keeps its command-specific `code` (for example
+`retention_status_failed`) and names its typed cause: `storage_error` is the
+closed storage failure kind (`unavailable`, `corrupt_data`,
+`incompatible_format`, `limit_exceeded`, and so on), `reason` is its
+public-safe text, `remedy` names a format refusal's remedy, and
+`format_refusal` carries the retained and binary format identities and the
+next command when the store's format markers decoded, exactly as
+`riffdb storage preflight` reports them. The human line appends the same
+reason. No refusal names the path it was given. A store whose offline status
+replay would exceed its 1 GiB in-memory view is refused as `limit_exceeded`:
+start the daemon once and stop it so it checkpoints the suffix, then run status
+again.
+
 The legacy `server.grpc_listen` form always means literal-loopback cleartext.
 For an explicit closed listener profile, omit `grpc_listen` and select exactly
 one tagged table:

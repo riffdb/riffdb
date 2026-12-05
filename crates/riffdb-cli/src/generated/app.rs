@@ -16864,6 +16864,34 @@ async fn storage_scrub_command(
     }
 }
 
+/// Renders a refused offline storage command with its typed cause
+/// (`AFC-009`). A macro, not a function: the failure arrives from the offline
+/// adapter's results, and this public-only CLI never names the storage API
+/// crate that defines its type.
+macro_rules! offline_storage_failure {
+    ($identity:expr, $error:expr, $code:expr, $message:expr $(,)?) => {{
+        let error = $error;
+        let reason = error.to_string();
+        let view = OfflineStorageFailureView {
+            error_type: "local",
+            code: $code,
+            message: $message,
+            storage_error: storage_error_kind_code(error.kind()),
+            reason: reason.clone(),
+            remedy: error.remedy().map(|remedy| remedy.as_str()),
+            format_refusal: error.format_refusal().map(|refusal| {
+                StorageFormatPreflightFailureView {
+                    reason: refusal.to_string(),
+                    current: Some(refusal.current().into()),
+                    binary: refusal.binary().into(),
+                    next_command: refusal.next_command().render(),
+                }
+            }),
+        };
+        local_error_with_detail($identity, &view, $code, $message, &reason)
+    }};
+}
+
 fn storage_command(command: StorageCommand) -> Terminal {
     match command {
         // Network maintenance is dispatched by the asynchronous command router.
@@ -16903,8 +16931,9 @@ fn storage_command(command: StorageCommand) -> Terminal {
                 .compact()
             {
                 Ok(result) => success(identity, "compacted", &StorageCompactionView::from(result)),
-                Err(_) => local_error(
+                Err(error) => offline_storage_failure!(
                     identity,
+                    &error,
                     "storage_compact_failed",
                     "offline storage compaction failed",
                 ),
@@ -17004,6 +17033,41 @@ struct StorageFormatPreflightFailureView {
     next_command: &'static str,
 }
 
+/// A refused offline storage command, naming its typed cause (`AFC-009`):
+/// the closed storage failure kind, its public-safe text, the remedy, and a
+/// format refusal's retained and binary identities when the store's markers
+/// decoded. A storage failure carries no path or stored value, so nothing here
+/// discloses the path the operator supplied.
+#[derive(Serialize)]
+struct OfflineStorageFailureView {
+    #[serde(rename = "type")]
+    error_type: &'static str,
+    code: &'static str,
+    message: &'static str,
+    storage_error: String,
+    reason: String,
+    remedy: Option<&'static str>,
+    format_refusal: Option<StorageFormatPreflightFailureView>,
+}
+
+/// Stable snake_case code of a closed, fieldless storage failure kind, from
+/// its variant name (`IncompatibleFormat` is `incompatible_format`).
+fn storage_error_kind_code(kind: impl std::fmt::Debug) -> String {
+    let name = format!("{kind:?}");
+    let mut code = String::with_capacity(name.len() + 4);
+    for (index, character) in name.chars().enumerate() {
+        if character.is_ascii_uppercase() {
+            if index > 0 {
+                code.push('_');
+            }
+            code.push(character.to_ascii_lowercase());
+        } else {
+            code.push(character);
+        }
+    }
+    code
+}
+
 fn retention_command(command: RetentionCommand) -> Terminal {
     match command {
         RetentionCommand::Status { database_path } => {
@@ -17029,8 +17093,9 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                     };
                     success(identity, "ok", &result)
                 }
-                Err(_) => local_error(
+                Err(error) => offline_storage_failure!(
                     identity,
+                    &error,
                     "retention_status_failed",
                     "offline retention status failed",
                 ),
@@ -17058,8 +17123,9 @@ fn retention_command(command: RetentionCommand) -> Terminal {
             .add_hold(hold_id, sequence, reason)
             {
                 Ok(()) => success(identity, "ok", &RetentionOkView { ok: true }),
-                Err(_) => local_error(
+                Err(error) => offline_storage_failure!(
                     identity,
+                    &error,
                     "retention_hold_add_failed",
                     "offline retention hold add failed",
                 ),
@@ -17082,8 +17148,9 @@ fn retention_command(command: RetentionCommand) -> Terminal {
             .remove_hold(&hold_id)
             {
                 Ok(()) => success(identity, "ok", &RetentionOkView { ok: true }),
-                Err(_) => local_error(
+                Err(error) => offline_storage_failure!(
                     identity,
+                    &error,
                     "retention_hold_remove_failed",
                     "offline retention hold remove failed",
                 ),
@@ -17145,7 +17212,7 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                 }
                 // Operator diagnosability: a refusal names which fencing
                 // input binds the maximum when the breakdown is readable.
-                Err(_) => match maintenance.status() {
+                Err(prune_error) => match maintenance.status() {
                     Ok(status) => {
                         let refusal = RetentionPruneRefusalView {
                             requested_target: target.to_string(),
@@ -17163,8 +17230,11 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                             2,
                         )
                     }
-                    Err(_) => local_error(
+                    // The status re-read failed too: report the prune's own
+                    // typed cause.
+                    Err(_) => offline_storage_failure!(
                         identity,
+                        &prune_error,
                         "retention_prune_failed",
                         "offline retention prune failed",
                     ),
@@ -17216,13 +17286,15 @@ fn retention_projection_administration(
     };
     match (outcome, verb) {
         (Ok(()), _) => success(identity, "ok", &RetentionOkView { ok: true }),
-        (Err(_), ProjectionAdministrationVerb::Detach) => local_error(
+        (Err(error), ProjectionAdministrationVerb::Detach) => offline_storage_failure!(
             identity,
+            &error,
             "retention_projection_detach_failed",
             "offline retention projection detach failed",
         ),
-        (Err(_), ProjectionAdministrationVerb::Reattach) => local_error(
+        (Err(error), ProjectionAdministrationVerb::Reattach) => offline_storage_failure!(
             identity,
+            &error,
             "retention_projection_reattach_failed",
             "offline retention projection reattach failed",
         ),
