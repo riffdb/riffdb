@@ -13,6 +13,7 @@ use riffdb_client_rust::{
     ApplicationReactiveOperation, ApplicationUuid, ApplicationValue, EventConsumerOptions,
     StableApplicationClient,
 };
+use riffdb_contract_compiler::compile_contract_successor;
 use riffdb_types::ApplicationExportOperationId;
 use v1::capability_permission::Permission;
 
@@ -370,10 +371,15 @@ struct Deployed {
     fixture: Fixture,
 }
 
-async fn deploy(temporary: &TemporaryDirectory) -> TestResult<Deployed> {
-    let (process, address, mut client, admin) =
-        bootstrap_contract_process(temporary, SOURCE).await?;
-    let bundle = compile_contract_source(SOURCE)?;
+/// Deploys the hydration query module and the reactive module against the
+/// exact contract `bundle` at `version`, and returns the identities the
+/// capabilities need.
+async fn deploy_modules(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    bundle: &riffdb_contract_ir::ContractBundle,
+    version: u64,
+) -> TestResult<Fixture> {
     let lineage = bundle.lineage().as_str().to_owned();
     let entity = |name: &str| {
         bundle
@@ -385,7 +391,7 @@ async fn deploy(temporary: &TemporaryDirectory) -> TestResult<Deployed> {
     };
     let contract = app_v1::ContractSelector {
         lineage: lineage.clone(),
-        version: 1,
+        version,
         bundle_hash: bundle.bundle_hash().as_bytes().to_vec(),
     };
     let queries = client
@@ -394,16 +400,16 @@ async fn deploy(temporary: &TemporaryDirectory) -> TestResult<Deployed> {
                 request_id: fresh_request_id_bytes()?,
                 contract: Some(contract.clone()),
                 module_name: "notes".into(),
-                module_version: 1,
+                module_version: version,
                 queries: vec![app_v1::NamedQuerySource {
                     name: "NotesFor".into(),
                     source: NOTES_QUERY.into(),
                 }],
                 expected_active: Some(
-                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                    app_v1::deploy_query_module_request::ExpectedActive::AnyActive(true),
                 ),
             },
-            &admin,
+            admin,
         )
         .await?
         .module
@@ -417,13 +423,13 @@ async fn deploy(temporary: &TemporaryDirectory) -> TestResult<Deployed> {
                 source: REACTIVE.to_owned(),
                 query_module_hashes: vec![queries],
             },
-            &admin,
+            admin,
         )
         .await?
         .module
         .ok_or_else(|| test_failure("reactive module descriptor"))?
         .module_hash;
-    let fixture = Fixture {
+    Ok(Fixture {
         lineage,
         command_id: bundle
             .commands()
@@ -437,7 +443,14 @@ async fn deploy(temporary: &TemporaryDirectory) -> TestResult<Deployed> {
         document_fields: sorted_fields(entity("Document")),
         note_fields: sorted_fields(entity("Note")),
         module_hash,
-    };
+    })
+}
+
+async fn deploy(temporary: &TemporaryDirectory) -> TestResult<Deployed> {
+    let (process, address, mut client, admin) =
+        bootstrap_contract_process(temporary, SOURCE).await?;
+    let bundle = compile_contract_source(SOURCE)?;
+    let fixture = deploy_modules(&mut client, &admin, &bundle, 1).await?;
     Ok(Deployed {
         process,
         address,
@@ -899,6 +912,214 @@ async fn an_export_whose_row_policy_authority_does_not_resolve_keeps_the_databas
         "an unresolvable row-policy authority is an internal defect: {refused:?}"
     );
 
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+/// The contract's successor: `Document` gains an optional `delegate_id`, and
+/// the read policy also admits the delegate.
+fn successor_source() -> String {
+    SOURCE
+        .replacen("UnboundEventReads version 1", "UnboundEventReads version 2", 1)
+        .replacen(
+            "    field owner_id: uuid\n  }\n  entity Note",
+            "    field owner_id: uuid\n    field delegate_id: optional<uuid>\n  }\n  entity Note",
+            1,
+        )
+        .replacen(
+            "  row policy Ownership on Document {\n    allow read when owner_id == principal.id\n",
+            "  row policy Ownership on Document {\n    allow read when owner_id == principal.id || delegate_id == principal.id\n",
+            1,
+        )
+}
+
+/// The migration to the successor: the field addition needs nothing, and the
+/// read policy change is acknowledged. No row is transformed.
+const MIGRATION: &str =
+    "migration UnboundEventReads from 1 to 2 {\n  acknowledge row_policy Ownership\n}\n";
+
+/// Applies the online migration to the successor and waits for it to
+/// succeed. Returns the successor bundle.
+async fn migrate_to_successor(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    predecessor: &Fixture,
+) -> TestResult<riffdb_contract_ir::ContractBundle> {
+    use riffdb_catalog::ValidatedMigrationPlan;
+    let parent = compile_contract_source(SOURCE)?;
+    let candidate = compile_contract_successor(&successor_source(), &parent)?;
+    let migration =
+        riffdb_contract_compiler::compile_migration_source(MIGRATION, &parent, &candidate)?;
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(parent)?,
+        ValidatedContractBundle::from_compiler_bundle(candidate.clone())?,
+        migration,
+    )
+    .map_err(|finding| test_failure(format!("migration plan: {finding:?}")))?;
+    let migrator = create_capability(
+        client,
+        admin,
+        v1::CapabilityGrant {
+            tenant_scope: Some(v1::TenantScope {
+                scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+            }),
+            partition_scope: Some(v1::PartitionScope {
+                scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+            }),
+            permissions: vec![v1::CapabilityPermission {
+                permission: Some(Permission::MigrateContract(predecessor.lineage.clone())),
+            }],
+            max_scan_rows: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let operation = riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
+        1_785_000_000_000,
+        [0x71; 10],
+    )
+    .map_err(|error| test_failure(format!("operation identity: {error:?}")))?;
+    client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: operation.as_bytes().to_vec(),
+                candidate_bundle: candidate.canonical_bytes().to_vec(),
+                migration_bundle: plan.canonical_migration_bundle().to_vec(),
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &migrator,
+        )
+        .await?;
+    loop {
+        let response = client
+            .get_contract_migration_operation(
+                v1::GetContractMigrationOperationRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    operation_id: operation.as_bytes().to_vec(),
+                },
+                &migrator,
+            )
+            .await?;
+        if let Some(v1::get_contract_migration_operation_response::Result::Found(found)) =
+            response.result
+        {
+            match v1::ContractMigrationPhase::try_from(found.phase) {
+                Ok(v1::ContractMigrationPhase::Succeeded) => return Ok(candidate),
+                Ok(
+                    v1::ContractMigrationPhase::FailedClosed
+                    | v1::ContractMigrationPhase::FailedRolledBack,
+                ) => return Err(test_failure(format!("migration failed: {found:?}"))),
+                _ => {}
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A migration that adds an optional field and makes the read policy
+/// reference it, with no transform of the entity, still rewrites every row
+/// under the successor's schema: a row written before it carries the field as
+/// null. Every event and export path then evaluates the new policy over the
+/// pre-migration rows, releases the principal's own row and withholds the
+/// other, and keeps the database ready.
+// req: RAP-007, EVT-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_referencing_a_migrated_optional_field_reads_pre_migration_rows() -> TestResult<()>
+{
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture: predecessor,
+    } = deploy(&temporary).await?;
+    let writer = capability(&mut client, &admin, &predecessor, 0x51, Bindings::Full).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    for (request_key, document, owner) in [("visible", 0x01, OWNER), ("hidden", 0x02, OTHER)] {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, owner)?,
+                one_attempt(),
+                &writer,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+
+    let bundle = migrate_to_successor(&mut client, &admin, &predecessor).await?;
+    let fixture = deploy_modules(&mut client, &admin, &bundle, 2).await?;
+    let reader = exporter(&mut client, &admin, &fixture, 0x55, Bindings::Full).await?;
+    let health = health_reader(&mut client, &admin).await?;
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+
+    let mut answers: Vec<(&str, Result<String, String>)> = Vec::new();
+    let replayed = client.replay_events(replay_request()?, &reader).await;
+    answers.push((
+        "replay",
+        replayed
+            .map(|response| {
+                format!(
+                    "{} released",
+                    response.page.map_or(0, |page| page.items.len())
+                )
+            })
+            .map_err(|error| refusal(&error)),
+    ));
+    let stream = consumer(&fixture, "DocumentAdded", "successor-worker")?;
+    let pulled = stable
+        .consume_event_stream(&stream, options(), &reader)
+        .await;
+    answers.push((
+        "stream pull",
+        pulled
+            .map(|batch| format!("{} released", batch.events.len()))
+            .map_err(|error| format!("{error:?}")),
+    ));
+    let exported = first_export_page(&mut client, &fixture, 0x64, &reader).await;
+    answers.push((
+        "export",
+        exported.map(|response| {
+            let lines = response
+                .page
+                .map(|page| page.canonical_json_lines)
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&lines.concat()).into_owned();
+            format!(
+                "owner={} other={}",
+                text.contains(OWNER),
+                text.contains(OTHER)
+            )
+        }),
+    ));
+    let after = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        after,
+        Ok(before),
+        "reads over pre-migration rows must leave the database ready: {answers:#?}"
+    );
+    assert_eq!(
+        answers,
+        vec![
+            ("replay", Ok("1 released".to_owned())),
+            ("stream pull", Ok("1 released".to_owned())),
+            ("export", Ok("owner=true other=false".to_owned())),
+        ],
+        "each path releases the principal's own pre-migration row and withholds the other"
+    );
+
+    drop(stable);
     drop(client);
     process.shutdown_cleanly()?;
     Ok(())
