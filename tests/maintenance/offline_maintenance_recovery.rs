@@ -1317,12 +1317,13 @@ async fn retire_of_a_missing_or_retired_name_is_a_typed_refusal_that_keeps_servi
     Ok(())
 }
 
-// A just-bootstrapped database with no contract is a ready database. A
-// backup of it either succeeds or is refused for a cause no retry can change;
-// it is never the retryable `StorageUnavailable`.
+// ADR-0062 Amendments 1 and 2: a just-bootstrapped database with no contract
+// refuses every offline-maintenance RPC before any receipt, read,
+// authentication or authorization with the non-retryable `ContractMismatch`
+// that names no version. Nothing is written, and the same create succeeds once the first
+// contract deploys.
 // req: REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "RED: a DeploymentRequired database answers every offline-maintenance RPC as retryable StorageUnavailable; fix needs ADR-0062 Amendment 1 (proposed) to choose the typed refusal"]
 async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_retryable()
 -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
@@ -1332,50 +1333,201 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
         authenticated,
     } = ready_fixture_with(&temporary, false).await?;
 
-    let create = CreateOfflineBackup::new(
-        generate_offline_maintenance_operation_id()?,
-        BackupNameV1::new("before-first-contract")?,
-    );
+    let name = BackupNameV1::new("before-first-contract")?;
+    let create_id = generate_offline_maintenance_operation_id()?;
+    let restore_id = generate_offline_maintenance_operation_id()?;
+    let archive_id = generate_offline_maintenance_operation_id()?;
+    let retire_id = generate_offline_maintenance_operation_id()?;
+    let scrub_id = generate_offline_maintenance_operation_id()?;
+    let confirmation = v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget;
+
     let answer = timeout(
         RPC_TIMEOUT,
         client.create_offline_backup(
-            create_backup_request(
-                fresh_request_id_bytes()?,
-                create.operation_id(),
-                create.backup_name(),
-            ),
+            create_backup_request(fresh_request_id_bytes()?, create_id, &name),
             &authenticated,
         ),
     )
-    .await
-    .map_err(|_| test_failure("CreateOfflineBackup without a contract timed out"))?;
-    match answer {
-        Ok(_) => {
-            let operation =
-                poll_until_terminal(&mut client, create.operation_id(), &authenticated).await?;
-            if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
-                return Err(test_failure(format!(
-                    "a backup without a contract did not succeed: phase {} failure {}",
-                    operation.phase, operation.failure
-                )));
-            }
+    .await;
+    expect_no_active_contract("CreateOfflineBackup", answer.map(|answer| answer.map(drop)))?;
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.restore_offline_backup(
+            v1::RestoreOfflineBackupRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: restore_id.into_bytes().to_vec(),
+                backup_name: name.as_str().to_owned(),
+                replacement_confirmation: confirmation as i32,
+            },
+            &authenticated,
+        ),
+    )
+    .await;
+    expect_no_active_contract(
+        "RestoreOfflineBackup",
+        answer.map(|answer| answer.map(drop)),
+    )?;
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.restore_archived_backup(
+            v1::RestoreArchivedBackupRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: archive_id.into_bytes().to_vec(),
+                backup_name: name.as_str().to_owned(),
+                replacement_confirmation: confirmation as i32,
+                archive_name: "before-first-contract".to_owned(),
+                stop_at_sequence: None,
+            },
+            &authenticated,
+        ),
+    )
+    .await;
+    expect_no_active_contract(
+        "RestoreArchivedBackup",
+        answer.map(|answer| answer.map(drop)),
+    )?;
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.retire_offline_backup(
+            v1::RetireOfflineBackupRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: retire_id.into_bytes().to_vec(),
+                backup_name: name.as_str().to_owned(),
+            },
+            &authenticated,
+        ),
+    )
+    .await;
+    expect_no_active_contract("RetireOfflineBackup", answer.map(|answer| answer.map(drop)))?;
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.start_offline_storage_scrub(
+            v1::StartOfflineStorageScrubRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: scrub_id.into_bytes().to_vec(),
+            },
+            &authenticated,
+        ),
+    )
+    .await;
+    expect_no_active_contract(
+        "StartOfflineStorageScrub",
+        answer.map(|answer| answer.map(drop)),
+    )?;
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.get_offline_maintenance_operation(
+            v1::GetOfflineMaintenanceOperationRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: create_id.into_bytes().to_vec(),
+            },
+            &authenticated,
+        ),
+    )
+    .await;
+    expect_no_active_contract(
+        "GetOfflineMaintenanceOperation",
+        answer.map(|answer| answer.map(drop)),
+    )?;
+
+    // The refusal precedes authentication: a credential the database never
+    // issued gets the same answer, not `UNAUTHENTICATED`.
+    let stranger = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS + 1, &SystemEntropy)?;
+    let stranger = CallMetadata::authenticated(bearer_credential(&stranger)?);
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.create_offline_backup(
+            create_backup_request(fresh_request_id_bytes()?, create_id, &name),
+            &stranger,
+        ),
+    )
+    .await;
+    expect_no_active_contract(
+        "CreateOfflineBackup with an unknown credential",
+        answer.map(|answer| answer.map(drop)),
+    )?;
+
+    // Deploy the first contract: nothing was written for any refusal, and
+    // the same create now succeeds.
+    assert_contract_activated(
+        bounded_rpc(
+            "first contract deployment",
+            client.deploy_contract(
+                v1::DeployContractRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    source: BUDGET_CONTRACT.to_owned(),
+                    expected_active_version: None,
+                    expected_active_bundle_hash: Vec::new(),
+                    expected_candidate_bundle_hash: Vec::new(),
+                    retire_serving_versions_before: None,
+                },
+                &authenticated,
+            ),
+        )
+        .await?,
+    )?;
+    for operation_id in [create_id, restore_id, archive_id, retire_id, scrub_id] {
+        let response = bounded_rpc(
+            "GetOfflineMaintenanceOperation of a refused start",
+            client.get_offline_maintenance_operation(
+                v1::GetOfflineMaintenanceOperationRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    operation_id: operation_id.into_bytes().to_vec(),
+                },
+                &authenticated,
+            ),
+        )
+        .await?;
+        if !matches!(
+            response.result,
+            Some(v1::get_offline_maintenance_operation_response::Result::NotFound(_))
+        ) {
+            return Err(test_failure(
+                "a start refused for no active contract wrote a receipt",
+            ));
         }
-        Err(ClientError::Public(error)) => {
-            if error.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable {
-                return Err(test_failure(
-                    "a backup without a contract was refused as retryable StorageUnavailable",
-                ));
-            }
-        }
-        Err(other) => {
-            return Err(test_failure(format!(
-                "a backup without a contract failed unexpectedly: {other:?}"
-            )));
-        }
+    }
+    let _ = bounded_rpc(
+        "CreateOfflineBackup after the first contract",
+        client.create_offline_backup(
+            create_backup_request(fresh_request_id_bytes()?, create_id, &name),
+            &authenticated,
+        ),
+    )
+    .await?;
+    let operation = poll_until_terminal(&mut client, create_id, &authenticated).await?;
+    if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+        return Err(test_failure(format!(
+            "the create after the first contract did not succeed: phase {} failure {}",
+            operation.phase, operation.failure
+        )));
     }
     drop(client);
     process.shutdown_cleanly()?;
     Ok(())
+}
+
+/// Asserts the ADR-0062 Amendment 1 refusal: `ContractMismatch` with no
+/// active contract version (Amendment 2).
+fn expect_no_active_contract(
+    rpc: &str,
+    answer: Result<Result<(), ClientError>, tokio::time::error::Elapsed>,
+) -> TestResult<()> {
+    match answer {
+        Err(_) => Err(test_failure(format!("{rpc} without a contract timed out"))),
+        Ok(Err(ClientError::Public(error)))
+            if error.kind() == PublicErrorKind::ContractMismatch
+                && error.details()
+                    == &riffdb_errors::PublicErrorDetails::ContractMismatch {
+                        active_contract_version: None,
+                    } =>
+        {
+            Ok(())
+        }
+        Ok(other) => Err(test_failure(format!(
+            "{rpc} without a contract was not the no-active-contract refusal: {other:?}"
+        ))),
+    }
 }
 
 struct ReadyFixture {

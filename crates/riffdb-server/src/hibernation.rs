@@ -370,6 +370,12 @@ impl GrpcLifecycleRoute for HibernatableDatabaseRoute {
             .admit_offline_maintenance(operation)
     }
 
+    fn offline_maintenance_refusal(&self) -> Option<riffdb_errors::PublicError> {
+        self.ensure_active()?
+            .lifecycle
+            .offline_maintenance_refusal()
+    }
+
     fn admit_contract_migration(
         &self,
         operation: GrpcContractMigrationOperation,

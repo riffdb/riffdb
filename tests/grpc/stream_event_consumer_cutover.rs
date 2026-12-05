@@ -170,6 +170,10 @@ impl GrpcLifecycleRoute for SwappableEventRoute {
         None
     }
 
+    fn offline_maintenance_refusal(&self) -> Option<PublicError> {
+        None
+    }
+
     fn admit_restore_retry(
         &self,
         _operation_id: OfflineMaintenanceOperationId,

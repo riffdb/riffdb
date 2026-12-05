@@ -108,6 +108,10 @@ impl GrpcLifecycleRoute for RetryRoute {
     ) -> Option<Arc<dyn ApplicationService>> {
         None
     }
+
+    fn offline_maintenance_refusal(&self) -> Option<riffdb_errors::PublicError> {
+        None
+    }
     fn admit_restore_retry(
         &self,
         _: OfflineMaintenanceOperationId,

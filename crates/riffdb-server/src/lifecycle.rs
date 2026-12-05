@@ -485,6 +485,13 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
             .flatten()
     }
 
+    fn offline_maintenance_refusal(&self) -> Option<riffdb_errors::PublicError> {
+        // ADR-0062 Amendment 1: no active contract is the cause; nothing
+        // else this route withholds maintenance for has a typed refusal.
+        (self.lock_state().model.stage == LifecycleStage::DeploymentRequired)
+            .then(riffdb_errors::PublicError::no_active_contract)
+    }
+
     fn admit_contract_migration(
         &self,
         _operation: GrpcContractMigrationOperation,

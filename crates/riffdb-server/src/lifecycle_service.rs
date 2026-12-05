@@ -3473,6 +3473,10 @@ mod tests {
             None
         }
 
+        fn offline_maintenance_refusal(&self) -> Option<riffdb_errors::PublicError> {
+            None
+        }
+
         fn admit_restore_retry(
             &self,
             _operation_id: riffdb_types::OfflineMaintenanceOperationId,

@@ -139,6 +139,16 @@ pub trait GrpcLifecycleRoute: Send + Sync {
         operation: GrpcOfflineMaintenanceOperation,
     ) -> Option<Arc<dyn ApplicationService>>;
 
+    /// Returns the typed refusal for offline maintenance this route withholds
+    /// for its cause, or `None` when the answer is the retryable
+    /// `StorageUnavailable`.
+    ///
+    /// ADR-0062 Amendments 1 and 2: a database with no active contract
+    /// refuses every offline-maintenance RPC with the non-retryable
+    /// `ContractMismatch` that names no version, before any receipt, read or
+    /// authorization.
+    fn offline_maintenance_refusal(&self) -> Option<PublicError>;
+
     /// Atomically admits one current-database contract-migration action.
     fn admit_contract_migration(
         &self,
@@ -1215,7 +1225,7 @@ impl GrpcApplication {
         }
         let service = lifecycle
             .admit_offline_maintenance(operation)
-            .ok_or_else(service_not_ready)?;
+            .ok_or_else(|| maintenance_not_admitted(lifecycle))?;
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
         Ok((service, security))
     }
@@ -2307,7 +2317,7 @@ impl GrpcApplication {
             let lifecycle = self.select_lifecycle(&metadata)?;
             let service = lifecycle
                 .admit_offline_maintenance(maintenance_op)
-                .ok_or_else(service_not_ready)?;
+                .ok_or_else(|| maintenance_not_admitted(lifecycle.as_ref()))?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
@@ -2553,6 +2563,17 @@ fn unauthenticated() -> Status {
 
 fn service_not_ready() -> Status {
     status_from_public_error(&PublicError::storage_unavailable())
+}
+
+/// The answer to offline maintenance the route did not admit: its typed
+/// refusal when the lifecycle names one (ADR-0062 Amendment 1), otherwise the
+/// retryable not-ready status.
+fn maintenance_not_admitted(lifecycle: &dyn GrpcLifecycleRoute) -> Status {
+    lifecycle
+        .offline_maintenance_refusal()
+        .map_or_else(service_not_ready, |refusal| {
+            status_from_public_error(&refusal)
+        })
 }
 
 fn map_service<T>(result: ServiceResult<T>) -> Result<T, Status> {
@@ -5572,7 +5593,7 @@ impl AdminService for GrpcApplication {
                     self.recovery_restore_context(&metadata, request_id, request)?;
                 map_service(service.restore_offline_backup(invocation).await)?
             }
-            _ => return Err(service_not_ready()),
+            _ => return Err(maintenance_not_admitted(lifecycle.as_ref())),
         };
         let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::RestoreOfflineBackupResponse {
@@ -5642,7 +5663,7 @@ impl AdminService for GrpcApplication {
                     riffdb_service::RecoveryRestoreArchivedBackupInvocation::from_restricted_grpc(request_id, control, request, credential)
                 ).await)?
             }
-            _ => return Err(service_not_ready()),
+            _ => return Err(maintenance_not_admitted(lifecycle.as_ref())),
         };
         let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::RestoreArchivedBackupResponse {
@@ -6327,6 +6348,10 @@ mod tests {
             None
         }
 
+        fn offline_maintenance_refusal(&self) -> Option<PublicError> {
+            None
+        }
+
         fn admit_restore_retry(
             &self,
             _operation_id: OfflineMaintenanceOperationId,
@@ -6419,6 +6444,10 @@ mod tests {
             &self,
             _operation: GrpcOfflineMaintenanceOperation,
         ) -> Option<Arc<dyn ApplicationService>> {
+            None
+        }
+
+        fn offline_maintenance_refusal(&self) -> Option<PublicError> {
             None
         }
 
@@ -6543,6 +6572,10 @@ mod tests {
                 .lock()
                 .expect("ready admission recorder")
                 .push(operation);
+            None
+        }
+
+        fn offline_maintenance_refusal(&self) -> Option<PublicError> {
             None
         }
 

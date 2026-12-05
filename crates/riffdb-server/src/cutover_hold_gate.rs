@@ -684,6 +684,12 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
             .admit_offline_maintenance(operation)
     }
 
+    fn offline_maintenance_refusal(&self) -> Option<PublicError> {
+        self.current_active()?
+            .lifecycle
+            .offline_maintenance_refusal()
+    }
+
     fn admit_contract_migration(
         &self,
         operation: GrpcContractMigrationOperation,

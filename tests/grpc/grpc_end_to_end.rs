@@ -1556,6 +1556,10 @@ impl GrpcLifecycleRoute for MaintenanceRoute {
         self.ready.clone()
     }
 
+    fn offline_maintenance_refusal(&self) -> Option<PublicError> {
+        None
+    }
+
     fn admit_restore_retry(
         &self,
         operation_id: OfflineMaintenanceOperationId,
@@ -1694,6 +1698,10 @@ impl GrpcLifecycleRoute for ActiveRoute {
         &self,
         _operation: riffdb_api_grpc::GrpcOfflineMaintenanceOperation,
     ) -> Option<Arc<dyn ApplicationService>> {
+        None
+    }
+
+    fn offline_maintenance_refusal(&self) -> Option<PublicError> {
         None
     }
 
