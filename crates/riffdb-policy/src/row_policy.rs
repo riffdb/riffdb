@@ -29,7 +29,8 @@ pub enum QueryRowPolicyContextErrorV1 {
     StaleOrInconsistentAuthority,
     /// A protected query access has no exact read binding.
     MissingReadBinding,
-    /// A compiler-declared local relationship schema is unavailable.
+    /// The compiler-declared relationship plan is unavailable or cannot be
+    /// applied to the row it is asked to probe: a plan or row defect.
     InvalidRelationshipPlan,
     /// A projected candidate set was malformed, incomplete, or exceeded its fixed ceiling.
     InvalidProjectedCandidateSet,
@@ -156,7 +157,8 @@ pub enum CommandRowPolicyContextErrorV1 {
     StaleOrInconsistentAuthority,
     /// A protected mutation has no binding for its exact operation.
     MissingOperationBinding,
-    /// A compiler-declared local relationship schema is unavailable.
+    /// The compiler-declared relationship plan is unavailable or cannot be
+    /// applied to the rows it is asked to probe: a plan or request defect.
     InvalidRelationshipPlan,
 }
 
@@ -339,17 +341,26 @@ impl AuthorizedCommandRowPolicyContextV1 {
         successor: Option<&CanonicalRecord>,
     ) -> Result<Vec<AuthorizedIndexedRelationshipLookupV1>, CommandRowPolicyContextErrorV1> {
         let selected = self.selection(entity, operation)?;
+        // Rows that do not fit the operation class are a malformed request.
         let rows = transition_rows(operation, current, successor)
-            .ok_or(CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority)?;
+            .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
         let mut lookups = Vec::new();
         for row in rows {
-            let probes = required_indexed_relationship_probes(
+            let probes = match required_indexed_relationship_probes(
                 &selected.policy,
                 operation,
                 row,
                 self.authority.internal_principal(),
-            )
-            .map_err(|_| CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority)?;
+            ) {
+                Ok(probes) => probes,
+                // The policy decides this transition without evidence (for
+                // example a missing principal fact denies it), so nothing is
+                // read; `allows_transition` reaches the same decision.
+                Err(RowPolicyFaultV1::Deny(_)) => return Ok(Vec::new()),
+                Err(RowPolicyFaultV1::Integrity(_)) => {
+                    return Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan);
+                }
+            };
             for probe in probes {
                 lookups.push(lookup_from_probe(selected, probe)?);
             }
@@ -358,6 +369,11 @@ impl AuthorizedCommandRowPolicyContextV1 {
     }
 
     /// Evaluates one exact transaction-current mutation transition.
+    ///
+    /// `relationship_exists` must answer, in order, exactly the lookups
+    /// [`Self::relationship_lookups`] derived for the same transition. A
+    /// transition or observation set that does not fit the plan is an
+    /// [`RowPolicyVerdictV1::Integrity`] failure, never a denial.
     #[doc(hidden)]
     #[must_use]
     pub fn allows_transition(
@@ -367,33 +383,35 @@ impl AuthorizedCommandRowPolicyContextV1 {
         current: Option<&CanonicalRecord>,
         successor: Option<&CanonicalRecord>,
         relationship_exists: &[bool],
-    ) -> bool {
-        let Ok(selected) = self.selection(entity, operation) else {
-            return false;
+    ) -> RowPolicyVerdictV1 {
+        let selected = match self.selection(entity, operation) {
+            Ok(selected) => selected,
+            Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan) => {
+                return RowPolicyVerdictV1::Integrity;
+            }
+            Err(
+                CommandRowPolicyContextErrorV1::MissingOperationBinding
+                | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
+            ) => return RowPolicyVerdictV1::Deny,
         };
         let Some(rows) = transition_rows(operation, current, successor) else {
-            return false;
+            return RowPolicyVerdictV1::Integrity;
         };
         let mut probes = Vec::new();
         for row in rows {
-            let Ok(required) = required_indexed_relationship_probes(
+            match required_indexed_relationship_probes(
                 &selected.policy,
                 operation,
                 row,
                 self.authority.internal_principal(),
-            ) else {
-                return false;
-            };
-            probes.extend(required);
+            ) {
+                Ok(required) => probes.extend(required),
+                Err(fault) => return fault.verdict(),
+            }
         }
-        if probes.len() != relationship_exists.len() {
-            return false;
-        }
-        let evidence = probes
-            .into_iter()
-            .zip(relationship_exists)
-            .map(|(probe, exists)| probe.into_evidence(*exists))
-            .collect::<Vec<_>>();
+        let Some(evidence) = pair_evidence(probes, relationship_exists) else {
+            return RowPolicyVerdictV1::Integrity;
+        };
         evaluate_row_transition(
             &selected.policy,
             operation,
@@ -402,7 +420,7 @@ impl AuthorizedCommandRowPolicyContextV1 {
             self.authority.internal_principal(),
             &evidence,
         )
-        .is_allowed()
+        .verdict()
     }
 
     fn selection(
@@ -540,6 +558,9 @@ pub enum EventPolicyReleaseDecisionV1 {
     Allow(AuthorizedEventReleaseProofV1),
     /// Deny without exposing the event, source row, or failure detail publicly.
     Deny(RowPolicyDenyReasonV1),
+    /// The plan, row, or observation set is structurally defective. This is
+    /// never a policy decision: callers answer it as an integrity failure.
+    Integrity(RowPolicyIntegrityFaultV1),
 }
 
 impl EventPolicyReleaseDecisionV1 {
@@ -553,6 +574,12 @@ impl EventPolicyReleaseDecisionV1 {
     #[must_use]
     pub const fn is_denied(&self) -> bool {
         matches!(self, Self::Deny(_))
+    }
+
+    /// Whether the request was structurally defective rather than decided.
+    #[must_use]
+    pub const fn is_integrity_fault(&self) -> bool {
+        matches!(self, Self::Integrity(_))
     }
 }
 
@@ -672,36 +699,45 @@ impl AuthorizedQueryRowPolicyContextV1 {
         let Some(selected) = self.policies.get(&entity) else {
             return Ok(Vec::new());
         };
-        required_indexed_relationship_probes(
+        let probes = match required_indexed_relationship_probes(
             &selected.policy,
             RowPolicyOperationV1::Read,
             row,
             &self.principal,
-        )
-        .map_err(|_| QueryRowPolicyContextErrorV1::StaleOrInconsistentAuthority)?
-        .into_iter()
-        .map(|probe| {
-            let relation = selected
-                .relationships
-                .get(&(probe.target_entity(), probe.index_id()))
-                .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let partition = relation
-                .partition(probe.arguments())
-                .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let index_prefix = relation
-                .index_schema
-                .encode_index_prefix(probe.arguments())
-                .map_err(|_| QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?
-                .as_bytes()
-                .to_vec();
-            Ok(AuthorizedIndexedRelationshipLookupV1 {
-                target_entity: relation.target_entity,
-                index_id: relation.index_id,
-                partition,
-                index_prefix,
+        ) {
+            Ok(probes) => probes,
+            // The policy decides this row without evidence (a missing
+            // principal fact denies it, ADR-0111), so nothing is read and
+            // `allows` reaches the same denial.
+            Err(RowPolicyFaultV1::Deny(_)) => return Ok(Vec::new()),
+            Err(RowPolicyFaultV1::Integrity(_)) => {
+                return Err(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan);
+            }
+        };
+        probes
+            .into_iter()
+            .map(|probe| {
+                let relation = selected
+                    .relationships
+                    .get(&(probe.target_entity(), probe.index_id()))
+                    .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
+                let partition = relation
+                    .partition(probe.arguments())
+                    .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
+                let index_prefix = relation
+                    .index_schema
+                    .encode_index_prefix(probe.arguments())
+                    .map_err(|_| QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?
+                    .as_bytes()
+                    .to_vec();
+                Ok(AuthorizedIndexedRelationshipLookupV1 {
+                    target_entity: relation.target_entity,
+                    index_id: relation.index_id,
+                    partition,
+                    index_prefix,
+                })
             })
-        })
-        .collect()
+            .collect()
     }
 
     /// Conservative indexed-relationship dependencies of one selected read
@@ -824,6 +860,9 @@ impl AuthorizedQueryRowPolicyContextV1 {
 
     /// Applies the exact selected read policy to one authoritative row and the
     /// relationship observations requested by [`Self::relationship_lookups`].
+    ///
+    /// A row or observation set that does not fit the plan is an
+    /// [`RowPolicyVerdictV1::Integrity`] failure, never a hidden row.
     #[doc(hidden)]
     #[must_use]
     pub fn allows(
@@ -831,26 +870,22 @@ impl AuthorizedQueryRowPolicyContextV1 {
         entity: EntityTypeId,
         row: &CanonicalRecord,
         relationship_exists: &[bool],
-    ) -> bool {
+    ) -> RowPolicyVerdictV1 {
         let Some(selected) = self.policies.get(&entity) else {
-            return true;
+            return RowPolicyVerdictV1::Allow;
         };
-        let Ok(probes) = required_indexed_relationship_probes(
+        let probes = match required_indexed_relationship_probes(
             &selected.policy,
             RowPolicyOperationV1::Read,
             row,
             &self.principal,
-        ) else {
-            return false;
+        ) {
+            Ok(probes) => probes,
+            Err(fault) => return fault.verdict(),
         };
-        if probes.len() != relationship_exists.len() {
-            return false;
-        }
-        let evidence = probes
-            .into_iter()
-            .zip(relationship_exists)
-            .map(|(probe, exists)| probe.into_evidence(*exists))
-            .collect::<Vec<_>>();
+        let Some(evidence) = pair_evidence(probes, relationship_exists) else {
+            return RowPolicyVerdictV1::Integrity;
+        };
         evaluate_row_policy(
             &selected.policy,
             RowPolicyOperationV1::Read,
@@ -858,7 +893,7 @@ impl AuthorizedQueryRowPolicyContextV1 {
             &self.principal,
             &evidence,
         )
-        .is_allowed()
+        .verdict()
     }
 
     /// Produces an event/key-bound proof only after the exact selected read
@@ -877,29 +912,36 @@ impl AuthorizedQueryRowPolicyContextV1 {
         let Some(selected) = self.policies.get(&entity) else {
             return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::MissingRule);
         };
-        if selected.policy.name() != candidate.read_policy().as_str()
-            || row_entity_key(selected, row).as_ref() != Some(source_key)
-        {
-            return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::InvalidPlanOrRow);
+        // The principal's binding selects a different policy than the one the
+        // event anchor names: that binding does not authorize this release.
+        if selected.policy.name() != candidate.read_policy().as_str() {
+            return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::MissingRule);
         }
-        let Ok(probes) = required_indexed_relationship_probes(
+        // The caller supplied a row that is not the event's source row.
+        if row_entity_key(selected, row).as_ref() != Some(source_key) {
+            return EventPolicyReleaseDecisionV1::Integrity(
+                RowPolicyIntegrityFaultV1::InvalidPlanOrRow,
+            );
+        }
+        let probes = match required_indexed_relationship_probes(
             &selected.policy,
             RowPolicyOperationV1::Read,
             row,
             &self.principal,
-        ) else {
-            return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::InvalidPlanOrRow);
+        ) {
+            Ok(probes) => probes,
+            Err(RowPolicyFaultV1::Deny(reason)) => {
+                return EventPolicyReleaseDecisionV1::Deny(reason);
+            }
+            Err(RowPolicyFaultV1::Integrity(fault)) => {
+                return EventPolicyReleaseDecisionV1::Integrity(fault);
+            }
         };
-        if probes.len() != relationship_exists.len() {
-            return EventPolicyReleaseDecisionV1::Deny(
-                RowPolicyDenyReasonV1::MissingOrInvalidRelationshipEvidence,
+        let Some(evidence) = pair_evidence(probes, relationship_exists) else {
+            return EventPolicyReleaseDecisionV1::Integrity(
+                RowPolicyIntegrityFaultV1::MismatchedRelationshipEvidence,
             );
-        }
-        let evidence = probes
-            .into_iter()
-            .zip(relationship_exists)
-            .map(|(probe, exists)| probe.into_evidence(*exists))
-            .collect::<Vec<_>>();
+        };
         match evaluate_row_policy(
             &selected.policy,
             RowPolicyOperationV1::Read,
@@ -915,6 +957,7 @@ impl AuthorizedQueryRowPolicyContextV1 {
                 })
             }
             RowPolicyDecisionV1::Deny(reason) => EventPolicyReleaseDecisionV1::Deny(reason),
+            RowPolicyDecisionV1::Integrity(fault) => EventPolicyReleaseDecisionV1::Integrity(fault),
         }
     }
 
@@ -944,10 +987,18 @@ impl AuthorizedQueryRowPolicyContextV1 {
             {
                 return Err(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet);
             }
-            let allowed = observation
-                .current
-                .as_ref()
-                .is_some_and(|(row, evidence)| self.allows(entity, row, evidence));
+            let allowed = match observation.current.as_ref() {
+                None => false,
+                Some((row, evidence)) => match self.allows(entity, row, evidence) {
+                    RowPolicyVerdictV1::Allow => true,
+                    RowPolicyVerdictV1::Deny => false,
+                    // A candidate whose row or evidence does not fit the plan
+                    // makes the candidate set malformed, never a hidden row.
+                    RowPolicyVerdictV1::Integrity => {
+                        return Err(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet);
+                    }
+                },
+            };
             admitted_count += usize::from(allowed);
             candidates.push((observation.key, allowed));
         }
@@ -981,22 +1032,25 @@ pub fn revalidate_event_release_proof(
     if row_entity_key(selected, row).as_ref() != Some(source_key) {
         return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::StaleAuthority);
     }
-    let Ok(probes) = required_indexed_relationship_probes(
+    let probes = match required_indexed_relationship_probes(
         &selected.policy,
         RowPolicyOperationV1::Read,
         row,
         &context.principal,
-    ) else {
-        return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::StaleAuthority);
+    ) {
+        Ok(probes) => probes,
+        Err(RowPolicyFaultV1::Deny(_)) => {
+            return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::StaleAuthority);
+        }
+        Err(RowPolicyFaultV1::Integrity(fault)) => {
+            return EventPolicyReleaseDecisionV1::Integrity(fault);
+        }
     };
-    if probes.len() != relationship_exists.len() {
-        return EventPolicyReleaseDecisionV1::Deny(RowPolicyDenyReasonV1::StaleAuthority);
-    }
-    let evidence = probes
-        .into_iter()
-        .zip(relationship_exists)
-        .map(|(probe, exists)| probe.into_evidence(*exists))
-        .collect::<Vec<_>>();
+    let Some(evidence) = pair_evidence(probes, relationship_exists) else {
+        return EventPolicyReleaseDecisionV1::Integrity(
+            RowPolicyIntegrityFaultV1::MismatchedRelationshipEvidence,
+        );
+    };
     match revalidate_row_policy_proof(
         &prior.row_policy,
         &selected.policy,
@@ -1013,7 +1067,24 @@ pub fn revalidate_event_release_proof(
             })
         }
         RowPolicyDecisionV1::Deny(reason) => EventPolicyReleaseDecisionV1::Deny(reason),
+        RowPolicyDecisionV1::Integrity(fault) => EventPolicyReleaseDecisionV1::Integrity(fault),
     }
+}
+
+/// Pairs each derived probe with its observation, in order. `None` when the
+/// observation set does not answer exactly the derived probes: a caller
+/// defect, never missing evidence.
+fn pair_evidence(
+    probes: Vec<IndexedRelationshipProbeV1>,
+    relationship_exists: &[bool],
+) -> Option<Vec<IndexedRelationshipEvidenceV1>> {
+    (probes.len() == relationship_exists.len()).then(|| {
+        probes
+            .into_iter()
+            .zip(relationship_exists)
+            .map(|(probe, exists)| probe.into_evidence(*exists))
+            .collect()
+    })
 }
 
 fn row_entity_key(selected: &AuthorizedEntityPolicyV1, row: &CanonicalRecord) -> Option<EntityKey> {
@@ -1644,18 +1715,67 @@ impl IndexedRelationshipEvidenceV1 {
 pub enum RowPolicyDenyReasonV1 {
     /// The selected policy has no rule for the requested operation.
     MissingRule,
-    /// A required current or proposed row is absent for this operation class.
-    MissingRow,
     /// The trusted principal binding cannot supply a required typed fact.
+    /// ADR-0111: missing or unknown facts deny.
     MissingOrInvalidPrincipalFact,
     /// Required exact relationship evidence is absent or inconsistent.
     MissingOrInvalidRelationshipEvidence,
     /// The closed expression did not authorize the row.
     PredicateDenied,
-    /// The checked plan or row did not match its frozen structural contract.
-    InvalidPlanOrRow,
     /// Capability identity/revision or row identity changed after evaluation.
     StaleAuthority,
+}
+
+/// Safe internal class of a structurally defective policy request. It is
+/// never a policy decision: a defect answered as a denial would hide it, so
+/// every caller answers it as an integrity failure (`internal_defect`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowPolicyIntegrityFaultV1 {
+    /// The checked plan or row did not match its frozen structural contract.
+    InvalidPlanOrRow,
+    /// The current and proposed rows do not fit the operation class.
+    MalformedTransition,
+    /// The relationship observations do not answer exactly the derived probes.
+    MismatchedRelationshipEvidence,
+}
+
+/// Why a policy could not produce its relationship probes for one row: the
+/// policy already decided the row, or the request is defective.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowPolicyFaultV1 {
+    /// The policy decides the row without evidence.
+    Deny(RowPolicyDenyReasonV1),
+    /// The plan or row is structurally defective.
+    Integrity(RowPolicyIntegrityFaultV1),
+}
+
+impl RowPolicyFaultV1 {
+    const fn verdict(self) -> RowPolicyVerdictV1 {
+        match self {
+            Self::Deny(_) => RowPolicyVerdictV1::Deny,
+            Self::Integrity(_) => RowPolicyVerdictV1::Integrity,
+        }
+    }
+}
+
+impl From<RowPolicyIntegrityFaultV1> for RowPolicyFaultV1 {
+    fn from(fault: RowPolicyIntegrityFaultV1) -> Self {
+        Self::Integrity(fault)
+    }
+}
+
+/// Typed three-way answer of applying a row policy to one request. Only
+/// `Allow` and `Deny` are policy decisions; `Integrity` is a defect in how the
+/// caller or the plan built the request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowPolicyVerdictV1 {
+    /// The policy authorizes the row.
+    Allow,
+    /// The policy denies the row: indistinguishable absence or refusal.
+    Deny,
+    /// The request is structurally defective: an integrity failure.
+    Integrity,
 }
 
 /// Move-only evidence that one exact capability revision authorized the exact
@@ -1737,6 +1857,8 @@ pub enum RowPolicyDecisionV1 {
     Allow(RowPolicyProofV1),
     /// Deny without disclosing protected values.
     Deny(RowPolicyDenyReasonV1),
+    /// The plan, row, or request is structurally defective. Never a decision.
+    Integrity(RowPolicyIntegrityFaultV1),
 }
 
 impl RowPolicyDecisionV1 {
@@ -1751,6 +1873,22 @@ impl RowPolicyDecisionV1 {
     pub const fn is_denied(&self) -> bool {
         matches!(self, Self::Deny(_))
     }
+
+    /// Whether the request was structurally defective rather than decided.
+    #[must_use]
+    pub const fn is_integrity_fault(&self) -> bool {
+        matches!(self, Self::Integrity(_))
+    }
+
+    /// The three-way verdict, without the proof.
+    #[must_use]
+    pub const fn verdict(&self) -> RowPolicyVerdictV1 {
+        match self {
+            Self::Allow(_) => RowPolicyVerdictV1::Allow,
+            Self::Deny(_) => RowPolicyVerdictV1::Deny,
+            Self::Integrity(_) => RowPolicyVerdictV1::Integrity,
+        }
+    }
 }
 
 /// Derives the complete bounded relationship reads for one operation without
@@ -1761,12 +1899,12 @@ pub fn required_indexed_relationship_probes(
     operation: RowPolicyOperationV1,
     row: &CanonicalRecord,
     principal: &PrincipalFactBindingV1,
-) -> Result<Vec<IndexedRelationshipProbeV1>, RowPolicyDenyReasonV1> {
+) -> Result<Vec<IndexedRelationshipProbeV1>, RowPolicyFaultV1> {
     let rule = policy
         .rules()
         .iter()
         .find(|candidate| candidate.operation() == operation)
-        .ok_or(RowPolicyDenyReasonV1::MissingRule)?;
+        .ok_or(RowPolicyFaultV1::Deny(RowPolicyDenyReasonV1::MissingRule))?;
     rule.nodes()
         .iter()
         .filter_map(|node| match node {
@@ -1838,19 +1976,25 @@ pub fn evaluate_row_transition(
     let required = match operation {
         RowPolicyOperationV1::Read | RowPolicyOperationV1::Delete => {
             let Some(current) = current else {
-                return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::MissingRow);
+                return RowPolicyDecisionV1::Integrity(
+                    RowPolicyIntegrityFaultV1::MalformedTransition,
+                );
             };
             [Some(current), None]
         }
         RowPolicyOperationV1::Create => {
             let Some(successor) = successor else {
-                return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::MissingRow);
+                return RowPolicyDecisionV1::Integrity(
+                    RowPolicyIntegrityFaultV1::MalformedTransition,
+                );
             };
             [Some(successor), None]
         }
         RowPolicyOperationV1::Update => {
             let (Some(current), Some(successor)) = (current, successor) else {
-                return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::MissingRow);
+                return RowPolicyDecisionV1::Integrity(
+                    RowPolicyIntegrityFaultV1::MalformedTransition,
+                );
             };
             [Some(current), Some(successor)]
         }
@@ -1861,14 +2005,17 @@ pub fn evaluate_row_transition(
             Ok(false) => {
                 return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::PredicateDenied);
             }
-            Err(reason) => return RowPolicyDecisionV1::Deny(reason),
+            Err(RowPolicyFaultV1::Deny(reason)) => return RowPolicyDecisionV1::Deny(reason),
+            Err(RowPolicyFaultV1::Integrity(fault)) => {
+                return RowPolicyDecisionV1::Integrity(fault);
+            }
         }
     }
     let current_row_hash = match current {
         Some(row) => match row_hash(row) {
             Some(hash) => Some(hash),
             None => {
-                return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::InvalidPlanOrRow);
+                return RowPolicyDecisionV1::Integrity(RowPolicyIntegrityFaultV1::InvalidPlanOrRow);
             }
         },
         None => None,
@@ -1877,7 +2024,7 @@ pub fn evaluate_row_transition(
         Some(row) => match row_hash(row) {
             Some(hash) => Some(hash),
             None => {
-                return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::InvalidPlanOrRow);
+                return RowPolicyDecisionV1::Integrity(RowPolicyIntegrityFaultV1::InvalidPlanOrRow);
             }
         },
         None => None,
@@ -1915,15 +2062,19 @@ pub fn revalidate_row_policy_proof(
     {
         return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::StaleAuthority);
     }
-    let RowPolicyDecisionV1::Allow(current_proof) = evaluate_row_transition(
+    let current_proof = match evaluate_row_transition(
         policy,
         prior.operation,
         current,
         successor,
         principal,
         relationships,
-    ) else {
-        return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::StaleAuthority);
+    ) {
+        RowPolicyDecisionV1::Allow(proof) => proof,
+        RowPolicyDecisionV1::Deny(_) => {
+            return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::StaleAuthority);
+        }
+        RowPolicyDecisionV1::Integrity(fault) => return RowPolicyDecisionV1::Integrity(fault),
     };
     if prior.current_row_hash != current_proof.current_row_hash
         || prior.successor_row_hash != current_proof.successor_row_hash
@@ -1937,42 +2088,46 @@ pub fn revalidate_row_policy_proof(
 /// Filters rows before pagination, ranking, grouping, aggregation, or output
 /// shaping. Denials are indistinguishable absence and no proof is retained in
 /// a cursor or cached plan.
-#[must_use]
+///
+/// A row that does not fit the plan fails the whole filter as an integrity
+/// fault; it is never dropped as if the policy had hidden it.
 pub fn filter_authorized_rows<'a, I>(
     policy: &RowPolicyPlanV1,
     principal: &PrincipalFactBindingV1,
     rows: I,
     relationships: &[IndexedRelationshipEvidenceV1],
-) -> Vec<&'a CanonicalRecord>
+) -> Result<Vec<&'a CanonicalRecord>, RowPolicyIntegrityFaultV1>
 where
     I: IntoIterator<Item = &'a CanonicalRecord>,
 {
-    rows.into_iter()
-        .filter(|row| {
-            evaluate_row_policy(
-                policy,
-                RowPolicyOperationV1::Read,
-                row,
-                principal,
-                relationships,
-            )
-            .is_allowed()
-        })
-        .collect()
+    let mut visible = Vec::new();
+    for row in rows {
+        match evaluate_row_policy(
+            policy,
+            RowPolicyOperationV1::Read,
+            row,
+            principal,
+            relationships,
+        ) {
+            RowPolicyDecisionV1::Allow(_) => visible.push(row),
+            RowPolicyDecisionV1::Deny(_) => {}
+            RowPolicyDecisionV1::Integrity(fault) => return Err(fault),
+        }
+    }
+    Ok(visible)
 }
 
 /// Counts only authorized rows, using the same pre-shape decision as pages.
-#[must_use]
 pub fn policy_visible_count<'a, I>(
     policy: &RowPolicyPlanV1,
     principal: &PrincipalFactBindingV1,
     rows: I,
     relationships: &[IndexedRelationshipEvidenceV1],
-) -> usize
+) -> Result<usize, RowPolicyIntegrityFaultV1>
 where
     I: IntoIterator<Item = &'a CanonicalRecord>,
 {
-    filter_authorized_rows(policy, principal, rows, relationships).len()
+    filter_authorized_rows(policy, principal, rows, relationships).map(|rows| rows.len())
 }
 
 #[derive(Clone)]
@@ -1986,7 +2141,7 @@ fn evaluate_rule(
     row: &CanonicalRecord,
     principal: &PrincipalFactBindingV1,
     relationships: &[IndexedRelationshipEvidenceV1],
-) -> Result<bool, RowPolicyDenyReasonV1> {
+) -> Result<bool, RowPolicyFaultV1> {
     let mut values = Vec::<NodeValue>::with_capacity(rule.nodes().len());
     for node in rule.nodes() {
         let value = match node {
@@ -2011,7 +2166,7 @@ fn evaluate_rule(
             RowPolicyExpressionNodeV1::In { needle, haystack } => {
                 let needle = canonical_node(&values, *needle)?;
                 let CanonicalValue::List(haystack) = canonical_node(&values, *haystack)? else {
-                    return Err(RowPolicyDenyReasonV1::InvalidPlanOrRow);
+                    return Err(RowPolicyIntegrityFaultV1::InvalidPlanOrRow.into());
                 };
                 NodeValue::Boolean(
                     haystack
@@ -2039,7 +2194,9 @@ fn evaluate_rule(
                         && evidence.arguments == arguments
                 });
                 let Some(evidence) = evidence else {
-                    return Err(RowPolicyDenyReasonV1::MissingOrInvalidRelationshipEvidence);
+                    return Err(RowPolicyFaultV1::Deny(
+                        RowPolicyDenyReasonV1::MissingOrInvalidRelationshipEvidence,
+                    ));
                 };
                 NodeValue::Boolean(evidence.exists)
             }
@@ -2053,52 +2210,67 @@ fn evaluate_operand(
     operand: &RowPolicyOperandV1,
     row: &CanonicalRecord,
     principal: &PrincipalFactBindingV1,
-) -> Result<CanonicalValue, RowPolicyDenyReasonV1> {
-    let value = match operand.source() {
-        RowPolicyValueSourceV1::RowField(field) => row
-            .fields()
-            .binary_search_by_key(field, |(candidate, _)| *candidate)
-            .ok()
-            .map(|index| row.fields()[index].1.clone())
-            .ok_or(RowPolicyDenyReasonV1::InvalidPlanOrRow)?,
-        RowPolicyValueSourceV1::PrincipalId => CanonicalValue::Uuid(
-            parse_uuid(principal.principal_id().as_str())
-                .ok_or(RowPolicyDenyReasonV1::MissingOrInvalidPrincipalFact)?,
+) -> Result<CanonicalValue, RowPolicyFaultV1> {
+    const PRINCIPAL_FACT: RowPolicyFaultV1 =
+        RowPolicyFaultV1::Deny(RowPolicyDenyReasonV1::MissingOrInvalidPrincipalFact);
+    const DEFECT: RowPolicyFaultV1 =
+        RowPolicyFaultV1::Integrity(RowPolicyIntegrityFaultV1::InvalidPlanOrRow);
+    // A value the principal supplies (or cannot supply) is a policy decision,
+    // ADR-0111 "missing/unknown facts deny"; a row or plan value that does not
+    // fit the frozen plan is a defect.
+    let (value, unfit) = match operand.source() {
+        RowPolicyValueSourceV1::RowField(field) => (
+            row.fields()
+                .binary_search_by_key(field, |(candidate, _)| *candidate)
+                .ok()
+                .map(|index| row.fields()[index].1.clone())
+                .ok_or(DEFECT)?,
+            DEFECT,
         ),
-        RowPolicyValueSourceV1::PrincipalKind => {
-            CanonicalValue::string(actor_kind_name(principal.actor_kind()))
-                .map_err(|_| RowPolicyDenyReasonV1::InvalidPlanOrRow)?
-        }
-        RowPolicyValueSourceV1::PrincipalFact(name) => principal
-            .internal_facts()
-            .internal_fact(name)
-            .map(|fact| fact.internal_value().clone())
-            .ok_or(RowPolicyDenyReasonV1::MissingOrInvalidPrincipalFact)?,
-        RowPolicyValueSourceV1::Constant(value) => value.clone(),
+        RowPolicyValueSourceV1::PrincipalId => (
+            CanonicalValue::Uuid(
+                parse_uuid(principal.principal_id().as_str()).ok_or(PRINCIPAL_FACT)?,
+            ),
+            PRINCIPAL_FACT,
+        ),
+        RowPolicyValueSourceV1::PrincipalKind => (
+            CanonicalValue::string(actor_kind_name(principal.actor_kind())).map_err(|_| DEFECT)?,
+            DEFECT,
+        ),
+        RowPolicyValueSourceV1::PrincipalFact(name) => (
+            principal
+                .internal_facts()
+                .internal_fact(name)
+                .map(|fact| fact.internal_value().clone())
+                .ok_or(PRINCIPAL_FACT)?,
+            PRINCIPAL_FACT,
+        ),
+        RowPolicyValueSourceV1::Constant(value) => (value.clone(), DEFECT),
     };
     operand
         .value_type()
         .validate_value(&value)
-        .map_err(|_| RowPolicyDenyReasonV1::MissingOrInvalidPrincipalFact)?;
+        .map_err(|_| unfit)?;
     Ok(value)
 }
 
-fn canonical_node(
-    values: &[NodeValue],
-    index: u16,
-) -> Result<&CanonicalValue, RowPolicyDenyReasonV1> {
+fn canonical_node(values: &[NodeValue], index: u16) -> Result<&CanonicalValue, RowPolicyFaultV1> {
     match values.get(usize::from(index)) {
         Some(NodeValue::Canonical(value)) => Ok(value),
-        Some(NodeValue::Boolean(_)) | None => Err(RowPolicyDenyReasonV1::InvalidPlanOrRow),
+        Some(NodeValue::Boolean(_)) | None => {
+            Err(RowPolicyIntegrityFaultV1::InvalidPlanOrRow.into())
+        }
     }
 }
 
-fn boolean_node(values: &[NodeValue], index: u16) -> Result<bool, RowPolicyDenyReasonV1> {
+fn boolean_node(values: &[NodeValue], index: u16) -> Result<bool, RowPolicyFaultV1> {
     match values.get(usize::from(index)) {
         Some(NodeValue::Boolean(value) | NodeValue::Canonical(CanonicalValue::Bool(value))) => {
             Ok(*value)
         }
-        Some(NodeValue::Canonical(_)) | None => Err(RowPolicyDenyReasonV1::InvalidPlanOrRow),
+        Some(NodeValue::Canonical(_)) | None => {
+            Err(RowPolicyIntegrityFaultV1::InvalidPlanOrRow.into())
+        }
     }
 }
 
@@ -2229,7 +2401,7 @@ mod projected_admission_tests {
         )
         .unwrap();
         assert!(bound > report.unshared_bytes() + (encoded.capacity() * 2) as u64);
-        assert!(context.allows(entity, &row, &[]));
+        assert_eq!(context.allows(entity, &row, &[]), RowPolicyVerdictV1::Allow);
         assert!(bound < riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES);
     }
 

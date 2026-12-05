@@ -161,16 +161,16 @@ fn direct_booleans_never_coerce_missing_or_mistyped_inputs() {
             })
             .collect();
         let malformed = CanonicalRecord::new(fields).unwrap();
-        assert!(
-            evaluate_row_policy(
-                policy(&bundle),
-                RowPolicyOperationV1::Read,
-                &malformed,
-                &boolean_principal(CanonicalValue::Bool(true)),
-                &[]
-            )
-            .is_denied()
+        // A row that does not fit its plan is never coerced and never decided:
+        // it is an integrity failure, not a denial that would hide it.
+        let decision = evaluate_row_policy(
+            policy(&bundle),
+            RowPolicyOperationV1::Read,
+            &malformed,
+            &boolean_principal(CanonicalValue::Bool(true)),
+            &[],
         );
+        assert!(decision.is_integrity_fault());
     }
     let bundle =
         compile_contract_source(&RELATIONSHIP_SOURCE.replace("published == true", "true")).unwrap();

@@ -1,7 +1,9 @@
 //! Current selected-row policy evidence for deterministic no-mutation failures.
 use riffdb_catalog::ResolvedExecutablePlan;
 use riffdb_contract_ir::RowPolicyOperationV1;
-use riffdb_policy::{AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1};
+use riffdb_policy::{
+    AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1, RowPolicyVerdictV1,
+};
 use riffdb_storage_api::{
     EntityObservation, ExecutionFailureAwaitingDecision, StorageError, StorageErrorKind,
     TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1, TransactionCurrentState,
@@ -73,13 +75,25 @@ pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
     )
     .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
     let evidence = awaiting.read_transaction_current_policy(&request)?;
-    Ok(evidence.capability().is_some_and(|capability| {
+    if !evidence.capability().is_some_and(|capability| {
         super::command_validation::capability_matches_policy_context(context, capability)
-    }) && context.allows_transition(
+    }) {
+        return Ok(false);
+    }
+    match context.allows_transition(
         binding.entity_type(),
         operation,
         Some(row.fields()),
         Some(row.fields()),
         evidence.relationship_exists(),
-    ))
+    ) {
+        RowPolicyVerdictV1::Allow => Ok(true),
+        RowPolicyVerdictV1::Deny => Ok(false),
+        // Evidence that does not answer the plan's probes is a defect, never
+        // a hidden row.
+        RowPolicyVerdictV1::Integrity => Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        )),
+    }
 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use riffdb_policy::{
     AuthorizedIndexedRelationshipLookupV1, AuthorizedProjectedRowAdmissionV1,
     AuthorizedQueryRowPolicyContextV1, EventPolicyCandidateV1, MAX_PROJECTED_POLICY_CANDIDATES_V1,
-    ProjectedPolicyCandidateObservationV1,
+    ProjectedPolicyCandidateObservationV1, RowPolicyVerdictV1,
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, OperationalAggregateV1, QueryAccessKind,
@@ -182,9 +182,12 @@ where
                     anchor.source().key().clone(),
                     anchor.read_policy().clone(),
                 );
-                let admitted = policy
-                    .authorize_event_release(&candidate, record.fields(), &evidence)
-                    .is_allowed();
+                let decision =
+                    policy.authorize_event_release(&candidate, record.fields(), &evidence);
+                if decision.is_integrity_fault() {
+                    return Err(QueryExecutionError::BackendIntegrity);
+                }
+                let admitted = decision.is_allowed();
                 EventPolicyAdmissionObservationV1::new(event, Some(record), relationships, admitted)
                     .map(|observation| (observation, admitted))
                     .map_err(|_| QueryExecutionError::BackendIntegrity)
@@ -1978,7 +1981,11 @@ fn allows_policy_record<H: OwnedSnapshotHandle>(
         .into_iter()
         .map(|lookup| cached_indexed_relationship_exists(snapshot, relationship_cache, lookup))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(policy.allows(entity, row, &evidence))
+    match policy.allows(entity, row, &evidence) {
+        RowPolicyVerdictV1::Allow => Ok(true),
+        RowPolicyVerdictV1::Deny => Ok(false),
+        RowPolicyVerdictV1::Integrity => Err(invariant()),
+    }
 }
 
 fn cached_indexed_relationship_exists<H: OwnedSnapshotHandle>(

@@ -1257,6 +1257,80 @@ async fn relationship_policy_routes_a_probe_through_a_partition_narrower_than_th
     stop(&mut primary);
 }
 
+/// ADR-0111, Security: "Missing/unknown facts ... deny before protected release
+/// or mutation." When a relationship probe's argument is a principal fact the
+/// reader's capability does not carry, the policy denies the row without
+/// reading evidence. A projected read returns no row, even one the grant would
+/// admit, and an update is refused. Neither is answered as an internal defect.
+// req: RAP-005, RAP-007, RAP-009
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_principal_fact_in_a_relationship_probe_denies_reads_and_updates() {
+    let source = CONTRACT
+        .replacen(
+            "  entity Document {",
+            r#"
+  principal fact subject: uuid
+  entity DocumentGrant {
+    key (org_id: uuid, doc_id: uuid, subject_id: uuid)
+    delete_policy no_inbound
+    index by_document_subject (org_id, doc_id, subject_id)
+  }
+  entity Document {"#,
+            1,
+        )
+        .replacen(
+            "    root Document",
+            "    root Document\n    child DocumentGrant",
+            1,
+        )
+        .replacen(
+            "  command CreateDocument",
+            r#"
+  row policy DocumentAccess on Document {
+    allow read when state == "visible"
+      || exists DocumentGrant.by_document_subject(org_id, doc_id, principal.fact.subject)
+    allow create when true
+    allow update when exists DocumentGrant.by_document_subject(
+      org_id, doc_id, principal.fact.subject)
+    allow delete when true
+  }
+  command CreateGrant {
+    input request_key: uuid
+    input org_id: uuid
+    input doc_id: uuid
+    input subject_id: uuid
+    idempotency_key request_key
+    create DocumentGrant(org_id, doc_id, subject_id) as stored else AlreadyExists {}
+    return Granted {}
+  }
+  command CreateDocument"#,
+            1,
+        );
+    let fixture = Fixture::new();
+    let mut initial = fixture.start("primary", None);
+    stop(&mut initial);
+    let (_, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let module = deploy_source(&mut client, &admin, &source).await;
+    // The reader's capability carries no principal facts.
+    let reader = authority_source(&mut client, &admin, module, &source).await;
+    let mut queries = fixture.application_client().await;
+
+    // Document 35 is visible and granted to the reader's own ID, which is the
+    // value the missing fact would have had.
+    let reader_id = [
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x71, 0x11, 0x91, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11,
+    ];
+    write(&mut client, &reader, 35, 0x11, "beta readable document").await;
+    let head = grant(&mut client, &reader, 10, 0x11, 35, reader_id).await;
+
+    assert_documents(&mut queries, &reader, module, head, &[]).await;
+    assert_update_denied(&mut client, &reader, 60, 35).await;
+    stop(&mut primary);
+}
+
 async fn grant(
     client: &mut RiffDbClient,
     metadata: &CallMetadata,

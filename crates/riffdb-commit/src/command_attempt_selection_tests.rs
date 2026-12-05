@@ -302,6 +302,34 @@ fn a_relationship_plan_defect_before_a_selected_row_fault_is_an_integrity_failur
     );
 }
 
+// req: RAP-009, RAP-011
+#[test]
+fn a_command_row_that_does_not_fit_the_plan_is_an_integrity_failure_never_a_denial() {
+    let (state, snapshot) = selection_fixture_from_source(&relationship_policy_source(), Some(8), None);
+    let context = relationship_policy_context(&state);
+    let current = TransactionCurrentState::new(&snapshot.validation_request(), snapshot.bindings().to_vec(), vec![], vec![CurrentRangeObservation::new(snapshot.ranges()[0].target().clone(), snapshot.ranges()[0].epoch())]).expect("current");
+    let slot = state.resolved_plan.bundle().bundle().schema().entities().iter().find(|entity| entity.name() == "Slot").expect("slot");
+    let row = current.bindings().iter().find_map(|observation| match observation {
+        EntityObservation::Present(row) if row.target().entity_type_id() == slot.id() => Some(row.fields().clone()),
+        _ => None,
+    }).expect("selected slot row");
+    let update = riffdb_contract_ir::RowPolicyOperationV1::Update;
+    // The sound transition derives one relationship lookup for each of its
+    // current and successor rows.
+    assert_eq!(context.relationship_lookups(slot.id(), update, Some(&row), Some(&row)).map(|lookups| lookups.len()), Ok(2));
+    // A row without the field its probe reads, and an update without its
+    // successor, are defects in how the request was built, not denials.
+    let holder = slot.record().fields().iter().find(|field| field.name() == "holder").expect("holder").id();
+    let truncated = riffdb_types::CanonicalRecord::new(row.fields().iter().filter(|(field, _)| *field != holder).cloned().collect()).expect("truncated row");
+    for (current, successor) in [(Some(&truncated), Some(&truncated)), (Some(&row), None)] {
+        assert_eq!(
+            context.relationship_lookups(slot.id(), update, current, successor).map(|lookups| lookups.len()),
+            Err(riffdb_policy::CommandRowPolicyContextErrorV1::InvalidRelationshipPlan),
+            "a malformed transition must be an integrity failure at commit, never a policy denial"
+        );
+    }
+}
+
 #[test]
 fn selected_row_policy_is_required_for_both_mutation_and_requirement_rejection() {
     for reject in [false, true] {

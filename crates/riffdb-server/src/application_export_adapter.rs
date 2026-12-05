@@ -2088,9 +2088,11 @@ fn record_visible(
                 event.policy_anchor().source().key().clone(),
                 event.policy_anchor().read_policy().clone(),
             );
-            Ok(policy
-                .authorize_event_release(&candidate, row.fields(), &evidence)
-                .is_allowed())
+            let decision = policy.authorize_event_release(&candidate, row.fields(), &evidence);
+            if decision.is_integrity_fault() {
+                return Err(ApplicationExportMutationPortErrorV1::Integrity);
+            }
+            Ok(decision.is_allowed())
         }
         ApplicationExportSourceRecordV1::Provenance(provenance) => {
             if provenance.affected_entities().is_empty() {
@@ -2141,7 +2143,13 @@ fn policy_allows_row(
         .relationship_lookups(entity, row)
         .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
     let evidence = relationship_evidence(snapshot, &lookups)?;
-    Ok(policy.allows(entity, row, &evidence))
+    match policy.allows(entity, row, &evidence) {
+        riffdb_policy::RowPolicyVerdictV1::Allow => Ok(true),
+        riffdb_policy::RowPolicyVerdictV1::Deny => Ok(false),
+        riffdb_policy::RowPolicyVerdictV1::Integrity => {
+            Err(ApplicationExportMutationPortErrorV1::Integrity)
+        }
+    }
 }
 
 fn relationship_evidence(

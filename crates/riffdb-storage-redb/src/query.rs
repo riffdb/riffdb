@@ -1639,7 +1639,11 @@ impl RedbQueryView<'_> {
             self.relationship_cache.insert(cache_key, exists);
             evidence.push(exists);
         }
-        Ok(policy.allows(entity, row, &evidence))
+        match policy.allows(entity, row, &evidence) {
+            riffdb_policy::RowPolicyVerdictV1::Allow => Ok(true),
+            riffdb_policy::RowPolicyVerdictV1::Deny => Ok(false),
+            riffdb_policy::RowPolicyVerdictV1::Integrity => Err(invariant()),
+        }
     }
 
     fn indexed_relationship_exists(

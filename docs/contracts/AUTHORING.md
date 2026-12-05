@@ -207,9 +207,12 @@ A row-policy predicate can use a Boolean constant, row field, or declared
 principal fact directly, including under `!`, `&&`, and `||`. For example,
 `allow create when true` permits creation when the other capability, scope,
 and command checks allow it. An update must satisfy its policy for both the
-current and proposed row. Missing fields, mistyped facts, and missing required
-relationship evidence still deny the operation; values are never coerced to
-Booleans.
+current and proposed row. A principal fact the capability does not carry, or
+carries with the wrong type, denies the row, including when the fact is a
+relationship probe argument; values are never coerced to Booleans. A stored
+row, transition, or relationship observation that does not match the compiled
+policy plan is a defect, not a policy decision: the request fails with
+`InternalDefect` rather than silently hiding or refusing the row.
 
 Upgrade note: the row-policy evaluator corrects an earlier defect that denied direct Boolean
 predicates even though they compiled. Such policies now apply their declared

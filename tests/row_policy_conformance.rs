@@ -13,7 +13,8 @@ use riffdb_policy::{
     AuthorizationClock, AuthorizationClockError, AuthorizedQueryRowPolicyContextV1,
     CurrentAuthorizer, Decision, EventConsumerOperationTarget, EventPolicyCandidateV1,
     EventPolicyReleaseDecisionV1, IndexedRelationshipEvidenceV1, NoopAuthorizationTelemetry,
-    OperationRequest, OperationTenantScope, RowPolicyDecisionV1, evaluate_row_policy,
+    OperationRequest, OperationTenantScope, ProjectedPolicyCandidateObservationV1,
+    QueryRowPolicyContextErrorV1, RowPolicyDecisionV1, evaluate_row_policy,
     evaluate_row_transition, resolve_authorized_event_row_policy_context,
     revalidate_event_release_proof, revalidate_row_policy_proof,
 };
@@ -367,19 +368,18 @@ fn event_release_proof_binds_event_key_row_and_capability_revision() {
             CanonicalValue::Uuid([0x09; 16]),
         ])
         .expect("different document key");
-    assert!(
-        context
-            .authorize_event_release(
-                &EventPolicyCandidateV1::new(
-                    event_id,
-                    wrong_key,
-                    RowPolicyName::new(policy.name()).expect("policy name"),
-                ),
-                &row,
-                &[],
-            )
-            .is_denied()
+    // A row that is not the event's source row is a caller defect, never a
+    // denial that would hide it.
+    let mismatched = context.authorize_event_release(
+        &EventPolicyCandidateV1::new(
+            event_id,
+            wrong_key,
+            RowPolicyName::new(policy.name()).expect("policy name"),
+        ),
+        &row,
+        &[],
     );
+    assert!(mismatched.is_integrity_fault());
     assert!(
         revalidate_event_release_proof(&proof, &context, event_id, &key, &row, &[]).is_allowed()
     );
@@ -415,6 +415,143 @@ fn event_release_proof_binds_event_key_row_and_capability_revision() {
             .authorize_event_release(&candidate, &row, &[])
             .is_denied()
     );
+}
+
+/// ADR-0111, Security: "Missing/unknown facts ... deny before protected release
+/// or mutation." A relationship probe whose argument is a principal fact the
+/// capability does not carry is decided by the policy without any evidence
+/// read. It is neither stale authority nor an integrity failure.
+// req: RAP-005, RAP-007
+#[test]
+fn a_missing_principal_fact_in_a_relationship_probe_denies_without_reading_evidence() {
+    let source = RELATIONSHIP_SOURCE
+        .replacen(
+            "  entity Document {",
+            "  principal fact subject: uuid\n\n  entity Document {",
+            1,
+        )
+        .replacen("principal.id,", "principal.fact.subject,", 1);
+    let bundle = compile_contract_source(&source).expect("fact-probe policy compiles");
+    let policy = policy(&bundle).clone();
+    let entity = policy.entity();
+    let context =
+        relationship_policy_context(&bundle, [0x44; 16], CapabilityPrincipalFactsV1::empty());
+    for published in [false, true] {
+        let row = relationship_document(&bundle, published);
+        let key = document_key(&bundle, &row);
+        assert_eq!(
+            context
+                .relationship_lookups(entity, &row)
+                .map(|lookups| lookups.len()),
+            Ok(0),
+            "a missing fact decides the row; it reads no evidence and is no defect"
+        );
+        let admission = context
+            .authorize_projected_candidates(
+                entity,
+                vec![ProjectedPolicyCandidateObservationV1::current(
+                    key.clone(),
+                    row,
+                    Vec::new(),
+                )],
+            )
+            .expect("a missing fact is a policy decision, not a malformed candidate");
+        assert!(!admission.admits(&key), "missing facts deny");
+    }
+}
+
+/// A row, transition, or observation set that does not fit the plan is a
+/// defect in how the request was built. Every evaluator answers it as an
+/// integrity failure, never as a policy denial that would hide the defect.
+// req: RAP-004, RAP-007, RAP-009
+#[test]
+fn a_request_that_does_not_fit_the_plan_is_an_integrity_failure_never_a_denial() {
+    let bundle =
+        compile_contract_source(RELATIONSHIP_SOURCE).expect("relationship policy compiles");
+    let policy = policy(&bundle).clone();
+    let entity = policy.entity();
+    let principal = principal_without_facts([0x44; 16]);
+    let context =
+        relationship_policy_context(&bundle, [0x44; 16], CapabilityPrincipalFactsV1::empty());
+    let row = relationship_document(&bundle, false);
+    let key = document_key(&bundle, &row);
+    let admit = |row: &CanonicalRecord, evidence: Vec<bool>| {
+        context.authorize_projected_candidates(
+            entity,
+            vec![ProjectedPolicyCandidateObservationV1::current(
+                key.clone(),
+                row.clone(),
+                evidence,
+            )],
+        )
+    };
+
+    // The sound request: one probe, one observation, decided by the policy.
+    assert!(admit(&row, vec![true]).expect("granted").admits(&key));
+    assert!(!admit(&row, vec![false]).expect("not granted").admits(&key));
+
+    // Observations that do not answer exactly the derived probes.
+    for evidence in [Vec::new(), vec![true, true]] {
+        assert_eq!(
+            admit(&row, evidence.clone()).err(),
+            Some(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet),
+            "{} observations for one probe must not be answered as a hidden row",
+            evidence.len()
+        );
+    }
+    // A row without the field its policy reads.
+    let published = bundle.schema().entities()[0]
+        .record()
+        .fields()
+        .iter()
+        .find(|field| field.name() == "published")
+        .expect("published field")
+        .id();
+    let truncated = CanonicalRecord::new(
+        row.fields()
+            .iter()
+            .filter(|(field, _)| *field != published)
+            .cloned()
+            .collect(),
+    )
+    .expect("truncated row");
+    assert_eq!(
+        admit(&truncated, vec![true]).err(),
+        Some(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet),
+        "a row that does not fit its plan must not be answered as a hidden row"
+    );
+
+    // Event release: observations that do not answer the probes.
+    let candidate = EventPolicyCandidateV1::new(
+        EventId::new(CommitSequence::first(), 0),
+        key.clone(),
+        RowPolicyName::new(policy.name()).expect("policy name"),
+    );
+    for evidence in [&[][..], &[true, true][..]] {
+        let release = context.authorize_event_release(&candidate, &row, evidence);
+        assert!(
+            release.is_integrity_fault(),
+            "{} observations for one probe must not be answered as a denied release",
+            evidence.len()
+        );
+    }
+
+    // The pure evaluator: a read without its current row does not fit the
+    // operation class.
+    for successor in [None, Some(&row)] {
+        let decision = evaluate_row_transition(
+            &policy,
+            RowPolicyOperationV1::Read,
+            None,
+            successor,
+            &principal,
+            &[],
+        );
+        assert!(
+            decision.is_integrity_fault(),
+            "a read without its current row is a malformed transition, not a denial"
+        );
+    }
 }
 
 // req: DEP-001
@@ -549,6 +686,119 @@ fn protected_reaction_safe_point_denies_when_durable_capability_is_absent() {
         result,
         riffdb_query_executor::EventCandidateAuthorizationV1::AuthorizationChanged
     ));
+}
+
+/// Resolves the shipped read-policy context of `DocumentAccess` for one
+/// authorized principal through the current authorizer, with its compiled
+/// relationship plans. The no-relationship test fixture refuses such plans.
+fn relationship_policy_context(
+    bundle: &ContractBundle,
+    principal: [u8; 16],
+    facts: CapabilityPrincipalFactsV1,
+) -> AuthorizedQueryRowPolicyContextV1 {
+    let entity = bundle
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "Document")
+        .expect("document entity");
+    let fields = entity
+        .record()
+        .fields()
+        .iter()
+        .map(|field| field.id())
+        .filter(|field| !entity.primary_key_fields().contains(field))
+        .collect();
+    let role = ApplicationRoleHash::from_bytes([0x71; 32]);
+    let module = ReactiveModuleHash::from_bytes([0x72; 32]);
+    let operation = ReactiveOperationName::new("DocumentAgent").expect("operation");
+    let grant = CapabilityGrantV1::new(
+        TenantScope::Global,
+        PartitionScopeV1::All,
+        CapabilityPermissionsV1::new(vec![
+            CapabilityPermissionV1::ConsumeContextualSubscription(
+                bundle.lineage().clone(),
+                module,
+                operation.clone(),
+            ),
+            CapabilityPermissionV1::ApplicationRoleIdentity(role),
+        ])
+        .expect("permissions"),
+        vec![
+            EntityFieldVisibilityV1::new(bundle.lineage().clone(), entity.id(), fields)
+                .expect("field visibility"),
+        ],
+        NonZeroU16::new(8).expect("row limit"),
+        Vec::new(),
+    )
+    .expect("base grant")
+    .with_row_policy(
+        CapabilityRowPolicyGrantV1::new(
+            role,
+            facts,
+            vec![
+                CapabilityRowPolicyBindingV1::new(
+                    bundle.lineage().clone(),
+                    RowPolicyName::new("DocumentAccess").expect("policy name"),
+                    entity.id(),
+                    vec![CapabilityRowPolicyOperationV1::Read],
+                )
+                .expect("policy binding"),
+            ],
+        )
+        .expect("row-policy grant"),
+    )
+    .expect("V4 grant");
+    let database_id = protected_database_id();
+    let environment = Environment::new("test").expect("environment");
+    let fixture = AuthorizationFixture::new(AuthorizationFixtureConfig::new(
+        database_id,
+        environment.clone(),
+        ActorId::new(uuid_text(principal)).expect("principal"),
+        ActorKind::Human,
+        Audience::new("riffdb-row-policy-test").expect("audience"),
+        AuthorizationFixtureTimes::new(
+            Timestamp::new(1, 0).expect("issued"),
+            Timestamp::new(10, 0).expect("expires"),
+            Timestamp::new(5, 0).expect("authenticated"),
+        ),
+        grant,
+    ))
+    .expect("authorization fixture");
+    let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
+    partition
+        .push_uuid(&[0x01; 16])
+        .expect("partition component");
+    let target = EventConsumerOperationTarget::new(
+        bundle.lineage().clone(),
+        ContractVersion::new(1).expect("contract version"),
+        bundle.bundle_hash(),
+        module,
+        operation,
+        QueryParameterHash::from_bytes([0x73; 32]),
+        EventConsumerName::new("worker").expect("consumer name"),
+        OperationTenantScope::global_only(),
+        partition.finish().expect("partition"),
+    );
+    let resolver = fixture.current_capability_resolver();
+    let decision = CurrentAuthorizer::new(
+        &resolver,
+        &FixedAuthorizationClock(Timestamp::new(5, 0).expect("authorization time")),
+        &NoopAuthorizationTelemetry,
+        database_id,
+        environment,
+    )
+    .authorize(
+        fixture.authenticated_principal(),
+        OperationRequest::execute_contextual_reaction(target),
+    )
+    .expect("authorization evaluates");
+    let Decision::Allow(authorization) = decision else {
+        panic!("the principal is authorized at the service boundary");
+    };
+    resolve_authorized_event_row_policy_context(&authorization, bundle, &[entity.id()])
+        .expect("policy context resolves")
+        .expect("protected policy context")
 }
 
 fn policy(bundle: &ContractBundle) -> &RowPolicyPlanV1 {

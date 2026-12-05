@@ -123,11 +123,12 @@ fn hidden_rows_do_not_consume_limit_or_change_count() {
         document(&bundle, [0x22; 16], "Public", 3),
     ];
 
-    let visible = filter_authorized_rows(policy, &principal, rows.iter(), &[]);
+    let visible =
+        filter_authorized_rows(policy, &principal, rows.iter(), &[]).expect("well-formed rows");
     assert_eq!(visible.len(), 2);
     assert_eq!(
         policy_visible_count(policy, &principal, rows.iter(), &[]),
-        2
+        Ok(2)
     );
 
     let page = visible.into_iter().take(2).collect::<Vec<_>>();

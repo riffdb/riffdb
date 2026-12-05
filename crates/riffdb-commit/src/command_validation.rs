@@ -21,7 +21,9 @@ use riffdb_invariant::{
     CommitCheckResult, EvaluationError, ExpressionValueSource, derive_input_command_facts,
     evaluate_commit_checks, evaluate_expression,
 };
-use riffdb_policy::{AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1};
+use riffdb_policy::{
+    AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1, RowPolicyVerdictV1,
+};
 use riffdb_storage_api::{
     ApplicationCommandTransactionPort, AtomicCommandRecordSet, CandidateAdmissionResult,
     CandidateCapacityResult, CandidateStartResult, CandidateValidationRejection,
@@ -493,14 +495,18 @@ where
             let Some((selected, remaining)) = evidence.split_at_checked(lookup_count) else {
                 return CheckedRowPolicyDecision::Integrity;
             };
-            if !context.allows_transition(
+            match context.allows_transition(
                 transition.entity_type,
                 transition.operation,
                 transition.current.as_ref(),
                 transition.successor.as_ref(),
                 selected,
             ) {
-                return CheckedRowPolicyDecision::Denied(self.reject_row_policy());
+                RowPolicyVerdictV1::Allow => {}
+                RowPolicyVerdictV1::Deny => {
+                    return CheckedRowPolicyDecision::Denied(self.reject_row_policy());
+                }
+                RowPolicyVerdictV1::Integrity => return CheckedRowPolicyDecision::Integrity,
             }
             evidence = remaining;
         }
