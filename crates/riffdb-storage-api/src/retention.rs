@@ -623,6 +623,26 @@ pub enum RetentionFenceBinding {
     Unbounded,
 }
 
+impl RetentionFenceBinding {
+    /// Stable code, as offline `riffdb retention status` and a refused
+    /// `retention prune` carry it in `fence_binding`. Renaming a variant never
+    /// changes its code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DurableApplicationHead => "DurableApplicationHead",
+            Self::ProjectionDurableFrontier => "ProjectionDurableFrontier",
+            Self::OperatorHold => "OperatorHold",
+            Self::UndeliveredOutboxLowWater => "UndeliveredOutboxLowWater",
+            Self::StagedMigrationFrozenFrontier => "StagedMigrationFrozenFrontier",
+            Self::ConsumerLowWater => "ConsumerLowWater",
+            Self::FollowerLowWater => "FollowerLowWater",
+            Self::SourcePrefixClosure => "SourcePrefixClosure",
+            Self::Unbounded => "Unbounded",
+        }
+    }
+}
+
 /// Explicit fencing inputs used to compute the max permissible watermark.
 ///
 /// Every optional input that is "present but unreadable" must refuse prune at

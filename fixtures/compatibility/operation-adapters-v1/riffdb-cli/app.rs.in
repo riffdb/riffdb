@@ -17096,7 +17096,7 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                         max_permissible_watermark: status
                             .max_permissible_watermark
                             .map(|v| v.to_string()),
-                        fence_binding: format!("{:?}", status.fence_binding),
+                        fence_binding: status.fence_binding.as_str(),
                         hold_count: status.holds.holds().len().to_string(),
                         tombstone_count: status.tombstone_count.to_string(),
                     };
@@ -17219,7 +17219,7 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                         max_permissible_watermark: status
                             .max_permissible_watermark
                             .map(|v| v.to_string()),
-                        fence_binding: format!("{:?}", status.fence_binding),
+                        fence_binding: status.fence_binding.as_str(),
                         hold_count: status.holds.holds().len().to_string(),
                         tombstone_count: status.tombstone_count.to_string(),
                     };
@@ -17248,7 +17248,7 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                             max_permissible_watermark: status
                                 .max_permissible_watermark
                                 .map(|v| v.to_string()),
-                            fence_binding: format!("{:?}", status.fence_binding),
+                            fence_binding: status.fence_binding.as_str(),
                             watermark_sequence: status.watermark_sequence.to_string(),
                         };
                         crate::output::local_error_with(
@@ -17356,7 +17356,7 @@ struct RetentionStatusView {
     watermark_sequence: String,
     history_incarnation: String,
     max_permissible_watermark: Option<String>,
-    fence_binding: String,
+    fence_binding: &'static str,
     hold_count: String,
     tombstone_count: String,
 }
@@ -17374,7 +17374,7 @@ struct RetentionPruneRefusalView {
     message: &'static str,
     requested_target: String,
     max_permissible_watermark: Option<String>,
-    fence_binding: String,
+    fence_binding: &'static str,
     watermark_sequence: String,
 }
 
