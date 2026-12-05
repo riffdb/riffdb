@@ -55,10 +55,6 @@ obligations:
     package: WP-1015
     proof: a_checkpoint_writes_exactly_the_rows_its_writer_derived
     says: Amendment 3 item 3.
-  - id: OBL-0420-11
-    package: WP-1015
-    proof: a_hardened_commit_writes_exactly_the_rows_its_writer_derived
-    says: Amendment 4 item 3.
   - id: OBL-0420-12
     package: WP-1015
     proof: a_hardened_reopen_derives_the_rows_past_the_fold_watermark
