@@ -338,6 +338,26 @@ materialization rather than on the foreground write path".
    excepts a direct commit's fold. No durable shape beyond the watermark key, no frame, and
    no interface changes.
 
+### Amendment 6: Hardened defers its rows in a deferred-rows map (proposed)
+
+Implementing Amendment 5 found that a Hardened store has no composite overlay. Its readers
+read the committed redb root directly, no composite view is published, and the overlay
+advances only by sealed journal frames, which a direct commit does not write. Amendment 5
+item 1 is restated for the direct commit:
+
+1. **Deferred-rows map.** A direct commit's unfolded `COMMAND_LOCATORS` and `OUTBOX_PENDING`
+   rows live in an immutable, shared deferred-rows map. Each redb root epoch is published
+   atomically with the map that holds every unfolded row of that root's segments, so no
+   reader observes a root without its rows or rows without their segment. The fold
+   publishes its root with a map that no longer holds the rows it wrote.
+2. **Reads.** Only reads of those two tables merge the map over the root. That includes the
+   writer's own transaction reads and outbox enumeration. A row in both must be equal;
+   otherwise the read is typed corruption. Every other read is unchanged.
+3. **Unchanged.** Amendment 5 items 2 to 5 stand. The map is bounded by the overlay trigger
+   of decision 3, counted toward the unchanged 256 MiB ceiling. A Standard store keeps
+   decision 3's overlay. No durable shape, frame or interface changes beyond Amendment 5's
+   watermark key.
+
 ## Options considered
 
 1. **Raise the ceiling again:** moves the failure, still linear in history and shared across
