@@ -744,6 +744,14 @@ async fn a_protected_replay_releases_visible_events_and_keeps_the_database_ready
             .all(|fields| !fields.contains(&carries(0x02))),
         "the hidden event is withheld: {documents:#?}"
     );
+    let page = replayed
+        .map_err(|error| test_failure(format!("protected replay: {error:?}")))?
+        .page
+        .ok_or_else(|| test_failure("a replay answers a page"))?;
+    assert!(
+        page.next_cursor.is_empty(),
+        "a page that reached the end of the stream carries no cursor: {page:?}"
+    );
 
     drop(stable);
     drop(client);
@@ -1618,4 +1626,122 @@ fn stream_selection(fixture: &Fixture) -> v1::EventConsumerSelection {
         }],
         consumer_name: "forged-worker".to_owned(),
     }
+}
+
+/// One protected replay page: the released documents' first byte, the
+/// observed upper position, and the continuation cursor.
+async fn protected_page(
+    client: &mut RiffDbClient,
+    reader: &CallMetadata,
+    after: Option<v1::EventId>,
+    cursor: Option<Vec<u8>>,
+    limit: u32,
+) -> TestResult<(Vec<v1::EventId>, Option<v1::EventId>, Vec<u8>)> {
+    let mut request = replay_request()?;
+    request.after_event_id = after;
+    request.page = Some(v1::PageRequest {
+        limit: Some(limit),
+        cursor,
+    });
+    let page = client
+        .replay_events(request, reader)
+        .await?
+        .page
+        .ok_or_else(|| test_failure("a replay answers a page"))?;
+    let released = page
+        .items
+        .iter()
+        .map(|item| {
+            item.event_id
+                .ok_or_else(|| test_failure("a released event carries its ID"))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    Ok((released, page.observed_upper, page.next_cursor))
+}
+
+/// ADR-0116, "a protected page reports the last released position": a page's
+/// `observed_upper` is the last event it releases to the caller, or the
+/// position the request resumed from, and never names or moves because of an
+/// event the caller cannot see. Scan progress past hidden events is carried
+/// by the cursor alone.
+// req: EVT-003, RAP-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_page_reports_the_last_released_position() -> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
+    let full = capability(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let mut write = async |request_key: &str, document: u8, owner: &str| -> TestResult<()> {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, owner)?,
+                one_attempt(),
+                &full,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+        Ok(())
+    };
+    write("visible-one", 0x01, OWNER).await?;
+    write("visible-two", 0x03, OWNER).await?;
+    let (visible, before_hidden, cursor) =
+        protected_page(&mut client, &full, None, None, 10).await?;
+    assert_eq!(visible.len(), 2, "both owned events are released");
+    assert_eq!(before_hidden, Some(visible[1]), "the last released event");
+    assert!(cursor.is_empty(), "the page reached the end: {cursor:?}");
+
+    // The partition's last event is now hidden from this caller.
+    write("hidden", 0x02, OTHER).await?;
+    let (released, observed, _) = protected_page(&mut client, &full, None, None, 10).await?;
+    assert_eq!(released, visible, "the hidden event is withheld");
+    assert_eq!(
+        observed, before_hidden,
+        "observed_upper names the last released event, not the hidden one after it"
+    );
+
+    // Resuming from the last released event releases nothing and reports
+    // that same position.
+    let (released, observed, _) =
+        protected_page(&mut client, &full, Some(visible[1]), None, 10).await?;
+    assert!(released.is_empty(), "nothing visible follows: {released:?}");
+    assert_eq!(
+        observed,
+        Some(visible[1]),
+        "a page that releases none reports the position it resumed from"
+    );
+
+    // Following the cursor one event at a time releases each visible event
+    // once, in order, and reaches the end; no page reports a hidden position.
+    let mut followed = Vec::new();
+    let mut cursor = None;
+    for _ in 0..8 {
+        let (released, observed, next) =
+            protected_page(&mut client, &full, None, cursor.take(), 1).await?;
+        followed.extend(released.iter().copied());
+        assert_eq!(
+            observed,
+            followed.last().copied(),
+            "each page reports the last event released to this caller so far"
+        );
+        if next.is_empty() {
+            break;
+        }
+        cursor = Some(next);
+    }
+    assert_eq!(followed, visible, "each visible event once, in order");
+    assert!(cursor.is_none(), "following the cursor reaches the end");
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
 }

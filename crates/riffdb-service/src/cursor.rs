@@ -982,6 +982,7 @@ impl EventReplayCursorLookup {
 pub(crate) struct EventReplayCursorState {
     position: EventReplayPosition,
     effective_limit: PageLimit,
+    reported_upper: Option<EventId>,
 }
 
 impl EventReplayCursorState {
@@ -990,7 +991,23 @@ impl EventReplayCursorState {
         Self {
             position,
             effective_limit,
+            reported_upper: None,
         }
+    }
+
+    /// Records the `observed_upper` the page that issued this cursor
+    /// reported, so a protected page resumed from it that releases nothing
+    /// reports that same position (ADR-0116, last released position).
+    #[must_use]
+    pub(crate) const fn reporting(mut self, reported_upper: Option<EventId>) -> Self {
+        self.reported_upper = reported_upper;
+        self
+    }
+
+    /// The `observed_upper` of the page that issued this cursor.
+    #[must_use]
+    pub(crate) const fn reported_upper(&self) -> Option<EventId> {
+        self.reported_upper
     }
 
     #[must_use]

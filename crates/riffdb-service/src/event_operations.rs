@@ -919,6 +919,7 @@ async fn execute_event_read(
                 authority.internal_grant().application_role_hash(),
             )
         });
+    let protected = replay_policy_binding.is_some();
     let lookup = EventReplayCursorLookup::new(
         pointer.lineage().clone(),
         pointer.contract_version(),
@@ -961,6 +962,12 @@ async fn execute_event_read(
         },
         |state| state.position(),
     );
+    // ADR-0116, last released position: a protected page reports the last
+    // event it releases, or else the position this caller resumed from, and
+    // never a position reached by scanning past events the caller cannot see.
+    let resumed_upper = cursor_state
+        .as_ref()
+        .map_or(request.after(), |state| state.reported_upper());
 
     let _subscriber_lease = match tail_wait {
         Some(_) => match service.reserve_commit_subscriber() {
@@ -1032,6 +1039,11 @@ async fn execute_event_read(
             } else {
                 disposition
             };
+            let observed_upper = if protected {
+                items.last().map(SymbolicEvent::event_id).or(resumed_upper)
+            } else {
+                lower_page.observed_upper()
+            };
             let page = publish_event_page(
                 &service,
                 &context,
@@ -1039,6 +1051,7 @@ async fn execute_event_read(
                 lookup,
                 lower_page,
                 items,
+                observed_upper,
                 return_limit,
                 disposition,
             )
@@ -1111,7 +1124,11 @@ async fn execute_event_read(
                 let page = EventPage {
                     items: Vec::new(),
                     next_cursor: None,
-                    observed_upper,
+                    observed_upper: if protected {
+                        resumed_upper
+                    } else {
+                        observed_upper
+                    },
                     history_incarnation: service.identity.history_incarnation(),
                     disposition: EventPageDisposition::Page,
                 };
@@ -1375,6 +1392,7 @@ async fn publish_event_page(
     lookup: EventReplayCursorLookup,
     lower_page: riffdb_catalog::SymbolicEventReplayPage,
     items: Vec<SymbolicEvent>,
+    observed_upper: Option<EventId>,
     return_limit: PageLimit,
     disposition: AuthoritativeEventReplayDisposition,
 ) -> ServiceResult<EventPage> {
@@ -1386,7 +1404,8 @@ async fn publish_event_page(
                 EventReplayCursorState::new(
                     EventReplayPosition::Continue(continuation),
                     return_limit,
-                ),
+                )
+                .reporting(observed_upper),
             ) {
                 Ok(guard) => guard,
                 Err(_) => {
@@ -1408,7 +1427,7 @@ async fn publish_event_page(
         next_cursor: cursor_guard
             .as_ref()
             .map(crate::CursorPublicationGuard::token),
-        observed_upper: lower_page.observed_upper(),
+        observed_upper,
         history_incarnation: service.identity.history_incarnation(),
         disposition: match disposition {
             AuthoritativeEventReplayDisposition::Page => EventPageDisposition::Page,

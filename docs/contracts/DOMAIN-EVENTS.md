@@ -145,6 +145,15 @@ protected cursor, capability revision and application-role policy identity are
 part of the server-side binding; rotation or narrowing invalidates it rather
 than splicing old and new authority.
 
+On a protected stream, `observed_upper` is the last event the page released to
+you. A page that releases nothing reports the position you resumed from: your
+`--after` event, or the `observed_upper` of the page whose cursor you
+presented. It is absent when you started before the first event. It never
+names an event you cannot see, so it does not move when hidden events follow
+your last visible one. Progress past hidden events is carried only by
+`next_cursor`. Resuming from `observed_upper` instead is correct, but scans
+those hidden events again.
+
 Tail performs a race-free catch-up before waiting for a commit wakeup and then
 replays authoritative routes again. It waits for at most 30 seconds and reports
 `wait_timed_out: true` when that interval expires without a selected event.
