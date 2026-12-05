@@ -1,11 +1,11 @@
 ---
 adr: "0423"
 title: Deterministic Simulation Of The Control Plane And Data Plane Seam
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-04
-accepted: null
-acceptance: null
+accepted: "2026-12-04"
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at 58648050c; cited WP-984 commit hashes updated to their merged equivalents on 2026-12-05'
 requires: [ADR-0113, ADR-0387, ADR-0403, ADR-0405, ADR-0408, ADR-0410, ADR-0413]
 amends:
   - SPEC section 17.10, by adding SIM-010 (decision 9).
@@ -37,16 +37,16 @@ frontier reports and accepted-loss permissions (ADR-0403, ADR-0405, ADR-0410, AD
 has taken 37 builder rounds. Nearly every defect sat where Raft's view meets the data path's
 view. Most were found late, and only by real-daemon tests under load. At branch `wp984-c29`:
 
-- `6584734c1`: a switchover's former primary was refused `STALE_EPOCH` and never deposed,
+- `fdf8a2156`: a switchover's former primary was refused `STALE_EPOCH` and never deposed,
   because the crossing assumed a new incarnation.
-- `9d9000908`: a pending attachment tailed across an epoch step, and its reopen refused the store
+- `b534ac8af`: a pending attachment tailed across an epoch step, and its reopen refused the store
   as corrupt. It failed 4 of 6 runs under load.
-- `5b9a37d2b`: a member crossing a `Fork` with a retained bootstrap manifest was quarantined, so
+- `b8add1e54`: a member crossing a `Fork` with a retained bootstrap manifest was quarantined, so
   the cluster could lose its majority.
-- `1fe031def`: a restarted deposed primary answered as designee from a designation older than its
+- `3bc494e31`: a restarted deposed primary answered as designee from a designation older than its
   vote.
-- `898234447`: a killed former primary appended a lifecycle receipt past `S_handoff`.
-- `304c65d92`: a failed transfer left the hand-off in place, and accepted-loss permissions
+- `c21aca4e0`: a killed former primary appended a lifecycle receipt past `S_handoff`.
+- `d0ebe107e`: a failed transfer left the hand-off in place, and accepted-loss permissions
   survived a switchover.
 
 `crates/riffdb-sim` already holds three explored-schedule models of the control plane
@@ -163,7 +163,7 @@ truncations. Today those schedules explore models, not the code that shipped.
    They stay as evidence and do not explore. Rejected as the sole means.
 2. **A TLA+ (or Quint) specification of designation first:** it is cheaper to start, at about one
    to two weeks, and checks the protocol exhaustively at small N. It does not check the code: of
-   the six bugs above, only `1fe031def`'s stale designee answer and `304c65d92`'s surviving
+   the six bugs above, only `3bc494e31`'s stale designee answer and `d0ebe107e`'s surviving
    permission are protocol-level, and the rest are implementation seams (store reopen, retained
    manifests, lifecycle receipts). Deferred. It is a worthwhile follow-up for decision 4's
    invariants at the protocol level, not a substitute.
@@ -205,13 +205,13 @@ truncations. Today those schedules explore models, not the code that shipped.
   scratch tree for each fix with that fix reverted, on the merged WP-984 head, runs the
   per-change budget, and requires a violation. For each it records the seed, the invariant and
   the trace digest:
-  - `898234447`, a lifecycle receipt past `S_handoff`. The expected catch is one writer per epoch
+  - `c21aca4e0`, a lifecycle receipt past `S_handoff`. The expected catch is one writer per epoch
     and no writes past `S_handoff`.
-  - `304c65d92`, a failed transfer that leaves the hand-off and permissions surviving a
+  - `d0ebe107e`, a failed transfer that leaves the hand-off and permissions surviving a
     switchover. The expected catch is the permissions invariant.
-  - `1fe031def`, a designee that answers from a designation older than its vote. The expected
+  - `3bc494e31`, a designee that answers from a designation older than its vote. The expected
     catch is one writer per epoch, or no crossing over acknowledged data.
-  - `5b9a37d2b`, quarantine after a `Fork` crossing with a retained manifest. The expected catch
+  - `b8add1e54`, quarantine after a `Fork` crossing with a retained manifest. The expected catch
     is liveness.
 
   Each fix must stop its own violation. If any of the four is not re-found, WP-1020 does not
