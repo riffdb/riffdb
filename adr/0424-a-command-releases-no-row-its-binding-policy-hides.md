@@ -253,6 +253,17 @@ predecessors are read and charged whatever their own policy hides. Both disclose
    - `hidden_cascade_children_never_change_a_visible_delete_answer`: a visible parent whose hidden
      children exceed the read-state bound answers as it does with small hidden children.
 
+### Amendment 3: the second Amendment 2 proof (proposed)
+
+Amendment 2 item 6's second proof has hidden children alone exceed the read-state bound. Item 4
+answers the cascade refusal once hidden children's delete records pass the staged write bound,
+which equals the read-state bound, so a delete whose hidden children alone exceed it never
+reaches the visible answer the proof compares.
+
+1. **Proof.** `hidden_cascade_children_never_change_a_visible_delete_answer`: a visible parent
+   whose visible reads plus hidden children exceed the read-state bound answers as it does with
+   small hidden children. Item 6 otherwise stands.
+
 ## Options considered
 
 1. **Refuse the whole command on any hidden row:** no masking and no retry, but `AuthorizationDenied`
