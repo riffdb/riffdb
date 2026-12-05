@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-04
 accepted: "2026-12-04"
-acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651; Amendment 2 accepted in session, 2026-12-05, exact text as it stands at b53d97e26; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at 15b0bfd07; Amendment 4 accepted in session, 2026-12-05, exact text as it stands at f71dbd541; Amendment 5 accepted in session, 2026-12-05, exact text as it stands at 4c234b6bd; Amendment 6 accepted in session, 2026-12-05, exact text as it stands at 4dcea8cc1'
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651; Amendment 2 accepted in session, 2026-12-05, exact text as it stands at b53d97e26; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at 15b0bfd07; Amendment 4 accepted in session, 2026-12-05, exact text as it stands at f71dbd541; Amendment 5 accepted in session, 2026-12-05, exact text as it stands at 4c234b6bd; Amendment 6 accepted in session, 2026-12-05, exact text as it stands at 4dcea8cc1; Amendment 7 accepted in session, 2026-12-05, exact text as it stands at 6e9b2e0cd'
 requires: [ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
 amends:
   - ADR-0111 "Writes prove current-row and successor-row authority", by making the transaction-current verifier also prove the authority under which each present protected row was observed, and by answering a row that authority hides with its binding's declared absence outcome (decisions 1 to 4).
@@ -361,7 +361,7 @@ bytes. The first child of a relationship adds its index-epoch targets, so even p
    the largest read-target count that still deletes with no hidden child, and does the same at the
    index-delta bound; at each margin 0, 1 and 12 hidden children give the same answer.
 
-### Amendment 7: hidden cascade children are charged outside the write bounds (proposed)
+### Amendment 7: hidden cascade children are charged outside the write bounds (accepted 2026-12-05)
 
 Amendment 2 item 4 answers the cascade refusal when a cascade with a held hidden child passes a
 write bound. Those bounds charge each deleted child's prior image: the 15 MiB less 64 KiB
