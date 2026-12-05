@@ -1044,7 +1044,7 @@ async fn an_open_past_s_handoff_is_answered_history_diverged() {
 /// RED: the rebuild's publication refused the store as corrupt because its
 /// epoch was not the target's (`rebuild-incomplete Source(CorruptHistory)`),
 /// and node 3 never applied again.
-// req: CPC-013
+// req: CPC-011, CPC-013, CPC-029
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follower_behind_the_switchover_anchor_rebuilds_from_the_target() {
     let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
