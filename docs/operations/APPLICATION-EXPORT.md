@@ -22,6 +22,12 @@ The two scopes are:
 
 - `principal`: applies the current application role's row policy and field
   visibility before serialization, counting, cursor advancement, and hashing;
+  each page resolves the capability's row-policy grant afresh, and a grant
+  with no read binding for a protected entity the export would release is
+  refused with `AuthorizationDenied`. A refused page releases nothing and
+  does not advance or close the operation: it stays open, holding its
+  snapshot, until its lease expires. Cancel it, or let the lease expire, and
+  start a new export with a capability that holds the read bindings;
 - `whole`: requires a distinct whole-application grant with global tenant and
   all-partition scope.
 

@@ -580,7 +580,7 @@ fn release_page(
             riffdb_policy::QueryRowPolicyContextErrorV1::StaleOrInconsistentAuthority
             | riffdb_policy::QueryRowPolicyContextErrorV1::InvalidRelationshipPlan
             | riffdb_policy::QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet => {
-                ApplicationExportMutationPortErrorV1::Integrity
+                ApplicationExportMutationPortErrorV1::RowPolicyDefect
             }
         })?;
     let target_rows = request

@@ -891,6 +891,10 @@ pub enum ApplicationExportMutationPortErrorV1 {
     /// binding for a protected entity it would export. This is a policy
     /// refusal, never an integrity failure.
     MissingReadBinding,
+    /// The capability's row-policy authority does not resolve against the
+    /// export snapshot's contract. This is a request defect, answered as an
+    /// internal failure; it is not evidence of damaged storage.
+    RowPolicyDefect,
 }
 
 /// Closed failure while resolving or observing an export operation.

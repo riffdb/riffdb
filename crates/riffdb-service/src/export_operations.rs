@@ -537,6 +537,11 @@ fn mutation_failure(
             PublicError::outcome_unknown().into()
         }
         ApplicationExportMutationPortErrorV1::Integrity => integrity(service),
+        // As on the query and event paths: an unresolvable row-policy
+        // authority is a request defect and never fails readiness.
+        ApplicationExportMutationPortErrorV1::RowPolicyDefect => {
+            service.maintenance_internal_failure(MaintenanceInternalDefect::ProofMismatch)
+        }
         ApplicationExportMutationPortErrorV1::MissingReadBinding => service
             .authorization_denied_for_policy_code_only(riffdb_policy::PolicyCode::MissingPermission)
             .into(),

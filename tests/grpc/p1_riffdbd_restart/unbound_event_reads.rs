@@ -103,6 +103,9 @@ enum Bindings {
     AnchorOnly,
     /// Create only on the anchor entity, none on the hydrated entity.
     WithoutRead,
+    /// Read on both entities, but the anchor binding names a policy the
+    /// contract does not declare: a stale or inconsistent authority.
+    UnknownPolicy,
 }
 
 struct Fixture {
@@ -162,6 +165,10 @@ fn grant(fixture: &Fixture, role: u8, bindings: Bindings) -> TestResult<v1::Capa
         ],
         Bindings::AnchorOnly => vec![binding("Ownership", fixture.document, &[Read, Create])],
         Bindings::WithoutRead => vec![binding("Ownership", fixture.document, &[Create])],
+        Bindings::UnknownPolicy => vec![
+            binding("Undeclared", fixture.document, &[Read]),
+            binding("NoteOwnership", fixture.note, &[Read]),
+        ],
     };
     let mut field_visibility = vec![
         v1::EntityFieldVisibility {
@@ -850,6 +857,48 @@ async fn a_principal_filtered_export_without_a_read_binding_is_refused_by_policy
     );
 
     drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+/// A principal-filtered export whose row-policy authority does not resolve
+/// against the contract (a binding names a policy the contract does not
+/// declare) is answered as an internal defect, as the query and event paths
+/// answer it. It is not evidence of damaged storage: the database stays ready.
+// req: RAP-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_whose_row_policy_authority_does_not_resolve_keeps_the_database_ready()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        mut client,
+        admin,
+        fixture,
+        ..
+    } = deploy(&temporary).await?;
+    let inconsistent =
+        exporter(&mut client, &admin, &fixture, 0x54, Bindings::UnknownPolicy).await?;
+    let health = health_reader(&mut client, &admin).await?;
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+
+    let refused = first_export_page(&mut client, &fixture, 0x63, &inconsistent).await;
+    let after = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        after,
+        Ok(before),
+        "an unresolvable row-policy authority must leave the database ready: {refused:?}"
+    );
+    assert_eq!(
+        refused.as_ref().err().map(String::as_str),
+        Some("page: InternalDefect"),
+        "an unresolvable row-policy authority is an internal defect: {refused:?}"
+    );
+
     drop(client);
     process.shutdown_cleanly()?;
     Ok(())
