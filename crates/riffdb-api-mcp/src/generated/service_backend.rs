@@ -1962,7 +1962,7 @@ impl HostedServiceMcpBackend {
         )
         .map_err(invalid_response)?;
         let input = decode_dynamic_command_input(request.arguments(), definition.input_schema())
-            .map_err(invalid_input)?;
+            .map_err(McpBackendError::from_conversion)?;
         let input = submitted_record_from_mcp(McpSubmittedValue::Record(input))?;
         let request = ExecuteCommandRequest::new(
             descriptor.source_command().clone(),
@@ -2452,7 +2452,7 @@ impl McpBackend for HostedServiceMcpBackend {
             match request.target() {
                 McpInvocationTarget::Fixed { tag, .. } => {
                     let decoded = decode_fixed_tool_request(*tag, request.arguments())
-                        .map_err(invalid_input)?;
+                        .map_err(McpBackendError::from_conversion)?;
                     self.invoke_fixed(invocation, *tag, decoded).await
                 }
                 McpInvocationTarget::Dynamic(name) => {
