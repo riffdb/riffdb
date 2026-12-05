@@ -697,6 +697,15 @@ replay would exceed its 1 GiB in-memory view is refused as `limit_exceeded`:
 start the daemon once and stop it so it checkpoints the suffix, then run status
 again.
 
+`riffdb retention prune` reports `retention_prune_refused`, with the requested
+target, the maximum permissible watermark and the fencing input that binds it,
+only when the store shows the target is beyond that maximum. Any other prune
+failure is `retention_prune_failed` with the typed cause above and
+`prune_progress`: `requested_target`, `watermark_before`, `watermark_after`
+and `history_pruned`. Each sub-range commits atomically, so a prune that fails
+partway leaves history pruned up to `watermark_after`; `history_pruned` is
+null when either watermark could not be read.
+
 The legacy `server.grpc_listen` form always means literal-loopback cleartext.
 For an explicit closed listener profile, omit `grpc_listen` and select exactly
 one tagged table:

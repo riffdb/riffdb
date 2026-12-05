@@ -1,0 +1,93 @@
+#![forbid(unsafe_code)]
+//! Real-process offline `riffdb retention prune` refusal causes.
+//!
+//! A prune is reported as refused by fencing only when the store proves the
+//! target exceeds the maximum permissible watermark. Any other failure names
+//! its typed storage cause and how far the watermark moved, never a fencing
+//! refusal the store does not support.
+// req: AFC-009
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use riffdb_storage_api::DatabaseInitializationResult;
+use riffdb_storage_redb::RedbStore;
+use riffdb_types::DatabaseId;
+
+fn initialize(path: &Path) {
+    let database_id =
+        DatabaseId::from_unix_milliseconds_and_random(2, [0x42; 10]).expect("database ID");
+    let mut store = RedbStore::open(path).expect("open database");
+    assert_eq!(
+        store
+            .initialize_database(database_id)
+            .expect("initialize database"),
+        DatabaseInitializationResult::Installed(database_id)
+    );
+}
+
+fn prune(path: &Path, target: &str) -> (Option<i32>, serde_json::Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_riffdb"))
+        .env_clear()
+        .stdin(Stdio::null())
+        .args(["--output", "json", "retention", "prune", "--database-path"])
+        .arg(path)
+        .args(["--target-sequence", target])
+        .output()
+        .expect("run riffdb");
+    let json = serde_json::from_slice(&output.stdout).expect("json output");
+    (output.status.code(), json)
+}
+
+/// An empty store's durable head fences the watermark at 0, so a prune to 1
+/// is a fencing refusal with the binding input.
+#[test]
+fn a_prune_beyond_the_maximum_is_refused_by_fencing() {
+    let root = tempfile::TempDir::new().expect("temporary directory");
+    let database = root.path().join("database.redb");
+    initialize(&database);
+
+    let (exit, json) = prune(&database, "1");
+    assert_eq!(exit, Some(2), "{json}");
+    let error = &json["error"];
+    assert_eq!(error["type"], "local", "{json}");
+    assert_eq!(error["code"], "retention_prune_refused", "{json}");
+    assert_eq!(error["fence_binding"], "DurableApplicationHead", "{json}");
+    assert_eq!(error["requested_target"], "1", "{json}");
+    assert_eq!(error["max_permissible_watermark"], "0", "{json}");
+    assert_eq!(error["watermark_sequence"], "0", "{json}");
+    assert!(error["storage_error"].is_null(), "{json}");
+}
+
+/// A prune that fails for a storage cause while the status still reads is
+/// not a fencing refusal: it names the typed cause and reports that no
+/// history was pruned. A read-only database file lets status read while the
+/// prune's exclusive write open fails.
+#[test]
+fn a_prune_storage_failure_is_not_reported_as_fencing() {
+    let root = tempfile::TempDir::new().expect("temporary directory");
+    let database = root.path().join("database.redb");
+    initialize(&database);
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o444))
+        .expect("make the database read-only");
+
+    let (exit, json) = prune(&database, "1");
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644))
+        .expect("restore permissions");
+    assert_eq!(exit, Some(2), "{json}");
+    let error = &json["error"];
+    assert_eq!(
+        error["code"], "retention_prune_failed",
+        "a storage failure is reported as a fencing refusal: {json}"
+    );
+    assert!(error["storage_error"].is_string(), "{json}");
+    assert_ne!(error["storage_error"], "invariant_violation", "{json}");
+    assert!(error["reason"].is_string(), "{json}");
+    let progress = &error["prune_progress"];
+    assert_eq!(progress["requested_target"], "1", "{json}");
+    assert_eq!(progress["watermark_before"], "0", "{json}");
+    assert_eq!(progress["watermark_after"], "0", "{json}");
+    assert_eq!(progress["history_pruned"], false, "{json}");
+    assert!(!json.to_string().contains(root.path().to_str().unwrap()));
+}

@@ -16869,7 +16869,10 @@ async fn storage_scrub_command(
 /// adapter's results, and this public-only CLI never names the storage API
 /// crate that defines its type.
 macro_rules! offline_storage_failure {
-    ($identity:expr, $error:expr, $code:expr, $message:expr $(,)?) => {{
+    ($identity:expr, $error:expr, $code:expr, $message:expr $(,)?) => {
+        offline_storage_failure!($identity, $error, $code, $message, None)
+    };
+    ($identity:expr, $error:expr, $code:expr, $message:expr, $prune_progress:expr $(,)?) => {{
         let error = $error;
         let reason = error.to_string();
         let view = OfflineStorageFailureView {
@@ -16887,6 +16890,7 @@ macro_rules! offline_storage_failure {
                     next_command: refusal.next_command().render(),
                 }
             }),
+            prune_progress: $prune_progress,
         };
         local_error_with_detail($identity, &view, $code, $message, &reason)
     }};
@@ -17048,6 +17052,21 @@ struct OfflineStorageFailureView {
     reason: String,
     remedy: Option<&'static str>,
     format_refusal: Option<StorageFormatPreflightFailureView>,
+    /// Prune only: how far the watermark moved before the failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prune_progress: Option<RetentionPruneProgressView>,
+}
+
+/// The retained-history watermark around a failed offline prune. Each
+/// sub-range commits atomically, so a prune that fails after earlier
+/// sub-ranges committed leaves history pruned up to `watermark_after`.
+/// `history_pruned` is null when either watermark could not be read.
+#[derive(Serialize)]
+struct RetentionPruneProgressView {
+    requested_target: String,
+    watermark_before: Option<String>,
+    watermark_after: Option<String>,
+    history_pruned: Option<bool>,
 }
 
 fn retention_command(command: RetentionCommand) -> Terminal {
@@ -17178,6 +17197,12 @@ fn retention_command(command: RetentionCommand) -> Terminal {
             let maintenance = riffdb_storage_redb::RedbOfflineRetention::bind(
                 std::path::Path::new(&database_path),
             );
+            // Read before pruning so a failure can say whether any sub-range
+            // already committed.
+            let watermark_before = maintenance
+                .status()
+                .ok()
+                .map(|status| status.watermark_sequence);
             match maintenance.prune_to(target) {
                 Ok(status) => {
                     let result = RetentionStatusView {
@@ -17192,11 +17217,25 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                     };
                     success(identity, "ok", &result)
                 }
-                // Operator diagnosability: a refusal names which fencing
-                // input binds the maximum when the breakdown is readable.
-                Err(prune_error) => match maintenance.status() {
-                    Ok(status) => {
+                Err(prune_error) => {
+                    let status_after = maintenance.status();
+                    // Fencing refuses with an invariant violation before any
+                    // deletion. Report it as a fencing refusal only when the
+                    // re-read proves the target exceeds the maximum
+                    // permissible watermark (or no maximum exists); any other
+                    // failure, such as a corrupt tombstone chain or a write
+                    // that failed after earlier sub-ranges committed, reports
+                    // its typed cause and how far the watermark moved.
+                    if let Ok(status) = &status_after
+                        && prune_error.kind().as_str() == "invariant_violation"
+                        && status
+                            .max_permissible_watermark
+                            .is_none_or(|maximum| target > maximum)
+                    {
                         let refusal = RetentionPruneRefusalView {
+                            error_type: "local",
+                            code: "retention_prune_refused",
+                            message: "offline retention prune refused by fencing",
                             requested_target: target.to_string(),
                             max_permissible_watermark: status
                                 .max_permissible_watermark
@@ -17211,16 +17250,27 @@ fn retention_command(command: RetentionCommand) -> Terminal {
                             "offline retention prune refused by fencing",
                             2,
                         )
+                    } else {
+                        let watermark_after = status_after
+                            .ok()
+                            .map(|status| status.watermark_sequence);
+                        let progress = RetentionPruneProgressView {
+                            requested_target: target.to_string(),
+                            watermark_before: watermark_before.map(|v| v.to_string()),
+                            watermark_after: watermark_after.map(|v| v.to_string()),
+                            history_pruned: watermark_before
+                                .zip(watermark_after)
+                                .map(|(before, after)| after > before),
+                        };
+                        offline_storage_failure!(
+                            identity,
+                            &prune_error,
+                            "retention_prune_failed",
+                            "offline retention prune failed",
+                            Some(progress),
+                        )
                     }
-                    // The status re-read failed too: report the prune's own
-                    // typed cause.
-                    Err(_) => offline_storage_failure!(
-                        identity,
-                        &prune_error,
-                        "retention_prune_failed",
-                        "offline retention prune failed",
-                    ),
-                },
+                }
             }
         }
     }
@@ -17310,6 +17360,10 @@ struct RetentionOkView {
 
 #[derive(Serialize)]
 struct RetentionPruneRefusalView {
+    #[serde(rename = "type")]
+    error_type: &'static str,
+    code: &'static str,
+    message: &'static str,
     requested_target: String,
     max_permissible_watermark: Option<String>,
     fence_binding: String,
