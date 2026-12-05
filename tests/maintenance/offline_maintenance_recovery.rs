@@ -1774,8 +1774,9 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
         answer.map(|answer| answer.map(drop)),
     )?;
 
-    // The refusal precedes authentication: a credential the database never
-    // issued gets the same answer, not `UNAUTHENTICATED`.
+    // Amendment 3: the refusal follows authentication. A credential the
+    // database never issued, or none at all, gets `UNAUTHENTICATED` and
+    // learns nothing about the contract.
     let stranger = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS + 1, &SystemEntropy)?;
     let stranger = CallMetadata::authenticated(bearer_credential(&stranger)?);
     let answer = timeout(
@@ -1786,11 +1787,10 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
         ),
     )
     .await;
-    expect_no_active_contract(
+    expect_unauthenticated(
         "CreateOfflineBackup with an unknown credential",
         answer.map(|answer| answer.map(drop)),
     )?;
-    // A request with no credential at all gets the same answer.
     let answer = timeout(
         RPC_TIMEOUT,
         create_offline_backup_without_credential(
@@ -1799,7 +1799,7 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
         ),
     )
     .await;
-    expect_no_active_contract(
+    expect_unauthenticated(
         "CreateOfflineBackup with no credential",
         answer.map(|answer| answer.map(drop)),
     )?;
@@ -1912,6 +1912,22 @@ fn expect_no_active_contract(
         }
         Ok(other) => Err(test_failure(format!(
             "{rpc} without a contract was not the no-active-contract refusal: {other:?}"
+        ))),
+    }
+}
+
+/// Asserts the ADR-0062 Amendment 3 answer to an unauthenticated
+/// maintenance request before the first contract: `UNAUTHENTICATED`, with no
+/// contract detail.
+fn expect_unauthenticated(
+    rpc: &str,
+    answer: Result<Result<(), ClientError>, tokio::time::error::Elapsed>,
+) -> TestResult<()> {
+    match answer {
+        Err(_) => Err(test_failure(format!("{rpc} without a contract timed out"))),
+        Ok(Err(ClientError::DetailsFree(DetailsFreeStatus::Unauthenticated))) => Ok(()),
+        Ok(other) => Err(test_failure(format!(
+            "{rpc} without a contract was not UNAUTHENTICATED: {other:?}"
         ))),
     }
 }

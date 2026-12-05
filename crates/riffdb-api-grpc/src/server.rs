@@ -146,7 +146,8 @@ pub trait GrpcLifecycleRoute: Send + Sync {
     /// ADR-0062 Amendments 1 and 2: a database with no active contract
     /// refuses every offline-maintenance RPC with the non-retryable
     /// `ContractMismatch` that names no version, before any receipt, read or
-    /// authorization.
+    /// authorization. The route gives it only to an authenticated caller
+    /// (Amendment 3).
     fn offline_maintenance_refusal(&self) -> Option<PublicError>;
 
     /// Atomically admits one current-database contract-migration action.
@@ -1218,6 +1219,7 @@ impl GrpcApplication {
     fn ready_maintenance_admission(
         &self,
         lifecycle: &dyn GrpcLifecycleRoute,
+        metadata: &MetadataMap,
         operation: GrpcOfflineMaintenanceOperation,
     ) -> Result<(Arc<dyn ApplicationService>, CheckedGrpcSecurityContext), Status> {
         if let Some((service, security)) = take_pre_admitted_maintenance(operation) {
@@ -1225,7 +1227,7 @@ impl GrpcApplication {
         }
         let service = lifecycle
             .admit_offline_maintenance(operation)
-            .ok_or_else(|| maintenance_not_admitted(lifecycle))?;
+            .ok_or_else(|| maintenance_not_admitted(lifecycle, metadata))?;
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
         Ok((service, security))
     }
@@ -2317,7 +2319,7 @@ impl GrpcApplication {
             let lifecycle = self.select_lifecycle(&metadata)?;
             let service = lifecycle
                 .admit_offline_maintenance(maintenance_op)
-                .ok_or_else(|| maintenance_not_admitted(lifecycle.as_ref()))?;
+                .ok_or_else(|| maintenance_not_admitted(lifecycle.as_ref(), &metadata))?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
@@ -2567,13 +2569,24 @@ fn service_not_ready() -> Status {
 
 /// The answer to offline maintenance the route did not admit: its typed
 /// refusal when the lifecycle names one (ADR-0062 Amendment 1), otherwise the
-/// retryable not-ready status.
-fn maintenance_not_admitted(lifecycle: &dyn GrpcLifecycleRoute) -> Status {
-    lifecycle
-        .offline_maintenance_refusal()
-        .map_or_else(service_not_ready, |refusal| {
-            status_from_public_error(&refusal)
-        })
+/// retryable not-ready status. The typed refusal is given only to an
+/// authenticated caller; any other gets the authentication failure, so an
+/// anonymous caller never learns the lifecycle state (Amendment 3).
+fn maintenance_not_admitted(lifecycle: &dyn GrpcLifecycleRoute, metadata: &MetadataMap) -> Status {
+    let Some(refusal) = lifecycle.offline_maintenance_refusal() else {
+        return service_not_ready();
+    };
+    let Some(security) = lifecycle.security_context() else {
+        return service_not_ready();
+    };
+    match authenticate_normal_request(
+        metadata,
+        security.authenticator.as_ref(),
+        &security.authentication,
+    ) {
+        Ok(_) => status_from_public_error(&refusal),
+        Err(status) => status,
+    }
 }
 
 fn map_service<T>(result: ServiceResult<T>) -> Result<T, Status> {
@@ -5536,6 +5549,7 @@ impl AdminService for GrpcApplication {
         let lifecycle = self.select_lifecycle(&metadata)?;
         let (service, security) = self.ready_maintenance_admission(
             lifecycle.as_ref(),
+            &metadata,
             GrpcOfflineMaintenanceOperation::CreateBackup,
         )?;
         let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
@@ -5593,7 +5607,7 @@ impl AdminService for GrpcApplication {
                     self.recovery_restore_context(&metadata, request_id, request)?;
                 map_service(service.restore_offline_backup(invocation).await)?
             }
-            _ => return Err(maintenance_not_admitted(lifecycle.as_ref())),
+            _ => return Err(maintenance_not_admitted(lifecycle.as_ref(), &metadata)),
         };
         let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::RestoreOfflineBackupResponse {
@@ -5663,7 +5677,7 @@ impl AdminService for GrpcApplication {
                     riffdb_service::RecoveryRestoreArchivedBackupInvocation::from_restricted_grpc(request_id, control, request, credential)
                 ).await)?
             }
-            _ => return Err(maintenance_not_admitted(lifecycle.as_ref())),
+            _ => return Err(maintenance_not_admitted(lifecycle.as_ref(), &metadata)),
         };
         let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::RestoreArchivedBackupResponse {
@@ -5680,6 +5694,7 @@ impl AdminService for GrpcApplication {
         let lifecycle = self.select_lifecycle(&metadata)?;
         let (service, security) = self.ready_maintenance_admission(
             lifecycle.as_ref(),
+            &metadata,
             GrpcOfflineMaintenanceOperation::RetireBackup,
         )?;
         let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
@@ -5702,6 +5717,7 @@ impl AdminService for GrpcApplication {
         let lifecycle = self.select_lifecycle(&metadata)?;
         let (service, security) = self.ready_maintenance_admission(
             lifecycle.as_ref(),
+            &metadata,
             GrpcOfflineMaintenanceOperation::StorageScrub,
         )?;
         let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
@@ -5724,6 +5740,7 @@ impl AdminService for GrpcApplication {
         let lifecycle = self.select_lifecycle(&metadata)?;
         let (service, security) = self.ready_maintenance_admission(
             lifecycle.as_ref(),
+            &metadata,
             GrpcOfflineMaintenanceOperation::GetOperation,
         )?;
         let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;

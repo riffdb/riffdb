@@ -206,12 +206,12 @@ as `validation_failed: <code>`, and the JSON error carries it under
 
 A database that was bootstrapped but has no contract deployed refuses every
 offline-maintenance request (`backup create`, `backup restore`, archive
-restore, `backup retire`, `storage scrub` and `backup operation`) before any
-receipt, read, authentication or authorization as the non-retryable
-`contract_mismatch` with no active contract version; the CLI prints
-`contract_mismatch: no active contract; deploy one`. Because the answer
-precedes authentication, a request with an unknown credential or with no
-credential at all gets the same answer, never `unauthenticated`. Nothing is
+restore, `backup retire`, `storage scrub` and `backup operation`). The request
+is authenticated first: an unknown credential, or no credential at all, gets
+`unauthenticated` and learns nothing about the contract. An authenticated
+request is then refused, before any receipt, read or authorization, as the
+non-retryable `contract_mismatch` with no active contract version; the CLI
+prints `contract_mismatch: no active contract; deploy one`. Nothing is
 written. Deploy a contract, then repeat the
 request. To restore a backup into a freshly bootstrapped server, deploy any
 contract first, or restore into an empty target through recovery mode. Before
