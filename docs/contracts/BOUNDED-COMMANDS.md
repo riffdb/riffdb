@@ -231,11 +231,10 @@ write set exceeds the 16 MiB staged-write cap fails with the non-retryable `Reso
 and writes nothing, since no retry can fit. The cap applies to a conservative encoded bound computed
 before any sequence is assigned, in which each prior image a mutation replaces or deletes counts
 twice, so a write set can be refused below 16 MiB of actual records. Group or storage capacity
-pressure from other commands still answers the retryable `StorageUnavailable`.
-All expanded effects,
-the typed outcome, events, provenance, idempotency record, and commit record are one atomic command
-result. A crash or retry can expose only the complete persisted result or complete absence; an
-element-level partial result is not part of the protocol.
+pressure from other commands still answers the retryable `StorageUnavailable`. All expanded
+effects, the typed outcome, events, provenance, idempotency record, and commit record are one atomic
+command result. A crash or retry can expose only the complete persisted result or complete absence;
+an element-level partial result is not part of the protocol.
 
 External adapters can exercise this surface through generated Rust, Go, TypeScript, and Python
 clients while retaining their own identity, session, and application models. RiffDB supplies only

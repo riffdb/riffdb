@@ -1964,21 +1964,20 @@ fn a_cascade_refusal_rests_on_the_read_set_it_is_validated_against() {
         harness.database.outcome_name("ShrinkPage", &shrunk),
         "PageShrunk"
     );
-    match outcome_or_failure(&harness, "DeleteFolder", &deleted).as_str() {
-        "FolderDeleted" => {}
-        "TooManyPages" => {
-            assert!(
-                committed_sequence(&deleted) < committed_sequence(&shrunk),
-                "a refusal decided before the shrink must not commit after it"
-            );
-            assert_eq!(
-                cascade_reads_for_test(harness.capability()) - before,
-                1,
-                "the refusal must rest on its own attempt's read set"
-            );
-        }
-        other => panic!("the delete answered {other}"),
-    }
+    assert_eq!(
+        outcome_or_failure(&harness, "DeleteFolder", &deleted),
+        "TooManyPages",
+        "the delete staged first answers its refusal from its own read set"
+    );
+    assert!(
+        committed_sequence(&deleted) < committed_sequence(&shrunk),
+        "a refusal decided before the shrink must not commit after it"
+    );
+    assert_eq!(
+        cascade_reads_for_test(harness.capability()) - before,
+        1,
+        "the refusal must rest on its own attempt's read set"
+    );
 }
 
 // req: RAP-007
@@ -2020,11 +2019,77 @@ fn a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal() {
         "ShelfDeleted",
         "a hidden child the principal may delete is deleted with its parent"
     );
+    // The deletable hidden card went with its shelf: a recreated shelf
+    // takes the same card key afresh.
+    harness.expect_outcome("CreateShelf", vec![org(), shelf(0x62)], "ShelfCreated");
+    harness.expect_outcome(
+        "CreateShelfCard",
+        vec![
+            org(),
+            shelf(0x62),
+            ("card_id", CanonicalValue::Uuid([0x01; 16])),
+            ("open", CanonicalValue::Bool(false)),
+            ("removable", CanonicalValue::Bool(true)),
+        ],
+        "CardCreated",
+    );
+
+    let refuse = |key: &str| {
+        let shelf_ids =
+            CanonicalValue::list(vec![CanonicalValue::Uuid([0x63; 16])]).expect("shelf ids");
+        harness
+            .execute(harness.prepare_with_key(
+                "DeleteShelf",
+                key.to_owned(),
+                vec![org(), ("shelf_ids", shelf_ids)],
+            ))
+            .expect("the refusal is a committed outcome")
+    };
+    let refused = refuse("undeletable-refusal");
     assert_eq!(
-        delete(0x63),
+        outcome_or_failure(&harness, "DeleteShelf", &refused),
         "TooManyCards",
         "a hidden child the principal may not delete answers the cascade refusal"
     );
-    // The refusal wrote nothing: the shelf is still there to refuse again.
-    assert_eq!(delete(0x63), "TooManyCards");
+    let replayed = refuse("undeletable-refusal");
+    let (CommandExecutionResult::Committed(first), CommandExecutionResult::Committed(replay)) =
+        (&refused, &replayed)
+    else {
+        panic!("the refusal and its replay are committed outcomes");
+    };
+    assert_eq!(replay.disposition(), CommittedOutcomeDisposition::Replay);
+    assert_eq!(
+        replay.stored_outcome().commit_sequence(),
+        first.stored_outcome().commit_sequence()
+    );
+    assert_eq!(
+        replay.stored_outcome().provenance_id(),
+        first.stored_outcome().provenance_id(),
+        "the replay returns the refusal's own provenance"
+    );
+    // A fresh attempt under another key refuses again with its own
+    // provenance: the refusal deleted neither the shelf nor the card.
+    let again = refuse("undeletable-refusal-again");
+    let CommandExecutionResult::Committed(again) = &again else {
+        panic!("a second refusal is a committed outcome");
+    };
+    assert_eq!(
+        again.disposition(),
+        CommittedOutcomeDisposition::FirstCommit
+    );
+    assert_ne!(
+        again.stored_outcome().provenance_id(),
+        first.stored_outcome().provenance_id()
+    );
+    harness.expect_outcome(
+        "CreateShelfCard",
+        vec![
+            org(),
+            shelf(0x63),
+            ("card_id", CanonicalValue::Uuid([0x01; 16])),
+            ("open", CanonicalValue::Bool(true)),
+            ("removable", CanonicalValue::Bool(true)),
+        ],
+        "CardExists",
+    );
 }
