@@ -3632,9 +3632,13 @@ async fn assign_ticket(
 
 /// Under a row policy, a projected cursor continues while every page reaches
 /// its first page's admission over the organization's pinned rows, and ends
-/// with `CursorInvalid` once a grant or a revocation between pages (here an
-/// assignment to or away from the reader) changes whether any of those rows
-/// is readable.
+/// with `CursorInvalid` once a change between pages alters whether any of
+/// those rows is readable.
+///
+/// The policy reads `assignee_id == principal.id`, so the "grant" and the
+/// "revocation" here are data changes: an `AssignTicket` that assigns a
+/// pinned ticket to the reader, or away from it. No capability changes; the
+/// reader's admission changes because the rows it is admitted by do.
 // req: QRY-002, OQ-070
 #[test]
 fn row_policy_projected_pages_continue_only_under_their_first_admission() {
@@ -3744,7 +3748,8 @@ fn row_policy_projected_pages_continue_only_under_their_first_admission() {
             });
         assert_eq!(ticket_titles(&second), titles(2..4));
 
-        // A grant between pages admits a pinned row the first page refused.
+        // A grant between pages (assigning a pinned ticket to the reader)
+        // admits a row the first page refused.
         let first = page(request())
             .await
             .expect("first page over five assigned tickets");
@@ -3760,8 +3765,9 @@ fn row_policy_projected_pages_continue_only_under_their_first_admission() {
             Some(ApplicationErrorCode::CursorInvalid)
         );
 
-        // A revocation between pages refuses a pinned row the first page
-        // admitted, though not one the next page would return.
+        // A revocation between pages (assigning a pinned ticket away from the
+        // reader) refuses a row the first page admitted, though not one the
+        // next page would return.
         let first = page(request())
             .await
             .expect("first page over six assigned tickets");
@@ -3781,6 +3787,160 @@ fn row_policy_projected_pages_continue_only_under_their_first_admission() {
             .expect("a new first page reads under the revocation");
         assert_eq!(ticket_titles(&fresh), titles(1..3));
         drop(page);
+        harness.stop_coordinator();
+    });
+}
+
+/// The server-wide live-cursor budget every pinned view counts against.
+const LIVE_CURSOR_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Refreshing a first page across a frontier change, while the cursor it
+/// supersedes pins a large view of the earlier frontier, replaces that
+/// cursor's charge rather than adding to it: the refresh succeeds and another
+/// principal's cursor survives.
+// req: QRY-002, OQ-070
+#[test]
+fn a_refresh_across_a_frontier_change_keeps_other_principals_cursors() {
+    run_async_threads(4, async move {
+        // Each frontier's view of the large organization is a little over
+        // half the global budget, so two of them never fit together.
+        const TICKETS: u16 = 65_000;
+        // Seeded in checkpointed chunks, so no publication ever copies a
+        // large unflushed delta.
+        const CHUNK: u16 = 16_250;
+        let (mut harness, module_hash, org, project) = seeded_board(
+            "BoardTitleFromPages",
+            BOARD_TITLE_FROM_PAGES_QUERY,
+            CHUNK,
+            true,
+        )
+        .await;
+        for chunk in 1..TICKETS / CHUNK {
+            let last =
+                seed_board_tickets(&harness, org, project, chunk * CHUNK..(chunk + 1) * CHUNK)
+                    .await;
+            harness
+                .board_columnar()
+                .wait_until_applied(last, Duration::from_secs(60));
+            harness.board_columnar().checkpoint();
+        }
+        let small_org = uuid(0x47);
+        let last = seed_board_tickets(&harness, small_org, project, 65_100..65_110).await;
+        harness
+            .board_columnar()
+            .wait_until_applied(last, Duration::from_secs(30));
+        let bundle = harness.board_bundle().clone();
+        let other = harness.policy.install_second_reader(
+            &bundle,
+            vec![riffdb_types::CapabilityPermissionV1::ExecuteNamedQuery(
+                bundle.lineage().clone(),
+                module_hash,
+                riffdb_types::QueryOperationName::new("BoardTitleFromPages").expect("query name"),
+            )],
+        );
+        let request = |org: [u8; 16]| {
+            board_page_request(
+                "BoardTitleFromPages",
+                module_hash,
+                org,
+                project,
+                &[(
+                    "from",
+                    SubmittedValue::String(CanonicalString::new("!").expect("from")),
+                )],
+            )
+        };
+        let expect_page = |result: Result<_, riffdb_service::ServiceFailure>, what: &str| {
+            result.unwrap_or_else(|failure: riffdb_service::ServiceFailure| {
+                panic!("{what}: {:?}", failure.public_error())
+            })
+        };
+
+        let (context, _cancellation) = harness.numbered_context(65_200);
+        let stale = expect_page(
+            harness
+                .service
+                .execute_named_symbolic_query(context, request(org))
+                .await,
+            "the large organization's first page",
+        );
+        let stale = stale
+            .next_cursor()
+            .expect("the large organization continues");
+        let (context, _cancellation) = harness.context_as(
+            0xc1,
+            Instant::now() + Duration::from_secs(30),
+            other.clone(),
+        );
+        let survivor = expect_page(
+            harness
+                .service
+                .execute_named_symbolic_query(context, request(small_org))
+                .await,
+            "the other principal's first page",
+        );
+        let survivor = survivor
+            .next_cursor()
+            .expect("the small organization continues");
+
+        // A new frontier rewrites the large organization's segment.
+        let last = seed_board_tickets(&harness, org, project, TICKETS..TICKETS + 1).await;
+        harness
+            .board_columnar()
+            .wait_until_applied(last, Duration::from_secs(30));
+        harness.board_columnar().checkpoint();
+        let view = harness.board_columnar().org_view_bytes(org);
+        let small_view = harness.board_columnar().org_view_bytes(small_org);
+        assert!(
+            view.saturating_mul(2) > LIVE_CURSOR_BUDGET_BYTES
+                && view.saturating_add(small_view) < LIVE_CURSOR_BUDGET_BYTES,
+            "two frontiers of the large view exceed the budget, one fits: {view}"
+        );
+
+        let (context, _cancellation) = harness.numbered_context(65_201);
+        let refreshed = expect_page(
+            harness
+                .service
+                .execute_named_symbolic_query(context, request(org))
+                .await,
+            "the refresh across the frontier change",
+        );
+        let refreshed = refreshed
+            .next_cursor()
+            .expect("the large organization continues");
+
+        let (context, _cancellation) = harness.context_as(
+            0xc2,
+            Instant::now() + Duration::from_secs(30),
+            other.clone(),
+        );
+        expect_page(
+            harness
+                .service
+                .execute_named_symbolic_query(context, request(small_org).with_cursor(survivor))
+                .await,
+            "the other principal's cursor survives the refresh",
+        );
+        let (context, _cancellation) = harness.numbered_context(65_202);
+        expect_page(
+            harness
+                .service
+                .execute_named_symbolic_query(context, request(org).with_cursor(refreshed))
+                .await,
+            "the refreshed cursor continues",
+        );
+        let (context, _cancellation) = harness.numbered_context(65_203);
+        let superseded = harness
+            .service
+            .execute_named_symbolic_query(context, request(org).with_cursor(stale))
+            .await
+            .expect_err("the superseded cursor ends at the refresh");
+        assert_eq!(
+            superseded
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(ApplicationErrorCode::CursorInvalid)
+        );
         harness.stop_coordinator();
     });
 }

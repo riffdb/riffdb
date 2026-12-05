@@ -542,7 +542,26 @@ pinned view of it. The rows that view keeps alive, including segments a later
 checkpoint has replaced, count once against the server's 64 MiB live-cursor
 budget however many cursors share them. When newer cursors need room, the
 oldest cursors are evicted and answer `CursorInvalid`; resubmit the query
-without its cursor to start again from the current publication.
+without its cursor to start again from the current publication. A cursor that
+replaces your own earlier cursor for the same query (a first page requested
+again) takes that cursor's place and is not charged on top of it.
+
+A pinned view larger than the whole 64 MiB budget cannot be held at all, so a
+page that would need a cursor over it fails with the deterministic,
+non-retryable `ResourceLimit` execution failure. The page is never truncated
+and no other cursor is evicted for it. As a rough guide, each pinned row costs
+its primary key plus 64 bytes, plus each projected cell's encoded size plus 32
+bytes: a row of a few short fields and a 120-character title costs about 520
+bytes, so the limit is reached near 130,000 such rows. That is past the
+100,000-row scan budget, so in practice wide rows or many masked rows reach
+it first. Rows deleted or
+updated since the organization's last checkpoint still count in the segment
+that holds their masked version until a checkpoint compacts them, and an
+updated row's new version counts again in the unflushed delta. A query whose whole result fits in one page (its limit covers
+every matching row) carries no cursor and is unaffected. The view is the whole
+organization partition whatever the predicates select, so the remedies are to
+narrow the query until its result fits one page, or to checkpoint the
+projection so masked rows stop counting.
 
 Under a row policy, every page re-admits the pinned view's rows and must reach
 the decision its first page reached for every row of the organization, not

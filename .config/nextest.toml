@@ -181,6 +181,15 @@ priority = 90
 filter = 'binary_id(=riffdb-server::lazy_spare_preparation)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# Two projected-paging boundary cases must pin more rows than a cursor budget
+# allows: one seeds ~34,000 unflushed tickets past the 16 MiB per-principal
+# budget, the other ~65,000 checkpointed tickets so two frontiers of one view
+# exceed the 64 MiB global budget. Each takes 40 to 80 s alone, longer on a
+# loaded runner, which needs margin over 120 s. Keep every row.
+filter = 'binary_id(=riffdb-service::projected_read_acceptance) & (test(=a_small_match_pages_over_a_delta_larger_than_the_principal_budget) | test(=a_refresh_across_a_frontier_change_keeps_other_principals_cursors))'
+slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"

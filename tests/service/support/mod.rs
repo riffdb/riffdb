@@ -3265,6 +3265,53 @@ impl HarnessPolicy {
             .clone()
     }
 
+    /// Installs a second principal, another reader of the board, whose
+    /// capability holds the harness base grant, `extra_permissions` and every
+    /// entity field of `contract`.
+    pub(crate) fn install_second_reader(
+        &self,
+        contract: &ContractBundle,
+        extra_permissions: Vec<CapabilityPermissionV1>,
+    ) -> AuthenticatedPrincipal {
+        let (partition_scope, mut permissions) = self.second_principal_template.clone();
+        permissions.extend(extra_permissions);
+        let grant = CapabilityGrantV1::new(
+            TenantScope::Global,
+            partition_scope,
+            CapabilityPermissionsV1::new(permissions).expect("canonical permissions"),
+            every_entity_field(contract),
+            NonZeroU16::new(HARNESS_MAX_SCAN_ROWS).expect("nonzero row limit"),
+            Vec::new(),
+        )
+        .expect("bounded second-reader grant");
+        let fixture = AuthorizationFixture::new(
+            AuthorizationFixtureConfig::new(
+                database_id(),
+                environment(),
+                ActorId::new("service-harness-second-reader").expect("bounded principal"),
+                ActorKind::Human,
+                audience(),
+                AuthorizationFixtureTimes::new(
+                    timestamp(BASE_SECONDS),
+                    timestamp(BASE_SECONDS + 1_000),
+                    timestamp(BASE_SECONDS + 10),
+                ),
+                grant,
+            )
+            .with_capability_seed(0x24),
+        )
+        .expect("second-reader authorization fixture");
+        assert!(
+            self.second_fixture.set(fixture).is_ok(),
+            "one second principal per harness"
+        );
+        self.second_fixture
+            .get()
+            .expect("second reader installed")
+            .authenticated_principal()
+            .clone()
+    }
+
     /// Installs a second principal whose identity is `subject` and whose
     /// capability holds the harness base grant, `extra_permissions`, every
     /// entity field, and a read, create and update binding for the
@@ -3282,24 +3329,7 @@ impl HarnessPolicy {
         permissions.push(CapabilityPermissionV1::ApplicationRoleIdentity(
             ROW_POLICY_READER_ROLE,
         ));
-        let field_visibility = contract
-            .schema()
-            .entities()
-            .iter()
-            .map(|entity| {
-                riffdb_types::EntityFieldVisibilityV1::new(
-                    contract.lineage().clone(),
-                    entity.id(),
-                    entity
-                        .record()
-                        .fields()
-                        .iter()
-                        .map(riffdb_contract_ir::FieldSchema::id)
-                        .collect(),
-                )
-                .expect("entity field visibility")
-            })
-            .collect();
+        let field_visibility = every_entity_field(contract);
         let grant = CapabilityGrantV1::new(
             TenantScope::Global,
             partition_scope,
@@ -6298,6 +6328,28 @@ fn bootstrap_capability_record(
     ));
 }
 
+/// Visibility of every field of every entity of `contract`.
+fn every_entity_field(contract: &ContractBundle) -> Vec<riffdb_types::EntityFieldVisibilityV1> {
+    contract
+        .schema()
+        .entities()
+        .iter()
+        .map(|entity| {
+            riffdb_types::EntityFieldVisibilityV1::new(
+                contract.lineage().clone(),
+                entity.id(),
+                entity
+                    .record()
+                    .fields()
+                    .iter()
+                    .map(riffdb_contract_ir::FieldSchema::id)
+                    .collect(),
+            )
+            .expect("entity field visibility")
+        })
+        .collect()
+}
+
 /// A principal bound to one row policy, whose capability a board harness
 /// persists before its catalog activates.
 pub(crate) struct RowPolicyReader {
@@ -6701,6 +6753,14 @@ impl AuditDatabase {
         .expect("validate board contract");
         let mut ports = open_operational(store);
         if let Some(reader) = persisted_reader {
+            // The persisted bootstrap record is not the reader's harness
+            // capability: its permissions are the bootstrap set, not the
+            // reader's. The commit path's recheck of a protected write
+            // compares only the identity (id, revision, principal, audiences,
+            // issue and expiry, tenant scope, lifecycle) and the row-policy
+            // extension, never the permission set, so the two agree where it
+            // looks. Authorization of each request still uses the harness
+            // capability alone.
             let contract = checked_bundle.bundle();
             let row_policy = reader.grant(contract);
             let fixture = row_policy_reader_fixture(
@@ -6958,6 +7018,23 @@ impl HarnessColumnar {
             .expect("board engine mutex")
             .checkpoint()
             .expect("checkpoint the board engine");
+    }
+
+    /// Estimated bytes a cursor over `org`'s current published view pins:
+    /// every part of the org slice its readers share, counted once.
+    pub(crate) fn org_view_bytes(&self, org: [u8; 16]) -> usize {
+        let snapshot = self
+            .engine
+            .lock()
+            .expect("board engine mutex")
+            .published_snapshot();
+        let org = riffdb_columnar::OrgKey::from_value(&CanonicalValue::Uuid(org)).expect("org key");
+        snapshot
+            .shared_org_slice(&org)
+            .retained_parts()
+            .iter()
+            .map(|part| part.bytes())
+            .sum()
     }
 
     /// Pauses/resumes the real apply thread (freshness matrix control).

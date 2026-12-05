@@ -151,7 +151,10 @@ impl RetainedPart {
 /// hand out slices of the snapshot it was cloned from.
 #[derive(Default)]
 pub(crate) struct SnapshotShares {
-    slices: Mutex<BTreeMap<OrgKey, Weak<ColumnarSnapshot>>>,
+    /// One cell per org. The map lock is held only to find or add a cell;
+    /// each org's slice is built under its own cell's lock, so one org's first
+    /// reader never waits on another org's build.
+    slices: Mutex<BTreeMap<OrgKey, Arc<Mutex<Weak<ColumnarSnapshot>>>>>,
     retained: OnceLock<Arc<[RetainedPart]>>,
 }
 
@@ -402,17 +405,32 @@ impl ColumnarSnapshot {
     /// once it is shared through an `Arc`.
     #[must_use]
     pub fn shared_org_slice(self: &Arc<Self>, org: &OrgKey) -> Arc<Self> {
-        let mut slices = self
-            .shares
-            .slices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(slice) = slices.get(org).and_then(Weak::upgrade) {
+        let cell = {
+            let mut slices = self
+                .shares
+                .slices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cell) = slices.get(org) {
+                Arc::clone(cell)
+            } else {
+                // Forget orgs whose slice no reader holds and whose cell no
+                // build is using.
+                slices.retain(|_, cell| {
+                    Arc::strong_count(cell) > 1
+                        || !matches!(cell.try_lock(), Ok(slice) if slice.strong_count() == 0)
+                });
+                let cell = Arc::new(Mutex::new(Weak::new()));
+                slices.insert(org.clone(), Arc::clone(&cell));
+                cell
+            }
+        };
+        let mut shared = cell.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slice) = shared.upgrade() {
             return slice;
         }
         let slice = Arc::new(self.org_slice(org));
-        slices.retain(|_, slice| slice.strong_count() > 0);
-        slices.insert(org.clone(), Arc::downgrade(&slice));
+        *shared = Arc::downgrade(&slice);
         slice
     }
 

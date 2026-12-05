@@ -329,8 +329,9 @@ pub(super) async fn execute_tokenized_named_query(
                 }
                 Some(guard)
             }
-            Err(_) => {
-                let failure = PublicError::storage_unavailable().into();
+            Err(error) => {
+                let failure =
+                    crate::symbolic_query_continuation::cursor_registration_failure(error);
                 return Err(finish_failure(&service, &context, &begun, failure).await);
             }
         }

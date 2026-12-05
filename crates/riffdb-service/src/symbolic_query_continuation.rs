@@ -170,7 +170,7 @@ pub(crate) fn register_exact_provider_cursor<'a>(
             }
             Ok(Some(guard))
         }
-        Err(_) => Err(PublicError::storage_unavailable().into()),
+        Err(error) => Err(cursor_registration_failure(error)),
     }
 }
 
@@ -333,7 +333,7 @@ pub(crate) fn paginate_projected_vector_result<'a>(
                 }
                 Some(guard)
             }
-            Err(_) => return Err(PublicError::storage_unavailable().into()),
+            Err(error) => return Err(cursor_registration_failure(error)),
         }
     } else {
         None
@@ -655,6 +655,26 @@ pub(crate) fn build_columnar_query_request(
     )
 }
 
+/// The public answer to a continuation cursor that could not be registered.
+///
+/// A cursor whose pinned view cannot fit the live-cursor budgets even in an
+/// otherwise empty registry is a deterministic, non-retryable resource limit
+/// (never a truncated page, never unavailable storage). Only a failure of
+/// the registry itself, its token source or its clock is unavailable.
+pub(crate) fn cursor_registration_failure(
+    error: crate::cursor::CursorRegistrationError,
+) -> ServiceFailure {
+    match error {
+        crate::cursor::CursorRegistrationError::ExceedsBudget => {
+            PublicError::command_execution_failed(riffdb_types::ExecutionFailureCode::ResourceLimit)
+                .into()
+        }
+        crate::cursor::CursorRegistrationError::Unavailable => {
+            PublicError::storage_unavailable().into()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_projected_table_page<'a>(
     service: &'a RiffDbServiceInner,
@@ -842,16 +862,8 @@ pub(crate) fn execute_projected_table_page<'a>(
         };
         // The cursor's own bytes count against its principal; the pinned
         // snapshot's shared parts count once each against the global budget.
-        let bytes = retained_snapshot.estimated_bytes();
-        if bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
-            || bytes.saturating_add(retained_snapshot.retention().bytes())
-                > crate::cursor::MAX_LIVE_CURSOR_BYTES
-        {
-            return Err(PublicError::command_execution_failed(
-                riffdb_types::ExecutionFailureCode::ResourceLimit,
-            )
-            .into());
-        }
+        // A cursor that cannot fit even an empty registry is refused there,
+        // before any eviction, as a resource limit.
         match service.cursors.register_tokenized_text_unpublished(
             context.principal().principal_id(),
             cursor_lookup,
@@ -875,7 +887,7 @@ pub(crate) fn execute_projected_table_page<'a>(
                 }
                 Some(guard)
             }
-            Err(_) => return Err(PublicError::storage_unavailable().into()),
+            Err(error) => return Err(cursor_registration_failure(error)),
         }
     } else {
         None
@@ -1999,6 +2011,31 @@ query ListCategoryDocs(
         assert_eq!(
             author_1.fields()["display_name"],
             CanonicalValue::string("Alan Turing").expect("name")
+        );
+    }
+}
+
+#[cfg(test)]
+mod cursor_registration_failure_tests {
+    use super::cursor_registration_failure;
+    use crate::cursor::CursorRegistrationError;
+    use riffdb_errors::PublicError;
+
+    /// A pinned view too large for the live-cursor budget answers the
+    /// deterministic, non-retryable resource limit; only a registry failure
+    /// answers unavailable storage.
+    // req: QRY-002
+    #[test]
+    fn an_over_budget_cursor_answers_resource_limit_never_unavailable_storage() {
+        assert_eq!(
+            cursor_registration_failure(CursorRegistrationError::ExceedsBudget).public_error(),
+            Some(&PublicError::command_execution_failed(
+                riffdb_types::ExecutionFailureCode::ResourceLimit,
+            ))
+        );
+        assert_eq!(
+            cursor_registration_failure(CursorRegistrationError::Unavailable).public_error(),
+            Some(&PublicError::storage_unavailable())
         );
     }
 }
