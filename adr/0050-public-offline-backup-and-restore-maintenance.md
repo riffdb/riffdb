@@ -19,6 +19,8 @@
 - **Backup-name amendment accepted:** 2026-12-05, maintainer in session,
   exact text accepted as it stands at 4563eeb79; its decision 1 revised and
   accepted in session, 2026-12-05, exact text as it stands at f94ca9a20
+- **Pre-migration backup retirement amendment:** Proposed 2026-12-05;
+  direction chosen by the maintainer in session, exact text not yet accepted
 - **Requires:** ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0009,
   ADR-0018, ADR-0019, ADR-0021, ADR-0025, ADR-0026, ADR-0027,
   ADR-0028, ADR-0032, ADR-0034, ADR-0037, ADR-0040, ADR-0041, and
@@ -461,6 +463,55 @@ although the immutable backup is still published and intact. Each name refusal
 Options considered: treating every failed retirement as consuming (the current
 behaviour) strands an intact backup; a separate public error kind per cause
 reaches every SDK for three refusals of one request field.
+
+### Proposed amendment: retiring a pre-migration backup
+
+A contract migration publishes `pre-migration-<operation-id>` and keeps it as a
+normal operator-visible backup (ADR-0078, ADR-0352). No create receipt binds
+it, so `backup retire` of it is refused as `NOT_FOUND`, which says the name
+holds no published backup, and nothing can ever remove it.
+
+1. **Second origin.** Retirement also accepts a published
+   `pre-migration-<id>` backup that a succeeded migration receipt binds: a
+   staged contract migration receipt (ADR-0078) in phase `Succeeded`, or an
+   online migration receipt (ADR-0352) in phase `Complete`, whose operation
+   identity is `<id>` and whose recorded backup name and manifest identity
+   equal the validated inventory. That migration is the backup's origin, as a
+   succeeded create is for a created backup. Every other admission rule is
+   unchanged: complete immutable-inventory validation, authorization,
+   approvals, the maintenance lock, and no active migration.
+2. **Same rules as a create-bound backup.** Decision 1 of the backup-name
+   amendment decides what consumes the name, and decision 2 allows at most one
+   consuming retirement per origin. Restore of a consumed `pre-migration-<id>`
+   is refused as `RETIRED`; create of the name stays `ALREADY_EXISTS`. The
+   migration receipt stays immutable history and still names its backup.
+3. **No new bytes.** Receipt V2 is unchanged: its originating-operation field
+   holds the migration operation identity. Admission and startup resolve it to
+   exactly one origin, either a succeeded create receipt or a succeeded
+   migration receipt binding the same name and manifest identity; none, or
+   both, fails closed. The four reconciliation states read "origin/retire
+   pair" for "create/retire pair". Startup does not require a succeeded
+   migration's backup today; that is unchanged, and making it a startup
+   requirement, as a create's backup is, is outside this amendment.
+4. **Not retirable.** The backup of a migration that is not succeeded (still
+   running, failed closed, rolled back or aborted) keeps today's refusal.
+   No request field, RPC, permission, validation code or receipt format is
+   added.
+5. **Proof.** A real-`riffdbd` process test in
+   `tests/storage_recovery/online_migration_cutover_matrix.rs`,
+   `a_retired_pre_migration_backup_is_refused_as_retired`, completes an online
+   contract migration through the public apply, retires its
+   `pre-migration-<id>` backup through the public retire, then refuses its
+   restore and a second retire as `RETIRED` at `backup_name` with no receipt,
+   and restarts the database cleanly.
+
+Interface safety (AGENTS.md boundary 11): the surface is the existing
+`backup retire <name>` with its authorization and audit; no caller can name a
+receipt, path or origin, and the origin is decided only from durable receipts.
+
+Options considered: a new receipt V3 kind naming the origin adds a format for a
+fact the receipts already prove; a dedicated validation code for a published
+but unretirable backup would leave every migration backup undeletable.
 
 ## Consequences
 
