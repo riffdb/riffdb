@@ -66,6 +66,10 @@ const REACTIVE_MODULE: &str =
 struct ConsumerDatabase {
     path: PathBuf,
     module_hash: ReactiveModuleHash,
+    // Holds the store and every sibling file it creates (journal, locator
+    // snapshot, format markers); removed on drop, and swept by a later run
+    // when this process dies without dropping it.
+    _scratch: riffdb_testkit::scratch::ScratchDir,
 }
 
 impl ConsumerDatabase {
@@ -76,12 +80,12 @@ impl ConsumerDatabase {
         );
         std::fs::create_dir_all(&root).expect("create WP-417 test root");
         let root = std::fs::canonicalize(root).expect("canonicalize WP-417 test root");
-        let path = root.join(format!(
-            "{label}-{}-{}.redb",
-            std::process::id(),
+        let scratch = riffdb_testkit::scratch::ScratchDir::new_in(root, "consumer")
+            .expect("create consumer database scratch directory");
+        let path = scratch.join(format!(
+            "{label}-{}.redb",
             NEXT_PATH.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_file(&path);
         let mut store = RedbStore::open(&path).expect("create consumer database");
         assert_eq!(
             store
@@ -117,7 +121,11 @@ impl ConsumerDatabase {
             ))
             .expect("publish reactive module");
         drop(ports);
-        Self { path, module_hash }
+        Self {
+            path,
+            module_hash,
+            _scratch: scratch,
+        }
     }
 
     fn open(&self) -> RedbOperationalPorts {
@@ -129,12 +137,6 @@ impl ConsumerDatabase {
             RedbStore::open_with_test_controller(&self.path, controller)
                 .expect("open controlled consumer database"),
         )
-    }
-}
-
-impl Drop for ConsumerDatabase {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 

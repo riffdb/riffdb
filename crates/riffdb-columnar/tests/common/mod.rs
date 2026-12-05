@@ -175,15 +175,26 @@ contract ColumnarBoardKey version 1 {
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
+/// This process's scratch directory. A process-lifetime static is never
+/// dropped, so it is reclaimed instead by the next test process: creating a
+/// [`riffdb_testkit::scratch::ScratchDir`] sweeps the same-prefix
+/// directories of dead processes, including ones killed or panicked.
+fn process_scratch() -> &'static riffdb_testkit::scratch::ScratchDir {
+    static SCRATCH: std::sync::OnceLock<riffdb_testkit::scratch::ScratchDir> =
+        std::sync::OnceLock::new();
+    SCRATCH.get_or_init(|| {
+        let base = riffdb_bench_root::test_data_root(
+            "columnar",
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        );
+        riffdb_testkit::scratch::ScratchDir::new_in(base, "riffdb-columnar")
+            .expect("create columnar test scratch directory")
+    })
+}
+
 pub(crate) fn temp_dir(label: &str) -> PathBuf {
     let ordinal = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let base =
-        riffdb_bench_root::test_data_root("columnar", PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
-    let path = base.join(format!(
-        "riffdb-columnar-{label}-{}-{ordinal}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
+    let path = process_scratch().join(format!("{label}-{ordinal}"));
     std::fs::create_dir_all(&path).expect("create temp dir");
     path
 }

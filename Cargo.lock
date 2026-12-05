@@ -2069,6 +2069,7 @@ dependencies = [
  "riffdb-query-executor",
  "riffdb-query-ir",
  "riffdb-storage-api",
+ "riffdb-testkit",
  "riffdb-types",
 ]
 
