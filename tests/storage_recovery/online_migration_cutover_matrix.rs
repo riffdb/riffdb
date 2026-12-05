@@ -2072,20 +2072,47 @@ const RETIRE_CRASH_FAILPOINT: &str = "RIFFDB_PRE_MIGRATION_RETIRE_CRASH_FAILPOIN
 // succeeded migration's `pre-migration-<id>` backup that a crash interrupts
 // is resumed by the restarted `riffdbd` through its own receipt (the
 // `Retirement` resume route, since no create receipt binds it) and
-// completes. `riffdbd` has no maintenance failpoint hook, so the crash is a
-// child process that runs the production storage retirement step over the
-// stopped daemon's own stores and aborts at the exact boundary: before the
-// move, after the move, and part-way through deleting the moved inventory.
+// completes. `riffdbd` has no maintenance failpoint hook, so the receipt is
+// written as the driver writes it, one phase per durable write, and the
+// crash is either the stopped daemon at a receipt boundary or a child
+// process that runs the production storage retirement step over the stopped
+// daemon's own stores and aborts at the exact boundary. The points: before
+// the move, after the move, between the `ArtifactPublished` and `Validating`
+// receipt writes, after the database artifact delete (the manifest still
+// present), and after the manifest delete.
 // req: REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_pre_migration_retirement_resumes_after_a_crash() {
+    use riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1 as Phase;
     if let Ok(database) = std::env::var(RETIRE_CRASH_DATABASE) {
         retire_crash_child(&database);
     }
-    for (label, action, failpoint) in [
-        ("retire-crash-before-move", "publish", "before-publication"),
-        ("retire-crash-after-move", "publish", "after-publication"),
-        ("retire-crash-mid-delete", "delete", "after-manifest-delete"),
+    for (label, last_phase, crash) in [
+        (
+            "retire-crash-before-move",
+            Phase::Offline,
+            Some(("publish", "before-publication")),
+        ),
+        (
+            "retire-crash-after-move",
+            Phase::Offline,
+            Some(("publish", "after-publication")),
+        ),
+        (
+            "retire-crash-between-receipt-writes",
+            Phase::ArtifactPublished,
+            None,
+        ),
+        (
+            "retire-crash-after-database-delete",
+            Phase::Validating,
+            Some(("delete", "after-database-delete")),
+        ),
+        (
+            "retire-crash-after-manifest-delete",
+            Phase::Validating,
+            Some(("delete", "after-manifest-delete")),
+        ),
     ] {
         let fixture = ClusterFixture::new(label);
         let (mut primary, client, admin_meta, name) =
@@ -2094,9 +2121,14 @@ async fn an_interrupted_pre_migration_retirement_resumes_after_a_crash() {
         fixture.stop(&mut primary);
         let published = fixture.backups("primary").join(name.as_str());
 
-        // The retirement's durable receipt, offline (or validating, after
-        // its move) as the driver leaves it, bound to the migration.
+        // The retirement's durable receipt, bound to the migration, written
+        // one phase at a time as the driver writes it, up to `last_phase`.
         let operation = generate_offline_maintenance_operation_id().expect("operation id");
+        let stage = fixture
+            .backups("primary")
+            .join(".maintenance")
+            .join("retired")
+            .join(operation.to_string());
         let (mut storage, _) =
             RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
                 .expect("open the stopped daemon's maintenance stores");
@@ -2123,71 +2155,72 @@ async fn an_interrupted_pre_migration_retirement_resumes_after_a_crash() {
         storage
             .create_or_read_retire_receipt(&retirement)
             .expect("persist the retirement");
-        let advance =
-            |retirement: &mut riffdb_storage_api::OfflineMaintenanceReceiptV2,
-             phase: riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1| {
-                retirement
-                    .advance(
-                        riffdb_storage_api::OfflineMaintenanceReceiptTransitionV1::phase(phase),
-                    )
-                    .expect("advance the retirement");
-            };
-        advance(
-            &mut retirement,
-            riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::Draining,
-        );
-        advance(
-            &mut retirement,
-            riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::Offline,
-        );
-        storage
-            .replace_retire_receipt(&retirement)
-            .expect("persist the offline retirement");
-        if action == "delete" {
-            storage
-                .publish_backup_retirement(operation)
-                .expect("move the backup");
-            advance(
-                &mut retirement,
-                riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::ArtifactPublished,
-            );
-            advance(
-                &mut retirement,
-                riffdb_storage_api::OfflineMaintenanceReceiptPhaseV1::Validating,
-            );
+        for phase in [
+            Phase::Draining,
+            Phase::Offline,
+            Phase::ArtifactPublished,
+            Phase::Validating,
+        ] {
+            if phase == Phase::ArtifactPublished {
+                if last_phase == Phase::Offline {
+                    break;
+                }
+                storage
+                    .publish_backup_retirement(operation)
+                    .expect("move the backup");
+            }
+            retirement
+                .advance(riffdb_storage_api::OfflineMaintenanceReceiptTransitionV1::phase(phase))
+                .expect("advance the retirement");
             storage
                 .replace_retire_receipt(&retirement)
-                .expect("persist the validating retirement");
+                .expect("persist the retirement phase");
+            if phase == last_phase {
+                break;
+            }
         }
         drop(storage);
 
-        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .arg("--exact")
-            .arg("an_interrupted_pre_migration_retirement_resumes_after_a_crash")
-            .arg("--nocapture")
-            .env(RETIRE_CRASH_DATABASE, fixture.database("primary"))
-            .env(RETIRE_CRASH_BACKUPS, fixture.backups("primary"))
-            .env(
-                RETIRE_CRASH_OPERATION,
-                operation
-                    .into_bytes()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
-            )
-            .env(RETIRE_CRASH_ACTION, action)
-            .env(RETIRE_CRASH_FAILPOINT, failpoint)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("run the crashing retirement child");
-        use std::os::unix::process::ExitStatusExt as _;
-        assert_eq!(
-            status.signal(),
-            Some(6),
-            "{label}: the retirement child did not abort at {failpoint}"
-        );
+        if let Some((action, failpoint)) = crash {
+            let status =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .arg("--exact")
+                    .arg("an_interrupted_pre_migration_retirement_resumes_after_a_crash")
+                    .arg("--nocapture")
+                    .env(RETIRE_CRASH_DATABASE, fixture.database("primary"))
+                    .env(RETIRE_CRASH_BACKUPS, fixture.backups("primary"))
+                    .env(
+                        RETIRE_CRASH_OPERATION,
+                        operation
+                            .into_bytes()
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>(),
+                    )
+                    .env(RETIRE_CRASH_ACTION, action)
+                    .env(RETIRE_CRASH_FAILPOINT, failpoint)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .expect("run the crashing retirement child");
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(
+                status.signal(),
+                Some(6),
+                "{label}: the retirement child did not abort at {failpoint}"
+            );
+        }
+        if failpoint_of(crash) == Some("after-database-delete") {
+            assert!(
+                !stage.join("database.redb").exists(),
+                "{label}: the crash left the database artifact"
+            );
+            assert!(
+                stage.join("manifest.riffdb").is_file(),
+                "{label}: the crash removed the manifest before the payload"
+            );
+        }
 
         // The restarted daemon resumes the retirement through its receipt.
         let mut restarted = fixture.start("primary", None);
@@ -2201,11 +2234,19 @@ async fn an_interrupted_pre_migration_retirement_resumes_after_a_crash() {
             !published.exists(),
             "{label}: the resumed retirement left the backup published"
         );
+        assert!(
+            !stage.exists(),
+            "{label}: the resumed retirement left its retired stage"
+        );
         drop(client);
         fixture.stop(&mut restarted);
         let mut again = fixture.start("primary", None);
         fixture.stop(&mut again);
     }
+}
+
+fn failpoint_of(crash: Option<(&'static str, &'static str)>) -> Option<&'static str> {
+    crash.map(|(_, failpoint)| failpoint)
 }
 
 /// The crashing child of
@@ -2217,6 +2258,7 @@ fn retire_crash_child(database: &str) -> ! {
     let failpoint = match variable(RETIRE_CRASH_FAILPOINT).as_str() {
         "before-publication" => F::BeforeRetirementPublication,
         "after-publication" => F::AfterRetirementPublication,
+        "after-database-delete" => F::AfterRetirementDatabaseDelete,
         "after-manifest-delete" => F::AfterRetirementManifestDelete,
         _ => panic!("unknown retirement failpoint"),
     };

@@ -2314,9 +2314,13 @@ fn a_succeeded_migrations_backup_never_gains_a_second_origin() {
         .record_source_database_id(database_id())
         .expect("source identity");
     advance_offline(&mut create);
-    assert!(
-        storage.create_or_read_receipt(&create).is_err(),
-        "a create of a published pre-migration backup's name was persisted"
+    assert_eq!(
+        storage
+            .create_or_read_receipt(&create)
+            .expect_err("a create of a published pre-migration backup's name was persisted")
+            .kind(),
+        StorageErrorKind::Unavailable,
+        "the name's published backup holds it, as any occupied name does"
     );
     assert!(
         storage
