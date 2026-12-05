@@ -2934,6 +2934,17 @@ async fn seed_board_tickets(
     project: [u8; 16],
     indexes: std::ops::Range<u16>,
 ) -> CommitSequence {
+    seed_titled_board_tickets(harness, org, project, indexes, seeded_title).await
+}
+
+/// [`seed_board_tickets`] with each ticket's title given by `title`.
+async fn seed_titled_board_tickets(
+    harness: &ServiceHarness,
+    org: [u8; 16],
+    project: [u8; 16],
+    indexes: std::ops::Range<u16>,
+    title: fn(u16) -> String,
+) -> CommitSequence {
     // A few commands in flight at once, within the harness workload capacity,
     // so group commit batches a large seed's durability waits.
     const IN_FLIGHT: u16 = 8;
@@ -2951,7 +2962,7 @@ async fn seed_board_tickets(
                 uuid(0x52),
                 uuid(0x53),
                 "Open",
-                &seeded_title(index),
+                &title(index),
             );
             let (context, cancellation) = harness.numbered_context(index);
             let service = harness.service.clone();
@@ -3941,6 +3952,92 @@ fn a_refresh_across_a_frontier_change_keeps_other_principals_cursors() {
                 .and_then(|error| error.application_code_hint()),
             Some(ApplicationErrorCode::CursorInvalid)
         );
+        harness.stop_coordinator();
+    });
+}
+
+/// A page that would need a cursor over a pinned view larger than the whole
+/// live-cursor budget fails with the deterministic `ResourceLimit` execution
+/// failure, never unavailable storage, while the view's rows stay well within
+/// the scan budget; a page that fits needs no cursor and still answers.
+// req: QRY-002
+#[test]
+fn a_page_over_a_view_larger_than_the_cursor_budget_answers_resource_limit() {
+    run_async_threads(4, async move {
+        // About 16.5 KiB per row: 4,200 rows pin a little over 64 MiB, far
+        // below the 100,000-row scan budget.
+        const TITLE_BYTES: u32 = 16_384;
+        const TICKETS: u16 = 4_200;
+        // Checkpointed in chunks, so no publication copies a large delta.
+        const CHUNK: u16 = 600;
+        let org = uuid(0x46);
+        let project = uuid(0x58);
+        let (mut harness, module_hash) =
+            ServiceHarness::columnar_board_named_query_with_wide_titles(
+                "BoardTitlePages",
+                BOARD_TITLE_PAGES_QUERY,
+                TITLE_BYTES,
+            );
+        fn wide_title(index: u16) -> String {
+            format!("{index:05}-{}", "w".repeat(TITLE_BYTES as usize - 6))
+        }
+        let mut chunk_start = 0;
+        while chunk_start < TICKETS {
+            let chunk_end = (chunk_start + CHUNK).min(TICKETS);
+            let last = seed_titled_board_tickets(
+                &harness,
+                org,
+                project,
+                chunk_start..chunk_end,
+                wide_title,
+            )
+            .await;
+            harness
+                .board_columnar()
+                .wait_until_applied(last, Duration::from_secs(60));
+            harness.board_columnar().checkpoint();
+            chunk_start = chunk_end;
+        }
+        let view = harness.board_columnar().org_view_bytes(org);
+        assert!(
+            view > LIVE_CURSOR_BUDGET_BYTES,
+            "the organization's pinned view exceeds the whole budget: {view}"
+        );
+
+        // One row per page leaves more to read, so the page needs a cursor.
+        let (context, _cancellation) = harness.numbered_context(TICKETS);
+        let failure = harness
+            .service
+            .execute_named_symbolic_query(
+                context,
+                board_page_request("BoardTitlePages", module_hash, org, project, &[]),
+            )
+            .await
+            .expect_err("no cursor can hold the view");
+        assert_eq!(
+            failure.public_error(),
+            Some(&riffdb_errors::PublicError::command_execution_failed(
+                riffdb_types::ExecutionFailureCode::ResourceLimit,
+            )),
+            "an over-budget view answers the deterministic resource limit"
+        );
+
+        // A page whose limit covers every match carries no cursor and answers.
+        let (context, _cancellation) = harness.numbered_context(TICKETS + 1);
+        let single = harness
+            .service
+            .execute_named_symbolic_query(
+                context,
+                board_page_request("BoardTitlePages", module_hash, org, uuid(0x59), &[]),
+            )
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "an empty project's page answers: {:?}",
+                    failure.public_error()
+                )
+            });
+        assert!(single.next_cursor().is_none());
         harness.stop_coordinator();
     });
 }

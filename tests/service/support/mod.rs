@@ -7193,6 +7193,27 @@ impl ServiceHarness {
         (harness, module_hash.expect("named board query module"))
     }
 
+    /// [`Self::columnar_board_named_query`] over a board whose ticket titles
+    /// hold up to `title_bytes` bytes, so few rows make a large pinned view.
+    pub(crate) fn columnar_board_named_query_with_wide_titles(
+        query_name: &str,
+        query_source: &str,
+        title_bytes: u32,
+    ) -> (Self, riffdb_types::QueryModuleHash) {
+        let wide = format!("title: string<{title_bytes}>");
+        let source = board_source_with_columnar_projection()
+            .replace("field title: string<128>", &format!("field {wide}"))
+            .replace("input title: string<128>", &format!("input {wide}"));
+        assert_eq!(
+            source.matches(wide.as_str()).count(),
+            2,
+            "the field and the command input are widened"
+        );
+        let (harness, module_hash) =
+            Self::compose_columnar_board(source, Some((query_name, query_source)), None, None);
+        (harness, module_hash.expect("named board query module"))
+    }
+
     /// Columnar board harness whose `Ticket` rows are readable only to the
     /// principal they are assigned to, with one named query over the board.
     ///
