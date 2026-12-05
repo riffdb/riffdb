@@ -116,6 +116,32 @@ only the bootstrap capability) reverses the rejected alternative below that
 keeps maintenance out of the closed pre-deployment lifecycle; a new public
 error kind or operator remedy reaches every SDK for one lifecycle state.
 
+### Amendment 2: a contract mismatch with no active contract (accepted 2026-12-05; exact text accepted in session at eb105875a)
+
+Amendment 1 refuses maintenance in `DeploymentRequired` with `ContractMismatch`,
+but that error requires the active contract version the caller must refresh
+to: `ContractMismatchDetails.active_contract_version` is a `uint64` that every
+decoder refuses as zero, and the domain detail is a nonzero `ContractVersion`.
+A database with no active contract has no version to name, and inventing one
+would mislead the caller.
+
+1. **Optional version.** `ContractMismatchDetails.active_contract_version`
+   becomes `optional uint64`, and the domain detail an
+   `Option<ContractVersion>`. Absent means the database has no active contract;
+   present keeps today's meaning. A present zero is still refused on decode.
+2. **Use.** Only Amendment 1's refusal sends it absent. Every existing
+   `ContractMismatch` keeps its version.
+3. **Clients.** The Rust, TypeScript and Python SDKs, MCP and the CLI decode
+   the absent version and render "no active contract; deploy one". Pre-1.0
+   this is a wire break for an old decoder that receives the new refusal,
+   named in the release notes.
+4. **Proof.** Amendment 1 decision 4's process test asserts the absent version;
+   wire round-trip tests cover present, absent and refused zero.
+
+Options considered: a sentinel version invents a value; a new error kind or
+operator remedy reaches every SDK as well and leaves `ContractMismatch`
+meaning only a stale caller.
+
 ## Consequences
 
 - Source installation can leave the database generic and empty while producing
