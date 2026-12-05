@@ -221,6 +221,13 @@ already retired is refused before any receipt is written, as the
 non-retryable `validation_failed` (`invalid_value`). The database keeps
 serving; check the name.
 
+A retirement consumes its name only once it has moved the backup into its
+private retirement stage. A retirement that failed closed before that, for
+example while draining, leaves the backup published: `backup restore` of the
+name still works and `backup retire` of it can be run again with a new
+operation ID. `backup create` of the name stays refused, because the name is
+in use.
+
 A terminal retirement receipt is the only reason startup accepts a succeeded
 create receipt whose published artifact is absent. Missing artifacts without
 that exact receipt pair, symlinks, unknown files, manifest mismatches, and

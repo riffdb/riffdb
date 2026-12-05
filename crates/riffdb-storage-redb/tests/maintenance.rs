@@ -1730,6 +1730,145 @@ fn a_failed_unbound_restore_tolerates_an_invalid_entry_under_its_name() {
     );
 }
 
+// ADR-0050 amendment (backup name refusals and failed retirement), decision
+// 1 and 2: a retirement that failed closed before it moved the backup does not
+// consume the name. The backup stays restorable, a second retirement is
+// admitted and reconciles beside the failed one, and only the retirement that
+// moved the backup consumes the name.
+// req: REC-001
+#[test]
+fn a_retirement_failed_before_its_move_leaves_the_name_restorable_and_retirable() {
+    let root = TestRoot::new("failed-unmoved-retirement");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    let mut failed = accepted_offline_retirement(&mut storage, 0x55, 0x56);
+    failed
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+            OfflineMaintenanceReceiptFailureV1::QuiescenceFailed,
+        ))
+        .expect("fail the retirement before its rename");
+    storage
+        .replace_retire_receipt(&failed)
+        .expect("persist the failed retirement");
+    storage
+        .reconcile()
+        .expect("an unmoved failed retirement reconciles");
+    for (kind, expected) in [
+        (OfflineMaintenanceOperationKind::RestoreBackup, None),
+        (OfflineMaintenanceOperationKind::RetireBackup, None),
+        (
+            OfflineMaintenanceOperationKind::CreateBackup,
+            Some(OfflineBackupNameRefusalV1::AlreadyUsed),
+        ),
+    ] {
+        assert_eq!(
+            storage
+                .backup_name_refusal(kind, &backup_name())
+                .expect("decide the name"),
+            expected,
+            "{kind:?}"
+        );
+    }
+
+    // A second retirement of the same name is admitted and moves the backup.
+    let (originating_create, manifest) = storage
+        .prepare_backup_retirement(&backup_name())
+        .expect("the name is retirable again");
+    let name = backup_name();
+    let mut second = OfflineMaintenanceReceiptV2::accepted_retirement(
+        operation_id(0x57),
+        name.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::RetireBackup,
+            &name,
+            OfflineMaintenanceReplacementConfirmation::NotProvided,
+        ),
+        admission(),
+        OfflineBackupRetirementEvidenceV2::new(originating_create, manifest),
+    )
+    .expect("accepted retirement");
+    assert_eq!(
+        storage
+            .create_or_read_retire_receipt(&second)
+            .expect("persist the second retirement"),
+        OfflineMaintenanceReceiptCreateResultV2::Created
+    );
+    for phase in [
+        OfflineMaintenanceReceiptPhaseV1::Draining,
+        OfflineMaintenanceReceiptPhaseV1::Offline,
+    ] {
+        second
+            .advance(OfflineMaintenanceReceiptTransitionV1::phase(phase))
+            .expect("advance the second retirement");
+    }
+    storage
+        .replace_retire_receipt(&second)
+        .expect("persist the offline retirement");
+    storage
+        .publish_backup_retirement(second.operation_id())
+        .expect("move the backup");
+    storage
+        .reconcile()
+        .expect("one moving retirement beside an unmoved failure reconciles");
+    drop(storage);
+
+    let (reopened, _) = RedbMaintenanceStorage::open(&database, &backup_root)
+        .expect("startup accepts both retire receipts");
+    for kind in [
+        OfflineMaintenanceOperationKind::RestoreBackup,
+        OfflineMaintenanceOperationKind::RetireBackup,
+    ] {
+        assert_eq!(
+            reopened
+                .backup_name_refusal(kind, &backup_name())
+                .expect("decide the name"),
+            Some(OfflineBackupNameRefusalV1::Retired),
+            "{kind:?}"
+        );
+    }
+}
+
+// A retirement that failed closed after it moved the backup consumed the name.
+// req: REC-001
+#[test]
+fn a_retirement_failed_after_its_move_consumes_the_name() {
+    let root = TestRoot::new("failed-moved-retirement");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    let mut failed = accepted_offline_retirement(&mut storage, 0x58, 0x59);
+    storage
+        .publish_backup_retirement(failed.operation_id())
+        .expect("move the backup");
+    failed
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+            OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+        ))
+        .expect("fail the retirement after its rename");
+    storage
+        .replace_retire_receipt(&failed)
+        .expect("persist the failed retirement");
+    storage.reconcile().expect("a moved failure reconciles");
+    for kind in [
+        OfflineMaintenanceOperationKind::RestoreBackup,
+        OfflineMaintenanceOperationKind::RetireBackup,
+    ] {
+        assert_eq!(
+            storage
+                .backup_name_refusal(kind, &backup_name())
+                .expect("decide the name"),
+            Some(OfflineBackupNameRefusalV1::Retired),
+            "{kind:?}"
+        );
+    }
+    assert!(storage.prepare_backup_retirement(&backup_name()).is_err());
+}
+
 #[test]
 fn every_retirement_rename_and_delete_boundary_is_retry_safe() {
     for (ordinal, failpoint) in [

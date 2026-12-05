@@ -1417,10 +1417,7 @@ impl RedbMaintenanceStorage {
     ) -> Result<Option<OfflineBackupNameRefusalV1>, StorageError> {
         self.verify_path_ownership()?;
         let (v1, v2, _, _, _) = self.read_complete_inventory(false)?;
-        let retired = v2
-            .receipts()
-            .iter()
-            .any(|receipt| receipt.backup_name() == backup_name);
+        let retired = self.name_consumed_by_retirement(&v2, backup_name)?;
         let refusal = match kind {
             OfflineMaintenanceOperationKind::CreateBackup => {
                 let created = v1.receipts().iter().any(|receipt| {
@@ -1458,6 +1455,29 @@ impl RedbMaintenanceStorage {
         Ok(refusal)
     }
 
+    /// Whether a retire receipt for `backup_name` consumes the name. Only a
+    /// retirement that moved the backup does (ADR-0050 amendment, backup name
+    /// refusals and failed retirement, decision 1).
+    fn name_consumed_by_retirement(
+        &self,
+        retirements: &OfflineMaintenanceReceiptInventoryV2,
+        backup_name: &BackupNameV1,
+    ) -> Result<bool, StorageError> {
+        for receipt in retirements.receipts() {
+            if receipt.backup_name() == backup_name
+                && retirement_consumes_name(
+                    &self
+                        .retired_directory
+                        .join(receipt.operation_id().to_string()),
+                    receipt,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn named_backup_entry_exists(&self, backup_name: &BackupNameV1) -> Result<bool, StorageError> {
         match fs::symlink_metadata(self.named_backup_directory(backup_name)) {
             Ok(_) => Ok(true),
@@ -1479,11 +1499,7 @@ impl RedbMaintenanceStorage {
     > {
         self.verify_path_ownership()?;
         let (v1, v2, _, _, _) = self.read_complete_inventory(false)?;
-        if v2
-            .receipts()
-            .iter()
-            .any(|receipt| receipt.backup_name() == backup_name)
-        {
+        if self.name_consumed_by_retirement(&v2, backup_name)? {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         let mut candidates = v1.receipts().iter().filter(|receipt| {
@@ -2062,19 +2078,31 @@ impl RedbMaintenanceStorage {
                 || create.current_phase() != OfflineMaintenanceReceiptPhaseV1::Succeeded
                 || create.backup_name() != retirement.backup_name()
                 || create.manifest_identity() != Some(retirement.retirement().manifest_identity())
-                || retirement_by_create
-                    .insert(create.operation_id(), retirement)
-                    .is_some()
             {
                 return Err(corrupt());
             }
-            reconcile_retired_artifact(
-                &self.named_backup_directory(retirement.backup_name()),
-                &self
-                    .retired_directory
-                    .join(retirement.operation_id().to_string()),
-                retirement,
-            )?;
+            let named_directory = self.named_backup_directory(retirement.backup_name());
+            let retired_stage = self
+                .retired_directory
+                .join(retirement.operation_id().to_string());
+            reconcile_retired_artifact(&named_directory, &retired_stage, retirement)?;
+            // Several retire receipts may bind one create only when all but
+            // at most one are failures that never moved the backup.
+            let consumes = retirement_consumes_name(&retired_stage, retirement)?;
+            match retirement_by_create.entry(create.operation_id()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((retirement, consumes));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (_, prior_consumes) = *entry.get();
+                    if prior_consumes && consumes {
+                        return Err(corrupt());
+                    }
+                    if consumes {
+                        entry.insert((retirement, consumes));
+                    }
+                }
+            }
         }
         for receipt in inventory.receipts() {
             // A restore that failed closed before it resolved any manifest
@@ -2137,7 +2165,11 @@ impl RedbMaintenanceStorage {
                         && create.backup_name() == receipt.backup_name()
                         && create.manifest_identity() == receipt.manifest_identity()
                 })
-                .and_then(|create| retirement_by_create.get(&create.operation_id()).copied())
+                .and_then(|create| {
+                    retirement_by_create
+                        .get(&create.operation_id())
+                        .map(|(retirement, _)| *retirement)
+                })
                 .is_some_and(|retirement| {
                     matches!(
                         retirement.current_phase(),
@@ -2974,13 +3006,24 @@ impl OfflineMaintenanceReceiptPersistencePort for RedbMaintenanceStorage {
                     || create.current_phase() != OfflineMaintenanceReceiptPhaseV1::Succeeded
                     || create.backup_name() != receipt.backup_name()
                     || create.manifest_identity() != Some(receipt.retirement().manifest_identity())
-                    || v2.receipts().iter().any(|prior| {
-                        prior.backup_name() == receipt.backup_name()
-                            || prior.retirement().originating_create_operation_id()
-                                == create.operation_id()
-                    })
                 {
                     return Err(corrupt());
+                }
+                // Only an earlier retirement that moved the backup consumes
+                // its name and create; an unmoved failure may be retried.
+                for prior in v2.receipts() {
+                    if (prior.backup_name() == receipt.backup_name()
+                        || prior.retirement().originating_create_operation_id()
+                            == create.operation_id())
+                        && retirement_consumes_name(
+                            &self
+                                .retired_directory
+                                .join(prior.operation_id().to_string()),
+                            prior,
+                        )?
+                    {
+                        return Err(corrupt());
+                    }
                 }
                 let (_, identity) =
                     validate_immutable_backup(&self.named_backup_directory(receipt.backup_name()))?;
@@ -3677,6 +3720,31 @@ fn validate_stage_inventory(stage_directory: &Path) -> Result<(), StorageError> 
         return Err(corrupt());
     }
     Ok(())
+}
+
+/// Whether one retire receipt consumed its backup name. A retirement moves
+/// the backup only by renaming it into its own reserved stage, and records
+/// `ArtifactPublished` before any deletion. A retirement that failed closed
+/// without recording `ArtifactPublished` and whose own stage does not exist
+/// therefore never moved the backup and consumes nothing; every other retire
+/// receipt consumes the name. Only the receipt's own evidence decides, so a
+/// later retirement that moved the backup does not change this answer.
+fn retirement_consumes_name(
+    retired_stage: &Path,
+    receipt: &OfflineMaintenanceReceiptV2,
+) -> Result<bool, StorageError> {
+    if receipt.current_phase() != OfflineMaintenanceReceiptPhaseV1::FailedClosed
+        || receipt.transitions().iter().any(|transition| {
+            transition.receipt_phase() == OfflineMaintenanceReceiptPhaseV1::ArtifactPublished
+        })
+    {
+        return Ok(true);
+    }
+    match fs::symlink_metadata(retired_stage) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_unavailable(error)),
+        Ok(_) => Ok(true),
+    }
 }
 
 fn reconcile_retired_artifact(

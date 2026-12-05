@@ -1023,6 +1023,12 @@ are not part of the `v0.2.5` artifacts.
   `backup.restore.terminal.jsonl` changes to its failed form and
   `backup.operation.failed_closed.jsonl` is added (ADR-0404 Amendment 3). See
   `docs/backup-restore.md`.
+- **A retirement that failed before moving the backup no longer consumes its
+  name.** A `backup retire` that failed closed before renaming the backup (for
+  example while draining) left the backup published but refused every later
+  restore and retire of that name. The name now stays restorable and
+  retirable until a retirement actually moves the backup (ADR-0050 amendment,
+  backup name refusals and failed retirement). See `docs/backup-restore.md`.
 
 ## Product Binaries
 

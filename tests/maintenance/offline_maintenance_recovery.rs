@@ -928,6 +928,141 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
     Ok(())
 }
 
+// ADR-0050 amendment (backup name refusals and failed retirement): a
+// retirement that failed closed before it moved the backup does not consume
+// the name. After a restart the backup is still restorable by name and can be
+// retired again; only the retirement that moved it consumes the name.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retirement_failed_before_its_move_leaves_the_backup_restorable_and_retirable()
+-> TestResult<()> {
+    use riffdb_storage_api::{
+        OfflineBackupRetirementEvidenceV2, OfflineMaintenanceAdmissionV1,
+        OfflineMaintenanceReceiptFailureV1, OfflineMaintenanceReceiptPersistencePort as _,
+        OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptTransitionV1,
+        OfflineMaintenanceReceiptV2,
+    };
+    use riffdb_types::{
+        ActorId, ActorKind, CapabilityId, OfflineMaintenanceOperationKind,
+        offline_maintenance_input_hash,
+    };
+
+    let temporary = TemporaryDirectory::new()?;
+    let ReadyFixture {
+        mut process,
+        mut client,
+        authenticated,
+    } = ready_fixture(&temporary).await?;
+    let name = BackupNameV1::new("retire-failed-unmoved")?;
+    let create =
+        CreateOfflineBackup::new(generate_offline_maintenance_operation_id()?, name.clone());
+    let _ = bounded_rpc(
+        "CreateOfflineBackup before a failed retirement",
+        client.create_offline_backup_with_retry(&create, one_attempt(), &authenticated),
+    )
+    .await?;
+    poll_terminal_operation(&mut client, create.operation_id(), &authenticated).await?;
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    // A retirement that failed closed while draining, before any rename: the
+    // durable state F-139 names "backup still in named location".
+    let database = temporary.path().join("riffdb.redb");
+    let backups = temporary.path().join("backups");
+    {
+        let (mut storage, _) =
+            riffdb_storage_redb::RedbMaintenanceStorage::open(&database, &backups)?;
+        let (originating_create, manifest) = storage.prepare_backup_retirement(&name)?;
+        let mut failed = OfflineMaintenanceReceiptV2::accepted_retirement(
+            generate_offline_maintenance_operation_id()?,
+            name.clone(),
+            offline_maintenance_input_hash(
+                OfflineMaintenanceOperationKind::RetireBackup,
+                &name,
+                OfflineMaintenanceReplacementConfirmation::NotProvided,
+            ),
+            OfflineMaintenanceAdmissionV1::new(
+                ActorId::new("operator")?,
+                ActorKind::Human,
+                CapabilityId::from_unix_milliseconds_and_random(3, [0x33; 10])?,
+                None,
+            ),
+            OfflineBackupRetirementEvidenceV2::new(originating_create, manifest),
+        )?;
+        storage.create_or_read_retire_receipt(&failed)?;
+        failed.advance(OfflineMaintenanceReceiptTransitionV1::phase(
+            OfflineMaintenanceReceiptPhaseV1::Draining,
+        ))?;
+        failed.advance(OfflineMaintenanceReceiptTransitionV1::failed(
+            OfflineMaintenanceReceiptFailureV1::QuiescenceFailed,
+        ))?;
+        storage.replace_retire_receipt(&failed)?;
+    }
+
+    let mut process = ServerProcess::spawn(
+        &database,
+        &backups,
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    let address = process.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
+    let mut client = connect_eventually(address).await?;
+
+    // The backup is still restorable by its name.
+    let restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        name.clone(),
+        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+    );
+    let _ = bounded_rpc(
+        "RestoreOfflineBackup after a failed unmoved retirement",
+        client.restore_offline_backup_with_retry(&restore, one_attempt(), &authenticated),
+    )
+    .await?;
+    drop(client);
+    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
+    let mut client = connect_eventually(address).await?;
+    let restored = poll_until_terminal(&mut client, restore.operation_id(), &authenticated).await?;
+    if restored.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+        return Err(test_failure(format!(
+            "the backup of a failed unmoved retirement did not restore: {restored:?}"
+        )));
+    }
+
+    // A second retirement is admitted and moves the backup.
+    let retire =
+        RetireOfflineBackup::new(generate_offline_maintenance_operation_id()?, name.clone());
+    let _ = bounded_rpc(
+        "RetireOfflineBackup after a failed unmoved retirement",
+        client.retire_offline_backup_with_retry(&retire, one_attempt(), &authenticated),
+    )
+    .await?;
+    drop(client);
+    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
+    let mut client = connect_eventually(address).await?;
+    let retired = poll_until_terminal(&mut client, retire.operation_id(), &authenticated).await?;
+    if retired.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+        return Err(test_failure(format!(
+            "the second retirement failed: {retired:?}"
+        )));
+    }
+
+    // Only now is the name consumed.
+    refuse_restore_without_receipt(&mut client, &authenticated, name).await?;
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    let mut restarted = ServerProcess::spawn(
+        &database,
+        &backups,
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    restarted.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
+    restarted.shutdown_cleanly()?;
+    Ok(())
+}
+
 /// Starts a restore of `backup_name` and asserts the non-retryable validation
 /// refusal, with no operation receipt written for its operation ID.
 async fn refuse_restore_without_receipt(
