@@ -264,6 +264,30 @@ reaches the visible answer the proof compares.
    whose visible reads plus hidden children exceed the read-state bound answers as it does with
    small hidden children. Item 6 otherwise stands.
 
+### Amendment 4: a hidden child the principal may not delete (proposed)
+
+Amendment 2 item 3 deletes a hidden cascade predecessor with its parent, but a principal whose
+policy hides a child may also be denied Delete on it. WP-1022 reproduced it: a visible parent with
+one such child answers `AuthorizationDenied` where a childless parent is deleted, disclosing that a
+hidden child exists.
+
+1. **Rule.** A hidden predecessor's Delete is decided in the read view with its Read (Amendment 1
+   item 1). A hidden predecessor whose Delete denies it cuts off its binding as item 4 does: the
+   delete answers that binding's declared cascade refusal, writes nothing, and never answers
+   `AuthorizationDenied`. The refusal is decision 7's accepted occupancy inference and discloses
+   nothing beyond it: not which children, their fields, their count, or why the cascade refused.
+2. **Visible predecessors unchanged.** A predecessor the principal may Read but not Delete is not
+   hidden, so decision 2's `AuthorizationDenied` still answers it.
+3. **Every cascade has a declared refusal.** The compiler requires a `cascade` outcome on every
+   `delete` binding of an entity whose delete policy is `cascade`, and allows such a binding only
+   in a collection delete, so no cascade lacks one.
+4. **Recheck unchanged.** Decision 4 re-proves each predecessor's Read and Delete decisions in the
+   write transaction; a changed decision rolls back and reevaluates.
+5. **Proof.** At the commit crate's public boundary under group durability, RED before WP-1022
+   lands this amendment: `a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal`
+   gives a parent whose only child is hidden and not deletable the cascade refusal, never
+   `AuthorizationDenied`, and a parent whose child is hidden and deletable is deleted.
+
 ## Options considered
 
 1. **Refuse the whole command on any hidden row:** no masking and no retry, but `AuthorizationDenied`
