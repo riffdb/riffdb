@@ -7,6 +7,8 @@
 - **Requires:** ADR-0007, ADR-0038, ADR-0055, ADR-0080, ADR-0111, and ADR-0114
 - **Amends:** ADR-0111 Amendment 1
 - **Defines or blocks:** WP-572, WP-573, WP-578, and WP-579
+- **Protected-page observed position amendment:** Proposed 2026-12-05;
+  direction chosen by the maintainer in session, exact text not yet accepted
 
 ## Context
 
@@ -144,6 +146,36 @@ result carrying only an opaque resumable cursor; it does not reveal how many
 events were hidden. Wakeup notifications are emitted only when at least one
 currently authorized item is known within the same bounded check, or remain a
 non-authoritative hint requiring `next` to revalidate.
+
+### Proposed amendment: a protected page reports the last released position
+
+The decision above says the client never receives a hidden event ID,
+sequence, or gap. Protected replay did not keep that promise. Its page
+reported, as `EventPage.observed_upper`, the upper fence of the candidate scan.
+When the last examined event was hidden, that fence was the hidden event's
+own ID, so the page revealed that the hidden event exists and where it sits.
+
+1. **Last released position.** On a page of a protected event stream,
+   `observed_upper` is the ID of the last event the page releases to this
+   caller. When the page releases none, it is the position the request
+   resumed from, as last reported to this caller. That is the request's
+   `after` event, or the `observed_upper` of the page whose cursor it presents.
+   It is absent when the request started before the first retained event.
+   It never names, and never moves because of, an event this caller cannot
+   see.
+2. **Scan progress lives only in the cursor.** Progress past hidden events is
+   carried only by the opaque cursor. A cursor is a 16-byte handle drawn from
+   server entropy, and its state stays on the server, so its bytes encode no
+   position. A caller that resumes from `observed_upper` rather than from the
+   cursor re-examines the hidden events past it. That costs bounded scan work
+   and reveals nothing.
+3. **Unprotected streams.** A stream with no policy anchor hides nothing, and
+   its pages keep the scan's upper fence.
+4. **Proof.** A daemon boundary test replays a partition whose last event is
+   hidden from the caller. The page's `observed_upper` equals the last visible
+   event's ID, and equals the `observed_upper` of the same replay before the
+   hidden event was written. Following `next_cursor` makes progress: it
+   releases no event twice and reaches the end of the stream.
 
 ### Revocation and live consumers
 
