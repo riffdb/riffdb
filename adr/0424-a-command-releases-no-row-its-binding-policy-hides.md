@@ -292,6 +292,34 @@ hidden child exists.
    gives a parent whose only child is hidden and not deletable the cascade refusal, never
    `AuthorizationDenied`, and a parent whose child is hidden and deletable is deleted.
 
+### Amendment 5: hidden cascade children are charged outside the read state (proposed)
+
+Amendment 2 item 1 charges a held hidden predecessor as an absent observation, and every cascade
+delete range entry is charged too. Both are a fixed charge per hidden child against the 16 MiB
+read-state bound. A caller who can delete pads its visible reads to just under the bound: no hidden
+child answers the delete's outcome and one answers `ResourceLimit`, nothing is written either way,
+and stepping the padding down reads the exact hidden count without deleting anything.
+
+1. **Rule.** Cascade discovery, meaning a delete binding's cascade range entries, and each held
+   hidden predecessor (its absent charge and its retained version) are charged outside the
+   read-state bound. No visible answer depends on a hidden child's presence, size or count through
+   that bound. Visible predecessors stay charged as today.
+2. **What bounds the uncharged part.** The compiler's cascade proof: at most the declared maximum
+   plus one entry per relationship and root, at most 256 cascade instances per command
+   (root maximum times one plus the sum of maxima), and the 16 MiB collection graph bound on
+   declared value bytes. Held prior images stay under Amendment 2 item 3's staged write bound.
+3. **What remains inferable.** The cascade refusal over a declared maximum counts every child.
+   A caller who can create and delete visible children can therefore learn a hidden count up to
+   the maximum. That refusal is decision 7's accepted occupancy inference, so decision 7's "count
+   of hidden rows" clause holds only for counts beyond a cascade's declared maximum. The handbook
+   and release notes drop "never their count".
+4. **Recheck unchanged.** Decision 4 and Amendment 2 item 5 still re-prove each predecessor
+   decision and retained version in the write transaction.
+5. **Proof.** At the commit crate's public boundary under group durability, RED before WP-1022
+   lands this amendment: `hidden_cascade_children_never_tip_the_read_state_bound` pads a visible
+   delete's reads to the largest size that still deletes with no hidden child, and the same
+   delete with 1 and with 12 hidden children at that margin gives the same answer.
+
 ## Options considered
 
 1. **Refuse the whole command on any hidden row:** no masking and no retry, but `AuthorizationDenied`
