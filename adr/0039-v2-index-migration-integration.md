@@ -824,11 +824,14 @@ A command with six padded events and no hidden row reproduces it at pad
    - Above 14,606 journal mutations, a command under 4 MiB may still answer
      `ResourceLimit`. Item 3's frame admission is the guarantee; the cap is
      the documented typical bound.
-   - The 256-command and 16 MiB per-transaction aggregate ceilings remain, but
-     on journaled profiles the frame admission makes the 16 MiB aggregate
-     unreachable.
+   - The 256-command and 16 MiB per-transaction ceilings remain; on journaled
+     profiles, frame admission makes the 16 MiB aggregate unreachable.
 2. **A frame bound by construction.** `CommandWriteSetChargeV1` gains the
-   command's journal-mutation count bound and its frame bound.
+   command's journal-mutation count bound and its frame bound. The count
+   bound is the command's command-prefix item count (one per independent
+   entity row, chain head, index entry, index epoch, vector row and
+   pending-admission delete) plus one segment row; the epoch base counts its
+   own rows.
    - The frame bound is the command's encoded upper bound plus, at their
      declared maxima, its capsule framing, its manifest entries, and its
      service-audit records (started and terminal, up to 64 KiB each).
@@ -839,15 +842,16 @@ A command with six padded events and no hidden row reproduces it at pad
      frame bytes or mutations than were reserved is an under-reservation
      integrity failure.
 3. **Frame admission before the sequence.** At redb `reserve_capacity`, the
-   engine adds this command's frame bound to a per-epoch frame ledger. The
-   ledger holds the epoch base plus the reserved frame bounds of every command
-   already reserved in the epoch, whether staged or detached.
+   engine adds this command's frame bound and count bound to a per-epoch frame
+   ledger: the epoch base plus the reserved bounds of every command already
+   reserved in the epoch, whether staged or detached.
    - It applies the profile's maximum logical frame bytes and
      `admit_native_layout` to the ledger, as saga puts already do through
      `fits_saga_put`.
    - When the command's frame bound plus the epoch base fails an empty frame,
      the engine returns `CandidateCapacityResult::ExceedsEmptyFrame`. Only the
-     redb backend can construct it, and it answers `ResourceLimit` under Amendment 1 item 2 with nothing written.
+     redb backend can construct it. It answers `ResourceLimit` under
+     Amendment 1 item 2, with nothing written.
    - Otherwise a ledger that does not fit returns `BatchFull`, and the
      candidate is abandoned before its sequence. `BatchFull` is returned only
      when the epoch already holds a reserved command. On an empty epoch, a
@@ -862,19 +866,17 @@ A command with six padded events and no hidden row reproduces it at pad
      tighter gate below about 30,675 mutations: a command is refused there
      when `4,194,304 - 252 - 44 × mutations - epoch base` is below its frame
      bound.
-   - Hardened has no journal and does not take frame admission; its
-     16 MiB batch cap and 64-byte floor bound the receipt.
-   - Followers apply receipts directly and do not take frame admission.
-   - Recovery replay re-admits each frame with the same
-     `admit_native_layout`, so it stays consistent.
-   - Saga puts already use `fits_saga_put`.
+   - Hardened has no journal; its 16 MiB batch cap and 64-byte floor bound
+     the receipt. Followers apply receipts directly. Neither takes frame
+     admission. Recovery replay re-admits each frame with the same
+     `admit_native_layout`. Saga puts already use `fits_saga_put`.
 6. **Compile-time agreement.**
    - The compiler refuses, with a source-spanned diagnostic, any command
      whose declared maximum write graph can pass 4 MiB. The graph counts each
      entity post-image twice and each event once, each record at the lesser
      of its declared maxima and 1 MiB. Outbox entries count as references,
      and a cascade's declared deletes are included.
-   - This applies to every command, not only collections.
+     This applies to every command, not only collections.
    - `MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1` becomes 8 MiB: `BLK-058`'s
      4 MiB input plus the 4 MiB write graph. It stays one constant, enforced
      at compilation and at bundle decode and validation, with no V1 decode
@@ -889,9 +891,12 @@ A command with six padded events and no hidden row reproduces it at pad
 ### SPEC text
 
 - §9.6: "alone exceeded the accepted 16 MiB aggregate cap" becomes "alone
-  exceeded the accepted 16 MiB aggregate cap, or one command's own write set
-  exceeded the 4 MiB per-command cap or could not fit an empty journal frame
-  (ADR-0039 Amendment 2)".
+  exceeded the accepted 4 MiB per-command cap". After Amendment 1's
+  parenthetical, add: "(ADR-0039 Amendment 2: a command whose own semantic or
+  encoded write set exceeds 4 MiB, or whose frame bound cannot fit an empty
+  journal frame (`ExceedsEmptyFrame`), answers `ResourceLimit` with the same
+  guarantees; `BatchFull` arises only in a non-empty epoch and is retried by
+  the coordinator.)"
 - §10.1: "256 commands and 16 MiB aggregate staged write set per write
   transaction;" becomes "256 commands and 16 MiB aggregate staged write set
   per write transaction, 4 MiB per command, and one admitted journal frame
@@ -908,20 +913,15 @@ A command with six padded events and no hidden row reproduces it at pad
 
 ### What else changes
 
-- **Handbook:**
-  - `docs/contracts/BOUNDED-COMMANDS.md`: the graph bound, the cascade
-    predecessor graph, the staged-write cap, the aggregate-bytes coefficient,
-    the large envelope list, and that post-images count twice;
-  - `docs/reference/ERRORS.md`: `ResourceLimit` for a command over 4 MiB or
-    one that cannot fit an empty frame;
-  - `docs/getting-started/COMMAND-BATCHES.md`: frame admission beside the
-    group ceilings;
-  - the release notes.
-- **Code:**
-  - `MAX_COMMAND_WRITE_BYTES` in the storage-api bounds;
-  - the ADR-0424 write-margin fixtures recalibrate to the new cap;
-  - test contracts that declare several 1 MB fields in one command shrink to
-    fit.
+- **Handbook:** `docs/contracts/BOUNDED-COMMANDS.md` (the graph bound, the
+  cascade predecessor graph, the staged-write cap, the aggregate-bytes
+  coefficient, the large envelope list, and that post-images count twice);
+  `docs/reference/ERRORS.md` (`ResourceLimit` for a command over 4 MiB or one
+  that cannot fit an empty frame); `docs/getting-started/COMMAND-BATCHES.md`
+  (frame admission beside the group ceilings); the release notes.
+- **Code:** `MAX_COMMAND_WRITE_BYTES` in the storage-api bounds; the ADR-0424
+  write-margin fixtures recalibrate to the new cap; test contracts that declare
+  several 1 MB fields in one command shrink to fit.
 - **Breaking:** a contract that compiled before may now be refused.
   `riffdb application check` runs across the downstream adapter repositories
   before landing, and the PR names which ones break.
@@ -953,8 +953,7 @@ RED first against the current code:
   it answers `OutcomeUnknown`.
 - `a_frame_refusal_replays_its_answer_under_its_key`: an idempotent retry
   after a frame refusal answers the same, with nothing written.
-- `a_compact_store_refuses_a_command_its_frame_cannot_hold`: Compact at the
-  cap.
+- `a_compact_store_refuses_a_command_its_frame_cannot_hold`: Compact at the cap.
 
 These are not public-boundary proofs and are not RED first:
 - `hidden_cascade_children_never_tip_the_write_bound` recalibrates to the new
@@ -965,3 +964,7 @@ These are not public-boundary proofs and are not RED first:
   plus the epoch base at one mutation, on Standard and Compact.
 - A compiler snapshot proves item 6's diagnostic.
 - A `riffdbd` kill-and-restart test proves recovery of a frame near the limit.
+- The existing `BLK-069` 4,096-mutation and `BLK-070` 1,000-entity
+  acceptance tests pass unchanged under the cap; if either fixture must
+  shrink, this amendment amends that requirement's text explicitly before
+  WP-1030 closes.
