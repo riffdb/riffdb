@@ -20,6 +20,7 @@
 - **Accepted:** 2026-07-22
 - **Acceptance reference:** `21a8cfb`
 - **Amendment 1 accepted:** maintainer, in session, 2026-12-05: exact text accepted as it stands at 6ec212f2e.
+- **Amendment 2 accepted:** maintainer, in session, 2026-12-05: exact text accepted as it stands at 4871f6a35.
 - **Requires:** ADR-0004, ADR-0006, ADR-0007, ADR-0011, ADR-0016,
   ADR-0022, ADR-0023, ADR-0030, ADR-0035, and ADR-0038
 - **Amends:** ADR-0004 pre-sequence capacity reservation,
@@ -768,9 +769,9 @@ refusal into a retry loop, nor backpressure into a permanent refusal.
   in `riffdb-commit` keeps proving the retryable mapping for `BatchFull` and
   that neither answer stops or fences the coordinator.
 
-## Amendment 2 — one command writes at most 4 MiB, and its frame is admitted before its sequence (proposed)
+## Amendment 2 — one command writes at most 4 MiB, and its frame is admitted before its sequence (accepted 2026-12-05; exact text accepted in session at 4871f6a35)
 
-- **Status:** Proposed. Implementation waits for acceptance of this exact text.
+- **Status:** Accepted 2026-12-05. Exact text accepted in session at 4871f6a35.
 - **Amends:** Amendment 1 items 1 and 3, and Decision's comparison of "the
   final aggregate with the accepted 16 MiB staged-write cap"; SPEC §9.6 and
   §10.1; `BLK-017`, `BLK-058`, `BLK-069` and `DEL-004`; ADR-0098's epoch list;

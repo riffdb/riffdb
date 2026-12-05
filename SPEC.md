@@ -4269,7 +4269,7 @@ closed result `Fits(EncodedWriteSetUpperBound) |
 ExceedsAcceptedAggregateCap`; only the codec can construct it and only
 `riffdb-commit` consumes it in production. The second variant can arise only
 after every per-record charge and the checked sum succeeded and the final sum
-alone exceeded the accepted 16 MiB aggregate cap. The commit candidate maps only
+alone exceeded the accepted 4 MiB per-command cap. The commit candidate maps only
 that origin-specific case to `CapacityUnavailable` and the existing public
 `StorageUnavailable`: Pending stays byte-identical, no sequence or graph is
 written, readiness remains true, and the coordinator is neither stopped nor
@@ -4277,7 +4277,11 @@ fenced. (ADR-0039 Amendment 1: when the result sizes one command's
 own frozen write plan, which no retry can shrink, the executor instead answers
 the non-retryable `ResourceLimit` with the same guarantees. Group or batch
 capacity, storage capacity refusals and any multi-command producer keep
-`StorageUnavailable`.) Per-record limit failures, checked-sum overflow, malformed or
+`StorageUnavailable`.) (ADR-0039 Amendment 2: a command whose own semantic or
+encoded write set exceeds 4 MiB, or whose frame bound cannot fit an empty
+journal frame (`ExceedsEmptyFrame`), answers `ResourceLimit` with the same
+guarantees; `BatchFull` arises only in a non-empty epoch and is retried by
+the coordinator.) Per-record limit failures, checked-sum overflow, malformed or
 noncanonical bytes, unknown type/hash/version, key/envelope mismatch,
 under-reservation, retained-plan substitution, and every other codec/integrity
 failure remain fatal internal integrity failures. Code MUST exhaustively match
@@ -4583,7 +4587,7 @@ command; 65,535 affected prefix epochs and 65,535 validation positions beneath
 one 65,535-unit correlated index-work ceiling; 1 MiB per canonical
 entity/event/outcome value;
 16 MiB per owned snapshot; 15 MiB per pre-commit intent or commit-record semantic
-payload; 256 commands and 16 MiB aggregate staged write set per write transaction;
+payload; 256 commands and 16 MiB aggregate staged write set per write transaction, 4 MiB per command, and one admitted journal frame per durability epoch;
 500 rows and 4 MiB per generic scan page; independently, 500 complete index rows
 and 4 MiB for each startup migration evidence page and each conservative
 instruction/write batch; 500 records and 16 MiB encoded content
@@ -9992,8 +9996,8 @@ expressiveness shape. Classification does not substitute for execution.
 - `BLK-017`: Compilation MUST derive a finite conservative maximum copy
   coefficient from the closed expression, binding, instruction, mutation, and
   event plan and prove fixed bytes plus the declared aggregate bytes times that
-  coefficient within the unchanged 16 MiB complete canonical input and write-
-  graph ceiling. Unproved flow, arithmetic overflow, or an excessive result
+  coefficient within the 8 MiB complete canonical input and write-graph
+  ceiling and the 4 MiB write graph. Unproved flow, arithmetic overflow, or an excessive result
   MUST fail with a source-spanned diagnostic; callers cannot state the
   coefficient.
 - `BLK-018`: Aggregate collection sizing MUST use least-sufficient successor
@@ -10209,7 +10213,7 @@ expressiveness shape. Classification does not substitute for execution.
   4,194,304 decoded and canonical bytes. Every individual or nested canonical
   value, list, record, entity, event, outcome, and every non-command request
   MUST retain the 1,048,576-byte document ceiling; the complete canonical
-  input-and-write graph MUST retain the independent 16 MiB ceiling. No caller,
+  input-and-write graph MUST fit 8 MiB and its write graph 4 MiB. No caller,
   contract literal, role, deployment setting, or configuration may raise or
   negotiate these limits.
 - `BLK-059`: Compilation MUST conservatively derive the maximum complete
@@ -10274,7 +10278,10 @@ expressiveness shape. Classification does not substitute for execution.
   outcome, or framework-specific runtime behavior.
 - `BLK-069`: Compiler and runtime acceptance MUST prove 256/257 and
   1,024/1,025 element boundaries, 256/257 and 4,096/4,097 complete mutation
-  boundaries, fixed-plus-expanded counting, independent resource refusal,
+  boundaries with a fixture whose declared maxima fit the 4 MiB write graph,
+  and a maximum-key 4,096-mutation shape refused at compilation whose runtime
+  counterpart answers `ResourceLimit`; the count and byte ceilings both apply,
+  fixed-plus-expanded counting, independent resource refusal,
   least-sufficient old/V23 identity, legacy byte equality, cancellation,
   business failure, idempotent replay, crash recovery, and complete-or-absent
   memory/redb visibility.
@@ -10307,7 +10314,7 @@ behavior:
 - `DEL-004`: One cascade policy MUST contain at most 32 relationship entries
   and MAY be used by only one delete template in one bulk command. The compiler
   MUST prove `root_count_maximum * (1 + sum(relationship maxima)) <= 256` and
-  charge the complete possible graph against the existing 16 MiB ceiling;
+  charge the complete possible graph against the 4 MiB write graph;
   callers cannot raise either bound.
 - `DEL-005`: Runtime discovery keys MUST come only from the exact named reverse
   index prefix derived for the current root. Command values, caller-supplied
