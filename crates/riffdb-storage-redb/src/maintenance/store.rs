@@ -4207,7 +4207,7 @@ fn encode_control_join_marker(
     bytes.extend_from_slice(CONTROL_JOIN_MARKER_MAGIC);
     bytes.extend_from_slice(&identity.node_id.get().to_le_bytes());
     bytes.extend_from_slice(identity.cluster_id.as_bytes());
-    let crc = crate::locator_snapshot::crc32c(&bytes);
+    let crc = riffdb_proto::envelope::payload_crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes
 }
@@ -4225,7 +4225,7 @@ fn decode_control_join_marker(
         return Err(corrupt());
     }
     let (body, crc) = bytes.split_at(CONTROL_JOIN_MARKER_BYTES - 4);
-    if crate::locator_snapshot::crc32c(body).to_le_bytes() != crc
+    if riffdb_proto::envelope::payload_crc32c(body).to_le_bytes() != crc
         || !body.starts_with(CONTROL_JOIN_MARKER_MAGIC)
     {
         return Err(corrupt());

@@ -384,15 +384,14 @@ fn lock_primary_target(
     })
 }
 
-/// Retires the replaced primary's journal sidecars, sealed extents and
-/// locator snapshot beside the published follower store, then syncs.
+/// Retires the replaced primary's journal sidecars and sealed extents beside
+/// the published follower store, then syncs.
 fn retire_primary_sidecars(parent: &PinnedDirectory, path: &Path) -> Result<(), StorageError> {
     let mut names = Vec::new();
     for sidecar in [
         crate::journal::journal_path(path),
         crate::journal::checkpoint_journal_path(path),
         crate::journal::spare_journal_path(path),
-        crate::locator_snapshot_path(path),
     ] {
         names.push(sidecar.file_name().ok_or_else(corrupt)?.to_os_string());
     }
