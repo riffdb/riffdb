@@ -38,11 +38,20 @@ impl RedbMaintenanceStorage {
             false,
         )?;
         validate_retired_directory_inventory(&self.retired_directory, &retired)?;
-        let mut retired_creates = BTreeSet::new();
+        // Each retirement binds one origin, a create or a migration. As in
+        // ordinary reconciliation (ADR-0050 backup-name amendment decision
+        // 2), an origin may carry failures that never moved its backup, but
+        // at most one retirement that consumed its name.
+        let mut consumed_origins = BTreeSet::new();
         for retirement in retired.receipts() {
-            // Each retirement binds one origin, a create or a migration.
             self.check_retirement_origin(&receipts, retirement)?;
-            if !retired_creates.insert(retirement.retirement().originating_create_operation_id()) {
+            let retired_stage = self
+                .retired_directory
+                .join(retirement.operation_id().to_string());
+            if retirement_consumes_name(&retired_stage, retirement)?
+                && !consumed_origins
+                    .insert(retirement.retirement().originating_create_operation_id())
+            {
                 return Err(corrupt());
             }
         }

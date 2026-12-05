@@ -1567,6 +1567,186 @@ fn receipted_retirement_explains_absence_and_permanently_consumes_the_name() {
     );
 }
 
+// ADR-0050 backup-name amendment decision 2: one create may carry a failed
+// retirement that never moved its backup plus the retry that did. Startup
+// recovery of an interrupted native restore publication (here, a crash that
+// tore the restore's publication intent while writing it) must accept that
+// pair exactly as ordinary reconciliation does, instead of calling the store
+// corrupt.
+// req: REC-001
+#[test]
+fn an_interrupted_restore_publication_reopens_beside_a_failed_then_retried_retirement() {
+    let root = TestRoot::new("publication-beside-retried-retirement");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    let retired = backup_name();
+    let (_, manifest) = create_completed_named_backup(&mut storage, 0x71);
+    let retirement_input = offline_maintenance_input_hash(
+        OfflineMaintenanceOperationKind::RetireBackup,
+        &retired,
+        OfflineMaintenanceReplacementConfirmation::NotProvided,
+    );
+
+    // A retirement that failed closed while draining, before any move.
+    let (originating_create, _) = storage
+        .prepare_backup_retirement(&retired)
+        .expect("prepare the failed retirement");
+    let mut failed = OfflineMaintenanceReceiptV2::accepted_retirement(
+        operation_id(0x72),
+        retired.clone(),
+        retirement_input,
+        admission(),
+        OfflineBackupRetirementEvidenceV2::new(originating_create, manifest.clone()),
+    )
+    .expect("failed retirement");
+    storage
+        .create_or_read_retire_receipt(&failed)
+        .expect("persist the failed retirement");
+    failed
+        .advance(OfflineMaintenanceReceiptTransitionV1::phase(
+            OfflineMaintenanceReceiptPhaseV1::Draining,
+        ))
+        .expect("draining");
+    failed
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+            OfflineMaintenanceReceiptFailureV1::QuiescenceFailed,
+        ))
+        .expect("failed closed");
+    storage
+        .replace_retire_receipt(&failed)
+        .expect("persist the failure");
+
+    // The retry that moves and deletes the backup.
+    let (originating_create, _) = storage
+        .prepare_backup_retirement(&retired)
+        .expect("a failed unmoved retirement leaves the backup retirable");
+    let mut retry = OfflineMaintenanceReceiptV2::accepted_retirement(
+        operation_id(0x73),
+        retired.clone(),
+        retirement_input,
+        admission(),
+        OfflineBackupRetirementEvidenceV2::new(originating_create, manifest),
+    )
+    .expect("retried retirement");
+    storage
+        .create_or_read_retire_receipt(&retry)
+        .expect("persist the retry");
+    for phase in [
+        OfflineMaintenanceReceiptPhaseV1::Draining,
+        OfflineMaintenanceReceiptPhaseV1::Offline,
+    ] {
+        retry
+            .advance(OfflineMaintenanceReceiptTransitionV1::phase(phase))
+            .expect("advance the retry");
+    }
+    storage
+        .replace_retire_receipt(&retry)
+        .expect("persist the offline retry");
+    storage
+        .publish_backup_retirement(retry.operation_id())
+        .expect("move the backup");
+    for phase in [
+        OfflineMaintenanceReceiptPhaseV1::ArtifactPublished,
+        OfflineMaintenanceReceiptPhaseV1::Validating,
+    ] {
+        retry
+            .advance(OfflineMaintenanceReceiptTransitionV1::phase(phase))
+            .expect("advance the published retry");
+    }
+    storage
+        .replace_retire_receipt(&retry)
+        .expect("persist validation");
+    storage
+        .delete_published_backup_retirement(retry.operation_id())
+        .expect("delete the retired inventory");
+    retry
+        .advance(OfflineMaintenanceReceiptTransitionV1::phase(
+            OfflineMaintenanceReceiptPhaseV1::Succeeded,
+        ))
+        .expect("complete the retry");
+    storage
+        .replace_retire_receipt(&retry)
+        .expect("persist the completion");
+
+    // A second backup, and a restore of it whose publication intent was torn
+    // by a crash while it was being written.
+    let restored = BackupNameV1::new("after-retirement").expect("backup name");
+    let mut create = OfflineMaintenanceReceiptV1::accepted(
+        operation_id(0x74),
+        OfflineMaintenanceOperationKind::CreateBackup,
+        restored.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::CreateBackup,
+            &restored,
+            OfflineMaintenanceReplacementConfirmation::NotProvided,
+        ),
+        OfflineMaintenanceReplacementConfirmation::NotProvided,
+        admission(),
+    )
+    .expect("create receipt");
+    create
+        .record_source_database_id(database_id())
+        .expect("source identity");
+    advance_offline(&mut create);
+    storage
+        .create_or_read_receipt(&create)
+        .expect("persist the create");
+    let (_, restored_manifest) = storage
+        .create_named_backup(create.operation_id(), &restored, &build_metadata())
+        .expect("create the second backup");
+    create
+        .record_manifest_identity(restored_manifest.clone())
+        .expect("manifest identity");
+    for phase in [
+        OfflineMaintenanceReceiptPhaseV1::ArtifactPublished,
+        OfflineMaintenanceReceiptPhaseV1::Validating,
+        OfflineMaintenanceReceiptPhaseV1::Succeeded,
+    ] {
+        create
+            .advance(OfflineMaintenanceReceiptTransitionV1::phase(phase))
+            .expect("advance the create");
+    }
+    storage
+        .replace_receipt(&create)
+        .expect("persist the create completion");
+    let mut restore = OfflineMaintenanceReceiptV1::accepted(
+        operation_id(0x75),
+        OfflineMaintenanceOperationKind::RestoreBackup,
+        restored.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::RestoreBackup,
+            &restored,
+            OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+        ),
+        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+        admission(),
+    )
+    .expect("restore receipt");
+    advance_offline(&mut restore);
+    storage
+        .create_or_read_receipt(&restore)
+        .expect("persist the restore");
+    drop(storage);
+    fs::write(
+        backup_root
+            .join(".maintenance")
+            .join("receipts")
+            .join(format!(
+                ".{}.publication-intent-v1.tmp",
+                restore.operation_id()
+            )),
+        b"torn",
+    )
+    .expect("a torn publication intent");
+
+    let (reopened, _) = RedbMaintenanceStorage::open(&database, &backup_root)
+        .expect("startup recovers the publication beside the failed-then-retried retirement");
+    drop(reopened);
+}
+
 #[test]
 fn missing_published_backup_without_terminal_retirement_fails_closed() {
     let root = TestRoot::new("unreceipted-retirement");

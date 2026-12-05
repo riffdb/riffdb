@@ -1007,6 +1007,11 @@ are not part of the `v0.2.5` artifacts.
   refused before any receipt is written as the non-retryable
   `validation_failed` (`not_found` or `retired`), and the database keeps
   serving.
+- **A retried retirement no longer blocks recovery of an interrupted
+  restore.** When a backup had a retirement that failed before it moved the
+  backup and a later retirement that moved it, a restart that had to recover
+  an interrupted restore publication refused the store as corrupt. It now
+  accepts the pair, as ordinary startup already did.
 - **A succeeded migration's backup can be retired.** The
   `pre-migration-<operation-id>` backup a contract migration keeps had no
   create receipt, so `riffdb backup retire` refused it and nothing could remove
