@@ -45792,3 +45792,56 @@ work_packages:
     interface_safety: No request field, flag, tool argument, option or contract construct can raise a hidden-work ceiling, opt out of per-caller ranks, or learn a hidden row's count, position or key beyond decision 5.
     scale: Hidden work per request is bounded by a fixed ceiling per surface and per-commit rank mapping by MAX_EVENT_INTENTS; nothing scales with hidden population.
   human_review_triggers: *id001
+- id: WP-1029
+  name: Stored outcomes are released only to the committing capability lineage
+  tier: guarantee
+  depends_on: [WP-1026]
+  objective: After exact acceptance of ADR-0429, and after WP-1022 and the rowpolicy-followups
+    branch land, record a rotation's lineage at capability creation (decision 1), scope stored
+    outcomes and reservations to it (decision 2), answer a sibling capability with
+    IdempotencyKeyReuse and KeyHeldByAnotherCapability (decisions 3 and 4), and advance the store
+    writer identity (decision 5).
+  requirements: [RAP-007, DRV-001, CTX-005]
+  required_adrs: [ADR-0429, ADR-0427, ADR-0424, ADR-0026, ADR-0080, ADR-0005, ADR-0314, ADR-0399]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0429-stored-outcomes-belong-to-the-committing-capability-lineage.md
+  - crates/riffdb-auth/**
+  - crates/riffdb-idempotency/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-errors/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-client-python-native/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - proto/riffdb/**
+  - clients/**
+  - fixtures/**
+  - tests/**
+  - docs/**
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - "Decision 1: rotates_capability_id on CreateCapability and every rotate path, online and offline, refused for unequal grants or a second successor, with the successor recorded in the same transaction."
+  - "Decision 2: lineage_id on the stored outcome and reservation records, matched on retry, GetOutcome, RecoverOutcome and replay-only reactions."
+  - "Decisions 3 and 4: IdempotencyKeyReuse with KeyHeldByAnotherCapability for a sibling, whatever the stored input or state, and SDK acknowledgement of a sibling reaction's complete answer."
+  - "Decision 5: the advanced store writer identity, with old stores and backups refused before engine open with RDB-FORMAT-0101 and action create_new_database, named in the release notes."
+  - "Proofs OBL-0429-1 to 5, each RED on main first, declared in ADR-0429's front matter in the package's RED-test commit."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1029
+  - ./scripts/ci-all
+  exit_gate: Through a real riffdbd under production durability, a capability rotated with riffdb
+    capability rotate recovers its predecessor's pending and complete outcomes, and a sibling
+    capability of the same principal presenting the held key gets IdempotencyKeyReuse on every
+    transport and SDK.
+  standing_design_tests:
+    interface_safety: No request field, flag or tool argument can join, widen or set a lineage except a same-principal, equal-grant rotation recorded at creation, or release an outcome outside its lineage.
+    scale: Lineage adds one fixed-size identifier per outcome and reservation record and one successor link per capability; the sibling check is one comparison on the existing lookup.
+  human_review_triggers: *id001

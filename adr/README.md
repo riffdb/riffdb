@@ -461,7 +461,7 @@ record with no front matter.
 | [0426](0426-language-front-ends-refuse-malformed-source-with-located-diagnostics.md) | Language Front Ends Refuse Malformed Source With Located Diagnostics | Accepted | surface |
 | [0427](0427-hidden-rows-change-no-observable-answer.md) | Hidden Rows Change No Observable Answer | Accepted | guarantee |
 | [0428](0428-one-row-authority-feeds-every-public-read-and-a-gate-proves-it.md) | One Row Authority Feeds Every Public Read And A Gate Proves It | Proposed | guarantee |
-| [0429](0429-stored-outcomes-belong-to-the-committing-capability-lineage.md) | Stored Outcomes Belong To The Committing Capability Lineage | Proposed | guarantee |
+| [0429](0429-stored-outcomes-belong-to-the-committing-capability-lineage.md) | Stored Outcomes Belong To The Committing Capability Lineage | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

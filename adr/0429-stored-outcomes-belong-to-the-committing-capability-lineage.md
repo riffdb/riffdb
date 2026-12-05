@@ -1,11 +1,11 @@
 ---
 adr: "0429"
 title: Stored Outcomes Belong To The Committing Capability Lineage
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-05
-accepted: null
-acceptance: null
+accepted: "2026-12-05"
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac'
 # Cites the ADR-0080 causation-token amendment as accepted (rowpolicy-followups); WP-1029 depends
 # on that branch and on WP-1022 landing.
 requires: [ADR-0427, ADR-0424, ADR-0026, ADR-0080, ADR-0005, ADR-0314, ADR-0399]

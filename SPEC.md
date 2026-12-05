@@ -1404,8 +1404,10 @@ P8 support is limited to one direct UUID or bounded-string idempotency input.
 token, live lease, history incarnation, database, partition, principal, and
 target command. A reaction whose lease is no longer live, or whose token has
 expired, MUST run replay-only: the exact prior outcome stored under its
-token-bound key for the same principal and command MAY be returned, subject to
-the ordinary stored-fact checks, and a new command MUST NOT be admitted.
+token-bound key for the same principal, capability lineage, and command MAY be
+returned; a key held by another lineage is a complete idempotency-key-reuse
+answer, subject to the ordinary stored-fact checks, and a new command MUST NOT
+be admitted.
 
 `CTX-006` Reaction provenance MUST persist the causing event and inherited root
 request correlation atomically with the command. Normal event delivery MUST
@@ -9780,8 +9782,11 @@ expressiveness shape. Classification does not substitute for execution.
   record of that request, or an absent record, MUST leave the outcome unknown,
   and recovery MUST NOT admit, reserve, or execute. `RecoverOutcome` MUST
   require the permission to invoke the command, MUST release an answer only when
-  the stored owner, tenant, and partition match the caller, and MUST reveal
-  nothing to a caller who could not execute the command. A recovery call that
+  the stored owner, tenant, partition, and capability lineage (ADR-0429) match
+  the caller, MUST answer a record the key holds for another lineage of the same
+  principal, whatever its input or state, as idempotency-key reuse with
+  `KeyHeldByAnotherCapability`, and MUST reveal nothing to a caller who could
+  not execute the command. A recovery call that
   provably never left the process MAY be issued again on a fresh connection, at
   most three dispatches; a call that was sent MUST NOT be repeated, recovery
   MUST NOT resubmit the command, and the whole recovery MUST be bounded by one
