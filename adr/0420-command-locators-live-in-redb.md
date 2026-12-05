@@ -59,9 +59,13 @@ obligations:
     package: WP-1015
     proof: a_hardened_commit_writes_exactly_the_rows_its_writer_derived
     says: Amendment 4 item 3.
+  - id: OBL-0420-12
+    package: WP-1015
+    proof: a_hardened_reopen_derives_the_rows_past_the_fold_watermark
+    says: Amendment 5 item 5.
 review_triggers:
   - A locator answer, including absence, comes from anything other than the reader's own composite view, or a cache entry answers absence.
-  - A command's locator rows can become durable in a different redb transaction or journal frame from the command, or a frame carries a derived locator put.
+  - A command's locator rows can become durable in a different redb transaction or journal frame from the command, other than a direct commit's fold (Amendment 5), or a frame carries a derived locator put.
   - Startup builds, loads or folds a locator directory before readiness, or a locator-dependent operation waits on construction.
   - Any refusal on the locator path reaches a caller as StorageUnavailable or without its log reason.
   - Standard writes at 32 or 1 clients regress outside the C3D host's spread, or locator memory grows with retained history.
@@ -293,6 +297,46 @@ writer had derived from the same manifest moments before (decision 3).
    provenance row per command tiling the sequence space and no row naming a missing segment,
    and every acknowledged command's retry resolves from its own row after a reopen. No
    durable shape, frame or interface changes.
+
+### Amendment 5: a direct commit defers its derived rows to a batched fold (proposed)
+
+The third C3D gate run, with Amendment 4 in the binary, still lost 39.7% of Hardened throughput
+at 32 clients. The cost is in device writes, not the writer's CPU. On C3D, at 100,000 documents
+and 32 clients, a Hardened run issued 5.4 device writes per document against main's 2.8; the
+disk was at its write-IOPS ceiling (about 7,700 writes/s in both runs), and 7,700 / 5.4 matches
+head's 1,429 documents/s. Locally, measured from redb's own `pwrite` and `fsync` calls, a commit
+wrote 87% more separate extents per document at 32 clients and 58% more at 1 client. Each
+commit dirties, copy-on-write, the tail leaf of every kind region, one leaf per random
+idempotency key, and their branch pages. The idempotency leaves grow more scattered as
+history grows. Writing those pages once per batch amortizes them. Standard already does this
+at its checkpoint, which ADR-0244 decision 1 asks of every profile: "written at
+materialization rather than on the foreground write path".
+
+1. **Direct commit.** A Hardened or direct-lane commit writes its `COMMITS` row and none of
+   its locator or pending-outbox rows. Its writer stages the derived rows in the overlay,
+   exactly as decision 3 stages a Standard segment's rows, so every composite-view read sees
+   them from the commit on. This replaces Amendment 4 item 1 and, for direct commits,
+   decision 2's same-transaction rule.
+2. **Fold.** A background fold writes the staged rows of committed segments, in sequence
+   order, into `COMMAND_LOCATORS` and `OUTBOX_PENDING` in one redb transaction per batch. The
+   same transaction advances a `META` watermark naming the last sequence whose rows it holds.
+   The overlay trigger of decision 3 bounds the unfolded rows. At the ceiling the writer
+   waits for the fold, as a Standard writer waits for its checkpoint. Decision 2's corruption
+   check on a differing prior value is unchanged.
+3. **Recovery.** Opening a store derives the rows of every segment past the watermark from
+   its canonical bytes into the overlay. These are bounded, as decision 3's suffix is, so
+   startup does no history-proportional work. A follower, restore and archive derive as
+   before (Amendment 3 item 2).
+4. **Retention.** A prune step (decision 7) covers only sequences at or below the
+   watermark. A step reaching past it first waits for the fold.
+5. **Proof.** OBL-0420-12 (owner WP-1015, proof
+   `a_hardened_reopen_derives_the_rows_past_the_fold_watermark`): a real Hardened daemon
+   killed after acknowledged commits and before their fold reopens with a watermark below
+   them, and every acknowledged command's retry, provenance read and pending outbox entry
+   resolves. The table then holds exactly one provenance row per command after the next
+   fold. OBL-0420-11 is withdrawn with Amendment 4 item 1. The second review trigger now
+   excepts a direct commit's fold. No durable shape beyond the watermark key, no frame, and
+   no interface changes.
 
 ## Options considered
 
