@@ -24,8 +24,8 @@
 - **Pre-migration backup retirement and archive-name amendment:** Accepted
   2026-12-05; maintainer, in session: exact text accepted as it stands at
   d10a37a43
-- **Archive-name scope correction:** Proposed 2026-12-05; direction chosen
-  by the maintainer in session, exact text not yet accepted
+- **Archive-name scope correction:** Accepted 2026-12-05; maintainer, in
+  session: exact text accepted as it stands at 30ff17af7
 - **Requires:** ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0009,
   ADR-0018, ADR-0019, ADR-0021, ADR-0025, ADR-0026, ADR-0027,
   ADR-0028, ADR-0032, ADR-0034, ADR-0037, ADR-0040, ADR-0041, and
@@ -560,7 +560,7 @@ their authorization and audit. No caller can name a receipt, path, origin or
 archive location; the retirement origin is decided only from durable receipts,
 and the archive only from server configuration.
 
-### Proposed amendment: the archive-name refusal applies to a ready database only
+### Accepted amendment: the archive-name refusal applies to a ready database only
 
 Decision 6 refuses an unconfigured archive name "on a ready database and in
 recovery mode alike". In recovery mode that answer would contradict ADR-0404
