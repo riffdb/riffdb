@@ -41,7 +41,10 @@ fn every_retention_fence_binding_code_is_pinned_and_distinct() {
     for binding in BINDINGS {
         assert_eq!(binding.as_str(), pinned(binding), "{binding:?}");
         assert!(
-            binding.as_str().bytes().all(|byte| byte.is_ascii_alphabetic()),
+            binding
+                .as_str()
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic()),
             "{binding:?} code is not alphabetic"
         );
         assert!(
