@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-04
 accepted: "2026-12-04"
-acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7)'
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651'
 requires: [ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
 amends:
   - ADR-0111 "Writes prove current-row and successor-row authority", by making the transaction-current verifier also prove the authority under which each present protected row was observed, and by answering a row that authority hides with its binding's declared absence outcome (decisions 1 to 4).
@@ -143,6 +143,42 @@ row-policy grant (`row_policy() == None`) reads protected rows unchecked.
    execution-failure, and read-only paths alike, MUST be authorized by its binding's operation
    policy before evaluation and re-proven by the transaction-current verifier before an outcome is
    persisted or released."
+
+### Amendment 1: hidden rows are decided in the read view (accepted 2026-12-05)
+
+Decision 2 masks a hidden row after the snapshot is read, but the storage read charges every present
+observation against the 16 MiB command read-state limit, and reads a `delete` binding's delete
+ranges and cascade predecessors, before decision 1 runs. WP-1022 reproduced both: a hidden ~1 MB
+`read` row beside sixteen visible ones, and a hidden cascade parent whose children sit under the
+compiler's graph bound, each answer `ResourceLimit` where a missing key answers its `else` outcome,
+disclosing existence and size.
+
+1. **Decide in the read view.** Decision 1 runs inside the read view that reads the row: the
+   writer-private transaction, the published lane's committed view, or the read-only lane's one view
+   (decision 5). After reading a present protected binding or root-validation row, the read reads
+   the stored capability and that row's relationship evidence in the same view and takes the
+   decision before it charges the row or reads anything derived from it.
+2. **Charged as absent.** A hidden observation enters the snapshot as absent and is charged exactly
+   the bytes an absent observation of the same target is charged. Its real version dependency is
+   retained for validation (decision 6) outside the charge, so no answer depends on a hidden row's
+   size or existence.
+3. **No dependent reads.** A hidden `delete` binding's delete ranges are answered empty and its
+   cascade predecessors are neither read nor charged, as for a missing key. A hidden binding's read
+   set is therefore its own dependency alone. Beside decision 4's retry this is the only change to
+   read validation, and the review of this amendment is the review AGENTS.md requires for it.
+4. **Storage port and snapshot.** The snapshot port takes a policy decider from `riffdb-commit`
+   that, per protected row, returns the closed evidence request and then visible, hidden or refused;
+   storage evaluates no policy expression and the default refuses. A snapshot carries the hidden
+   positions and their retained dependencies; the runtime sees only absence, and the post-read mask
+   of decision 2 is removed.
+5. **Recheck unchanged.** Decision 4's verifier re-reads each retained dependency and the
+   relationship evidence in the write transaction. A hidden row that became visible is a changed
+   decision: rollback and reevaluation, which then reads its ranges and predecessors.
+6. **Supersedes** decision 2's mask of the materialized snapshot. Decisions 1 to 9 otherwise stand.
+7. **Proof.** At the commit crate's public boundary under group durability, RED before WP-1022
+   lands this amendment: `a_hidden_read_row_answers_absent_whatever_its_size` and
+   `a_hidden_delete_row_answers_absent_whatever_its_cascade_holds` give the missing-key outcome for
+   the hidden row, and the same command over a visible row still answers `ResourceLimit`.
 
 ## Options considered
 
