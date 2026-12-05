@@ -7467,27 +7467,6 @@ pub(crate) fn apply_commits_stub(
     )
 }
 
-/// Writes a COMMITS stub for a segment this process's writer built, with the
-/// locator rows it derived from that segment's manifest when it staged it
-/// (ADR-0420 decision 2). Same-process checkpoint materialization only:
-/// recovery, receipts and every decoded frame derive through
-/// [`apply_commits_stub`], which decodes and checks the canonical segment.
-pub(crate) fn apply_commits_stub_with_rows(
-    transaction: &redb::WriteTransaction,
-    key: &[u8],
-    stub: &[u8],
-    rows: &[crate::command_locators::LocatorRow],
-) -> Result<(), JournalIoError> {
-    apply_byte_mutation_with_canonical(
-        transaction,
-        COMMITS,
-        key,
-        Some(stub),
-        Some(SegmentRowsSource::Derived(rows)),
-        None,
-    )
-}
-
 /// Inserts a command segment the writer of this transaction built, with the
 /// locator rows it derived from that segment's manifest (ADR-0420 decision 2
 /// and Amendment 4): a Hardened or direct-lane commit of the writer's own
@@ -7511,10 +7490,34 @@ pub(crate) fn apply_commits_put_with_rows(
     )
 }
 
+/// Writes a COMMITS stub as [`apply_commits_stub`] does, except that the
+/// segment's `COMMAND_LOCATORS` rows, from its canonical bytes or the rows
+/// this process's writer derived from its manifest when it staged it
+/// (ADR-0420 decision 2), are appended to `sink` for the caller to insert,
+/// sorted, later in the same transaction (same-process checkpoint
+/// materialization).
+pub(crate) fn apply_commits_stub_buffering_rows(
+    transaction: &redb::WriteTransaction,
+    key: &[u8],
+    stub: &[u8],
+    rows: SegmentRowsSource<'_>,
+    sink: &mut Vec<crate::command_locators::LocatorRow>,
+) -> Result<(), JournalIoError> {
+    apply_byte_mutation_deriving(
+        transaction,
+        COMMITS,
+        key,
+        Some(stub),
+        Some(rows),
+        None,
+        RowDerivation::Buffer(sink),
+    )
+}
+
 /// Where a fresh COMMITS row's locator rows come from: its canonical segment
 /// bytes, decoded and checked here, or the rows the writer already derived.
 #[derive(Clone, Copy)]
-enum SegmentRowsSource<'a> {
+pub(crate) enum SegmentRowsSource<'a> {
     Canonical(&'a [u8]),
     Derived(&'a [crate::command_locators::LocatorRow]),
 }
@@ -7543,7 +7546,7 @@ fn apply_byte_mutation_with_canonical(
         value,
         canonical,
         expected_hash,
-        true,
+        RowDerivation::Write,
     )
 }
 
@@ -7568,8 +7571,20 @@ pub(crate) fn apply_mutation_underived(
         mutation.value(),
         None,
         mutation.expected_hash(),
-        false,
+        RowDerivation::Defer,
     )
+}
+
+/// What one COMMITS, OUTBOX or OUTBOX_STATUS mutation does with its ADR-0420
+/// rows.
+enum RowDerivation<'s> {
+    /// Writes them in this transaction.
+    Write,
+    /// Writes them, except that a segment's `COMMAND_LOCATORS` rows are
+    /// appended to the batch's buffer for one sorted insert later in it.
+    Buffer(&'s mut Vec<crate::command_locators::LocatorRow>),
+    /// Writes none: a direct commit defers them (Amendments 5 and 6).
+    Defer,
 }
 
 fn apply_byte_mutation_deriving(
@@ -7579,7 +7594,7 @@ fn apply_byte_mutation_deriving(
     value: Option<&[u8]>,
     canonical: Option<SegmentRowsSource<'_>>,
     expected_hash: Option<[u8; 32]>,
-    derive: bool,
+    mut derivation: RowDerivation<'_>,
 ) -> Result<(), JournalIoError> {
     let name = redb::TableHandle::name(&definition);
     let is_commits = name == redb::TableHandle::name(&COMMITS);
@@ -7634,8 +7649,13 @@ fn apply_byte_mutation_deriving(
             SegmentRowsSource::Derived(rows) => Some(rows),
         };
         if let Some(rows) = rows {
-            crate::command_locators::insert_segment_rows(transaction, rows)
-                .map_err(|_| JournalIoError::Corrupt)?;
+            match &mut derivation {
+                RowDerivation::Buffer(sink) => sink.extend_from_slice(rows),
+                RowDerivation::Write | RowDerivation::Defer => {
+                    crate::command_locators::insert_segment_rows(transaction, rows)
+                        .map_err(|_| JournalIoError::Corrupt)?;
+                }
+            }
             crate::outbox_pending::insert_pending(
                 transaction,
                 &crate::outbox_pending::segment_event_keys(rows),
@@ -7643,7 +7663,7 @@ fn apply_byte_mutation_deriving(
             .map_err(|_| JournalIoError::Corrupt)?;
         }
     }
-    if !derive {
+    if matches!(derivation, RowDerivation::Defer) {
         return Ok(());
     }
     if is_intent && !prior_present && value.is_some() {

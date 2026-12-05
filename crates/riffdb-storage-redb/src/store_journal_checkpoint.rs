@@ -50,6 +50,9 @@ impl SharedRedb {
         let mut encoded_bytes = 0_usize;
         // Segments written with the writer's rows and decoded ones (Amendment 3).
         let mut segment_rows_by_source = [0_usize; 2];
+        // ADR-0420 decision 2: the batch's segment locator rows, inserted in
+        // key order once per batch rather than segment by segment.
+        let mut locator_rows = Vec::new();
         // The batch is one redb transaction: no state between two of its frames
         // is durable or visible. The physical roots, including the terminal
         // receipt the history index resolves, are therefore validated in full
@@ -230,26 +233,28 @@ impl SharedRedb {
                     // built carries the rows it derived from its manifest;
                     // any other is decoded from the frame's canonical bytes.
                     segment_rows_by_source[usize::from(staged_rows.is_none())] += 1;
-                    if let Some(rows) = staged_rows {
-                        crate::journal::apply_commits_stub_with_rows(
-                            &transaction,
-                            mutation.key(),
-                            &stub,
-                            rows,
-                        )
-                    } else {
-                        let canonical = mutation
-                            .value()
-                            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-                        crate::journal::apply_commits_stub(
-                            &transaction,
-                            mutation.key(),
-                            &stub,
-                            canonical,
-                        )
-                    }
+                    let rows = match staged_rows {
+                        Some(rows) => crate::journal::SegmentRowsSource::Derived(rows),
+                        None => crate::journal::SegmentRowsSource::Canonical(
+                            mutation
+                                .value()
+                                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?,
+                        ),
+                    };
+                    crate::journal::apply_commits_stub_buffering_rows(
+                        &transaction,
+                        mutation.key(),
+                        &stub,
+                        rows,
+                        &mut locator_rows,
+                    )
                     .map_err(journal_io_error)?;
                 } else {
+                    // A mutation of the locator table itself (a prune's
+                    // explicit deletes) sees every row staged before it.
+                    if mutation.table() == CompositeTableV1::CommandLocators {
+                        insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
+                    }
                     crate::journal::apply_validated_composite_mutation(&transaction, mutation)
                         .map_err(journal_io_error)?;
                 }
@@ -301,6 +306,7 @@ impl SharedRedb {
             last_administration_sequence = frame.covered_administration_sequence;
             last_hash = frame.frame_hash;
         }
+        insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
         if last_sequence != batch.last_sequence
             || last_administration_sequence != batch.last_administration_sequence
             || last_hash != batch.last_hash
@@ -449,4 +455,19 @@ fn frame_locator(frame: &super::ValidatedCheckpointFrame) -> crate::history_stub
         generation: frame.extent_generation,
         placement: frame.placement,
     }
+}
+
+/// Inserts the buffered locator rows in key order and empties the buffer, so
+/// one batch dirties each touched leaf in one sweep of the table.
+fn insert_sorted_locator_rows(
+    transaction: &redb::WriteTransaction,
+    rows: &mut Vec<crate::command_locators::LocatorRow>,
+) -> Result<(), StorageError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let result = crate::command_locators::insert_segment_rows(transaction, rows);
+    rows.clear();
+    result
 }
