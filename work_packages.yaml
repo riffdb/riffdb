@@ -45956,7 +45956,23 @@ work_packages:
       a_hidden_delete_row_answers_absent_whatever_its_cascade_holds (OBL-0424-9 and 10,
       Amendment 1), RED at c445b5471 where the hidden row answered ResourceLimit, GREEN with the
       decision taken in the read view, and each with a visible-row control that still answers
-      ResourceLimit. crates/riffdb-policy/tests/relationship_lookup_partition.rs proves the
+      ResourceLimit. Amendment 2 in the same file:
+      a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size and
+      hidden_cascade_children_never_change_a_visible_delete_answer (OBL-0424-11 and 12), with
+      an_over_bound_hidden_cascade_answers_its_refusal_and_holds_at_most_the_write_bound and
+      other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refusal for the
+      coordinator's write-bound conditions, all four RED at b3080bb53 (ResourceLimit for the create
+      and the visible delete, InternalDefect for both over-bound deletes) and GREEN with the
+      amendment. crates/riffdb-storage-api snapshot builder test
+      a_held_cascade_predecessor_is_charged_absent_and_a_cut_off_withholds_its_binding covers the
+      held charge, the cut-off and the transaction-current answer.
+      ADR-0039 Amendment 1 (accepted 2026-12-05): a_write_set_over_the_cap_on_its_own_answers_resource_limit
+      in the same file, RED before the mapping change with StorageUnavailable and GREEN with ResourceLimit twice under one
+      key and no sequence assigned; command_execution
+      accepted_aggregate_capacity_refusal_is_redacted_and_keeps_readiness_live keeps group capacity
+      retryable. tests/storage_recovery/journaled_outbox_crash.rs retry case made deterministic (see
+      decisions_taken).
+      crates/riffdb-policy/tests/relationship_lookup_partition.rs proves the
       relationship-probe partition fix the exit gate exposed.
     decisions_taken:
     - (provisional) Coverage refusal (decision 3) sits in from_admission, after the idempotency
@@ -46020,14 +46036,74 @@ work_packages:
       command_observation_recheck test runs under its own capability, so threaded cargo test runs
       never share a count. OBL-0424-2 also reads the commit record. Its outcome is the released
       absence outcome, with no affected entity, no event and no hidden field.
+    - (Amendment 2) A create binding's present row is answered Hidden by the decider for every
+      plan with a create binding, protected or not, with no entry and no policy decision. It
+      enters through the Amendment 1 representation (absent observation, present dependency,
+      charged absent), and the runtime treats a create binding whose retained dependency is
+      present as occupied and takes its duplicate outcome. No fieldless present record is added.
+    - (Amendment 2) A present cascade predecessor of a protected entity is decided by Read in the
+      read view (SnapshotObservationDecider::decide_cascade). With no row-policy context, a grant
+      that does not name the policy, or an over-wide probe, it is hidden. A hidden predecessor is
+      held present for its delete record and charged as a missing key in the snapshot, the
+      transaction-current state and the catalog's lineage-null charge. Its policy-read fields are
+      retained for the recheck only under a row-policy context, since without one the decision
+      cannot change.
+    - (Amendment 2, coordinator ruling 3) The read view cuts off per binding. When the semantic
+      bytes of the predecessors read so far pass the staged write bound, the most recent binding
+      holding a hidden predecessor is cut off, its held prior images are released to their
+      versions, its unread predecessors are answered absent with no dependency and never read,
+      and later bindings continue under the same bound. A visible-only cascade is left to the
+      read-state bound. The runtime answers a cut-off binding's cascade refusal. The compiler's
+      collection graph bound (16 MiB of declared value bytes) keeps this cut-off from triggering
+      for any contract today, so it bounds held memory rather than deciding answers; the two
+      checks below decide them.
+    - (Amendment 2, coordinator ruling 4) No answer depends on a hidden size. When the runtime's
+      evaluated-command bound refuses a write set holding a hidden predecessor, the runtime
+      answers the cascade refusal of the first delete binding, in binding order, whose deleted
+      children include a held predecessor, with no mutation. When the sequence-free write set
+      cannot stage (its encoded upper bound, which charges each entity image twice, passes the
+      staged write bound) and the attempt holds a hidden predecessor, the commit crate rolls the
+      candidate back and evaluates again with that binding cut off (a DependencyChanged-budget
+      retry), so it answers the cascade refusal, never ResourceLimit, StorageUnavailable or a
+      partial write. Binding order picks the binding when two hold hidden predecessors.
+    - (Amendment 2) The ADR's second proof says hidden children exceed the read-state bound. The
+      collection graph bound and the staged write bound keep hidden children alone below it for a
+      delete that succeeds, so the proof is read as the command's visible reads plus its hidden
+      children exceeding the bound while the children fit the write bound.
+    - (Amendment 2) An attempt that lowered its cascade kept the cascade request as its
+      snapshot request, so a later attempt of it (the cascade-refusal retry above) reread that
+      request as its discovery and stopped as an Integrity defect. Each attempt now starts from
+      its discovery request (PendingCommandAttempts::begin_discovery).
+    - (Amendment 2, found by its proofs) An existing defect is fixed. An execution failure of a
+      bulk cascade delete (ResourceLimit after evaluation) was refused at terminalization because
+      the redb execution-failure check rebuilt the transaction-current dependencies without the
+      cascade predecessors, and answered InternalDefect. It now compares
+      TransactionCurrentState::read_dependencies. A probe at b3080bb53 answered InternalDefect for
+      a visible 15 MB cascade; the visible control in
+      other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refusal now
+      answers ResourceLimit.
+    - (ADR-0039 Amendment 1) CheckedReserveDecision::OwnWriteSetExceedsCap replaces
+      CapacityUnavailable. The per-command sizing is the only producer of
+      ExceedsAcceptedAggregateCap, so it maps to the non-retryable ResourceLimit with no stop, fence
+      or write; BatchFull keeps StorageUnavailable.
+    - (journaled_outbox_crash) Its retry case failed on a loaded machine. The first retry backoff is
+      about 1 s and the six kill steps run about 270 ms apart, so under load an earlier event's
+      second retry reached the armed kill before the new event's first, and the oracle looked for
+      attempts 1. Alternating base and branch runs (8 retry-only pairs, 6 full pairs) showed no
+      failure and identical startup, allocation and kill timings on both trees; a 1.2 s pause before
+      each step failed base 3 of 3. The case now uses a two-attempt policy, so every armed retry is a
+      new event's first failure, and checks against a pre-kill snapshot (no claim in flight before
+      the kill, no new first retry after a staged kill, exactly one after a kill at the frame's
+      group sync or return, and at least one after a checkpoint step, where later retries commit
+      first). It passes with 0, 1.2 s and 2.5 s pauses.
     hazards:
     - A protected decision retains the policy-read fields of each protected row, hidden ones
       included, for the commit-time recheck, outside the 16 MiB snapshot charge. That memory is
       bounded by the plan's binding and root-validation target count times the declared sizes of
       the fields the policy reads; a policy that reads a large declared field raises that bound.
-    - ADR-0424 Amendment 2 (proposed) is pending. A create binding's occupied row and a visible delete's
-      hidden cascade predecessors are still charged at full size until it is accepted and
-      implemented.
+    - A held hidden cascade predecessor keeps its prior image outside the read-state charge for
+      its delete record. The cut-off bounds those bytes at the staged write bound per command, and
+      the collection graph bound keeps them lower today.
 - id: WP-1023
   name: Indexed selection chooses only among candidates the principal's Update policy admits
   tier: guarantee

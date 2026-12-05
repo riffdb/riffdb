@@ -57,6 +57,17 @@ pub(crate) struct PendingCommandCore {
     commit_context: PreEvaluationCommitContext,
     raw_conflict_keys: Vec<ConflictKey>,
     snapshot_request: SnapshotRequest,
+    /// The request every attempt's discovery reads. `snapshot_request`
+    /// becomes the cascade request once discovery lowers its predecessors,
+    /// and each later attempt starts again from this one.
+    discovery_request: SnapshotRequest,
+    /// The delete bindings whose predecessors `snapshot_request` reads, in
+    /// cascade target order (ADR-0424 Amendment 2); empty before discovery.
+    cascade_groups: Vec<crate::command_observation_policy::CascadeGroup>,
+    /// Delete binding slots whose cascade holds a hidden predecessor and
+    /// whose write set could not stage: later reads cut them off, so each
+    /// answers its cascade refusal (ADR-0424 Amendment 2 item 4).
+    forced_cascade_cut_offs: Vec<usize>,
     binding_modes: Vec<BindingMode>,
     lookup_candidates: IdempotencyLookupCandidatesV1,
     #[expect(
@@ -177,7 +188,10 @@ impl PendingCommandAttempts {
                 selected_facts: None,
                 commit_context,
                 raw_conflict_keys,
+                discovery_request: snapshot_request.clone(),
                 snapshot_request,
+                cascade_groups: Vec::new(),
+                forced_cascade_cut_offs: Vec::new(),
                 binding_modes,
                 lookup_candidates,
                 invocation_request_id,
@@ -242,6 +256,16 @@ impl PendingCommandAttempts {
 
     pub(crate) fn root_validation_targets(&self) -> &[riffdb_storage_api::EntityTarget] {
         self.snapshot_request.root_validation_targets()
+    }
+
+    /// Starts an attempt's discovery from the discovery request: a cascade
+    /// request installed by an earlier attempt describes predecessors that
+    /// attempt found, which this attempt discovers again.
+    fn begin_discovery(&mut self) {
+        if self.snapshot_request != self.discovery_request {
+            self.snapshot_request = self.discovery_request.clone();
+        }
+        self.cascade_groups.clear();
     }
 
     pub(crate) fn can_stage_detached(&self) -> bool {
@@ -609,6 +633,57 @@ impl fmt::Debug for PostApplyCommandEvidence {
 impl ProvenanceBoundCommandAttempt {
     pub(super) const fn commit_intent(&self) -> &CommitIntent {
         &self.intent
+    }
+
+    /// The first delete binding slot, in binding order, whose deleted
+    /// children include a predecessor the caller's policy hides and that no
+    /// earlier attempt has cut off (ADR-0424 Amendment 2 item 4).
+    pub(super) fn hidden_cascade_slot(&self) -> Option<usize> {
+        let state = &self.attempt.state;
+        let held = self
+            .attempt
+            .materialized_snapshot()
+            .snapshot()
+            .held_cascade_positions();
+        if held.is_empty() || self.attempt.evaluated.mutations().is_empty() {
+            return None;
+        }
+        state
+            .cascade_groups
+            .iter()
+            .filter(|group| !state.forced_cascade_cut_offs.contains(&group.slot))
+            .find(|group| {
+                held.iter()
+                    .any(|position| group.positions.contains(position))
+            })
+            .map(|group| group.slot)
+    }
+
+    /// Rolls back a candidate whose write set cannot stage while it holds a
+    /// hidden cascade predecessor, and evaluates the command again with the
+    /// binding at `slot` cut off, so it answers that binding's cascade
+    /// refusal, never a storage capacity failure.
+    pub(super) fn reject_for_cascade_refusal<C>(
+        self,
+        candidate: C,
+        slot: usize,
+    ) -> RolledBackCandidateDisposition
+    where
+        C: riffdb_storage_api::CommandCandidateAwaitingCapacity,
+    {
+        match self.reject_after_index_read_and_rollback(
+            candidate,
+            CandidateValidationRejection::DependencyChanged,
+        ) {
+            RolledBackCandidateDisposition::Retry { mut state, .. } => {
+                state.forced_cascade_cut_offs.push(slot);
+                RolledBackCandidateDisposition::Retry {
+                    state,
+                    reason: CandidateValidationRejection::DependencyChanged,
+                }
+            }
+            _ => RolledBackCandidateDisposition::Integrity,
+        }
     }
 
     /// Produces the one narrow clone transferred into storage candidate admission.
@@ -1353,8 +1428,9 @@ impl AcquiredCommandAttempt {
     where
         B: riffdb_storage_api::TransactionLocalCommandBatch + ?Sized,
     {
+        self.state.begin_discovery();
         let request = self.state.snapshot_request.clone();
-        decided_read(&mut self.state, false, |decider| match decider {
+        decided_read(&mut self.state, None, |decider| match decider {
             Some(decider) => batch.read_transaction_local_decided_snapshot(request, decider),
             None => batch.read_transaction_local_snapshot(request),
         })
@@ -1390,30 +1466,32 @@ impl AcquiredCommandAttempt {
         .map_err(|_| CommandAttemptError::Integrity)?
         {
             crate::command_index::CascadeDiscoveryDecision::Complete => Ok(discovery),
-            crate::command_index::CascadeDiscoveryDecision::ReadPredecessors(request) => {
+            crate::command_index::CascadeDiscoveryDecision::ReadPredecessors(request, groups) => {
                 let request = *request;
                 let read_started = crate::writer_census::stage_start();
                 let read_request = request.clone();
-                let snapshot = decided_read(&mut self.state, true, |decider| match decider {
-                    Some(decider) => {
-                        batch.read_transaction_local_decided_snapshot(read_request, decider)
-                    }
-                    None => batch.read_transaction_local_snapshot(read_request),
-                })
-                .map_err(|error| {
-                    // Discovery and this read share one writer transaction, so
-                    // no visibility can change between them.
-                    if discovery_changed(&self.state) {
-                        CommandAttemptError::Integrity
-                    } else {
-                        CommandAttemptError::SnapshotRead(error)
-                    }
-                })?;
+                let snapshot =
+                    decided_read(&mut self.state, Some(&groups), |decider| match decider {
+                        Some(decider) => {
+                            batch.read_transaction_local_decided_snapshot(read_request, decider)
+                        }
+                        None => batch.read_transaction_local_snapshot(read_request),
+                    })
+                    .map_err(|error| {
+                        // Discovery and this read share one writer transaction, so
+                        // no visibility can change between them.
+                        if discovery_changed(&self.state) {
+                            CommandAttemptError::Integrity
+                        } else {
+                            CommandAttemptError::SnapshotRead(error)
+                        }
+                    })?;
                 crate::writer_census::charge(
                     crate::writer_census::SERIAL_DEPENDENCY_READ,
                     read_started,
                 );
                 self.state.snapshot_request = request;
+                self.state.cascade_groups = groups;
                 Ok(snapshot)
             }
         }
@@ -1426,13 +1504,16 @@ impl AcquiredCommandAttempt {
         attempts: &mut [&mut Self],
         snapshots: &dyn SnapshotReader,
     ) -> Result<Vec<ReadSnapshot>, StorageError> {
+        for attempt in attempts.iter_mut() {
+            attempt.state.begin_discovery();
+        }
         let requests = attempts
             .iter()
             .map(|attempt| attempt.state.snapshot_request.clone())
             .collect::<Vec<_>>();
         let mut deciders = attempts
             .iter()
-            .map(|attempt| observation_decider(&attempt.state, None))
+            .map(|attempt| observation_decider(&attempt.state, None, &attempt.state.cascade_groups))
             .collect::<Vec<_>>();
         let result = snapshots.read_decided_snapshot_group(
             requests
@@ -1463,6 +1544,7 @@ impl AcquiredCommandAttempt {
 fn observation_decider<'a>(
     state: &'a PendingCommandAttempts,
     shown_deletes: Option<&'a [usize]>,
+    cascade_groups: &'a [crate::command_observation_policy::CascadeGroup],
 ) -> crate::command_observation_policy::ObservationDecider<'a> {
     crate::command_observation_policy::ObservationDecider::for_mutation(
         &state.resolved_plan,
@@ -1470,29 +1552,33 @@ fn observation_decider<'a>(
         &state.normalized_input,
         state.input_facts.partition_key(),
         shown_deletes,
+        cascade_groups,
+        &state.forced_cascade_cut_offs,
     )
 }
 
 /// Reads one snapshot through `read`, handing it this attempt's decider when
 /// the plan binds a protected entity, and retains the read's decisions.
-/// `continues_discovery` marks the cascade reread of the same attempt, which
-/// must not hide a delete binding its discovery showed.
+/// `discovery` marks the cascade reread of the same attempt, with the delete
+/// bindings its predecessors belong to; that read must not hide a delete
+/// binding its discovery showed.
 fn decided_read<F>(
     state: &mut PendingCommandAttempts,
-    continues_discovery: bool,
+    discovery: Option<&[crate::command_observation_policy::CascadeGroup]>,
     read: F,
 ) -> Result<ReadSnapshot, StorageError>
 where
     F: FnOnce(Option<&mut dyn SnapshotObservationDecider>) -> Result<ReadSnapshot, StorageError>,
 {
-    let shown = continues_discovery.then(|| {
+    let shown = discovery.is_some().then(|| {
         state
             .observation_read
             .as_ref()
             .map(|read| read.shown_deletes.clone())
             .unwrap_or_default()
     });
-    let mut decider = observation_decider(state, shown.as_deref());
+    let groups = discovery.unwrap_or(&state.cascade_groups);
+    let mut decider = observation_decider(state, shown.as_deref(), groups);
     let snapshot = if decider.decides() {
         read(Some(&mut decider))
     } else {
@@ -1507,9 +1593,9 @@ fn read_published(
     state: &mut PendingCommandAttempts,
     snapshots: &dyn SnapshotReader,
     request: SnapshotRequest,
-    continues_discovery: bool,
+    discovery: Option<&[crate::command_observation_policy::CascadeGroup]>,
 ) -> Result<ReadSnapshot, CommandAttemptError> {
-    decided_read(state, continues_discovery, |decider| {
+    decided_read(state, discovery, |decider| {
         snapshots
             .read_decided_snapshot_group(vec![(request, decider)])?
             .pop()
@@ -1584,8 +1670,9 @@ pub(crate) fn evaluate_acquired_command_attempt_after_lookup(
 
     let snapshot_started = crate::writer_census::stage_start();
     let mut state = state;
+    state.begin_discovery();
     let request = state.snapshot_request.clone();
-    let raw_snapshot = read_published(&mut state, snapshots, request, false)?;
+    let raw_snapshot = read_published(&mut state, snapshots, request, None)?;
     crate::writer_census::charge(crate::writer_census::SERIAL_SNAPSHOT, snapshot_started);
     finish_acquired_discovery(state, lease, raw_snapshot, snapshots)
 }
@@ -1628,12 +1715,13 @@ fn finish_acquired_discovery(
         crate::command_index::CascadeDiscoveryDecision::Complete => {
             finish_acquired_evaluation(state, lease, discovery)
         }
-        crate::command_index::CascadeDiscoveryDecision::ReadPredecessors(request) => {
+        crate::command_index::CascadeDiscoveryDecision::ReadPredecessors(request, groups) => {
             let request = *request;
             check_request_control(state.deadline, &state.cancellation)?;
-            match read_published(&mut state, snapshots, request.clone(), true) {
+            match read_published(&mut state, snapshots, request.clone(), Some(&groups)) {
                 Ok(snapshot) => {
                     state.snapshot_request = request;
+                    state.cascade_groups = groups;
                     finish_acquired_evaluation(state, lease, snapshot)
                 }
                 Err(_) if discovery_changed(&state) => {
@@ -1674,8 +1762,9 @@ fn reevaluate_after_changed_discovery(
         return Err(state.attempt_budget_error());
     }
     check_request_control(state.deadline, &state.cancellation)?;
+    state.begin_discovery();
     let request = state.snapshot_request.clone();
-    let discovery = read_published(&mut state, snapshots, request, false)?;
+    let discovery = read_published(&mut state, snapshots, request, None)?;
     finish_acquired_discovery(state, lease, discovery, snapshots)
 }
 
@@ -2114,7 +2203,7 @@ async fn evaluate_mutate_any_command_attempt(
             state = next_state;
             check_request_control(state.deadline, &state.cancellation)?;
             let request = state.snapshot_request.clone();
-            let empty_check = read_published(&mut state, snapshots, request, false)?;
+            let empty_check = read_published(&mut state, snapshots, request, None)?;
             if empty_check
                 .ranges()
                 .first()
@@ -2171,7 +2260,7 @@ async fn evaluate_mutate_any_command_attempt(
                 .snapshot_request
                 .with_pinned_candidate(entry.clone())
                 .map_err(|_| CommandAttemptError::Integrity)?;
-            let pinned_snapshot = read_published(&mut state, snapshots, pinned_request, false)?;
+            let pinned_snapshot = read_published(&mut state, snapshots, pinned_request, None)?;
             if pinned_snapshot
                 .ranges()
                 .first()
@@ -2749,7 +2838,10 @@ contract AttemptMaterialization version {version} {{
                 observation_read: None,
                 commit_context,
                 raw_conflict_keys,
+                discovery_request: snapshot_request.clone(),
                 snapshot_request,
+                cascade_groups: Vec::new(),
+                forced_cascade_cut_offs: Vec::new(),
                 binding_modes,
                 lookup_candidates,
                 invocation_request_id: request_id(2),
@@ -2913,7 +3005,10 @@ contract AttemptMaterialization version {version} {{
                     observation_read: None,
                     commit_context,
                     raw_conflict_keys,
+                    discovery_request: snapshot_request.clone(),
                     snapshot_request,
+                    cascade_groups: Vec::new(),
+                    forced_cascade_cut_offs: Vec::new(),
                     binding_modes,
                     lookup_candidates,
                     invocation_request_id: request_id(2),

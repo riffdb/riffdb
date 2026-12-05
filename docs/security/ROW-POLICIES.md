@@ -115,6 +115,19 @@ bounded retry. The answer always matches visibility at commit. Read-only
 commands read the rows, the stored capability record, and the relationship rows
 in one read view and apply the same rules before they return.
 
+Two other reads follow the same charge. A `create` binding over an occupied
+key never reads the existing row's fields, protected or not: it is counted as a
+missing key, and the binding takes its duplicate outcome whatever the row's
+size. When a command deletes a parent whose `cascade` reaches protected
+children, each child is checked by `read`. A child the principal may not read
+is still deleted with the parent, but it counts against the command's read
+limits as a missing key. If deleting the children would take the command past
+its write limit while any of them is hidden, the delete takes the cascade's
+declared refusal, the same outcome as too many children, and writes nothing. It
+never answers `ResourceLimit` or a storage failure there, so a hidden child's
+size never changes the answer. A cascade whose children are all visible keeps
+its existing limits.
+
 Commands may still learn that a key is occupied: from a `create` binding's
 duplicate outcome, an initialized binding's refusal, a unique conflict, a
 delete-restrict outcome, or a cascade refusal. No command returns a hidden

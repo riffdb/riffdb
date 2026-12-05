@@ -1140,6 +1140,54 @@ pub struct ReadSnapshot {
     ranges: Vec<IndexRangeObservation>,
     read_dependencies: ReadDependencies,
     semantic_bytes: usize,
+    cascade_withholding: CascadeWithholding,
+}
+
+/// The cascade predecessors a snapshot holds outside its read charge, or
+/// does not read at all (ADR-0424 Amendment 2).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct CascadeWithholding {
+    /// Predecessors the caller's policy hides, retained for their delete
+    /// records and charged as missing keys, in ascending position order.
+    held: Vec<usize>,
+    /// Predecessors past a cut-off, answered absent with no dependency, in
+    /// ascending position order.
+    unread: Vec<usize>,
+    /// Binding slots whose cascade passed the staged write bound, ascending.
+    cut_off_bindings: Vec<usize>,
+}
+
+/// One cascade binding whose real delete records passed the staged write
+/// bound (ADR-0424 Amendment 2 item 4): its predecessors occupy `positions`
+/// of the request's cascade targets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotCascadeCutOff {
+    /// The delete binding's snapshot slot.
+    pub binding: usize,
+    /// The binding's predecessors in cascade target order.
+    pub positions: std::ops::Range<usize>,
+}
+
+/// How a read view answers one present cascade predecessor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotCascadeDecision {
+    /// Whether the predecessor is charged as read or held as hidden.
+    pub visibility: SnapshotRowVisibility,
+    /// Bindings cut off after this predecessor: each one's hidden
+    /// predecessors are released to their versions and its unread ones are
+    /// not read.
+    pub cut_offs: Vec<SnapshotCascadeCutOff>,
+}
+
+impl SnapshotCascadeDecision {
+    /// A visible predecessor that cuts off no binding.
+    #[must_use]
+    pub const fn visible() -> Self {
+        Self {
+            visibility: SnapshotRowVisibility::Visible,
+            cut_offs: Vec::new(),
+        }
+    }
 }
 
 /// Incremental adapter-facing construction of one bounded owned snapshot.
@@ -1157,6 +1205,7 @@ pub struct ReadSnapshotBuilder<'request> {
     ranges: Vec<IndexRangeObservation>,
     dependencies: Vec<ReadDependency>,
     semantic_bytes: usize,
+    cascade_withholding: CascadeWithholding,
 }
 
 /// Incremental materialization of one range inside a [`ReadSnapshotBuilder`].
@@ -1202,6 +1251,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             ranges: Vec::new(),
             dependencies: Vec::new(),
             semantic_bytes,
+            cascade_withholding: CascadeWithholding::default(),
         })
     }
 
@@ -1330,6 +1380,123 @@ impl<'request> ReadSnapshotBuilder<'request> {
         self.retain_entity_observation(observation, false)
     }
 
+    /// Retains the next cascade predecessor as one the caller's policy hides
+    /// (ADR-0424 Amendment 2 item 3): its record is held for its delete
+    /// record, but it is charged exactly as a missing key and its version is
+    /// retained as a dependency outside the charge.
+    pub fn push_hidden_cascade_predecessor(
+        &mut self,
+        observation: EntityObservation,
+    ) -> Result<(), StorageValueError> {
+        if self.bindings.len() != self.request.binding_targets().len()
+            || self.root_validations.len() != self.request.root_validation_targets().len()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let expected = self
+            .request
+            .cascade_targets()
+            .get(self.cascade_predecessors.len())
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        if observation.target() != expected {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        self.retain_hidden_observation(observation.clone())?;
+        self.cascade_withholding
+            .held
+            .push(self.cascade_predecessors.len());
+        self.cascade_predecessors.push(observation);
+        Ok(())
+    }
+
+    /// Cuts off one cascade binding whose real delete records passed the
+    /// staged write bound (ADR-0424 Amendment 2 item 4). Its hidden
+    /// predecessors already retained are released to their versions, and its
+    /// predecessors not yet read are answered absent with no dependency and
+    /// are never read.
+    pub fn cut_off_cascade(
+        &mut self,
+        cut_off: &SnapshotCascadeCutOff,
+    ) -> Result<(), StorageValueError> {
+        let positions = cut_off.positions.clone();
+        if positions.start > positions.end
+            || positions.end > self.request.cascade_targets().len()
+            || positions.start > self.cascade_predecessors.len()
+            || cut_off.binding >= self.request.binding_targets().len()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let read_end = self.cascade_predecessors.len().min(positions.end);
+        let withholding = &mut self.cascade_withholding;
+        for position in positions.start..read_end {
+            if let Ok(index) = withholding.held.binary_search(&position) {
+                withholding.held.remove(index);
+                let target = self.cascade_predecessors[position].target().clone();
+                self.cascade_predecessors[position] = EntityObservation::Absent(target);
+            }
+        }
+        for position in read_end..positions.end {
+            let absent =
+                EntityObservation::Absent(self.request.cascade_targets()[position].clone());
+            self.retain_charge(absent.semantic_bytes()?, PreparedDependencyInsert::Existing)?;
+            self.cascade_withholding.unread.push(position);
+            self.cascade_predecessors.push(absent);
+        }
+        if let Err(index) = self
+            .cascade_withholding
+            .cut_off_bindings
+            .binary_search(&cut_off.binding)
+        {
+            self.cascade_withholding
+                .cut_off_bindings
+                .insert(index, cut_off.binding);
+        }
+        Ok(())
+    }
+
+    /// The next cascade predecessor target still to read, or `None` once
+    /// every one is retained. A cut-off retains the unread rest of its
+    /// binding, so those targets are never returned (ADR-0424 Amendment 2).
+    #[must_use]
+    pub fn next_cascade_target(&self) -> Option<&'request EntityTarget> {
+        self.request
+            .cascade_targets()
+            .get(self.cascade_predecessors.len())
+    }
+
+    /// Retains the observation read for [`Self::next_cascade_target`],
+    /// deciding a present one through `decider` inside the same read view
+    /// (ADR-0424 Amendment 2), and applies any cut-off the decision names.
+    ///
+    /// # Errors
+    ///
+    /// Returns the decider's or the mapped bound error.
+    pub fn push_decided_cascade_predecessor<'decider>(
+        &mut self,
+        decider: Option<&mut (dyn SnapshotObservationDecider + 'decider)>,
+        evidence: &mut dyn SnapshotPolicyEvidence,
+        observation: EntityObservation,
+        value: fn(StorageValueError) -> StorageError,
+    ) -> Result<(), StorageError> {
+        let index = self.cascade_predecessors.len();
+        let decision = match (decider, &observation) {
+            (Some(decider), EntityObservation::Present(record)) => {
+                let bytes = record.semantic_bytes().map_err(value)?;
+                decider.decide_cascade(index, record, bytes, evidence)?
+            }
+            _ => SnapshotCascadeDecision::visible(),
+        };
+        match decision.visibility {
+            SnapshotRowVisibility::Visible => self.push_cascade_predecessor(observation),
+            SnapshotRowVisibility::Hidden => self.push_hidden_cascade_predecessor(observation),
+        }
+        .map_err(value)?;
+        for cut_off in &decision.cut_offs {
+            self.cut_off_cascade(cut_off).map_err(value)?;
+        }
+        Ok(())
+    }
+
     /// Starts the next canonically ordered range observation.
     pub fn begin_range(
         &mut self,
@@ -1394,6 +1561,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             ranges: self.ranges,
             read_dependencies: ReadDependencies(self.dependencies),
             semantic_bytes: self.semantic_bytes,
+            cascade_withholding: self.cascade_withholding,
         })
     }
 
@@ -1429,10 +1597,17 @@ impl<'request> ReadSnapshotBuilder<'request> {
     }
 
     fn has_present_observation(&self, target: &EntityTarget) -> bool {
+        let held = &self.cascade_withholding.held;
         self.bindings
             .iter()
             .chain(&self.root_validations)
-            .chain(&self.cascade_predecessors)
+            .chain(
+                self.cascade_predecessors
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| held.binary_search(position).is_err())
+                    .map(|(_, observation)| observation),
+            )
             .any(|observation| {
                 matches!(observation, EntityObservation::Present(record) if record.target() == target)
             })
@@ -1653,6 +1828,7 @@ impl ReadSnapshot {
                 .map(ReadDependency::from_entity)
                 .chain(ranges.iter().map(ReadDependency::from_range)),
         )?;
+        let cascade_withholding = CascadeWithholding::default();
         let semantic_bytes = read_snapshot_semantic_bytes(
             &request.plan,
             observed_through,
@@ -1661,6 +1837,7 @@ impl ReadSnapshot {
             &cascade_predecessors,
             &ranges,
             &read_dependencies,
+            &cascade_withholding,
         )?;
         Ok(Self {
             plan: request.plan.clone(),
@@ -1671,6 +1848,7 @@ impl ReadSnapshot {
             ranges,
             read_dependencies,
             semantic_bytes,
+            cascade_withholding,
         })
     }
 
@@ -1747,6 +1925,7 @@ impl ReadSnapshot {
             ranges,
             read_dependencies,
             semantic_bytes: _,
+            cascade_withholding,
         } = self;
         let bindings = try_map_present_observations(
             bindings,
@@ -1771,6 +1950,7 @@ impl ReadSnapshot {
             &cascade_predecessors,
             &ranges,
             &read_dependencies,
+            &cascade_withholding,
         )
         .map_err(E::from)?;
         Ok(Self {
@@ -1782,12 +1962,34 @@ impl ReadSnapshot {
             ranges,
             read_dependencies,
             semantic_bytes,
+            cascade_withholding,
         })
     }
 
-    /// The binding and root-validation positions the read view answered as
-    /// hidden rows (ADR-0424 Amendment 1): absent observations whose
-    /// retained dependency is a present version.
+    /// Cascade predecessors the caller's policy hides, held for their delete
+    /// records outside the read charge (ADR-0424 Amendment 2), ascending.
+    #[must_use]
+    pub fn held_cascade_positions(&self) -> &[usize] {
+        &self.cascade_withholding.held
+    }
+
+    /// Cascade predecessors past a cut-off, never read, ascending.
+    #[must_use]
+    pub fn unread_cascade_positions(&self) -> &[usize] {
+        &self.cascade_withholding.unread
+    }
+
+    /// Delete binding slots whose cascade passed the staged write bound and
+    /// answers its declared refusal (ADR-0424 Amendment 2 item 4), ascending.
+    #[must_use]
+    pub fn cascade_cut_off_bindings(&self) -> &[usize] {
+        &self.cascade_withholding.cut_off_bindings
+    }
+
+    /// The positions the read view answered as hidden rows: binding and
+    /// root-validation rows (ADR-0424 Amendment 1) and cascade predecessors
+    /// released by a cut-off (Amendment 2), each an absent observation
+    /// whose retained dependency is a present version.
     #[must_use]
     pub fn hidden_positions(&self) -> Vec<EntityObservationPosition> {
         let bindings = self
@@ -1805,8 +2007,24 @@ impl ReadSnapshot {
                     observation,
                 )
             });
+        let cascades = self
+            .cascade_predecessors
+            .iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                (
+                    EntityObservationPosition::CascadePredecessor(index),
+                    observation,
+                )
+            });
+        let unread = &self.cascade_withholding.unread;
         bindings
             .chain(roots)
+            .chain(cascades)
+            .filter(|(position, _)| {
+                !matches!(position, EntityObservationPosition::CascadePredecessor(index)
+                    if unread.binary_search(index).is_ok())
+            })
             .filter(|(_, observation)| {
                 matches!(observation, EntityObservation::Absent(_))
                     && self
@@ -1844,6 +2062,8 @@ impl ReadSnapshot {
                 .map(|item| item.target().clone())
                 .collect(),
             hidden: self.hidden_positions(),
+            held_cascade: self.cascade_withholding.held.clone(),
+            unread_cascade: self.cascade_withholding.unread.clone(),
         }
     }
 }
@@ -1868,6 +2088,7 @@ fn snapshot_fixed_semantic_bytes_for_plan(
         .ok_or(StorageValueError::SizeOverflow)
 }
 
+#[allow(clippy::too_many_arguments)] // One charge over every part of one snapshot.
 fn read_snapshot_semantic_bytes(
     plan: &ExecutablePlanRef,
     observed_through: Option<CommitSequence>,
@@ -1876,15 +2097,31 @@ fn read_snapshot_semantic_bytes(
     cascade_predecessors: &[EntityObservation],
     ranges: &[IndexRangeObservation],
     read_dependencies: &ReadDependencies,
+    withholding: &CascadeWithholding,
 ) -> Result<usize, StorageValueError> {
-    let observation_bytes = bindings
-        .iter()
-        .chain(root_validations)
-        .chain(cascade_predecessors)
-        .try_fold(0usize, |sum, observation| {
-            sum.checked_add(observation.semantic_bytes()?)
+    // A held hidden predecessor is charged as a missing key (ADR-0424
+    // Amendment 2 item 3).
+    let held = |position: &usize| withholding.held.binary_search(position).is_ok();
+    let observation_bytes =
+        bindings
+            .iter()
+            .chain(root_validations)
+            .try_fold(0usize, |sum, observation| {
+                sum.checked_add(observation.semantic_bytes()?)
+                    .ok_or(StorageValueError::SizeOverflow)
+            })?;
+    let observation_bytes = cascade_predecessors.iter().enumerate().try_fold(
+        observation_bytes,
+        |sum, (position, observation)| {
+            let bytes = if held(&position) {
+                EntityObservation::Absent(observation.target().clone()).semantic_bytes()?
+            } else {
+                observation.semantic_bytes()?
+            };
+            sum.checked_add(bytes)
                 .ok_or(StorageValueError::SizeOverflow)
-        })?;
+        },
+    )?;
     let observation_bytes = ranges
         .iter()
         .try_fold(observation_bytes, |sum, observation| {
@@ -1897,7 +2134,13 @@ fn read_snapshot_semantic_bytes(
     let present_targets = bindings
         .iter()
         .chain(root_validations)
-        .chain(cascade_predecessors)
+        .chain(
+            cascade_predecessors
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| !held(position))
+                .map(|(_, observation)| observation),
+        )
         .filter(|observation| matches!(observation, EntityObservation::Present(_)))
         .map(EntityObservation::target)
         .collect::<std::collections::BTreeSet<_>>();
@@ -1945,9 +2188,19 @@ pub struct ValidationReadRequest {
     cascade_targets: Vec<EntityTarget>,
     range_targets: Vec<IndexRangeTarget>,
     hidden: Vec<EntityObservationPosition>,
+    held_cascade: Vec<usize>,
+    unread_cascade: Vec<usize>,
 }
 
 impl ValidationReadRequest {
+    /// Whether the cascade predecessor at `index` was never read because its
+    /// binding was cut off at the staged write bound (ADR-0424 Amendment 2):
+    /// the transaction-current read answers it absent without reading it.
+    #[must_use]
+    pub fn cascade_target_is_unread(&self, index: usize) -> bool {
+        self.unread_cascade.binary_search(&index).is_ok()
+    }
+
     /// Borrows the exact historical plan reference.
     #[must_use]
     pub const fn plan(&self) -> &ExecutablePlanRef {
@@ -2272,6 +2525,8 @@ pub struct TransactionCurrentState {
     cascade_predecessors: Vec<EntityObservation>,
     ranges: Vec<CurrentRangeObservation>,
     hidden: Vec<(EntityObservationPosition, ExpectedEntityState)>,
+    held_cascade: Vec<usize>,
+    unread_cascade: Vec<usize>,
     semantic_bytes: usize,
 }
 
@@ -2366,7 +2621,27 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
         if observation.target() != expected {
             return Err(StorageValueError::IdentityMismatch);
         }
-        self.retain_charge(observation.semantic_bytes()?)?;
+        let index = self.cascade_predecessors.len();
+        // An unread predecessor is answered absent without a read; a held
+        // one keeps its record for the delete's policy proof but is charged
+        // as a missing key (ADR-0424 Amendment 2).
+        if self.request.cascade_target_is_unread(index)
+            && matches!(observation, EntityObservation::Present(_))
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let observation = conceal_current(
+            self.request,
+            EntityObservationPosition::CascadePredecessor(index),
+            observation,
+            &mut self.hidden,
+        );
+        let charged = if self.request.held_cascade.binary_search(&index).is_ok() {
+            EntityObservation::Absent(observation.target().clone()).semantic_bytes()?
+        } else {
+            observation.semantic_bytes()?
+        };
+        self.retain_charge(charged)?;
         self.cascade_predecessors.push(observation);
         Ok(())
     }
@@ -2410,6 +2685,8 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
             cascade_predecessors: self.cascade_predecessors,
             ranges: self.ranges,
             hidden: self.hidden,
+            held_cascade: self.request.held_cascade.clone(),
+            unread_cascade: self.request.unread_cascade.clone(),
             semantic_bytes: self.semantic_bytes,
         })
     }
@@ -2483,11 +2760,31 @@ impl TransactionCurrentState {
                 )
             })
             .collect::<Vec<_>>();
+        let cascade_predecessors = cascade_predecessors
+            .into_iter()
+            .enumerate()
+            .map(|(index, observation)| {
+                conceal_current(
+                    request,
+                    EntityObservationPosition::CascadePredecessor(index),
+                    observation,
+                    &mut hidden,
+                )
+            })
+            .collect::<Vec<_>>();
+        if request.unread_cascade.iter().any(|index| {
+            cascade_predecessors
+                .get(*index)
+                .is_none_or(|observation| matches!(observation, EntityObservation::Present(_)))
+        }) {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         let semantic_bytes = transaction_current_semantic_bytes(
             &bindings,
             &root_validations,
             &cascade_predecessors,
             &ranges,
+            &request.held_cascade,
         )?;
         Ok(Self {
             bindings,
@@ -2495,6 +2792,8 @@ impl TransactionCurrentState {
             cascade_predecessors,
             ranges,
             hidden,
+            held_cascade: request.held_cascade.clone(),
+            unread_cascade: request.unread_cascade.clone(),
             semantic_bytes,
         })
     }
@@ -2515,6 +2814,18 @@ impl TransactionCurrentState {
     #[must_use]
     pub fn cascade_predecessors(&self) -> &[EntityObservation] {
         &self.cascade_predecessors
+    }
+
+    /// Whether the cascade predecessor at `index` is withheld from this
+    /// state: released to its version by a cut-off, or never read (ADR-0424
+    /// Amendment 2). Its binding answers its cascade refusal, so it has no
+    /// delete record.
+    #[must_use]
+    pub fn cascade_predecessor_is_withheld(&self, index: usize) -> bool {
+        self.unread_cascade.binary_search(&index).is_ok()
+            || self.hidden.iter().any(|(position, _)| {
+                *position == EntityObservationPosition::CascadePredecessor(index)
+            })
     }
 
     /// Borrows transaction-current range epochs.
@@ -2561,6 +2872,11 @@ impl TransactionCurrentState {
     /// its current version.
     #[must_use]
     pub fn entity_dependency(&self, position: EntityObservationPosition) -> Option<ReadDependency> {
+        if let EntityObservationPosition::CascadePredecessor(index) = position
+            && self.unread_cascade.binary_search(&index).is_ok()
+        {
+            return None;
+        }
         let observation = match position {
             EntityObservationPosition::Binding(index) => self.bindings.get(index),
             EntityObservationPosition::RootValidation(index) => self.root_validations.get(index),
@@ -2603,6 +2919,8 @@ impl TransactionCurrentState {
             cascade_predecessors,
             ranges,
             hidden,
+            held_cascade,
+            unread_cascade,
             semantic_bytes: _,
         } = self;
         let bindings = try_map_present_observations(
@@ -2625,6 +2943,7 @@ impl TransactionCurrentState {
             &root_validations,
             &cascade_predecessors,
             &ranges,
+            &held_cascade,
         )
         .map_err(E::from)?;
         Ok(Self {
@@ -2633,6 +2952,8 @@ impl TransactionCurrentState {
             cascade_predecessors,
             ranges,
             hidden,
+            held_cascade,
+            unread_cascade,
             semantic_bytes,
         })
     }
@@ -2696,19 +3017,29 @@ fn transaction_current_semantic_bytes(
     root_validations: &[EntityObservation],
     cascade_predecessors: &[EntityObservation],
     ranges: &[CurrentRangeObservation],
+    held_cascade: &[usize],
 ) -> Result<usize, StorageValueError> {
-    let entity_bytes = bindings
-        .iter()
-        .chain(root_validations)
-        .chain(cascade_predecessors)
-        .try_fold(
-            transaction_current_fixed_semantic_bytes(),
-            |total, observation| {
-                total
-                    .checked_add(observation.semantic_bytes()?)
-                    .ok_or(StorageValueError::SizeOverflow)
-            },
-        )?;
+    let entity_bytes = bindings.iter().chain(root_validations).try_fold(
+        transaction_current_fixed_semantic_bytes(),
+        |total, observation| {
+            total
+                .checked_add(observation.semantic_bytes()?)
+                .ok_or(StorageValueError::SizeOverflow)
+        },
+    )?;
+    let entity_bytes = cascade_predecessors.iter().enumerate().try_fold(
+        entity_bytes,
+        |total, (index, observation)| {
+            let bytes = if held_cascade.binary_search(&index).is_ok() {
+                EntityObservation::Absent(observation.target().clone()).semantic_bytes()?
+            } else {
+                observation.semantic_bytes()?
+            };
+            total
+                .checked_add(bytes)
+                .ok_or(StorageValueError::SizeOverflow)
+        },
+    )?;
     let total = ranges.iter().try_fold(entity_bytes, |total, range| {
         total
             .checked_add(range.semantic_bytes()?)
@@ -2830,6 +3161,26 @@ pub trait SnapshotObservationDecider {
         record: &StoredEntityRecordV1,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<SnapshotRowVisibility, StorageError>;
+
+    /// Decides one present cascade predecessor at `index` of the request's
+    /// cascade targets, in target order (ADR-0424 Amendment 2), whose record
+    /// measures `semantic_bytes`. The default shows every predecessor and
+    /// cuts off no binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row or its evidence cannot be decided; the
+    /// read then fails without retaining a snapshot.
+    fn decide_cascade(
+        &mut self,
+        index: usize,
+        record: &StoredEntityRecordV1,
+        semantic_bytes: usize,
+        evidence: &mut dyn SnapshotPolicyEvidence,
+    ) -> Result<SnapshotCascadeDecision, StorageError> {
+        let _ = (index, record, semantic_bytes, evidence);
+        Ok(SnapshotCascadeDecision::visible())
+    }
 
     /// Whether the entries of one range are read; `false` answers the range
     /// empty with its real epoch, as for a missing key's delete check.
@@ -3444,6 +3795,127 @@ mod builder_tests {
         )
         .expect("missing current state");
         assert_eq!(current.semantic_bytes(), missing_current.semantic_bytes());
+    }
+
+    // req: RAP-007
+    #[test]
+    fn a_held_cascade_predecessor_is_charged_absent_and_a_cut_off_withholds_its_binding() {
+        let plan = plan();
+        let parent = target(1);
+        let children = (2..=4).map(target).collect::<Vec<_>>();
+        let request = SnapshotRequest::new_with_cascade(
+            plan.clone(),
+            vec![parent.clone()],
+            Vec::new(),
+            children.clone(),
+            Vec::new(),
+        )
+        .expect("cascade request");
+        let parent_row = present(&plan, parent, 64);
+
+        // A held hidden predecessor costs exactly what a missing key costs.
+        let mut missing = ReadSnapshotBuilder::new(&request, None).expect("builder");
+        missing.push_binding(parent_row.clone()).expect("parent");
+        for child in &children {
+            missing
+                .push_cascade_predecessor(EntityObservation::Absent(child.clone()))
+                .expect("missing child");
+        }
+        let missing = missing.finish().expect("missing snapshot");
+        let mut held = ReadSnapshotBuilder::new(&request, None).expect("builder");
+        held.push_binding(parent_row.clone()).expect("parent");
+        for child in &children {
+            held.push_hidden_cascade_predecessor(present(&plan, child.clone(), BULK_BYTES))
+                .expect("held child");
+        }
+        let held = held.finish().expect("held snapshot");
+        assert_eq!(held.semantic_bytes(), missing.semantic_bytes());
+        assert_eq!(held.held_cascade_positions(), &[0, 1, 2]);
+        assert!(
+            held.cascade_predecessors()
+                .iter()
+                .all(|child| matches!(child, EntityObservation::Present(_))),
+            "a held predecessor keeps its prior image for its delete record"
+        );
+        let remapped = held
+            .clone()
+            .try_map_present_records::<StorageValueError, _>(|_, record| Ok(record))
+            .expect("identity map");
+        assert_eq!(remapped.semantic_bytes(), held.semantic_bytes());
+
+        // A cut-off after the first child releases it to its version and
+        // never reads the rest.
+        let mut cut = ReadSnapshotBuilder::new(&request, None).expect("builder");
+        cut.push_binding(parent_row).expect("parent");
+        cut.push_hidden_cascade_predecessor(present(&plan, children[0].clone(), BULK_BYTES))
+            .expect("held child");
+        cut.cut_off_cascade(&SnapshotCascadeCutOff {
+            binding: 0,
+            positions: 0..3,
+        })
+        .expect("cut off");
+        let cut = cut.finish().expect("cut snapshot");
+        assert_eq!(cut.cascade_cut_off_bindings(), &[0]);
+        assert!(cut.held_cascade_positions().is_empty());
+        assert_eq!(cut.unread_cascade_positions(), &[1, 2]);
+        assert_eq!(
+            cut.cascade_predecessors(),
+            children
+                .iter()
+                .cloned()
+                .map(EntityObservation::Absent)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            cut.read_dependencies().entity_expectation(&children[0]),
+            Some(ExpectedEntityState::Present(EntityVersion::first()))
+        );
+        assert_eq!(
+            cut.read_dependencies().entity_expectation(&children[1]),
+            None
+        );
+        assert_eq!(
+            cut.hidden_positions(),
+            vec![EntityObservationPosition::CascadePredecessor(0)]
+        );
+
+        // The transaction-current state conceals the released child, answers
+        // the unread ones without a dependency, and proves the same set.
+        let validation = cut.validation_request();
+        assert!(validation.cascade_target_is_unread(1));
+        let current = TransactionCurrentState::new_with_cascade(
+            &validation,
+            vec![present(&plan, target(1), 64)],
+            Vec::new(),
+            vec![
+                present(&plan, children[0].clone(), BULK_BYTES),
+                EntityObservation::Absent(children[1].clone()),
+                EntityObservation::Absent(children[2].clone()),
+            ],
+            Vec::new(),
+        )
+        .expect("current state");
+        assert!(current.cascade_predecessor_is_withheld(0));
+        assert!(current.cascade_predecessor_is_withheld(2));
+        assert_eq!(
+            &current.read_dependencies().expect("current dependencies"),
+            cut.read_dependencies()
+        );
+        assert_eq!(
+            TransactionCurrentState::new_with_cascade(
+                &validation,
+                vec![present(&plan, target(1), 64)],
+                Vec::new(),
+                vec![
+                    EntityObservation::Absent(children[0].clone()),
+                    present(&plan, children[1].clone(), 64),
+                    EntityObservation::Absent(children[2].clone()),
+                ],
+                Vec::new(),
+            ),
+            Err(StorageValueError::IdentityMismatch),
+            "an unread predecessor is never answered present"
+        );
     }
 
     #[test]

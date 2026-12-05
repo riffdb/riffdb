@@ -196,6 +196,21 @@ are not part of the `v0.2.5` artifacts.
     read limits exactly as a missing key does (ADR-0424 Amendment 1). A large
     hidden row, or a hidden `delete` parent with many cascade children, can no
     longer turn the answer into `ResourceLimit`.
+  - A `create` binding over an occupied key counts the existing row as a
+    missing key, protected or not, and takes its duplicate outcome whatever
+    the row's size. A cascade child the principal may not read is still
+    deleted with its parent but counts as a missing key. If deleting hidden
+    children would pass the command's write limit, the delete takes the
+    cascade's declared refusal and writes nothing, instead of `ResourceLimit`
+    or `StorageUnavailable` (ADR-0424 Amendment 2).
+  - Fix: a `bulk` cascade delete whose evaluation ends in `ResourceLimit` now
+    records and returns that execution failure instead of stopping as an
+    `InternalDefect`.
+  - A command whose own write set exceeds the 16 MiB staged-write cap now
+    answers the non-retryable `ResourceLimit` with nothing written, instead
+    of the retryable `StorageUnavailable` it could never get past (ADR-0039
+    Amendment 1). Group and storage capacity pressure still answer
+    `StorageUnavailable`.
   - Outcomes stored before this change replay unchanged to the principal that
     received them. No request field, CLI flag, MCP argument or SDK option is
     added. See "What a command may observe" in

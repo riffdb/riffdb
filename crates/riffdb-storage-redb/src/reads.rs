@@ -277,10 +277,14 @@ pub(crate) fn read_decided_snapshot_from_access(
             &mut evidence,
         )?;
     }
-    for target in request.cascade_targets() {
-        snapshot
-            .push_cascade_predecessor(read_entity_observation_access(access, target)?)
-            .map_err(materialization_value)?;
+    while let Some(target) = snapshot.next_cascade_target() {
+        let observation = read_entity_observation_access(access, target)?;
+        snapshot.push_decided_cascade_predecessor(
+            decider.as_deref_mut(),
+            &mut evidence,
+            observation,
+            materialization_value,
+        )?;
     }
     for (position, target) in request.range_targets().iter().enumerate() {
         let epoch = read_epoch_position_access(access, target.generation_target())?;

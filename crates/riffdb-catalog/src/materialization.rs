@@ -313,6 +313,41 @@ impl ResolvedExecutablePlan {
         Ok(CommandPolicyPositions { positions })
     }
 
+    /// The plan index of the binding or root-validation read at `position`.
+    #[must_use]
+    pub fn command_policy_plan_index(
+        &self,
+        positions: &CommandPolicyPositions,
+        position: EntityObservationPosition,
+    ) -> Option<usize> {
+        positions.positions.plan_index(position).ok()
+    }
+
+    /// One present cascade predecessor with its lineage-normalized fields,
+    /// for its Read decision (ADR-0424 Amendment 2 item 3). Like
+    /// [`Self::command_policy_observation`] it is not charged against the
+    /// snapshot limits.
+    pub fn command_policy_cascade_observation(
+        &self,
+        index: usize,
+        record: &StoredEntityRecordV1,
+    ) -> Result<CommandPolicyObservationV1, CommandSnapshotMaterializationError> {
+        let entity = self
+            .bundle()
+            .bundle()
+            .schema()
+            .entity(record.target().entity_type_id())
+            .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
+        let analysis = analyze_record_fields(self, entity, record)?;
+        validate_entity_record_key(entity, record)?;
+        Ok(CommandPolicyObservationV1 {
+            position: EntityObservationPosition::CascadePredecessor(index),
+            plan_index: index,
+            entity_type: entity.id(),
+            fields: masked_policy_fields(entity, record, analysis.mask.as_ref())?,
+        })
+    }
+
     /// One present binding or root-validation row with its lineage-normalized
     /// fields, for row-policy observation authority (ADR-0424 decision 1).
     ///
@@ -448,21 +483,28 @@ fn policy_observation(
         return Err(CommandSnapshotMaterializationError::integrity());
     }
     let analysis = analyze_record(resolved, positions, position, entity, record)?;
+    Ok(CommandPolicyObservationV1 {
+        position,
+        plan_index: positions.plan_index(position)?,
+        entity_type: entity.id(),
+        fields: masked_policy_fields(entity, record, analysis.mask.as_ref())?,
+    })
+}
+
+fn masked_policy_fields(
+    entity: &EntitySchema,
+    record: &StoredEntityRecordV1,
+    mask: Option<&InsertedNullMask>,
+) -> Result<CanonicalRecord, CommandSnapshotMaterializationError> {
     let mut fields = record.fields().fields().to_vec();
-    if let Some(mask) = analysis.mask.as_ref() {
+    if let Some(mask) = mask {
         for (field_position, field) in entity.record().fields().iter().enumerate() {
             if mask.contains(field_position) {
                 fields.push((field.id(), CanonicalValue::Null));
             }
         }
     }
-    Ok(CommandPolicyObservationV1 {
-        position,
-        plan_index: positions.plan_index(position)?,
-        entity_type: entity.id(),
-        fields: CanonicalRecord::new(fields)
-            .map_err(|_| CommandSnapshotMaterializationError::integrity())?,
-    })
+    CanonicalRecord::new(fields).map_err(|_| CommandSnapshotMaterializationError::integrity())
 }
 
 struct InsertedNullMask {
@@ -855,10 +897,20 @@ fn validate_snapshot_shape(
             .chain(snapshot.root_validations())
             .map(hidden_or_observed)
             .chain(
+                // A cascade predecessor past a cut-off was never read and
+                // has no dependency; one released by it keeps its version
+                // (ADR-0424 Amendment 2).
                 snapshot
                     .cascade_predecessors()
                     .iter()
-                    .map(ReadDependency::from_entity),
+                    .enumerate()
+                    .filter(|(position, _)| {
+                        snapshot
+                            .unread_cascade_positions()
+                            .binary_search(position)
+                            .is_err()
+                    })
+                    .map(|(_, observation)| hidden_or_observed(observation)),
             )
             .chain(snapshot.ranges().iter().map(ReadDependency::from_range)),
     )?;
@@ -929,12 +981,49 @@ fn analyze_snapshot(
         )?;
     }
     for (position, observation) in snapshot.cascade_predecessors().iter().enumerate() {
-        let analysis = analyze_observation(
+        // A predecessor withheld by a cut-off, never read or released to its
+        // version, has no fields to analyze (ADR-0424 Amendment 2 item 4).
+        if let EntityObservation::Absent(target) = observation
+            && (snapshot
+                .unread_cascade_positions()
+                .binary_search(&position)
+                .is_ok()
+                || matches!(
+                    snapshot.read_dependencies().entity_expectation(target),
+                    Some(riffdb_storage_api::ExpectedEntityState::Present(_))
+                ))
+        {
+            retain_analysis(
+                RecordAnalysis {
+                    mask: None,
+                    inserted_fields: 0,
+                    record_limit_exceeded: false,
+                },
+                &mut cascade_masks,
+                &mut binding_masks,
+                &mut root_masks,
+                &mut combined_bytes,
+                &mut structural_mask_bytes,
+                &mut resource_limit,
+            )?;
+            continue;
+        }
+        let mut analysis = analyze_observation(
             resolved,
             positions,
             EntityObservationPosition::CascadePredecessor(position),
             observation,
         )?;
+        // A hidden predecessor held for its delete record is charged as a
+        // missing key, so its lineage nulls are not charged either (ADR-0424
+        // Amendment 2 item 3).
+        if snapshot
+            .held_cascade_positions()
+            .binary_search(&position)
+            .is_ok()
+        {
+            analysis.inserted_fields = 0;
+        }
         retain_analysis(
             analysis,
             &mut cascade_masks,

@@ -240,12 +240,18 @@ pub fn execute_command(
 
     let mut records = Vec::with_capacity(plan.bindings().len());
     for (binding, observation) in plan.bindings().iter().zip(snapshot.bindings()) {
-        match (binding.mode(), observation) {
+        match (
+            binding.mode(),
+            observation,
+            create_occupied(snapshot, binding, observation),
+        ) {
             (
                 BindingMode::Read | BindingMode::Mutate | BindingMode::Delete,
                 EntityObservation::Absent(_),
+                _,
             )
-            | (BindingMode::Create, EntityObservation::Present(_)) => {
+            | (BindingMode::Create, EntityObservation::Present(_), _)
+            | (BindingMode::Create, _, true) => {
                 let values = RuntimeValues {
                     schema: bundle.schema(),
                     plan,
@@ -268,6 +274,7 @@ pub fn execute_command(
                 | BindingMode::InitOrMutate
                 | BindingMode::Delete,
                 EntityObservation::Present(record),
+                _,
             ) => {
                 let entity = bundle
                     .schema()
@@ -282,7 +289,7 @@ pub fn execute_command(
                     record.fields(),
                 )?));
             }
-            (BindingMode::Create, EntityObservation::Absent(target)) => {
+            (BindingMode::Create, EntityObservation::Absent(target), false) => {
                 let entity = bundle
                     .schema()
                     .entity(binding.entity_type())
@@ -294,7 +301,7 @@ pub fn execute_command(
                     target,
                 )?));
             }
-            (BindingMode::InitOrMutate, EntityObservation::Absent(target)) => {
+            (BindingMode::InitOrMutate, EntityObservation::Absent(target), _) => {
                 let entity = bundle
                     .schema()
                     .entity(binding.entity_type())
@@ -330,7 +337,7 @@ pub fn execute_command(
                     )?;
                 }
             }
-            (BindingMode::ObserveOrInitialize, _) => return Err(ExecutionFault::Integrity),
+            (BindingMode::ObserveOrInitialize, _, _) => return Err(ExecutionFault::Integrity),
         }
     }
 
@@ -582,6 +589,7 @@ fn execute_decision_command(
             index,
             binding,
             observation,
+            create_occupied(snapshot, binding, observation),
         )? {
             let values = RuntimeValues {
                 schema: bundle.schema(),
@@ -682,6 +690,7 @@ fn execute_decision_command(
                         index,
                         binding,
                         observation,
+                        create_occupied(snapshot, binding, observation),
                     )? {
                         let values = RuntimeValues {
                             schema: bundle.schema(),
@@ -818,13 +827,16 @@ fn materialize_ordinary_decision_binding(
     index: usize,
     binding: &BindingPlan,
     observation: &EntityObservation,
+    occupied: bool,
 ) -> Result<bool, ExecutionFault> {
-    match (binding.mode(), observation) {
+    match (binding.mode(), observation, occupied) {
         (
             BindingMode::Read | BindingMode::Mutate | BindingMode::Delete,
             EntityObservation::Absent(_),
+            _,
         )
-        | (BindingMode::Create, EntityObservation::Present(_)) => return Ok(false),
+        | (BindingMode::Create, EntityObservation::Present(_), _)
+        | (BindingMode::Create, _, true) => return Ok(false),
         (
             BindingMode::Read
             | BindingMode::Mutate
@@ -832,6 +844,7 @@ fn materialize_ordinary_decision_binding(
             | BindingMode::ObserveOrInitialize
             | BindingMode::Delete,
             EntityObservation::Present(record),
+            _,
         ) => {
             let entity = bundle
                 .schema()
@@ -849,6 +862,7 @@ fn materialize_ordinary_decision_binding(
         (
             BindingMode::Create | BindingMode::InitOrMutate | BindingMode::ObserveOrInitialize,
             EntityObservation::Absent(target),
+            _,
         ) => {
             let entity = bundle
                 .schema()
@@ -1173,6 +1187,7 @@ fn execute_collection_decision_command(
             index,
             binding,
             observation,
+            create_occupied(snapshot, binding, observation),
         )? {
             let values = RuntimeValues {
                 schema: bundle.schema(),
@@ -1289,6 +1304,7 @@ fn execute_collection_decision_command(
                 index,
                 binding,
                 observation,
+                create_occupied(snapshot, binding, observation),
             )? {
                 let values = CollectionRuntimeValues::new(
                     bundle.schema(),
@@ -1455,15 +1471,32 @@ fn execute_collection_decision_command(
         DecisionCommonSuffix::Success(outcome) => outcome,
         DecisionCommonSuffix::Rejected(result) => return Ok(*result),
     };
-    finish_declared(
-        plan,
-        snapshot,
-        budget,
-        outcome,
-        mutations,
-        events,
-        embedding_writes,
-    )
+    let hidden_cascade =
+        hidden_cascade_binding_index(snapshot, &facts, &delete_evidence, &mutations)?;
+    match (
+        finish_declared(
+            plan,
+            snapshot,
+            budget,
+            outcome,
+            mutations,
+            events,
+            embedding_writes,
+        ),
+        hidden_cascade,
+    ) {
+        (Err(ExecutionFault::ResourceLimit), Some(binding_index)) => cascade_binding_refusal(
+            bundle,
+            plan,
+            input,
+            snapshot,
+            context,
+            budget,
+            &mut evaluator,
+            binding_index,
+        ),
+        (result, _) => result,
+    }
 }
 
 fn validate_collection_decision_snapshot(
@@ -1647,13 +1680,16 @@ fn materialize_collection_decision_binding(
     index: usize,
     binding: &BindingPlan,
     observation: &EntityObservation,
+    occupied: bool,
 ) -> Result<bool, ExecutionFault> {
-    match (binding.mode(), observation) {
+    match (binding.mode(), observation, occupied) {
         (
             BindingMode::Read | BindingMode::Mutate | BindingMode::Delete,
             EntityObservation::Absent(_),
+            _,
         )
-        | (BindingMode::Create, EntityObservation::Present(_)) => return Ok(false),
+        | (BindingMode::Create, EntityObservation::Present(_), _)
+        | (BindingMode::Create, _, true) => return Ok(false),
         (
             BindingMode::Read
             | BindingMode::Mutate
@@ -1661,6 +1697,7 @@ fn materialize_collection_decision_binding(
             | BindingMode::ObserveOrInitialize
             | BindingMode::Delete,
             EntityObservation::Present(record),
+            _,
         ) => {
             let entity = bundle
                 .schema()
@@ -1678,6 +1715,7 @@ fn materialize_collection_decision_binding(
         (
             BindingMode::Create | BindingMode::InitOrMutate | BindingMode::ObserveOrInitialize,
             EntityObservation::Absent(target),
+            _,
         ) => {
             let entity = bundle
                 .schema()
@@ -1836,6 +1874,7 @@ fn handle_collection_decision_action<'action>(
                         index,
                         binding,
                         observation,
+                        create_occupied(snapshot, binding, observation),
                     )?,
                     None => materialize_ordinary_decision_binding(
                         bundle,
@@ -1847,6 +1886,7 @@ fn handle_collection_decision_action<'action>(
                         index,
                         binding,
                         observation,
+                        create_occupied(snapshot, binding, observation),
                     )?,
                 };
                 if !materialized {
@@ -2706,12 +2746,18 @@ fn execute_collection_command(
             .bindings()
             .get(binding_index)
             .ok_or(ExecutionFault::Integrity)?;
-        match (binding.mode(), observation) {
+        match (
+            binding.mode(),
+            observation,
+            create_occupied(snapshot, binding, observation),
+        ) {
             (
                 BindingMode::Read | BindingMode::Mutate | BindingMode::Delete,
                 EntityObservation::Absent(_),
+                _,
             )
-            | (BindingMode::Create, EntityObservation::Present(_)) => {
+            | (BindingMode::Create, EntityObservation::Present(_), _)
+            | (BindingMode::Create, _, true) => {
                 let values = RuntimeValues {
                     schema: bundle.schema(),
                     plan,
@@ -2734,6 +2780,7 @@ fn execute_collection_command(
                 | BindingMode::InitOrMutate
                 | BindingMode::Delete,
                 EntityObservation::Present(record),
+                _,
             ) => {
                 let entity = bundle
                     .schema()
@@ -2748,7 +2795,7 @@ fn execute_collection_command(
                     record.fields(),
                 )?);
             }
-            (BindingMode::Create, EntityObservation::Absent(target)) => {
+            (BindingMode::Create, EntityObservation::Absent(target), false) => {
                 let entity = bundle
                     .schema()
                     .entity(binding.entity_type())
@@ -2760,7 +2807,7 @@ fn execute_collection_command(
                     target,
                 )?);
             }
-            (BindingMode::InitOrMutate, EntityObservation::Absent(target)) => {
+            (BindingMode::InitOrMutate, EntityObservation::Absent(target), _) => {
                 let entity = bundle
                     .schema()
                     .entity(binding.entity_type())
@@ -2796,7 +2843,7 @@ fn execute_collection_command(
                     )?;
                 }
             }
-            (BindingMode::ObserveOrInitialize, _) => return Err(ExecutionFault::Integrity),
+            (BindingMode::ObserveOrInitialize, _, _) => return Err(ExecutionFault::Integrity),
         }
     }
     if records[..first_binding].iter().any(Option::is_none) {
@@ -2893,12 +2940,18 @@ fn execute_collection_command(
                 .bindings()
                 .get(binding_index)
                 .ok_or(ExecutionFault::Integrity)?;
-            match (binding.mode(), observation) {
+            match (
+                binding.mode(),
+                observation,
+                create_occupied(snapshot, binding, observation),
+            ) {
                 (
                     BindingMode::Read | BindingMode::Mutate | BindingMode::Delete,
                     EntityObservation::Absent(_),
+                    _,
                 )
-                | (BindingMode::Create, EntityObservation::Present(_)) => {
+                | (BindingMode::Create, EntityObservation::Present(_), _)
+                | (BindingMode::Create, _, true) => {
                     let values = CollectionRuntimeValues::new(
                         bundle.schema(),
                         plan,
@@ -2929,6 +2982,7 @@ fn execute_collection_command(
                     | BindingMode::InitOrMutate
                     | BindingMode::Delete,
                     EntityObservation::Present(record),
+                    _,
                 ) => {
                     let entity = bundle
                         .schema()
@@ -2943,7 +2997,7 @@ fn execute_collection_command(
                         record.fields(),
                     )?);
                 }
-                (BindingMode::Create, EntityObservation::Absent(target)) => {
+                (BindingMode::Create, EntityObservation::Absent(target), false) => {
                     let entity = bundle
                         .schema()
                         .entity(binding.entity_type())
@@ -2955,7 +3009,7 @@ fn execute_collection_command(
                         target,
                     )?);
                 }
-                (BindingMode::InitOrMutate, EntityObservation::Absent(target)) => {
+                (BindingMode::InitOrMutate, EntityObservation::Absent(target), _) => {
                     let entity = bundle
                         .schema()
                         .entity(binding.entity_type())
@@ -2991,7 +3045,7 @@ fn execute_collection_command(
                         )?;
                     }
                 }
-                (BindingMode::ObserveOrInitialize, _) => {
+                (BindingMode::ObserveOrInitialize, _, _) => {
                     return Err(ExecutionFault::Integrity);
                 }
             }
@@ -3367,17 +3421,127 @@ fn execute_collection_command(
         tx_time: context.tx_time(),
         service_values: context.service_values(),
     };
-    let mut evaluation = evaluator.batch(&values);
-    let outcome = construct_outcome(outcome, &mut evaluation)?;
-    finish_declared(
+    let outcome = construct_outcome(outcome, &mut evaluator.batch(&values))?;
+    let hidden_cascade =
+        hidden_cascade_binding_index(snapshot, &facts, &delete_evidence, &mutations)?;
+    match (
+        finish_declared(
+            plan,
+            snapshot,
+            budget,
+            outcome,
+            mutations,
+            events,
+            embedding_writes,
+        ),
+        hidden_cascade,
+    ) {
+        (Err(ExecutionFault::ResourceLimit), Some(binding_index)) => cascade_binding_refusal(
+            bundle,
+            plan,
+            input,
+            snapshot,
+            context,
+            budget,
+            &mut evaluator,
+            binding_index,
+        ),
+        (result, _) => result,
+    }
+}
+
+/// The plan index of the first delete binding, in binding order, whose
+/// deleted children include a predecessor the caller's policy hides
+/// (ADR-0424 Amendment 2 item 4). A write set past the staged write bound
+/// that holds one answers that binding's cascade refusal, never
+/// `ResourceLimit`, so no answer depends on a hidden row's size.
+fn hidden_cascade_binding_index(
+    snapshot: &ReadSnapshot,
+    facts: &BorrowedInputCommandFacts<'_>,
+    evidence: &CollectionDeleteEvidence,
+    mutations: &[EntityMutation],
+) -> Result<Option<usize>, ExecutionFault> {
+    let held = snapshot.held_cascade_positions();
+    if held.is_empty() {
+        return Ok(None);
+    }
+    let deleted = mutations
+        .iter()
+        .filter(|mutation| mutation.is_delete())
+        .map(EntityMutation::target)
+        .collect::<BTreeSet<_>>();
+    let Some(slot) = evidence
+        .child_positions_by_binding
+        .iter()
+        .position(|positions| {
+            positions.iter().any(|position| {
+                held.binary_search(position).is_ok()
+                    && snapshot
+                        .cascade_predecessors()
+                        .get(*position)
+                        .is_some_and(|child| deleted.contains(child.target()))
+            })
+        })
+    else {
+        return Ok(None);
+    };
+    facts
+        .binding_plan_indices()
+        .get(slot)
+        .map(|index| Some(*index as usize))
+        .ok_or(ExecutionFault::Integrity)
+}
+
+/// The declared cascade refusal of the delete binding at `binding_index`,
+/// built from the input alone and with no mutation, exactly as an
+/// over-maximum cascade answers.
+#[allow(clippy::too_many_arguments)]
+fn cascade_binding_refusal(
+    bundle: &ContractBundle,
+    plan: &CommandPlan,
+    input: &CanonicalRecord,
+    snapshot: &ReadSnapshot,
+    context: &TransactionContext,
+    budget: EvaluationBudget,
+    evaluator: &mut ExpressionEvaluator<'_>,
+    binding_index: usize,
+) -> Result<ExecutionResult, ExecutionFault> {
+    let binding = plan
+        .bindings()
+        .get(binding_index)
+        .ok_or(ExecutionFault::Integrity)?;
+    let failure = binding.cascade_failure().ok_or(ExecutionFault::Integrity)?;
+    let empty_records = vec![None; plan.bindings().len()];
+    let values = RuntimeValues {
+        schema: bundle.schema(),
         plan,
-        snapshot,
-        budget,
-        outcome,
-        mutations,
-        events,
-        embedding_writes,
-    )
+        input,
+        records: &empty_records,
+        roots: &[],
+        tx_time: context.tx_time(),
+        service_values: context.service_values(),
+    };
+    let outcome = construct_outcome(failure, &mut evaluator.batch(&values))?;
+    finish_declared(plan, snapshot, budget, outcome, vec![], vec![], vec![])
+}
+
+/// Whether a create binding's key is occupied. An occupied row enters the
+/// snapshot as occupancy only, absent with its version retained, so the
+/// binding answers its duplicate outcome without its fields (ADR-0424
+/// Amendment 2 item 2).
+fn create_occupied(
+    snapshot: &ReadSnapshot,
+    binding: &BindingPlan,
+    observation: &EntityObservation,
+) -> bool {
+    binding.mode() == BindingMode::Create
+        && match observation {
+            EntityObservation::Present(_) => true,
+            EntityObservation::Absent(target) => matches!(
+                snapshot.read_dependencies().entity_expectation(target),
+                Some(riffdb_storage_api::ExpectedEntityState::Present(_))
+            ),
+        }
 }
 
 fn collection_binding_mutation(
@@ -3741,6 +3905,23 @@ fn validate_collection_delete_evidence(
     if used_ranges.len() != snapshot.ranges().len() {
         return Err(ExecutionFault::Integrity);
     }
+    // A cascade the read view cut off at the staged write bound answers its
+    // declared refusal (ADR-0424 Amendment 2 item 4); its predecessors are
+    // withheld, so they carry no delete record.
+    let mut withheld = BTreeSet::new();
+    for slot in snapshot.cascade_cut_off_bindings() {
+        let failed = failed_bindings
+            .get_mut(*slot)
+            .ok_or(ExecutionFault::Integrity)?;
+        *failed = true;
+        withheld.extend(
+            child_positions_by_binding
+                .get(*slot)
+                .ok_or(ExecutionFault::Integrity)?
+                .iter()
+                .copied(),
+        );
+    }
     if expected_children.len() != snapshot.cascade_predecessors().len()
         || expected_children
             .iter()
@@ -3749,7 +3930,11 @@ fn validate_collection_delete_evidence(
         || snapshot
             .cascade_predecessors()
             .iter()
-            .any(|observation| !matches!(observation, EntityObservation::Present(_)))
+            .enumerate()
+            .any(|(position, observation)| {
+                !withheld.contains(&position)
+                    && !matches!(observation, EntityObservation::Present(_))
+            })
     {
         return Err(ExecutionFault::Integrity);
     }

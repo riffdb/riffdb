@@ -87,6 +87,7 @@ pub(super) fn empty_outcome(
             index,
             binding,
             observation,
+            crate::create_occupied(snapshot, binding, observation),
         )? {
             failed = binding;
             break;

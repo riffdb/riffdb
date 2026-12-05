@@ -694,7 +694,7 @@ fn a_decision_retains_only_the_fields_its_policy_reads() {
     let mut fixture = DiscoveryFixture::new(1);
     let state = fixture.state.take().expect("fixture state");
     let row = fixture.documents[0][0].clone();
-    let mut decider = observation_decider(&state, None);
+    let mut decider = observation_decider(&state, None, &[]);
     decider
         .begin(&state.snapshot_request, &mut OverWideEvidence)
         .expect("begin");

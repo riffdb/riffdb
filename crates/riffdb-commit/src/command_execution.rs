@@ -6206,7 +6206,16 @@ where
     };
     let reserved = match indexed.reserve_capacity() {
         CheckedReserveDecision::Reserved(reserved) => reserved,
-        CheckedReserveDecision::CapacityUnavailable => return Err(capacity_unavailable()),
+        CheckedReserveDecision::OwnWriteSetExceedsCap => return Err(own_write_set_exceeds_cap()),
+        CheckedReserveDecision::CascadeRefusal(rejected) => {
+            return Err(after_rollback(
+                port,
+                administration_clock,
+                lifecycle,
+                telemetry,
+                rejected,
+            ));
+        }
         CheckedReserveDecision::BatchFull { prior, retry } => {
             return Ok(DetachEvaluatedOutcome::BatchFull { prior, retry });
         }
@@ -6561,7 +6570,13 @@ fn resolve_checked_reserve_decision<P, C>(
 ) -> Result<CheckedCommitCandidate<C>, CommandDriverContinuation> {
     match decision {
         CheckedReserveDecision::Reserved(reserved) => Ok(reserved),
-        CheckedReserveDecision::CapacityUnavailable => Err(capacity_unavailable()),
+        CheckedReserveDecision::OwnWriteSetExceedsCap => Err(own_write_set_exceeds_cap()),
+        // Only a retry is a cascade refusal's disposition.
+        CheckedReserveDecision::CascadeRefusal(RolledBackCandidateDisposition::Retry {
+            state,
+            ..
+        }) => Err(CommandDriverContinuation::Retry(state)),
+        CheckedReserveDecision::CascadeRefusal(_) => Err(internal_defect(lifecycle)),
         CheckedReserveDecision::BatchFull { .. } => Err(capacity_unavailable()),
         CheckedReserveDecision::StorageFailure(error) => {
             Err(proven_storage_failure(error, lifecycle))
@@ -6804,6 +6819,16 @@ fn proven_not_written_kind(write: &StorageError) -> CommandExecutionErrorKind {
         .map_or(CommandExecutionErrorKind::StorageUnavailable, |reason| {
             CommandExecutionErrorKind::StorageCapacity(reason)
         })
+}
+
+/// A command whose own write plan exceeds the accepted aggregate cap can
+/// never fit on retry, so it is the non-retryable `ResourceLimit`: nothing is
+/// written and the coordinator is neither stopped nor fenced (ADR-0039
+/// Amendment 1).
+fn own_write_set_exceeds_cap() -> CommandDriverContinuation {
+    CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
+        CommandExecutionErrorKind::ResourceLimit,
+    ))
 }
 
 fn capacity_unavailable() -> CommandDriverContinuation {
@@ -7227,20 +7252,29 @@ mod tests {
 
     #[test]
     fn accepted_aggregate_capacity_refusal_is_redacted_and_keeps_readiness_live() {
+        // ADR-0039 Amendment 1: a command's own write plan over the cap is
+        // the non-retryable ResourceLimit, with readiness live.
         let lifecycle = RecordingLifecycle::default();
         let Err(CommandDriverContinuation::Failed(error)) =
             resolve_checked_reserve_decision::<(), ()>(
-                CheckedReserveDecision::CapacityUnavailable,
+                CheckedReserveDecision::OwnWriteSetExceedsCap,
                 &lifecycle,
             )
         else {
             panic!("aggregate capacity refusal must fail the current attempt")
         };
 
-        assert_eq!(error.kind(), CommandExecutionErrorKind::StorageUnavailable);
-        assert_eq!(error.to_string(), "command storage is unavailable");
+        assert_eq!(error.kind(), CommandExecutionErrorKind::ResourceLimit);
         assert_eq!(lifecycle.fences.load(Ordering::Relaxed), 0);
         assert_eq!(lifecycle.stops.load(Ordering::Relaxed), 0);
+
+        // Group capacity, where other commands contribute, stays retryable:
+        // BatchFull resolves through this answer.
+        let CommandDriverContinuation::Failed(busy) = capacity_unavailable() else {
+            panic!("group capacity must fail the current attempt")
+        };
+        assert_eq!(busy.kind(), CommandExecutionErrorKind::StorageUnavailable);
+        assert_eq!(busy.to_string(), "command storage is unavailable");
     }
 
     #[test]

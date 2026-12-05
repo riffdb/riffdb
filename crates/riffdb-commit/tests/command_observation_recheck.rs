@@ -29,12 +29,13 @@ use riffdb_catalog::{
 use riffdb_commit::{
     AdministrationAuditInputView, AdministrationClock, AdministrationClockError, AdmissionClock,
     AdmissionClockError, ApplicationCommitNotificationError, ApplicationCommitNotificationSink,
-    CommandExecutionError, CommandExecutionPreparation, CommandExecutionResult, CommandExecutor,
-    CommandIdempotencyInspectionRequest, CommandIdempotencyInspector, CommandRequestControl,
-    CommittedOutcomeDisposition, CoordinatorWorkloadCapacity, PostEvaluationAuthorizationError,
-    PostEvaluationCommandAuthorizer, ProvenanceIdSource, ProvenanceIdSourceError,
-    RunningCommandCoordinator, ServiceUuidV7Source, ServiceUuidV7SourceError,
-    changed_observation_rechecks_for_test,
+    CommandExecutionError, CommandExecutionErrorKind, CommandExecutionPreparation,
+    CommandExecutionResult, CommandExecutor, CommandIdempotencyInspectionRequest,
+    CommandIdempotencyInspector, CommandRequestControl, CommittedOutcomeDisposition,
+    CoordinatorWorkloadCapacity, PostEvaluationAuthorizationError, PostEvaluationCommandAuthorizer,
+    ProvenanceIdSource, ProvenanceIdSourceError, RunningCommandCoordinator, ServiceUuidV7Source,
+    ServiceUuidV7SourceError, changed_observation_rechecks_for_test,
+    hidden_cascade_high_water_for_test,
 };
 use riffdb_conflict::{ConflictManagerConfig, ShardedConflictManager};
 use riffdb_contract_compiler::compile_contract_source;
@@ -286,10 +287,148 @@ contract ObservationRecheck version 1 {
     }
     return Deleted {}
   }
+  entity Folder {
+    key (org_id: uuid, folder_id: uuid)
+    field body: string<700000>
+    delete_policy cascade {
+      relationship Page.page_folder using Page.by_folder maximum 16
+    }
+  }
+  entity Page {
+    key (org_id: uuid, folder_id: uuid, page_id: uuid)
+    field open: bool
+    field body: string<1000000>
+    index by_folder (org_id, folder_id)
+    reference page_folder (org_id, folder_id) -> Folder(org_id, folder_id)
+    delete_policy no_inbound
+  }
+  aggregate Folders {
+    root Folder
+    child Page
+    partition_by org_id
+    conflict_key (org_id, folder_id)
+  }
+  row policy PageAccess on Page {
+    allow read when open == true
+    allow create when open == false || open == true
+    allow update when open == false || open == true
+    allow delete when open == false || open == true
+  }
+  command CreateFolder {
+    input request_key: string<128>
+    input org_id: uuid
+    input folder_id: uuid
+    input body: string<700000>
+    idempotency_key request_key
+    create Folder(org_id, folder_id) as folder else FolderExists {}
+    set folder.body = body
+    return FolderCreated {}
+  }
+  command CreatePage {
+    input request_key: string<128>
+    input org_id: uuid
+    input folder_id: uuid
+    input page_id: uuid
+    input open: bool
+    input body: string<1000000>
+    idempotency_key request_key
+    read Folder(org_id, folder_id) as folder else FolderMissing {}
+    create Page(org_id, folder_id, page_id) as page else PageExists {}
+    set page.open = open
+    set page.body = body
+    return PageCreated {}
+  }
+  command ShrinkPage {
+    input request_key: string<128>
+    input org_id: uuid
+    input folder_id: uuid
+    input page_id: uuid
+    idempotency_key request_key
+    mutate Page(org_id, folder_id, page_id) as page else PageMissing {}
+    overwrite page.body = "s"
+    return PageShrunk {}
+  }
+  bulk command DeleteFolder {
+    input request_key: string<128>
+    input org_id: uuid
+    input folder_ids: list<uuid, 1..1>
+    input big0: uuid
+    input big1: uuid
+    input big2: uuid
+    input big3: uuid
+    input big4: uuid
+    input big5: uuid
+    input big6: uuid
+    input big7: uuid
+    input big8: uuid
+    input big9: uuid
+    input big10: uuid
+    input big11: uuid
+    idempotency_key request_key
+    read Big(org_id, big0) as b0 else BigMissing {}
+    read Big(org_id, big1) as b1 else BigMissing {}
+    read Big(org_id, big2) as b2 else BigMissing {}
+    read Big(org_id, big3) as b3 else BigMissing {}
+    read Big(org_id, big4) as b4 else BigMissing {}
+    read Big(org_id, big5) as b5 else BigMissing {}
+    read Big(org_id, big6) as b6 else BigMissing {}
+    read Big(org_id, big7) as b7 else BigMissing {}
+    read Big(org_id, big8) as b8 else BigMissing {}
+    read Big(org_id, big9) as b9 else BigMissing {}
+    read Big(org_id, big10) as b10 else BigMissing {}
+    read Big(org_id, big11) as b11 else BigMissing {}
+    for folder_id in folder_ids {
+      delete Folder(org_id, folder_id) as folder else FolderMissing {}
+        cascade TooManyPages {}
+    }
+    return FolderDeleted {}
+  }
+  command CreateVaultBesideBigs {
+    input request_key: string<128>
+    input org_id: uuid
+    input vault_id: uuid
+    input big0: uuid
+    input big1: uuid
+    input big2: uuid
+    input big3: uuid
+    input big4: uuid
+    input big5: uuid
+    input big6: uuid
+    input big7: uuid
+    input big8: uuid
+    input big9: uuid
+    input big10: uuid
+    input big11: uuid
+    input big12: uuid
+    input big13: uuid
+    input big14: uuid
+    input big15: uuid
+    idempotency_key request_key
+    read Big(org_id, big0) as b0 else BigMissing {}
+    read Big(org_id, big1) as b1 else BigMissing {}
+    read Big(org_id, big2) as b2 else BigMissing {}
+    read Big(org_id, big3) as b3 else BigMissing {}
+    read Big(org_id, big4) as b4 else BigMissing {}
+    read Big(org_id, big5) as b5 else BigMissing {}
+    read Big(org_id, big6) as b6 else BigMissing {}
+    read Big(org_id, big7) as b7 else BigMissing {}
+    read Big(org_id, big8) as b8 else BigMissing {}
+    read Big(org_id, big9) as b9 else BigMissing {}
+    read Big(org_id, big10) as b10 else BigMissing {}
+    read Big(org_id, big11) as b11 else BigMissing {}
+    read Big(org_id, big12) as b12 else BigMissing {}
+    read Big(org_id, big13) as b13 else BigMissing {}
+    read Big(org_id, big14) as b14 else BigMissing {}
+    read Big(org_id, big15) as b15 else BigMissing {}
+    create Vault(org_id, vault_id) as vault else VaultExists {}
+    set vault.open = false
+    set vault.blob = "v"
+    return VaultCreated {}
+  }
 }
 "#;
 
-const COMMANDS: [&str; 9] = [
+const COMMANDS: [&str; 14] = [
     "CreateVault",
     "CreateBig",
     "ReadAll",
@@ -299,6 +438,11 @@ const COMMANDS: [&str; 9] = [
     "MarkDocumentSeen",
     "CreateNote",
     "DeleteDocument",
+    "CreateFolder",
+    "CreatePage",
+    "ShrinkPage",
+    "DeleteFolder",
+    "CreateVaultBesideBigs",
 ];
 
 struct RecheckDatabase {
@@ -858,6 +1002,14 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
         .find(|entity| entity.name() == "Vault")
         .expect("Vault entity")
         .id();
+    let page = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "Page")
+        .expect("Page entity")
+        .id();
     CapabilityGrantV1::new(
         TenantScope::Global,
         PartitionScopeV1::All,
@@ -879,6 +1031,18 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
                     vec![
                         CapabilityRowPolicyOperationV1::Read,
                         CapabilityRowPolicyOperationV1::Create,
+                    ],
+                )
+                .expect("row policy binding"),
+                CapabilityRowPolicyBindingV1::new(
+                    lineage.clone(),
+                    RowPolicyName::new("PageAccess").expect("policy"),
+                    page,
+                    vec![
+                        CapabilityRowPolicyOperationV1::Read,
+                        CapabilityRowPolicyOperationV1::Create,
+                        CapabilityRowPolicyOperationV1::Update,
+                        CapabilityRowPolicyOperationV1::Delete,
                     ],
                 )
                 .expect("row policy binding"),
@@ -1221,6 +1385,7 @@ fn uuid_v7_from_counter(counter: u64) -> [u8; 16] {
 fn outcome_or_failure(harness: &Harness, command: &str, result: &CommandExecutionResult) -> String {
     match result {
         CommandExecutionResult::Committed(_) => harness.database.outcome_name(command, result),
+        CommandExecutionResult::ExecutionFailed(failed) => format!("{:?}", failed.code()),
         other => format!("{other:?}"),
     }
 }
@@ -1373,5 +1538,306 @@ fn a_hidden_read_row_answers_absent_whatever_its_size() {
         read_all(0x41, 0x62),
         absent,
         "a hidden row's size must not change the answer"
+    );
+}
+
+const MEGABYTE: usize = 1_000_000;
+
+impl Harness {
+    fn expect_outcome(
+        &self,
+        command: &'static str,
+        fields: Vec<(&'static str, CanonicalValue)>,
+        expected: &str,
+    ) {
+        let result = self
+            .execute(self.prepare(command, fields))
+            .unwrap_or_else(|error| panic!("{command} completes: {error:?}"));
+        assert_eq!(self.database.outcome_name(command, &result), expected);
+    }
+
+    /// Commits one small Big with id byte `big` and returns its sequence.
+    fn commit_sequence_now(&self, big: u8) -> CommitSequence {
+        let result = self
+            .execute(self.prepare(
+                "CreateBig",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("big_id", CanonicalValue::Uuid([big; 16])),
+                    ("body", CanonicalValue::string("s").expect("body")),
+                ],
+            ))
+            .expect("CreateBig completes");
+        committed_sequence(&result)
+    }
+
+    /// Bigs `0x50 | n` for `n` below `count`, each holding `body`.
+    fn create_bigs(&self, count: u8, body: &str) {
+        for big in 0..count {
+            self.expect_outcome(
+                "CreateBig",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("big_id", CanonicalValue::Uuid([0x50 | big; 16])),
+                    ("body", CanonicalValue::string(body).expect("body")),
+                ],
+                "BigCreated",
+            );
+        }
+    }
+
+    /// A folder whose body is `folder_body` and whose `pages` closed pages,
+    /// hidden from the principal's Read policy, each hold `page_body`.
+    fn create_folder(&self, folder: u8, folder_body: &str, pages: u8, open: bool, page_body: &str) {
+        self.expect_outcome(
+            "CreateFolder",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("folder_id", CanonicalValue::Uuid([folder; 16])),
+                ("body", CanonicalValue::string(folder_body).expect("body")),
+            ],
+            "FolderCreated",
+        );
+        for page in 0..pages {
+            self.expect_outcome(
+                "CreatePage",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("folder_id", CanonicalValue::Uuid([folder; 16])),
+                    ("page_id", CanonicalValue::Uuid([page; 16])),
+                    ("open", CanonicalValue::Bool(open)),
+                    ("body", CanonicalValue::string(page_body).expect("body")),
+                ],
+                "PageCreated",
+            );
+        }
+    }
+
+    fn delete_folders_preparation(&self, folders: &[u8]) -> CommandExecutionPreparation {
+        let key = format!(
+            "DeleteFolder-{}",
+            self.database.request_counter.load(Ordering::Relaxed)
+        );
+        self.delete_folders_preparation_with_key(folders, key)
+    }
+
+    fn delete_folders_preparation_with_key(
+        &self,
+        folders: &[u8],
+        key: String,
+    ) -> CommandExecutionPreparation {
+        let mut fields = vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            (
+                "folder_ids",
+                CanonicalValue::list(
+                    folders
+                        .iter()
+                        .map(|folder| CanonicalValue::Uuid([*folder; 16]))
+                        .collect(),
+                )
+                .expect("folder ids"),
+            ),
+        ];
+        let names = [
+            "big0", "big1", "big2", "big3", "big4", "big5", "big6", "big7", "big8", "big9",
+            "big10", "big11",
+        ];
+        for (big, name) in names.into_iter().enumerate() {
+            fields.push((name, CanonicalValue::Uuid([0x50 | big as u8; 16])));
+        }
+        self.prepare_with_key("DeleteFolder", key, fields)
+    }
+
+    /// The answer `DeleteFolder` gives for `folders`: its outcome name, or
+    /// the execution failure it ends with.
+    fn delete_folders(&self, folders: &[u8]) -> String {
+        match self.execute(self.delete_folders_preparation(folders)) {
+            Ok(result) => outcome_or_failure(self, "DeleteFolder", &result),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+}
+
+// req: RAP-007
+#[test]
+fn a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size() {
+    let harness = Harness::new("hidden-create", 0x54);
+    let megabyte = "b".repeat(MEGABYTE);
+    // Both vaults are closed, so the principal's Read policy hides them.
+    for (vault, blob) in [(0x41u8, megabyte.as_str()), (0x43u8, "s")] {
+        harness.expect_outcome(
+            "CreateVault",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("vault_id", CanonicalValue::Uuid([vault; 16])),
+                ("open", CanonicalValue::Bool(false)),
+                ("blob", CanonicalValue::string(blob).expect("blob")),
+            ],
+            "VaultCreated",
+        );
+    }
+    harness.create_bigs(16, &megabyte);
+    let create = |vault: u8| {
+        let mut fields = vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            ("vault_id", CanonicalValue::Uuid([vault; 16])),
+        ];
+        let names = [
+            "big0", "big1", "big2", "big3", "big4", "big5", "big6", "big7", "big8", "big9",
+            "big10", "big11", "big12", "big13", "big14", "big15",
+        ];
+        for (big, name) in names.into_iter().enumerate() {
+            fields.push((name, CanonicalValue::Uuid([0x50 | big as u8; 16])));
+        }
+        match harness.execute(harness.prepare("CreateVaultBesideBigs", fields)) {
+            Ok(result) => outcome_or_failure(&harness, "CreateVaultBesideBigs", &result),
+            Err(error) => format!("{error:?}"),
+        }
+    };
+    let small = create(0x43);
+    assert_eq!(small, "VaultExists");
+    // Sixteen visible 1 MB reads leave less than 1 MB of the read-state
+    // bound, so an occupied row that were still read and charged would stop
+    // the create at the bound.
+    assert_eq!(
+        create(0x41),
+        small,
+        "an occupied row's size must not change a create's answer"
+    );
+}
+
+// req: RAP-007
+#[test]
+fn hidden_cascade_children_never_change_a_visible_delete_answer() {
+    let harness = Harness::new("hidden-children", 0x55);
+    let megabyte = "p".repeat(MEGABYTE);
+    harness.create_bigs(12, &megabyte);
+    // The principal may delete both folders and every page, but reads no
+    // closed page. 0x71's five pages hold 1 MB each, 0x72's are small.
+    harness.create_folder(0x71, "f", 5, false, &megabyte);
+    harness.create_folder(0x72, "f", 5, false, "p");
+    let small = harness.delete_folders(&[0x72]);
+    assert_eq!(small, "FolderDeleted");
+    // The command's twelve visible 1 MB reads and the five hidden 1 MB
+    // children together exceed the 16 MiB read-state bound, while the
+    // children's delete records fit the write bound: hidden children that
+    // were still charged as read would stop the delete at the bound.
+    assert_eq!(
+        harness.delete_folders(&[0x71]),
+        small,
+        "hidden children's size must not change a visible delete's answer"
+    );
+}
+
+// req: RAP-007, RAP-011
+#[test]
+fn an_over_bound_hidden_cascade_answers_its_refusal_and_holds_at_most_the_write_bound() {
+    let harness = Harness::new("hidden-cut-off", 0x56);
+    let megabyte = "p".repeat(MEGABYTE);
+    harness.create_bigs(12, "b");
+    // Sixteen hidden 1 MB children: their delete records alone pass the
+    // evaluated command bound, which a smaller row set would fit.
+    harness.create_folder(0x73, "f", 16, false, &megabyte);
+    assert_eq!(harness.delete_folders(&[0x73]), "TooManyPages");
+    let held = hidden_cascade_high_water_for_test(harness.capability());
+    assert!(
+        held > 0 && held <= riffdb_storage_api::MAX_STAGED_WRITE_BYTES,
+        "the read held {held} bytes of hidden children, past the staged write bound"
+    );
+
+    // Nine hidden 1 MB children fit the evaluated bound, but their delete
+    // records cannot stage within the staged write bound: the delete
+    // answers its cascade refusal, not a storage failure.
+    harness.create_folder(0x74, "f", 9, false, &megabyte);
+    assert_eq!(harness.delete_folders(&[0x74]), "TooManyPages");
+    // A child read before the refusal shrinks ahead of a delete evaluated
+    // against the larger child: the shrink commits first, the delete's read
+    // set holds that child's version, so it is evaluated again and, with the
+    // children now within the bound, deletes.
+    let [held, replayed, shrunk, deleted] = harness.execute_queued_behind_held_writer(
+        harness.holder(0x14),
+        harness.prepare(
+            "ShrinkPage",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("folder_id", CanonicalValue::Uuid([0x74; 16])),
+                ("page_id", CanonicalValue::Uuid([0; 16])),
+            ],
+        ),
+        harness.delete_folders_preparation(&[0x74]),
+    );
+    assert_holder_and_replay(&harness, &held, &replayed);
+    assert_eq!(
+        harness.database.outcome_name("ShrinkPage", &shrunk),
+        "PageShrunk"
+    );
+    assert!(committed_sequence(&shrunk) < committed_sequence(&deleted));
+    assert_eq!(
+        harness.database.outcome_name("DeleteFolder", &deleted),
+        "FolderDeleted",
+        "a change to a hidden child read before the refusal must reevaluate the delete"
+    );
+}
+
+// req: RAP-007
+#[test]
+fn other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refusal() {
+    let harness = Harness::new("hidden-staging", 0x57);
+    let megabyte = "p".repeat(MEGABYTE);
+    let folder_body = "f".repeat(700_000);
+    harness.create_bigs(12, "b");
+    // Fifteen hidden 1 MB children fit the evaluated command bound on their
+    // own; the parent's own 700 KB delete record takes the command past it.
+    harness.create_folder(0x75, &folder_body, 15, false, &megabyte);
+    harness.create_folder(0x76, &folder_body, 15, false, "p");
+    assert_eq!(harness.delete_folders(&[0x76]), "FolderDeleted");
+    assert_eq!(
+        harness.delete_folders(&[0x75]),
+        "TooManyPages",
+        "a write set past the bound with hidden children answers the cascade refusal"
+    );
+    // Visible children are unchanged: past the bound they still stop the
+    // delete with ResourceLimit.
+    harness.create_folder(0x77, &folder_body, 15, true, &megabyte);
+    let visible = harness.delete_folders(&[0x77]);
+    assert!(
+        visible.contains("ResourceLimit"),
+        "visible children past the bound answer ResourceLimit: {visible}"
+    );
+}
+
+// req: RAP-011
+#[test]
+fn a_write_set_over_the_cap_on_its_own_answers_resource_limit() {
+    let harness = Harness::new("write-set-cap", 0x58);
+    let megabyte = "p".repeat(MEGABYTE);
+    harness.create_bigs(12, "b");
+    // Ten visible 1 MB children fit the read-state and evaluated command
+    // bounds, but their delete records, each charged with its complete prior
+    // image twice in the conservative envelope bound, pass the 16 MiB cap on
+    // their own. No other command is in flight, so no retry can fit.
+    harness.create_folder(0x78, "f", 10, true, &megabyte);
+    let sequence_before = harness.commit_sequence_now(0x5c);
+    let key = "write-set-cap-delete".to_owned();
+    for attempt in ["first", "retry"] {
+        let answer = match harness
+            .execute(harness.delete_folders_preparation_with_key(&[0x78], key.clone()))
+        {
+            Ok(result) => panic!("{attempt}: the over-cap delete committed: {result:?}"),
+            Err(error) => error.kind(),
+        };
+        assert_eq!(
+            answer,
+            CommandExecutionErrorKind::ResourceLimit,
+            "{attempt}: a write set over the cap on its own is a non-retryable resource limit"
+        );
+    }
+    // Nothing was written: the next commit takes the very next sequence.
+    let sequence_after = harness.commit_sequence_now(0x5d);
+    assert_eq!(
+        sequence_after.get(),
+        sequence_before.get() + 1,
+        "the refused delete assigned no sequence"
     );
 }

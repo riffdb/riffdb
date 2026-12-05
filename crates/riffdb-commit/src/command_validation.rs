@@ -653,8 +653,13 @@ fn command_policy_transitions<C>(
             });
         }
     }
-    for observation in command.current().cascade_predecessors() {
+    for (index, observation) in command.current().cascade_predecessors().iter().enumerate() {
         let EntityObservation::Present(record) = observation else {
+            // A predecessor withheld by a cut-off stages no delete record and
+            // influenced only its binding's refusal (ADR-0424 Amendment 2).
+            if command.current().cascade_predecessor_is_withheld(index) {
+                continue;
+            }
             return Err(());
         };
         if entity_is_policy_protected(command.resolved(), record.target().entity_type_id()) {
@@ -996,6 +1001,27 @@ where
             candidate,
             CandidateValidationRejection::UniqueConflict,
         )
+    }
+
+    /// The delete binding slot whose hidden cascade predecessors answer
+    /// this command's cascade refusal when its write set cannot stage.
+    pub(super) fn hidden_cascade_slot(&self) -> Option<usize> {
+        self.attempt.hidden_cascade_slot()
+    }
+
+    /// Rolls back and evaluates again with the binding at `slot` cut off
+    /// (ADR-0424 Amendment 2 item 4).
+    pub(super) fn reject_for_cascade_refusal(self, slot: usize) -> RolledBackCandidateDisposition {
+        let Self {
+            seal: _,
+            attempt,
+            candidate,
+            current,
+            mutation_positions,
+        } = self;
+        drop(current);
+        drop(mutation_positions);
+        attempt.reject_for_cascade_refusal(candidate, slot)
     }
 
     pub(super) fn reserve_capacity(

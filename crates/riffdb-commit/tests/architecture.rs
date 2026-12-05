@@ -524,7 +524,7 @@ fn command_index_derivation_preserves_the_sealed_storage_progression_chain() {
         "Ok(EncodedWriteSetUpperBoundResultV1::Fits(bound))",
         "EncodedWriteSetUpperBoundResultV1::ExceedsAcceptedAggregateCap(_codec_origin)",
         "Err(_) => SequenceFreeWriteSetSizing::Integrity",
-        "return CheckedReserveDecision::CapacityUnavailable",
+        "return CheckedReserveDecision::OwnWriteSetExceedsCap",
         "match checked.reserve_capacity(write_plan)",
         "checked.capacity_reserved().write_plan() == &expected_write_plan",
         "pub(super) fn assign_sequence(self)",
@@ -584,7 +584,7 @@ fn command_index_derivation_preserves_the_sealed_storage_progression_chain() {
         .map(|(body, _)| body)
         .expect("origin-specific sequence-free capacity branch");
     assert!(capacity_branch.contains("drop(checked);"));
-    assert!(capacity_branch.contains("return CheckedReserveDecision::CapacityUnavailable;"));
+    assert!(capacity_branch.contains("return CheckedReserveDecision::OwnWriteSetExceedsCap;"));
     assert!(!capacity_branch.contains("checked.reserve_capacity"));
     assert!(!production.contains("fn exact_mutation_positions("));
     for sole_call in [
@@ -1100,7 +1100,7 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
         "pub(crate) fn evaluate_acquired_command_attempt(",
         ".acquire_mut(",
         ".lookup_admission(acquired.lookup_candidates().clone())",
-        "read_published(&mut state, snapshots, request, false)?",
+        "read_published(&mut state, snapshots, request, None)?",
         "if !snapshot_matches_request(&state.snapshot_request, &raw_snapshot)",
         ".materialize_command_snapshot_for_input(",
         "state.completed_attempts >= MAX_COMMAND_EVALUATION_ATTEMPTS_V1",
@@ -1214,7 +1214,7 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
         .find("check_request_control(state.deadline, &state.cancellation)?;")
         .expect("post-Pending control point");
     let snapshot_read = checked_evaluation
-        .find("read_published(&mut state, snapshots, request, false)?")
+        .find("read_published(&mut state, snapshots, request, None)?")
         .expect("snapshot read");
     assert!(lower < post_lookup_control);
     assert!(post_lookup_control < snapshot_read);
@@ -1512,10 +1512,9 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
         })
         .map(|(body, _)| body)
         .expect("checked reserve-decision resolution");
-    assert!(
-        reserve_resolution
-            .contains("CheckedReserveDecision::CapacityUnavailable => Err(capacity_unavailable())")
-    );
+    assert!(reserve_resolution.contains(
+        "CheckedReserveDecision::OwnWriteSetExceedsCap => Err(own_write_set_exceeds_cap())"
+    ));
     assert!(
         reserve_resolution
             .contains("CheckedReserveDecision::BatchFull { .. } => Err(capacity_unavailable())")

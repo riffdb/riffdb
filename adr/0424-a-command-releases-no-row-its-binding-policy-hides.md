@@ -53,6 +53,14 @@ obligations:
     package: WP-1022
     proof: a_hidden_delete_row_answers_absent_whatever_its_cascade_holds
     says: 'Amendment 1: a delete binding of a hidden cascade parent whose children exceed the read-state bound answers the missing-key outcome, while the same delete over the visible parent answers ResourceLimit.'
+  - id: OBL-0424-11
+    package: WP-1022
+    proof: a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size
+    says: 'Amendment 2: a create over a hidden 1 MB row beside sixteen visible 1 MB reads answers the duplicate outcome, as it does over a small row.'
+  - id: OBL-0424-12
+    package: WP-1022
+    proof: hidden_cascade_children_never_change_a_visible_delete_answer
+    says: 'Amendment 2: a visible parent whose hidden children, with the command''s visible reads, exceed the read-state bound answers as it does with small hidden children.'
 review_triggers:
   - A runtime evaluation, outcome, event, execution failure or diagnostic of a command can depend on a protected row before decision 1 has authorized its observation.
   - A hidden row is answered other than by its binding's declared absence outcome, or, for an initialized binding or a root-validation read, other than by AuthorizationDenied with nothing persisted.

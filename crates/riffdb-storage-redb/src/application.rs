@@ -32,7 +32,7 @@ use riffdb_storage_api::{
     IdempotencyIdentityKey, IdempotencyLookupCandidatesV1, IndexEntryMutationV1,
     IndexEpochPosition, IndexRangeEntry, IndexRangeTarget, MAX_INDEX_SCAN_INSPECTED_ENTRIES,
     NonEmptyCommandBatch, PartitionIndexTarget, ProvenanceIdCollision, ReadDependencies,
-    ReadDependency, ReadSnapshot, ReadSnapshotBuilder, SnapshotRequest, StagedBatchMetrics,
+    ReadSnapshot, ReadSnapshotBuilder, SnapshotRequest, StagedBatchMetrics,
     StagedCommandAuditLinkEvidenceV1, StagedCommandEvidenceV1, StorageError, StorageErrorKind,
     StorageValueError, StoredAdmissionStateV1, StoredCommandCapsuleV2, StoredCommandSegmentV1,
     StoredEventRouteV1, StoredExecutionFailedV1, StoredIndexEpochV1, StoredOutboxIntentV1,
@@ -1205,10 +1205,14 @@ fn read_transaction_local_snapshot(
             &mut evidence,
         )?;
     }
-    for target in request.cascade_targets() {
-        snapshot
-            .push_cascade_predecessor(entity_observation_from_access(&core.access, target)?.0)
-            .map_err(materialization_value)?;
+    while let Some(target) = snapshot.next_cascade_target() {
+        let observation = entity_observation_from_access(&core.access, target)?.0;
+        snapshot.push_decided_cascade_predecessor(
+            decider.as_deref_mut(),
+            &mut evidence,
+            observation,
+            materialization_value,
+        )?;
     }
     for (position, target) in request.range_targets().iter().enumerate() {
         let epoch = core
@@ -3247,9 +3251,16 @@ fn current_state_uncached(
                 .push_root_validation(entity_observation_from_table(&entities, target)?)
                 .map_err(materialization_value)?;
         }
-        for target in request.cascade_targets() {
+        for (index, target) in request.cascade_targets().iter().enumerate() {
+            // A predecessor past a cut-off is never read (ADR-0424
+            // Amendment 2).
+            let observation = if request.cascade_target_is_unread(index) {
+                EntityObservation::Absent(target.clone())
+            } else {
+                entity_observation_from_table(&entities, target)?
+            };
             builder
-                .push_cascade_predecessor(entity_observation_from_table(&entities, target)?)
+                .push_cascade_predecessor(observation)
                 .map_err(materialization_value)?;
         }
     }
@@ -3284,9 +3295,14 @@ fn current_state_cached(
             .push_root_validation(cached_entity_observation(core, target)?)
             .map_err(materialization_value)?;
     }
-    for target in request.cascade_targets() {
+    for (index, target) in request.cascade_targets().iter().enumerate() {
+        let observation = if request.cascade_target_is_unread(index) {
+            EntityObservation::Absent(target.clone())
+        } else {
+            cached_entity_observation(core, target)?
+        };
         builder
-            .push_cascade_predecessor(cached_entity_observation(core, target)?)
+            .push_cascade_predecessor(observation)
             .map_err(materialization_value)?;
     }
     for target in request.range_targets() {
@@ -3633,24 +3649,12 @@ fn epoch_position_from_access(
     Ok(IndexEpochPosition::Value(record.epoch()))
 }
 
+/// Every dependency the transaction-current state proves, cascade
+/// predecessors included, exactly as the evaluated snapshot retained them.
 fn dependencies_from_current(
     current: &TransactionCurrentState,
 ) -> Result<ReadDependencies, StorageError> {
-    ReadDependencies::new(
-        current
-            .binding_and_root_positions()
-            .filter_map(|position| current.entity_dependency(position))
-            .chain(
-                current
-                    .ranges()
-                    .iter()
-                    .map(|range| ReadDependency::IndexRangeEpoch {
-                        target: range.target().clone(),
-                        expected: range.epoch(),
-                    }),
-            ),
-    )
-    .map_err(invariant_value)
+    current.read_dependencies().map_err(invariant_value)
 }
 
 fn provenance_exists(core: &BatchCore, provenance_id: ProvenanceId) -> Result<bool, StorageError> {

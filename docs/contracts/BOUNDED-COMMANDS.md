@@ -226,7 +226,11 @@ application therefore use the same paths as any other bounded collection delete.
 Duplicate collection keys or distinct mutable bindings resolving to the same entity target reject
 the whole command with a typed validation error without stopping the commit coordinator. Commands
 whose materialized read state or scan page exceeds the fixed storage size limits fail with
-`ExecutionFailureCode::ResourceLimit` rather than stopping the coordinator. All expanded effects,
+`ExecutionFailureCode::ResourceLimit` rather than stopping the coordinator. A command whose own
+write set, sized before any sequence is assigned, exceeds the 16 MiB staged-write cap fails with
+the non-retryable `ResourceLimit` error and writes nothing, since no retry can fit; group or
+storage capacity pressure from other commands still answers the retryable `StorageUnavailable`.
+All expanded effects,
 the typed outcome, events, provenance, idempotency record, and commit record are one atomic command
 result. A crash or retry can expose only the complete persisted result or complete absence; an
 element-level partial result is not part of the protocol.

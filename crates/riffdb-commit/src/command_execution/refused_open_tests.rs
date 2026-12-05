@@ -190,6 +190,16 @@ impl TransactionLocalCommandBatch for RefusingBatch {
     ) -> Result<ReadSnapshot, StorageError> {
         Err(unavailable())
     }
+
+    // A create binding's occupied row is decided in the read view
+    // (ADR-0424 Amendment 2), so the plan's read takes the decided path.
+    fn read_transaction_local_decided_snapshot(
+        &self,
+        _request: SnapshotRequest,
+        _decider: &mut dyn riffdb_storage_api::SnapshotObservationDecider,
+    ) -> Result<ReadSnapshot, StorageError> {
+        Err(unavailable())
+    }
 }
 
 impl DetachedCommandGroupBatch for RefusingBatch {
@@ -371,6 +381,13 @@ impl TransactionLocalCommandBatch for StagedPrior {
     fn read_transaction_local_snapshot(
         &self,
         _request: SnapshotRequest,
+    ) -> Result<ReadSnapshot, StorageError> {
+        match self.never {}
+    }
+    fn read_transaction_local_decided_snapshot(
+        &self,
+        _request: SnapshotRequest,
+        _decider: &mut dyn riffdb_storage_api::SnapshotObservationDecider,
     ) -> Result<ReadSnapshot, StorageError> {
         match self.never {}
     }

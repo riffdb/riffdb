@@ -50,6 +50,7 @@ use riffdb_types::{
 use crate::command_attempt::{
     PendingCommandAttempts, PostApplyCommandEvidence, RolledBackCandidateDisposition,
 };
+use crate::command_observation_policy::CascadeGroup;
 #[cfg(test)]
 use crate::command_validation::CheckedCandidateSeal;
 use crate::command_validation::{
@@ -73,8 +74,9 @@ pub(super) enum CascadeDiscoveryDecision {
     /// restrict/cascade-limit failure).
     Complete,
     /// Exact child predecessors must be reread with the same range evidence in
-    /// one consistent storage view.
-    ReadPredecessors(Box<SnapshotRequest>),
+    /// one consistent storage view, grouped by the delete binding that
+    /// cascades to them.
+    ReadPredecessors(Box<SnapshotRequest>, Vec<CascadeGroup>),
 }
 
 pub(super) fn lower_cascade_discovery(
@@ -99,11 +101,13 @@ pub(super) fn lower_cascade_discovery(
     let plan = resolved.plan();
     let schema = resolved.bundle().bundle().schema();
     let mut child_targets = Vec::new();
+    let mut groups = Vec::new();
     let mut has_cascade = false;
-    for (plan_index, key) in facts
+    for (slot, (plan_index, key)) in facts
         .binding_plan_indices()
         .iter()
         .zip(facts.binding_entity_keys())
+        .enumerate()
     {
         let binding = plan
             .bindings()
@@ -142,6 +146,7 @@ pub(super) fn lower_cascade_discovery(
                     .collect()
             }
         };
+        let first_child = child_targets.len();
         for (source_entity, index_id, _maximum, cascade) in specifications {
             let expected = derive_delete_range_target(
                 schema,
@@ -179,6 +184,12 @@ pub(super) fn lower_cascade_discovery(
                 );
             }
         }
+        if child_targets.len() > first_child {
+            groups.push(CascadeGroup {
+                slot,
+                positions: first_child..child_targets.len(),
+            });
+        }
     }
     if !has_cascade || child_targets.is_empty() {
         return Ok(CascadeDiscoveryDecision::Complete);
@@ -199,9 +210,10 @@ pub(super) fn lower_cascade_discovery(
         bounded_ranges,
     )
     .map_err(|_| CommandIndexError::internal_defect())?;
-    Ok(CascadeDiscoveryDecision::ReadPredecessors(Box::new(
-        request,
-    )))
+    Ok(CascadeDiscoveryDecision::ReadPredecessors(
+        Box::new(request),
+        groups,
+    ))
 }
 
 pub(super) fn derive_delete_range_target(
@@ -794,11 +806,18 @@ where
 /// Closed result of deriving and reserving the exact sequence-free write plan.
 pub(super) enum CheckedReserveDecision<P, C> {
     Reserved(CheckedCommitCandidate<C>),
-    CapacityUnavailable,
+    /// The command's own frozen sequence-free write plan exceeds the
+    /// accepted aggregate cap. It is sized from this command alone, so no
+    /// retry can fit (ADR-0039 Amendment 1).
+    OwnWriteSetExceedsCap,
     BatchFull {
         prior: P,
         retry: Box<PendingCommandAttempts>,
     },
+    /// The write set cannot stage while a cascade holds a hidden
+    /// predecessor: the candidate is rolled back and the command evaluated
+    /// again with that cascade cut off (ADR-0424 Amendment 2 item 4).
+    CascadeRefusal(crate::command_attempt::RolledBackCandidateDisposition),
     ProvenanceIdCollision,
     EpochExhausted,
     StorageFailure(StorageError),
@@ -930,8 +949,13 @@ where
         ) {
             SequenceFreeWriteSetPreparation::Ready(write_plan) => *write_plan,
             SequenceFreeWriteSetPreparation::CapacityUnavailable => {
+                if let Some(slot) = checked.hidden_cascade_slot() {
+                    return CheckedReserveDecision::CascadeRefusal(
+                        checked.reject_for_cascade_refusal(slot),
+                    );
+                }
                 drop(checked);
-                return CheckedReserveDecision::CapacityUnavailable;
+                return CheckedReserveDecision::OwnWriteSetExceedsCap;
             }
             SequenceFreeWriteSetPreparation::Integrity => {
                 drop(checked);
