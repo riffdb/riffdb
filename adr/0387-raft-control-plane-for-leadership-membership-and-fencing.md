@@ -755,6 +755,163 @@ in the writer's memory instead, which a restart loses.
    first, tagged `CPC-029`:
    `a_permission_survives_its_primary_designated_again_after_its_own_hand_off`.
 
+### Amendment 8: member streams write no audit row, and a switchover closes admission only for an attached target (proposed 2026-12-05; exact text not yet accepted)
+
+A stress run of `a_reused_switchover_request_id_with_another_target_is_refused`
+on 2026-12-05 found that a switchover can livelock. The stream-audit amendment
+(SPEC "Accepted amendment: administrative replication stream audit") audits
+every `StreamChangelog` establishment, so Amendment 1 item 1 counts it as an
+audited operation. Amendment 5 item 4 refuses every audited operation while
+admission is closed for a hand-off. The switchover's step 3 (Amendment 2 item
+4) then waits for an acknowledgement that cannot arrive:
+
+- The target's stream was establishing when P closed admission. Its
+  `Succeeded` row was refused (`AdmissionClosed`) and the stream ended.
+- Every reopen during the hold was refused `UNAVAILABLE` before it started.
+  A quiet stream also ends at ADR-0416's 30 s idle limit, so the same thing
+  happens to a stream that was attached.
+- Each attempt held admission for L, reverted and answered `TARGET_BEHIND`.
+- An operator retrying at once kept admission closed almost all the time, and
+  the target's backed-off reopens kept landing inside a hold. The run saw 144
+  reverts and 14 refused reopens in about four minutes; every thread was idle.
+
+PostgreSQL logs a replication connection (`log_replication_commands`) and
+writes no audit row for it. etcd's leadership transfer starts only once the
+target's log matches the leader's. This amendment follows both.
+
+1. **No audit rows for member streams.** A member stream is a
+   `StreamChangelog` exchange that the cluster listener bound to a recorded
+   member under ADR-0393 decision 8 (`CPC-021`) before it called the service.
+   That covers each phase a member opens: `Follower` (resume on its
+   registration hold), `Bootstrap` (a learner's or a rebuilt member's held
+   snapshot, ADR-0393 decision 7), `Attach`, and `Tail` with a leaf that names
+   a member. No member stream writes a service-audit row: no `Started`,
+   `Succeeded`, `Denied`, `Cancelled` or `Failed`. Every other check is
+   unchanged:
+   - NET-004's credential and `ReplicateChangelog` authorization, and the
+     service's current-policy rechecks before and after source admission;
+   - decision 8's leaf binding, validity and membership rechecks;
+   - ADR-0410's registration gate (`CPC-024`).
+
+   A request refused before it is bound (`NOT_MEMBER`, no member, or a policy
+   denial at binding) wrote no row before this amendment and writes none now.
+   Unchanged and still audited: every stream on the application listener
+   (backup, export, plain tails), `FenceEvidence`, and every stream in a
+   deployment without a control plane.
+2. **Operator log lines instead.** A primary logs each member stream it
+   establishes as `RDB-LOG-0313` (member stream opened) and each one that ends
+   as `RDB-LOG-0314` (member stream ended). A line names only:
+   - the member's node id;
+   - the phase: `follower`, `bootstrap`, `attach` or `tail`;
+   - for `RDB-LOG-0314`, a closed reason class: idle limit, lifetime, source
+     closed, refusal (its typed refusal name), denial, cancellation or
+     transport failure.
+
+   It carries no hold id, position, hash, address, certificate, credential or
+   principal reference. Each (member, code, reason) is logged at most once a
+   minute. The next line for it carries the number of lines it suppressed.
+   The tracked set is bounded by `MAX_CLUSTER_MEMBERS` times the code-and-reason
+   pairs, as `RDB-LOG-0312` is. Bounded security telemetry for a denial between
+   frames is unchanged.
+3. **Closed admission.** Amendment 1 item 1 no longer classifies
+   `StreamChangelog` as audited on a member stream; the service learns that
+   the stream is bound from the transport, never from the request. Amendment 1
+   item 3 still refuses a member stream as retryable `UNAVAILABLE`, before it
+   starts, while admission is closed for any reason other than a hand-off. A
+   primary closed for a hand-off (Amendment 5 item 4, in memory or by the
+   record) serves member streams as an open primary does. An open that is
+   already establishing when the hold begins completes, because nothing in it
+   asks the writer to append. The stream's acknowledgements take ADR-0413's
+   path unchanged.
+4. **Attached-target precondition.** Before Amendment 2 item 4's step 2, P
+   checks the target. It closes admission only if both hold at that moment:
+   - **Attached:** P holds an established, unclosed member stream bound to the
+     target.
+   - **Acknowledging:** on that stream, the target's latest accepted
+     acknowledgement (its acknowledging open counts as one) either names P's
+     durable tail, or was accepted less than L ago.
+
+   Otherwise P answers `TARGET_BEHIND` at once. It has not closed admission,
+   written no `ControlHandoffV1` and not held the gate. The switchover's
+   `Started` row and its terminal row are written as for any refusal
+   (Amendment 6). Step 3's wait of at most L, and its revert, are unchanged for
+   a target that passed the check and then fell behind.
+5. **Revert and retry bound.** A hold that ends without the target's
+   acknowledgement reverts by Amendment 5 items 1 and 2 before the answer is
+   sent: admission reopens when the revert transaction commits, never after
+   the reply. After P reopens from a reverted hold, it closes admission for
+   another switchover no sooner than L later. A switchover that arrives in that
+   window answers `TARGET_BEHIND` with nothing closed. A retry loop can
+   therefore hold admission closed for at most half of any interval of 2L,
+   plus the drain.
+6. **Text.** The acceptance commit amends SPEC:
+   - **The stream-audit amendment:** it appends "Under a control plane a
+     member stream, a `StreamChangelog` exchange the cluster listener bound
+     to a recorded member under `CPC-021`, appends no service-audit row; its
+     establishment and end are logged as `RDB-LOG-0313` and `RDB-LOG-0314`."
+     The sentence "There is no unaudited success fallback" holds for every
+     other establishment.
+   - **§13.5:** its first paragraph gains "except a control-plane member
+     stream (`CPC-005`)".
+   - **`CPC-005`:** it appends "A member stream appends no service audit; a
+     primary whose admission is closed MUST refuse it as retryable
+     `UNAVAILABLE` before it starts, except while closed for a switchover
+     hand-off, when it MUST serve it."
+   - **`CPC-013`:** it appends "A switchover MUST close admission only while
+     the target holds an established member stream whose latest
+     acknowledgement names the primary's durable tail or was accepted within
+     the lease duration, and otherwise MUST answer `TARGET_BEHIND` with
+     admission never closed; a reverted hand-off MUST reopen admission before
+     it answers, and the primary MUST NOT close admission for another
+     switchover within one lease duration of that reopening."
+
+   ADR-0413 decision 3's "Establishment is audited once" applies to every
+   stream except a member stream. Amendment 1 item 1's exhaustive
+   classification, and the stream-audit amendment's inventory entry, read
+   with item 3.
+7. **Design tests.**
+   - **Interface safety:** no field, refusal, setting or command is added.
+     No caller chooses whether a stream is audited: the transport's member
+     binding decides, and an application listener stream cannot obtain it.
+     A member's authority is unchanged and still recorded: `member add`,
+     registration and every administrative command keep their audit.
+   - **Scale:** two fewer audit rows per member stream, including the quiet
+     30 s reopens, which today add frames to every idle cluster. At most
+     `MAX_CLUSTER_MEMBERS` times the pairs of rate-limit entries. One
+     timestamp per stream and one per primary for the retry bound.
+8. **Proof**, real-daemon tests in `tests/replication_control_plane/`, each
+   RED first and tagged `CPC-005` and `CPC-013`:
+   - `a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over`.
+     A test-fixtures hook closes the target's member stream once, as P closes
+     admission. The switchover hands over within its first two attempts, and
+     every write released before it is on the target. P's audit holds no
+     `StreamChangelog` row for a member, and its log holds `RDB-LOG-0313` and
+     `RDB-LOG-0314` for the target. RED: `TARGET_BEHIND` on every retry until
+     the test's deadline.
+   - `a_switchover_to_a_detached_target_is_refused_before_admission_closes`.
+     A test-fixtures hook refuses the target's member stream opens on P. The
+     switchover answers `TARGET_BEHIND`; P's hold hook reports no closure; a
+     write issued during the call is released without waiting for a hold. A
+     second switchover sent at once after a reverted hold is also answered
+     `TARGET_BEHIND` with no closure. RED: P closes admission and holds L.
+   - A riffdb-service test: a member-bound open on a writer closed for a
+     hand-off is admitted and appends no audit; the same open closed for any
+     other reason is refused before it starts; an unbound open is audited as
+     before.
+   - A riffdb-server test of item 2's rate limit and its bound.
+   - The existing `a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving`
+     and `a_closed_writer_refuses_exactly_the_audited_operations` are updated
+     for items 3 and 4.
+
+Options considered:
+- **Audit member streams unaudited only during a hand-off:** this keeps rows
+  outside the hold, but makes the record depend on timing, and the quiet-stream
+  frames remain.
+- **Precondition alone:** it narrows the race but keeps it. A stream that
+  ends during the hold, at the idle limit for example, still cannot reopen.
+- **Back off in the harness:** this hides a livelock an operator retry loop
+  reaches.
+
 ## Options considered
 
 1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
