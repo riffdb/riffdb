@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-04
 accepted: "2026-12-04"
-acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651; Amendment 2 accepted in session, 2026-12-05, exact text as it stands at b53d97e26'
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651; Amendment 2 accepted in session, 2026-12-05, exact text as it stands at b53d97e26; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at 15b0bfd07'
 requires: [ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
 amends:
   - ADR-0111 "Writes prove current-row and successor-row authority", by making the transaction-current verifier also prove the authority under which each present protected row was observed, and by answering a row that authority hides with its binding's declared absence outcome (decisions 1 to 4).
@@ -253,7 +253,7 @@ predecessors are read and charged whatever their own policy hides. Both disclose
    - `hidden_cascade_children_never_change_a_visible_delete_answer`: a visible parent whose hidden
      children exceed the read-state bound answers as it does with small hidden children.
 
-### Amendment 3: the second Amendment 2 proof (proposed)
+### Amendment 3: the second Amendment 2 proof (accepted 2026-12-05)
 
 Amendment 2 item 6's second proof has hidden children alone exceed the read-state bound. Item 4
 answers the cascade refusal once hidden children's delete records pass the staged write bound,
