@@ -303,3 +303,187 @@ times each:
 
 Main's `graph_rest` has no slope. Its readiness grows in port activation,
 where it builds the in-memory locators this package removes.
+
+## Second run
+
+The gate ran again on 2026-12-05 from 07:33 to 08:43 UTC on the same machine
+type, C3D: c3d-standard-8, 8 vCPU, AMD EPYC 9B14. It compared wp1015
+`054d3bb28` against main `87d9c0b4c`, the branch's new merge base, using the
+same driver, modes and pass rule as the first run.
+
+**Verdict: Standard passed every gated criterion. Hardened regressed badly and
+is being fixed before merge.** Hardened is reported only, but a 41% throughput
+loss is not acceptable.
+
+### Gated results
+
+| Criterion | main median [min to max] | wp1015 median [min to max] | main spread | Delta | Result |
+|---|---|---|---:|---:|---|
+| Standard c32 throughput (docs/s) | 6388 [6124 to 6562] | 6271 [6062 to 6284] | 6.9% | −1.8% | Pass |
+| Standard c32 p50 (ms) | 4.70 [4.59 to 4.91] | 4.59 [4.55 to 4.76] | 6.8% | −2.3% | Pass |
+| Standard c32 p99 (ms) | 7.64 [7.48 to 7.98] | 7.76 [7.40 to 8.01] | 6.5% | +1.6% | Pass |
+| Standard c1 throughput (docs/s) | 819 [777 to 854] | 789 [772 to 832] | 9.4% | −3.7% | Pass |
+| Standard c1 p50 (ms) | 1.21 [1.16 to 1.27] | 1.25 [1.18 to 1.28] | 9.1% | +3.3% | Pass |
+| Standard c1 p99 (ms) | 1.49 [1.37 to 1.54] | 1.56 [1.42 to 1.59] | 11.4% | +4.7% | Pass |
+| RSS, 2,000,000 against 500,000 commands | | 1.0189 (5-sample means: 1.0150) | | | Pass |
+| Sustained run exit and refusals | | exit 0, no refusal | | | Pass |
+| Reopen readiness against history | | 32 ms (20,000) against 33 to 46 ms (2,079,224) | | | Pass |
+
+### Reported metrics
+
+| Metric | main median | wp1015 median | Delta |
+|---|---:|---:|---:|
+| Standard c32 writer busy (µs/doc) | 137.7 | 140.6 | +2.1% |
+| Standard c32 final apply (µs/doc) | 29.2 | 44.3 | +51.7% |
+| Standard c32 commit (µs/doc) | 129.2 | 134.2 | +3.9% |
+| Standard c1 writer busy (µs/doc) | 374.2 | 391.8 | +4.7% |
+| Standard c1 final apply (µs/doc) | 62.5 | 120.4 | +92.6% |
+| Hardened c32 throughput (docs/s) | 2465 [2441 to 2513] | 1452 [1384 to 1470] | −41.1% (main spread 2.9%) |
+| Hardened c32 p50 / p99 (ms) | 13.34 / 19.73 | 20.19 / 42.20 | +51.3% / +113.9% |
+| Hardened c32 writer busy (µs/doc) | 331.8 | 615.6 | +85.5% |
+| Hardened c32 commit (µs/doc) | 216.8 | 494.9 | +128.3% |
+| Hardened c1 throughput (docs/s) | 313 [312 to 342] | 205 [204 to 205] | −34.5% (main spread 9.6%) |
+| Hardened c1 p50 / p99 (ms) | 3.18 / 3.65 | 4.80 / 6.17 | +50.9% / +69.0% |
+| Hardened c1 writer busy (µs/doc) | 2763.8 | 4434.3 | +60.4% |
+| Hardened c1 commit (µs/doc) | 2413.3 | 4042.4 | +67.5% |
+
+Frame bytes per document are unchanged (5937.9 against 5938.4 at 32 clients).
+Hardened writes no journal frames, so its frame bytes and final apply are 0.
+Every Hardened pair moved the same way.
+
+### Every perf run
+
+| profile | clients | pair | revision | docs/s | p50 ms | p99 ms | writer busy µs/doc | final apply µs/doc |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| Standard | 32 | 1 | main | 6319 | 4.70 | 7.64 | 137.7 | 28.7 |
+| Standard | 32 | 1 | wp1015 | 6284 | 4.55 | 7.61 | 139.2 | 44.0 |
+| Standard | 32 | 2 | wp1015 | 6271 | 4.59 | 7.76 | 141.4 | 44.8 |
+| Standard | 32 | 2 | main | 6562 | 4.59 | 7.48 | 135.5 | 28.8 |
+| Standard | 32 | 3 | main | 6448 | 4.68 | 7.48 | 138.6 | 29.3 |
+| Standard | 32 | 3 | wp1015 | 6281 | 4.56 | 7.40 | 137.6 | 43.2 |
+| Standard | 32 | 4 | wp1015 | 6062 | 4.76 | 7.81 | 141.7 | 44.3 |
+| Standard | 32 | 4 | main | 6124 | 4.91 | 7.98 | 143.3 | 29.9 |
+| Standard | 32 | 5 | main | 6388 | 4.72 | 7.72 | 137.5 | 29.2 |
+| Standard | 32 | 5 | wp1015 | 6094 | 4.72 | 8.01 | 140.6 | 44.7 |
+| Standard | 1 | 1 | main | 833 | 1.19 | 1.41 | 374.2 | 62.5 |
+| Standard | 1 | 1 | wp1015 | 832 | 1.18 | 1.42 | 378.5 | 117.6 |
+| Standard | 1 | 2 | wp1015 | 831 | 1.19 | 1.42 | 391.8 | 120.2 |
+| Standard | 1 | 2 | main | 854 | 1.16 | 1.37 | 371.6 | 62.0 |
+| Standard | 1 | 3 | main | 819 | 1.21 | 1.49 | 370.1 | 61.6 |
+| Standard | 1 | 3 | wp1015 | 789 | 1.25 | 1.56 | 393.5 | 121.3 |
+| Standard | 1 | 4 | wp1015 | 772 | 1.28 | 1.59 | 390.4 | 120.4 |
+| Standard | 1 | 4 | main | 785 | 1.26 | 1.51 | 381.8 | 63.5 |
+| Standard | 1 | 5 | main | 777 | 1.27 | 1.54 | 380.7 | 62.6 |
+| Standard | 1 | 5 | wp1015 | 783 | 1.26 | 1.57 | 394.9 | 121.6 |
+| Hardened | 32 | 1 | main | 2497 | 13.36 | 19.00 | 323.4 | 0 |
+| Hardened | 32 | 1 | wp1015 | 1452 | 20.19 | 41.04 | 614.2 | 0 |
+| Hardened | 32 | 2 | wp1015 | 1384 | 21.76 | 42.20 | 648.6 | 0 |
+| Hardened | 32 | 2 | main | 2513 | 13.34 | 19.08 | 320.8 | 0 |
+| Hardened | 32 | 3 | main | 2444 | 13.37 | 19.73 | 333.1 | 0 |
+| Hardened | 32 | 3 | wp1015 | 1440 | 19.94 | 42.52 | 621.1 | 0 |
+| Hardened | 32 | 4 | wp1015 | 1455 | 20.35 | 42.21 | 615.6 | 0 |
+| Hardened | 32 | 4 | main | 2441 | 12.12 | 20.47 | 335.4 | 0 |
+| Hardened | 32 | 5 | main | 2465 | 12.01 | 20.21 | 331.8 | 0 |
+| Hardened | 32 | 5 | wp1015 | 1470 | 19.94 | 41.53 | 607.8 | 0 |
+| Hardened | 1 | 1 | main | 342 | 2.91 | 3.27 | 2520.0 | 0 |
+| Hardened | 1 | 1 | wp1015 | 204 | 5.34 | 6.52 | 4476.2 | 0 |
+| Hardened | 1 | 2 | wp1015 | 205 | 5.31 | 6.51 | 4476.0 | 0 |
+| Hardened | 1 | 2 | main | 339 | 2.92 | 3.38 | 2543.1 | 0 |
+| Hardened | 1 | 3 | main | 312 | 3.19 | 3.72 | 2772.9 | 0 |
+| Hardened | 1 | 3 | wp1015 | 205 | 4.80 | 6.17 | 4421.1 | 0 |
+| Hardened | 1 | 4 | wp1015 | 205 | 4.80 | 6.07 | 4434.3 | 0 |
+| Hardened | 1 | 4 | main | 312 | 3.19 | 3.69 | 2771.7 | 0 |
+| Hardened | 1 | 5 | main | 313 | 3.18 | 3.65 | 2763.8 | 0 |
+| Hardened | 1 | 5 | wp1015 | 205 | 4.79 | 6.06 | 4433.7 | 0 |
+
+### Checkpoint time
+
+Standard, 32 clients, 300,000 documents, profiling-profile daemons:
+
+| pair | revision | docs/s | p99 ms | writer busy µs/doc | final apply µs/doc | checkpoints | total ms | mean ms | max ms | total µs/doc |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | main | 5766 | 8.63 | 146.6 | 28.8 | 16 | 11661.3 | 728.8 | 952.1 | 38.9 |
+| 1 | wp1015 | 5801 | 8.55 | 146.7 | 44.5 | 22 | 21170.7 | 962.3 | 1189.9 | 70.6 |
+| 2 | main | 5700 | 8.65 | 148.6 | 29.0 | 16 | 11599.4 | 725.0 | 963.2 | 38.7 |
+| 2 | wp1015 | 5723 | 8.61 | 147.8 | 44.8 | 22 | 21416.6 | 973.5 | 1209.3 | 71.4 |
+| 3 | main | 5731 | 8.72 | 147.6 | 28.9 | 16 | 11537.3 | 721.1 | 944.6 | 38.5 |
+| 3 | wp1015 | 5712 | 9.02 | 149.4 | 45.0 | 22 | 21703.7 | 986.5 | 1221.4 | 72.3 |
+
+### Sustained run and RSS
+
+The wp1015 daemon ran 2,100,000 documents at 32 clients and exited 0, at
+5041 docs/s, p50 4.99 ms, p99 9.94 ms and maximum 884.0 ms, over 40 rotations
+with no rotation wait. RSS ranged from 483.6 MiB to 544.3 MiB:
+
+| Target (commands) | Nearest sample (commands) | RSS (MiB) |
+|---:|---:|---:|
+| 100,000 | 114,095 | 502.0 |
+| 250,000 | 227,978 | 515.4 |
+| 500,000 | 507,880 | 530.8 |
+| 1,000,000 | 989,083 | 540.3 |
+| 1,500,000 | 1,481,848 | 534.4 |
+| 2,000,000 | 1,987,080 | 540.8 |
+
+This time main ran the same sustained load as well. It failed at
+PublishDocument 664,640 with `OutcomeUnknown` and exited 1. Its last sample, at
+625,534 commands, held 3407.2 MiB, up from 1012.7 MiB at 119,609 commands.
+
+### Reopen
+
+| Store | Commands | Readiness ms (3 reopens) | RSS at readiness (KiB) | `graph_rest` µs | `port_activation` µs |
+|---|---:|---|---|---|---|
+| wp1015 small | 20,000 | 32, 32, 32 | 42340, 42080, 41828 | 4559, 4402, 4227 | 63, 79, 60 |
+| wp1015 sustained | 2,079,224 | 46, 35, 33 | 42964, 43900, 44060 | 3850, 3731, 3908 | 64, 62, 61 |
+| main small | 20,000 | 794, 1354, 1261 | 137320, 137896, 138668 | 4624, 4902, 5172 | 762244, 1321057, 1221230 |
+| main sustained (failed run) | 625,534 | 38249, 36444, 36295 | 3361980, 3391904, 3399612 | 5659, 5370, 4543 | 34760676, 36400615, 36264877 |
+
+### Hardened
+
+Hardened writes each command's locator and pending-outbox rows inside its own
+synchronous commit, on the writer. Its throughput fell 41.1% at 32 clients and
+34.5% at 1 client, with writer busy up 85.5% and 60.4%. The cause and the fix
+follow in the next section.
+
+## Hardened cause and fix
+
+Local counters, on the development workstation, timed each stage of the
+Hardened commit in main and wp1015 builds that carried the same probes:
+perf-surface base PublishDocument, 20,000 documents at 32 clients.
+
+| Stage, µs per document | main | wp1015 at 054d3bb28 |
+|---|---:|---:|
+| Writing the `COMMITS` row and its derived rows | n/a | 54 to 89 |
+| of which decoding the segment again | n/a | 37 to 62 |
+| of which inserting 8 locator rows | n/a | 13 to 21 |
+| of which inserting the pending-outbox row | n/a | 1.5 to 2.3 |
+
+With no frame, a Hardened commit wrote the writer's segment through the
+journal mutation path, which decodes the canonical segment to derive its
+rows. The writer had derived the same rows from the same manifest moments
+earlier (decision 3), so most of the added writer time was a second
+derivation. The fix writes the writer's rows directly, as the Standard
+checkpoint does under Amendment 3. Every segment the writer did not build
+still decodes. This is proposed as ADR-0420 Amendment 4, and the real-daemon
+proof `a_hardened_commit_writes_exactly_the_rows_its_writer_derived` failed
+before the fix with "the Hardened writer decoded 79 segment(s) it had just
+built".
+
+Local results, interleaved, the same probes in every build. The workstation's
+run-to-run spread is wide, so compare within a round.
+
+| Round | Clients | Documents | main docs/s | before | after | main writer busy µs/doc | before | after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 32 | 20,000 | 1438 | 1001 | 1492 | 615.9 | 899.5 | 605.7 |
+| 2 | 32 | 20,000 | 674 | 624 | 677 | 1315.0 | 1433.6 | 1316.9 |
+| 1 | 1 | 3,000 | 85 | 123 | 133 | 11152.7 | 7464.7 | 6959.9 |
+| 2 | 1 | 3,000 | 134 | 103 | 130 | 6729.8 | 9008.6 | 7117.4 |
+| 3 | 1 | 3,000 | 143 | 140 | 132 | 6447.0 | 6686.7 | 6946.0 |
+
+After the fix the row work costs 14 to 23 µs per document at 32 clients,
+and the redb commit itself takes 414 and 727 µs per document against main's
+407 and 714. One cost remains by design: the locator rows dirty more redb
+pages, so each commit writes more bytes. At 32 clients wchar rose from
+46.5 KB to 54.7 KB per document; at 1 client, where every command is its own
+commit, from 211 KB to 264 KB. Locally that does not show in throughput, as
+1-client Hardened is bound by the fsync. The third C3D run will show whether
+it does on that disk.
