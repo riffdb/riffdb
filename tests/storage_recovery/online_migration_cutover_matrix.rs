@@ -35,7 +35,11 @@ use riffdb_catalog::{
     ValidatedContractBundle, ValidatedMigrationPlan, migration_finding_code,
     validate_catalog_history,
 };
-use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, v1};
+use riffdb_client_rust::{
+    AttemptBudget, BearerCredential, CallMetadata, ClientError,
+    OfflineMaintenanceReplacementConfirmation, RestoreOfflineBackup, RetireOfflineBackup,
+    RiffDbClient, generate_offline_maintenance_operation_id, v1,
+};
 use riffdb_commit::{
     MigrationBackfillStepOutcome, MigrationCoordinator, MigrationDeltaCatchUpApplier,
     MigrationDeltaCatchUpTracker, MigrationDeltaStepOutcome,
@@ -1994,6 +1998,219 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
         Some(vec![66, 132])
     );
     fixture.stop(&mut resumed_primary);
+}
+
+// ADR-0050 pre-migration backup retirement amendment: the
+// `pre-migration-<id>` backup a succeeded online migration keeps is retired
+// through the public retire, which a succeeded create receipt no longer has to
+// bind. Its restore and a second retire are then refused as `RETIRED` at
+// `backup_name` with no receipt, and the database restarts cleanly over the
+// migration/retire pair.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_pre_migration_backup_is_refused_as_retired() {
+    let fixture = ClusterFixture::new("retire-pre-migration");
+    let mut init_proc = fixture.start("primary", None);
+    fixture.stop(&mut init_proc);
+
+    let (_, admin_meta) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+
+    deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+    let parent_raw = compile_contract_source(GATE_A_V1).expect("v1");
+    let cand_raw = compile_contract_successor(GATE_A_V2, &parent_raw).expect("v2");
+    let mig_raw = compile_migration_source(GATE_A_MIGRATION, &parent_raw, &cand_raw).expect("mig");
+    let cand_bytes = cand_raw.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(parent_raw).expect("val v1"),
+        ValidatedContractBundle::from_compiler_bundle(cand_raw.clone()).expect("val v2"),
+        mig_raw,
+    )
+    .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+    let app_meta = create_app_and_migration_capability(
+        &mut client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &cand_raw,
+        0xD1,
+    )
+    .await;
+    exec_save_row(&mut client, &app_meta, Some(1), 1, 2).await;
+
+    let mig_op_id = operation_id(0xD2);
+    let apply = client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: mig_op_id.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration");
+    assert_eq!(
+        apply.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    let migrated = wait_for_migration_terminal(&mut client, &app_meta, mig_op_id).await;
+    assert_eq!(
+        migrated.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "the online migration did not succeed: {migrated:?}"
+    );
+    let name = BackupNameV1::new(format!("pre-migration-{mig_op_id}")).expect("backup name");
+    let published = fixture.backups("primary").join(name.as_str());
+    assert!(
+        published.is_dir(),
+        "the succeeded migration did not keep its backup"
+    );
+
+    let retire = RetireOfflineBackup::new(
+        generate_offline_maintenance_operation_id().expect("operation id"),
+        name.clone(),
+    );
+    client
+        .retire_offline_backup_with_retry(&retire, one_attempt(), &admin_meta)
+        .await
+        .expect("RetireOfflineBackup of a succeeded migration's pre-migration backup");
+    // Retirement is offline: the listener closes and reopens around it.
+    drop(client);
+    let (mut client, retired) =
+        offline_operation_terminal(&fixture, retire.operation_id(), &admin_meta).await;
+    assert_eq!(
+        retired.phase,
+        v1::OfflineMaintenancePhase::Succeeded as i32,
+        "the pre-migration backup was not retired: {retired:?}"
+    );
+    assert!(!published.exists(), "a retired backup is still published");
+
+    let restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id().expect("operation id"),
+        name.clone(),
+        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+    );
+    let answer = client
+        .restore_offline_backup_with_retry(&restore, one_attempt(), &admin_meta)
+        .await
+        .map(drop);
+    expect_retired_at_backup_name("RestoreOfflineBackup", answer);
+    expect_no_offline_receipt(&mut client, restore.operation_id(), &admin_meta).await;
+    let again = RetireOfflineBackup::new(
+        generate_offline_maintenance_operation_id().expect("operation id"),
+        name,
+    );
+    let answer = client
+        .retire_offline_backup_with_retry(&again, one_attempt(), &admin_meta)
+        .await
+        .map(drop);
+    expect_retired_at_backup_name("RetireOfflineBackup", answer);
+    expect_no_offline_receipt(&mut client, again.operation_id(), &admin_meta).await;
+    drop(client);
+    fixture.stop(&mut primary);
+
+    let mut restarted = fixture.start("primary", None);
+    fixture.stop(&mut restarted);
+}
+
+fn one_attempt() -> AttemptBudget {
+    AttemptBudget::new(1).expect("one is a nonzero submission bound")
+}
+
+/// Reconnects across an offline operation's listener rebound and polls its
+/// receipt until terminal, returning the reconnected client.
+async fn offline_operation_terminal(
+    fixture: &ClusterFixture,
+    operation_id: riffdb_types::OfflineMaintenanceOperationId,
+    meta: &CallMetadata,
+) -> (RiffDbClient, v1::OfflineMaintenanceOperation) {
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "offline operation {operation_id} did not reach a terminal phase"
+        );
+        let Ok(mut client) = fixture.try_client("primary").await else {
+            tokio::task::yield_now().await;
+            continue;
+        };
+        let Ok(response) = client
+            .get_offline_maintenance_operation(
+                v1::GetOfflineMaintenanceOperationRequest {
+                    request_id: next_request_id(),
+                    operation_id: operation_id.into_bytes().to_vec(),
+                },
+                meta,
+            )
+            .await
+        else {
+            tokio::task::yield_now().await;
+            continue;
+        };
+        if let Some(v1::get_offline_maintenance_operation_response::Result::Found(operation)) =
+            response.result
+            && (operation.phase == v1::OfflineMaintenancePhase::Succeeded as i32
+                || operation.phase == v1::OfflineMaintenancePhase::FailedClosed as i32)
+        {
+            return (client, operation);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Asserts the ADR-0050 backup-name refusal `RETIRED`: one value-free
+/// validation issue at the request's `backup_name` (field 3).
+fn expect_retired_at_backup_name(rpc: &str, answer: Result<(), ClientError>) {
+    let Err(ClientError::Public(error)) = answer else {
+        panic!("{rpc} of a retired name was not refused: {answer:?}");
+    };
+    let riffdb_errors::PublicErrorDetails::Validation(issues) = error.details() else {
+        panic!("{rpc} of a retired name was not a validation refusal: {error:?}");
+    };
+    let [issue] = issues.as_slice() else {
+        panic!("{rpc} refusal carried {} issues", issues.as_slice().len());
+    };
+    assert!(
+        error.kind() == PublicErrorKind::Validation
+            && issue.code() == riffdb_errors::ValidationCode::Retired
+            && matches!(
+                issue.path().segments(),
+                [riffdb_errors::ValidationPathSegment::Field(field)] if field.get() == 3
+            ),
+        "{rpc} refusal was not RETIRED at backup_name: {error:?}"
+    );
+}
+
+/// Asserts that a refused start wrote no operation receipt.
+async fn expect_no_offline_receipt(
+    client: &mut RiffDbClient,
+    operation_id: riffdb_types::OfflineMaintenanceOperationId,
+    meta: &CallMetadata,
+) {
+    let response = client
+        .get_offline_maintenance_operation(
+            v1::GetOfflineMaintenanceOperationRequest {
+                request_id: next_request_id(),
+                operation_id: operation_id.into_bytes().to_vec(),
+            },
+            meta,
+        )
+        .await
+        .expect("GetOfflineMaintenanceOperation of a refused start");
+    assert!(
+        matches!(
+            response.result,
+            Some(v1::get_offline_maintenance_operation_response::Result::NotFound(_))
+        ),
+        "a refused start wrote an operation receipt"
+    );
 }
 
 /// A real daemon whose online migration worker is parked inside the
@@ -3963,6 +4180,10 @@ hold_id = "01010101010101010101010101010101"
     }
 
     async fn client(&self, role: &str) -> RiffDbClient {
+        self.try_client(role).await.expect("connect riffdb client")
+    }
+
+    async fn try_client(&self, role: &str) -> Result<RiffDbClient, ClientError> {
         let tls = TlsClientConfig::new(
             CanonicalHttpsEndpoint::parse(&self.endpoint(role)).expect("endpoint"),
             ProtectedFilePath::new(self.root.path().join("ca.crt")).expect("ca"),
@@ -3973,9 +4194,7 @@ hold_id = "01010101010101010101010101010101"
             NonZeroU32::MIN,
         )
         .expect("tls config");
-        RiffDbClient::connect_verified_tls(&tls)
-            .await
-            .expect("connect riffdb client")
+        RiffDbClient::connect_verified_tls(&tls).await
     }
 
     #[cfg(feature = "test-fixtures")]

@@ -225,18 +225,23 @@ riffdb --config "$HOME/.config/riffdb/client.toml" \
 ```
 
 Retirement requires the same global `AdministerCapabilities` authority as
-create and restore. The server resolves the exact succeeded create receipt and
-manifest; the client never submits a path. It then renames the complete
+create and restore. The server resolves the backup's origin and exact
+manifest: the succeeded create receipt that published it or, for a contract
+migration's `pre-migration-<operation-id>` backup, the succeeded migration
+receipt that names it. The client never submits a path. It then renames the complete
 [closed backup inventory](#closed-backup-inventory) (the five fixed files and
 any sealed journal extents) into an operation-private maintenance directory,
 syncs both parents, deletes only those known regular files, and records
 terminal success. Poll the returned operation ID with `backup operation` exactly as for
 create and restore.
 
-A retirement of a name with no succeeded create, a mistyped name, or a name
-already retired is refused before any receipt is written, as the
-non-retryable `validation_failed` with the cause `not_found` or `retired`. The database keeps
-serving; check the name.
+A retirement of a name with no succeeded create or succeeded migration, a
+mistyped name, or a name already retired is refused before any receipt is
+written, as the non-retryable `validation_failed` with the cause `not_found` or
+`retired`. The database keeps serving; check the name. The
+`pre-migration-<operation-id>` backup of a migration that is still running,
+failed, rolled back or was aborted is refused as `not_found`; it becomes
+retirable only once its migration has succeeded.
 
 A retirement consumes its name only once it has moved the backup into its
 private retirement stage. A retirement that failed closed before that, for
@@ -246,7 +251,8 @@ operation ID. `backup create` of the name stays refused, because the name is
 in use.
 
 A terminal retirement receipt is the only reason startup accepts a succeeded
-create receipt whose published artifact is absent. Missing artifacts without
+create receipt whose published artifact is absent, and the only way a
+`pre-migration-<operation-id>` backup is removed. Missing artifacts without
 that exact receipt pair, symlinks, unknown files, manifest mismatches, and
 ambiguous staged state fail readiness closed. Retired names remain permanently
 consumed: neither create nor restore can silently reuse them.
@@ -254,7 +260,7 @@ consumed: neither create nor restore can silently reuse them.
 Do not remove a backup directory or any file beneath `.maintenance` with
 filesystem tools. Routine retention should invoke `backup retire` after a newer
 backup has been fully validated. An interrupted retirement is recovered from
-its durable phase and exact create/manifest evidence on restart.
+its durable phase and exact origin/manifest evidence on restart.
 
 ## Restore a Backup
 

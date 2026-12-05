@@ -1,12 +1,19 @@
 //! Receipt-version-preserving routing of interrupted current-database restores.
 use super::*;
-use riffdb_storage_api::{OfflineMaintenanceReceiptV3, OfflineMaintenanceReceiptV4};
+use riffdb_storage_api::{
+    OfflineMaintenanceReceiptV2, OfflineMaintenanceReceiptV3, OfflineMaintenanceReceiptV4,
+};
 use riffdb_types::{DatabaseId, OfflineMaintenanceInputHash, OfflineMaintenanceOperationId};
 
 pub(crate) enum ResumableMaintenanceReceipt {
     Ordinary(Box<OfflineMaintenanceReceiptV1>),
     Archive(Box<OfflineMaintenanceReceiptV3>),
     Scrub(Box<OfflineMaintenanceReceiptV4>),
+    /// A retirement whose origin is a succeeded contract migration, which has
+    /// no create receipt (ADR-0050 pre-migration backup retirement
+    /// amendment). Startup reconciliation has already bound it to exactly
+    /// one origin; the retired manifest names the database it belongs to.
+    Retirement(Box<OfflineMaintenanceReceiptV2>),
 }
 impl From<OfflineMaintenanceReceiptV1> for ResumableMaintenanceReceipt {
     fn from(receipt: OfflineMaintenanceReceiptV1) -> Self {
@@ -24,6 +31,7 @@ impl ResumableMaintenanceReceipt {
             Self::Ordinary(receipt) => receipt.operation_id(),
             Self::Archive(receipt) => receipt.operation_id(),
             Self::Scrub(receipt) => receipt.operation_id(),
+            Self::Retirement(receipt) => receipt.operation_id(),
         }
     }
     pub(super) fn input_hash(&self) -> OfflineMaintenanceInputHash {
@@ -31,6 +39,7 @@ impl ResumableMaintenanceReceipt {
             Self::Ordinary(receipt) => receipt.input_hash(),
             Self::Archive(receipt) => receipt.input_hash(),
             Self::Scrub(receipt) => receipt.input_hash(),
+            Self::Retirement(receipt) => receipt.input_hash(),
         }
     }
     pub(super) fn source_database_id(&self) -> Option<DatabaseId> {
@@ -38,6 +47,9 @@ impl ResumableMaintenanceReceipt {
             Self::Ordinary(receipt) => receipt.source_database_id(),
             Self::Archive(receipt) => receipt.source_database_id(),
             Self::Scrub(_) => None,
+            Self::Retirement(receipt) => {
+                Some(receipt.retirement().manifest_identity().database_id())
+            }
         }
     }
 }

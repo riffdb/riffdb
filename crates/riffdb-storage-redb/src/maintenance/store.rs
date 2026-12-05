@@ -1443,7 +1443,8 @@ impl RedbMaintenanceStorage {
                     receipt.operation_kind() == OfflineMaintenanceOperationKind::CreateBackup
                         && receipt.backup_name() == backup_name
                         && receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Succeeded
-                }) {
+                }) || self.succeeded_migration_origin(backup_name)?.is_some()
+                {
                     None
                 } else {
                     Some(OfflineBackupNameRefusalV1::NotFound)
@@ -1486,7 +1487,9 @@ impl RedbMaintenanceStorage {
         }
     }
 
-    /// Resolves the one succeeded create receipt and exact immutable manifest eligible for retire.
+    /// Resolves the one origin (a succeeded create, or the succeeded migration
+    /// of a `pre-migration-<operation-id>` backup) and the exact immutable
+    /// manifest eligible for retire.
     pub fn prepare_backup_retirement(
         &mut self,
         backup_name: &BackupNameV1,
@@ -1507,17 +1510,27 @@ impl RedbMaintenanceStorage {
                 && receipt.backup_name() == backup_name
                 && receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Succeeded
         });
-        let create = candidates.next().ok_or_else(corrupt)?;
+        let create = candidates.next();
         if candidates.next().is_some() {
             return Err(corrupt());
         }
-        let expected = create.manifest_identity().ok_or_else(corrupt)?;
+        let create = match create {
+            Some(create) => Some((
+                create.operation_id(),
+                create.manifest_identity().ok_or_else(corrupt)?.clone(),
+            )),
+            None => None,
+        };
+        let (origin, expected) = match (create, self.succeeded_migration_origin(backup_name)?) {
+            (Some(origin), None) | (None, Some(origin)) => origin,
+            (None, None) | (Some(_), Some(_)) => return Err(corrupt()),
+        };
         let (_, actual) = validate_immutable_backup(&self.named_backup_directory(backup_name))?;
-        if &actual != expected {
+        if actual != expected {
             return Err(corrupt());
         }
         self.verify_path_ownership()?;
-        Ok((create.operation_id(), actual))
+        Ok((origin, actual))
     }
 
     /// Atomically moves one checked named backup into its operation-private retire stage.
@@ -2064,32 +2077,20 @@ impl RedbMaintenanceStorage {
         let mut removed_incomplete_stages = removed_unadmitted_stages;
         let mut removed_terminal_stages = 0usize;
         let mut operations = Vec::with_capacity(inventory.receipts().len());
-        let mut retirement_by_create = BTreeMap::new();
+        let mut retirement_by_origin = BTreeMap::new();
         for retirement in retire_inventory.receipts() {
-            let create = inventory
-                .receipts()
-                .iter()
-                .find(|receipt| {
-                    receipt.operation_id()
-                        == retirement.retirement().originating_create_operation_id()
-                })
-                .ok_or_else(corrupt)?;
-            if create.operation_kind() != OfflineMaintenanceOperationKind::CreateBackup
-                || create.current_phase() != OfflineMaintenanceReceiptPhaseV1::Succeeded
-                || create.backup_name() != retirement.backup_name()
-                || create.manifest_identity() != Some(retirement.retirement().manifest_identity())
-            {
-                return Err(corrupt());
-            }
+            self.check_retirement_origin(&inventory, retirement)?;
             let named_directory = self.named_backup_directory(retirement.backup_name());
             let retired_stage = self
                 .retired_directory
                 .join(retirement.operation_id().to_string());
             reconcile_retired_artifact(&named_directory, &retired_stage, retirement)?;
-            // Several retire receipts may bind one create only when all but
+            // Several retire receipts may bind one origin only when all but
             // at most one are failures that never moved the backup.
             let consumes = retirement_consumes_name(&retired_stage, retirement)?;
-            match retirement_by_create.entry(create.operation_id()) {
+            match retirement_by_origin
+                .entry(retirement.retirement().originating_create_operation_id())
+            {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((retirement, consumes));
                 }
@@ -2157,18 +2158,15 @@ impl RedbMaintenanceStorage {
                     .manifest_identity()
                     .is_none_or(|expected| expected == identity)
             });
-            let matching_retirement = inventory
-                .receipts()
-                .iter()
-                .find(|create| {
-                    create.operation_kind() == OfflineMaintenanceOperationKind::CreateBackup
-                        && create.backup_name() == receipt.backup_name()
-                        && create.manifest_identity() == receipt.manifest_identity()
-                })
-                .and_then(|create| {
-                    retirement_by_create
-                        .get(&create.operation_id())
-                        .map(|(retirement, _)| *retirement)
+            // The retirement recorded for the backup's origin (a create or a
+            // migration), found by the name and manifest it retired.
+            let matching_retirement = retirement_by_origin
+                .values()
+                .map(|(retirement, _)| *retirement)
+                .find(|retirement| {
+                    retirement.backup_name() == receipt.backup_name()
+                        && Some(retirement.retirement().manifest_identity())
+                            == receipt.manifest_identity()
                 })
                 .is_some_and(|retirement| {
                     matches!(
@@ -2994,27 +2992,13 @@ impl OfflineMaintenanceReceiptPersistencePort for RedbMaintenanceStorage {
                 {
                     return Err(invariant());
                 }
-                let create = v1
-                    .receipts()
-                    .iter()
-                    .find(|candidate| {
-                        candidate.operation_id()
-                            == receipt.retirement().originating_create_operation_id()
-                    })
-                    .ok_or_else(corrupt)?;
-                if create.operation_kind() != OfflineMaintenanceOperationKind::CreateBackup
-                    || create.current_phase() != OfflineMaintenanceReceiptPhaseV1::Succeeded
-                    || create.backup_name() != receipt.backup_name()
-                    || create.manifest_identity() != Some(receipt.retirement().manifest_identity())
-                {
-                    return Err(corrupt());
-                }
+                self.check_retirement_origin(&v1, receipt)?;
+                let origin = receipt.retirement().originating_create_operation_id();
                 // Only an earlier retirement that moved the backup consumes
-                // its name and create; an unmoved failure may be retried.
+                // its name and origin; an unmoved failure may be retried.
                 for prior in v2.receipts() {
                     if (prior.backup_name() == receipt.backup_name()
-                        || prior.retirement().originating_create_operation_id()
-                            == create.operation_id())
+                        || prior.retirement().originating_create_operation_id() == origin)
                         && retirement_consumes_name(
                             &self
                                 .retired_directory
@@ -4367,6 +4351,9 @@ mod native_reconcile_tests;
 
 #[path = "publication_reconciliation.rs"]
 mod native_reconciliation;
+
+#[path = "retirement_origin.rs"]
+mod retirement_origin;
 
 #[path = "source_execution.rs"]
 #[cfg(unix)]

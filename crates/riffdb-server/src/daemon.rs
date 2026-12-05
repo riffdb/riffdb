@@ -334,7 +334,9 @@ pub(crate) fn initial_database_action(
         {
             return Err(DaemonError::MaintenanceDriver);
         }
-        let create = reconciliation
+        // Reconciliation bound the retirement to exactly one origin: its
+        // create receipt, or else a succeeded contract migration.
+        let origin = reconciliation
             .receipts()
             .receipts()
             .iter()
@@ -342,9 +344,12 @@ pub(crate) fn initial_database_action(
                 receipt.operation_id() == retirement.retirement().originating_create_operation_id()
             })
             .cloned()
-            .ok_or(DaemonError::MaintenanceDriver)?;
+            .map_or_else(
+                || ResumableMaintenanceReceipt::Retirement(Box::new(retirement.clone())),
+                ResumableMaintenanceReceipt::from,
+            );
         return Ok(InitialDatabaseAction::ResumeCurrent {
-            receipt: create.into(),
+            receipt: origin,
             request: MaintenanceDriverRequest::retire_backup(retirement.operation_id()),
             validate_current_source: true,
         });

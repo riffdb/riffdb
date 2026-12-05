@@ -40,19 +40,9 @@ impl RedbMaintenanceStorage {
         validate_retired_directory_inventory(&self.retired_directory, &retired)?;
         let mut retired_creates = BTreeSet::new();
         for retirement in retired.receipts() {
-            let create = receipts
-                .receipts()
-                .iter()
-                .find(|r| {
-                    r.operation_id() == retirement.retirement().originating_create_operation_id()
-                })
-                .ok_or_else(corrupt)?;
-            if create.operation_kind() != OfflineMaintenanceOperationKind::CreateBackup
-                || create.current_phase() != OfflineMaintenanceReceiptPhaseV1::Succeeded
-                || create.backup_name() != retirement.backup_name()
-                || create.manifest_identity() != Some(retirement.retirement().manifest_identity())
-                || !retired_creates.insert(create.operation_id())
-            {
+            // Each retirement binds one origin, a create or a migration.
+            self.check_retirement_origin(&receipts, retirement)?;
+            if !retired_creates.insert(retirement.retirement().originating_create_operation_id()) {
                 return Err(corrupt());
             }
         }

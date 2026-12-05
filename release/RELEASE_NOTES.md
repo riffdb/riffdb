@@ -1007,6 +1007,13 @@ are not part of the `v0.2.5` artifacts.
   refused before any receipt is written as the non-retryable
   `validation_failed` (`not_found` or `retired`), and the database keeps
   serving.
+- **A succeeded migration's backup can be retired.** The
+  `pre-migration-<operation-id>` backup a contract migration keeps had no
+  create receipt, so `riffdb backup retire` refused it and nothing could remove
+  it. Once its migration has succeeded it is now retired like a created backup;
+  its restore and a second retire are then refused as `retired`. The backup of
+  a migration that has not succeeded stays unretirable. No receipt format
+  changes. See `docs/backup-restore.md`.
 - **A file that is not a store is no longer called an earlier release's
   store.** `riffdb storage preflight`, and `riffdbd` start, reported a file at
   the database path that is not a redb container (and has no format marker) as

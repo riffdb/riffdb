@@ -736,6 +736,13 @@ an active online migration (`riffdb migrate abort` cleanly removes
 `pre-migration-<operation-id>` backup intact and keeping live traffic
 uninterrupted).
 
+The `pre-migration-<operation-id>` backup is an ordinary published backup.
+Once its migration has succeeded, `riffdb backup retire
+pre-migration-<operation-id>` retires it like any other backup; afterwards its
+restore and a second retire are refused as `retired`. The backup of a
+migration that has not succeeded cannot be retired. See
+[Retire a Backup](../backup-restore.md#retire-a-backup).
+
 `riffdb push --migrate`, `riffdb application deploy --migrate`, and
 `riffdb migrate up` check the migration before they apply it. When the check
 does not succeed, the command applies nothing, exits `1`, and reports
