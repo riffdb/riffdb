@@ -55,6 +55,100 @@ Authentication, database selection and readiness admission run before either lay
 
 10. **Requirements and acceptance.** This record keeps no deferred obligation, because no proof exists at acceptance. Each planned proof is a pending requirement owned by WP-990, `SVE-001` to `SVE-006`, with wording and planned proof names in `docs/architecture/STRUCTURAL-VALIDATION-PENDING-REQUIREMENTS.md`, whose text at the accepted revision is part of this record. The acceptance commit follows that annex's mechanics: it registers `SVE-*` in SPEC Appendix E and adds the identifiers to `SPEC.md` section 11.3 with that wording, to `requirements` here and to WP-990's `requirements`; until then none of them appears in any of those files. WP-990 cannot close without a `req:` tag for each on a public-boundary test or, for `SVE-005`, on the script `./scripts/ci-all` runs.
 
+### Amendment 1: authentication precedes readiness admission (proposed 2026-12-05; exact text not yet accepted)
+
+Decision 4 runs authentication, database selection and readiness admission
+first, but leaves their order open. On gRPC, readiness admission runs before
+authentication. Take a `riffdb.v1` or `riffdb.app.v1` call that has no
+credential, or one the database cannot authenticate. If the lifecycle withholds
+the operation, the call gets `StorageUnavailable`; if it admits it, the call gets
+`UNAUTHENTICATED`. An anonymous `Execute` therefore tells a `Ready`
+database apart from one still awaiting its first contract (`DeploymentRequired`).
+ADR-0062 Amendment 3 closed this for offline maintenance only. REST and hosted
+MCP already authenticate before giving any lifecycle answer. Maintainer
+decision, 2026-12-05: authenticate before readiness, as etcd and the Kubernetes
+API server answer 401 first.
+
+1. **Authenticate first.** Some routes have a security context: a database in
+   `DeploymentRequired`, `Ready` or `Exhausted`, including a `Ready` database
+   whose runtime is not routing yet. On those routes, every `riffdb.v1`,
+   `riffdb.app.v1`, offline-maintenance and contract-migration RPC
+   authenticates its caller before readiness admission.
+   - A caller with no credential, or with one that cannot be authenticated, gets
+     `UNAUTHENTICATED`. The status is the same in every one of those stages:
+     the same code, the fixed message, and the same details (none for
+     `riffdb.v1`, the existing envelope for `riffdb.app.v1`).
+   - An authenticated caller then gets the admission answer it gets today:
+     `StorageUnavailable`, ADR-0062 Amendment 1's `ContractMismatch`, or the
+     operation.
+2. **No security context: unchanged.** In some states the gRPC route has no
+   security context:
+   `BootstrapRequired` and `BootstrapInFlight` (no normal credential exists
+   until bootstrap commits), `InitializingValidation`, `Stopped`, a database
+   whose store is offline for maintenance, and recovery mode. These keep
+   answering `StorageUnavailable` before authentication. The bootstrap
+   `CreateCapability` keeps its own path, and so does recovery restore
+   (ADR-0050, uniform denial).
+   - **What an anonymous caller can distinguish.** On gRPC, one bit per
+     selected database: whether it accepts authenticated requests now. It cannot tell
+     `BootstrapRequired` from starting, stopping or offline maintenance. It
+     cannot tell `Ready`, `DeploymentRequired` and `Exhausted` apart.
+   - **Why that is acceptable.** The bit is what a failing readiness probe, or a
+     listener that is not yet accepting, already shows an observer. It names no
+     contract, tenant, data, version or stage. Bootstrap needs the bootstrap
+     secret, and the bit does not help obtain it. A server that cannot yet
+     authenticate cannot answer `UNAUTHENTICATED` truthfully either.
+3. **Authentication stays read-only and receipt-free.** It checks the
+   credential against current capability facts. It writes no receipt, durable
+   service audit, idempotency record or other durable state. A refused
+   credential leaves only the existing bounded transport-security telemetry
+   (`MCP-046`).
+4. **Surfaces.**
+   - **gRPC:** decisions 1 and 2 apply to every service.
+   - **MCP stdio:** it calls gRPC and inherits the order.
+   - **REST and hosted MCP:** they already authenticate before any lifecycle
+     answer, in every stage they serve. Decision 1 now requires it.
+   - **Health:** stays unauthenticated where Kubernetes needs it. With no
+     credential, no request id and no database metadata, `Health` returns the
+     constant restricted result in every stage: alive, not ready, lifecycle
+     unspecified. `GET /v1/health` with no `Authorization` returns
+     `{"status":"alive"}`. Neither reveals more than `NET-008` allows. The Helm
+     readiness probe already authenticates with its own credential and is
+     unchanged.
+5. **Unchanged.** Database selection still precedes authentication, because
+   each database has its own authenticator (ADR-0063). Decision 4 otherwise
+   stands: an unauthenticated caller learns nothing about its body.
+6. **ADR-0062 Amendment 3.** Its reason, that answering before authentication
+   tells an anonymous caller the database's lifecycle state, now applies to
+   every route. Amendment 3 stays as accepted, as the maintenance case of
+   decision 1.
+7. **SPEC.** No requirement changes. `NET-008` already says readiness requires
+   authenticated authority, and this amendment makes gRPC meet it.
+8. **Interface safety.** No field, flag or configuration is added, and no
+   caller can choose the order. The change only reduces how many answers an
+   anonymous caller can tell apart.
+9. **Proof.** `anonymous_callers_cannot_tell_serving_lifecycle_stages_apart` in
+   `tests/grpc/`, tagged `NET-008`. Against a real daemon under production
+   durability, it brings one database through `BootstrapRequired`,
+   `DeploymentRequired` and `Ready`. In each stage it sends each probe with no
+   credential and with an unissued credential. The probes:
+   - gRPC: `Execute`, `GetEntity`, `Stats`,
+     `CreateOfflineBackup`, `RestoreOfflineBackup`, `CheckContractMigration`
+     and one `riffdb.app.v1` command;
+   - REST: one command `POST`;
+   - hosted MCP: `tools/list`;
+   - health: the anonymous gRPC `Health` and `GET /v1/health`.
+
+   The test requires:
+   - In `DeploymentRequired` and `Ready`, each probe's answer is byte-identical
+     (code, message and details, or HTTP status and body) and is
+     `UNAUTHENTICATED` or 401.
+   - In `BootstrapRequired`, the gRPC probes answer `StorageUnavailable`.
+   - The health answers are constant across all three stages.
+   - Nothing was written: no receipt, and an unchanged commit sequence.
+
+   It is RED on main for `Execute` in `DeploymentRequired`.
+
 ## Standing design tests
 
 - **Interface safety (AGENTS.md boundary 11):** the change adds no request field and no way to opt out. A caller can't choose or suppress the error. Redaction is the main risk, and decision 3 closes it: the details are one constant byte string carrying no request byte and nothing about where or why decoding failed, so they can't be used to probe the wire validator field by field. Because authentication and admission come first (decision 4), an unauthenticated caller can't use the error to test bodies. Logging, metrics and MCP text are untouched; MCP keeps its own JSON Pointer diagnostics.
