@@ -17,9 +17,33 @@ aggregates, and its final-safe-point recheck rejects capability or row drift.
 Boolean constants, fields and declared principal facts can be used directly as
 predicates or under logical operators. The evaluator's former
 incorrect denial of these compiled policies is fixed; after upgrade, `allow create when
-true` can allow creation subject to every existing authority check. Missing or
-mistyped values are still denied, and required relationship evidence is checked
-even when another Boolean branch is true. See [contract authoring](../contracts/AUTHORING.md#boolean-row-policies).
+true` can allow creation subject to every existing authority check. Required
+relationship evidence is checked even when another Boolean branch is true. See
+[contract authoring](../contracts/AUTHORING.md#boolean-row-policies).
+
+A missing or mistyped value is answered by where it comes from:
+
+- **A principal fact** the capability does not carry, or carries with the
+  wrong type, is a policy decision. The row is denied: a read omits it, as if
+  it were absent, and a command answers `AuthorizationDenied`.
+- **A row field or plan value** that does not fit the compiled policy is a
+  defect, not a decision. This covers a field absent from the stored row, a
+  value of the wrong type, or a relationship plan that cannot derive its
+  lookups. Every stored row carries every field of its schema: a migration
+  rewrites rows under the successor schema, and a client pinned to an older
+  version writes through a shim that lifts its rows. So such a row is
+  damaged, and it is never released nor counted as denied. The request
+  fails with `InternalDefect` on every path. An event pull, replay or
+  contextual read and an application export also mark the database not
+  ready, because they read authoritative state that is now in doubt. A
+  query, a projected or search read, and a command fail only the request.
+- **The capability's row-policy authority** may name a policy the contract
+  does not declare, or not resolve against the contract for another reason.
+  Every read path answers `InternalDefect`, including event pulls, replay,
+  contextual work and principal-filtered export. The database stays ready,
+  because storage is not in doubt.
+- **No read binding** for a protected entity the read needs is a missing
+  permission. Every read path answers `AuthorizationDenied`.
 
 Protected operations remain unavailable from the ordinary unbound role grant.
 Capability Record V4 persists the exact application role, canonical principal
