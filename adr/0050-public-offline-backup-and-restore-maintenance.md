@@ -19,8 +19,9 @@
 - **Backup-name amendment accepted:** 2026-12-05, maintainer in session,
   exact text accepted as it stands at 4563eeb79; its decision 1 revised and
   accepted in session, 2026-12-05, exact text as it stands at f94ca9a20
-- **Pre-migration backup retirement amendment:** Proposed 2026-12-05;
-  direction chosen by the maintainer in session, exact text not yet accepted
+- **Pre-migration backup retirement and archive-name amendment:** Proposed
+  2026-12-05; both directions chosen by the maintainer in session, exact text
+  not yet accepted
 - **Requires:** ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0009,
   ADR-0018, ADR-0019, ADR-0021, ADR-0025, ADR-0026, ADR-0027,
   ADR-0028, ADR-0032, ADR-0034, ADR-0037, ADR-0040, ADR-0041, and
@@ -464,7 +465,13 @@ Options considered: treating every failed retirement as consuming (the current
 behaviour) strands an intact backup; a separate public error kind per cause
 reaches every SDK for three refusals of one request field.
 
-### Proposed amendment: retiring a pre-migration backup
+### Proposed amendment: retiring a pre-migration backup and refusing an unconfigured archive name
+
+This amendment has two parts: (a) a succeeded migration's backup becomes
+retirable, and (b) an archive restore naming no configured archive is refused
+at admission.
+
+#### (a) Retiring a pre-migration backup
 
 A contract migration publishes `pre-migration-<operation-id>` and keeps it as a
 normal operator-visible backup (ADR-0078, ADR-0352). No create receipt binds
@@ -497,21 +504,57 @@ holds no published backup, and nothing can ever remove it.
    running, failed closed, rolled back or aborted) keeps today's refusal.
    No request field, RPC, permission, validation code or receipt format is
    added.
-5. **Proof.** A real-`riffdbd` process test in
+5. **Proof (RED, then GREEN).** A real-`riffdbd` process test in
    `tests/storage_recovery/online_migration_cutover_matrix.rs`,
    `a_retired_pre_migration_backup_is_refused_as_retired`, completes an online
    contract migration through the public apply, retires its
    `pre-migration-<id>` backup through the public retire, then refuses its
    restore and a second retire as `RETIRED` at `backup_name` with no receipt,
-   and restarts the database cleanly.
-
-Interface safety (AGENTS.md boundary 11): the surface is the existing
-`backup retire <name>` with its authorization and audit; no caller can name a
-receipt, path or origin, and the origin is decided only from durable receipts.
+   and restarts the database cleanly. Before the change it fails at the
+   retire, refused as `NOT_FOUND`.
 
 Options considered: a new receipt V3 kind naming the origin adds a format for a
 fact the receipts already prove; a dedicated validation code for a published
 but unretirable backup would leave every migration backup undeletable.
+
+#### (b) Refusing an unconfigured archive name
+
+`RestoreArchivedBackup` (`riffdb storage restore <backup> --archive <name>`)
+looks its archive name up only in the archive-restore driver, after the
+receipt is written and the database drained offline. A mistyped name on a
+ready database writes a V3 receipt, takes the database offline and then fails
+closed as `artifact_unavailable`.
+
+6. **Admission refusal.** A new archive restore whose `archive_name` equals no
+   archive configured for the target database is refused at admission, before
+   any receipt, drain or listener change, on a ready database and in recovery
+   mode alike. The answer is the non-retryable `validation_failed` with one
+   value-free issue, code `NOT_FOUND` (`not_found`), at the request's
+   `archive_name` (field 5 of `RestoreArchivedBackupRequest`). The database
+   keeps serving and nothing durable is written.
+7. **Order and scope.** The backup-name refusal of the backup-name amendment
+   (decision 3) is checked first, so a request with an unusable backup name
+   still names `backup_name`; the archive name is checked next, by exact
+   equality against the configured names, with no filesystem or repository
+   access. A replay of an existing receipt under the same operation identity
+   is unchanged and resumes through its receipt. The driver's own lookup stays
+   as a fail-closed check, for a configuration changed between admission and
+   the offline step. No request field, RPC, permission, validation code or
+   receipt format is added.
+8. **Proof (RED, then GREEN).** A real-`riffdbd` process test in
+   `tests/maintenance/offline_maintenance_recovery.rs`,
+   `an_archive_restore_naming_an_unconfigured_archive_is_refused_before_any_receipt_or_drain`,
+   creates a published backup on a ready database, starts an archive restore
+   of it naming an archive that is not configured, and requires `NOT_FOUND` at
+   `archive_name`, no operation receipt, an uninterrupted listener (the same
+   connection answers the next request) and a clean restart. Before the change
+   it fails: the restore is accepted and the receipt exists.
+
+Interface safety (AGENTS.md boundary 11): both parts keep the existing
+`backup retire <name>` and `storage restore --archive <name>` surfaces with
+their authorization and audit. No caller can name a receipt, path, origin or
+archive location; the retirement origin is decided only from durable receipts,
+and the archive only from server configuration.
 
 ## Consequences
 
