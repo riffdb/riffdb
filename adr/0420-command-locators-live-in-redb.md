@@ -51,6 +51,10 @@ obligations:
     package: WP-1015
     proof: a_reopen_after_delivering_a_backlog_enumerates_only_the_backlog
     says: Amendment 1 item 6.
+  - id: OBL-0420-10
+    package: WP-1015
+    proof: a_checkpoint_writes_exactly_the_rows_its_writer_derived
+    says: Amendment 3 item 3.
 review_triggers:
   - A locator answer, including absence, comes from anything other than the reader's own composite view, or a cache entry answers absence.
   - A command's locator rows can become durable in a different redb transaction or journal frame from the command, or a frame carries a derived locator put.
@@ -257,11 +261,11 @@ rebuild the rows the writer had already derived from the same manifest (decision
    the segment's canonical bytes, as decision 2 states.
 3. **Equivalence.** The writer and decoding use one derivation, a pure function of the
    manifest. `a_canonical_segment_derives_one_row_per_manifest_entry` pins that the manifest's
-   rows equal the rows decoded from the canonical segment, and
-   `locator_rows_commit_with_their_command_at_every_crash_point` (OBL-0420-3) proves through a
-   real daemon that checkpoints which applied the writer's rows leave exactly each
-   acknowledged command's rows, which then resolve its retry after two reopens. No durable
-   shape, frame or interface changes.
+   rows equal the rows decoded from the canonical segment. OBL-0420-10 (owner WP-1015, proof
+   `a_checkpoint_writes_exactly_the_rows_its_writer_derived`): through a real Standard daemon,
+   a checkpoint that wrote its writer's rows leaves one provenance row per command tiling the
+   sequence space and no row naming a missing segment, and every acknowledged command's retry
+   resolves from its own row after a reopen. No durable shape, frame or interface changes.
 
 ## Options considered
 
