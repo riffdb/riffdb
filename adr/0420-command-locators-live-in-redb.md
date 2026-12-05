@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-03
 accepted: "2026-12-03"
-acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at cc23a321e; Amendment 1 accepted in session, 2026-12-04, exact text as it stands at 69d0dc8e6; Amendment 2 accepted in session, 2026-12-04, exact text as it stands at f3a527f6b'
+acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at cc23a321e; Amendment 1 accepted in session, 2026-12-04, exact text as it stands at 69d0dc8e6; Amendment 2 accepted in session, 2026-12-04, exact text as it stands at f3a527f6b; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at cdc9b62d4'
 requires: [ADR-0327, ADR-0244, ADR-0263, ADR-0335, ADR-0417, ADR-0418, ADR-0399, ADR-0182, ADR-0104, ADR-0165]
 amends:
   - ADR-0327 decisions 1 to 3 and 5 to 10, by replacing snapshot-owned in-memory locator generations and the process locator pool with redb rows read through each reader's composite view; OBL-0327-1 and OBL-0327-2 stand, OBL-0327-3 to 6 are withdrawn (decision 11).
@@ -245,7 +245,7 @@ delete" refuses every valid prune of a command that emitted an event.
 2. **Unchanged.** The step bound, the planner's stop rule, the Scale test and every other
    decision stand. No durable shape changes.
 
-### Amendment 3: the same-process checkpoint applies the writer's derived rows (proposed)
+### Amendment 3: the same-process checkpoint applies the writer's derived rows (accepted 2026-12-05)
 
 The first C3D gate run found Standard checkpoint materialization at 122.5 us/doc against
 main's 38.4. Local probes put 24.6 of 57.8 us/doc in decoding each segment again, only to
