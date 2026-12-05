@@ -1283,7 +1283,7 @@ async fn an_archive_restore_naming_an_unconfigured_archive_is_refused_before_any
     expect_no_receipt(&mut client, operation_id, &authenticated).await?;
     let restore = RestoreOfflineBackup::new(
         generate_offline_maintenance_operation_id()?,
-        published,
+        published.clone(),
         OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
     );
     let _ = bounded_rpc(
@@ -1311,7 +1311,128 @@ async fn an_archive_restore_naming_an_unconfigured_archive_is_refused_before_any
     )?;
     restarted.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
     restarted.shutdown_cleanly()?;
+
+    // Decision 10: recovery mode keeps the uniform staged-authorization
+    // denial (ADR-0404 Amendment 2 decision 2, F-42). With the live store
+    // lost, an unconfigured archive name gets exactly the answer a missing
+    // backup name gets, never `not_found` at `archive_name`, and writes no
+    // receipt; recovery stays open.
+    fs::remove_file(temporary.path().join("riffdb.redb"))?;
+    let receipts = temporary.path().join("backups/.maintenance/receipts");
+    let receipts_before = directory_listing(&receipts)?;
+    let recovery_address = reserve_loopback_address()?;
+    let mut recovery = ServerProcess::spawn_at(
+        &temporary.path().join("riffdb.redb"),
+        &temporary.path().join("backups"),
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+        recovery_address,
+    )?;
+    let mut client = connect_eventually(recovery_address).await?;
+    let missing_backup = recovery_archive_answer(
+        &mut client,
+        BackupNameV1::new("no-such-backup")?,
+        "nightyl",
+        &authenticated,
+    )
+    .await?;
+    let unconfigured_archive =
+        recovery_archive_answer(&mut client, published.clone(), "nightyl", &authenticated).await?;
+    if missing_backup != "AuthorizationDenied" || unconfigured_archive != missing_backup {
+        return Err(test_failure(format!(
+            "recovery mode did not deny an unconfigured archive name uniformly: \
+             missing backup {missing_backup}, unconfigured archive {unconfigured_archive}"
+        )));
+    }
+    if directory_listing(&receipts)? != receipts_before {
+        return Err(test_failure(
+            "a denied recovery archive restore wrote a receipt",
+        ));
+    }
+    let recover = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        published.clone(),
+        OfflineMaintenanceReplacementConfirmation::NotProvided,
+    );
+    let recovered = bounded_rpc(
+        "recovery restore after a denied archive restore",
+        client.restore_offline_backup_with_retry(&recover, retry_attempts(), &authenticated),
+    )
+    .await?;
+    require_started_operation(
+        recovered.disposition,
+        recovered.operation.as_ref(),
+        v1::OfflineMaintenanceStartDisposition::Terminal,
+        recover.operation_id(),
+        v1::OfflineMaintenanceOperationKind::RestoreBackup,
+        &published,
+        v1::OfflineMaintenancePhase::Succeeded,
+    )?;
+    drop(client);
+    recovery.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
+    recovery.shutdown_cleanly()?;
     Ok(())
+}
+
+/// The sorted file names in `directory`, or none when it does not exist.
+fn directory_listing(directory: &std::path::Path) -> TestResult<Vec<std::ffi::OsString>> {
+    let mut names = match fs::read_dir(directory) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    names.sort();
+    Ok(names)
+}
+
+/// Starts a recovery-mode archive restore of `backup_name` from `archive_name`
+/// and names the public kind of its refusal, waiting out the recovery port's
+/// startup.
+async fn recovery_archive_answer(
+    client: &mut RiffDbClient,
+    backup_name: BackupNameV1,
+    archive_name: &str,
+    metadata: &CallMetadata,
+) -> TestResult<String> {
+    timeout(PROCESS_START_TIMEOUT, async {
+        loop {
+            let answer = client
+                .restore_archived_backup(
+                    v1::RestoreArchivedBackupRequest {
+                        request_id: fresh_request_id_bytes()?,
+                        operation_id: generate_offline_maintenance_operation_id()?
+                            .into_bytes()
+                            .to_vec(),
+                        backup_name: backup_name.as_str().to_owned(),
+                        replacement_confirmation:
+                            v1::OfflineMaintenanceReplacementConfirmation::Unspecified as i32,
+                        archive_name: archive_name.to_owned(),
+                        stop_at_sequence: None,
+                    },
+                    metadata,
+                )
+                .await;
+            match answer {
+                Ok(_) => {
+                    return Err(test_failure(
+                        "a recovery archive restore naming an unconfigured archive was accepted",
+                    ));
+                }
+                Err(ClientError::Public(error))
+                    if error.kind() == PublicErrorKind::StorageUnavailable =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                Err(ClientError::Public(error)) => return Ok(format!("{:?}", error.kind())),
+                Err(ClientError::DetailsFree(status)) => return Ok(format!("{status:?}")),
+                Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await
+    .map_err(|_| test_failure("a recovery archive restore was never answered"))?
 }
 
 // A name that already holds a published backup can never be created again.
