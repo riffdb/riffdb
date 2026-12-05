@@ -12,6 +12,8 @@
 - **WP-416 reactive-module clarification accepted:** 2026-08-02
 - **WP-417 durable-consumer clarification accepted:** 2026-08-02
 - **WP-420 contextual-subscription clarification accepted:** 2026-08-03
+- **Causation-token capability binding amendment:** Proposed 2026-12-05;
+  direction chosen by the maintainer in session, exact text not yet accepted
 
 ## Context
 
@@ -335,6 +337,60 @@ command. Contextual acknowledge, negative acknowledge, and status require only
 the exact `ConsumeContextualSubscription` permission. Reaction additionally
 requires the exact target command permission; contextual authority never
 implies standalone stream, query, or command authority.
+
+### Proposed amendment: the causation token binds the capability that pulled the item
+
+The WP-420 clarification binds the causation token to the "principal and
+capability revision". That wording is ambiguous, and the implementation reads
+it in the way that does not hold. A capability revision is a counter of one
+capability's own lifecycle (`1` while active, `2` once revoked), not a revision
+of the principal's authority. Comparing it across capabilities is arbitrary:
+any two active capabilities of one principal share revision `1`. So a token
+pulled by one capability is accepted from any sibling capability of the same
+principal. This amendment corrects that wording.
+
+1. **Binding.** One causation token binds the principal, the ID of the
+   capability that pulled the item, and that capability's revision at the
+   pull, in place of "principal and capability revision". The other bound
+   identities are unchanged. A reaction is admitted only for the presenting
+   capability with that ID at that revision. Fresh authorization of that
+   capability, and the durable lease checks, still apply to every use. Any
+   other capability is refused, even one of the same principal that holds
+   every permission the reaction needs; so is the pulling capability at any
+   other revision. A refused capability must pull the item itself, which
+   issues it its own token.
+2. **Refusal.** A token presented by a capability it does not bind is
+   answered `AuthorizationDenied` with the diagnostic
+   `InactiveOrStaleCapability`, and commits nothing. The answer is the same
+   whether the token names a sibling capability or an earlier revision.
+3. **Tokens in flight across a revision.** A revision change is a
+   revocation, so the pulling capability can no longer authenticate. Every
+   token it holds is unusable from then on, including for the replay-only
+   resolution of an uncertain reaction (`CTX-005`). The work is not lost. The
+   item's lease expires and the item is redelivered. A capability that pulls it
+   then receives a new token. Reaction idempotency is derived from the module,
+   operation, event, command and reaction name, never from the capability, and
+   the idempotency identity is scoped to the principal. So when a capability of
+   the same principal re-pulls the item and reacts, a reaction the revoked
+   capability already committed is replayed under the same key, not committed
+   twice.
+4. **Encoding.** The token encoding gains the 16-byte capability ID, under a
+   new causation token version. Before 1.0 this incompatible change carries no
+   compatibility path. A token of the earlier version is refused as in
+   decision 2, and is never decoded as the new version. Such tokens are bounded
+   by their lease expiry, so a caller holding one pulls the item again.
+5. **Specification.** `CTX-005` reads "validate causation token, live lease,
+   history incarnation, database, partition, principal, the capability that
+   pulled the item and its revision, and target command". It also reads "the
+   exact prior outcome stored under its token-bound key for the same principal,
+   capability, and command".
+6. **Proof.** A daemon boundary test pulls a contextual item with one
+   capability. A sibling capability of the same principal, holding every
+   permission and read binding the reaction needs, presents that item's token
+   and receives `AuthorizationDenied` with nothing committed. The pulling
+   capability is then revoked, and its own token is refused. A token of the
+   earlier version is refused. The pulling capability, unrevoked, reacts with
+   its token and commits exactly once.
 
 ## Rejected alternatives
 
