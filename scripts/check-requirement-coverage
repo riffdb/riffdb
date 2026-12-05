@@ -144,7 +144,9 @@ errors << "manifest source_spec must be SPEC.md" unless manifest["source_spec"] 
 
 prefixes = spec.scan(/`([A-Z]{2,4})-\*`/).flatten.to_set
 errors << "SPEC.md Appendix E defines no requirement prefixes" if prefixes.empty?
-id_pattern = /\b(?:#{prefixes.to_a.sort.join('|')})-\d{3,}\b/
+# A requirement ID is never the tail of a longer code: `RDB-LOG-0313` is a log
+# code, not requirement `LOG-0313`.
+id_pattern = /(?<![A-Za-z0-9]-)\b(?:#{prefixes.to_a.sort.join('|')})-\d{3,}\b/
 defined_ids = spec.scan(id_pattern).to_set
 
 packages = manifest.fetch("work_packages", [])
