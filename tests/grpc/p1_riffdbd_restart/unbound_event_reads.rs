@@ -229,23 +229,38 @@ async fn create_capability(
     admin: &CallMetadata,
     grant: v1::CapabilityGrant,
 ) -> TestResult<CallMetadata> {
-    normal_capability_metadata(
-        client
-            .create_capability(
-                v1::CreateCapabilityRequest {
-                    request_id: fresh_request_id_bytes()?,
-                    mode: v1::CapabilityCreateMode::Normal as i32,
-                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
-                    principal_id: OWNER.to_owned(),
-                    actor_kind: v1::ActorKind::Service as i32,
-                    requested_lifetime_seconds: 3600,
-                    audiences: vec![AUDIENCE.to_owned()],
-                    grant: Some(grant),
-                },
-                admin,
-            )
-            .await?,
-    )
+    let token = create_capability_token(client, admin, grant).await?;
+    Ok(CallMetadata::authenticated(BearerCredential::new(&token)?))
+}
+
+/// Issues an ordinary capability and returns its bearer token.
+async fn create_capability_token(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    grant: v1::CapabilityGrant,
+) -> TestResult<String> {
+    let response = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                principal_id: OWNER.to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(grant),
+            },
+            admin,
+        )
+        .await?;
+    let Some(v1::create_capability_response::Result::Normal(result)) = response.result else {
+        return Err(test_failure("expected an ordinary capability result"));
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = result.result else {
+        return Err(test_failure("expected an issued capability"));
+    };
+    Ok(created.token)
 }
 
 fn create_document(request_key: &str, document: u8) -> TestResult<ApplicationCommand> {
@@ -1123,4 +1138,484 @@ async fn a_policy_referencing_a_migrated_optional_field_reads_pre_migration_rows
     drop(client);
     process.shutdown_cleanly()?;
     Ok(())
+}
+
+/// One unary call encoded with prost alone, past the client's outbound
+/// validation, as any other gRPC client could send it. Answers the response,
+/// or the status code and message.
+async fn raw_unary<Request, Response>(
+    address: std::net::SocketAddr,
+    path: &'static str,
+    token: &str,
+    request: Request,
+) -> TestResult<Result<Response, String>>
+where
+    Request: tonic_prost::prost::Message + Send + Sync + 'static,
+    Response: tonic_prost::prost::Message + Default + Send + Sync + 'static,
+{
+    let channel = Endpoint::from_shared(format!("http://{address}"))?
+        .connect()
+        .await?;
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await?;
+    let mut request = tonic::Request::new(request);
+    let mut bearer: tonic::metadata::MetadataValue<_> = format!("Bearer {token}").parse()?;
+    bearer.set_sensitive(true);
+    request.metadata_mut().insert("authorization", bearer);
+    let answer = grpc
+        .unary(
+            request,
+            tonic::codegen::http::uri::PathAndQuery::from_static(path),
+            tonic_prost::ProstCodec::<Request, Response>::default(),
+        )
+        .await;
+    Ok(answer
+        .map(tonic::Response::into_inner)
+        .map_err(|status| format!("{:?}: {}", status.code(), status.message())))
+}
+
+const REPLAY_EVENTS: &str = "/riffdb.v1.EventService/ReplayEvents";
+const TAIL_EVENTS: &str = "/riffdb.v1.EventService/TailEvents";
+const CONSUME_EVENT_STREAM: &str = "/riffdb.v1.EventService/ConsumeEventStream";
+const SEEK_EVENT_STREAM_CONSUMER: &str = "/riffdb.v1.EventService/SeekEventStreamConsumer";
+const SCAN_COMMITS: &str = "/riffdb.v1.CommitService/ScanCommits";
+
+/// A position or cursor a client sends is untrusted input. A forged, unknown,
+/// mismatched or out-of-range one is answered on its own request, never as an
+/// internal defect, and never changes the health of the database: otherwise
+/// any authenticated caller could take it down with one request. Every call
+/// is encoded past the client's own outbound validation.
+// req: EVT-003, RAP-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_event_position_or_cursor_is_refused_and_keeps_the_database_ready()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
+    // The protected reader, which may also seek the stream consumer.
+    let mut reading = grant(&fixture, 0x51, Bindings::Full)?;
+    reading.permissions.push(v1::CapabilityPermission {
+        permission: Some(Permission::SeekEventStreamConsumer(
+            v1::ReactiveOperationPermission {
+                contract_lineage: fixture.lineage.clone(),
+                reactive_module_hash: fixture.module_hash.clone(),
+                operation_name: "DocumentAdded".to_owned(),
+            },
+        )),
+    });
+    reading.permissions =
+        riffdb_client_rust::canonicalize_capability_permissions(reading.permissions)?;
+    let reader = create_capability_token(&mut client, &admin, reading).await?;
+    let full = CallMetadata::authenticated(BearerCredential::new(&reader)?);
+    let scanner = create_capability_token(
+        &mut client,
+        &admin,
+        v1::CapabilityGrant {
+            tenant_scope: Some(v1::TenantScope {
+                scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+            }),
+            partition_scope: Some(v1::PartitionScope {
+                scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+            }),
+            permissions: vec![v1::CapabilityPermission {
+                permission: Some(Permission::ScanCommits(v1::Unit {})),
+            }],
+            max_scan_rows: 100,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    for (request_key, document, owner) in [
+        ("visible-one", 0x01, OWNER),
+        ("hidden", 0x02, OTHER),
+        ("visible-two", 0x03, OWNER),
+    ] {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, owner)?,
+                one_attempt(),
+                &full,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+    let health = health_reader(&mut client, &admin).await?;
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+
+    // Genuine continuation cursors, to send against a different request.
+    let mut first = replay_request()?;
+    first.page = Some(v1::PageRequest {
+        limit: Some(1),
+        cursor: None,
+    });
+    let replay_cursor = client
+        .replay_events(first, &full)
+        .await?
+        .page
+        .map(|page| page.next_cursor)
+        .unwrap_or_default();
+    assert!(
+        !replay_cursor.is_empty(),
+        "a one-event page carries a cursor"
+    );
+    let scanned: v1::ScanCommitsResponse = raw_unary(
+        address,
+        SCAN_COMMITS,
+        &scanner,
+        v1::ScanCommitsRequest {
+            request_id: fresh_request_id_bytes()?,
+            page: Some(v1::PageRequest {
+                limit: Some(1),
+                cursor: None,
+            }),
+            observed_history_incarnation: None,
+        },
+    )
+    .await?
+    .map_err(test_failure)?;
+    let commit_cursor = scanned
+        .page
+        .and_then(|page| page.next_cursor)
+        .ok_or_else(|| test_failure("a one-commit page carries a cursor"))?;
+
+    let page_shape = |page: Option<v1::EventPage>| {
+        page.map_or_else(
+            || "no page".to_owned(),
+            |page| format!("{} released", page.items.len()),
+        )
+    };
+    let flatten = |answer: Result<String, String>| answer.unwrap_or_else(|refused| refused);
+    let mut answers = Vec::new();
+    // Controls: each call with genuine input is answered.
+    let mut controls = Vec::new();
+    for wait in [1_000_000_u64] {
+        let tailed = raw_unary::<_, v1::TailEventsResponse>(
+            address,
+            TAIL_EVENTS,
+            &reader,
+            v1::TailEventsRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: replay_request()?.selection,
+                after_event_id: None,
+                page: Some(v1::PageRequest {
+                    limit: Some(10),
+                    cursor: None,
+                }),
+                maximum_wait_nanos: wait,
+                observed_history_incarnation: 0,
+            },
+        )
+        .await?
+        .map(|response| page_shape(response.page));
+        controls.push((format!("tail waiting {wait}"), flatten(tailed)));
+    }
+    let mut replay = replay_request()?;
+    replay.page = Some(v1::PageRequest {
+        limit: Some(1),
+        cursor: Some(replay_cursor.clone()),
+    });
+    let replayed =
+        raw_unary::<_, v1::ReplayEventsResponse>(address, REPLAY_EVENTS, &reader, replay)
+            .await?
+            .map(|response| page_shape(response.page));
+    controls.push(("replay continued".to_owned(), flatten(replayed)));
+    let scanned = raw_unary::<_, v1::ScanCommitsResponse>(
+        address,
+        SCAN_COMMITS,
+        &scanner,
+        v1::ScanCommitsRequest {
+            request_id: fresh_request_id_bytes()?,
+            page: Some(v1::PageRequest {
+                limit: Some(1),
+                cursor: Some(commit_cursor.clone()),
+            }),
+            observed_history_incarnation: None,
+        },
+    )
+    .await?
+    .map(|response| {
+        format!(
+            "{} commits",
+            response.page.map_or(0, |page| page.items.len())
+        )
+    });
+    controls.push(("commit scan continued".to_owned(), flatten(scanned)));
+    let pulled = raw_unary::<_, v1::ConsumeEventStreamResponse>(
+        address,
+        CONSUME_EVENT_STREAM,
+        &reader,
+        v1::ConsumeEventStreamRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: Some(stream_selection(&fixture)),
+            batch_limit: 4,
+            in_flight_limit: 4,
+            lease_seconds: 60,
+            maximum_wait_nanos: 0,
+            progress_cursor: Vec::new(),
+        },
+    )
+    .await?;
+    let progress_cursor = pulled
+        .as_ref()
+        .ok()
+        .and_then(|response| response.protected_status.as_ref())
+        .map(|status| status.progress_cursor.clone())
+        .unwrap_or_default();
+    let pulled = pulled.map(|response| format!("{} released", response.events.len()));
+    controls.push(("stream pull".to_owned(), flatten(pulled)));
+    let sought = raw_unary::<_, v1::EventConsumerMutationResponse>(
+        address,
+        SEEK_EVENT_STREAM_CONSUMER,
+        &reader,
+        v1::SeekEventStreamConsumerRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: Some(stream_selection(&fixture)),
+            checkpoint: None,
+            progress_cursor: progress_cursor.clone(),
+        },
+    )
+    .await?
+    .map(|response| mutation(response.result));
+    controls.push((
+        "protected seek to an issued position".to_owned(),
+        flatten(sought),
+    ));
+    let sought = raw_unary::<_, v1::EventConsumerMutationResponse>(
+        address,
+        SEEK_EVENT_STREAM_CONSUMER,
+        &reader,
+        v1::SeekEventStreamConsumerRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: Some(stream_selection(&fixture)),
+            checkpoint: Some(v1::EventConsumerCheckpoint {
+                position: Some(v1::event_consumer_checkpoint::Position::BeforeFirst(
+                    v1::Unit {},
+                )),
+            }),
+            progress_cursor: Vec::new(),
+        },
+    )
+    .await?
+    .map(|response| mutation(response.result));
+    controls.push(("seek before first".to_owned(), flatten(sought)));
+    assert_eq!(
+        controls,
+        vec![
+            ("tail waiting 1000000".to_owned(), "2 released".to_owned()),
+            ("replay continued".to_owned(), "1 released".to_owned()),
+            ("commit scan continued".to_owned(), "1 commits".to_owned()),
+            ("stream pull".to_owned(), "2 released".to_owned()),
+            (
+                "protected seek to an issued position".to_owned(),
+                "OutstandingLease".to_owned()
+            ),
+            (
+                "seek before first".to_owned(),
+                "InvalidArgument: request validation failed".to_owned()
+            ),
+        ],
+        "each call is answered with genuine input: the issued seek reaches the consumer, whose leases are out; a protected consumer seeks only by an issued cursor"
+    );
+
+    let forged_ids = [
+        ("far beyond the head", u64::MAX, u32::MAX),
+        ("an ordinal the commit lacks", 1, 999),
+        ("the zero position", 0, 0),
+    ];
+    for (label, sequence, ordinal) in forged_ids {
+        let event_id = Some(v1::EventId {
+            commit_sequence: sequence,
+            event_ordinal: ordinal,
+        });
+        let mut replay = replay_request()?;
+        replay.after_event_id = event_id;
+        let replayed =
+            raw_unary::<_, v1::ReplayEventsResponse>(address, REPLAY_EVENTS, &reader, replay)
+                .await?
+                .map(|response| page_shape(response.page));
+        answers.push((format!("replay after {label}"), flatten(replayed)));
+        let tailed = raw_unary::<_, v1::TailEventsResponse>(
+            address,
+            TAIL_EVENTS,
+            &reader,
+            v1::TailEventsRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: replay_request()?.selection,
+                after_event_id: event_id,
+                page: Some(v1::PageRequest {
+                    limit: Some(10),
+                    cursor: None,
+                }),
+                maximum_wait_nanos: 1_000_000,
+                observed_history_incarnation: 0,
+            },
+        )
+        .await?
+        .map(|response| page_shape(response.page));
+        answers.push((format!("tail after {label}"), flatten(tailed)));
+        let sought = raw_unary::<_, v1::EventConsumerMutationResponse>(
+            address,
+            SEEK_EVENT_STREAM_CONSUMER,
+            &reader,
+            v1::SeekEventStreamConsumerRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: Some(stream_selection(&fixture)),
+                checkpoint: Some(v1::EventConsumerCheckpoint {
+                    position: event_id.map(v1::event_consumer_checkpoint::Position::AfterEventId),
+                }),
+                progress_cursor: Vec::new(),
+            },
+        )
+        .await?
+        .map(|response| mutation(response.result));
+        answers.push((format!("seek after {label}"), flatten(sought)));
+    }
+    let forged_cursors = [
+        ("random bytes", vec![0x5a; 16]),
+        ("an oversized blob", vec![0xa5; 300]),
+        ("one byte", vec![0x01]),
+        ("a genuine replay cursor", replay_cursor),
+        ("a genuine commit cursor", commit_cursor),
+    ];
+    for (label, cursor) in forged_cursors {
+        let mut replay = replay_request()?;
+        if let Some(selection) = replay.selection.as_mut() {
+            selection.selected_fields = vec!["doc_id".to_owned()];
+        }
+        replay.page = Some(v1::PageRequest {
+            limit: Some(10),
+            cursor: Some(cursor.clone()),
+        });
+        let replayed =
+            raw_unary::<_, v1::ReplayEventsResponse>(address, REPLAY_EVENTS, &reader, replay)
+                .await?
+                .map(|response| page_shape(response.page));
+        answers.push((format!("replay with {label}"), flatten(replayed)));
+        let tailed = raw_unary::<_, v1::TailEventsResponse>(
+            address,
+            TAIL_EVENTS,
+            &reader,
+            v1::TailEventsRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: replay_request()?.selection,
+                after_event_id: None,
+                page: Some(v1::PageRequest {
+                    limit: Some(10),
+                    cursor: Some(cursor.clone()),
+                }),
+                maximum_wait_nanos: 1_000_000,
+                observed_history_incarnation: 0,
+            },
+        )
+        .await?
+        .map(|response| page_shape(response.page));
+        answers.push((format!("tail with {label}"), flatten(tailed)));
+        let scanned = raw_unary::<_, v1::ScanCommitsResponse>(
+            address,
+            SCAN_COMMITS,
+            &scanner,
+            v1::ScanCommitsRequest {
+                request_id: fresh_request_id_bytes()?,
+                page: Some(v1::PageRequest {
+                    limit: Some(5),
+                    cursor: Some(cursor.clone()),
+                }),
+                observed_history_incarnation: None,
+            },
+        )
+        .await?
+        .map(|response| {
+            format!(
+                "{} commits",
+                response.page.map_or(0, |page| page.items.len())
+            )
+        });
+        answers.push((format!("commit scan with {label}"), flatten(scanned)));
+        let pulled = raw_unary::<_, v1::ConsumeEventStreamResponse>(
+            address,
+            CONSUME_EVENT_STREAM,
+            &reader,
+            v1::ConsumeEventStreamRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: Some(stream_selection(&fixture)),
+                batch_limit: 4,
+                in_flight_limit: 4,
+                lease_seconds: 60,
+                maximum_wait_nanos: 0,
+                progress_cursor: cursor.clone(),
+            },
+        )
+        .await?
+        .map(|response| format!("{} released", response.events.len()));
+        answers.push((format!("stream pull with {label}"), flatten(pulled)));
+        let sought = raw_unary::<_, v1::EventConsumerMutationResponse>(
+            address,
+            SEEK_EVENT_STREAM_CONSUMER,
+            &reader,
+            v1::SeekEventStreamConsumerRequest {
+                request_id: fresh_request_id_bytes()?,
+                selection: Some(stream_selection(&fixture)),
+                checkpoint: None,
+                progress_cursor: cursor,
+            },
+        )
+        .await?
+        .map(|response| mutation(response.result));
+        answers.push((format!("protected seek with {label}"), flatten(sought)));
+    }
+
+    let after = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        after,
+        Ok(before),
+        "no forged position or cursor may change the health of the database: {answers:#?}"
+    );
+    let defects = answers
+        .iter()
+        .filter(|(_, answer)| answer.starts_with("Internal") || answer.contains("defect"))
+        .collect::<Vec<_>>();
+    assert!(
+        defects.is_empty(),
+        "a forged position or cursor is refused as input, never as a defect: {defects:#?}\nall answers: {answers:#?}"
+    );
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+/// The name of a consumer mutation's result.
+fn mutation(result: i32) -> String {
+    v1::EventConsumerMutationResult::try_from(result).map_or_else(
+        |_| format!("unknown {result}"),
+        |result| format!("{result:?}"),
+    )
+}
+
+/// The wire selection of the protected `DocumentAdded` stream consumer.
+fn stream_selection(fixture: &Fixture) -> v1::EventConsumerSelection {
+    v1::EventConsumerSelection {
+        reactive_module_hash: fixture.module_hash.clone(),
+        operation_name: "DocumentAdded".to_owned(),
+        parameters: vec![v1::EventConsumerParameter {
+            name: "org_id".to_owned(),
+            value: Some(v1::Value {
+                kind: Some(v1::value::Kind::UuidValue(ORGANIZATION.to_vec())),
+            }),
+        }],
+        consumer_name: "forged-worker".to_owned(),
+    }
 }
