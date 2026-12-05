@@ -162,6 +162,13 @@ fn admit_candidate(
             {
                 return Err(backup_name_refused(refusal));
             }
+            // ADR-0050 archive-name amendment, decisions 6 and 7: after the
+            // backup name, an archive name configured for no archive of this
+            // database is refused before any receipt or drain. The driver's
+            // own lookup stays as the fail-closed check.
+            if !controller.archive_configured(candidate.archive_name()) {
+                return Err(OfflineMaintenanceStartPortError::ArchiveNameNotConfigured);
+            }
             match storage
                 .create_or_read_archive_receipt(&candidate)
                 .map_err(|e| {

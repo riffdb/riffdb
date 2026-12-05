@@ -54,6 +54,7 @@ fn controller(directory: &std::path::Path) -> MaintenanceController {
         shared_maintenance_storage(maintenance),
         Arc::new(MaintenanceLifecycle::ready()),
         sender,
+        Vec::new(),
     )
 }
 

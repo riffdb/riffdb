@@ -56,6 +56,10 @@ fn controller() -> (
         shared_maintenance_storage(storage),
         Arc::new(MaintenanceLifecycle::ready()),
         sender,
+        vec![
+            ArchiveNameV1::new("archive").unwrap(),
+            ArchiveNameV1::new("daily").unwrap(),
+        ],
     );
     (dir, controller, receiver)
 }
@@ -216,6 +220,40 @@ async fn archive_admission_persists_before_trigger_and_exact_retry_has_one_drive
 
 // ADR-0050 amendment decision 3: an archive restore onto a name with no
 // published backup is refused for its name before any receipt or trigger.
+// ADR-0050 archive-name amendment, decisions 6 and 7: an archive name
+// configured for no archive of the database is refused after the backup name
+// and before any receipt or trigger. The backup-name refusal still comes
+// first.
+#[test]
+fn archive_admission_of_an_unconfigured_archive_name_is_refused_before_a_receipt() {
+    let (dir, controller, mut receiver) = controller();
+    let (request, receipt) = candidate(6, "nightyl");
+    assert_eq!(
+        admit_candidate(&controller, request, receipt, credential()),
+        Err(OfflineMaintenanceStartPortError::ArchiveNameNotConfigured)
+    );
+    assert!(receiver.try_recv().is_err());
+    assert!(
+        controller
+            .storage
+            .write()
+            .unwrap()
+            .ordinary_mut()
+            .unwrap()
+            .read_archive_receipt(id(6))
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_dir(dir.path().join("backups").join("backup")).unwrap();
+    let (request, receipt) = candidate(7, "nightyl");
+    assert_eq!(
+        admit_candidate(&controller, request, receipt, credential()),
+        Err(OfflineMaintenanceStartPortError::BackupNameRefused(
+            riffdb_service::OfflineMaintenanceBackupNameRefusal::NotFound
+        ))
+    );
+}
+
 #[test]
 fn archive_admission_of_an_unpublished_backup_name_is_refused_before_a_receipt() {
     let (dir, controller, mut receiver) = controller();
@@ -364,6 +402,10 @@ fn archive_admission_terminal_retry_requires_parent_sync_before_acknowledgement(
         shared_maintenance_storage(storage),
         Arc::new(MaintenanceLifecycle::ready()),
         sender,
+        vec![
+            ArchiveNameV1::new("archive").unwrap(),
+            ArchiveNameV1::new("daily").unwrap(),
+        ],
     );
     // A repeat is answered from the published receipt only after the receipt
     // directory sync succeeds. When that sync fails, nothing is acknowledged

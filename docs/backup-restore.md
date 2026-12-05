@@ -565,7 +565,13 @@ using `backup operation`; rerunning `storage restore` generates a new ID.
 A backup name with no published backup, or a retired one, is refused before
 any receipt or drain as `validation_failed` with the cause `not_found` or
 `retired`, exactly as for `backup restore`; `backup operation` finds no
-receipt for its operation ID.
+receipt for its operation ID. On a ready database, an archive name that no
+archive of this database configures (a typo such as `--archive nightyl`) is
+then refused the same way, as `validation_failed` with the cause `not_found`
+at `archive_name`: no receipt is written and the database does not drain. A
+database in recovery mode keeps its uniform staged-authorization denial for
+an unconfigured archive name, so an unauthenticated caller learns nothing
+about the configuration.
 Archive status includes `archive_restore.archive_name`, the requested stop,
 and, once resolved, `backup_application_frontier` and `restored_frontier`.
 The latter has independent application and administration positions. An absent

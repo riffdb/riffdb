@@ -578,6 +578,7 @@ pub(crate) fn build_provisioned_database_graph(
         Arc::clone(&maintenance_lifecycle),
         maintenance_triggers,
         Arc::clone(migration_exclusion),
+        database.archive_names(),
     );
 
     let startup = match promoted_startup.take() {

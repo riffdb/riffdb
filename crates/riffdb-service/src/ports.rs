@@ -3060,6 +3060,10 @@ pub enum OfflineMaintenanceStartPortError {
     /// receipt was written, so nothing durable records it and no retry of
     /// the same input can succeed.
     BackupNameRefused(OfflineMaintenanceBackupNameRefusal),
+    /// An archive restore names no archive configured for the database. It
+    /// was refused before any receipt or drain (ADR-0050 pre-migration backup
+    /// retirement and archive-name amendment, part b).
+    ArchiveNameNotConfigured,
 }
 
 /// Why a maintenance start's backup name can never be used. Closed; it

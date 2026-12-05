@@ -1012,6 +1012,14 @@ are not part of the `v0.2.5` artifacts.
   backup and a later retirement that moved it, a restart that had to recover
   an interrupted restore publication refused the store as corrupt. It now
   accepts the pair, as ordinary startup already did.
+- **A mistyped archive name no longer takes the database offline.**
+  `riffdb storage restore <backup> --archive <name>` on a ready database
+  looked the archive name up only after it had written the restore receipt
+  and drained the database, then failed closed as `artifact_unavailable`. An
+  archive name the database does not configure is now refused before any
+  receipt or drain, as the non-retryable `validation_failed` (`not_found` at
+  `archive_name`), and the database keeps serving. See
+  `docs/backup-restore.md`.
 - **A succeeded migration's backup can be retired.** The
   `pre-migration-<operation-id>` backup a contract migration keeps had no
   create receipt, so `riffdb backup retire` refused it and nothing could remove

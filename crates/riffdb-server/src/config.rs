@@ -322,6 +322,15 @@ impl DatabaseConfig {
         &self.archives
     }
 
+    /// The names of this database's configured archives, which archive
+    /// restore admission accepts (ADR-0050 archive-name amendment).
+    pub(crate) fn archive_names(&self) -> Vec<riffdb_types::ArchiveNameV1> {
+        self.archives
+            .iter()
+            .map(|archive| archive.name().clone())
+            .collect()
+    }
+
     /// The ADR-0182 online retention lane's target and budget.
     pub(crate) const fn retention(&self) -> RetentionConfig {
         self.retention

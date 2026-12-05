@@ -980,6 +980,11 @@ async fn run_server(
         shared_maintenance_storage(maintenance_storage),
         Arc::clone(&maintenance_lifecycle),
         maintenance_triggers,
+        config
+            .databases()
+            .first()
+            .map(DatabaseConfig::archive_names)
+            .unwrap_or_default(),
     );
 
     // ADR-0034 requires the real listener to exist before every blocking proof.
@@ -1783,6 +1788,7 @@ async fn run_multi_database_server(
                 Arc::clone(&pending.maintenance_lifecycle),
                 maintenance_triggers,
                 Arc::clone(&migration_exclusion),
+                database.archive_names(),
             );
             let (promotion, promotion_receiver) =
                 crate::promotion_admission::PromotionController::channel();
@@ -1906,6 +1912,7 @@ async fn run_multi_database_server(
             Arc::clone(&pending.maintenance_lifecycle),
             maintenance_triggers,
             Arc::clone(&migration_exclusion),
+            database.archive_names(),
         );
         let mut completed_initial_operation = None;
         let startup = if let Some(startup) = migration_startup {

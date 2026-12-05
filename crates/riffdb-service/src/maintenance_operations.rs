@@ -938,6 +938,9 @@ fn start_port_failure(
         OfflineMaintenanceStartPortError::BackupNameRefused(refusal) => {
             backup_name_refusal_failure(refusal)
         }
+        OfflineMaintenanceStartPortError::ArchiveNameNotConfigured => {
+            archive_name_refusal_failure()
+        }
     }
 }
 
@@ -981,6 +984,27 @@ fn backup_name_refusal_failure(
         .unwrap_or_else(riffdb_errors::ValidationPath::root);
     PublicError::validation(riffdb_errors::ValidationIssues::one(
         riffdb_errors::ValidationIssue::new(code, path),
+    ))
+    .into()
+}
+
+/// The `archive_name` field of `RestoreArchivedBackupRequest`.
+const ARCHIVE_NAME_REQUEST_FIELD: u32 = 5;
+
+/// An archive restore naming no configured archive is the caller's input:
+/// one value-free `not_found` issue at the request's `archive_name`, written
+/// before any receipt (ADR-0050 archive-name amendment, decision 6).
+fn archive_name_refusal_failure() -> ServiceFailure {
+    let path = riffdb_types::FieldId::new(ARCHIVE_NAME_REQUEST_FIELD)
+        .and_then(|field| {
+            riffdb_errors::ValidationPath::new(vec![riffdb_errors::ValidationPathSegment::Field(
+                field,
+            )])
+            .ok()
+        })
+        .unwrap_or_else(riffdb_errors::ValidationPath::root);
+    PublicError::validation(riffdb_errors::ValidationIssues::one(
+        riffdb_errors::ValidationIssue::new(riffdb_errors::ValidationCode::NotFound, path),
     ))
     .into()
 }
@@ -1038,6 +1062,9 @@ fn restore_retry_port_failure(
         OfflineMaintenanceStartPortError::UnsupportedFormat(_) => unsupported_format_failure(),
         OfflineMaintenanceStartPortError::BackupNameRefused(refusal) => {
             backup_name_refusal_failure(refusal)
+        }
+        OfflineMaintenanceStartPortError::ArchiveNameNotConfigured => {
+            archive_name_refusal_failure()
         }
     }
 }

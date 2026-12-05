@@ -1155,6 +1155,17 @@ fn expect_name_refusal(
     answer: Result<(), ClientError>,
     cause: riffdb_errors::ValidationCode,
 ) -> TestResult<()> {
+    expect_refusal_at_field(rpc, answer, cause, 3)
+}
+
+/// Asserts the non-retryable validation failure with one value-free issue
+/// naming `cause` at request field `field`.
+fn expect_refusal_at_field(
+    rpc: &str,
+    answer: Result<(), ClientError>,
+    cause: riffdb_errors::ValidationCode,
+    field: u32,
+) -> TestResult<()> {
     let Err(ClientError::Public(error)) = answer else {
         return Err(test_failure(format!(
             "{rpc} of an unusable name was not refused: {answer:?}"
@@ -1171,13 +1182,13 @@ fn expect_name_refusal(
             issues.as_slice().len()
         )));
     };
-    let at_backup_name = matches!(
+    let at_field = matches!(
         issue.path().segments(),
-        [riffdb_errors::ValidationPathSegment::Field(field)] if field.get() == 3
+        [riffdb_errors::ValidationPathSegment::Field(at)] if at.get() == field
     );
-    if error.kind() != PublicErrorKind::Validation || issue.code() != cause || !at_backup_name {
+    if error.kind() != PublicErrorKind::Validation || issue.code() != cause || !at_field {
         return Err(test_failure(format!(
-            "{rpc} refusal was not {} at backup_name: {error:?}",
+            "{rpc} refusal was not {} at field {field}: {error:?}",
             cause.code()
         )));
     }
@@ -1207,6 +1218,97 @@ async fn expect_no_receipt(
     ) {
         return Err(test_failure("a refused start wrote an operation receipt"));
     }
+    Ok(())
+}
+
+// ADR-0050 archive-name amendment, decisions 6 to 8: on a ready database, an
+// archive restore of a published backup that names an archive the database
+// does not configure (a typo) is refused at admission as the non-retryable
+// `not_found` at `archive_name`, before any receipt or drain. The same
+// connection keeps serving, and the database restarts cleanly. Before the
+// amendment the restore wrote a receipt, drained the database offline and
+// then failed closed as `artifact_unavailable`.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_restore_naming_an_unconfigured_archive_is_refused_before_any_receipt_or_drain()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let ReadyFixture {
+        mut process,
+        mut client,
+        authenticated,
+        ..
+    } = ready_fixture(&temporary).await?;
+    let published = BackupNameV1::new("good-backup")?;
+    let create = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        published.clone(),
+    );
+    let _ = bounded_rpc(
+        "CreateOfflineBackup before an archive restore",
+        client.create_offline_backup_with_retry(&create, one_attempt(), &authenticated),
+    )
+    .await?;
+    poll_terminal_operation(&mut client, create.operation_id(), &authenticated).await?;
+
+    let operation_id = generate_offline_maintenance_operation_id()?;
+    let answer =
+        timeout(
+            RPC_TIMEOUT,
+            client.restore_archived_backup(
+                v1::RestoreArchivedBackupRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    operation_id: operation_id.into_bytes().to_vec(),
+                    backup_name: published.as_str().to_owned(),
+                    replacement_confirmation:
+                        v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget
+                            as i32,
+                    archive_name: "nightyl".to_owned(),
+                    stop_at_sequence: None,
+                },
+                &authenticated,
+            ),
+        )
+        .await
+        .map_err(|_| test_failure("RestoreArchivedBackup of an unconfigured archive timed out"))?;
+    expect_refusal_at_field(
+        "RestoreArchivedBackup",
+        answer.map(drop),
+        riffdb_errors::ValidationCode::NotFound,
+        5,
+    )?;
+    // The same connection answers: nothing drained or rebound the listener.
+    expect_no_receipt(&mut client, operation_id, &authenticated).await?;
+    let restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        published,
+        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+    );
+    let _ = bounded_rpc(
+        "RestoreOfflineBackup after a refused archive restore",
+        client.restore_offline_backup_with_retry(&restore, one_attempt(), &authenticated),
+    )
+    .await?;
+    drop(client);
+    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
+    let mut client = connect_eventually(address).await?;
+    let restored = poll_until_terminal(&mut client, restore.operation_id(), &authenticated).await?;
+    if restored.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+        return Err(test_failure(format!(
+            "the backup did not restore after a refused archive restore: {restored:?}"
+        )));
+    }
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    let mut restarted = ServerProcess::spawn(
+        &temporary.path().join("riffdb.redb"),
+        &temporary.path().join("backups"),
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    restarted.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
+    restarted.shutdown_cleanly()?;
     Ok(())
 }
 

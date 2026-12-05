@@ -861,6 +861,7 @@ idle_hibernate_seconds = 10
             Arc::clone(&maintenance_lifecycle),
             maintenance_triggers,
             Arc::new(MigrationProcessExclusion::new()),
+            database.archive_names(),
         );
         let (initial_active, initial_awakened) = wake_production_database(
             &config,
@@ -958,6 +959,7 @@ idle_hibernate_seconds = 10
             Arc::clone(&maintenance_lifecycle),
             maintenance_triggers,
             Arc::new(MigrationProcessExclusion::new()),
+            database.archive_names(),
         );
 
         let (initial_active, initial_awakened) = wake_production_database(
@@ -1120,6 +1122,7 @@ idle_hibernate_seconds = 10
             Arc::clone(&maintenance_lifecycle),
             maintenance_triggers,
             Arc::new(MigrationProcessExclusion::new()),
+            database.archive_names(),
         );
 
         let (initial_active, initial_awakened) = wake_production_database(

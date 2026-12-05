@@ -434,6 +434,10 @@ pub(crate) struct MaintenanceController {
     cutover_finished: Arc<(Mutex<u64>, Condvar)>,
     /// The serving generation's follower quorum, for the status counts.
     cutover_quorum: Arc<Mutex<Option<PublishedCutoverQuorum>>>,
+    /// The archive names configured for this database. An archive restore
+    /// naming none of them is refused at admission, before any receipt or
+    /// drain (ADR-0050 archive-name amendment, decision 6).
+    configured_archives: Arc<[riffdb_types::ArchiveNameV1]>,
 }
 
 /// A generation's follower quorum and the ports its head is read from.
@@ -480,12 +484,14 @@ impl MaintenanceController {
         storage: SharedMaintenanceStorage,
         lifecycle: Arc<MaintenanceLifecycle>,
         triggers: mpsc::Sender<MaintenanceTrigger>,
+        configured_archives: Vec<riffdb_types::ArchiveNameV1>,
     ) -> Self {
         Self::new_with_migration_exclusion(
             storage,
             lifecycle,
             triggers,
             Arc::new(MigrationProcessExclusion::new()),
+            configured_archives,
         )
     }
 
@@ -495,6 +501,7 @@ impl MaintenanceController {
         lifecycle: Arc<MaintenanceLifecycle>,
         triggers: mpsc::Sender<MaintenanceTrigger>,
         migration_exclusion: Arc<MigrationProcessExclusion>,
+        configured_archives: Vec<riffdb_types::ArchiveNameV1>,
     ) -> Self {
         Self {
             storage,
@@ -506,7 +513,15 @@ impl MaintenanceController {
             active_proposal: Arc::new(Mutex::new(None)),
             cutover_finished: Arc::new((Mutex::new(0), Condvar::new())),
             cutover_quorum: Arc::new(Mutex::new(None)),
+            configured_archives: configured_archives.into(),
         }
+    }
+
+    /// Whether `name` is an archive configured for this database.
+    pub(crate) fn archive_configured(&self, name: &riffdb_types::ArchiveNameV1) -> bool {
+        self.configured_archives
+            .iter()
+            .any(|configured| configured == name)
     }
 
     /// Publishes the serving generation's follower quorum (`None` without
@@ -3668,7 +3683,7 @@ mod tests {
         let (sender, receiver) = maintenance_trigger_channel();
         (
             directory,
-            MaintenanceController::new(storage, lifecycle, sender),
+            MaintenanceController::new(storage, lifecycle, sender, Vec::new()),
             receiver,
         )
     }
@@ -3974,8 +3989,12 @@ mod tests {
             .expect("maintenance storage");
         let lifecycle = Arc::new(MaintenanceLifecycle::ready());
         let (triggers, _rx) = maintenance_trigger_channel();
-        let controller =
-            MaintenanceController::new(shared_maintenance_storage(storage), lifecycle, triggers);
+        let controller = MaintenanceController::new(
+            shared_maintenance_storage(storage),
+            lifecycle,
+            triggers,
+            Vec::new(),
+        );
 
         let op_id = migration_operation_id(77);
         let worker_handle = Arc::new(OnlineWorkerSyncHandle::new(op_id));
@@ -4034,8 +4053,12 @@ mod tests {
             .expect("maintenance storage");
         let lifecycle = Arc::new(MaintenanceLifecycle::ready());
         let (triggers, _rx) = maintenance_trigger_channel();
-        let controller =
-            MaintenanceController::new(shared_maintenance_storage(storage), lifecycle, triggers);
+        let controller = MaintenanceController::new(
+            shared_maintenance_storage(storage),
+            lifecycle,
+            triggers,
+            Vec::new(),
+        );
         let real = crate::real_storage_support::RealStorage::open("f143-reconcile-lock");
         let shared_ports = real.storage.shared_read_ports();
         let build = crate::maintenance_driver::contract_migration_backup_build_metadata()
