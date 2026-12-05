@@ -268,8 +268,10 @@ struct TailStream {
     /// The latest durable point not yet acknowledged on this stream.
     owed: Option<Point>,
     /// Items already taken from the transport but not yet applied: a frame
-    /// that ended a batch, or one a batch left for the next (ADR-0415). It
-    /// holds at most one batch's frames and one further item.
+    /// that ended a batch, or one a batch left for the next (ADR-0415). In
+    /// production it holds at most one batch's frames and one further item;
+    /// under test fixtures, `receive_while_held` fills it with up to
+    /// `RECEIVED_LOOKAHEAD` items while the test's stream hold is raised.
     lookahead: VecDeque<Result<Option<ReplicationItem>, Failure>>,
 }
 impl TailStream {

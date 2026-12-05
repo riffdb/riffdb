@@ -209,11 +209,12 @@ filter = 'binary_id(=riffdb-service::projected_read_acceptance) & (test(=a_small
 slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
 
 [[profile.ci.overrides]]
-# The endurance validator self-test validates over 100 independent campaign
-# bundles, about one CPU-second each in a debug build, on CASE_WORKERS (4)
-# threads. Reserve those threads so its wall time stays near a quarter of the
-# serial 95 s, not the serial time on one oversubscribed slot.
-filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance) & test(=multi_node_endurance_validator_rejects_every_failure_class)'
+# The endurance validator self-tests validate independent campaign bundles,
+# about one CPU-second each in a debug build, on CASE_WORKERS (4) threads:
+# every case for the failure-class proof (END-019, over 100 cases, 95 s
+# serial), and the END-025, END-018 and END-013 subsets. Reserve those threads
+# so no run_cases caller oversubscribes its slot.
+filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance) & (test(=multi_node_endurance_validator_rejects_every_failure_class) | test(=multi_node_endurance_validator_enforces_attempt_budget_and_teardown) | test(=multi_node_endurance_evidence_names_slots_only) | test(=multi_node_endurance_validator_rejects_a_different_campaign))'
 threads-required = 4
 
 [[profile.ci.scripts]]
