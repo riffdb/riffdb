@@ -159,46 +159,52 @@ fn public_source_component_advances_one_unit_and_refuses_unproved_source_end() {
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn public_source_component_cancellation_releases_its_actual_maintenance_graph() {
-    let Fixture {
-        mut session, _root, ..
-    } = fixture(Corruption::None);
-    let cursor = advance_to_component(&mut session);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let before = pool.charged_bytes();
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    session.scan.set_cancellation(cancelled.clone());
-    let mut next = cursor;
-    // Four origin controls, AllocatorKV, RootEnd, then actual Object DTO.
-    for _ in 0..7 {
-        next = one_component_unit(&mut session, next, 256);
-    }
-    assert!(
-        pool.charged_bytes() > before,
-        "Box and decoded descriptor charged before construction"
-    );
-    cancelled.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(
-        session
-            .scan
-            .read_structural_evidence(next, EvidencePageLimit::new(256).unwrap())
-            .unwrap_err()
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
-    assert!(session.scan.source_components.is_none());
-    assert_eq!(
-        pool.charged_bytes(),
-        before,
-        "all Source aliases/Box drop before their existing-family charge"
-    );
-    assert_eq!(
-        session
-            .scan
-            .read_structural_evidence(next, EvidencePageLimit::new(1).unwrap())
-            .unwrap_err()
-            .kind(),
-        StorageErrorKind::Unavailable,
-        "cancellation cannot mint a resumable component"
+    crate::test_process::in_own_process(
+        module_path!(),
+        "public_source_component_cancellation_releases_its_actual_maintenance_graph",
+        || {
+            let Fixture {
+                mut session, _root, ..
+            } = fixture(Corruption::None);
+            let cursor = advance_to_component(&mut session);
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            let before = pool.charged_bytes();
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            session.scan.set_cancellation(cancelled.clone());
+            let mut next = cursor;
+            // Four origin controls, AllocatorKV, RootEnd, then actual Object DTO.
+            for _ in 0..7 {
+                next = one_component_unit(&mut session, next, 256);
+            }
+            assert!(
+                pool.charged_bytes() > before,
+                "Box and decoded descriptor charged before construction"
+            );
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(
+                session
+                    .scan
+                    .read_structural_evidence(next, EvidencePageLimit::new(256).unwrap())
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::Unavailable
+            );
+            assert!(session.scan.source_components.is_none());
+            assert_eq!(
+                pool.charged_bytes(),
+                before,
+                "all Source aliases/Box drop before their existing-family charge"
+            );
+            assert_eq!(
+                session
+                    .scan
+                    .read_structural_evidence(next, EvidencePageLimit::new(1).unwrap())
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::Unavailable,
+                "cancellation cannot mint a resumable component"
+            );
+        },
     );
 }
 

@@ -214,6 +214,8 @@ mod store;
 mod test_audit;
 #[cfg(test)]
 mod test_path;
+#[cfg(test)]
+mod test_process;
 
 /// Fixed-cardinality, redaction-safe process-generation command-frame census.
 ///

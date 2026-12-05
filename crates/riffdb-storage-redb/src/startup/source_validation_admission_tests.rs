@@ -9,65 +9,83 @@ use riffdb_types::{
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn maintenance_source_decode_ignores_worker_pressure_and_retains_final_physical_charge() {
-    let root = crate::test_path::ScopedDirectory::new("source-maintenance-decode-pressure");
-    let store = crate::RedbStore::open(root.join("db.redb")).unwrap();
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    // A canonical structural fixture is not a published/evaluated source.
-    let row = structural_row();
-    let encoded = encode_projection_source_row_v1(&row).unwrap();
-    let budget = store.shared.database.source_working_budget().clone();
-    let observed = budget.observation().unwrap();
-    let remaining = riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES
-        - observed.fixed_owner_bytes
-        - observed.owned_bytes
-        - observed.reserved_bytes;
-    let pressure = budget.reserve(remaining).unwrap();
-    let saturated = budget.observation().unwrap();
-    assert!(
-        decode_projection_source_row_structural_admitted_v1(encoded.as_bytes(), &budget).is_err()
+    crate::test_process::in_own_process(
+        module_path!(),
+        "maintenance_source_decode_ignores_worker_pressure_and_retains_final_physical_charge",
+        || {
+            let root = crate::test_path::ScopedDirectory::new("source-maintenance-decode-pressure");
+            let store = crate::RedbStore::open(root.join("db.redb")).unwrap();
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            // A canonical structural fixture is not a published/evaluated source.
+            let row = structural_row();
+            let encoded = encode_projection_source_row_v1(&row).unwrap();
+            let budget = store.shared.database.source_working_budget().clone();
+            let observed = budget.observation().unwrap();
+            let remaining = riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES
+                - observed.fixed_owner_bytes
+                - observed.owned_bytes
+                - observed.reserved_bytes;
+            let pressure = budget.reserve(remaining).unwrap();
+            let saturated = budget.observation().unwrap();
+            assert!(
+                decode_projection_source_row_structural_admitted_v1(encoded.as_bytes(), &budget)
+                    .is_err()
+            );
+            let decoded = decode(
+                &store.shared,
+                encoded.as_bytes(),
+                inspect_projection_source_row_caller_decode_v1,
+                decode_projection_source_row_with_caller_scratch_v1,
+            )
+            .unwrap();
+            assert_eq!(decoded.value(), &row);
+            assert_eq!(budget.observation().unwrap(), saturated);
+            let bytes = decoded._work.bytes();
+            let weak = std::sync::Arc::downgrade(&store.shared);
+            drop(store);
+            assert!(weak.upgrade().is_none());
+            let held = pool.charged_bytes();
+            assert!(held >= bytes);
+            drop(decoded);
+            assert_eq!(pool.charged_bytes(), held - bytes);
+            drop(pressure);
+        },
     );
-    let decoded = decode(
-        &store.shared,
-        encoded.as_bytes(),
-        inspect_projection_source_row_caller_decode_v1,
-        decode_projection_source_row_with_caller_scratch_v1,
-    )
-    .unwrap();
-    assert_eq!(decoded.value(), &row);
-    assert_eq!(budget.observation().unwrap(), saturated);
-    let bytes = decoded._work.bytes();
-    let weak = std::sync::Arc::downgrade(&store.shared);
-    drop(store);
-    assert!(weak.upgrade().is_none());
-    let held = pool.charged_bytes();
-    assert!(held >= bytes);
-    drop(decoded);
-    assert_eq!(pool.charged_bytes(), held - bytes);
-    drop(pressure);
 }
 
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn maintenance_raw_source_owner_keeps_copied_bytes_charged_after_engine_drop() {
-    let root = crate::test_path::ScopedDirectory::new("source-maintenance-raw-owner");
-    let store = crate::RedbStore::open(root.join("db.redb")).unwrap();
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let row = structural_row();
-    let encoded = encode_projection_source_row_v1(&row).unwrap();
-    let raw =
-        RawStructuralRowV1::source(&store.shared, 37, 0, b"structural-key", encoded.as_bytes())
+    crate::test_process::in_own_process(
+        module_path!(),
+        "maintenance_raw_source_owner_keeps_copied_bytes_charged_after_engine_drop",
+        || {
+            let root = crate::test_path::ScopedDirectory::new("source-maintenance-raw-owner");
+            let store = crate::RedbStore::open(root.join("db.redb")).unwrap();
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            let row = structural_row();
+            let encoded = encode_projection_source_row_v1(&row).unwrap();
+            let raw = RawStructuralRowV1::source(
+                &store.shared,
+                37,
+                0,
+                b"structural-key",
+                encoded.as_bytes(),
+            )
             .unwrap();
-    let bytes = raw._source_work.as_ref().unwrap().bytes();
-    let weak = std::sync::Arc::downgrade(&store.shared);
-    drop(store);
-    assert!(weak.upgrade().is_none());
-    assert_eq!(
-        raw.parts(),
-        (37, 0, b"structural-key".as_slice(), encoded.as_bytes())
+            let bytes = raw._source_work.as_ref().unwrap().bytes();
+            let weak = std::sync::Arc::downgrade(&store.shared);
+            drop(store);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(
+                raw.parts(),
+                (37, 0, b"structural-key".as_slice(), encoded.as_bytes())
+            );
+            let held = pool.charged_bytes();
+            drop(raw);
+            assert_eq!(pool.charged_bytes(), held - bytes);
+        },
     );
-    let held = pool.charged_bytes();
-    drop(raw);
-    assert_eq!(pool.charged_bytes(), held - bytes);
 }
 
 fn structural_row() -> riffdb_storage_api::ProjectionSourceRowV1 {
@@ -107,68 +125,74 @@ fn refusal_mapper(
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn maintenance_source_decode_actual_pool_pressure_refuses_before_mapper_and_refunds_failure() {
-    let root = crate::test_path::ScopedDirectory::new("source-maintenance-pool-refusal");
-    let store = crate::RedbStore::open(root.join("db.redb")).unwrap();
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let row = structural_row();
-    let encoded = encode_projection_source_row_v1(&row).unwrap();
-    let source_before = store
-        .shared
-        .database
-        .source_working_budget()
-        .observation()
-        .unwrap();
-    let held = pool.charged_bytes();
-    let pressure = pool
-        .admit(
-            crate::locator_memory::LOCATOR_TOTAL_BYTES - held,
-            crate::locator_memory::LocatorAllocationClass::Maintenance,
-        )
-        .unwrap();
-    REFUSAL_MAPPER_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
-    let error = decode(
-        &store.shared,
-        encoded.as_bytes(),
-        inspect_projection_source_row_caller_decode_v1,
-        refusal_mapper,
-    )
-    .err()
-    .unwrap();
-    assert_eq!(error.kind(), StorageErrorKind::Unavailable);
-    assert!(!REFUSAL_MAPPER_CALLED.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(
-        pool.charged_bytes(),
-        crate::locator_memory::LOCATOR_TOTAL_BYTES
-    );
-    assert_eq!(
-        store
-            .shared
-            .database
-            .source_working_budget()
-            .observation()
-            .unwrap(),
-        source_before
-    );
-    drop(pressure);
-    assert_eq!(pool.charged_bytes(), held);
-    let error = decode(
-        &store.shared,
-        encoded.as_bytes(),
-        inspect_projection_source_row_caller_decode_v1,
-        refusal_mapper,
-    )
-    .err()
-    .unwrap();
-    assert_eq!(error.kind(), StorageErrorKind::Unavailable);
-    assert!(REFUSAL_MAPPER_CALLED.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(pool.charged_bytes(), held);
-    assert_eq!(
-        store
-            .shared
-            .database
-            .source_working_budget()
-            .observation()
-            .unwrap(),
-        source_before
+    crate::test_process::in_own_process(
+        module_path!(),
+        "maintenance_source_decode_actual_pool_pressure_refuses_before_mapper_and_refunds_failure",
+        || {
+            let root = crate::test_path::ScopedDirectory::new("source-maintenance-pool-refusal");
+            let store = crate::RedbStore::open(root.join("db.redb")).unwrap();
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            let row = structural_row();
+            let encoded = encode_projection_source_row_v1(&row).unwrap();
+            let source_before = store
+                .shared
+                .database
+                .source_working_budget()
+                .observation()
+                .unwrap();
+            let held = pool.charged_bytes();
+            let pressure = pool
+                .admit(
+                    crate::locator_memory::LOCATOR_TOTAL_BYTES - held,
+                    crate::locator_memory::LocatorAllocationClass::Maintenance,
+                )
+                .unwrap();
+            REFUSAL_MAPPER_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let error = decode(
+                &store.shared,
+                encoded.as_bytes(),
+                inspect_projection_source_row_caller_decode_v1,
+                refusal_mapper,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), StorageErrorKind::Unavailable);
+            assert!(!REFUSAL_MAPPER_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                pool.charged_bytes(),
+                crate::locator_memory::LOCATOR_TOTAL_BYTES
+            );
+            assert_eq!(
+                store
+                    .shared
+                    .database
+                    .source_working_budget()
+                    .observation()
+                    .unwrap(),
+                source_before
+            );
+            drop(pressure);
+            assert_eq!(pool.charged_bytes(), held);
+            let error = decode(
+                &store.shared,
+                encoded.as_bytes(),
+                inspect_projection_source_row_caller_decode_v1,
+                refusal_mapper,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), StorageErrorKind::Unavailable);
+            assert!(REFUSAL_MAPPER_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(pool.charged_bytes(), held);
+            assert_eq!(
+                store
+                    .shared
+                    .database
+                    .source_working_budget()
+                    .observation()
+                    .unwrap(),
+                source_before
+            );
+        },
     );
 }

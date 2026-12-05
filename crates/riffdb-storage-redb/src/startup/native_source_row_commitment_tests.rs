@@ -34,140 +34,158 @@ enum Corruption {
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn source_row_commitment_visit_is_bounded_multipage_and_matches_independent_frame() {
-    let fixture = fixture(Corruption::None);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let before = pool.charged_bytes();
-    let source = fixture
-        .session
-        .scan
-        .shared
-        .database
-        .source_working_budget()
-        .clone();
-    let observation = source.observation().unwrap();
-    let remaining = riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES
-        - observation.fixed_owner_bytes
-        - observation.owned_bytes
-        - observation.reserved_bytes;
-    let pressure = source.reserve(remaining).unwrap();
-    let saturated = source.observation().unwrap();
-    // The method is intentionally absent in this compile-RED proposal.
-    // GREEN supplies only bounded row commitments, never Source authority.
-    let mut visitor = fixture
-        .session
-        .scan
-        .begin_source_row_commitment_visit_v1(fixture.locator)
-        .unwrap();
-    assert!(
-        pool.charged_bytes() > before,
-        "visitor control is admitted before construction"
+    crate::test_process::in_own_process(
+        module_path!(),
+        "source_row_commitment_visit_is_bounded_multipage_and_matches_independent_frame",
+        || {
+            let fixture = fixture(Corruption::None);
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            let before = pool.charged_bytes();
+            let source = fixture
+                .session
+                .scan
+                .shared
+                .database
+                .source_working_budget()
+                .clone();
+            let observation = source.observation().unwrap();
+            let remaining = riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES
+                - observation.fixed_owner_bytes
+                - observation.owned_bytes
+                - observation.reserved_bytes;
+            let pressure = source.reserve(remaining).unwrap();
+            let saturated = source.observation().unwrap();
+            // The method is intentionally absent in this compile-RED proposal.
+            // GREEN supplies only bounded row commitments, never Source authority.
+            let mut visitor = fixture
+                .session
+                .scan
+                .begin_source_row_commitment_visit_v1(fixture.locator)
+                .unwrap();
+            assert!(
+                pool.charged_bytes() > before,
+                "visitor control is admitted before construction"
+            );
+            let limit = EvidencePageLimit::new(1).unwrap();
+            let mut pages = 0;
+            loop {
+                let position = visitor.position();
+                let visits = visitor.physical_visits();
+                let result = visitor.step(limit).unwrap();
+                pages += 1;
+                assert!(
+                    visitor.position() > position,
+                    "every page advances the work cursor"
+                );
+                assert_eq!(visitor.position() - position, 1);
+                assert_eq!(
+                    visitor.physical_visits() - visits,
+                    1,
+                    "limit one means one row/control visit"
+                );
+                assert_eq!(
+                    source.observation().unwrap(),
+                    saturated,
+                    "no worker-ledger dependency"
+                );
+                if let Some(root) = result {
+                    assert_eq!(root, fixture.expected);
+                    break;
+                }
+                assert!(pages < 16, "bounded finite fixture traversal");
+            }
+            // ObjectLoad, three measured rows, MeasureEnd, three replayed rows,
+            // ReplayEnd. Both exhaustion checks are explicitly charged visits.
+            assert_eq!(pages, 9);
+            assert_eq!(visitor.position(), 9);
+            assert_eq!(visitor.physical_visits(), 9);
+            drop(visitor);
+            assert_eq!(pool.charged_bytes(), before);
+            drop(pressure);
+        },
     );
-    let limit = EvidencePageLimit::new(1).unwrap();
-    let mut pages = 0;
-    loop {
-        let position = visitor.position();
-        let visits = visitor.physical_visits();
-        let result = visitor.step(limit).unwrap();
-        pages += 1;
-        assert!(
-            visitor.position() > position,
-            "every page advances the work cursor"
-        );
-        assert_eq!(visitor.position() - position, 1);
-        assert_eq!(
-            visitor.physical_visits() - visits,
-            1,
-            "limit one means one row/control visit"
-        );
-        assert_eq!(
-            source.observation().unwrap(),
-            saturated,
-            "no worker-ledger dependency"
-        );
-        if let Some(root) = result {
-            assert_eq!(root, fixture.expected);
-            break;
-        }
-        assert!(pages < 16, "bounded finite fixture traversal");
-    }
-    // ObjectLoad, three measured rows, MeasureEnd, three replayed rows,
-    // ReplayEnd. Both exhaustion checks are explicitly charged visits.
-    assert_eq!(pages, 9);
-    assert_eq!(visitor.position(), 9);
-    assert_eq!(visitor.physical_visits(), 9);
-    drop(visitor);
-    assert_eq!(pool.charged_bytes(), before);
-    drop(pressure);
 }
 
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn source_row_commitment_cancellation_releases_physical_work() {
-    let mut fixture = fixture(Corruption::None);
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    fixture.session.scan.cancellation = Some(cancelled.clone());
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let before = pool.charged_bytes();
-    let mut visitor = fixture
-        .session
-        .scan
-        .begin_source_row_commitment_visit_v1(fixture.locator)
-        .unwrap();
-    assert!(
-        visitor
-            .step(EvidencePageLimit::new(1).unwrap())
-            .unwrap()
-            .is_none()
+    crate::test_process::in_own_process(
+        module_path!(),
+        "source_row_commitment_cancellation_releases_physical_work",
+        || {
+            let mut fixture = fixture(Corruption::None);
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            fixture.session.scan.cancellation = Some(cancelled.clone());
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            let before = pool.charged_bytes();
+            let mut visitor = fixture
+                .session
+                .scan
+                .begin_source_row_commitment_visit_v1(fixture.locator)
+                .unwrap();
+            assert!(
+                visitor
+                    .step(EvidencePageLimit::new(1).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(
+                visitor
+                    .step(EvidencePageLimit::new(1).unwrap())
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::Unavailable
+            );
+            drop(visitor);
+            assert_eq!(pool.charged_bytes(), before);
+        },
     );
-    cancelled.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(
-        visitor
-            .step(EvidencePageLimit::new(1).unwrap())
-            .unwrap_err()
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
-    drop(visitor);
-    assert_eq!(pool.charged_bytes(), before);
 }
 
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn source_row_commitment_refuses_wrong_root_count_charge_key_and_value() {
-    for corruption in [
-        Corruption::Root,
-        Corruption::Count,
-        Corruption::Charge,
-        Corruption::Key,
-        Corruption::Value,
-    ] {
-        let fixture = fixture(corruption);
-        let pool = crate::locator_memory::NativeLocatorPool::global();
-        let before = pool.charged_bytes();
-        let mut visitor = fixture
-            .session
-            .scan
-            .begin_source_row_commitment_visit_v1(fixture.locator)
-            .unwrap();
-        let mut failed = false;
-        for _ in 0..16 {
-            match visitor.step(EvidencePageLimit::new(1).unwrap()) {
-                Err(error) => {
-                    assert_eq!(error.kind(), StorageErrorKind::CorruptData);
-                    failed = true;
-                    break;
+    crate::test_process::in_own_process(
+        module_path!(),
+        "source_row_commitment_refuses_wrong_root_count_charge_key_and_value",
+        || {
+            for corruption in [
+                Corruption::Root,
+                Corruption::Count,
+                Corruption::Charge,
+                Corruption::Key,
+                Corruption::Value,
+            ] {
+                let fixture = fixture(corruption);
+                let pool = crate::locator_memory::NativeLocatorPool::global();
+                let before = pool.charged_bytes();
+                let mut visitor = fixture
+                    .session
+                    .scan
+                    .begin_source_row_commitment_visit_v1(fixture.locator)
+                    .unwrap();
+                let mut failed = false;
+                for _ in 0..16 {
+                    match visitor.step(EvidencePageLimit::new(1).unwrap()) {
+                        Err(error) => {
+                            assert_eq!(error.kind(), StorageErrorKind::CorruptData);
+                            failed = true;
+                            break;
+                        }
+                        Ok(None) => {}
+                        Ok(Some(_)) => panic!("a malformed row commitment cannot complete"),
+                    }
                 }
-                Ok(None) => {}
-                Ok(Some(_)) => panic!("a malformed row commitment cannot complete"),
+                assert!(
+                    failed,
+                    "wrong root/count/charge/key/value must refuse in bounded work"
+                );
+                drop(visitor);
+                assert_eq!(pool.charged_bytes(), before);
             }
-        }
-        assert!(
-            failed,
-            "wrong root/count/charge/key/value must refuse in bounded work"
-        );
-        drop(visitor);
-        assert_eq!(pool.charged_bytes(), before);
-    }
+        },
+    );
 }
 
 fn fixture(corruption: Corruption) -> Fixture {
@@ -407,32 +425,38 @@ fn independent_root(
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn source_row_commitment_large_page_limit_still_performs_one_visit() {
-    let fixture = fixture(Corruption::None);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let before = pool.charged_bytes();
-    let mut visitor = fixture
-        .session
-        .scan
-        .begin_source_row_commitment_visit_v1(fixture.locator)
-        .unwrap();
-    for index in 0..9 {
-        let position = visitor.position();
-        let visits = visitor.physical_visits();
-        let result = visitor.step(EvidencePageLimit::new(256).unwrap()).unwrap();
-        assert_eq!(visitor.position() - position, 1);
-        assert_eq!(
-            visitor.physical_visits() - visits,
-            1,
-            "large caller limit cannot hide multiple Source input visits"
-        );
-        if index == 8 {
-            assert_eq!(result, Some(fixture.expected));
-        } else {
-            assert!(result.is_none());
-        }
-    }
-    drop(visitor);
-    assert_eq!(pool.charged_bytes(), before);
+    crate::test_process::in_own_process(
+        module_path!(),
+        "source_row_commitment_large_page_limit_still_performs_one_visit",
+        || {
+            let fixture = fixture(Corruption::None);
+            let pool = crate::locator_memory::NativeLocatorPool::global();
+            let before = pool.charged_bytes();
+            let mut visitor = fixture
+                .session
+                .scan
+                .begin_source_row_commitment_visit_v1(fixture.locator)
+                .unwrap();
+            for index in 0..9 {
+                let position = visitor.position();
+                let visits = visitor.physical_visits();
+                let result = visitor.step(EvidencePageLimit::new(256).unwrap()).unwrap();
+                assert_eq!(visitor.position() - position, 1);
+                assert_eq!(
+                    visitor.physical_visits() - visits,
+                    1,
+                    "large caller limit cannot hide multiple Source input visits"
+                );
+                if index == 8 {
+                    assert_eq!(result, Some(fixture.expected));
+                } else {
+                    assert!(result.is_none());
+                }
+            }
+            drop(visitor);
+            assert_eq!(pool.charged_bytes(), before);
+        },
+    );
 }
 
 #[path = "native_source_copy_progress_tests.rs"]
