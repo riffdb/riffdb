@@ -655,14 +655,22 @@ async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them
              inside the committed swap: {response:?}"
         ),
         Err(error) => {
+            // The server ends the park 5 ms before the deadline it takes on
+            // arrival and answers the deadline outcome. The client's own
+            // transport timer for the same deadline started when it sent the
+            // request, earlier, so on a loaded host it can fire first: the
+            // client then reports its own expiry as the transport's, an
+            // uncertain outcome it never presents as the server's answer.
             assert!(
                 matches!(
                     error,
                     riffdb_client_rust::ClientError::DetailsFree(
                         riffdb_client_rust::DetailsFreeStatus::DeadlineExceeded
+                            | riffdb_client_rust::DetailsFreeStatus::TransportUnavailable
                     )
                 ),
-                "the parked write whose own deadline passed gets the deadline outcome: {error:?}"
+                "the parked write whose own deadline passed gets the deadline outcome, or \
+                 the client's own expiry of that deadline: {error:?}"
             );
             assert!(
                 short_took >= Duration::from_millis(1_900),
@@ -670,6 +678,12 @@ async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them
             );
         }
     }
+    // Either way the server never ran it: the swap outlasted its deadline.
+    assert_eq!(
+        read_row_i64_fields(&mut local.client, &local.app_meta, 9_001, &[2]).await,
+        None,
+        "the parked write whose own deadline passed was not committed"
+    );
     local.assert_successor_serves().await;
     local.fixture.stop(&mut local.primary);
 }
