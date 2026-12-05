@@ -560,11 +560,6 @@ impl ProductionGraphBuilder {
             crate::startup_census::StartupStage::OutboxRecovery,
             outbox_recovery_started,
         );
-        if outbox_destination.is_some()
-            && crate::outbox_worker::RunningLocalOutbox::has_retained_maintenance_archive()
-        {
-            let _ = storage.pending_outbox_delivery_count();
-        }
         let outbox_health = NoDestinationOutboxHealth::new(if bounded_startup {
             OutboxRecoveryReadiness::Degraded
         } else {
@@ -577,9 +572,11 @@ impl ProductionGraphBuilder {
             outbox_health.refresh(&storage);
         } else if bounded_startup
             && outbox_destination.is_none()
-            && let Ok(count) = storage.pending_outbox_delivery_count()
+            && let Ok(undelivered) = storage.has_undelivered_outbox_delivery()
         {
-            outbox_health.set_known(count > 0);
+            // Emptiness is one bounded page; a count would walk the whole
+            // undelivered backlog before readiness.
+            outbox_health.set_known(undelivered);
         }
         // No writer, projection worker, or pruning authority exists yet. The
         // all-or-nothing common-control batch therefore installs every fresh
@@ -1915,9 +1912,8 @@ impl RunningProductionGraph {
     /// Returns true when no accepted service jobs, commit subscribers, or
     /// pending outbox deliveries prevent idle hibernation.
     pub(crate) fn is_idle_for_hibernation(&self) -> bool {
-        let outbox_idle = match self.storage.pending_outbox_delivery_count() {
-            Ok(0) => true,
-            Ok(_) => false,
+        let outbox_idle = match self.storage.has_undelivered_outbox_delivery() {
+            Ok(undelivered) => !undelivered,
             Err(error) => {
                 self.outbox_worker.is_none()
                     && error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable

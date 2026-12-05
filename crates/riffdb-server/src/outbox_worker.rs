@@ -1045,13 +1045,6 @@ impl RunningLocalOutbox {
         Arc::clone(&self.hold)
     }
 
-    pub(crate) fn has_retained_maintenance_archive() -> bool {
-        RETAINED_MAINTENANCE_ARCHIVE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-    }
-
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn is_joined(&self) -> bool {
         self.task.is_none()

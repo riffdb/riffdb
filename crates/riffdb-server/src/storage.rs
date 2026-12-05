@@ -148,9 +148,18 @@ impl SharedRedbOperationalPorts {
         result
     }
 
-    /// Sample committed undelivered membership without rebuilding or scanning.
+    /// Counts committed undelivered events: a range count of the durable
+    /// `OUTBOX_PENDING` rows, proportional to the backlog (ADR-0420 Amendment
+    /// 1 item 4). A caller that needs only emptiness uses
+    /// [`Self::has_undelivered_outbox_delivery`].
     pub(crate) fn pending_outbox_delivery_count(&self) -> Result<u64, StorageError> {
         self.shared.pending_outbox_delivery_count()
+    }
+
+    /// Whether any committed event is undelivered: one bounded page of the
+    /// durable `OUTBOX_PENDING` rows, independent of the backlog's size.
+    pub(crate) fn has_undelivered_outbox_delivery(&self) -> Result<bool, StorageError> {
+        OutboxRepository::has_undelivered_outbox(&self.shared)
     }
 
     pub(crate) fn has_retired_consumer_handover(
