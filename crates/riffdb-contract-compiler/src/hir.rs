@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use riffdb_contract_ir::{
     BindingId, BindingMode, CommandInvocationClass, ExprId, ExpressionArena, ExpressionKind,
-    ValueType, ValueTypeTag,
+    IrValidationError, MAX_EXPRESSION_NESTING, ValueType, ValueTypeTag,
 };
 use riffdb_contract_syntax::Span;
 use riffdb_contract_syntax::ast::{
@@ -71,7 +71,43 @@ impl HirExpressionArena {
                 .map(|node| (node.kind.clone(), node.value_type.clone()))
                 .collect(),
         )
-        .map_err(|error| CompilerDiagnostic::from_ir_error(error, enclosing_span))
+        .map_err(|error| {
+            let span = match error {
+                IrValidationError::LimitExceeded {
+                    kind: "expression nesting",
+                    ..
+                } => self.first_too_deep_span().unwrap_or(enclosing_span),
+                _ => enclosing_span,
+            };
+            CompilerDiagnostic::from_ir_error(error, span)
+        })
+    }
+
+    /// Source span of the first node deeper than `MAX_EXPRESSION_NESTING`.
+    ///
+    /// Every expression of a command, projection or saga shares one arena, so
+    /// IR's nesting refusal names no expression. Depth is replayed here as IR
+    /// counts it (a unary or binary node is one more than its deepest operand,
+    /// every other node one level) only to locate the refusal at the
+    /// smallest expression that crossed the bound (ADR-0426 decision 3); IR
+    /// remains the authority, and the enclosing span is the fallback.
+    fn first_too_deep_span(&self) -> Option<Span> {
+        let mut depths: Vec<usize> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let operand = |id: &ExprId| depths.get(id.get() as usize).copied();
+            let depth = match &node.kind {
+                ExpressionKind::Unary { operand: id, .. } => operand(id)?.checked_add(1)?,
+                ExpressionKind::Binary { left, right, .. } => {
+                    operand(left)?.max(operand(right)?).checked_add(1)?
+                }
+                _ => 1,
+            };
+            if depth > MAX_EXPRESSION_NESTING {
+                return Some(node.span);
+            }
+            depths.push(depth);
+        }
+        None
     }
 
     pub(crate) fn node(&self, id: ExprId) -> Option<&HirExpressionNode> {

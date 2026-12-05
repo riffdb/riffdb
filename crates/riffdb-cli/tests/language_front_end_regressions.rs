@@ -224,7 +224,7 @@ fn expression_inside_the_parser_nesting_limit_compiles() {
 /// accepts at exactly 32 levels was refused at the parser with `RDB-S006`.
 /// The parser accepts exactly what IR accepts: the folded literal is a leaf,
 /// and one more level is still refused.
-// req: CMP-010
+// req: CMP-010, CMP-011
 #[test]
 fn folded_i64_minimum_counts_one_level_like_its_ir_constant() {
     let invariant = |terms: usize| {
@@ -256,6 +256,55 @@ fn folded_i64_minimum_counts_one_level_like_its_ir_constant() {
         compile_contract_source(&parenthesized),
         Err(riffdb_contract_compiler::CompilationError::Syntax(_))
     ));
+    // Where a decimal is expected (assigning a decimal field) lowering does
+    // not fold, so the same spelling is a negation over a decimal constant,
+    // two IR levels (Amendment 1). A 32-term sum whose deepest term is that
+    // literal parses at 32 levels and IR refuses it at 33 as RDB-C020
+    // expression_nesting located at the value (decision 3), never as an
+    // internal error; 31 terms compile.
+    let decimal = |terms: usize| {
+        let mut value = String::from("-9223372036854775808");
+        for _ in 1..terms {
+            value.push_str(" + 0.00");
+        }
+        let source = include_str!("../../../contracts/parser-fixtures/valid/legal_spend.riff")
+            .replacen(
+                "set budget.allocated_amount = 0.00",
+                &format!("set budget.allocated_amount = {value}"),
+                1,
+            );
+        (source, value)
+    };
+    let (source, _) = decimal(31);
+    compile_contract_source(&source)
+        .unwrap_or_else(|error| panic!("32 IR levels compile: {error:?}"));
+    let (source, value) = decimal(32);
+    let error = compile_contract_source(&source).expect_err("33 IR levels are refused");
+    let diagnostics = error.semantic().expect("an IR bound, not a syntax error");
+    let value_start = source.find(value.as_str()).expect("value") as u32;
+    let observed: Vec<_> = diagnostics
+        .as_slice()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code(),
+                diagnostic.primary_span().start(),
+                diagnostic.primary_span().end(),
+                diagnostic
+                    .bound()
+                    .map(|bound| (bound.resource().as_str(), bound.actual(), bound.maximum())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![(
+            CompilerDiagnosticCode::BoundExceeded,
+            value_start,
+            value_start + value.len() as u32,
+            Some(("expression_nesting", 33, 32)),
+        )]
+    );
 }
 
 const DIRECTORY_CONTRACT: &str = r#"
