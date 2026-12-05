@@ -187,6 +187,12 @@ pub(crate) fn registered_at(epoch: LeadershipEpochV1) -> bool {
     REGISTERED_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch.get()
 }
 
+/// Whether this process's registrar has registered `hold` at `epoch`.
+pub(super) fn confirmed(epoch: LeadershipEpochV1, hold: ReplicationSourceHoldIdV1) -> bool {
+    let confirmed = CONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
+    confirmed.epoch == Some(epoch) && confirmed.holds.contains(&hold)
+}
+
 /// Waits, at most `timeout`, until the registrar has registered `hold` at
 /// this node's current epoch. Wakes it first.
 pub(crate) async fn registered(hold: ReplicationSourceHoldIdV1, timeout: Duration) -> bool {
@@ -247,7 +253,7 @@ async fn round(registrar: &Registrar) {
     }
     let first = registrar.admission.registered_epoch() != Some(epoch);
     #[cfg(feature = "test-fixtures")]
-    if first && super::fixture::registration_held() {
+    if super::fixture::registration_held() {
         return;
     }
     let pending = {

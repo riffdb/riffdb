@@ -1863,6 +1863,30 @@ pub(crate) fn join_file_records(node: std::num::NonZeroU64) -> bool {
         })
 }
 
+/// Whether `hold` is the registration hold the applied membership records
+/// for another member or learner of this designee, and its registrar has not
+/// yet registered it at the designated epoch. Such a hold is no member's yet
+/// (ADR-0410 decision 6, CPC-024): a stream naming it is refused as not a
+/// member before anything is written, so the registration that follows still
+/// permits its bootstrap. `false` without a running plane or designation.
+pub(crate) fn member_registration_pending(
+    hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
+) -> bool {
+    let Some(plane) = running() else {
+        return false;
+    };
+    let applied = plane.applied();
+    let me = plane.node_id();
+    let Some(designation) = applied
+        .designation
+        .filter(|designation| designation.node_id == me)
+    else {
+        return false;
+    };
+    registrations::member_holds(&applied.membership, me).contains(&hold)
+        && !registrations::confirmed(designation.epoch, hold)
+}
+
 pub(crate) fn fork_designee_readiness() -> Result<Option<riffdb_types::LeadershipEpochV1>, ()> {
     let Some(plane) = running() else {
         return Ok(None);
@@ -3665,11 +3689,20 @@ pub(crate) mod fixture {
         held("RIFFDB_TEST_FORK_ANSWER_FOREIGN")
     }
 
+    /// The test's hold on the seed's formation: while the file named by
+    /// `RIFFDB_TEST_FORMATION_HOLD` exists, the seed records none of its
+    /// configured members, so a test can act before they are recorded.
+    fn formation_held() -> bool {
+        held("RIFFDB_TEST_FORMATION_HOLD")
+    }
+
     /// The test's hold on a designee's registrations: while the file named by
     /// `RIFFDB_TEST_REGISTRATION_HOLD` exists, a primary whose store already
-    /// writes at its designated epoch registers nothing, so its cutover has
-    /// committed and it is not yet ready (ADR-0410 Amendment 5 decision 1).
-    /// Reports `registration-held` once per hold.
+    /// writes at its designated epoch registers nothing: before its first
+    /// round its cutover has committed and it is not yet ready (ADR-0410
+    /// Amendment 5 decision 1); after it, a learner recorded since is not
+    /// yet registered (decision 6). Reports `registration-held` once per
+    /// hold.
     pub(crate) fn registration_held() -> bool {
         let held = held("RIFFDB_TEST_REGISTRATION_HOLD");
         report_once(&REGISTRATION_REPORTED, held, "registration-held");
@@ -4042,7 +4075,7 @@ pub(crate) mod fixture {
                 observe(&format!("{PREFIX}\tform-failed"));
                 return;
             }
-            if formed || !leading {
+            if formed || !leading || formation_held() {
                 continue;
             }
             lead_lost = None;

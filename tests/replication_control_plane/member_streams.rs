@@ -105,6 +105,121 @@ async fn application_channel(fixture: &Fixture, name: &str) -> tonic::transport:
         .unwrap()
 }
 
+/// ADR-0410 decision 6 (CPC-024): a member's bootstrap before the primary
+/// has registered its hold is refused as not a member, with nothing written,
+/// so the registration the primary makes later still permits it. Node 1 is a
+/// seed configured with node 2: the test lets its registrar finish its first
+/// round before node 2 is recorded, then holds it while node 2 is recorded,
+/// and releases it. Before this was enforced, the held bootstrap was served:
+/// it wrote a bootstrap hold with no registration, the registration then
+/// placed node 2's hold past that bootstrap's fence, and every later
+/// bootstrap of node 2 was refused.
+// req: CPC-024
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_bootstrap_waits_for_its_registration_and_writes_nothing_before_it() {
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let ports = [fixture.reserve_port(), fixture.reserve_port()];
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+
+    let formation = fixture.root().join("formation.hold");
+    let registration = fixture.root().join("registration.hold");
+    std::fs::write(&formation, b"").unwrap();
+    let database = hex(lineage.database_id().as_bytes());
+    let members = format!(
+        "1@https://127.0.0.1:{},2@https://127.0.0.1:{}#{}",
+        ports[0].port(),
+        ports[1].port(),
+        hex(&MEMBER_HOLD)
+    );
+    let mut seed = ChildProcessController::spawn(
+        &spec(
+            &fixture,
+            &certificates,
+            &certificates.nodes[0],
+            "primary",
+            1,
+            ports[0].port(),
+            None,
+            Some((database.as_str(), members.as_str())),
+            None,
+        )
+        .env("RIFFDB_TEST_FORMATION_HOLD", &formation)
+        .unwrap()
+        .env("RIFFDB_TEST_REGISTRATION_HOLD", &registration)
+        .unwrap(),
+    )
+    .unwrap();
+    // The first round registers no one: node 2 is not yet recorded.
+    expect_line(&seed, &format!("{OBSERVED}\tregistered\t"), deadline);
+    std::fs::write(&registration, b"").unwrap();
+    std::fs::remove_file(&formation).unwrap();
+    let cluster = |leaf: &Leaf| {
+        let leaf = leaf.clone();
+        let certificates = &certificates;
+        let port = ports[0].port();
+        async move {
+            connect(certificates, 1, port, Some(&leaf))
+                .await
+                .expect("the cluster listener accepts a member leaf")
+        }
+    };
+    // Node 2 is a member once the seed applies the entry recording it: its
+    // tail, which names no hold, is then bound to it by its leaf.
+    while open(
+        cluster(&certificates.nodes[1]).await,
+        &replication,
+        tail(lineage),
+    )
+    .await
+        == Opened::Refused(ReplicationFailure::NotMember)
+    {
+        assert!(Instant::now() < deadline, "node 2 was never recorded");
+        assert!(!printed_within(
+            &seed,
+            "riffdbd-test-failure",
+            Duration::from_millis(100)
+        ));
+    }
+    // Recorded but not registered: refused, and retried by a real member.
+    assert_eq!(
+        open(
+            cluster(&certificates.nodes[1]).await,
+            &replication,
+            bootstrap(lineage, MEMBER_HOLD)
+        )
+        .await,
+        Opened::Refused(ReplicationFailure::NotMember),
+        "node 2's bootstrap before its registration"
+    );
+    std::fs::remove_file(&registration).unwrap();
+    let registered = format!("{OBSERVED}\tregistration\t");
+    while !expect_line(&seed, &registered, deadline).ends_with("\tregistered") {}
+    // Registered: served, and served again on a retry of the same bootstrap.
+    for attempt in ["first", "retried"] {
+        assert_eq!(
+            open(
+                cluster(&certificates.nodes[1]).await,
+                &replication,
+                bootstrap(lineage, MEMBER_HOLD)
+            )
+            .await,
+            Opened::Manifest,
+            "node 2's {attempt} bootstrap after its registration"
+        );
+    }
+    stop(&mut seed);
+}
+
 /// ADR-0393 decision 8 (CPC-024): node 1, a seed whose membership records
 /// node 2 with its registration hold, serves node 2's bootstrap only on its
 /// cluster listener under node 2's own leaf, and refuses as not a member the
@@ -146,8 +261,8 @@ async fn a_member_stream_is_bound_to_its_member_on_the_cluster_listener() {
         Some((database.as_str(), members.as_str())),
         None,
     );
-    // Designated, with node 2 recorded and its hold registered at the
-    // designated epoch (ADR-0410 decision 4).
+    // Designated, and its registrar's first round done at the designated
+    // epoch (ADR-0410 decision 4).
     let (mut designated, mut registered) = (false, false);
     while !(designated && registered) {
         let line = expect_line(&seed, OBSERVED, deadline);
@@ -167,7 +282,8 @@ async fn a_member_stream_is_bound_to_its_member_on_the_cluster_listener() {
 
     // The member's own leaf on the cluster listener: bound and served once
     // the seed applies the learner entry recording node 2, which it appends
-    // after its designation; until then node 2 is no member.
+    // after its designation, and its registrar registers node 2's hold;
+    // until then node 2 is no member.
     loop {
         let opened = open(
             cluster(&certificates.nodes[1]).await,
