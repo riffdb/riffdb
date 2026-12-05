@@ -15,10 +15,11 @@ MAX_INVENTORY_BYTES = 16 * 1024 * 1024
 # verifies compiled saga entries alongside ordinary commands, and ADR-0369
 # reserves the `riffdb_` prefix for named-query MCP tools. ADR-0382 adds each
 # command entry's plan-declared `idempotency_input` data field to the
-# projection. Keep the exact shared descriptor owner and every negative
-# mutation check below enforced.
+# projection. MCP-023 (177a21403, a2a483988) adds the conversion-error
+# classifiers, which leave the descriptor projection unchanged. Keep the exact
+# shared descriptor owner and every negative mutation check below enforced.
 EXPECTED_HANDLER_PRODUCTION_SHA256 =
-  "d93b1ae1a1302e1e73238f7991c6e6990302e772f2febedbf02004df15f74b37"
+  "1191a607006b03be957a1adf7a980e5554ea6685f2f8b8644b62a002cfedffe7"
 EXPECTED_V6_PROJECTION_SHA256 =
   "04cdfc79005933858083e0284c649b44d87242e41585c4c35457ea7d7c5f5b1b"
 TEST_MODULE_MARKER = "\n#[cfg(test)]\nmod tests {"
