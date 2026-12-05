@@ -5,7 +5,7 @@ status: accepted
 tier: surface
 date: 2026-12-04
 accepted: "2026-12-04"
-acceptance: "maintainer, in session, 2026-12-04: exact text accepted as it stands at 06ea08651"
+acceptance: "maintainer, in session, 2026-12-04: exact text accepted as it stands at 06ea08651; Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 56bb2263b"
 requires: [ADR-0002, ADR-0051]
 amends: []
 supersedes: []
@@ -130,7 +130,7 @@ actionable located diagnostics, and RQL-001 forbids unbounded recursion.
    on upgrade, which pre-1.0 policy accepts. `CompilerBoundResource` and
    `QueryModuleErrorKind` each gain one variant.
 
-### Amendment 1: the row-policy boundary and the folded `i64::MIN` literal (proposed)
+### Amendment 1: the row-policy boundary and the folded `i64::MIN` literal (accepted 2026-12-05)
 
 Review found two places where decision 3's single rule and decision 9's text
 disagree. Row-policy IR bounds 128 nodes but not depth, and row-policy parsing
