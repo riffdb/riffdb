@@ -573,7 +573,16 @@ fn release_page(
         .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
     let row_policy =
         resolve_authorized_application_export_row_policy_context(&authorization, bundle.bundle())
-            .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
+            .map_err(|error| match error {
+            riffdb_policy::QueryRowPolicyContextErrorV1::MissingReadBinding => {
+                ApplicationExportMutationPortErrorV1::MissingReadBinding
+            }
+            riffdb_policy::QueryRowPolicyContextErrorV1::StaleOrInconsistentAuthority
+            | riffdb_policy::QueryRowPolicyContextErrorV1::InvalidRelationshipPlan
+            | riffdb_policy::QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet => {
+                ApplicationExportMutationPortErrorV1::Integrity
+            }
+        })?;
     let target_rows = request
         .max_rows()
         .min(authorization.internal_max_scan_rows().get())

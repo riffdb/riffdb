@@ -89,8 +89,10 @@ provider or feature-set change. See the
 - Symbolic application export has distinct Capability V5 authority. Entity,
   event, provenance, public-audit, capability-administration, and backup rights
   do not imply export. Principal-filtered scope requires the exact current V4
-  role/policy extension; whole-application scope requires an explicit named
-  lineage under global tenant and all-partition scope.
+  role/policy extension, and a page is refused with `AuthorizationDenied` when
+  that extension has no read binding for a protected entity the export would
+  release; whole-application scope requires an explicit named lineage under
+  global tenant and all-partition scope.
 - Compiler-owned application reimport has distinct Capability V7 authority.
   It binds one exact destination installation campaign, contract lineage,
   portability-manifest hash, and principal-filtered or whole-application

@@ -537,6 +537,9 @@ fn mutation_failure(
             PublicError::outcome_unknown().into()
         }
         ApplicationExportMutationPortErrorV1::Integrity => integrity(service),
+        ApplicationExportMutationPortErrorV1::MissingReadBinding => service
+            .authorization_denied_for_policy_code_only(riffdb_policy::PolicyCode::MissingPermission)
+            .into(),
         ApplicationExportMutationPortErrorV1::WorkflowNotQuiescent
         | ApplicationExportMutationPortErrorV1::InvalidPortabilityManifest => {
             PublicError::validation(riffdb_errors::ValidationIssues::one(

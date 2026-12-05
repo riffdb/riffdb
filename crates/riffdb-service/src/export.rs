@@ -887,6 +887,10 @@ pub enum ApplicationExportMutationPortErrorV1 {
     WorkflowNotQuiescent,
     /// Portability manifest does not match the active contract or cannot be scheduled (`F-175`).
     InvalidPortabilityManifest,
+    /// A principal-filtered export's capability holds no row-policy read
+    /// binding for a protected entity it would export. This is a policy
+    /// refusal, never an integrity failure.
+    MissingReadBinding,
 }
 
 /// Closed failure while resolving or observing an export operation.

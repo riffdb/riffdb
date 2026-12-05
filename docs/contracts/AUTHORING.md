@@ -217,8 +217,9 @@ policy plan is a defect, not a policy decision: the request fails with
 A capability whose row-policy grant has no read binding for a protected entity
 that a read needs is refused with `AuthorizationDenied`, the same answer as any
 other missing permission. This covers queries, vector inspection, event replay,
-event stream pulls and acknowledgements, and a contextual subscription's pull,
-hydration, reaction, and acknowledgements.
+event stream pulls and acknowledgements, a contextual subscription's pull,
+hydration, reaction, and acknowledgements, and each page of a
+principal-filtered application export.
 
 Upgrade note: the row-policy evaluator corrects an earlier defect that denied direct Boolean
 predicates even though they compiled. Such policies now apply their declared

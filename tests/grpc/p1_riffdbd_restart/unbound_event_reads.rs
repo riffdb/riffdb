@@ -2,7 +2,9 @@
 //! grant has no read binding for a protected entity an event read needs is
 //! refused by policy on every event read path, never answered as an internal
 //! defect: plain and contextual pulls, acknowledgement and negative
-//! acknowledgement, contextual hydration, contextual reaction, and replay.
+//! acknowledgement, contextual hydration, contextual reaction, and replay, and
+//! on a principal-filtered application export. A protected replay with every
+//! read binding releases the visible events and leaves the database ready.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +13,7 @@ use riffdb_client_rust::{
     ApplicationReactiveOperation, ApplicationUuid, ApplicationValue, EventConsumerOptions,
     StableApplicationClient,
 };
+use riffdb_types::ApplicationExportOperationId;
 use v1::capability_permission::Permission;
 
 use super::*;
@@ -130,6 +133,10 @@ async fn capability(
     role: u8,
     bindings: Bindings,
 ) -> TestResult<CallMetadata> {
+    create_capability(client, admin, grant(fixture, role, bindings)?).await
+}
+
+fn grant(fixture: &Fixture, role: u8, bindings: Bindings) -> TestResult<v1::CapabilityGrant> {
     let role = vec![role; 32];
     let reactive = |name: &str| v1::ReactiveOperationPermission {
         contract_lineage: fixture.lineage.clone(),
@@ -206,6 +213,14 @@ async fn capability(
         }),
         ..Default::default()
     };
+    Ok(grant)
+}
+
+async fn create_capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    grant: v1::CapabilityGrant,
+) -> TestResult<CallMetadata> {
     normal_capability_metadata(
         client
             .create_capability(
@@ -683,11 +698,155 @@ async fn a_protected_replay_releases_visible_events_and_keeps_the_database_ready
         2,
         "the replay releases the two visible events and withholds the hidden one: {replayed:?}"
     );
+    let carries = |document: u8| format!("{:?}", [document; 16]);
+    assert!(
+        documents[0].contains(&carries(0x01)) && documents[1].contains(&carries(0x03)),
+        "the visible events are released in order: {documents:#?}"
+    );
     assert!(
         documents
             .iter()
-            .all(|fields| !fields.contains(&format!("{:?}", [0x02_u8; 16]))),
+            .all(|fields| !fields.contains(&carries(0x02))),
         "the hidden event is withheld: {documents:#?}"
+    );
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+/// A capability that may export the application filtered to its principal.
+async fn exporter(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    fixture: &Fixture,
+    role: u8,
+    bindings: Bindings,
+) -> TestResult<CallMetadata> {
+    let mut grant = grant(fixture, role, bindings)?;
+    grant.export = Some(v1::CapabilityExportGrant {
+        applications: vec![v1::CapabilityApplicationExportGrant {
+            contract_lineage: fixture.lineage.clone(),
+            scope: v1::CapabilityApplicationExportScope::PrincipalFiltered as i32,
+            entities: true,
+            events: false,
+            provenance: false,
+            public_audit: false,
+        }],
+    });
+    create_capability(client, admin, grant).await
+}
+
+/// The first page of a principal-filtered entity export, or its refusal.
+async fn first_export_page(
+    client: &mut RiffDbClient,
+    fixture: &Fixture,
+    operation: u8,
+    metadata: &CallMetadata,
+) -> Result<v1::GetApplicationExportPageResponse, String> {
+    let operation =
+        ApplicationExportOperationId::from_unix_milliseconds_and_random(1, [operation; 10])
+            .map_err(|error| format!("operation identity: {error:?}"))?;
+    let start = client
+        .start_application_export(
+            v1::StartApplicationExportRequest {
+                request_id: fresh_request_id_bytes().map_err(|error| error.to_string())?,
+                operation_id: operation.as_bytes().to_vec(),
+                selection: Some(v1::ApplicationExportSelection {
+                    contract_lineage: fixture.lineage.clone(),
+                    scope: v1::CapabilityApplicationExportScope::PrincipalFiltered as i32,
+                    entities: true,
+                    events: false,
+                    provenance: false,
+                    public_audit: false,
+                }),
+                lease_seconds: 600,
+                canonical_portability_manifest_json: Vec::new(),
+            },
+            metadata,
+        )
+        .await
+        .map_err(|error| format!("start: {}", refusal(&error)))?;
+    client
+        .get_application_export_page(
+            v1::GetApplicationExportPageRequest {
+                request_id: fresh_request_id_bytes().map_err(|error| error.to_string())?,
+                operation_id: operation.as_bytes().to_vec(),
+                cursor: start.cursor,
+                max_rows: 16,
+            },
+            metadata,
+        )
+        .await
+        .map_err(|error| format!("page: {}", refusal(&error)))
+}
+
+/// A principal-filtered export applies the capability's row policies, so a
+/// capability with no read binding for a protected entity is refused by
+/// policy, as every other read path is (AUTHORING.md). The refusal is an
+/// authorization answer: it is not an integrity failure and leaves the
+/// database ready.
+// req: RAP-005, RAP-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_principal_filtered_export_without_a_read_binding_is_refused_by_policy() -> TestResult<()>
+{
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
+    let full = exporter(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
+    let without_read = exporter(&mut client, &admin, &fixture, 0x53, Bindings::WithoutRead).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    for (request_key, document, owner) in [("visible", 0x01, OWNER), ("hidden", 0x02, OTHER)] {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, owner)?,
+                one_attempt(),
+                &full,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+    let health = health_reader(&mut client, &admin).await?;
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+
+    let refused = first_export_page(&mut client, &fixture, 0x61, &without_read).await;
+    let after_refusal = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        after_refusal,
+        Ok(before),
+        "a refused export must leave the database ready: {refused:?}"
+    );
+    assert_eq!(
+        refused.as_ref().err().map(String::as_str),
+        Some("page: AuthorizationDenied"),
+        "an export without a read binding is refused by policy: {refused:?}"
+    );
+
+    // The same export by a capability with every read binding releases the
+    // principal's own row and withholds the other principal's.
+    let released = first_export_page(&mut client, &fixture, 0x62, &full)
+        .await
+        .map_err(|error| test_failure(format!("full export: {error}")))?;
+    let lines = released
+        .page
+        .map(|page| page.canonical_json_lines)
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&lines.concat()).into_owned();
+    assert!(
+        text.contains(OWNER) && !text.contains(OTHER),
+        "the export releases only the principal's own row: {text}"
     );
 
     drop(stable);
