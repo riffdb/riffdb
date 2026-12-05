@@ -1080,6 +1080,19 @@ are not part of the `v0.2.5` artifacts.
   from an earlier build rejects the absent version as invalid details
   (ADR-0062 Amendments 1 and 2). See `docs/backup-restore.md` and
   `docs/reference/ERRORS.md`.
+- **The 256-key conflict ceiling counts distinct keys (ADR-0177 decision
+  2).** Every mutating binding derives its aggregate's conflict key, so 257
+  creates into one `conflict_key (organization_id)` aggregate, or a bulk
+  cascade delete beside 256 creates, failed to compile with an unlocated
+  internal `RDB-C023`, and the conflict manager refused more than 256 declared
+  keys even when they were duplicates. Derivations with the same key schema
+  and structurally equal expressions now count once. More than 256 distinct
+  keys is `RDB-C020` (`command_conflict_keys`) at the binding whose derivation
+  crosses the ceiling, and a command declares at most 4,096 keys before
+  deduplication. The locked key set and plan hashes are unchanged. `riffdb
+  contract explain` and the explain RPC and MCP tool now report
+  `conflict_key_count` as the distinct count, where it was the raw count of
+  derivations.
 
 ## Product Binaries
 

@@ -93,10 +93,13 @@ after canonical deduplication: bindings that derive one conflict key from struct
 expressions are charged once. A conflict derivation that is exactly the proved partition route is
 charged once because all elements share that partition; any other distinct element-dependent
 conflict derivation is charged once per declared maximum element and must remain within the
-unchanged 256-key conflict ceiling. Before deduplication a command declares at most 4,096 keys, one
-per derivation outside the loop and one per element for each derivation inside it. Either refusal is
-`RDB-C020` `command_conflict_keys`; see
-[Command conflict-key bounds](README.md#command-conflict-key-bounds).
+unchanged 256-key conflict ceiling. A derivation is element-dependent when its binding is inside the
+loop or any of its expressions reads the element; a binding outside the loop whose unique key is
+written from the element therefore declares one key per element. Before deduplication a command
+declares at most 4,096 keys: one per element for each element-dependent derivation and one for every
+other derivation. Either refusal is
+`RDB-C020` `command_conflict_keys`; see "Command conflict-key bounds" in the
+[contract language overview](./).
 
 ```riff
 entity Row {
