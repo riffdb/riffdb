@@ -19,6 +19,67 @@ use riffdb_storage_api::{
 use std::collections::VecDeque;
 pub use worker::RunningFollowerReceiver;
 
+/// Test fixtures only: while the test's stream hold keeps `first` back and
+/// `RIFFDB_TEST_STREAM_RECEIVED` names a file, takes every item the transport
+/// has delivered into the stream's lookahead, as an unheld receiver would
+/// read them, and appends the highest application frontier received so far
+/// to that file whenever it rises. A test that releases the hold only once
+/// every write it made has been received makes the batches that follow see
+/// a fully delivered backlog, which batching alone never waits for (ADR-0415
+/// decision 1). Taking stops at the stream's end or failure, which keeps its
+/// place in the lookahead, and after `RECEIVED_LOOKAHEAD` items; the watch
+/// gives up after two minutes, as the hold does.
+#[cfg(feature = "test-fixtures")]
+async fn receive_while_held(stream: &mut TailStream, first: &[u8]) {
+    const RECEIVED_LOOKAHEAD: usize = 1_024;
+    let Some(path) = std::env::var_os("RIFFDB_TEST_STREAM_RECEIVED") else {
+        return;
+    };
+    let frontier = |bytes: &[u8]| {
+        ChangelogFrameV3::decode(bytes).ok().and_then(|frame| {
+            frame
+                .receipts()
+                .iter()
+                .filter_map(|receipt| receipt.binding().covered_frontier.application())
+                .map(|sequence| sequence.get())
+                .max()
+        })
+    };
+    let mut highest = frontier(first).unwrap_or_default();
+    let mut reported = None;
+    let mut taking = true;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+    for _ in 0..12_000 {
+        while taking && stream.lookahead.len() < RECEIVED_LOOKAHEAD {
+            let Some(item) = stream.source.next_item().now_or_never() else {
+                break;
+            };
+            match &item {
+                Ok(Some(ReplicationItem::Frame(bytes))) => {
+                    highest = highest.max(frontier(bytes).unwrap_or_default());
+                }
+                _ => taking = false,
+            }
+            stream.lookahead.push_back(item);
+        }
+        if reported != Some(highest) {
+            reported = Some(highest);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{highest}");
+            }
+        }
+        if !crate::control_plane_host::fixture::stream_hold_raised() {
+            return;
+        }
+        tick.tick().await;
+    }
+}
+
 /// At most this many durable frames wait for one acknowledgement.
 const REPORT_FRAMES: u8 = 32;
 /// How long a stream may stay quiet before a follower acknowledges, on that
@@ -770,6 +831,8 @@ impl FollowerReceiver {
         let frame_epoch = ChangelogFrameV3::peek_leadership_epoch(&bytes);
         // A test's hold on the stream: the frame is in hand, not yet durable,
         // so the vote check below runs only once the test releases it.
+        #[cfg(feature = "test-fixtures")]
+        receive_while_held(&mut stream, &bytes).await;
         #[cfg(feature = "test-fixtures")]
         crate::control_plane_host::fixture::hold_received_frame(frame_epoch).await;
         if frame_epoch.is_some_and(|epoch| !self.vote_admits_epoch(epoch)) {

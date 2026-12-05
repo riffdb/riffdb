@@ -3484,6 +3484,12 @@ pub(crate) mod fixture {
         cut
     }
 
+    /// Whether the test's hold on the replication stream is raised: the file
+    /// named by `RIFFDB_TEST_STREAM_HOLD` exists.
+    pub(crate) fn stream_hold_raised() -> bool {
+        held("RIFFDB_TEST_STREAM_HOLD")
+    }
+
     /// The test's hold on the replication stream: while the file named by
     /// `RIFFDB_TEST_STREAM_HOLD` exists, the follower receiver keeps a frame
     /// it has just received, before its vote check and its durable append.

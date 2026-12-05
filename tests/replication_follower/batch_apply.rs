@@ -12,7 +12,10 @@ const WRITES: u8 = 64;
 /// The first held write's document and request id, clear of the fixture's.
 const FIRST_HELD: u8 = 0x10;
 /// The most follower durable transactions that may make the 64 held writes
-/// durable: two full batches of 32 frames and one for any remainder.
+/// durable once all of them have been received: the held frame alone, the
+/// first frame of the stream's header epoch (ADR-0415 decision 2), then
+/// batches of up to 31 frames (the acknowledgement window less that frame)
+/// and 32. The writes travel in at most 64 frames.
 const MOST_TRANSACTIONS: usize = 3;
 
 /// The follower's durable transactions on its receive path, in order: each
@@ -49,12 +52,14 @@ async fn follower_makes_a_held_backlog_durable_in_at_most_three_transactions() {
     fixture.configure_follower(lineage, &replication);
     let hold = fixture.root().join("follower-apply.hold");
     let log = fixture.root().join("follower-transactions.log");
+    let received = fixture.root().join("follower-received.log");
     let mut follower = fixture.start_with_env(
         "follower",
         Some("follower"),
         &[
             ("RIFFDB_TEST_STREAM_HOLD", hold.to_str().unwrap()),
             ("RIFFDB_TEST_FOLLOWER_TRANSACTIONS", log.to_str().unwrap()),
+            ("RIFFDB_TEST_STREAM_RECEIVED", received.to_str().unwrap()),
         ],
     );
     super::wait_for_commit(&fixture, &admin, first).await;
@@ -74,6 +79,22 @@ async fn follower_makes_a_held_backlog_durable_in_at_most_three_transactions() {
         held.iter().all(|&frontier| frontier < last),
         "the held follower applied the last write: {held:?}"
     );
+    // Batching takes only frames the transport has already delivered and
+    // never waits for one (ADR-0415 decision 1), so the bound below holds
+    // for a delivered backlog: the hold is released once the follower has
+    // received every write.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while transactions(&received)
+        .last()
+        .is_none_or(|&frontier| frontier < last)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the held follower never received the last write: {:?}",
+            transactions(&received)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     std::fs::remove_file(&hold).unwrap();
 
     // A causal read of the last token waits for the batch holding it.
