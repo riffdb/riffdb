@@ -518,11 +518,26 @@ event projections (`projection <Name>`) and scalar columnar projections
 
 On either source, `take $limit` over a runtime `Limit` or `Limit<MAX>`
 parameter bounds each page, not the result. While ordered matches remain, the
-response carries an opaque continuation cursor over the first page's snapshot,
-until every matching row has been returned. The matching set is bounded by the
-65,534-row scan ceiling; a larger set fails closed as `ResponseTooLarge` rather
-than returning part of it. A literal `take N` and a binding that feeds an
-`aggregate` return their single declared result and carry no cursor.
+response carries an opaque continuation cursor, and every later page reads the
+snapshot the first page observed: rows written or checkpointed after it never
+appear, and no row is repeated or skipped. On a columnar projection the cursor
+holds that pinned snapshot and a position, not the matching rows:
+
+- When every predicate and the order are answered exactly by the projection,
+  each page returns one page plus a probe row after the cursor's position,
+  and the cursor never retains matched rows. The number of matching rows is
+  not limited by the page ceiling; each page's scan stays within the
+  projection's per-query scan budget.
+- When a predicate is only narrowed by the projection and re-checked by the
+  executor (for example a strict `>` bound), each page re-reads the narrowed
+  candidates and pages them in order. The 65,534-row ceiling bounds those
+  candidates before the executor's re-check, so a query whose narrowed
+  candidates exceed it fails closed as `ResponseTooLarge`, even when fewer
+  rows would finally match.
+
+On an event projection the cursor pages the single projection result its first
+request observed. A literal `take N` and a binding that feeds an `aggregate`
+return their single declared result and carry no cursor.
 
 ## Accepted application-profile target
 

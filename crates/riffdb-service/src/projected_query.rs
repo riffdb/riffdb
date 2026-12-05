@@ -1241,11 +1241,12 @@ fn map_query_error(service: &RiffDbServiceInner, error: QueryError) -> ServiceFa
             ValidationCode::InvalidValue,
             ApplicationErrorCode::QueryUnavailable,
         ),
-        QueryError::PrimaryKeyDecode | QueryError::PolicyAdmissionMismatch => service
-            .internal_failure(
-                ServiceOperationV1::ExecuteProjectedQuery,
-                InternalDefect::LowerIntegrity,
-            ),
+        QueryError::PrimaryKeyDecode
+        | QueryError::PolicyAdmissionMismatch
+        | QueryError::PagePositionMismatch => service.internal_failure(
+            ServiceOperationV1::ExecuteProjectedQuery,
+            InternalDefect::LowerIntegrity,
+        ),
     }
 }
 

@@ -36,8 +36,8 @@ use riffdb_service::{
     SymbolicResultField,
 };
 use riffdb_types::{
-    CanonicalValue, CommitSequence, CommitToken, FreshnessPolicy, FrontierPosition,
-    ProjectionFrontier, encode_canonical_value,
+    CanonicalString, CanonicalValue, CommitSequence, CommitToken, FreshnessPolicy,
+    FrontierPosition, ProjectionFrontier, QueryModuleHash, encode_canonical_value,
 };
 
 use support::{
@@ -2863,4 +2863,524 @@ fn vector_pages_keep_one_ranking_when_the_graph_cache_warms_between_pages() {
         );
         harness.stop_coordinator();
     });
+}
+
+const BOARD_TITLE_FROM_PAGES_QUERY: &str = r#"
+query BoardTitleFromPages(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+    $from: Ticket.title,
+    $limit: Limit<2> = 1
+) {
+    source projected board
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+          && title >= $from
+        order by title asc
+        take $limit
+
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+
+/// Distinct 16-byte ticket identity for a seeded index.
+fn seeded_ticket(index: u16) -> [u8; 16] {
+    let [high, low] = index.to_be_bytes();
+    let mut ticket = [0x7e_u8; 16];
+    ticket[0] = high;
+    ticket[1] = low;
+    ticket
+}
+
+/// Long title of a seeded ticket; titles sort in seeded order.
+fn seeded_title(index: u16) -> String {
+    format!("{index:05}-{}", "t".repeat(114))
+}
+
+/// A board of `tickets` tickets in one project, checkpointed so its rows sit
+/// in immutable segments, as aged production rows do.
+async fn seeded_checkpointed_board(
+    query_name: &str,
+    query_source: &str,
+    tickets: u16,
+) -> (ServiceHarness, QueryModuleHash, [u8; 16], [u8; 16]) {
+    let org = uuid(0x46);
+    let project = uuid(0x58);
+    let (harness, module_hash) =
+        ServiceHarness::columnar_board_named_query(query_name, query_source);
+    let mut last = None;
+    for index in 0..tickets {
+        let request = harness.create_ticket_request(
+            &format!("seeded-{index}"),
+            org,
+            seeded_ticket(index),
+            project,
+            uuid(0x52),
+            uuid(0x53),
+            "Open",
+            &seeded_title(index),
+        );
+        let (context, _cancellation) = harness.numbered_context(index);
+        let result = harness
+            .service
+            .execute_command(context, request)
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "seeded ticket {index} commits: {:?}",
+                    failure.public_error()
+                )
+            });
+        let ExecuteCommandResult::Journaled(journaled) = result else {
+            panic!("board commands are journaled mutations");
+        };
+        last = Some(journaled.commit_sequence());
+    }
+    harness
+        .board_columnar()
+        .wait_until_applied(last.expect("seeded tickets"), Duration::from_secs(60));
+    harness.board_columnar().checkpoint();
+    (harness, module_hash, org, project)
+}
+
+fn board_page_request(
+    query_name: &str,
+    module_hash: QueryModuleHash,
+    org: [u8; 16],
+    project: [u8; 16],
+    extra: &[(&str, SubmittedValue)],
+) -> NamedSymbolicQueryRequest {
+    let mut parameters = BTreeMap::from([
+        ("organization_id".to_owned(), SubmittedValue::Uuid(org)),
+        ("project_id".to_owned(), SubmittedValue::Uuid(project)),
+    ]);
+    for (name, value) in extra {
+        parameters.insert((*name).to_owned(), value.clone());
+    }
+    NamedSymbolicQueryRequest::new(
+        SymbolicContractSelector::active(),
+        query_name.to_owned(),
+        Some(module_hash),
+        SymbolicQueryParameters::new(parameters).expect("board parameters"),
+    )
+    .expect("named board request")
+}
+
+fn ticket_titles(result: &ExecuteSymbolicQueryResult) -> Vec<CanonicalValue> {
+    let Some(SymbolicResultField::Many(rows)) = result.fields().get("tickets") else {
+        panic!("board query returns many tickets");
+    };
+    rows.iter()
+        .map(|row| row.fields()["title"].clone())
+        .collect()
+}
+
+/// A cursor over a runtime `Limit` keeps its position, not the matching rows:
+/// one principal holding many open page streams over a large exact query
+/// never pushes an earlier stream out of the cursor budget. Each page reads
+/// one page plus a probe from the snapshot its first page pinned. Each
+/// stream's `$from` lies below every title, so it matches every ticket and
+/// only makes the streams distinct cursors.
+// req: QRY-002, OQ-070
+#[test]
+fn many_open_projected_page_streams_keep_their_cursors() {
+    run_async_threads(4, async move {
+        const TICKETS: u16 = 1_000;
+        const STREAMS: u8 = 48;
+        let (mut harness, module_hash, org, project) =
+            seeded_checkpointed_board("BoardTitleFromPages", BOARD_TITLE_FROM_PAGES_QUERY, TICKETS)
+                .await;
+        let request = |stream: u8| {
+            let from = CanonicalString::new(format!("!{stream:02}")).expect("bounded from");
+            board_page_request(
+                "BoardTitleFromPages",
+                module_hash,
+                org,
+                project,
+                &[("from", SubmittedValue::String(from))],
+            )
+        };
+        let mut cursors = Vec::new();
+        for stream in 0..STREAMS {
+            let (context, _cancellation) = harness.context(0x80 + stream);
+            let first = harness
+                .service
+                .execute_named_symbolic_query(context, request(stream))
+                .await
+                .unwrap_or_else(|failure| {
+                    panic!(
+                        "first page {stream} is served: {:?}",
+                        failure.public_error()
+                    )
+                });
+            assert_eq!(ticket_titles(&first).len(), 1);
+            cursors.push(first.next_cursor().expect("a thousand tickets continue"));
+        }
+        let (context, _cancellation) = harness.context(0xf0);
+        let second = harness
+            .service
+            .execute_named_symbolic_query(context, request(0).with_cursor(cursors.remove(0)))
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "the oldest stream's cursor is still live: {:?}",
+                    failure
+                        .public_error()
+                        .and_then(|error| error.application_code_hint())
+                )
+            });
+        assert_eq!(
+            ticket_titles(&second),
+            vec![CanonicalValue::string(seeded_title(1)).expect("title")]
+        );
+        harness.stop_coordinator();
+    });
+}
+
+/// `title > $after` is pushed as an inclusive bound the executor re-checks, so
+/// the provider does not answer it exactly and the executor orders and pages.
+const BOARD_TITLE_AFTER_PAGES_QUERY: &str = r#"
+query BoardTitleAfterPages(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+    $after: Ticket.title,
+    $limit: Limit<2> = 1
+) {
+    source projected board
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+          && title > $after
+        order by title asc
+        take $limit
+
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+
+const BOARD_FIRST_TWO_TITLES_QUERY: &str = r#"
+query BoardFirstTwoTitles(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id
+) {
+    source projected board
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+        order by title asc
+        take 2
+
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+
+const BOARD_STATUS_SUMMARY_QUERY: &str = r#"
+query BoardStatusSummary(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+    $limit: Limit<4> = 4
+) {
+    source projected board
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+        order by title asc
+        take $limit
+
+    aggregate by_status from tickets {
+        group by status
+        count() as ticket_count
+        order by status asc
+        take 3
+    }
+
+    return Found {
+        tickets: tickets { ticket_id title }
+        by_status: by_status { status ticket_count }
+    }
+    outcomes Found
+}
+"#;
+
+/// Creates one board ticket in `project` and returns its commit.
+#[allow(clippy::too_many_arguments)]
+async fn create_board_ticket(
+    harness: &ServiceHarness,
+    request_number: u16,
+    org: [u8; 16],
+    project: [u8; 16],
+    ticket: [u8; 16],
+    status: &str,
+    title: &str,
+) -> CommitSequence {
+    let request = harness.create_ticket_request(
+        &format!("board-ticket-{request_number}"),
+        org,
+        ticket,
+        project,
+        uuid(0x52),
+        uuid(0x53),
+        status,
+        title,
+    );
+    let (context, _cancellation) = harness.numbered_context(request_number);
+    let result = harness
+        .service
+        .execute_command(context, request)
+        .await
+        .unwrap_or_else(|failure| panic!("ticket {title} commits: {:?}", failure.public_error()));
+    let ExecuteCommandResult::Journaled(journaled) = result else {
+        panic!("board commands are journaled mutations");
+    };
+    journaled.commit_sequence()
+}
+
+fn string_values(values: &[&str]) -> Vec<CanonicalValue> {
+    values
+        .iter()
+        .map(|value| CanonicalValue::string(*value).expect("bounded string"))
+        .collect()
+}
+
+/// Pages of the declared maximum size return the first page's snapshot
+/// exactly once, in order, whether the provider resumes after the cursor's
+/// position (exact predicates and order) or the executor orders and pages
+/// (an inexact predicate). Tickets created between pages, and a checkpoint
+/// that replaces the segments the first page read, change no later page; a
+/// new first page sees them.
+// req: QRY-002, OQ-070
+#[test]
+fn projected_pages_at_the_page_maximum_keep_their_first_snapshot() {
+    type ExtraParameters = Vec<(&'static str, SubmittedValue)>;
+    let queries: [(&str, &str, ExtraParameters); 2] = [
+        ("BoardTitlePages", BOARD_TITLE_PAGES_QUERY, Vec::new()),
+        (
+            "BoardTitleAfterPages",
+            BOARD_TITLE_AFTER_PAGES_QUERY,
+            vec![(
+                "after",
+                SubmittedValue::String(CanonicalString::new("!").expect("bounded after")),
+            )],
+        ),
+    ];
+    for (query_name, query_source, extra) in queries {
+        run_async_threads(4, async move {
+            let org = uuid(0x47);
+            let project = uuid(0x59);
+            let (mut harness, module_hash) =
+                ServiceHarness::columnar_board_named_query(query_name, query_source);
+            let mut last = None;
+            for (index, title) in ["bravo", "delta", "foxtrot", "hotel", "kilo"]
+                .into_iter()
+                .enumerate()
+            {
+                let index = u16::try_from(index).expect("five tickets");
+                last = Some(
+                    create_board_ticket(
+                        &harness,
+                        index,
+                        org,
+                        project,
+                        seeded_ticket(index),
+                        "Open",
+                        title,
+                    )
+                    .await,
+                );
+            }
+            harness
+                .board_columnar()
+                .wait_until_applied(last.expect("tickets"), Duration::from_secs(10));
+            let mut parameters = extra.clone();
+            parameters.push(("limit", SubmittedValue::U64(2)));
+            let request = || board_page_request(query_name, module_hash, org, project, &parameters);
+
+            let (context, _cancellation) = harness.context(0x90);
+            let first = harness
+                .service
+                .execute_named_symbolic_query(context, request())
+                .await
+                .unwrap_or_else(|failure| {
+                    panic!("{query_name}: first page: {:?}", failure.public_error())
+                });
+            let mut pages = vec![ticket_titles(&first)];
+            let mut cursor = first.next_cursor();
+
+            // One ticket sorts before the cursor's position, one after it.
+            let mut later = None;
+            for (index, title) in [(10_u16, "alpha"), (11, "echo")] {
+                later = Some(
+                    create_board_ticket(
+                        &harness,
+                        index,
+                        org,
+                        project,
+                        seeded_ticket(index),
+                        "Open",
+                        title,
+                    )
+                    .await,
+                );
+            }
+            harness
+                .board_columnar()
+                .wait_until_applied(later.expect("later tickets"), Duration::from_secs(10));
+            harness.board_columnar().checkpoint();
+
+            let mut seed = 0x91;
+            while let Some(next) = cursor.take() {
+                let (context, _cancellation) = harness.context(seed);
+                seed += 1;
+                let page = harness
+                    .service
+                    .execute_named_symbolic_query(context, request().with_cursor(next))
+                    .await
+                    .unwrap_or_else(|failure| {
+                        panic!(
+                            "{query_name}: continuation: {:?}",
+                            failure
+                                .public_error()
+                                .and_then(|error| error.application_code_hint())
+                        )
+                    });
+                pages.push(ticket_titles(&page));
+                cursor = page.next_cursor();
+                assert!(
+                    pages.len() <= 3,
+                    "{query_name}: five rows end on page three"
+                );
+            }
+            assert_eq!(
+                pages,
+                vec![
+                    string_values(&["bravo", "delta"]),
+                    string_values(&["foxtrot", "hotel"]),
+                    string_values(&["kilo"]),
+                ],
+                "{query_name}: pages of the maximum size return the first snapshot once"
+            );
+
+            let (context, _cancellation) = harness.context(0x9f);
+            let fresh = harness
+                .service
+                .execute_named_symbolic_query(context, request())
+                .await
+                .expect("a new first page is served");
+            assert_eq!(ticket_titles(&fresh), string_values(&["alpha", "bravo"]));
+            harness.stop_coordinator();
+        });
+    }
+}
+
+/// A literal `take` is the whole result, and an aggregate over a runtime
+/// `Limit` binding folds exactly the taken rows: neither issues a cursor, and
+/// no probe row reaches the aggregate.
+// req: QRY-002
+#[test]
+fn literal_take_and_aggregated_limit_are_single_results() {
+    for (query_name, query_source) in [
+        ("BoardFirstTwoTitles", BOARD_FIRST_TWO_TITLES_QUERY),
+        ("BoardStatusSummary", BOARD_STATUS_SUMMARY_QUERY),
+    ] {
+        run_async_threads(4, async move {
+            let org = uuid(0x48);
+            let project = uuid(0x5a);
+            let (mut harness, module_hash) =
+                ServiceHarness::columnar_board_named_query(query_name, query_source);
+            let mut last = None;
+            for (index, (title, status)) in [
+                ("alpha", "Open"),
+                ("bravo", "Closed"),
+                ("charlie", "Open"),
+                ("delta", "InProgress"),
+                ("echo", "Open"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let index = u16::try_from(index).expect("five tickets");
+                last = Some(
+                    create_board_ticket(
+                        &harness,
+                        index,
+                        org,
+                        project,
+                        seeded_ticket(index),
+                        status,
+                        title,
+                    )
+                    .await,
+                );
+            }
+            harness
+                .board_columnar()
+                .wait_until_applied(last.expect("tickets"), Duration::from_secs(10));
+            let parameters = if query_name == "BoardStatusSummary" {
+                vec![("limit", SubmittedValue::U64(3))]
+            } else {
+                Vec::new()
+            };
+            let (context, _cancellation) = harness.context(0xa0);
+            let result = harness
+                .service
+                .execute_named_symbolic_query(
+                    context,
+                    board_page_request(query_name, module_hash, org, project, &parameters),
+                )
+                .await
+                .unwrap_or_else(|failure| {
+                    panic!("{query_name} is served: {:?}", failure.public_error())
+                });
+            assert!(
+                result.next_cursor().is_none(),
+                "{query_name}: a single result issues no cursor"
+            );
+            if query_name == "BoardFirstTwoTitles" {
+                assert_eq!(ticket_titles(&result), string_values(&["alpha", "bravo"]));
+            } else {
+                assert_eq!(
+                    ticket_titles(&result),
+                    string_values(&["alpha", "bravo", "charlie"])
+                );
+                let Some(SymbolicResultField::Many(groups)) = result.fields().get("by_status")
+                else {
+                    panic!("grouped aggregate returns many groups");
+                };
+                let counts = groups
+                    .iter()
+                    .map(|group| {
+                        (
+                            group.fields()["status"].clone(),
+                            group.fields()["ticket_count"].clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let total = counts
+                    .iter()
+                    .map(|(_, count)| match count {
+                        CanonicalValue::U64(count) => *count,
+                        other => panic!("count is u64, not {other:?}"),
+                    })
+                    .sum::<u64>();
+                assert_eq!(
+                    total, 3,
+                    "the aggregate folds the three taken rows: {counts:?}"
+                );
+                assert_eq!(counts.len(), 2, "Open and Closed among the taken rows");
+            }
+            harness.stop_coordinator();
+        });
+    }
 }

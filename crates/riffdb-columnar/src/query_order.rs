@@ -54,6 +54,45 @@ pub(super) fn compare(
     left.0.cmp(right.0)
 }
 
+fn term_value<'r>(term: &ResolvedOrder, row: &'r MatchedRow<'_>) -> &'r CanonicalValue {
+    if term.primary_key {
+        &row.1[term.index]
+    } else {
+        &row.2.cells[term.index]
+    }
+}
+
+/// The position of `row` in `order`: its ordering values and its key.
+pub(super) fn position(order: &[ResolvedOrder], row: &MatchedRow<'_>) -> QueryRowPosition {
+    QueryRowPosition {
+        order: order
+            .iter()
+            .map(|term| term_value(term, row).clone())
+            .collect(),
+        key: row.0.clone(),
+    }
+}
+
+/// Compares `row` with a position taken under the same `order`, exactly as
+/// [`compare`] compares two rows.
+pub(super) fn compare_to_position(
+    order: &[ResolvedOrder],
+    row: &MatchedRow<'_>,
+    position: &QueryRowPosition,
+) -> Ordering {
+    for (term, value) in order.iter().zip(&position.order) {
+        let cmp = compare_values(term_value(term, row), value);
+        let cmp = match term.direction {
+            SortDirection::Asc => cmp,
+            SortDirection::Desc => cmp.reverse(),
+        };
+        if cmp != Ordering::Equal {
+            return cmp;
+        }
+    }
+    row.0.cmp(&position.key)
+}
+
 struct RankedRow<'a, 's> {
     order: &'a [ResolvedOrder],
     row: MatchedRow<'s>,

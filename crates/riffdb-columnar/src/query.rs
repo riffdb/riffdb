@@ -426,6 +426,41 @@ pub struct ColumnarQueryRequest {
     pub budget: QueryBudget,
 }
 
+/// The position of one result row in its query's order: the row's ordering
+/// values and its primary key, which breaks every tie.
+///
+/// A page query resumes strictly after a position taken from the same query
+/// over the same snapshot, so pages never repeat or skip a row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryRowPosition {
+    order: Vec<CanonicalValue>,
+    key: PrimaryKeyBytes,
+}
+
+impl QueryRowPosition {
+    /// Conservative heap byte estimate of the retained position.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        self.order.iter().fold(
+            self.key.as_bytes().len().saturating_add(64),
+            |total, value| {
+                total
+                    .saturating_add(riffdb_types::canonical_value_encoded_len(value).unwrap_or(64))
+                    .saturating_add(32)
+            },
+        )
+    }
+}
+
+/// One page of rows from [`query_snapshot_page`], each row with its position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryRowsPage {
+    /// The rows, in query order.
+    pub rows: QueryRows,
+    /// The position of each row, aligned with `rows.rows`.
+    pub positions: Vec<QueryRowPosition>,
+}
+
 /// One result row: selected cells plus field-id-addressable primary-key values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryRow {
@@ -584,6 +619,9 @@ pub enum QueryError {
         /// Field id.
         field_id: FieldId,
     },
+    /// A page resume position was not produced by this request's row order,
+    /// or the request has no row order to resume.
+    PagePositionMismatch,
 }
 
 impl fmt::Display for QueryError {
@@ -630,6 +668,9 @@ impl fmt::Display for QueryError {
             Self::NotAVectorField { field_id } => {
                 write!(f, "field {} is not vector-typed", field_id.get())
             }
+            Self::PagePositionMismatch => {
+                f.write_str("page position does not belong to this query order")
+            }
         }
     }
 }
@@ -662,6 +703,41 @@ pub fn query_snapshot_with_policy_admission(
     admission: &AuthorizedProjectedRowAdmissionV1,
 ) -> Result<QueryResult, QueryError> {
     execute_query(definition, snapshot, request, Some(admission))
+}
+
+/// Executes one page of a row query: the rows strictly after `after` in the
+/// request's order (primary key breaking ties), at most `request.limit` of
+/// them, each with its position.
+///
+/// Only the page is retained while the snapshot is scanned, so a page costs
+/// memory in its own size whatever its depth. `after` must be a position this
+/// request's order produced; a position with a different number of ordering
+/// values is refused. Row-policy admission, when given, applies exactly as in
+/// [`query_snapshot_with_policy_admission`]. Grouped and aggregate requests
+/// are refused: they have no row order to resume.
+#[doc(hidden)]
+pub fn query_snapshot_page(
+    definition: &RegisteredDefinition,
+    snapshot: &ColumnarSnapshot,
+    request: &ColumnarQueryRequest,
+    admission: Option<&AuthorizedProjectedRowAdmissionV1>,
+    after: Option<&QueryRowPosition>,
+) -> Result<QueryRowsPage, QueryError> {
+    if request.group_by.is_some() || request.aggregate.is_some() {
+        return Err(QueryError::PagePositionMismatch);
+    }
+    let mut positions = Vec::new();
+    match execute_query_page(
+        definition,
+        snapshot,
+        request,
+        admission,
+        after,
+        Some(&mut positions),
+    )? {
+        QueryResult::Rows(rows) => Ok(QueryRowsPage { rows, positions }),
+        _ => Err(QueryError::PagePositionMismatch),
+    }
 }
 
 /// Nearest-neighbor query request for the columnar vector projection.
@@ -1120,6 +1196,17 @@ pub(crate) fn execute_query(
     request: &ColumnarQueryRequest,
     admission: Option<&AuthorizedProjectedRowAdmissionV1>,
 ) -> Result<QueryResult, QueryError> {
+    execute_query_page(definition, snapshot, request, admission, None, None)
+}
+
+fn execute_query_page(
+    definition: &RegisteredDefinition,
+    snapshot: &ColumnarSnapshot,
+    request: &ColumnarQueryRequest,
+    admission: Option<&AuthorizedProjectedRowAdmissionV1>,
+    after: Option<&QueryRowPosition>,
+    positions: Option<&mut Vec<QueryRowPosition>>,
+) -> Result<QueryResult, QueryError> {
     // A wrong-typed org value can never name a real partition; fail typed
     // instead of silently returning an empty result.
     if !org_value_matches_type(&request.org_scope, definition.org_scope_type()) {
@@ -1188,6 +1275,9 @@ pub(crate) fn execute_query(
     if let Some(agg) = &request.aggregate {
         validate_aggregate_field(definition, agg)?;
     }
+    if after.is_some_and(|after| after.order.len() != resolved_order.len()) {
+        return Err(QueryError::PagePositionMismatch);
+    }
 
     let merged = match admission {
         Some(_) => snapshot
@@ -1244,6 +1334,11 @@ pub(crate) fn execute_query(
         if predicates_match(definition, &row, &mut resolved_predicates)? {
             let pk_values = decode_primary_key(definition, key)?;
             let row = (key, pk_values, row);
+            if after.is_some_and(|after| {
+                row_order::compare_to_position(&resolved_order, &row, after) != Ordering::Greater
+            }) {
+                continue;
+            }
             if let Some(top) = &mut top {
                 top.push(row);
             } else {
@@ -1277,6 +1372,14 @@ pub(crate) fn execute_query(
         matched = top.into_rows();
     } else {
         matched.sort_by(|left, right| row_order::compare(&resolved_order, left, right));
+    }
+
+    if let Some(positions) = positions {
+        positions.extend(
+            matched
+                .iter()
+                .map(|row| row_order::position(&resolved_order, row)),
+        );
     }
 
     let primary_key_fields = definition.primary_key_fields().to_vec();

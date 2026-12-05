@@ -15,6 +15,11 @@ mod event_projection;
 
 use event_projection::fetch_event_projection_candidate_rows;
 
+#[path = "symbolic_query_columnar_page.rs"]
+mod columnar_page;
+
+use columnar_page::{ColumnarPageSnapshot, columnar_projection_page};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -4345,33 +4350,50 @@ async fn execute_projected_table_named_query(
     let execute_started = Instant::now();
     let step = &program.steps()[0];
     let admission_head_fenced = consistency == Some(QueryConsistencyV1::AdmissionHead);
-    let fresh_rows = if let Some(retained) = prior
+    let retained = prior
         .as_deref()
-        .and_then(TokenizedTextCursorState::projected_snapshot)
-    {
-        if let Some(policy) = row_policy.as_deref() {
-            let Some((entity_type, keys)) = &retained.policy_candidates else {
-                return Err(application_validation_failure(
+        .and_then(TokenizedTextCursorState::projected_snapshot);
+    let fresh_rows = if let Some(retained) = retained {
+        // A columnar continuation reads its pinned snapshot again; an
+        // event-projection continuation pages its retained candidates.
+        match (&source, &retained.columnar) {
+            (
+                riffdb_query_ir::ProjectedTableSourceV1::Columnar {
+                    projection_name,
+                    entity_id,
+                    ..
+                },
+                Some(pin),
+            ) => match columnar_projection_page(
+                &service,
+                bundle.bundle(),
+                &program,
+                step,
+                &parameters,
+                projection_name,
+                *entity_id,
+                ColumnarPageSnapshot {
+                    definition: pin.definition.clone(),
+                    snapshot: Arc::clone(&pin.snapshot),
+                    application_head: retained.application_head,
+                    pin: Some(pin),
+                },
+                row_policy.as_deref(),
+            ) {
+                Ok(rows) => Some(rows),
+                Err(failure) => {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            },
+            (riffdb_query_ir::ProjectedTableSourceV1::Event { .. }, None) => None,
+            _ => {
+                let failure = application_validation_failure(
                     ValidationCode::InvalidValue,
                     ApplicationErrorCode::CursorInvalid,
-                ));
-            };
-            if !keys.is_empty() {
-                let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
-                    service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
-                })?;
-                let admission = executor
-                    .authorize_projected_candidates(*entity_type, keys, policy)
-                    .map_err(|error| execution_failure(&service, OPERATION, error))?;
-                if keys.iter().any(|key| !admission.admits(key)) {
-                    return Err(application_validation_failure(
-                        ValidationCode::InvalidValue,
-                        ApplicationErrorCode::CursorInvalid,
-                    ));
-                }
+                );
+                return Err(finish_failure(&service, &context, &begun, failure).await);
             }
         }
-        None
     } else {
         match &source {
             riffdb_query_ir::ProjectedTableSourceV1::Event {
@@ -4400,7 +4422,7 @@ async fn execute_projected_table_named_query(
                             application_head,
                             epoch_key,
                             epoch,
-                            policy_candidates: None,
+                            columnar: None,
                         },
                     ),
                     Err(failure) => {
@@ -4431,17 +4453,7 @@ async fn execute_projected_table_named_query(
                 )
                 .await
                 {
-                    Ok((candidate_rows, application_head, epoch_key, epoch, policy_candidates)) => {
-                        Some(
-                            crate::symbolic_query_continuation::FreshProjectedTableRows {
-                                candidate_rows,
-                                application_head,
-                                epoch_key,
-                                epoch,
-                                policy_candidates,
-                            },
-                        )
-                    }
+                    Ok(rows) => Some(rows),
                     Err(failure) => {
                         return Err(finish_failure(&service, &context, &begun, failure).await);
                     }
@@ -4610,13 +4622,7 @@ async fn fetch_columnar_projection_candidate_rows(
     row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     minimum_application_head: Option<u64>,
     admission_head_fenced: bool,
-) -> ServiceResult<(
-    Vec<QueryRow>,
-    u64,
-    String,
-    u64,
-    Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
-)> {
+) -> ServiceResult<crate::symbolic_query_continuation::FreshProjectedTableRows> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
     let Some(columnar) = service.providers.columnar.as_ref() else {
         return Err(PublicError::storage_unavailable().into());
@@ -4627,15 +4633,6 @@ async fn fetch_columnar_projection_candidate_rows(
             ApplicationErrorCode::QueryUnavailable,
         )
     })?;
-    let contract_entity = bundle
-        .schema()
-        .entity(entity_id)
-        .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let partition_value = parameters
-        .get(program.partition_parameter())
-        .cloned()
-        .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
-
     let inherited_minimum = match freshness {
         ProjectedVectorFreshnessV1::Causal {
             inherit_session_commit: true,
@@ -4818,131 +4815,26 @@ async fn fetch_columnar_projection_candidate_rows(
         ));
     }
 
-    let access = program
-        .internal_entity_access(step.entity())
-        .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let max_candidates =
-        usize::try_from(riffdb_query_executor::MAX_QUERY_SCANNED_ROWS).unwrap_or(1_024);
-    let engine_request = crate::symbolic_query_continuation::build_columnar_query_request(
-        program,
-        step,
-        parameters,
-        contract_entity,
-        &definition,
-        access,
-        &partition_value,
-    );
-    let snapshot_arc = observation.snapshot_arc();
-    let mut policy_candidates = None;
-    let query_result = match row_policy {
-        Some(policy) => {
-            let org =
-                riffdb_columnar::OrgKey::from_value(&engine_request.org_scope).map_err(|_| {
-                    application_validation_failure(
-                        ValidationCode::InvalidValue,
-                        ApplicationErrorCode::InputInvalid,
-                    )
-                })?;
-            let merged_keys = snapshot_arc
-                .merged_org_keys_bounded(&org, riffdb_policy::MAX_PROJECTED_POLICY_CANDIDATES_V1)
-                .ok_or_else(|| {
-                    application_validation_failure(
-                        ValidationCode::InvalidValue,
-                        ApplicationErrorCode::QueryUnavailable,
-                    )
-                })?;
-            let candidates = merged_keys
-                .into_iter()
-                .map(|key| {
-                    riffdb_types::EntityKey::from_bytes(key.as_bytes().to_vec()).map_err(|_| {
-                        service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
-                    })
-                })
-                .collect::<ServiceResult<Vec<_>>>()?;
-            let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
-                service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
-            })?;
-            let admission = executor
-                .authorize_projected_candidates(definition.entity_type_id(), &candidates, policy)
-                .map_err(|error| execution_failure(service, OPERATION, error))?;
-            let admitted_keys = candidates
-                .into_iter()
-                .filter(|key| admission.admits(key))
-                .collect::<Vec<_>>();
-            policy_candidates = Some((definition.entity_type_id(), admitted_keys));
-            riffdb_columnar::query_snapshot_with_policy_admission(
-                &definition,
-                snapshot_arc.as_ref(),
-                &engine_request,
-                &admission,
-            )
-        }
-        None => {
-            riffdb_columnar::query_snapshot(&definition, snapshot_arc.as_ref(), &engine_request)
-        }
-    }
-    .map_err(|_| {
-        application_validation_failure(
-            ValidationCode::InvalidValue,
-            ApplicationErrorCode::QueryUnavailable,
-        )
-    })?;
-    let riffdb_columnar::QueryResult::Rows(riffdb_columnar::QueryRows {
-        fields,
-        primary_key_fields,
-        rows,
-    }) = query_result
-    else {
-        return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
-    };
-    if rows.len() > max_candidates {
-        return Err(ServiceFailure::ResponseTooLarge);
-    }
-    let field_names = fields
-        .iter()
-        .map(|fid| {
-            contract_entity
-                .record()
-                .field(*fid)
-                .map(|f| f.name().to_owned())
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .collect::<ServiceResult<Vec<_>>>()?;
-    let pk_names = primary_key_fields
-        .iter()
-        .map(|fid| {
-            contract_entity
-                .record()
-                .field(*fid)
-                .map(|f| f.name().to_owned())
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .collect::<ServiceResult<Vec<_>>>()?;
-
-    let mut candidate_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut row_fields = BTreeMap::new();
-        for (name, val) in pk_names.iter().zip(row.primary_key) {
-            row_fields.insert(name.clone(), val);
-        }
-        for (name, val) in field_names.iter().zip(row.cells) {
-            row_fields.insert(name.clone(), val);
-        }
-        let qrow = QueryRow::checked(step.entity().to_owned(), row_fields)
-            .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-        candidate_rows.push(qrow);
-    }
     let application_head = observation
         .published_frontier()
         .commit_token()
         .map_or(0, |t| t.commit_sequence().get());
-    Ok((
-        candidate_rows,
-        application_head,
-        format!("columnar.{projection_name}"),
-        application_head,
-        policy_candidates,
-    ))
+    columnar_projection_page(
+        service,
+        bundle,
+        program,
+        step,
+        parameters,
+        projection_name,
+        entity_id,
+        ColumnarPageSnapshot {
+            definition,
+            snapshot: observation.snapshot_arc(),
+            application_head,
+            pin: None,
+        },
+        row_policy,
+    )
 }
 
 async fn trusted_columnar_commit_lag_ms(

@@ -298,6 +298,80 @@ impl ColumnarSnapshot {
         let merged = self.merged_org_ref_bounded(org, maximum)?;
         Some(merged.into_keys().cloned().collect())
     }
+
+    /// The part of this snapshot that answers queries for one org, at the
+    /// same frontier.
+    ///
+    /// Every query scoped to `org` returns exactly what it returns from the
+    /// whole snapshot. The slice shares the org's immutable segments and owns a
+    /// copy of only that org's delta and of the masked keys those segments
+    /// hold, so a reader that keeps one org's view of a frontier does not keep
+    /// every other org's delta alive.
+    #[must_use]
+    pub fn org_slice(&self, org: &OrgKey) -> Self {
+        let segments = self
+            .segments
+            .iter()
+            .filter(|segment| &segment.org == org)
+            .cloned()
+            .collect::<Vec<_>>();
+        let segment_masked = self
+            .segment_masked
+            .iter()
+            .filter(|key| {
+                segments
+                    .iter()
+                    .any(|segment| segment.rows.contains_key(*key))
+            })
+            .cloned()
+            .collect();
+        let delta = self
+            .delta
+            .get(org)
+            .map(|delta| BTreeMap::from([(org.clone(), delta.clone())]))
+            .unwrap_or_default();
+        Self {
+            segments,
+            delta,
+            segment_masked,
+            visible_frontier: self.visible_frontier,
+        }
+    }
+
+    /// Conservative estimate of the heap bytes this snapshot owns outright:
+    /// its delta rows, its masked keys and its segment handles. Segment rows
+    /// are immutable and shared with every other snapshot that references the
+    /// segment, so they are not counted.
+    #[must_use]
+    pub fn owned_bytes_estimate(&self) -> usize {
+        const ROW_OVERHEAD: usize = 64;
+        const KEY_OVERHEAD: usize = 32;
+        const SEGMENT_HANDLE: usize = 16;
+        let mut total = self.segments.len().saturating_mul(SEGMENT_HANDLE);
+        for (org, delta) in &self.delta {
+            total = total
+                .saturating_add(org.as_bytes().len())
+                .saturating_add(KEY_OVERHEAD);
+            for (key, row) in delta {
+                total = total
+                    .saturating_add(key.as_bytes().len())
+                    .saturating_add(ROW_OVERHEAD);
+                for cell in &row.cells {
+                    total = total
+                        .saturating_add(
+                            riffdb_types::canonical_value_encoded_len(cell).unwrap_or(64),
+                        )
+                        .saturating_add(KEY_OVERHEAD);
+                }
+            }
+        }
+        for key in &self.segment_masked {
+            total = total
+                .saturating_add(key.as_bytes().len())
+                .saturating_add(KEY_OVERHEAD);
+        }
+        total
+    }
 }
 
 /// One row after merge (live only).

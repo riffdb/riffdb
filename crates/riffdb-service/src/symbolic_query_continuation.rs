@@ -416,12 +416,43 @@ pub(crate) struct FreshProjectedTableRows {
     pub(crate) application_head: u64,
     pub(crate) epoch_key: String,
     pub(crate) epoch: u64,
-    pub(crate) policy_candidates:
-        Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
+    /// The columnar snapshot a columnar source's page read.
+    pub(crate) columnar: Option<FreshColumnarPage>,
+}
+
+/// The columnar snapshot one page read, which a continuation pins.
+pub(crate) struct FreshColumnarPage {
+    pub(crate) definition: riffdb_columnar::RegisteredDefinition,
+    pub(crate) snapshot: Arc<riffdb_columnar::ColumnarSnapshot>,
+    pub(crate) org: riffdb_columnar::OrgKey,
+    /// Whether `snapshot` is already a cursor's pinned org slice.
+    pub(crate) pinned: bool,
+    /// Each candidate's position when the provider resumed the page itself.
+    pub(crate) positions: Option<Vec<riffdb_columnar::QueryRowPosition>>,
+    pub(crate) admitted: Option<crate::cursor::ProjectedAdmissionBitmapV1>,
+}
+
+/// Whether a projected-table query pages: a runtime `Limit` bounds one page,
+/// not the result (ADR-0339 decision 1; OQ-070), so the cursor continues until
+/// no ordered match remains. A literal `take` and an aggregate binding keep
+/// their declared single result.
+pub(crate) fn projected_table_paged(
+    program: &QueryAccessProgramV1,
+    step: &riffdb_query_ir::QueryAccessStep,
+) -> bool {
+    matches!(
+        step.row_limit(),
+        QueryRowLimit::Parameter { .. } | QueryRowLimit::BoundedParameter { .. }
+    ) && program.surface().aggregates().is_empty()
 }
 
 /// Builds a columnar query request pushing down all supported comparison
 /// predicates, non-null projected `ORDER BY` terms, and safe tight limits (`P-12`).
+///
+/// Also reports whether the provider answers the request exactly: every
+/// predicate pushed exactly and the whole order pushed, with no aggregate, so
+/// the provider's rows in its order are the executor's matches in the query's
+/// order.
 pub(crate) fn build_columnar_query_request(
     program: &QueryAccessProgramV1,
     step: &riffdb_query_ir::QueryAccessStep,
@@ -430,7 +461,7 @@ pub(crate) fn build_columnar_query_request(
     definition: &riffdb_columnar::RegisteredDefinition,
     access: &riffdb_query_ir::AuthorizationEntityAccess,
     partition_value: &CanonicalValue,
-) -> riffdb_columnar::ColumnarQueryRequest {
+) -> (riffdb_columnar::ColumnarQueryRequest, bool) {
     use riffdb_columnar::{ColumnPredicate, OrderSpec, SortDirection};
     use riffdb_query_ir::{AccessDirection, QueryAccessKind, QueryPredicateOperator};
     use std::collections::BTreeSet;
@@ -559,23 +590,19 @@ pub(crate) fn build_columnar_query_request(
     }
 
     let max_candidates = usize::try_from(MAX_QUERY_SCANNED_ROWS).unwrap_or(1_024);
-    // A tight engine limit is safe only for a single-page result. A runtime
-    // `Limit` pages the complete candidate set retained by its cursor, so it
-    // reads every candidate up to the scan ceiling and a larger set fails
-    // closed, exactly as an unpushed query does.
-    let single_page_ceiling = match step.row_limit() {
+    let provider_exact =
+        all_predicates_exact && all_order_pushed && program.surface().aggregates().is_empty();
+    // A literal `take` is the whole result, so an exact request needs that many
+    // rows plus a probe. A runtime `Limit` pages: an exact request then asks
+    // for one page after the cursor's position (`columnar_projection_page`),
+    // and any other request reads every candidate up to the scan ceiling.
+    let single_result_ceiling = match step.row_limit() {
         QueryRowLimit::Literal(value) => Some(usize::try_from(*value).unwrap_or(max_candidates)),
         QueryRowLimit::CandidateComplete { maximum } => Some(usize::from(*maximum)),
         QueryRowLimit::Parameter { .. } | QueryRowLimit::BoundedParameter { .. } => None,
     };
-    let request_limit = match single_page_ceiling {
-        Some(ceiling)
-            if all_predicates_exact
-                && all_order_pushed
-                && program.surface().aggregates().is_empty() =>
-        {
-            ceiling.min(max_candidates).saturating_add(1)
-        }
+    let request_limit = match single_result_ceiling {
+        Some(ceiling) if provider_exact => ceiling.min(max_candidates).saturating_add(1),
         _ => max_candidates.saturating_add(1),
     };
 
@@ -613,16 +640,19 @@ pub(crate) fn build_columnar_query_request(
         definition.projected_fields().to_vec()
     };
 
-    riffdb_columnar::ColumnarQueryRequest {
-        org_scope: partition_value.clone(),
-        select: selected_fields,
-        predicates: pushed_predicates,
-        order: pushed_order,
-        limit: Some(request_limit),
-        group_by: None,
-        aggregate: None,
-        budget: riffdb_columnar::QueryBudget::default(),
-    }
+    (
+        riffdb_columnar::ColumnarQueryRequest {
+            org_scope: partition_value.clone(),
+            select: selected_fields,
+            predicates: pushed_predicates,
+            order: pushed_order,
+            limit: Some(request_limit),
+            group_by: None,
+            aggregate: None,
+            budget: riffdb_columnar::QueryBudget::default(),
+        },
+        provider_exact,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -645,44 +675,55 @@ pub(crate) fn execute_projected_table_page<'a>(
         .map_err(|error| execution_failure(service, OPERATION, error))?;
     // The declared maximum is the page bound the cursor binds; it is not a
     // bound on the paged result.
-    let (limit_param_name, result_ceiling) = match step.row_limit() {
-        QueryRowLimit::Literal(value) => (None, u32::try_from(*value).unwrap_or(u32::MAX)),
-        QueryRowLimit::Parameter { name, .. } => (
-            Some(name.as_str()),
-            u32::try_from(step.maximum_rows().min(MAX_QUERY_SCANNED_ROWS)).unwrap_or(65_534),
-        ),
-        QueryRowLimit::BoundedParameter { name, maximum, .. } => (
-            Some(name.as_str()),
-            u32::try_from((*maximum).min(step.maximum_rows())).unwrap_or(65_534),
-        ),
-        QueryRowLimit::CandidateComplete { maximum } => (None, u32::from(*maximum)),
+    let result_ceiling = match step.row_limit() {
+        QueryRowLimit::Literal(value) => u32::try_from(*value).unwrap_or(u32::MAX),
+        QueryRowLimit::Parameter { .. } => {
+            u32::try_from(step.maximum_rows().min(MAX_QUERY_SCANNED_ROWS)).unwrap_or(65_534)
+        }
+        QueryRowLimit::BoundedParameter { maximum, .. } => {
+            u32::try_from((*maximum).min(step.maximum_rows())).unwrap_or(65_534)
+        }
+        QueryRowLimit::CandidateComplete { maximum } => u32::from(*maximum),
     };
+    // An event-projection cursor keeps its first page's candidate rows; every
+    // columnar page reads its candidates afresh, from the pinned snapshot on a
+    // continuation.
     enum ProjectedRowsSource {
         Retained(Arc<crate::cursor::RetainedProjectedTableSnapshotV1>),
-        Fresh(FreshProjectedTableRows),
+        Fresh(Box<FreshProjectedTableRows>),
     }
     let rows_source =
-        if let Some(retained) = prior.and_then(TokenizedTextCursorState::projected_snapshot) {
-            ProjectedRowsSource::Retained(Arc::clone(retained))
-        } else {
-            ProjectedRowsSource::Fresh(fresh.ok_or_else(|| {
+        match prior.and_then(TokenizedTextCursorState::projected_snapshot) {
+            Some(retained) if retained.columnar.is_none() => {
+                ProjectedRowsSource::Retained(Arc::clone(retained))
+            }
+            _ => ProjectedRowsSource::Fresh(Box::new(fresh.ok_or_else(|| {
                 service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
-            })?)
+            })?)),
         };
-    let (candidate_rows_ref, application_head, epoch_key_ref, epoch) = match &rows_source {
+    let (candidate_rows_ref, application_head, epoch_key_ref, epoch, positions) = match &rows_source
+    {
         ProjectedRowsSource::Retained(retained) => (
             retained.candidate_rows.as_slice(),
             retained.application_head,
             retained.epoch_key.as_str(),
             retained.epoch,
+            None,
         ),
         ProjectedRowsSource::Fresh(fresh) => (
             fresh.candidate_rows.as_slice(),
             fresh.application_head,
             fresh.epoch_key.as_str(),
             fresh.epoch,
+            fresh
+                .columnar
+                .as_ref()
+                .and_then(|page| page.positions.as_deref()),
         ),
     };
+    if positions.is_some_and(|positions| positions.len() != candidate_rows_ref.len()) {
+        return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+    }
     let prior_offset = prior.map_or(0, TokenizedTextCursorState::next_offset);
     let digest = *plan_hash.as_bytes();
     let commit_epoch = CommitSequence::new(epoch.max(1))
@@ -698,11 +739,14 @@ pub(crate) fn execute_projected_table_page<'a>(
         ));
     }
 
-    // A runtime `Limit` bounds one page, not the result (ADR-0339 decision 1;
-    // OQ-070): the cursor continues over the complete retained candidate set
-    // until no ordered match remains. A literal `take` and an aggregate binding
-    // keep their declared single-page result.
-    let paged = limit_param_name.is_some() && program.surface().aggregates().is_empty();
+    let paged = projected_table_paged(program, step);
+    // The provider resumed a keyset page after the cursor's position itself;
+    // otherwise the executor skips the rows earlier pages returned.
+    let executor_offset = if paged && positions.is_none() {
+        u64::from(prior_offset)
+    } else {
+        0
+    };
     let page = riffdb_query_executor::execute_projected_table_page_rows(
         program,
         parameters,
@@ -710,7 +754,7 @@ pub(crate) fn execute_projected_table_page<'a>(
         application_head,
         epoch_key_ref.to_owned(),
         epoch,
-        if paged { u64::from(prior_offset) } else { 0 },
+        executor_offset,
     )
     .map_err(|error| execution_failure(service, OPERATION, error))?;
     let snapshot = page.snapshot;
@@ -736,23 +780,60 @@ pub(crate) fn execute_projected_table_page<'a>(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let cursor_guard = if has_more {
         let retained_snapshot = match rows_source {
-            ProjectedRowsSource::Retained(retained) => Some(retained),
+            ProjectedRowsSource::Retained(retained) => retained,
             ProjectedRowsSource::Fresh(fresh) => {
-                Some(Arc::new(crate::cursor::RetainedProjectedTableSnapshotV1 {
-                    candidate_rows: fresh.candidate_rows,
+                let fresh = *fresh;
+                let columnar = match fresh.columnar {
+                    Some(page) => {
+                        // The provider's page is the executor's page, so the
+                        // last row returned is the provider row at its index.
+                        let after = match &page.positions {
+                            Some(positions) => Some(
+                                usize::try_from(returned)
+                                    .ok()
+                                    .and_then(|returned| returned.checked_sub(1))
+                                    .and_then(|last| positions.get(last))
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        service.internal_failure(
+                                            OPERATION,
+                                            InternalDefect::LowerIntegrity,
+                                        )
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        let snapshot = if page.pinned {
+                            page.snapshot
+                        } else {
+                            Arc::new(page.snapshot.org_slice(&page.org))
+                        };
+                        Some(crate::cursor::RetainedColumnarPinV1 {
+                            definition: page.definition,
+                            snapshot,
+                            after,
+                            admitted: page.admitted,
+                        })
+                    }
+                    None => None,
+                };
+                Arc::new(crate::cursor::RetainedProjectedTableSnapshotV1 {
+                    candidate_rows: if columnar.is_some() {
+                        Vec::new()
+                    } else {
+                        fresh.candidate_rows
+                    },
                     application_head: fresh.application_head,
                     epoch_key: fresh.epoch_key,
                     epoch: fresh.epoch,
-                    policy_candidates: fresh.policy_candidates,
-                }))
+                    columnar,
+                })
             }
         };
-        let snapshot_exceeds_budget = retained_snapshot.as_ref().is_some_and(|snapshot| {
-            let bytes = snapshot.estimated_bytes();
-            bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
-                || bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES
-        });
-        if snapshot_exceeds_budget {
+        let bytes = retained_snapshot.estimated_bytes();
+        if bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
+            || bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES
+        {
             return Err(PublicError::command_execution_failed(
                 riffdb_types::ExecutionFailureCode::ResourceLimit,
             )
@@ -770,7 +851,7 @@ pub(crate) fn execute_projected_table_page<'a>(
                 digest,
                 result_ceiling,
             )
-            .with_projected_snapshot(retained_snapshot),
+            .with_projected_snapshot(Some(retained_snapshot)),
         ) {
             Ok(guard) => {
                 if guard.capacity_evicted() {
@@ -1508,7 +1589,7 @@ query ListCategoryDocs(
                             application_head: live_epoch,
                             epoch_key: "CategoryDocs".to_owned(),
                             epoch: live_epoch,
-                            policy_candidates: None,
+                            columnar: None,
                         }),
                         lookup.clone(),
                         None,
@@ -1535,7 +1616,7 @@ query ListCategoryDocs(
                         application_head: live_epoch,
                         epoch_key: "CategoryDocs".to_owned(),
                         epoch: live_epoch,
-                        policy_candidates: None,
+                        columnar: None,
                     })
                 },
                 lookup,

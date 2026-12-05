@@ -923,6 +923,32 @@ impl ServiceHarness {
         self.context_as(request_seed, deadline, self.policy.principal())
     }
 
+    /// A request context whose request id is unique per `number`, for tests
+    /// that issue more requests than the one-byte seeds can name.
+    pub(crate) fn numbered_context(
+        &self,
+        number: u16,
+    ) -> (RequestContext, RequestCancellationHandle) {
+        let [high, low] = number.to_be_bytes();
+        let mut bytes = [0x5d_u8; 16];
+        bytes[0] = high;
+        bytes[1] = low;
+        bytes[6] = 0x70 | (low & 0x0f);
+        bytes[8] = 0x80 | (low & 0x3f);
+        let (control, cancellation) = RequestControl::new(Instant::now() + Duration::from_secs(30));
+        (
+            RequestContext::new(
+                RequestId::from_bytes(bytes).expect("request UUIDv7"),
+                self.policy.principal(),
+                ServiceIngressKindV1::Grpc,
+                UntrustedInvocationClaims::new(None, None, None, None, None),
+                control,
+                None,
+            ),
+            cancellation,
+        )
+    }
+
     /// A request context for `principal`, such as one from
     /// [`HarnessPolicy::install_second_principal`].
     pub(crate) fn context_as(
@@ -2963,18 +2989,33 @@ struct SequentialProvenanceIds(AtomicU64);
 #[derive(Default)]
 struct SequentialServiceUuids(AtomicU64);
 
+/// The `counter`th sequential UUIDv7: the first 256 are the one-byte seed
+/// UUIDs offset by `offset`; later ones also carry the counter's high bytes,
+/// so a long-running harness never repeats an identity.
+fn sequential_uuid(counter: u64, offset: u8) -> [u8; 16] {
+    let mut bytes = uuid_bytes((counter as u8).wrapping_add(offset));
+    if counter >= 256 {
+        bytes[10..16].copy_from_slice(&(counter >> 8).to_be_bytes()[2..8]);
+    }
+    bytes
+}
+
 impl ServiceUuidV7Source for SequentialServiceUuids {
     fn next_uuid_v7(&self) -> Result<[u8; 16], ServiceUuidV7SourceError> {
-        let seed = self.0.fetch_add(1, Ordering::Relaxed) as u8;
-        Ok(uuid_bytes(seed.wrapping_add(0x50)))
+        Ok(sequential_uuid(
+            self.0.fetch_add(1, Ordering::Relaxed),
+            0x50,
+        ))
     }
 }
 
 impl ProvenanceIdSource for SequentialProvenanceIds {
     fn next_provenance_id(&self) -> Result<ProvenanceId, ProvenanceIdSourceError> {
-        let seed = self.0.fetch_add(1, Ordering::Relaxed) as u8;
-        ProvenanceId::from_bytes(uuid_bytes(seed.wrapping_add(0x70)))
-            .map_err(|_| ProvenanceIdSourceError)
+        ProvenanceId::from_bytes(sequential_uuid(
+            self.0.fetch_add(1, Ordering::Relaxed),
+            0x70,
+        ))
+        .map_err(|_| ProvenanceIdSourceError)
     }
 }
 
@@ -3602,6 +3643,8 @@ struct PendingReadState {
 pub(crate) enum ProjectionObservation {
     Pending(ProjectionPageFence),
     ReadyEmpty(ProjectionPageFence),
+    /// One complete ready page of rows, in group-key order.
+    ReadyRows(ProjectionPageFence, Vec<riffdb_service::ProjectionRow>),
     /// The provider's own deadline answer: still behind at this fence.
     TimedOut(ProjectionPageFence),
     Stalled,
@@ -4769,6 +4812,19 @@ impl PortCapacityPermit<ProjectionPortRequest, ProjectionPortResult, ProjectionP
                         None,
                     )
                     .expect("empty ready projection observation"),
+                ))
+            }
+            ProjectionObservation::ReadyRows(fence, rows) => {
+                assert_eq!(fence.identity(), request.identity());
+                Some(ProjectionPortResult::Ready(
+                    ProjectionPortReady::from_provider(
+                        &request,
+                        fence.generation(),
+                        fence.frontier(),
+                        rows,
+                        None,
+                    )
+                    .expect("ready projection rows observation"),
                 ))
             }
             ProjectionObservation::TimedOut(fence) => {
@@ -6664,6 +6720,16 @@ impl HarnessColumnar {
             AuthoritativeScanReader::scan_commits(&self.shared, CommitScanRequest::initial(limit))
                 .map_err(|_| ColumnarPortError::Unavailable)?;
         Ok(page.inclusive_upper())
+    }
+
+    /// Checkpoints the board engine: its published rows move from the
+    /// in-memory delta into immutable segments, as aged production rows do.
+    pub(crate) fn checkpoint(&self) {
+        self.engine
+            .lock()
+            .expect("board engine mutex")
+            .checkpoint()
+            .expect("checkpoint the board engine");
     }
 
     /// Pauses/resumes the real apply thread (freshness matrix control).

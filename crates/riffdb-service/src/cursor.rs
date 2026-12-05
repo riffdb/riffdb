@@ -1787,8 +1787,89 @@ pub(crate) struct RetainedProjectedTableSnapshotV1 {
     pub(crate) application_head: u64,
     pub(crate) epoch_key: String,
     pub(crate) epoch: u64,
-    pub(crate) policy_candidates:
-        Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
+    /// A columnar source keeps its pinned snapshot instead of candidate rows.
+    pub(crate) columnar: Option<RetainedColumnarPinV1>,
+}
+
+/// One org's view of the columnar snapshot a cursor's first page read, and the
+/// cursor's position in it.
+///
+/// Each continuation page reads this exact snapshot again, so pages never
+/// cross frontiers, and the cursor keeps a position rather than the matching
+/// rows. The slice shares the org's immutable segments and owns only its delta.
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedColumnarPinV1 {
+    pub(crate) definition: riffdb_columnar::RegisteredDefinition,
+    pub(crate) snapshot: Arc<riffdb_columnar::ColumnarSnapshot>,
+    /// Last returned row's position when the provider resumes the page itself;
+    /// absent when the executor orders and filters, and pages by offset.
+    pub(crate) after: Option<riffdb_columnar::QueryRowPosition>,
+    /// Row-policy admission over the slice's candidate keys, in key order, as
+    /// the first page decided it. Every page must decide the same.
+    pub(crate) admitted: Option<ProjectedAdmissionBitmapV1>,
+}
+
+impl PartialEq for RetainedColumnarPinV1 {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot)
+            && self.definition == other.definition
+            && self.after == other.after
+            && self.admitted == other.admitted
+    }
+}
+impl Eq for RetainedColumnarPinV1 {}
+
+impl RetainedColumnarPinV1 {
+    /// Definition overhead charged per pin.
+    const DEFINITION_BYTES: usize = 4_096;
+
+    fn estimated_bytes(&self) -> usize {
+        self.snapshot
+            .owned_bytes_estimate()
+            .saturating_add(Self::DEFINITION_BYTES)
+            .saturating_add(
+                self.after
+                    .as_ref()
+                    .map_or(0, riffdb_columnar::QueryRowPosition::estimated_bytes),
+            )
+            .saturating_add(
+                self.admitted
+                    .as_ref()
+                    .map_or(0, ProjectedAdmissionBitmapV1::estimated_bytes),
+            )
+    }
+}
+
+/// Which of an ordered candidate key list one row policy admits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProjectedAdmissionBitmapV1 {
+    entity: riffdb_types::EntityTypeId,
+    candidates: usize,
+    words: Vec<u64>,
+}
+
+impl ProjectedAdmissionBitmapV1 {
+    pub(crate) fn new(
+        entity: riffdb_types::EntityTypeId,
+        admitted: impl ExactSizeIterator<Item = bool>,
+    ) -> Self {
+        let candidates = admitted.len();
+        let mut words = vec![0_u64; candidates.div_ceil(64)];
+        for (index, admits) in admitted.enumerate() {
+            if admits {
+                words[index / 64] |= 1 << (index % 64);
+            }
+        }
+        Self {
+            entity,
+            candidates,
+            words,
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.words.len().saturating_mul(8).saturating_add(32)
+    }
 }
 
 impl RetainedProjectedTableSnapshotV1 {
@@ -1797,6 +1878,9 @@ impl RetainedProjectedTableSnapshotV1 {
     #[must_use]
     pub(crate) fn estimated_bytes(&self) -> usize {
         let mut total = self.epoch_key.len().saturating_add(128);
+        if let Some(pin) = &self.columnar {
+            total = total.saturating_add(pin.estimated_bytes());
+        }
         for row in &self.candidate_rows {
             total = total.saturating_add(64);
             for (name, value) in row.fields() {
@@ -1805,13 +1889,6 @@ impl RetainedProjectedTableSnapshotV1 {
                     .saturating_add(name.len())
                     .saturating_add(val_bytes)
                     .saturating_add(32);
-            }
-        }
-        if let Some((_, keys)) = &self.policy_candidates {
-            for key in keys {
-                total = total
-                    .saturating_add(key.as_bytes().len())
-                    .saturating_add(24);
             }
         }
         total

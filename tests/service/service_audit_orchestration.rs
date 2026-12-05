@@ -2074,6 +2074,166 @@ fn daily_allocations_harness(
     (harness, request)
 }
 
+/// A named query over the budget contract's event projection whose `Limit`
+/// bounds one page.
+const DAILY_ALLOCATION_PAGES_QUERY: &str = r#"
+query DailyAllocationPages(
+    $organization_id: Budget.organization_id,
+    $fiscal_year: Budget.fiscal_year,
+    $limit: Limit<2> = 1
+) {
+    source projected BudgetUtilizationDaily
+    freshness available
+
+    many days from BudgetUtilizationDaily
+        where organization_id == $organization_id
+          && fiscal_year == $fiscal_year
+        order by organization_id asc
+        take $limit
+
+    return Found { days: days { organization_id fiscal_year tx_date } }
+    outcomes Found
+}
+"#;
+
+/// A projected-table cursor over an event projection pages past the declared
+/// `Limit` maximum, at the default page size and at the maximum, from the one
+/// projection page its first request observed: every day once, in group-key
+/// order, with no further projection read.
+// req: QRY-002, OQ-070
+#[test]
+fn event_projection_pages_continue_past_the_declared_page_maximum() {
+    use std::sync::Arc;
+
+    use riffdb_query_module::{
+        NamedQuerySource, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
+    };
+    use riffdb_service::{
+        NamedSymbolicQueryRequest, NoopServiceTelemetry, ProjectionRow, QueryModuleReadPort,
+        ServiceTelemetry, SubmittedValue, SymbolicContractSelector, SymbolicQueryApplication,
+        SymbolicQueryParameters, SymbolicResultField,
+    };
+    use riffdb_types::{
+        CanonicalRecord, CanonicalValue, CapabilityPermissionV1, Date, QueryOperationName,
+    };
+    use support::{EmptyQueryExecutor, FixedQueryModulePort};
+
+    const ORGANIZATION: [u8; 16] = [0x31; 16];
+    for page_size in [None, Some(2_u64)] {
+        run_async(async move {
+            let seed = ServiceHarness::operations();
+            let validated = seed.active_validated_bundle();
+            let candidate = QueryModuleCandidate::new(
+                QueryModuleName::new("budget_projection_pages").expect("module name"),
+                QueryModuleVersion::new(1).expect("module version"),
+                vec![
+                    NamedQuerySource::new("DailyAllocationPages", DAILY_ALLOCATION_PAGES_QUERY)
+                        .expect("query source"),
+                ],
+            )
+            .expect("module candidate");
+            let module = riffdb_catalog::ValidatedQueryModule::compile(candidate, &validated)
+                .expect("event projection page module compiles");
+            let module_hash = module.identity();
+            let permission = CapabilityPermissionV1::ExecuteNamedQuery(
+                validated.lineage().clone(),
+                module_hash,
+                QueryOperationName::new("DailyAllocationPages").expect("query name"),
+            );
+            let mut harness = ServiceHarness::operations_with_read_stage_telemetry(
+                Arc::new(NoopServiceTelemetry) as Arc<dyn ServiceTelemetry>,
+                Arc::new(EmptyQueryExecutor),
+                Arc::new(FixedQueryModulePort::new(module)) as Arc<dyn QueryModuleReadPort>,
+                vec![permission],
+            );
+            let day = |days: i32| CanonicalValue::Date(Date::from_days_since_unix_epoch(days));
+            let rows = (1..=3)
+                .map(|days| {
+                    ProjectionRow::new(
+                        vec![
+                            CanonicalValue::Uuid(ORGANIZATION),
+                            CanonicalValue::I64(2026),
+                            day(20_000 + days),
+                        ],
+                        CanonicalRecord::new(Vec::new()).expect("empty measures"),
+                    )
+                    .expect("projection row")
+                })
+                .collect::<Vec<_>>();
+            let generation = ProjectionGeneration::first();
+            harness.set_projection_observations(vec![ProjectionObservation::ReadyRows(
+                harness.projection_fence(generation, FrontierPosition::AppliedThrough(sequence(4))),
+                rows,
+            )]);
+            let mut parameters = std::collections::BTreeMap::from([
+                (
+                    "organization_id".to_owned(),
+                    SubmittedValue::Uuid(ORGANIZATION),
+                ),
+                ("fiscal_year".to_owned(), SubmittedValue::I64(2026)),
+            ]);
+            if let Some(page_size) = page_size {
+                parameters.insert("limit".to_owned(), SubmittedValue::U64(page_size));
+            }
+            let request = || {
+                NamedSymbolicQueryRequest::new(
+                    SymbolicContractSelector::active(),
+                    "DailyAllocationPages".to_owned(),
+                    Some(module_hash),
+                    SymbolicQueryParameters::new(parameters.clone()).expect("parameters"),
+                )
+                .expect("named request")
+            };
+
+            let mut cursor = None;
+            let mut pages = Vec::new();
+            loop {
+                let named = match cursor.take() {
+                    Some(cursor) => request().with_cursor(cursor),
+                    None => request(),
+                };
+                let (context, _cancellation) =
+                    harness.context(0x3a + u8::try_from(pages.len()).expect("few pages"));
+                let page = harness
+                    .service
+                    .execute_named_symbolic_query(context, named)
+                    .await
+                    .unwrap_or_else(|failure| {
+                        panic!(
+                            "page {} is served: {:?}",
+                            pages.len() + 1,
+                            application_code(&failure)
+                        )
+                    });
+                let Some(SymbolicResultField::Many(days)) = page.fields().get("days") else {
+                    panic!("the query returns many days");
+                };
+                pages.push(
+                    days.iter()
+                        .map(|row| row.fields()["tx_date"].clone())
+                        .collect::<Vec<_>>(),
+                );
+                match page.next_cursor() {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+                assert!(pages.len() < 4, "three days end within three pages");
+            }
+            let expected = match page_size {
+                None => vec![vec![day(20_001)], vec![day(20_002)], vec![day(20_003)]],
+                Some(_) => vec![vec![day(20_001), day(20_002)], vec![day(20_003)]],
+            };
+            assert_eq!(pages, expected, "page size {page_size:?}");
+            assert_eq!(
+                harness.ports.projection_submissions(),
+                1,
+                "continuations page the first request's projection observation"
+            );
+            harness.stop_coordinator();
+        });
+    }
+}
+
 fn application_code(failure: &ServiceFailure) -> Option<riffdb_errors::ApplicationErrorCode> {
     failure
         .public_error()

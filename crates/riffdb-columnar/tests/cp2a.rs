@@ -15,7 +15,7 @@ use riffdb_columnar::{
     AggregateOp, ColumnPredicate, ColumnarEngine, ColumnarError, ColumnarQueryRequest,
     DegradedReason, OpenOptions, OrderSpec, OrgKey, QueryBudget, QueryError, QueryResult,
     RebuildingReason, SortDirection, StorageFailure, encode_org_scope_key, query_snapshot,
-    query_snapshot_with_policy_admission,
+    query_snapshot_page, query_snapshot_with_policy_admission,
 };
 
 use common::*;
@@ -749,4 +749,156 @@ contract ColumnarAnalytics version 1 {
         AggregateValue::Scalar(Some(CanonicalValue::I64(990)))
     );
     assert_eq!(groups[1].1[6], AggregateValue::Count(50)); // 50 ERROR rows in day 1
+}
+
+/// Keyset pages: resuming strictly after the previous page's last position
+/// returns the full ordered result exactly once, across ties, mixed
+/// directions, primary-key order, rows in both segments and the delta, and an
+/// org slice of the snapshot; a position from another order is refused.
+// req: QRY-002, OQ-070
+#[test]
+fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
+    let bundle = compile_bundle();
+    let definition = register_ticket_board(&bundle);
+    let mut engine = open_engine(definition, "cp2a-keyset-pages");
+    let mut source = HistorySource::default();
+    let mut oracle = Oracle::default();
+    let org = uuid(0xc3);
+    let other_org = uuid(0xc4);
+    let mut sequence = 0_u64;
+    let mut push = |source: &mut HistorySource, oracle: &mut Oracle, org, ticket: u64| {
+        sequence += 1;
+        let status = ticket % 3;
+        let priority = i64::try_from(ticket % 4).expect("small priority");
+        push_ticket_create(
+            source,
+            oracle,
+            &bundle,
+            sequence,
+            org,
+            ticket,
+            status,
+            &format!("t{ticket:02}"),
+            priority,
+        );
+    };
+    for ticket in 1..=12 {
+        push(&mut source, &mut oracle, org, ticket);
+        push(&mut source, &mut oracle, other_org, ticket + 100);
+    }
+    engine.apply_available(&source).expect("apply segment rows");
+    engine
+        .checkpoint()
+        .expect("checkpoint the first rows into segments");
+    for ticket in 13..=20 {
+        push(&mut source, &mut oracle, org, ticket);
+    }
+    engine.apply_available(&source).expect("apply delta rows");
+
+    let snapshot = engine.published_snapshot();
+    let slice = snapshot.org_slice(&encode_org_scope_key(&CanonicalValue::Uuid(org)).expect("org"));
+    assert!(
+        slice.owned_bytes_estimate() < snapshot.owned_bytes_estimate(),
+        "the slice owns no other org's delta"
+    );
+    let status = field_id(&bundle, "Ticket", "status");
+    let priority = field_id(&bundle, "Ticket", "priority");
+    let ticket_id = field_id(&bundle, "Ticket", "ticket_id");
+    let orders = [
+        Vec::new(),
+        vec![OrderSpec {
+            field: status,
+            direction: SortDirection::Asc,
+        }],
+        vec![
+            OrderSpec {
+                field: priority,
+                direction: SortDirection::Desc,
+            },
+            OrderSpec {
+                field: status,
+                direction: SortDirection::Asc,
+            },
+        ],
+        vec![OrderSpec {
+            field: ticket_id,
+            direction: SortDirection::Desc,
+        }],
+    ];
+    for order in orders {
+        let request = |limit| ColumnarQueryRequest {
+            org_scope: CanonicalValue::Uuid(org),
+            select: Vec::new(),
+            predicates: vec![ColumnPredicate::Range {
+                field: priority,
+                low: Some(CanonicalValue::I64(1)),
+                high: None,
+            }],
+            order: order.clone(),
+            limit,
+            group_by: None,
+            aggregate: None,
+            budget: QueryBudget::default(),
+        };
+        let QueryResult::Rows(full) =
+            query_snapshot(engine.definition(), &snapshot, &request(None)).expect("full result")
+        else {
+            panic!("row query returns rows");
+        };
+        assert_eq!(full.rows.len(), 15, "priorities 1..=3 of twenty tickets");
+        for view in [&snapshot, &slice] {
+            let mut paged = Vec::new();
+            let mut after = None;
+            loop {
+                let page = query_snapshot_page(
+                    engine.definition(),
+                    view,
+                    &request(Some(4)),
+                    None,
+                    after.as_ref(),
+                )
+                .expect("page");
+                assert!(page.rows.rows.len() <= 4);
+                assert_eq!(page.positions.len(), page.rows.rows.len());
+                let Some(last) = page.positions.last() else {
+                    break;
+                };
+                after = Some(last.clone());
+                paged.extend(page.rows.rows);
+            }
+            assert_eq!(paged, full.rows, "order {order:?}");
+        }
+    }
+
+    let by_status = ColumnarQueryRequest {
+        org_scope: CanonicalValue::Uuid(org),
+        select: Vec::new(),
+        predicates: Vec::new(),
+        order: vec![OrderSpec {
+            field: status,
+            direction: SortDirection::Asc,
+        }],
+        limit: Some(1),
+        group_by: None,
+        aggregate: None,
+        budget: QueryBudget::default(),
+    };
+    let position = query_snapshot_page(engine.definition(), &snapshot, &by_status, None, None)
+        .expect("one row")
+        .positions
+        .remove(0);
+    let unordered = ColumnarQueryRequest {
+        order: Vec::new(),
+        ..by_status
+    };
+    assert_eq!(
+        query_snapshot_page(
+            engine.definition(),
+            &snapshot,
+            &unordered,
+            None,
+            Some(&position)
+        ),
+        Err(QueryError::PagePositionMismatch)
+    );
 }
