@@ -142,12 +142,12 @@ fn reference_arity_mismatch_is_a_diagnostic_not_a_panic() {
     );
 }
 
-/// The contract parser accepts an invariant of 32 conjoined comparisons, but
-/// checked IR construction counts the leaf as one more level and rejects the
-/// expression. The compiler discarded that bound error and reported
-/// `RDB-C023` as an internal invariant ("contact operator", with help about
-/// bounded collection deletes) instead of the source-level expression bound
-/// the author can act on.
+/// The contract parser accepted an invariant of 32 conjoined comparisons, 33
+/// levels, which checked IR construction then rejected; the compiler
+/// discarded that bound error and reported `RDB-C023` as an internal
+/// invariant instead of a source-level bound the author can act on. The
+/// parser now counts depth as IR does, so the expression is refused at the
+/// parser with `RDB-S006`, spanning the expression that crossed the bound.
 // req: CMP-010
 #[test]
 fn expression_at_the_parser_nesting_limit_is_not_an_internal_invariant() {
@@ -158,46 +158,36 @@ fn expression_at_the_parser_nesting_limit_is_not_an_internal_invariant() {
     let source = format!(
         "contract P version 1 {{\n  entity E {{\n    key (organization_id: uuid, id: uuid)\n    field amount: i64\n    invariant positive: {predicate}\n  }}\n  aggregate Es {{ root E partition_by organization_id conflict_key (organization_id, id) }}\n}}\n"
     );
-    let error = match compile_contract_source(&source) {
-        // Accepting the expression is a valid repair.
-        Ok(_) => return,
-        // So is refusing it at the parser's own nesting bound.
-        Err(riffdb_contract_compiler::CompilationError::Syntax(diagnostics)) => {
-            let codes: Vec<_> = diagnostics
-                .as_slice()
-                .iter()
-                .map(|diagnostic| diagnostic.code().as_str())
-                .collect();
-            assert_eq!(codes, vec!["RDB-S006"]);
-            return;
-        }
-        Err(error) => error,
-    };
-    let diagnostics = error.semantic().expect("semantic diagnostics");
     let predicate_start = source.find(predicate.as_str()).expect("predicate") as u32;
-    let observed: Vec<_> = diagnostics
-        .as_slice()
-        .iter()
-        .map(|diagnostic| {
-            (
-                diagnostic.code(),
-                diagnostic.primary_span().start(),
-                diagnostic.primary_span().end(),
-                diagnostic
-                    .bound()
-                    .map(|bound| (bound.actual(), bound.maximum())),
-            )
-        })
-        .collect();
     assert_eq!(
-        observed,
+        syntax_refusals(compile_contract_source(&source)),
         vec![(
-            CompilerDiagnosticCode::BoundExceeded,
+            "RDB-S006",
             predicate_start,
-            predicate_start + predicate.len() as u32,
-            Some((33, 32)),
+            predicate_start + predicate.len() as u32
         )]
     );
+}
+
+/// Codes and byte spans of a compilation the parser refused; anything else
+/// fails the test.
+fn syntax_refusals<T: std::fmt::Debug>(
+    result: Result<T, riffdb_contract_compiler::CompilationError>,
+) -> Vec<(&'static str, u32, u32)> {
+    match result {
+        Err(riffdb_contract_compiler::CompilationError::Syntax(diagnostics)) => diagnostics
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code().as_str(),
+                    diagnostic.span().start(),
+                    diagnostic.span().end(),
+                )
+            })
+            .collect(),
+        other => panic!("refused at the parser: {other:?}"),
+    }
 }
 
 /// The parser's expression bound is the real one: an invariant of 31 conjoined
@@ -238,24 +228,23 @@ fn folded_i64_minimum_counts_one_level_like_its_ir_constant() {
     };
     compile_contract_source(&invariant(31))
         .unwrap_or_else(|error| panic!("32 IR levels compile: {error:?}"));
-    match compile_contract_source(&invariant(32)) {
-        Err(riffdb_contract_compiler::CompilationError::Syntax(diagnostics)) => {
-            let codes: Vec<_> = diagnostics
-                .as_slice()
-                .iter()
-                .map(|diagnostic| diagnostic.code().as_str())
-                .collect();
-            assert_eq!(codes, vec!["RDB-S006"]);
-        }
-        other => panic!("33 levels are refused at the parser: {other:?}"),
-    }
+    let predicate_span = |source: &str| {
+        let start = source.find("amount >= -").expect("predicate");
+        let end = source.find("\n  }\n  aggregate").expect("predicate end");
+        ("RDB-S006", start as u32, end as u32)
+    };
+    let refused = invariant(32);
+    assert_eq!(
+        syntax_refusals(compile_contract_source(&refused)),
+        vec![predicate_span(&refused)]
+    );
     // A negation over a parenthesized magnitude is not folded, so it stays
     // two levels in IR and in the parser.
     let parenthesized = invariant(31).replace("-9223372036854775808", "-(9223372036854775808)");
-    assert!(matches!(
-        compile_contract_source(&parenthesized),
-        Err(riffdb_contract_compiler::CompilationError::Syntax(_))
-    ));
+    assert_eq!(
+        syntax_refusals(compile_contract_source(&parenthesized)),
+        vec![predicate_span(&parenthesized)]
+    );
     // Where a decimal is expected (assigning a decimal field) lowering does
     // not fold, so the same spelling is a negation over a decimal constant,
     // two IR levels (Amendment 1). A 32-term sum whose deepest term is that
@@ -279,6 +268,48 @@ fn folded_i64_minimum_counts_one_level_like_its_ir_constant() {
     compile_contract_source(&source)
         .unwrap_or_else(|error| panic!("32 IR levels compile: {error:?}"));
     let (source, value) = decimal(32);
+    let error = compile_contract_source(&source).expect_err("33 IR levels are refused");
+    let diagnostics = error.semantic().expect("an IR bound, not a syntax error");
+    let value_start = source.find(value.as_str()).expect("value") as u32;
+    let observed: Vec<_> = diagnostics
+        .as_slice()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code(),
+                diagnostic.primary_span().start(),
+                diagnostic.primary_span().end(),
+                diagnostic
+                    .bound()
+                    .map(|bound| (bound.resource().as_str(), bound.actual(), bound.maximum())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![(
+            CompilerDiagnosticCode::BoundExceeded,
+            value_start,
+            value_start + value.len() as u32,
+            Some(("expression_nesting", 33, 32)),
+        )]
+    );
+    // A money context is the same: lowering keeps the negation over a money
+    // constant, two IR levels, refused at the value at exactly the bound.
+    let money = |terms: usize| {
+        let mut value = String::from("-9223372036854775808");
+        for _ in 1..terms {
+            value.push_str(" + 0.00");
+        }
+        let source = format!(
+            "contract P version 1 {{\n  entity E {{\n    key (organization_id: uuid, id: uuid)\n    field total: money<USD>\n  }}\n  aggregate Es {{ root E partition_by organization_id conflict_key (organization_id, id) }}\n  command SetTotal {{\n    input idempotency_key: string<128>\n    input organization_id: uuid\n    input id: uuid\n    idempotency_key idempotency_key\n    create E(organization_id, id) as row else Exists {{}}\n    set row.total = {value}\n    return Done {{}}\n  }}\n}}\n"
+        );
+        (source, value)
+    };
+    let (source, _) = money(31);
+    compile_contract_source(&source)
+        .unwrap_or_else(|error| panic!("32 IR levels compile: {error:?}"));
+    let (source, value) = money(32);
     let error = compile_contract_source(&source).expect_err("33 IR levels are refused");
     let diagnostics = error.semantic().expect("an IR bound, not a syntax error");
     let value_start = source.find(value.as_str()).expect("value") as u32;
@@ -649,6 +680,10 @@ fn long_migration_require_chain_is_refused_not_a_stack_overflow() {
 fn migration_require_at_the_nesting_bound_parses() {
     let (output, _) = check_migration_require(31, "old.title == \"a\"", " && ");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstderr={stderr}",
+        output.status
+    );
     assert!(!stderr.contains("RDB-S006"), "stderr={stderr}");
-    assert!(!stderr.contains("\"stage\":\"syntax\""), "stderr={stderr}");
 }

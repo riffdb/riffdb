@@ -874,6 +874,25 @@ fn contract_explain_locates_a_diagnostic_at_its_path_line_and_column() {
         );
     }
 
+    // An absolute path under the working directory is shown relative to it,
+    // never as the absolute path.
+    let canonical_root = root.path().canonicalize().unwrap();
+    let inside = canonical_root.join("riffdb/probe.riff");
+    let human = run(
+        &canonical_root,
+        &["contract", "explain", inside.to_str().unwrap()],
+    );
+    assert_eq!(human.status.code(), Some(2));
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        stderr.contains("  --> riffdb/probe.riff:4:37\n"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(canonical_root.to_str().unwrap()),
+        "{stderr}"
+    );
+
     // An absolute path outside the working directory shows only its file name.
     let elsewhere = tempfile::TempDir::new().unwrap();
     let outside = elsewhere.path().join("outside.riff");

@@ -1139,9 +1139,14 @@ fn enforces_expression_and_collection_bounds() {
         "!".repeat(32)
     );
     let diagnostics = parse_contract(&above_depth).expect_err("deep expression must fail");
+    let start = above_depth.find('!').expect("expression") as u32;
     assert_eq!(
-        diagnostics.as_slice()[0].code(),
-        SyntaxDiagnosticCode::NestingLimit
+        (
+            diagnostics.as_slice()[0].code(),
+            diagnostics.as_slice()[0].span().start(),
+            diagnostics.as_slice()[0].span().end(),
+        ),
+        (SyntaxDiagnosticCode::NestingLimit, start, start + 32 + 4)
     );
 
     let arguments = (0..=1024).map(|_| "value").collect::<Vec<_>>().join(",");
@@ -1874,12 +1879,23 @@ fn row_policy_contract(predicate: &str) -> String {
 #[test]
 fn row_policy_expression_depth_counts_like_contract_ir() {
     let comparisons = |terms: usize| vec!["owner_id == principal.id"; terms].join(" && ");
+    // Refused at the whole predicate, the expression that crossed the bound.
     let refused = |predicate: &str| {
-        let diagnostics =
-            parse_contract(&row_policy_contract(predicate)).expect_err("33 levels must fail");
+        let source = row_policy_contract(predicate);
+        let diagnostics = parse_contract(&source).expect_err("33 levels must fail");
+        let start = (source.find("allow create when ").expect("rule") + 18) as u32;
         assert_eq!(
-            diagnostics.as_slice()[0].code(),
-            SyntaxDiagnosticCode::NestingLimit
+            (
+                diagnostics.as_slice()[0].code(),
+                diagnostics.as_slice()[0].span().start(),
+                diagnostics.as_slice()[0].span().end(),
+            ),
+            (
+                SyntaxDiagnosticCode::NestingLimit,
+                start,
+                start + predicate.len() as u32
+            ),
+            "{predicate}"
         );
     };
 

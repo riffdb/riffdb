@@ -83,15 +83,27 @@ fn migration_expression_depth_follows_the_contract_rule() {
             "migration M from 1 to 2 {{\n  transform Row {{\n    require {predicate}\n  }}\n}}\n"
         )
     };
+    // Refused with RDB-S006 spanning the whole predicate, the expression
+    // that crossed the bound.
+    let refused = |source: &str| {
+        let diagnostics = parse_migration(source).expect_err("33 levels");
+        let start = (source.find("require ").expect("require") + 8) as u32;
+        let end = source.find("\n  }\n}").expect("predicate end") as u32;
+        assert_eq!(
+            (
+                diagnostics.as_slice()[0].code().as_str(),
+                diagnostics.as_slice()[0].span().start(),
+                diagnostics.as_slice()[0].span().end(),
+            ),
+            ("RDB-S006", start, end),
+            "{source}"
+        );
+    };
     for first in ["old.value >= 0", "old.value >= -9223372036854775808"] {
         assert!(parse_migration(&migration(first, 31)).is_ok(), "{first}");
-        let diagnostics = parse_migration(&migration(first, 32)).expect_err("33 levels");
-        assert_eq!(
-            diagnostics.as_slice()[0].code().as_str(),
-            "RDB-S006",
-            "{first}"
-        );
+        refused(&migration(first, 32));
     }
-    let unfolded = migration("old.value >= -(9223372036854775808)", 31);
-    assert!(parse_migration(&unfolded).is_err());
+    // A negation over a parenthesized magnitude is not folded: two levels,
+    // so 31 terms are 33 levels.
+    refused(&migration("old.value >= -(9223372036854775808)", 31));
 }
