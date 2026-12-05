@@ -133,8 +133,12 @@ impl Transition {
     fn database(self) -> TestResult<Database> {
         let label = format!("journaled-crash-{}", self.name());
         match self {
+            // Two attempts, so an event's only retry is its first failure:
+            // its second ends in a dead letter. An earlier event whose
+            // backoff elapses during a step therefore never reaches the
+            // armed retry, which is always a new event's first failure.
             Self::Retry => {
-                Database::configured_with(&label, Profile::Standard, false, &failing_webhook(32))
+                Database::configured_with(&label, Profile::Standard, false, &failing_webhook(2))
             }
             Self::DeadLetter => {
                 Database::configured_with(&label, Profile::Standard, false, &failing_webhook(1))
@@ -237,10 +241,35 @@ fn outbox_state_written(transition: Transition, status: &str) -> bool {
     match transition {
         Transition::Claim => status.contains("Delivering"),
         Transition::Success | Transition::SuccessAndClaim => status.contains("Delivered"),
-        Transition::Retry => status.contains("Pending") && status.contains("attempts: 1"),
+        // A retry is checked against the store before the kill, in
+        // `new_first_retries`.
+        Transition::Retry => false,
         Transition::DeadLetter => status.contains("DeadLetter"),
         Transition::Lease | Transition::Acknowledge | Transition::Seek => false,
     }
+}
+
+/// Whether the status is a first failure's retry: pending after one attempt.
+fn first_retry(status: &str) -> bool {
+    status.contains("Pending") && status.contains("attempts: 1,")
+}
+
+/// The events whose first retry `after` holds and `before` did not. Under
+/// the retry case's two-attempt policy every retry transition is an event's
+/// first failure, so this is exactly the set of retries applied in between.
+fn new_first_retries(before: &Recovered, after: &Recovered) -> Vec<u64> {
+    after
+        .statuses
+        .iter()
+        .filter(|(sequence, status)| {
+            first_retry(status)
+                && !before
+                    .statuses
+                    .iter()
+                    .any(|(earlier, prior)| earlier == sequence && first_retry(prior))
+        })
+        .map(|(sequence, _)| *sequence)
+        .collect()
 }
 
 /// One database per transition kind, killed once at every step.
@@ -514,6 +543,25 @@ impl Case {
         };
         let marker = self.database.kill_marker();
         let _ = std::fs::remove_file(&marker);
+        // The store before the kill, read while no daemon holds it.
+        let before = if self.transition == Transition::Retry {
+            let before = recovered(&self.database, &self.allocated)
+                .map_err(|error| failure(format!("before the kill: {error:?}")))?;
+            // Nothing is mid-delivery, so the armed daemon's start-up
+            // recovery normalizes no claim through a retry.
+            if before
+                .statuses
+                .iter()
+                .any(|(_, status)| status.contains("Delivering"))
+            {
+                return Err(failure(format!(
+                    "{point}: a claim is in flight before the kill: {before:?}"
+                )));
+            }
+            Some(before)
+        } else {
+            None
+        };
         // The archive is observed while no daemon holds it.
         let archived_before = if self.transition.delivers() {
             self.database.archived_events().unwrap_or(0)
@@ -585,6 +633,13 @@ impl Case {
             {
                 return Err(failure(format!("{point}: a staged claim became durable")));
             }
+            // Every retry reaches the armed point, so the first one dies
+            // staged and no retry is durable.
+            if let Some(before) = &before
+                && !new_first_retries(before, &first).is_empty()
+            {
+                return Err(failure(format!("{point}: a staged retry became durable")));
+            }
         }
         if durable && self.transition.is_outbox() {
             let written = first
@@ -592,10 +647,22 @@ impl Case {
                 .iter()
                 .any(|(_, status)| outbox_state_written(self.transition, status))
                 || (self.transition == Transition::Claim
-                    && first.statuses.iter().any(|(_, s)| s.contains("Delivered")));
+                    && first.statuses.iter().any(|(_, s)| s.contains("Delivered")))
+                || before.as_ref().is_some_and(|before| {
+                    let applied = new_first_retries(before, &first).len();
+                    // A kill at a frame's own step follows exactly the one
+                    // armed retry; a checkpoint step fires only when a
+                    // checkpoint covering it commits, after later retries.
+                    if matches!(step, "after_group_sync" | "after_return") {
+                        applied == 1
+                    } else {
+                        applied >= 1
+                    }
+                });
             if !written {
                 return Err(failure(format!(
-                    "{point}: the durable transition is absent after recovery: {first:?}"
+                    "{point}: the durable transition is absent after recovery: {first:?} \
+                     (before the kill: {before:?})"
                 )));
             }
         }
