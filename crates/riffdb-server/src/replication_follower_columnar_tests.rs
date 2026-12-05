@@ -784,63 +784,136 @@ fn prepare_embedded_document(
 }
 
 // req: REP-004, PRJ-005, PRJ-009, VEC-007, VEC-008, VEC-009, VEC-010
-#[tokio::test]
-async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
+/// Commits two embedded documents for `organization` into the database at
+/// `path`, with the follower-columnar contract active.
+async fn commit_two_embedded_documents(path: &std::path::Path, organization: [u8; 16]) {
     use crate::replication_bootstrap::projection_recovery_tests::command_support::{
         FixedAdmissionClock, IncrementingProvenanceSource, start_coordinator,
     };
-    use riffdb_service::{
-        VectorProjectionPort, VectorProjectionPortError, VectorProjectionRequest,
+
+    let startup = crate::startup::open_redb_startup(
+        path,
+        inputs(),
+        &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
+    )
+    .unwrap();
+    let (_, _, _, _, _, mut ports) = startup.into_parts();
+    setup(&mut ports);
+    let prep_a = prepare_embedded_document(
+        &ports,
+        organization,
+        [0x51; 16],
+        "alpha",
+        [1.0, 0.0, 0.0, 0.0],
+        1,
+    );
+    let prep_b = prepare_embedded_document(
+        &ports,
+        organization,
+        [0x52; 16],
+        "beta",
+        [0.8, 0.6, 0.0, 0.0],
+        2,
+    );
+    let coordinator = start_coordinator(
+        ports,
+        Arc::new(FixedAdmissionClock::new(Timestamp::new(1005, 0).unwrap())),
+        Arc::new(IncrementingProvenanceSource::new(0x61)),
+    );
+    let executor = coordinator.command_executor();
+    for prep in [prep_a, prep_b] {
+        let result = executor
+            .reserve_capacity()
+            .await
+            .unwrap()
+            .submit(prep)
+            .unwrap()
+            .completion()
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            riffdb_commit::CommandExecutionResult::Committed(_)
+        ));
+    }
+    drop(executor);
+    coordinator.shutdown().unwrap();
+}
+
+/// A two-row nearest request over `Document.embedding` for `organization`.
+fn embedding_request(
+    definition: &riffdb_columnar::RegisteredDefinition,
+    organization: [u8; 16],
+) -> riffdb_service::VectorProjectionRequest {
+    let vector_field = definition
+        .projected_fields()
+        .iter()
+        .zip(definition.projected_types())
+        .find_map(|(field, ty)| {
+            (ty.tag() == riffdb_contract_ir::ValueTypeTag::Vector).then_some(*field)
+        })
+        .unwrap();
+    let mut partition =
+        riffdb_types::PartitionKeyBuilder::new(riffdb_types::AggregateTypeId::first());
+    partition.push_uuid(&organization).unwrap();
+    riffdb_service::VectorProjectionRequest::new(
+        "Document.embedding".to_owned(),
+        riffdb_types::ContractLineage::new("FollowerColumnar").unwrap(),
+        partition.finish().unwrap(),
+        riffdb_types::CanonicalValue::Uuid(organization),
+        definition.entity_type_id(),
+        vector_field,
+        riffdb_types::EmbeddingMetadata::new("embed-v1", "2026-08-21").unwrap(),
+        0,
+        riffdb_types::CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0]).unwrap(),
+        2,
+        riffdb_types::DistanceMetric::Cosine,
+        Vec::new(),
+        None,
+        None,
+        None,
+    )
+}
+
+/// Executes `request` until the provider answers from its warmed graph
+/// cache, then proves an exact-search request over the same warm cache is
+/// answered by exact search with the same rows (ADR-0229 decision 7).
+fn warm_then_search_exactly(
+    execute: impl Fn(riffdb_service::VectorProjectionRequest) -> riffdb_service::VectorProjectionResult,
+    request: &riffdb_service::VectorProjectionRequest,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let approximate = loop {
+        let current = execute(request.clone());
+        assert_eq!(current.nearest().rows.len(), 2);
+        if current.nearest().search_kind == riffdb_columnar::NearestSearchKind::Approximate {
+            assert!(current.nearest().ann_stats.is_some());
+            break current;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "vector provider did not warm and reuse its NearestGraphCache before deadline"
+        );
+        std::thread::yield_now();
     };
+    let exact = execute(request.clone().with_exact_search());
+    assert_eq!(
+        exact.nearest().search_kind,
+        riffdb_columnar::NearestSearchKind::Exact,
+        "an exact-search request never consults the warm graph cache"
+    );
+    assert!(exact.nearest().ann_stats.is_none());
+    assert_eq!(exact.nearest().rows, approximate.nearest().rows);
+}
+
+#[tokio::test]
+async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
+    use riffdb_service::{VectorProjectionPort, VectorProjectionPortError};
 
     let (scope, path) =
         crate::real_storage_support::temporary_database_scope("follower-vector-ann-cache");
     let organization = [0x41; 16];
-    let doc_a = [0x51; 16];
-    let doc_b = [0x52; 16];
-    {
-        let startup = crate::startup::open_redb_startup(
-            &path,
-            inputs(),
-            &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
-        )
-        .unwrap();
-        let (_, _, _, _, _, mut ports) = startup.into_parts();
-        setup(&mut ports);
-        let prep_a = prepare_embedded_document(
-            &ports,
-            organization,
-            doc_a,
-            "alpha",
-            [1.0, 0.0, 0.0, 0.0],
-            1,
-        );
-        let prep_b =
-            prepare_embedded_document(&ports, organization, doc_b, "beta", [0.8, 0.6, 0.0, 0.0], 2);
-        let coordinator = start_coordinator(
-            ports,
-            Arc::new(FixedAdmissionClock::new(Timestamp::new(1005, 0).unwrap())),
-            Arc::new(IncrementingProvenanceSource::new(0x61)),
-        );
-        let executor = coordinator.command_executor();
-        for prep in [prep_a, prep_b] {
-            let result = executor
-                .reserve_capacity()
-                .await
-                .unwrap()
-                .submit(prep)
-                .unwrap()
-                .completion()
-                .await
-                .unwrap();
-            assert!(matches!(
-                result,
-                riffdb_commit::CommandExecutionResult::Committed(_)
-            ));
-        }
-        drop(executor);
-        coordinator.shutdown().unwrap();
-    }
+    commit_two_embedded_documents(&path, organization).await;
 
     let mut startup = crate::startup::open_redb_startup(
         &path,
@@ -906,34 +979,7 @@ async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
     .unwrap();
 
     let definition = runtime.definition("Document.embedding").unwrap();
-    let vector_field = definition
-        .projected_fields()
-        .iter()
-        .zip(definition.projected_types())
-        .find_map(|(field, ty)| {
-            (ty.tag() == riffdb_contract_ir::ValueTypeTag::Vector).then_some(*field)
-        })
-        .unwrap();
-    let mut partition =
-        riffdb_types::PartitionKeyBuilder::new(riffdb_types::AggregateTypeId::first());
-    partition.push_uuid(&organization).unwrap();
-    let request = VectorProjectionRequest::new(
-        "Document.embedding".to_owned(),
-        riffdb_types::ContractLineage::new("FollowerColumnar").unwrap(),
-        partition.finish().unwrap(),
-        riffdb_types::CanonicalValue::Uuid(organization),
-        definition.entity_type_id(),
-        vector_field,
-        riffdb_types::EmbeddingMetadata::new("embed-v1", "2026-08-21").unwrap(),
-        0,
-        riffdb_types::CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0]).unwrap(),
-        2,
-        riffdb_types::DistanceMetric::Cosine,
-        Vec::new(),
-        None,
-        None,
-        None,
-    );
+    let request = embedding_request(&definition, organization);
 
     assert!(matches!(
         VectorProjectionPort::execute(&*runtime, request.clone()),
@@ -960,20 +1006,10 @@ async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
     let first = VectorProjectionPort::execute(&*runtime, request.clone()).unwrap();
     assert_eq!(first.nearest().rows.len(), 2);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let current = VectorProjectionPort::execute(&*runtime, request.clone()).unwrap();
-        assert_eq!(current.nearest().rows.len(), 2);
-        if current.nearest().search_kind == riffdb_columnar::NearestSearchKind::Approximate {
-            assert!(current.nearest().ann_stats.is_some());
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "follower vector LocalView did not warm and reuse its NearestGraphCache before deadline"
-        );
-        std::thread::yield_now();
-    }
+    warm_then_search_exactly(
+        |request| VectorProjectionPort::execute(&*runtime, request).unwrap(),
+        &request,
+    );
 
     let (_, Some((cache_after, generation_after))) = runtime
         .observe_with_vector_cache("Document.embedding")
@@ -986,4 +1022,46 @@ async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
 
     drop(worker);
     receiver.close().await.unwrap();
+}
+
+/// The primary's vector provider answers an exact-search request by exact
+/// search even when its graph cache is warm (ADR-0229 decision 7).
+#[tokio::test]
+async fn primary_vector_projection_searches_exactly_past_a_warm_ann_graph_cache() {
+    use riffdb_service::VectorProjectionPort;
+
+    let (scope, path) =
+        crate::real_storage_support::temporary_database_scope("primary-vector-exact-search");
+    let organization = [0x41; 16];
+    commit_two_embedded_documents(&path, organization).await;
+
+    let startup = crate::startup::open_redb_startup(
+        &path,
+        inputs(),
+        &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
+    )
+    .unwrap();
+    let (_, _, _, _, _, ports) = startup.into_parts();
+    let projections = scope.path().join("projections");
+    std::fs::create_dir_all(&projections).unwrap();
+    let runtime = crate::columnar_adapter::ColumnarRuntime::open(
+        crate::storage::SharedRedbOperationalPorts::new(ports, None).unwrap(),
+        &[],
+        &projections,
+        1,
+        [0x5a; 16],
+    )
+    .unwrap();
+    let slot = runtime
+        .engine("Document.embedding")
+        .unwrap()
+        .expect("the contract's vector projection is registered");
+    runtime.request_activation(&slot).unwrap();
+    assert!(crate::columnar_worker::run_one_test_pass(&runtime));
+    let request = embedding_request(slot.definition(), organization);
+    let port = crate::columnar_adapter::ServerColumnarProjectionPort::new(Arc::clone(&runtime));
+    warm_then_search_exactly(
+        |request| VectorProjectionPort::execute(&port, request).unwrap(),
+        &request,
+    );
 }
