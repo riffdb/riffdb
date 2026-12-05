@@ -361,6 +361,57 @@ bytes. The first child of a relationship adds its index-epoch targets, so even p
    the largest read-target count that still deletes with no hidden child, and does the same at the
    index-delta bound; at each margin 0, 1 and 12 hidden children give the same answer.
 
+### Amendment 7: hidden cascade children are charged outside the write bounds (proposed)
+
+Amendment 2 item 4 answers the cascade refusal when a cascade with a held hidden child passes a
+write bound. Those bounds charge each deleted child's prior image: the 15 MiB less 64 KiB
+evaluated-command bound, the conservative write-set sizing against the 16 MiB staged write cap
+(twice per prior image), and the staged batch's semantic charge (16 MiB). A caller who can delete
+pads visible writes to just under a bound: no hidden child answers the delete's outcome and one
+answers the refusal, and bisecting reads a hidden child's existence and encoded size to about a
+byte. Vector evidence has the same class: a deleted child with a vector production adds evidence
+read targets, which count against the 4,096 validation-target bound, and an evidence delete
+transition to the write-set sizing only when the hidden child has evidence.
+
+1. **What a delete writes.** Verified in the codecs: a delete's durable records carry no prior
+   image. The row is removed and its chain head written; the changelog delete carries the key
+   and a 32-byte hash of the prior record; the commit and provenance records carry key-sized
+   references; each index delete carries its key; an evidence delete carries keys and a bounded
+   observation. The evaluated command and the commit intent are never encoded durably. A prior
+   image is in-memory evidence only.
+2. **Rule.** A held hidden predecessor's prior image is charged in none of the evaluated-command
+   bound, the write-set sizing or the staged semantic charge, and its evidence delete transition
+   and evidence read targets are not counted where discovered. No answer depends on a hidden
+   child's presence, size, count or evidence through these bounds. Visible predecessors are
+   charged as today.
+3. **Reserve against the structural caps.** In their place, each cascade range over child entity
+   `C` reserves `maximum + 1` times the worst-case persisted bytes of one delete of `C`: the row
+   delete and chain head at `C`'s maximum key bytes, the changelog key and hash, the commit and
+   provenance references, one index delete per index of `C` at that index's maximum key bytes, and
+   one evidence delete transition per vector production of `C` at the maximum observation charge.
+   The write-set sizing and the staged semantic and reserved charges are checked as visible plus
+   this reserve, so the 16 MiB staged write cap, and the changelog frame bounds it sits within,
+   still hold every byte written. The evidence read targets reserve `maximum + 1` times `C`'s
+   vector productions against the 4,096 bound, as Amendment 6 does for its counts.
+4. **What bounds the prior images.** Held hidden prior images are bounded by `maximum + 1` times
+   `C`'s maximum encoded row size per range. Every cascade is a collection command, so the
+   compiler's 16 MiB collection graph bound already counts each deleted child at that size.
+5. **Consequence.** A visible overflow of any of these bounds answers `ResourceLimit`, never the
+   cascade refusal. This replaces Amendment 2 item 4 and the "held prior images stay under the
+   staged write bound" clause of Amendment 5 item 2. The cascade refusal remains only for more
+   children than the declared maximum (DEL-007) and for Amendment 4's undeletable hidden child.
+6. **Correction.** The handbook and release notes drop the statement that a caller can bound a
+   hidden subtree's aggregate size; it came from an interim ruling, not accepted text. The only
+   inference a cascade keeps is Amendment 5 item 3's count up to the declared maximum.
+7. **Proof.** At the commit crate's public boundary under group durability, RED before WP-1022
+   lands this amendment:
+   - `hidden_cascade_children_never_tip_the_write_bound`: a visible delete padded to the largest
+     write that still deletes with no hidden child gives the same answer with 0, 1 and 12 hidden
+     children, with 1-byte and with large bodies, and one more byte answers `ResourceLimit` for
+     each.
+   - `hidden_cascade_vector_evidence_never_tips_a_bound`: at the write margin and at the evidence
+     read-target margin, hidden children with and without evidence give the same answer as none.
+
 ## Options considered
 
 1. **Refuse the whole command on any hidden row:** no masking and no retry, but `AuthorizationDenied`
