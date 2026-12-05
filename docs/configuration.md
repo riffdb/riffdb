@@ -702,7 +702,12 @@ again.
 
 `riffdb retention prune` reports `retention_prune_refused`, with the requested
 target, the maximum permissible watermark and the fencing input that binds it,
-only when the store shows the target is beyond that maximum. Any other prune
+only when the store shows the target is beyond that maximum. The fencing input,
+`fence_binding` in `retention status` and in the refusal, is one of
+`durable_application_head`, `projection_durable_frontier`, `operator_hold`,
+`undelivered_outbox`, `staged_migration`, `consumer_low_water`,
+`follower_low_water`, `source_prefix_closure` or `unbounded`, the same names the
+online retention telemetry uses for its fence. Any other prune
 failure is `retention_prune_failed` with the typed cause above and
 `prune_progress`: `requested_target`, `watermark_before`, `watermark_after`
 and `history_pruned`. Each sub-range commits atomically, so a prune that fails

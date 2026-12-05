@@ -211,7 +211,7 @@ fn endurance_retention_uses_a_disjoint_event_free_lane() {
     for required in [
         "advance_retention_lane",
         "data\" / \"retention.redb",
-        "UndeliveredOutboxLowWater",
+        "\"undelivered_outbox\"",
         "primary_fence_binding",
         "retention_lane",
         "if len(lines) != 2",

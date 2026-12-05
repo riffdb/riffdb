@@ -52,7 +52,7 @@ fn a_prune_beyond_the_maximum_is_refused_by_fencing() {
     let error = &json["error"];
     assert_eq!(error["type"], "local", "{json}");
     assert_eq!(error["code"], "retention_prune_refused", "{json}");
-    assert_eq!(error["fence_binding"], "DurableApplicationHead", "{json}");
+    assert_eq!(error["fence_binding"], "durable_application_head", "{json}");
     assert_eq!(error["requested_target"], "1", "{json}");
     assert_eq!(error["max_permissible_watermark"], "0", "{json}");
     assert_eq!(error["watermark_sequence"], "0", "{json}");

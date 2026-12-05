@@ -807,6 +807,15 @@ are not part of the `v0.2.5` artifacts.
   fencing, and its cause was discarded. The JSON fencing refusal also now
   carries `type: local`, `code: retention_prune_refused` and its `message`
   beside the fencing fields; before, the code appeared only on the human line.
+- **Offline retention names its fencing input in snake_case.** The
+  `fence_binding` field of offline `riffdb retention status` and of a
+  `retention_prune_refused` refusal is now a stable snake_case code, the same
+  name online retention telemetry gives the fence: `durable_application_head`,
+  `projection_durable_frontier`, `operator_hold`, `undelivered_outbox`,
+  `staged_migration`, `consumer_low_water`, `follower_low_water`,
+  `source_prefix_closure` or `unbounded`. Previously it was the Rust variant
+  name, such as `DurableApplicationHead`. Scripts that matched the old names
+  must match the new ones. See `docs/configuration.md`.
 - **`riffdb outbox archive inspect` refuses a signed database ID.** The hex
   database ID must be exactly hex digits; a leading `+` was accepted before
   and is now refused as invalid input. See

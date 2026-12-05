@@ -626,19 +626,20 @@ pub enum RetentionFenceBinding {
 impl RetentionFenceBinding {
     /// Stable code, as offline `riffdb retention status` and a refused
     /// `retention prune` carry it in `fence_binding`. Renaming a variant never
-    /// changes its code.
+    /// changes its code. The codes match the online retention telemetry
+    /// fence names.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DurableApplicationHead => "DurableApplicationHead",
-            Self::ProjectionDurableFrontier => "ProjectionDurableFrontier",
-            Self::OperatorHold => "OperatorHold",
-            Self::UndeliveredOutboxLowWater => "UndeliveredOutboxLowWater",
-            Self::StagedMigrationFrozenFrontier => "StagedMigrationFrozenFrontier",
-            Self::ConsumerLowWater => "ConsumerLowWater",
-            Self::FollowerLowWater => "FollowerLowWater",
-            Self::SourcePrefixClosure => "SourcePrefixClosure",
-            Self::Unbounded => "Unbounded",
+            Self::DurableApplicationHead => "durable_application_head",
+            Self::ProjectionDurableFrontier => "projection_durable_frontier",
+            Self::OperatorHold => "operator_hold",
+            Self::UndeliveredOutboxLowWater => "undelivered_outbox",
+            Self::StagedMigrationFrozenFrontier => "staged_migration",
+            Self::ConsumerLowWater => "consumer_low_water",
+            Self::FollowerLowWater => "follower_low_water",
+            Self::SourcePrefixClosure => "source_prefix_closure",
+            Self::Unbounded => "unbounded",
         }
     }
 }

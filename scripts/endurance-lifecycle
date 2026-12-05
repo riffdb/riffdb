@@ -1079,7 +1079,7 @@ def retention(environment: Path, state: dict[str, Any]) -> tuple[int, int, dict[
             else 0
         )
         if (
-            primary_fence_binding != "UndeliveredOutboxLowWater"
+            primary_fence_binding != "undelivered_outbox"
             or primary_maximum >= application_frontier
         ):
             fail("endurance primary retention did not preserve its undelivered-outbox fence")
