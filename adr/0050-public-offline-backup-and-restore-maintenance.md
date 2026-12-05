@@ -17,7 +17,8 @@
   "Approve exact text", explicitly approving
   `docs/architecture/WP-749-ARCHIVE-RESTORE-RECEIPT-REVIEW.md`
 - **Backup-name amendment accepted:** 2026-12-05, maintainer in session,
-  exact text accepted as it stands at 4563eeb79
+  exact text accepted as it stands at 4563eeb79; its decision 1 revised and
+  accepted in session, 2026-12-05, exact text as it stands at f94ca9a20
 - **Requires:** ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0009,
   ADR-0018, ADR-0019, ADR-0021, ADR-0025, ADR-0026, ADR-0027,
   ADR-0028, ADR-0032, ADR-0034, ADR-0037, ADR-0040, ADR-0041, and
@@ -431,13 +432,16 @@ although the immutable backup is still published and intact. Each name refusal
 `validation_failed` (`invalid_value`), so an operator cannot tell them apart.
 
 1. **What consumes a name.** A retirement consumes its name only once it has
-   moved the backup. A failed-closed retire receipt whose named backup is still
-   published with the receipt's exact manifest identity, and whose reserved
-   retired stage does not exist, has not moved it (startup's F-139 state "backup
-   still in named location"). That name stays restorable, and `backup retire`
-   of it is admitted again with a new operation ID. Any other retire receipt,
-   terminal or not, consumes the name exactly as above. `backup create` of the
-   name stays refused: the name is in use.
+   moved the backup. It moves the backup only by renaming it into its own
+   reserved retired stage, and records `ArtifactPublished` before deleting
+   anything. A failed-closed retire receipt that never recorded
+   `ArtifactPublished` and whose own stage does not exist has therefore not
+   moved it; only the receipt's own evidence decides, so a later retirement
+   that does move the backup leaves that answer unchanged. Such a name stays
+   restorable while its backup is published, and `backup retire` of it is
+   admitted again with a new operation ID. Any other retire receipt, terminal
+   or not, consumes the name exactly as above. `backup create` of the name
+   stays refused: the name is in use.
 2. **Receipt inventory.** Several retire receipts may then bind one create, but
    at most one of them is not such an unmoved failure. Startup reconciliation
    accepts that inventory and fails closed on any other duplicate, as today.
