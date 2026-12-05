@@ -9,7 +9,7 @@ acceptance: null
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.
-requires: [ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0080, ADR-0086, ADR-0174, ADR-0062, ADR-0391]
+requires: [ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0080, ADR-0086, ADR-0174, ADR-0062, ADR-0391, ADR-0004, ADR-0339]
 amends:
   - ADR-0111 "Security", by replacing "Timing and cardinality inference remain subject to the existing stated policy boundary" with decisions 1 to 7.
   - ADR-0116 "Hidden-event checkpoint and replay semantics", by reading "never receives a hidden event ID, sequence, or gap" as no hidden event position and no gap beyond commit volume (decisions 5(d) and 6), by charging its candidate ceiling with hidden candidates only, and by letting a bounded-progress result carry the visible items found before the ceiling in place of "with no visible item" (decision 7).
@@ -104,21 +104,22 @@ scopes stored outcomes.
      deterministic interleavings and does not compare these outcomes.
    - (g) Key occupancy within a principal: a capability presenting an idempotency key another
      capability lineage of its principal holds learns that it is held (ADR-0429 decision 3).
-6. **Per-caller event positions.** An event position released to C names its commit sequence and
-   its rank among that commit's events visible to C, never its stored ordinal; `causing_event_id`,
+6. **Per-caller event positions.** An event position released to C names its commit sequence and its
+   rank among that commit's events visible to C, never its stored ordinal; `causing_event_id`,
    `after` positions, `observed_upper` and cursors use the same mapping, and a causing event hidden
-   from C is released as absent. The server maps a rank back to the stored ordinal by evaluating,
-   in the request's read view and in ordinal order, the visibility of that one commit's events up
-   to the rank, sharing decisions the scan already made. Each commit sequence names one command,
-   whose events ADR-0004 caps at 4,096 (`MAX_EVENT_INTENTS`), so a mapping evaluates at most 4,096
-   events of one commit. Its hidden events are charged to the surface's hidden-work ceiling together
-   with the scan's, and a mapping that reaches the ceiling answers `bounded_progress` with a cursor
-   resuming inside that commit. A persisted outcome stores the `causing_event_id` rank released to
-   its committing lineage at commit, and replays it unchanged. Server-held cursors and consumer
-   checkpoints keep the stored ordinal. Only a caller-supplied `after` or seek position is mapped
-   at request time; a visibility change within that one commit between requests may redeliver or
-   skip that commit's events, as ADR-0116 already allows for a policy change. An unprotected
-   stream's rank equals its ordinal.
+   from C is released as absent. The server maps a rank back to the stored ordinal by evaluating, in
+   the request's read view and in ordinal order, the visibility of that one commit's events up to
+   the rank, sharing decisions the scan already made. Each commit sequence names one command, whose
+   events ADR-0004 caps at 4,096 (`MAX_EVENT_INTENTS`), so a mapping evaluates at most 4,096 events
+   of one commit. Its hidden events are charged to the surface's hidden-work ceiling together with
+   the scan's, and a mapping that reaches the ceiling answers as decision 7 does for its surface:
+   `bounded_progress` with a cursor resuming inside that commit where the result carries a cursor,
+   otherwise `ResourceLimit`. A persisted outcome stores the `causing_event_id` rank released to its
+   committing lineage at commit, and replays it unchanged. Server-held cursors and consumer
+   checkpoints keep the stored ordinal. Only a caller-supplied `after` or seek position is mapped at
+   request time; a visibility change within that one commit between requests may redeliver or skip
+   that commit's events, as ADR-0116 already allows for a policy change. An unprotected stream's
+   rank equals its ordinal.
 7. **Hidden-work ceilings.** A protected request charges each candidate hidden from C, with its
    row read and the evidence probes RAP-004 bounds, to one fixed, server-owned hidden-work ceiling
    for its surface, summed across every scan of the request. Evaluating a hidden candidate decodes
