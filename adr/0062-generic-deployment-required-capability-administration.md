@@ -142,6 +142,31 @@ Options considered: a sentinel version invents a value; a new error kind or
 operator remedy reaches every SDK as well and leaves `ContractMismatch`
 meaning only a stale caller.
 
+### Amendment 3: the no-contract answer follows authentication (proposed 2026-12-05; exact text not yet accepted)
+
+Amendment 1 places its refusal before any receipt, read or authorization but
+not relative to authentication, and the route answers before authenticating:
+a request with no credential, or with one the database never issued, learns
+that the database has no active contract.
+
+1. **Authenticate first.** An offline-maintenance RPC in `DeploymentRequired`
+   authenticates its caller first. A request with no credential, or with a
+   credential the database cannot authenticate, receives `UNAUTHENTICATED` as
+   any other request does and learns nothing about the contract. Only an
+   authenticated caller receives Amendment 1's `ContractMismatch` with no
+   active contract version, still before any receipt, read or authorization.
+2. **Unchanged.** Amendment 1's other decisions and Amendment 2 are
+   unchanged. Neither answer writes anything.
+3. **Proof.** Amendment 1 decision 4's process test,
+   `create_backup_of_a_bootstrapped_database_without_a_contract_is_never_retryable`,
+   sends `CreateOfflineBackup` with no credential and with a credential the
+   database never issued and requires `UNAUTHENTICATED` for both, requires the
+   bootstrap operator's `ContractMismatch` with no active contract version,
+   and finds no receipt for any of them.
+
+Options considered: answering before authentication tells an anonymous caller
+the database's lifecycle state, which no other pre-deployment answer reveals.
+
 ## Consequences
 
 - Source installation can leave the database generic and empty while producing
