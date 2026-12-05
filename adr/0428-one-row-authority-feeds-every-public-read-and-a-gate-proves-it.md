@@ -1,11 +1,11 @@
 ---
 adr: "0428"
 title: One Row Authority Feeds Every Public Read And A Gate Proves It
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-05
-accepted: null
-acceptance: null
+accepted: "2026-12-05"
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac, including its amendment of ADR-0040'
 # Its packages depend on WP-1026 (ADR-0427), WP-1022, WP-1023, rowpolicy-followups and
 # auth-before-readiness landing; it cites their accepted text as accepted.
 requires: [ADR-0427, ADR-0429, ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0174, ADR-0418, ADR-0040, ADR-0080, ADR-0062, ADR-0391]

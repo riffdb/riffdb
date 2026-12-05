@@ -45845,3 +45845,98 @@ work_packages:
     interface_safety: No request field, flag or tool argument can join, widen or set a lineage except a same-principal, equal-grant rotation recorded at creation, or release an outcome outside its lineage.
     scale: Lineage adds one fixed-size identifier per outcome and reservation record and one successor link per capability; the sibling check is one comparison on the existing lookup.
   human_review_triggers: *id001
+- id: WP-1027
+  name: One row authority and policy-scoped views feed every public read, and defects keep the database ready
+  tier: guarantee
+  depends_on: [WP-1026]
+  objective: After exact acceptance of ADR-0428, resolve one RowAuthorityV1 per entity (decision 1),
+    give every public read, delivery and command-observation port only a PolicyScopedView
+    (decision 2), keep one row decision (decision 3), classify every ServiceOperationV1 exhaustively
+    (decision 4), separate integrity from availability (decision 5), and read absent fields through
+    one normaliser (decision 6).
+  requirements: [RAP-006, RAP-007, RAP-008, RAP-011, RAP-017]
+  required_adrs: [ADR-0428, ADR-0427, ADR-0429, ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0174, ADR-0418, ADR-0040, ADR-0080, ADR-0062, ADR-0391]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0428-one-row-authority-feeds-every-public-read-and-a-gate-proves-it.md
+  - crates/riffdb-policy/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-auth/**
+  - crates/riffdb-errors/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-query-executor/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-projection/**
+  - crates/riffdb-outbox/**
+  - crates/riffdb-application/**
+  - crates/riffdb-operation-registry/**
+  - fixtures/**
+  - tests/**
+  - docs/**
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - "Decisions 1 and 2: RowAuthorityV1, PolicyScopedView and the pub(crate) ViewConstructionToken in riffdb-policy, with raw reader methods taking the token and no public-surface crate reaching them."
+  - "Decision 3: one row-decision function replacing allows_policy_record and policy_allows_row, and the architecture tests that asserted the None fallback rewritten."
+  - "Decision 4: the exhaustive ServiceOperationV1 classification with no default arm, and SubscribeCommits, ListPendingOutboxDeliveries and Stats refused to a row-policy grant, named in the release notes."
+  - "Decision 5: InternalDefect with an incident ID for policy, plan and request defects, InvalidContinuation as InvalidArgument, and readiness Integrity only for authoritative storage corruption."
+  - "Decision 6: the one absent-field normaliser beside null_fill_for_writer in riffdb-query-ir, used by every surface."
+  - "Proofs OBL-0428-1 to 7, OBL-0428-5 to 7 RED on main first, declared in ADR-0428's front matter in the package's RED-test commit."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1027
+  - ./scripts/ci-all
+  exit_gate: The architecture tests find one row decision and no public read port without a
+    policy-scoped view, and through a real riffdbd under production durability an injected policy,
+    plan or request defect answers its request with an incident ID while readiness stays ready.
+  standing_design_tests:
+    interface_safety: No public-surface crate can construct a policy-scoped view or call a raw reader, and no request, flag or tool argument selects an unfiltered path or changes readiness.
+    scale: Row authority is resolved once per entity per request and the decision is one bounded evaluation per row; classification is a fixed table over the operation enum.
+  human_review_triggers: *id001
+- id: WP-1028
+  name: A CI-wired differential noninterference gate covers every public operation
+  tier: guarantee
+  depends_on: [WP-1027]
+  objective: After exact acceptance of ADR-0428, build the public-boundary differential
+    noninterference gate of decision 7 in tests/row_noninterference/ with deterministic clock and
+    UUIDv7, setup-log bijection, token registry, leak-class self-test and test-fixtures injectors,
+    register every public operation, test the threat-model page against its registries, and run
+    scripts/check-row-noninterference from ci-all and release-poc.
+  requirements: [RAP-006, RAP-007, RAP-008, RAP-011, RAP-018]
+  required_adrs: [ADR-0428, ADR-0427, ADR-0429, ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0174, ADR-0418, ADR-0040, ADR-0080, ADR-0062, ADR-0391]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0428-one-row-authority-feeds-every-public-read-and-a-gate-proves-it.md
+  - scripts/check-row-noninterference
+  - scripts/ci-all
+  - scripts/release-poc
+  - governance/tiers.yaml
+  - tests/**
+  - crates/riffdb-testkit/**
+  - crates/riffdb-testkit-server/**
+  - crates/riffdb-policy/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - clients/**
+  - fixtures/**
+  - docs/**
+  deliverables:
+  - "Decision 7: scripts/check-row-noninterference and the tests/row_noninterference harness on fixed seeds within its runtime bound, run by ./scripts/ci-all and ./scripts/release-poc."
+  - "Every gRPC method, MCP tool, resource and notification, CLI command, SDK call and stream kind registered as a template or a closed-reason exemption."
+  - "The leak_classes.toml self-test failing the gate against each committed leak class, with injectors only under test-fixtures."
+  - "docs/security/ROW-SECURITY.md's hidden classes, channels and inferences tested equal to the harness registries."
+  - "Proofs OBL-0428-8 to 11, declared in ADR-0428's front matter in the package's RED-test commit."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1028
+  - ./scripts/ci-all
+  exit_gate: ./scripts/check-row-noninterference passes from ci-all and release-poc on fixed seeds,
+    and its --self-test fails the gate against every committed leak class.
+  standing_design_tests:
+    interface_safety: Leak injectors exist only under test-fixtures, and no exemption, canonicalisation or seed is configurable outside the committed registries.
+    scale: The gate runs a fixed seed set and population size within its stated runtime bound, independent of the number of production rows.
+  human_review_triggers: *id001

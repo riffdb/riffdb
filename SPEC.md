@@ -11105,6 +11105,12 @@ behavior:
   broader credentials. These are language/domain-shape corpora: Payload is the
   ADR-0201 post-alpha language-expressiveness record, and neither subject is
   promoted to a complete upstream-suite claim by this requirement.
+- `RAP-017`: A capability carrying a row-policy grant MUST be refused every
+  operation ADR-0428 decision 4 lists as refused; a row-policy defect for one
+  request MUST answer that request as an internal defect and MUST NOT change
+  database readiness; only authoritative storage corruption fails readiness.
+- `RAP-018`: A CI-wired, public-boundary differential noninterference gate MUST
+  cover every public operation and MUST pass before release.
 
 ### 24.5.8 Alpha format compatibility and application portability
 
