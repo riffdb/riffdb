@@ -664,15 +664,17 @@ where
     /// count limits and global/per-principal retained byte budgets (`P-12`).
     ///
     /// Entries bound to `spared`, the replacing registration's own binding,
-    /// are neither charged nor evicted: its published cursor stays resolvable
-    /// until a replacement publishes (so a failed invocation cannot destroy a
-    /// client's valid cursor) and is then replaced, and a concurrent
-    /// registration for the binding still awaiting publication either
-    /// publishes, replacing it in turn, or is removed by its own guard.
-    /// Counting them would evict other cursors for bytes publication is about
-    /// to release. Shared parts count once each against the global budget,
-    /// whichever cursors hold them; a principal's budget counts only its
-    /// private bytes.
+    /// are never evicted for it. Its published cursor is not charged either:
+    /// it stays resolvable until a replacement publishes (so a failed
+    /// invocation cannot destroy a client's valid cursor) and is then
+    /// replaced, so counting it would evict other cursors for bytes
+    /// publication is about to release. A concurrent registration for the
+    /// binding still awaiting publication is charged like any other cursor,
+    /// so retries of one query stay within the budget: when the incoming
+    /// cursor cannot fit even after every other binding's cursor is gone, it
+    /// is refused before anything is evicted. Shared parts count once each
+    /// against the global budget, whichever cursors hold them; a principal's
+    /// budget counts only its private bytes.
     ///
     /// When the incoming cursor fits, this is one pass over the entries plus
     /// one map of distinct shared parts; nothing is sorted. Otherwise the
@@ -689,9 +691,11 @@ where
         incoming_bytes: usize,
         incoming_shared: &SharedRetention,
     ) -> Result<bool, CursorRegistrationError> {
-        let counted = |entry: &CursorEntry<Principal, Lookup, State>| {
+        let evictable = |entry: &CursorEntry<Principal, Lookup, State>| {
             spared.is_none_or(|binding| &entry.binding != binding)
         };
+        let counted =
+            |entry: &CursorEntry<Principal, Lookup, State>| !entry.published || evictable(entry);
         let principal_fits = |count: usize, bytes: usize| {
             count < MAX_LIVE_CURSORS_PER_PRINCIPAL
                 && bytes.saturating_add(incoming_bytes) <= MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
@@ -726,11 +730,36 @@ where
             return Ok(false);
         }
 
+        // What no eviction can release: the incoming cursor and the binding's
+        // own charged registrations. If that alone exceeds a limit, refuse
+        // before evicting anyone.
+        let (floor_count, floor_bytes) = inner
+            .entries
+            .values()
+            .filter(|entry| counted(entry) && !evictable(entry))
+            .fold((0_usize, 0_usize), |(count, bytes), entry| {
+                (count + 1, bytes.saturating_add(entry.retained_bytes))
+            });
+        if !principal_fits(floor_count, floor_bytes)
+            || floor_count >= MAX_LIVE_CURSORS
+            || charged_bytes(
+                std::iter::once((incoming_bytes, incoming_shared)).chain(
+                    inner
+                        .entries
+                        .values()
+                        .filter(|entry| counted(entry) && !evictable(entry))
+                        .map(|entry| (entry.retained_bytes, &entry.shared)),
+                ),
+            ) > MAX_LIVE_CURSOR_BYTES
+        {
+            return Err(CursorRegistrationError::ExceedsBudget);
+        }
+
         // Oldest first; on equal ticks, the first token in token order.
         let mut ordered = inner
             .entries
             .iter()
-            .filter(|(_, entry)| counted(entry))
+            .filter(|(_, entry)| evictable(entry))
             .map(|(token, entry)| (entry.created_at, *token))
             .collect::<Vec<_>>();
         ordered.sort_unstable();
@@ -4918,10 +4947,17 @@ mod tests {
         let clock = Arc::new(FixedClock::at(0));
         let registry: CursorRegistry<u32, u32, u32, _, _> =
             CursorRegistry::new(SequentialGenerator::new(), Arc::clone(&clock));
-        // Three frontiers of one large view: each fits, no two together do.
-        let published_view = delta_snapshot(110_000);
-        let first_retry_view = delta_snapshot(110_000);
-        let second_retry_view = delta_snapshot(110_000);
+        // Two retries fit together; the published view and either retry don't.
+        let published_view = delta_snapshot(170_000);
+        let first_retry_view = delta_snapshot(60_000);
+        let second_retry_view = delta_snapshot(60_000);
+        let bytes_of = |view: &Arc<riffdb_columnar::ColumnarSnapshot>| {
+            1_024 + retention_of(std::slice::from_ref(view)).bytes()
+        };
+        assert!(bytes_of(&published_view) + bytes_of(&second_retry_view) > MAX_LIVE_CURSOR_BYTES);
+        assert!(
+            bytes_of(&first_retry_view) + bytes_of(&second_retry_view) <= MAX_LIVE_CURSOR_BYTES
+        );
 
         let published = registry
             .register_replacing_with_retention(
@@ -4977,6 +5013,126 @@ mod tests {
         );
     }
 
+    /// Concurrent retries of one query are charged against the budget though
+    /// none is evicted for another: they fill the budget around the published
+    /// cursor they replace, evicting other bindings' cursors, and the retry
+    /// that cannot fit even with every other cursor gone is refused before
+    /// evicting anyone. The registry's charge never exceeds the budget.
+    // req: QRY-002
+    #[test]
+    fn concurrent_same_binding_retries_stop_at_the_budget() {
+        let clock = Arc::new(FixedClock::at(0));
+        let registry: CursorRegistry<u32, u32, u32, _, _> =
+            CursorRegistry::new(SequentialGenerator::new(), Arc::clone(&clock));
+        let published_view = delta_snapshot(110_000);
+        let other_view = delta_snapshot(25_000);
+        // A little under a quarter of the budget each.
+        let retry_views = (0..5).map(|_| delta_snapshot(50_000)).collect::<Vec<_>>();
+        let retry_bytes = 1_024 + retention_of(std::slice::from_ref(&retry_views[0])).bytes();
+        let other_bytes = 1_024 + retention_of(std::slice::from_ref(&other_view)).bytes();
+        assert!(4 * retry_bytes <= MAX_LIVE_CURSOR_BYTES);
+        assert!(4 * retry_bytes + other_bytes > MAX_LIVE_CURSOR_BYTES);
+        assert!(5 * retry_bytes > MAX_LIVE_CURSOR_BYTES);
+        let budgeted_charge = |published: CursorToken| {
+            let inner = registry.inner.lock().expect("registry");
+            charged_bytes(
+                inner
+                    .entries
+                    .iter()
+                    .filter(|(token, _)| **token != published)
+                    .map(|(_, entry)| (entry.retained_bytes, &entry.shared)),
+            )
+        };
+
+        let published = registry
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 1),
+                10,
+                1_024,
+                retention_of(std::slice::from_ref(&published_view)),
+            )
+            .expect("the published cursor fits");
+        registry.publish_exclusive(
+            published.token(),
+            published.binding.clone(),
+            Arc::clone(&published.state),
+        );
+        clock.set_tick(CursorTick(1_000));
+        let other = registry
+            .register_replacing_with_retention(
+                CursorBinding::new(2, 2),
+                20,
+                1_024,
+                retention_of(std::slice::from_ref(&other_view)),
+            )
+            .expect("another binding's cursor fits");
+
+        let mut retries = Vec::new();
+        for (attempt, view) in retry_views.iter().take(4).enumerate() {
+            clock.set_tick(CursorTick(2_000 + attempt as u64));
+            let retry = registry
+                .register_replacing_with_retention(
+                    CursorBinding::new(1, 1),
+                    11 + u32::try_from(attempt).expect("attempt"),
+                    1_024,
+                    retention_of(std::slice::from_ref(view)),
+                )
+                .unwrap_or_else(|_| panic!("retry {attempt} fits"));
+            assert_eq!(retry.supersedes(), Some(published.token()));
+            retries.push(retry);
+            assert!(budgeted_charge(published.token()) <= MAX_LIVE_CURSOR_BYTES);
+        }
+        assert!(
+            registry
+                .resolve(other.token(), &CursorBinding::new(2, 2))
+                .is_err(),
+            "the fourth retry evicts another binding's cursor to fit"
+        );
+
+        clock.set_tick(CursorTick(3_000));
+        assert!(matches!(
+            registry.register_replacing_with_retention(
+                CursorBinding::new(1, 1),
+                15,
+                1_024,
+                retention_of(std::slice::from_ref(&retry_views[4])),
+            ),
+            Err(CursorRegistrationError::ExceedsBudget)
+        ));
+        assert_eq!(
+            registry.active_count().expect("count"),
+            5,
+            "the refused retry evicts no one"
+        );
+        for retry in &retries {
+            assert!(
+                registry
+                    .resolve(retry.token(), &CursorBinding::new(1, 1))
+                    .is_ok()
+            );
+        }
+        assert!(
+            registry
+                .resolve(published.token(), &CursorBinding::new(1, 1))
+                .is_ok()
+        );
+        assert!(budgeted_charge(published.token()) <= MAX_LIVE_CURSOR_BYTES);
+
+        // Once one retry fails, the next fits again.
+        registry.remove(retries[0].token());
+        assert!(
+            registry
+                .register_replacing_with_retention(
+                    CursorBinding::new(1, 1),
+                    16,
+                    1_024,
+                    retention_of(std::slice::from_ref(&retry_views[4])),
+                )
+                .is_ok()
+        );
+        assert!(budgeted_charge(published.token()) <= MAX_LIVE_CURSOR_BYTES);
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum ScheduleStep {
         Register(usize),
@@ -5013,14 +5169,18 @@ mod tests {
     /// published one, at most one published cursor survives for the binding,
     /// an evicted cursor never returns, a registration supersedes only the
     /// published cursor, and the charge is the sum over the live cursors.
+    /// With views so large that two pending registrations cannot fit, the
+    /// second is refused, and the charge without the published cursor a
+    /// pending registration replaces never exceeds the budget.
     // req: QRY-002, OQ-020
     #[test]
     fn every_register_publish_drop_evict_schedule_of_two_same_binding_registrations() {
         use ScheduleStep::{Drop, Evict, Publish, Register};
         // Index 0 is the already-published cursor; 1 and 2 the registrations.
-        let views = (0..3).map(|_| delta_snapshot(16)).collect::<Vec<_>>();
-        let charge_of =
-            |index: usize| 1_024 + retention_of(std::slice::from_ref(&views[index])).bytes();
+        let small = (0..3).map(|_| delta_snapshot(16)).collect::<Vec<_>>();
+        let capped = (0..3).map(|_| delta_snapshot(130_000)).collect::<Vec<_>>();
+        let capped_bytes = 1_024 + retention_of(std::slice::from_ref(&capped[0])).bytes();
+        assert!(capped_bytes <= MAX_LIVE_CURSOR_BYTES && 2 * capped_bytes > MAX_LIVE_CURSOR_BYTES);
         let lifecycles = |index: usize| {
             [
                 vec![Register(index), Publish(index)],
@@ -5030,18 +5190,27 @@ mod tests {
             ]
         };
         let mut schedules_run = 0_usize;
-        for already_published in [false, true] {
-            for first in lifecycles(1) {
-                for second in lifecycles(2) {
-                    for schedule in interleavings(&first, &second) {
-                        run_same_binding_schedule(already_published, &schedule, &views, &charge_of);
-                        schedules_run += 1;
+        for views in [&small, &capped] {
+            let charge_of =
+                |index: usize| 1_024 + retention_of(std::slice::from_ref(&views[index])).bytes();
+            for already_published in [false, true] {
+                for first in lifecycles(1) {
+                    for second in lifecycles(2) {
+                        for schedule in interleavings(&first, &second) {
+                            run_same_binding_schedule(
+                                already_published,
+                                &schedule,
+                                views,
+                                &charge_of,
+                            );
+                            schedules_run += 1;
+                        }
                     }
                 }
             }
         }
         assert!(
-            schedules_run > 300,
+            schedules_run > 600,
             "every interleaving runs: {schedules_run}"
         );
     }
@@ -5062,17 +5231,15 @@ mod tests {
         let mut live = [false; 3];
         let mut published = [false; 3];
         let register = |index: usize| {
-            registry
-                .register_replacing_with_retention(
-                    binding.clone(),
-                    u32::try_from(index).expect("index"),
-                    1_024,
-                    retention_of(std::slice::from_ref(&views[index])),
-                )
-                .expect("a small cursor registers")
+            registry.register_replacing_with_retention(
+                binding.clone(),
+                u32::try_from(index).expect("index"),
+                1_024,
+                retention_of(std::slice::from_ref(&views[index])),
+            )
         };
         if already_published {
-            let registration = register(0);
+            let registration = register(0).expect("the first cursor fits");
             registry.publish_exclusive(
                 registration.token(),
                 binding.clone(),
@@ -5087,20 +5254,36 @@ mod tests {
             match *step {
                 Register(index) => {
                     let expected_supersedes = (0..3).find(|&other| live[other] && published[other]);
-                    let registration = register(index);
-                    assert_eq!(
-                        registration.supersedes(),
-                        expected_supersedes.and_then(|other| tokens[other]),
-                        "{schedule:?}: a registration supersedes only the published cursor"
-                    );
-                    assert!(!registration.evicted(), "{schedule:?}");
-                    tokens[index] = Some(registration.token());
-                    states[index] = Some(Arc::clone(&registration.state));
-                    live[index] = true;
+                    // Pending registrations are charged; the published
+                    // cursor they replace is not, and nothing is evictable.
+                    let pending = (0..3)
+                        .filter(|&other| live[other] && !published[other])
+                        .map(charge_of)
+                        .sum::<usize>();
+                    if pending + charge_of(index) > MAX_LIVE_CURSOR_BYTES {
+                        assert!(
+                            matches!(register(index), Err(CursorRegistrationError::ExceedsBudget)),
+                            "{schedule:?}: a retry past the budget is refused"
+                        );
+                    } else {
+                        let registration = register(index).expect("the model admits it");
+                        assert_eq!(
+                            registration.supersedes(),
+                            expected_supersedes.and_then(|other| tokens[other]),
+                            "{schedule:?}: a registration supersedes only the published cursor"
+                        );
+                        assert!(!registration.evicted(), "{schedule:?}");
+                        tokens[index] = Some(registration.token());
+                        states[index] = Some(Arc::clone(&registration.state));
+                        live[index] = true;
+                    }
                 }
                 Publish(index) => {
+                    let Some(token) = tokens[index] else {
+                        continue;
+                    };
                     registry.publish_exclusive(
-                        tokens[index].expect("registered"),
+                        token,
                         binding.clone(),
                         Arc::clone(states[index].as_ref().expect("registered")),
                     );
@@ -5117,17 +5300,23 @@ mod tests {
                 }
                 Drop(index) => {
                     // A guard removes only its own unpublished token.
-                    registry.remove(tokens[index].expect("registered"));
+                    let Some(token) = tokens[index] else {
+                        continue;
+                    };
+                    registry.remove(token);
                     live[index] = false;
                 }
                 Evict(index) => {
                     // Capacity eviction removes the entry under the lock.
+                    let Some(token) = tokens[index] else {
+                        continue;
+                    };
                     registry
                         .inner
                         .lock()
                         .expect("registry")
                         .entries
-                        .remove(&tokens[index].expect("registered"));
+                        .remove(&token);
                     live[index] = false;
                 }
             }
@@ -5164,6 +5353,15 @@ mod tests {
                     .map(charge_of)
                     .sum::<usize>(),
                 "{schedule:?} after {step:?}: the charge is the sum over the live cursors"
+            );
+            let replacing = (0..3).any(|index| live[index] && !published[index]);
+            assert!(
+                (0..3)
+                    .filter(|&index| live[index] && !(replacing && published[index]))
+                    .map(charge_of)
+                    .sum::<usize>()
+                    <= MAX_LIVE_CURSOR_BYTES,
+                "{schedule:?} after {step:?}: the budgeted charge stays within the budget"
             );
         }
     }

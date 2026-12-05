@@ -545,8 +545,10 @@ oldest cursors are evicted and answer `CursorInvalid`; resubmit the query
 without its cursor to start again from the current publication. A cursor that
 replaces your own earlier cursor for the same query (a first page requested
 again) takes that cursor's place and is not charged on top of it. Concurrent
-requests for the same query never charge against or evict one another, and if
-they all fail, your earlier cursor still continues.
+requests for the same query never evict one another or your earlier cursor,
+and if they all fail, your earlier cursor still continues. Each is charged,
+though, so one that cannot fit beside the others fails with `ResourceLimit`
+and evicts nothing.
 
 A pinned view larger than the whole 64 MiB budget cannot be held at all, so a
 page that would need a cursor over it fails with the deterministic,
