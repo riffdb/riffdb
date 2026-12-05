@@ -45969,10 +45969,15 @@ work_packages:
       behind the refused delete commits after it. Amendment 4 (OBL-0424-13):
       a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal, RED at cdbf193f1
       with AuthorizationDenied for the undeletable hidden child, GREEN with the cascade refusal,
-      and a deletable hidden child deleted with its parent. crates/riffdb-storage-api snapshot
-      builder test
-      a_held_cascade_predecessor_is_charged_absent_and_a_cut_off_withholds_its_binding covers the
-      held charge, the cut-off and the transaction-current answer.
+      and a deletable hidden child deleted with its parent. Amendment 5 (OBL-0424-14):
+      hidden_cascade_children_never_tip_the_read_state_bound, RED at 62adc2203 with ResourceLimit
+      for one hidden child at the margin where none deleted the folder, GREEN with the same answer
+      for 0, 1 and 12 hidden children at the margin and one byte past it.
+      crates/riffdb-storage-api snapshot builder tests
+      held_cascade_predecessors_are_charged_outside_the_read_state_and_a_cut_off_withholds_its_binding
+      and cascade_discovery_entries_are_charged_outside_the_read_state cover the uncharged held,
+      released and unread predecessors, discovery entries, the cut-off and the transaction-current
+      charge.
       ADR-0039 Amendment 1 (accepted 2026-12-05): a_write_set_over_the_cap_on_its_own_answers_resource_limit
       in the same file, RED before the mapping change with StorageUnavailable and GREEN with ResourceLimit twice under one
       key and no sequence assigned; command_execution
@@ -46102,6 +46107,12 @@ work_packages:
       its binding at once, as the write bound does, so the runtime answers that binding's
       declared cascade refusal. A visible predecessor is not decided by Delete in the read view;
       the commit-time transition still refuses it with AuthorizationDenied.
+    - (Amendment 5) The admission request marks the delete bindings' cascade ranges as cascade
+      discovery (SnapshotRequest::with_cascade_discovery_ranges), and the predecessor reread keeps
+      the marks. Their entries, and every held, released or unread cascade predecessor with its
+      dependency, are left out of the read snapshot, transaction-current and materialization
+      charges; the range target, epoch and dependency stay charged, and the dependency count bound
+      still applies.
     - (ADR-0039 Amendment 1) CheckedReserveDecision::OwnWriteSetExceedsCap replaces
       CapacityUnavailable. The per-command sizing is the only producer of
       ExceedsAcceptedAggregateCap, so it maps to the non-retryable ResourceLimit with no stop, fence
@@ -46124,6 +46135,12 @@ work_packages:
     - A held hidden cascade predecessor keeps its prior image outside the read-state charge for
       its delete record. The cut-off bounds those bytes at the staged write bound per command, and
       the collection graph bound keeps them lower today.
+    - Cascade discovery entries and hidden cascade predecessors are outside the read-state charge
+      (Amendment 5). They stay bounded by each relationship's declared maximum plus one, DEL-004's
+      256 cascade instances, and the read-target and dependency count bounds. Those two count
+      bounds (4096 each) still count hidden children, so a command whose visible targets alone
+      came within 256 of 4096 could still reach them with hidden children; this package does not
+      prove a compiled plan cannot.
 - id: WP-1023
   name: Indexed selection chooses only among candidates the principal's Update policy admits
   tier: guarantee

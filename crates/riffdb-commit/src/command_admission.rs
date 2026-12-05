@@ -911,6 +911,9 @@ fn lower_snapshot(
         .collect::<Result<Vec<_>, _>>()?;
     let bounded_ranges = crate::command_index::derive_delete_ranges(resolved_plan, facts)
         .map_err(|_| CommandAdmissionError::Integrity)?;
+    let discovery_ranges =
+        crate::command_index::derive_cascade_discovery_ranges(resolved_plan, facts)
+            .map_err(|_| CommandAdmissionError::Integrity)?;
     let mut proof = lower_snapshot_parts(
         resolved_plan.reference(),
         &binding_types,
@@ -919,6 +922,12 @@ fn lower_snapshot(
         facts.root_validation_entity_keys(),
         bounded_ranges,
     )?;
+    // Cascade discovery is charged outside the read-state bound (ADR-0424
+    // Amendment 5).
+    proof.request = proof
+        .request
+        .with_cascade_discovery_ranges(&discovery_ranges)
+        .map_err(|_| CommandAdmissionError::Integrity)?;
     if plan.indexed_selection().is_some() {
         let selection = riffdb_storage_api::IndexedSelectionRequest::from_plan(
             plan,

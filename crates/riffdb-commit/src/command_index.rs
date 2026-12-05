@@ -194,6 +194,7 @@ pub(super) fn lower_cascade_discovery(
     if !has_cascade || child_targets.is_empty() {
         return Ok(CascadeDiscoveryDecision::Complete);
     }
+    let discovery_ranges = derive_cascade_discovery_ranges(resolved, facts)?;
     let request = SnapshotRequest::new_with_cascade(
         discovery.plan().clone(),
         discovery
@@ -209,6 +210,7 @@ pub(super) fn lower_cascade_discovery(
         child_targets,
         bounded_ranges,
     )
+    .and_then(|request| request.with_cascade_discovery_ranges(&discovery_ranges))
     .map_err(|_| CommandIndexError::internal_defect())?;
     Ok(CascadeDiscoveryDecision::ReadPredecessors(
         Box::new(request),
@@ -285,6 +287,33 @@ pub(super) fn derive_delete_ranges(
     resolved: &ResolvedExecutablePlan,
     facts: &riffdb_invariant::CommandTargetFacts,
 ) -> Result<Vec<(IndexRangeTarget, u16)>, CommandIndexError> {
+    derive_delete_ranges_with_kind(resolved, facts).map(|ranges| {
+        ranges
+            .into_iter()
+            .map(|(target, limit, _)| (target, limit))
+            .collect()
+    })
+}
+
+/// The delete bindings' cascade ranges, whose entries are cascade discovery
+/// charged outside the read-state bound (ADR-0424 Amendment 5).
+pub(super) fn derive_cascade_discovery_ranges(
+    resolved: &ResolvedExecutablePlan,
+    facts: &riffdb_invariant::CommandTargetFacts,
+) -> Result<Vec<IndexRangeTarget>, CommandIndexError> {
+    derive_delete_ranges_with_kind(resolved, facts).map(|ranges| {
+        ranges
+            .into_iter()
+            .filter(|(_, _, cascade)| *cascade)
+            .map(|(target, _, _)| target)
+            .collect()
+    })
+}
+
+fn derive_delete_ranges_with_kind(
+    resolved: &ResolvedExecutablePlan,
+    facts: &riffdb_invariant::CommandTargetFacts,
+) -> Result<Vec<(IndexRangeTarget, u16, bool)>, CommandIndexError> {
     let plan = resolved.plan();
     if facts.binding_plan_indices().len() != facts.binding_entity_keys().len() {
         return Err(CommandIndexError::internal_defect());
@@ -305,7 +334,7 @@ pub(super) fn derive_delete_ranges(
         {
             continue;
         }
-        ranges.extend(delete_binding_ranges(
+        ranges.extend(delete_binding_ranges_with_kind(
             resolved,
             facts.partition_key(),
             plan_index,
@@ -327,6 +356,22 @@ pub(super) fn delete_binding_ranges(
     plan_index: usize,
     key: &riffdb_types::EntityKey,
 ) -> Result<Vec<(IndexRangeTarget, u16)>, CommandIndexError> {
+    delete_binding_ranges_with_kind(resolved, partition_key, plan_index, key).map(|ranges| {
+        ranges
+            .into_iter()
+            .map(|(target, limit, _)| (target, limit))
+            .collect()
+    })
+}
+
+/// [`delete_binding_ranges`], each range marked whether it is a cascade
+/// relationship's discovery range.
+fn delete_binding_ranges_with_kind(
+    resolved: &ResolvedExecutablePlan,
+    partition_key: &PartitionKey,
+    plan_index: usize,
+    key: &riffdb_types::EntityKey,
+) -> Result<Vec<(IndexRangeTarget, u16, bool)>, CommandIndexError> {
     let plan = resolved.plan();
     let schema = resolved.bundle().bundle().schema();
     let binding = plan
@@ -346,14 +391,21 @@ pub(super) fn delete_binding_ranges(
         DeleteCheckModeV1::Restrict {
             source_entity,
             index_id,
-        } => vec![(source_entity, index_id, 1)],
+        } => vec![(source_entity, index_id, 1, false)],
         DeleteCheckModeV1::Cascade { relationships } => relationships
             .into_iter()
             .map(|relationship| {
                 relationship
                     .maximum()
                     .checked_add(1)
-                    .map(|limit| (relationship.source_entity(), relationship.index_id(), limit))
+                    .map(|limit| {
+                        (
+                            relationship.source_entity(),
+                            relationship.index_id(),
+                            limit,
+                            true,
+                        )
+                    })
                     .ok_or_else(CommandIndexError::internal_defect)
             })
             .collect::<Result<Vec<_>, _>>()?,
@@ -364,9 +416,9 @@ pub(super) fn delete_binding_ranges(
         .map_err(|_| CommandIndexError::internal_defect())?;
     specifications
         .into_iter()
-        .map(|(source_entity, index_id, entry_limit)| {
+        .map(|(source_entity, index_id, entry_limit, cascade)| {
             derive_delete_range_target(schema, partition_key, source_entity, index_id, &values)
-                .map(|target| (target, entry_limit))
+                .map(|target| (target, entry_limit, cascade))
         })
         .collect()
 }

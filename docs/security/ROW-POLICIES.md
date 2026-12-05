@@ -120,15 +120,19 @@ key never reads the existing row's fields, protected or not: it is counted as a
 missing key, and the binding takes its duplicate outcome whatever the row's
 size. When a command deletes a parent whose `cascade` reaches protected
 children, each child is checked by `read`. A child the principal may not read
-is still deleted with the parent, but it counts against the command's read
-limits as a missing key. If deleting the children would take the command past
+is still deleted with the parent, but neither it nor the cascade's discovery
+of it counts against the command's read limits, so padding the visible reads
+up to the limit cannot reveal a hidden child. Those parts stay bounded by the
+cascade's declared maximum and the contract's graph bound. If deleting the children would take the command past
 its write limit while any of them is hidden, the delete takes the cascade's
 declared refusal, the same outcome as too many children, and writes nothing. It
 never answers `ResourceLimit` or a storage failure there. The cascade refusal
 is the only answer hidden children can change, and it is an accepted
 inference: a caller who can delete can bound a hidden subtree's aggregate size
-by varying the visible children and watching for the refusal. It still never
-learns which children are hidden, their fields, or their count. A cascade
+by varying the visible children and watching for the refusal. The refusal over
+the declared maximum counts hidden children too, so a caller who can create
+and delete visible children can learn a hidden count up to that maximum. It
+still never learns which children are hidden or their fields. A cascade
 whose children are all visible keeps its existing limits. A hidden child the
 principal may not delete also takes the cascade's declared refusal, never
 `AuthorizationDenied`; a visible child it may not delete is still refused with
@@ -137,7 +141,8 @@ principal may not delete also takes the cascade's declared refusal, never
 Commands may still learn that a key is occupied: from a `create` binding's
 duplicate outcome, an initialized binding's refusal, a unique conflict, a
 delete-restrict outcome, or a cascade refusal. No command returns a hidden
-row's field values, version, or a count of hidden rows.
+row's field values or version, and no command reveals a count of hidden rows
+beyond what a cascade refusal at its declared maximum shows.
 
 Live named queries execute their initial snapshot and every subsequent
 re-evaluation through the same policy-aware RiffQL path. Protected watches

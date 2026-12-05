@@ -552,22 +552,28 @@ impl IndexRangeObservation {
         &self.entries
     }
 
-    fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
+    /// The range's target, epoch and entry-count charge, without its
+    /// entries: all a cascade discovery range charges (ADR-0424
+    /// Amendment 5).
+    fn semantic_bytes_without_entries(&self) -> Result<usize, StorageValueError> {
         let epoch_bytes = match self.epoch {
             IndexEpochPosition::BeforeFirst => 1,
             IndexEpochPosition::Value(_) => 1 + 8,
         };
-        self.entries.iter().try_fold(
-            self.target
-                .semantic_bytes()?
-                .checked_add(epoch_bytes + 4)
-                .ok_or(StorageValueError::SizeOverflow)?,
-            |total, entry| {
+        self.target
+            .semantic_bytes()?
+            .checked_add(epoch_bytes + 4)
+            .ok_or(StorageValueError::SizeOverflow)
+    }
+
+    fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
+        self.entries
+            .iter()
+            .try_fold(self.semantic_bytes_without_entries()?, |total, entry| {
                 total
                     .checked_add(entry.semantic_bytes()?)
                     .ok_or(StorageValueError::SizeOverflow)
-            },
-        )
+            })
     }
 }
 
@@ -990,6 +996,9 @@ pub struct SnapshotRequest {
     cascade_targets: Vec<EntityTarget>,
     range_targets: Vec<IndexRangeTarget>,
     range_entry_limits: Vec<usize>,
+    /// Canonical range positions whose entries are cascade discovery,
+    /// charged outside the read-state bound (ADR-0424 Amendment 5).
+    discovery_ranges: Vec<usize>,
     indexed_selection: Option<IndexedSelectionRequest>,
 }
 
@@ -1077,8 +1086,48 @@ impl SnapshotRequest {
             cascade_targets,
             range_targets,
             range_entry_limits,
+            discovery_ranges: Vec::new(),
             indexed_selection: None,
         })
+    }
+
+    /// Marks the delete bindings' cascade ranges among this request's ranges
+    /// as cascade discovery (ADR-0424 Amendment 5): their entries are charged
+    /// outside the read-state bound, bounded instead by each range's
+    /// compiler-declared `maximum + 1` entry limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` for a target that is not one of this
+    /// request's ranges or a request that already marks its ranges.
+    pub fn with_cascade_discovery_ranges(
+        mut self,
+        targets: &[IndexRangeTarget],
+    ) -> Result<Self, StorageValueError> {
+        if !self.discovery_ranges.is_empty() || self.indexed_selection.is_some() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let mut positions = targets
+            .iter()
+            .map(|target| {
+                self.range_targets
+                    .binary_search(target)
+                    .map_err(|_| StorageValueError::IdentityMismatch)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        positions.sort_unstable();
+        if positions.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(StorageValueError::Duplicate);
+        }
+        self.discovery_ranges = positions;
+        Ok(self)
+    }
+
+    /// Whether the range at canonical `position` is cascade discovery,
+    /// charged outside the read-state bound (ADR-0424 Amendment 5).
+    #[must_use]
+    pub fn is_cascade_discovery_range(&self, position: usize) -> bool {
+        self.discovery_ranges.binary_search(&position).is_ok()
     }
 
     /// Borrows the exact historical plan reference.
@@ -1155,6 +1204,37 @@ struct CascadeWithholding {
     unread: Vec<usize>,
     /// Binding slots whose cascade passed the staged write bound, ascending.
     cut_off_bindings: Vec<usize>,
+    /// Canonical range positions whose entries are cascade discovery,
+    /// charged outside the read-state bound (ADR-0424 Amendment 5).
+    discovery_ranges: Vec<usize>,
+}
+
+impl CascadeWithholding {
+    fn for_request(request: &SnapshotRequest) -> Self {
+        Self {
+            discovery_ranges: request.discovery_ranges.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the cascade predecessor at `position` is charged to the read
+    /// state: only a visible one is (ADR-0424 Amendment 5). A held hidden
+    /// predecessor, one a cut-off released to its version, and one never
+    /// read past a cut-off are charged outside the bound.
+    fn charges_cascade_predecessor(
+        &self,
+        position: usize,
+        observation: &EntityObservation,
+        dependencies: &ReadDependencies,
+    ) -> bool {
+        self.held.binary_search(&position).is_err()
+            && self.unread.binary_search(&position).is_err()
+            && !(matches!(observation, EntityObservation::Absent(_))
+                && matches!(
+                    dependencies.entity_expectation(observation.target()),
+                    Some(ExpectedEntityState::Present(_))
+                ))
+    }
 }
 
 /// One cascade binding whose real delete records passed the staged write
@@ -1222,6 +1302,9 @@ pub struct ReadSnapshotRangeBuilder<'builder, 'request> {
     dependency: ReadDependency,
     prepared_dependency: PreparedDependencyInsert,
     entry_limit: usize,
+    /// Cascade discovery: entries charged outside the read-state bound
+    /// (ADR-0424 Amendment 5).
+    discovery: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1251,7 +1334,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             ranges: Vec::new(),
             dependencies: Vec::new(),
             semantic_bytes,
-            cascade_withholding: CascadeWithholding::default(),
+            cascade_withholding: CascadeWithholding::for_request(request),
         })
     }
 
@@ -1359,6 +1442,22 @@ impl<'request> ReadSnapshotBuilder<'request> {
         Ok(absent)
     }
 
+    /// Installs a hidden cascade predecessor's real version dependency
+    /// without charging it or its observation to the read state (ADR-0424
+    /// Amendment 5). The dependency count bound still applies.
+    fn retain_uncharged_dependency(
+        &mut self,
+        observation: &EntityObservation,
+    ) -> Result<(), StorageValueError> {
+        if !matches!(observation, EntityObservation::Present(_)) {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let dependency = ReadDependency::from_entity(observation);
+        let prepared = self.prepare_dependency(&dependency)?;
+        self.install_dependency(dependency, prepared);
+        Ok(())
+    }
+
     /// Retains the next discovered cascade predecessor after charging it.
     pub fn push_cascade_predecessor(
         &mut self,
@@ -1401,7 +1500,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
         if observation.target() != expected {
             return Err(StorageValueError::IdentityMismatch);
         }
-        self.retain_hidden_observation(observation.clone())?;
+        self.retain_uncharged_dependency(&observation)?;
         self.cascade_withholding
             .held
             .push(self.cascade_predecessors.len());
@@ -1436,9 +1535,9 @@ impl<'request> ReadSnapshotBuilder<'request> {
             }
         }
         for position in read_end..positions.end {
+            // Never read and charged outside the bound (ADR-0424 Amendment 5).
             let absent =
                 EntityObservation::Absent(self.request.cascade_targets()[position].clone());
-            self.retain_charge(absent.semantic_bytes()?, PreparedDependencyInsert::Existing)?;
             self.cascade_withholding.unread.push(position);
             self.cascade_predecessors.push(absent);
         }
@@ -1529,6 +1628,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             .request
             .range_entry_limit(self.ranges.len())
             .ok_or(StorageValueError::IdentityMismatch)?;
+        let discovery = self.request.is_cascade_discovery_range(self.ranges.len());
 
         Ok(ReadSnapshotRangeBuilder {
             snapshot: self,
@@ -1540,6 +1640,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             dependency,
             prepared_dependency,
             entry_limit,
+            discovery,
         })
     }
 
@@ -1708,10 +1809,13 @@ impl ReadSnapshotRangeBuilder<'_, '_> {
         if range_bytes > MAX_SCAN_PAGE_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
-        let observation_semantic_bytes = self
-            .observation_semantic_bytes
-            .checked_add(entry_bytes)
-            .ok_or(StorageValueError::SizeOverflow)?;
+        let observation_semantic_bytes = if self.discovery {
+            self.observation_semantic_bytes
+        } else {
+            self.observation_semantic_bytes
+                .checked_add(entry_bytes)
+                .ok_or(StorageValueError::SizeOverflow)?
+        };
         self.snapshot
             .preview_charge(observation_semantic_bytes, self.prepared_dependency)?;
         self.entry_semantic_bytes = range_bytes;
@@ -1828,7 +1932,7 @@ impl ReadSnapshot {
                 .map(ReadDependency::from_entity)
                 .chain(ranges.iter().map(ReadDependency::from_range)),
         )?;
-        let cascade_withholding = CascadeWithholding::default();
+        let cascade_withholding = CascadeWithholding::for_request(request);
         let semantic_bytes = read_snapshot_semantic_bytes(
             &request.plan,
             observed_through,
@@ -2170,70 +2274,77 @@ fn read_snapshot_semantic_bytes(
     read_dependencies: &ReadDependencies,
     withholding: &CascadeWithholding,
 ) -> Result<usize, StorageValueError> {
-    // A held hidden predecessor is charged as a missing key (ADR-0424
-    // Amendment 2 item 3).
-    let held = |position: &usize| withholding.held.binary_search(position).is_ok();
-    let observation_bytes =
-        bindings
-            .iter()
-            .chain(root_validations)
-            .try_fold(0usize, |sum, observation| {
-                sum.checked_add(observation.semantic_bytes()?)
-                    .ok_or(StorageValueError::SizeOverflow)
-            })?;
-    let observation_bytes = cascade_predecessors.iter().enumerate().try_fold(
-        observation_bytes,
-        |sum, (position, observation)| {
-            let bytes = if held(&position) {
-                EntityObservation::Absent(observation.target().clone()).semantic_bytes()?
-            } else {
-                observation.semantic_bytes()?
-            };
-            sum.checked_add(bytes)
-                .ok_or(StorageValueError::SizeOverflow)
-        },
-    )?;
-    let observation_bytes = ranges
+    // Cascade discovery and every hidden cascade predecessor are charged
+    // outside the read-state bound (ADR-0424 Amendment 5): a predecessor held
+    // for its delete record, one released by a cut-off to its version, and
+    // one never read past a cut-off. Only visible predecessors are charged.
+    let charged_cascades = cascade_predecessors
         .iter()
-        .try_fold(observation_bytes, |sum, observation| {
-            sum.checked_add(observation.semantic_bytes()?)
-                .ok_or(StorageValueError::SizeOverflow)
-        })?;
-    let fixed_bytes = snapshot_fixed_semantic_bytes_for_plan(plan, observed_through)?;
-    // A present version retained only for hidden rows is charged at absent
-    // size (ADR-0424 Amendment 1).
-    let present_targets = bindings
+        .enumerate()
+        .filter(|(position, observation)| {
+            withholding.charges_cascade_predecessor(*position, observation, read_dependencies)
+        })
+        .map(|(_, observation)| observation);
+    let charged = bindings
         .iter()
         .chain(root_validations)
-        .chain(
-            cascade_predecessors
-                .iter()
-                .enumerate()
-                .filter(|(position, _)| !held(position))
-                .map(|(_, observation)| observation),
-        )
-        .filter(|observation| matches!(observation, EntityObservation::Present(_)))
-        .map(EntityObservation::target)
+        .chain(charged_cascades)
+        .collect::<Vec<_>>();
+    let observation_bytes = charged.iter().try_fold(0usize, |sum, observation| {
+        sum.checked_add(observation.semantic_bytes()?)
+            .ok_or(StorageValueError::SizeOverflow)
+    })?;
+    let observation_bytes =
+        ranges
+            .iter()
+            .enumerate()
+            .try_fold(observation_bytes, |sum, (position, observation)| {
+                let bytes = if withholding
+                    .discovery_ranges
+                    .binary_search(&position)
+                    .is_ok()
+                {
+                    observation.semantic_bytes_without_entries()?
+                } else {
+                    observation.semantic_bytes()?
+                };
+                sum.checked_add(bytes)
+                    .ok_or(StorageValueError::SizeOverflow)
+            })?;
+    let fixed_bytes = snapshot_fixed_semantic_bytes_for_plan(plan, observed_through)?;
+    let charged_targets = charged
+        .iter()
+        .map(|observation| observation.target())
         .collect::<std::collections::BTreeSet<_>>();
-    let hidden_discount = read_dependencies
+    // A present version retained only for hidden rows is charged at absent
+    // size (ADR-0424 Amendment 1).
+    let present_targets = charged
+        .iter()
+        .filter(|observation| matches!(observation, EntityObservation::Present(_)))
+        .map(|observation| observation.target())
+        .collect::<std::collections::BTreeSet<_>>();
+    let dependency_bytes = read_dependencies
         .0
         .iter()
-        .filter(|dependency| {
-            matches!(
-                dependency,
+        .try_fold(4usize, |sum, dependency| {
+            let bytes = match dependency {
+                ReadDependency::EntityObservation { target, .. }
+                    if !charged_targets.contains(target) =>
+                {
+                    0
+                }
                 ReadDependency::EntityObservation {
                     target,
                     expected: ExpectedEntityState::Present(_),
-                } if !present_targets.contains(target)
-            )
-        })
-        .count()
-        .checked_mul(hidden_dependency_discount())
-        .ok_or(StorageValueError::SizeOverflow)?;
-    let dependency_bytes = read_dependencies
-        .semantic_bytes()?
-        .checked_sub(hidden_discount)
-        .ok_or(StorageValueError::SizeOverflow)?;
+                } if !present_targets.contains(target) => dependency
+                    .semantic_bytes()?
+                    .checked_sub(hidden_dependency_discount())
+                    .ok_or(StorageValueError::SizeOverflow)?,
+                _ => dependency.semantic_bytes()?,
+            };
+            sum.checked_add(bytes)
+                .ok_or(StorageValueError::SizeOverflow)
+        })?;
     let total = observation_bytes
         .checked_add(dependency_bytes)
         .and_then(|value| value.checked_add(fixed_bytes))
@@ -2270,6 +2381,19 @@ impl ValidationReadRequest {
     #[must_use]
     pub fn cascade_target_is_unread(&self, index: usize) -> bool {
         self.unread_cascade.binary_search(&index).is_ok()
+    }
+
+    /// Whether the cascade predecessor at `index` is charged to the read
+    /// state: only a visible one is (ADR-0424 Amendment 5). A held, a
+    /// released hidden and an unread predecessor are charged outside the
+    /// bound.
+    fn charges_cascade_predecessor(&self, index: usize) -> bool {
+        self.held_cascade.binary_search(&index).is_err()
+            && self.unread_cascade.binary_search(&index).is_err()
+            && self
+                .hidden
+                .binary_search(&EntityObservationPosition::CascadePredecessor(index))
+                .is_err()
     }
 
     /// Borrows the exact historical plan reference.
@@ -2707,12 +2831,9 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
             observation,
             &mut self.hidden,
         );
-        let charged = if self.request.held_cascade.binary_search(&index).is_ok() {
-            EntityObservation::Absent(observation.target().clone()).semantic_bytes()?
-        } else {
-            observation.semantic_bytes()?
-        };
-        self.retain_charge(charged)?;
+        if self.request.charges_cascade_predecessor(index) {
+            self.retain_charge(observation.semantic_bytes()?)?;
+        }
         self.cascade_predecessors.push(observation);
         Ok(())
     }
@@ -2851,11 +2972,11 @@ impl TransactionCurrentState {
             return Err(StorageValueError::IdentityMismatch);
         }
         let semantic_bytes = transaction_current_semantic_bytes(
+            &|index| request.charges_cascade_predecessor(index),
             &bindings,
             &root_validations,
             &cascade_predecessors,
             &ranges,
-            &request.held_cascade,
         )?;
         Ok(Self {
             bindings,
@@ -3010,11 +3131,17 @@ impl TransactionCurrentState {
             &mut mapper,
         )?;
         let semantic_bytes = transaction_current_semantic_bytes(
+            &|index| {
+                held_cascade.binary_search(&index).is_err()
+                    && unread_cascade.binary_search(&index).is_err()
+                    && !hidden.iter().any(|(position, _)| {
+                        *position == EntityObservationPosition::CascadePredecessor(index)
+                    })
+            },
             &bindings,
             &root_validations,
             &cascade_predecessors,
             &ranges,
-            &held_cascade,
         )
         .map_err(E::from)?;
         Ok(Self {
@@ -3084,11 +3211,11 @@ where
 }
 
 fn transaction_current_semantic_bytes(
+    charges_cascade_predecessor: &dyn Fn(usize) -> bool,
     bindings: &[EntityObservation],
     root_validations: &[EntityObservation],
     cascade_predecessors: &[EntityObservation],
     ranges: &[CurrentRangeObservation],
-    held_cascade: &[usize],
 ) -> Result<usize, StorageValueError> {
     let entity_bytes = bindings.iter().chain(root_validations).try_fold(
         transaction_current_fixed_semantic_bytes(),
@@ -3101,10 +3228,10 @@ fn transaction_current_semantic_bytes(
     let entity_bytes = cascade_predecessors.iter().enumerate().try_fold(
         entity_bytes,
         |total, (index, observation)| {
-            let bytes = if held_cascade.binary_search(&index).is_ok() {
-                EntityObservation::Absent(observation.target().clone()).semantic_bytes()?
-            } else {
+            let bytes = if charges_cascade_predecessor(index) {
                 observation.semantic_bytes()?
+            } else {
+                0
             };
             total
                 .checked_add(bytes)
@@ -3590,6 +3717,77 @@ mod builder_tests {
         assert_eq!(bounded.entries.len(), 2);
     }
 
+    #[test]
+    fn cascade_discovery_entries_are_charged_outside_the_read_state() {
+        let plan = plan();
+        let index = IndexId::first();
+        let range = range_target(index);
+        let build = |entries: u64, discovery: bool| {
+            let mut request = SnapshotRequest::new_with_cascade(
+                plan.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![(range.clone(), 17)],
+            )
+            .expect("cascade discovery request");
+            if discovery {
+                request = request
+                    .with_cascade_discovery_ranges(std::slice::from_ref(&range))
+                    .expect("discovery range");
+            }
+            let mut snapshot = ReadSnapshotBuilder::new(&request, None).expect("builder");
+            let mut bounded = snapshot
+                .begin_range(range.clone(), IndexEpochPosition::BeforeFirst)
+                .expect("range builder");
+            let entries = (1..=entries)
+                .map(|order| range_entry(index, order, 64))
+                .collect::<Vec<_>>();
+            for entry in entries.clone() {
+                bounded.push_entry(entry).expect("entry");
+            }
+            bounded.finish().expect("range");
+            let built = snapshot.finish().expect("snapshot");
+            let validated = ReadSnapshot::new_with_cascade(
+                &request,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    IndexRangeObservation::new(
+                        range.clone(),
+                        IndexEpochPosition::BeforeFirst,
+                        entries,
+                    )
+                    .expect("range observation"),
+                ],
+            )
+            .expect("validated snapshot");
+            assert_eq!(built.semantic_bytes(), validated.semantic_bytes());
+            built.semantic_bytes()
+        };
+        assert_eq!(build(0, true), build(12, true));
+        assert_eq!(build(0, true), build(0, false));
+        assert!(build(1, false) > build(0, false));
+        let request = SnapshotRequest::new_with_cascade(
+            plan.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![(range.clone(), 17)],
+        )
+        .expect("request");
+        assert_eq!(
+            request
+                .clone()
+                .with_cascade_discovery_ranges(&[range_target(IndexId::new(9).expect("index"))])
+                .err(),
+            Some(StorageValueError::IdentityMismatch),
+            "only the request's own ranges are discovery"
+        );
+    }
+
     fn range_entry(index: IndexId, order: u64, payload: usize) -> IndexRangeEntry {
         let mut key = IndexEntryKeyBuilder::new(index);
         key.push_u64(order).expect("index component");
@@ -3870,7 +4068,8 @@ mod builder_tests {
 
     // req: RAP-007
     #[test]
-    fn a_held_cascade_predecessor_is_charged_absent_and_a_cut_off_withholds_its_binding() {
+    fn held_cascade_predecessors_are_charged_outside_the_read_state_and_a_cut_off_withholds_its_binding()
+     {
         let plan = plan();
         let parent = target(1);
         let children = (2..=4).map(target).collect::<Vec<_>>();
@@ -3882,17 +4081,16 @@ mod builder_tests {
             Vec::new(),
         )
         .expect("cascade request");
-        let parent_row = present(&plan, parent, 64);
+        let parent_row = present(&plan, parent.clone(), 64);
 
-        // A held hidden predecessor costs exactly what a missing key costs.
-        let mut missing = ReadSnapshotBuilder::new(&request, None).expect("builder");
-        missing.push_binding(parent_row.clone()).expect("parent");
-        for child in &children {
-            missing
-                .push_cascade_predecessor(EntityObservation::Absent(child.clone()))
-                .expect("missing child");
-        }
-        let missing = missing.finish().expect("missing snapshot");
+        // Held hidden predecessors cost nothing: the snapshot charges what
+        // the childless one does (ADR-0424 Amendment 5).
+        let childless_request =
+            SnapshotRequest::new(plan.clone(), vec![parent], Vec::new(), Vec::new())
+                .expect("childless request");
+        let mut childless = ReadSnapshotBuilder::new(&childless_request, None).expect("builder");
+        childless.push_binding(parent_row.clone()).expect("parent");
+        let childless = childless.finish().expect("childless snapshot");
         let mut held = ReadSnapshotBuilder::new(&request, None).expect("builder");
         held.push_binding(parent_row.clone()).expect("parent");
         for child in &children {
@@ -3900,7 +4098,7 @@ mod builder_tests {
                 .expect("held child");
         }
         let held = held.finish().expect("held snapshot");
-        assert_eq!(held.semantic_bytes(), missing.semantic_bytes());
+        assert_eq!(held.semantic_bytes(), childless.semantic_bytes());
         assert_eq!(held.held_cascade_positions(), &[0, 1, 2]);
         assert!(
             held.cascade_predecessors()
@@ -3926,6 +4124,15 @@ mod builder_tests {
         })
         .expect("cut off");
         let cut = cut.finish().expect("cut snapshot");
+        assert_eq!(cut.semantic_bytes(), childless.semantic_bytes());
+        let recut = held
+            .clone()
+            .with_cascade_cut_off(&SnapshotCascadeCutOff {
+                binding: 0,
+                positions: 0..3,
+            })
+            .expect("cut off a finished snapshot");
+        assert_eq!(recut.semantic_bytes(), childless.semantic_bytes());
         assert_eq!(cut.cascade_cut_off_bindings(), &[0]);
         assert!(cut.held_cascade_positions().is_empty());
         assert_eq!(cut.unread_cascade_positions(), &[1, 2]);
@@ -3966,6 +4173,14 @@ mod builder_tests {
             Vec::new(),
         )
         .expect("current state");
+        let parent_only = TransactionCurrentState::new(
+            &childless.validation_request(),
+            vec![present(&plan, target(1), 64)],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("parent-only current state");
+        assert_eq!(current.semantic_bytes(), parent_only.semantic_bytes());
         assert!(current.cascade_predecessor_is_withheld(0));
         assert!(current.cascade_predecessor_is_withheld(2));
         assert_eq!(

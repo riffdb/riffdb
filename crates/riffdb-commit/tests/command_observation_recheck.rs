@@ -383,6 +383,43 @@ contract ObservationRecheck version 1 {
     }
     return FolderDeleted {}
   }
+  bulk command DeleteFolderBesideThirteenBigs {
+    input request_key: string<128>
+    input org_id: uuid
+    input folder_ids: list<uuid, 1..1>
+    input big0: uuid
+    input big1: uuid
+    input big2: uuid
+    input big3: uuid
+    input big4: uuid
+    input big5: uuid
+    input big6: uuid
+    input big7: uuid
+    input big8: uuid
+    input big9: uuid
+    input big10: uuid
+    input big11: uuid
+    input big12: uuid
+    idempotency_key request_key
+    read Big(org_id, big0) as b0 else BigMissing {}
+    read Big(org_id, big1) as b1 else BigMissing {}
+    read Big(org_id, big2) as b2 else BigMissing {}
+    read Big(org_id, big3) as b3 else BigMissing {}
+    read Big(org_id, big4) as b4 else BigMissing {}
+    read Big(org_id, big5) as b5 else BigMissing {}
+    read Big(org_id, big6) as b6 else BigMissing {}
+    read Big(org_id, big7) as b7 else BigMissing {}
+    read Big(org_id, big8) as b8 else BigMissing {}
+    read Big(org_id, big9) as b9 else BigMissing {}
+    read Big(org_id, big10) as b10 else BigMissing {}
+    read Big(org_id, big11) as b11 else BigMissing {}
+    read Big(org_id, big12) as b12 else BigMissing {}
+    for folder_id in folder_ids {
+      delete Folder(org_id, folder_id) as folder else FolderMissing {}
+        cascade TooManyPages {}
+    }
+    return FolderDeleted {}
+  }
   command CreateVaultBesideBigs {
     input request_key: string<128>
     input org_id: uuid
@@ -486,7 +523,7 @@ contract ObservationRecheck version 1 {
 }
 "#;
 
-const COMMANDS: [&str; 17] = [
+const COMMANDS: [&str; 18] = [
     "CreateVault",
     "CreateBig",
     "ReadAll",
@@ -500,6 +537,7 @@ const COMMANDS: [&str; 17] = [
     "CreatePage",
     "ShrinkPage",
     "DeleteFolder",
+    "DeleteFolderBesideThirteenBigs",
     "CreateVaultBesideBigs",
     "CreateShelf",
     "CreateShelfCard",
@@ -2092,4 +2130,89 @@ fn a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal() {
         ],
         "CardExists",
     );
+}
+
+/// ADR-0424 Amendment 5: hidden cascade children are charged outside the
+/// read state. A visible delete padded to the largest read set that still
+/// deletes with no hidden child gives the same answer with 1 and with 12
+/// hidden children, and one byte more refuses all three alike, so padding
+/// cannot count hidden children. RED before Amendment 5: one hidden child
+/// answered `ResourceLimit` where none deleted the folder.
+// req: RAP-007
+#[test]
+fn hidden_cascade_children_never_tip_the_read_state_bound() {
+    let harness = Harness::new("read-state-margin", 0x6e);
+    let megabyte = "p".repeat(MEGABYTE);
+    harness.create_bigs(13, &megabyte);
+    // Visible reads: 13 x 1 MB bigs, the folder, three open 1 MB pages and
+    // one open padding page. Four visible and 12 hidden children stay within
+    // the cascade's declared maximum of 16.
+    let mut next_folder: u8 = 0x80;
+    let mut delete = |padding: usize, hidden: u8| -> String {
+        let folder = next_folder;
+        next_folder += 1;
+        harness.create_folder(folder, &"f".repeat(700_000), 0, true, "p");
+        let page = |page_id: u8, open: bool, body: &str| {
+            harness.expect_outcome(
+                "CreatePage",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("folder_id", CanonicalValue::Uuid([folder; 16])),
+                    ("page_id", CanonicalValue::Uuid([page_id; 16])),
+                    ("open", CanonicalValue::Bool(open)),
+                    ("body", CanonicalValue::string(body).expect("body")),
+                ],
+                "PageCreated",
+            );
+        };
+        page(0xb0, true, &"v".repeat(padding));
+        for visible in 0..3u8 {
+            page(0xa0 | visible, true, &megabyte);
+        }
+        for hidden_page in 0..hidden {
+            page(hidden_page, false, "p");
+        }
+        let mut fields = vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            (
+                "folder_ids",
+                CanonicalValue::list(vec![CanonicalValue::Uuid([folder; 16])]).expect("folder ids"),
+            ),
+        ];
+        let names = [
+            "big0", "big1", "big2", "big3", "big4", "big5", "big6", "big7", "big8", "big9",
+            "big10", "big11", "big12",
+        ];
+        for (big, name) in names.into_iter().enumerate() {
+            fields.push((name, CanonicalValue::Uuid([0x50 | big as u8; 16])));
+        }
+        match harness.execute(harness.prepare("DeleteFolderBesideThirteenBigs", fields)) {
+            Ok(result) => outcome_or_failure(&harness, "DeleteFolderBesideThirteenBigs", &result),
+            Err(error) => format!("{:?}", error.kind()),
+        }
+    };
+    // The largest padding that still deletes with no hidden child.
+    let (mut fits, mut over) = (1usize, MEGABYTE);
+    assert_eq!(delete(fits, 0), "FolderDeleted");
+    assert_eq!(delete(over, 0), "ResourceLimit");
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if delete(middle, 0) == "FolderDeleted" {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    for hidden in [0, 1, 12] {
+        assert_eq!(
+            delete(fits, hidden),
+            "FolderDeleted",
+            "{hidden} hidden children changed the answer at the margin"
+        );
+        assert_eq!(
+            delete(over, hidden),
+            "ResourceLimit",
+            "{hidden} hidden children changed the answer past the margin"
+        );
+    }
 }

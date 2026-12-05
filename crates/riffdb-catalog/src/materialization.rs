@@ -1059,22 +1059,27 @@ fn analyze_snapshot(
             EntityObservationPosition::CascadePredecessor(position),
             observation,
         )?;
-        // A hidden predecessor held for its delete record is charged as a
-        // missing key, so its lineage nulls are not charged either (ADR-0424
-        // Amendment 2 item 3).
-        if snapshot
+        // A hidden predecessor held for its delete record is charged outside
+        // the read state, so neither its lineage nulls nor its mask are
+        // charged (ADR-0424 Amendment 5).
+        let held = snapshot
             .held_cascade_positions()
             .binary_search(&position)
-            .is_ok()
-        {
+            .is_ok();
+        if held {
             analysis.inserted_fields = 0;
         }
+        let mut uncharged_bytes = 0usize;
         retain_analysis(
             analysis,
             &mut cascade_masks,
             &mut binding_masks,
             &mut root_masks,
-            &mut combined_bytes,
+            if held {
+                &mut uncharged_bytes
+            } else {
+                &mut combined_bytes
+            },
             &mut structural_mask_bytes,
             &mut resource_limit,
         )?;

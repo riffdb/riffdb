@@ -199,12 +199,17 @@ are not part of the `v0.2.5` artifacts.
   - A `create` binding over an occupied key counts the existing row as a
     missing key, protected or not, and takes its duplicate outcome whatever
     the row's size. A cascade child the principal may not read is still
-    deleted with its parent but counts as a missing key. If deleting hidden
+    deleted with its parent, but neither it nor its discovery counts against
+    the command's read limits, so padding visible reads cannot count hidden
+    children (ADR-0424 Amendment 5). If deleting hidden
     children would pass the command's write limit, the delete takes the
     cascade's declared refusal and writes nothing, instead of `ResourceLimit`
     or `StorageUnavailable` (ADR-0424 Amendment 2). That refusal is the only
     answer hidden children can change: a caller who can delete can bound a
-    hidden subtree's aggregate size by varying the visible children.
+    hidden subtree's aggregate size by varying the visible children, and
+    since the refusal over a cascade's declared maximum counts hidden
+    children too, a caller who can create visible children can learn a
+    hidden count up to that maximum.
   - A cascade child hidden from the principal that it may not delete now
     takes the cascade's declared refusal, with nothing written, instead of
     `AuthorizationDenied`, which disclosed that a hidden child existed
