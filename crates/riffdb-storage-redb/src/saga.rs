@@ -615,10 +615,12 @@ fn coordinator_for(shared: &Arc<crate::store::SharedRedb>) -> Arc<SagaStoreCoord
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.retain(|(weak, _)| weak.strong_count() > 0);
+    // Matched by address, never by upgrading: an upgrade here could become
+    // another store's last owner and run its close on this thread, after its
+    // owner's drop had returned. A live Weak keeps its allocation, so no
+    // other store can share the address.
     for (weak, coord) in guard.iter() {
-        if let Some(upgraded) = weak.upgrade()
-            && Arc::ptr_eq(&upgraded, shared)
-        {
+        if std::ptr::eq(weak.as_ptr(), Arc::as_ptr(shared)) {
             return Arc::clone(coord);
         }
     }
@@ -1447,6 +1449,7 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
 mod tests {
     use std::num::NonZeroU64;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use riffdb_storage_api::{
         ApplicationInstallationCampaignRepository, ApplicationInstallationCampaignWriteResultV1,
@@ -1556,6 +1559,44 @@ mod tests {
             .collect();
         parts.row_format = riffdb_types::SagaRowFormatV1::V2;
         parts.build().expect("V2 row")
+    }
+
+    // req: WF-002
+    #[test]
+    fn each_store_keeps_one_coordinator_and_a_lookup_holds_no_store() {
+        let open = |seed| {
+            let path = TestPath::new();
+            let mut store = RedbStore::open(&path.0).expect("open");
+            store
+                .initialize_database(DatabaseId::from_bytes(uuid(seed)).expect("database"))
+                .expect("initialize");
+            let ports = RedbDormantPorts {
+                shared: store.shared,
+            }
+            .into_operational_after_catalog_validation()
+            .expect("activate");
+            (path, ports)
+        };
+        let (_first_path, first) = open(0x31);
+        let (_second_path, second) = open(0x32);
+        let first_coordinator = first.saga_coordinator();
+        assert!(Arc::ptr_eq(&first_coordinator, &first.saga_coordinator()));
+        assert!(!Arc::ptr_eq(&first_coordinator, &second.saga_coordinator()));
+        // Looking up one store never takes a strong reference to another,
+        // so the other's owner stays its last owner.
+        let strong = Arc::strong_count(&second.shared);
+        for _ in 0..64 {
+            first.saga_coordinator();
+        }
+        assert_eq!(Arc::strong_count(&second.shared), strong);
+        let second_store = Arc::downgrade(&second.shared);
+        drop(second);
+        assert_eq!(
+            second_store.strong_count(),
+            0,
+            "the owner's drop closed the store"
+        );
+        assert!(Arc::ptr_eq(&first_coordinator, &first.saga_coordinator()));
     }
 
     // req: WF-002, WF-005, ID-001, ID-002
