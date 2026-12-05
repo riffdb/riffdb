@@ -142,7 +142,7 @@ Options considered: a sentinel version invents a value; a new error kind or
 operator remedy reaches every SDK as well and leaves `ContractMismatch`
 meaning only a stale caller.
 
-### Amendment 3: the no-contract answer follows authentication (proposed 2026-12-05; exact text not yet accepted)
+### Amendment 3: the no-contract answer follows authentication (accepted 2026-12-05; exact text accepted in session at f8baf9f61)
 
 Amendment 1 places its refusal before any receipt, read or authorization but
 not relative to authentication, and the route answers before authenticating:
