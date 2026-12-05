@@ -2284,7 +2284,7 @@ impl fmt::Display for ServerConfigError {
                 );
             }
             Self::ControlPlanePolicyDisagrees => {
-                "`commit_acknowledgement` and `quorum_ack_followers` in [server.replication] disagree with the control plane's replicated policy; set them to it, remove them, or change the policy with `riffdb cluster policy`"
+                "`commit_acknowledgement` and `quorum_ack_followers` in [server.replication] disagree with the control plane's replicated policy; set them to that policy or remove them"
             }
             Self::ControlPlaneDatabase => {
                 "a control plane governs exactly one database, the one it names; configure that database alone"
@@ -2292,7 +2292,7 @@ impl fmt::Display for ServerConfigError {
             Self::ControlStoreWithoutControlPlane { alias } => {
                 return write!(
                     formatter,
-                    "a control store is beside database '{alias}' but no control plane is configured; configure the node's control plane, or remove it from the cluster with `riffdb cluster member remove` before deleting the control store"
+                    "a control store is beside database '{alias}' but no control plane is configured; the database is a control-plane cluster member, which this release can neither configure nor remove from its cluster: start it with the release that created its control store, and do not delete the control store"
                 );
             }
         })

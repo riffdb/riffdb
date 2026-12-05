@@ -533,6 +533,14 @@ impl OperationalEvent<'_> {
             Self::Failure(error) => {
                 use crate::daemon::DaemonError;
                 let mut attributes = json!({"cause": error.kind()});
+                if let DaemonError::Config(source) = error {
+                    // A configuration refused after logging started (such as
+                    // a control store without its control plane) carries the
+                    // same bounded,
+                    // value-redacted diagnostic an unlogged start prints, so
+                    // the operator sees its cause and remedy.
+                    attributes["refusal"] = json!(format!("RDB-CONFIG-0001: {source}"));
+                }
                 if let DaemonError::GraphBuild(source) = error {
                     attributes["class"] = json!(source.class());
                 }

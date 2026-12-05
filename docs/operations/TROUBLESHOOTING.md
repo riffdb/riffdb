@@ -36,6 +36,14 @@ an earlier build, which records no store instance identity, is refused as
 there, the store was moved or deleted under its role state. Give each daemon
 its own data directory; see
 [One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory).
+If it says a control store is beside the database but no control plane is
+configured, the database is a control-plane cluster member, which this release
+can neither configure nor remove from its cluster: start it with the release
+that created its control store, and do not delete the control store (see
+[Follower Administration](FOLLOWER-ADMINISTRATION.md)). With operational
+logging on, a configuration refused after logging starts, such as this one,
+appears as the `refusal` attribute of the `RDB-LOG-0004` start failure record,
+with the same `RDB-CONFIG-0001` text.
 
 If stderr reports `RDB-FORMAT-0101 ... unsupported_format` with
 `action=use_newer_release`, the database was written by a newer RiffDB

@@ -160,6 +160,59 @@ fn a_configuration_relying_on_the_removed_custom_election_refuses_to_start() -> 
     Ok(())
 }
 
+// A database with a control store beside it refuses to start without its
+// control plane, before any listener opens. This release ships no control-plane
+// configuration and no `riffdb cluster` commands, so the refusal names only a
+// remedy an operator can act on and warns against deleting the store
+// (docs/operations/FOLLOWER-ADMINISTRATION.md).
+// req: CPC-014
+#[test]
+fn a_control_store_without_a_control_plane_names_a_shipped_remedy() -> TestResult<()> {
+    let root = TestRoot::new("control-store-without-plane")?;
+    let paths = ProcessPaths::new(root.path())?;
+    let config =
+        paths.write_config("toml.redb", "127.0.0.1:0", "quorum", "riffdb-grpc-loopback")?;
+    let control = riffdb_storage_redb::control_store_path(&paths.toml_database);
+    fs::write(&control, b"")?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    let mut child = command
+        .arg("--config")
+        .arg(&config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"shutdown\n");
+    }
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        !output.status.success(),
+        "the member reached daemon startup"
+    );
+    assert!(output.stdout.is_empty(), "the member opened the listener");
+    assert!(
+        !stderr.contains("riffdb cluster"),
+        "the refusal names a command this release does not ship: {stderr}"
+    );
+    // The refusal comes after logging starts, so the lifecycle failure event
+    // must carry it: `cause: config` alone does not say what to do.
+    assert!(
+        stderr.contains(
+            "RDB-CONFIG-0001: a control store is beside database 'default' but no control plane is configured; the database is a control-plane cluster member, which this release can neither configure nor remove from its cluster: start it with the release that created its control store, and do not delete the control store"
+        ),
+        "the refusal does not name its cause and remedy: {stderr}"
+    );
+    assert!(
+        !stderr.contains(root.path().to_str().ok_or("non-UTF-8 root")?),
+        "the refusal discloses a path: {stderr}"
+    );
+    assert!(control.exists(), "the refusal removed the control store");
+    Ok(())
+}
+
 #[test]
 // req: REP-003, REC-001
 fn two_named_databases_start_on_one_listener_and_create_isolated_files() -> TestResult<()> {
