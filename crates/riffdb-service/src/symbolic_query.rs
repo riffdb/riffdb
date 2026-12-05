@@ -35,8 +35,8 @@ pub use riffdb_catalog::{
 };
 use riffdb_catalog::{
     ActiveQueryModuleExpectation, ApplicationCatalogAuthorityV1, ApplicationCatalogCandidatesV1,
-    PreparedQueryModuleActivation, PreparedReactiveModulePublication, ValidatedQueryModule,
-    ValidatedReactiveModule,
+    PreparedQueryModuleActivation, PreparedReactiveModulePublication, QueryModuleCatalogError,
+    ValidatedQueryModule, ValidatedReactiveModule,
 };
 use riffdb_columnar::ColumnPredicate;
 use riffdb_commit::{
@@ -2910,12 +2910,18 @@ async fn deploy_module(
         prepare_selected_contract(&service, &context, request.contract.selection(), OPERATION)
             .await?;
     ensure_selected_hash(&request.contract, &bundle)?;
-    let module = ValidatedQueryModule::compile(request.candidate, &bundle).map_err(|_| {
-        application_validation_failure(
-            ValidationCode::InvalidValue,
-            ApplicationErrorCode::QueryInvalid,
-        )
-    })?;
+    let module =
+        ValidatedQueryModule::compile(request.candidate, &bundle).map_err(|error| match error {
+            QueryModuleCatalogError::CompilerInvariant => {
+                service.internal_failure(OPERATION, InternalDefect::CompilerInvariant)
+            }
+            QueryModuleCatalogError::InvalidModule
+            | QueryModuleCatalogError::ContractMismatch
+            | QueryModuleCatalogError::IdentityMismatch => application_validation_failure(
+                ValidationCode::InvalidValue,
+                ApplicationErrorCode::QueryInvalid,
+            ),
+        })?;
     let descriptor = QueryModuleDescriptor::from_module(&module);
     let operation = OperationRequest::deploy_query_module(
         bundle.lineage().clone(),

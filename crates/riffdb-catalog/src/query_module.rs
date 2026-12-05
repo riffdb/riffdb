@@ -21,6 +21,9 @@ pub enum QueryModuleCatalogError {
     ContractMismatch,
     /// Canonical bytes and their asserted identity disagree.
     IdentityMismatch,
+    /// The module compiler broke one of its own invariants on source it had
+    /// already accepted (`RDB-QM011`): a defect, never a caller error.
+    CompilerInvariant,
 }
 
 impl QueryModuleCatalogError {
@@ -31,6 +34,7 @@ impl QueryModuleCatalogError {
             Self::InvalidModule => "query module is invalid",
             Self::ContractMismatch => "query module contract does not match",
             Self::IdentityMismatch => "query module identity does not match",
+            Self::CompilerInvariant => "query module compiler invariant failed",
         }
     }
 }
@@ -202,7 +206,16 @@ impl PreparedQueryModuleActivation {
 }
 
 fn map_module_error(error: riffdb_query_module::QueryModuleError) -> QueryModuleCatalogError {
-    match error.kind() {
+    map_module_error_kind(error.kind())
+}
+
+/// Classifies a module compilation failure at the catalog boundary.
+///
+/// A canonical form that does not reproduce an accepted query is the
+/// compiler's own defect (`RDB-QM011`, `internal_invariant`), so it is kept
+/// apart from every caller-correctable refusal.
+const fn map_module_error_kind(kind: QueryModuleErrorKind) -> QueryModuleCatalogError {
+    match kind {
         QueryModuleErrorKind::ContractMismatch => QueryModuleCatalogError::ContractMismatch,
         QueryModuleErrorKind::IdentityMismatch => QueryModuleCatalogError::IdentityMismatch,
         QueryModuleErrorKind::InvalidName
@@ -212,7 +225,41 @@ fn map_module_error(error: riffdb_query_module::QueryModuleError) -> QueryModule
         | QueryModuleErrorKind::InvalidQuery
         | QueryModuleErrorKind::InvalidContract
         | QueryModuleErrorKind::InvalidEncoding
-        | QueryModuleErrorKind::UnsupportedVersion
-        | QueryModuleErrorKind::CanonicalFormMismatch => QueryModuleCatalogError::InvalidModule,
+        | QueryModuleErrorKind::UnsupportedVersion => QueryModuleCatalogError::InvalidModule,
+        QueryModuleErrorKind::CanonicalFormMismatch => QueryModuleCatalogError::CompilerInvariant,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // req: RQL-005
+    #[test]
+    fn a_canonical_form_mismatch_is_a_compiler_invariant_not_an_invalid_module() {
+        assert_eq!(
+            map_module_error_kind(QueryModuleErrorKind::CanonicalFormMismatch),
+            QueryModuleCatalogError::CompilerInvariant
+        );
+        for kind in [
+            QueryModuleErrorKind::InvalidName,
+            QueryModuleErrorKind::LimitExceeded,
+            QueryModuleErrorKind::DuplicateQuery,
+            QueryModuleErrorKind::QueryNameMismatch,
+            QueryModuleErrorKind::InvalidQuery,
+            QueryModuleErrorKind::InvalidContract,
+            QueryModuleErrorKind::InvalidEncoding,
+            QueryModuleErrorKind::UnsupportedVersion,
+        ] {
+            assert_eq!(
+                map_module_error_kind(kind),
+                QueryModuleCatalogError::InvalidModule,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            QueryModuleCatalogError::CompilerInvariant.safe_message(),
+            "query module compiler invariant failed"
+        );
     }
 }

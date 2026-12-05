@@ -1298,6 +1298,8 @@ pub(crate) enum InternalDefect {
     UnterminatedAudit,
     ProofMismatch,
     LowerIntegrity,
+    /// A compiler broke its own invariant on one request's accepted source.
+    CompilerInvariant,
 }
 
 impl InternalDefect {
@@ -1310,7 +1312,7 @@ impl InternalDefect {
             Self::Panic | Self::UnterminatedAudit | Self::LowerIntegrity => {
                 riffdb_errors::DefectScope::Process
             }
-            Self::ProofMismatch => riffdb_errors::DefectScope::Request,
+            Self::ProofMismatch | Self::CompilerInvariant => riffdb_errors::DefectScope::Request,
         }
     }
 }
@@ -1322,6 +1324,7 @@ impl fmt::Display for InternalDefect {
             Self::UnterminatedAudit => "service operation omitted its terminal audit",
             Self::ProofMismatch => "checked service proofs did not join",
             Self::LowerIntegrity => "lower semantic state failed integrity",
+            Self::CompilerInvariant => "query module compiler invariant failed",
         })
     }
 }

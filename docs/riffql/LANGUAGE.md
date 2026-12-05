@@ -122,6 +122,11 @@ parentheses add none. A `where` clause of 31 comparisons joined by `&&` is
 exactly 32 levels; a longer `&&`/`||` chain is refused with `RDB-QS006`
 spanning the expression, so compare one field with a `Set<...>` parameter using
 `in`, or split the query. Contract expressions use the same rule and limit.
+Module compilation also reparses each query's canonical form and requires it to
+plan and reformat identically. A mismatch is a compiler defect, not an
+authoring error: locally it is `RDB-QM011` (contact the operator) with no
+source span, and a server deploying the module answers with an internal error
+and an incident ID instead of the invalid-query error.
 Diagnostics are value-free and use stable `RDB-QS001` through `RDB-QS009`
 codes.
 
