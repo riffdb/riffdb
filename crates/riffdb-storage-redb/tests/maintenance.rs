@@ -1657,6 +1657,79 @@ fn a_failed_restore_of_a_missing_name_binds_no_artifact_and_never_refuses_startu
     );
 }
 
+// A restore that failed closed before it resolved any manifest binds no
+// artifact, so an entry that later appears under its name, even one that is
+// not a valid backup, never refuses startup on that receipt's account. The
+// same invalid entry under a name a manifest-bound receipt names still does.
+// req: REC-001
+#[test]
+fn a_failed_unbound_restore_tolerates_an_invalid_entry_under_its_name() {
+    /// The files, by name and content, that make up one invalid entry.
+    type InvalidEntry<'a> = &'a [(&'a str, &'a [u8])];
+    let cases: [(&str, InvalidEntry<'_>); 2] = [
+        ("junk-manifest", &[("manifest.riffdb", b"not a manifest")]),
+        ("junk-files", &[("unexpected", b"unexpected")]),
+    ];
+    for (case, entry) in cases {
+        let root = TestRoot::new(&format!("failed-unbound-restore-{case}"));
+        let database = root.join("database.redb");
+        let backup_root = root.join("backups");
+        initialize(&database);
+        let (mut storage, _) =
+            RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+        let mut restore = receipt(0x53, OfflineMaintenanceOperationKind::RestoreBackup);
+        restore
+            .record_source_database_id(database_id())
+            .expect("source identity");
+        storage
+            .create_or_read_receipt(&restore)
+            .expect("an earlier binary admitted the restore");
+        advance_offline(&mut restore);
+        restore
+            .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+                OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+            ))
+            .expect("fail the restore closed");
+        storage
+            .replace_receipt(&restore)
+            .expect("persist the failed-closed restore");
+        assert!(restore.manifest_identity().is_none());
+        let named = backup_root.join(backup_name().as_str());
+        fs::create_dir(&named).expect("an invalid entry appears under the name");
+        for (file, bytes) in entry {
+            fs::write(named.join(file), bytes).expect("write the invalid entry");
+        }
+        storage
+            .reconcile()
+            .unwrap_or_else(|error| panic!("{case}: the unbound receipt refused: {error:?}"));
+        drop(storage);
+        RedbMaintenanceStorage::open(&database, &backup_root)
+            .unwrap_or_else(|error| panic!("{case}: startup refused: {error:?}"));
+    }
+
+    // Control: a succeeded create binds its manifest, so the same invalid
+    // entry under its name is still refused.
+    let root = TestRoot::new("bound-create-invalid-entry");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    create_completed_named_backup(&mut storage, 0x54);
+    let named = backup_root.join(backup_name().as_str());
+    fs::write(named.join("manifest.riffdb"), b"not a manifest").expect("damage the manifest");
+    let error = storage
+        .reconcile()
+        .expect_err("a manifest-bound receipt keeps refusing an invalid backup");
+    assert!(
+        matches!(
+            error.kind(),
+            StorageErrorKind::CorruptData | StorageErrorKind::IncompatibleFormat
+        ),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn every_retirement_rename_and_delete_boundary_is_retry_safe() {
     for (ordinal, failpoint) in [
