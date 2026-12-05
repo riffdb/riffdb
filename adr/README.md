@@ -460,6 +460,7 @@ record with no front matter.
 | [0425](0425-indexed-selection-chooses-only-among-rows-its-policy-admits.md) | Indexed Selection Chooses Only Among Rows Its Policy Admits | Accepted | guarantee |
 | [0426](0426-language-front-ends-refuse-malformed-source-with-located-diagnostics.md) | Language Front Ends Refuse Malformed Source With Located Diagnostics | Accepted | surface |
 | [0427](0427-hidden-rows-change-no-observable-answer.md) | Hidden Rows Change No Observable Answer | Proposed | guarantee |
+| [0428](0428-one-row-authority-feeds-every-public-read-and-a-gate-proves-it.md) | One Row Authority Feeds Every Public Read And A Gate Proves It | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
