@@ -19,9 +19,9 @@
 - **Backup-name amendment accepted:** 2026-12-05, maintainer in session,
   exact text accepted as it stands at 4563eeb79; its decision 1 revised and
   accepted in session, 2026-12-05, exact text as it stands at f94ca9a20
-- **Pre-migration backup retirement and archive-name amendment:** Proposed
-  2026-12-05; both directions chosen by the maintainer in session, exact text
-  not yet accepted
+- **Pre-migration backup retirement and archive-name amendment:** Accepted
+  2026-12-05; maintainer, in session: exact text accepted as it stands at
+  d10a37a43
 - **Requires:** ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0009,
   ADR-0018, ADR-0019, ADR-0021, ADR-0025, ADR-0026, ADR-0027,
   ADR-0028, ADR-0032, ADR-0034, ADR-0037, ADR-0040, ADR-0041, and
@@ -465,7 +465,7 @@ Options considered: treating every failed retirement as consuming (the current
 behaviour) strands an intact backup; a separate public error kind per cause
 reaches every SDK for three refusals of one request field.
 
-### Proposed amendment: retiring a pre-migration backup and refusing an unconfigured archive name
+### Accepted amendment: retiring a pre-migration backup and refusing an unconfigured archive name
 
 This amendment has two parts: (a) a succeeded migration's backup becomes
 retirable, and (b) an archive restore naming no configured archive is refused
