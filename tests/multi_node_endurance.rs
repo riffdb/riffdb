@@ -24,27 +24,63 @@ use riffdb_testkit_server::endurance::validate::Classification;
 use riffdb_testkit_server::endurance::{FindingCode, canonical_bytes};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The threads that validate self-test cases at once. Each case builds and
+/// validates a complete campaign bundle, its whole history checked twice,
+/// about one CPU-second in a debug build; the cases are independent, each in
+/// its own directory. `.config/nextest.toml` reserves this many test threads
+/// for the tests that run every case.
+const CASE_WORKERS: usize = 4;
 
 fn run_cases(root: &Path, requirement: Option<&str>) -> usize {
     let cases = selftest::cases();
-    let mut failures = Vec::new();
-    let mut ran = 0;
-    for (index, case) in cases.iter().enumerate() {
-        if requirement.is_some_and(|r| r != case.requirement) {
-            continue;
-        }
-        ran += 1;
-        let result = selftest::run_case(case, root, index).expect("the case runs");
-        if let Some(mismatch) = result.mismatch {
-            failures.push(format!("{}: {mismatch}", case.name));
-        }
-    }
+    let selected = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| requirement.is_none_or(|r| r == case.requirement))
+        .collect::<Vec<_>>();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, CASE_WORKERS);
+    let mut outcomes = std::thread::scope(|scope| {
+        let handles = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut outcomes = Vec::new();
+                    while let Some(&(index, case)) =
+                        selected.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let result = selftest::run_case(case, root, index).expect("the case runs");
+                        outcomes.push((
+                            index,
+                            result
+                                .mismatch
+                                .map(|mismatch| format!("{}: {mismatch}", case.name)),
+                        ));
+                    }
+                    outcomes
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a case worker panicked"))
+            .collect::<Vec<_>>()
+    });
+    outcomes.sort_by_key(|(index, _)| *index);
+    assert_eq!(outcomes.len(), selected.len(), "every selected case ran");
+    let failures = outcomes
+        .into_iter()
+        .filter_map(|(_, failure)| failure)
+        .collect::<Vec<_>>();
     assert!(
         failures.is_empty(),
         "self-test mismatches:\n{}",
         failures.join("\n")
     );
-    ran
+    selected.len()
 }
 
 #[test]

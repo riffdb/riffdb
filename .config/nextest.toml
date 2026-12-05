@@ -200,6 +200,14 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 filter = 'binary_id(=riffdb-service::projected_read_acceptance) & (test(=a_small_match_pages_over_a_delta_larger_than_the_principal_budget) | test(=a_refresh_across_a_frontier_change_keeps_other_principals_cursors))'
 slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# The endurance validator self-test validates over 100 independent campaign
+# bundles, about one CPU-second each in a debug build, on CASE_WORKERS (4)
+# threads. Reserve those threads so its wall time stays near a quarter of the
+# serial 95 s, not the serial time on one oversubscribed slot.
+filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance) & test(=multi_node_endurance_validator_rejects_every_failure_class)'
+threads-required = 4
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"
