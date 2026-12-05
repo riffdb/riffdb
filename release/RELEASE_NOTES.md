@@ -209,8 +209,11 @@ are not part of the `v0.2.5` artifacts.
   agent retried a request that could never succeed. It is now a tool error
   result whose public error has class `invalid_argument` and recovery action
   `correct_request`, names no submitted value, and writes nothing. This
-  covers every fixed tool and the input of generated command and named-query
-  tools on both MCP surfaces.
+  covers every fixed tool and generated named-query input (such as a cursor
+  RiffDB never issued) on both MCP surfaces, and a request `riffdb-mcp`
+  converts from the caller's arguments that the Rust SDK refuses to send. A
+  fault in RiffDB's own adapter or bridge, such as a malformed discovered
+  schema or a request the bridge builds itself, remains the internal error.
 - **Outbox and event-consumer transitions commit through the journal
   (`ADR-0418`, `WP-1012`).** Under the `standard` profile every outbox claim,
   renewal, success, retry and dead letter, and every event-consumer lease,

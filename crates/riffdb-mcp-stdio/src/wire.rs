@@ -8,8 +8,23 @@ use riffdb_api_mcp::{
 };
 use riffdb_client_rust::{app_v1, v1};
 
+/// A refused conversion into a gRPC request: of the caller's arguments,
+/// which the caller must correct, or of a shape only a bridge defect yields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WireConversionError;
+pub(crate) struct WireConversionError {
+    caller_input: bool,
+}
+
+impl WireConversionError {
+    pub(crate) const INPUT: Self = Self { caller_input: true };
+    pub(crate) const INTERNAL: Self = Self {
+        caller_input: false,
+    };
+
+    pub(crate) const fn is_caller_input(self) -> bool {
+        self.caller_input
+    }
+}
 
 pub(crate) enum FixedGrpcRequest {
     ValidateContract(v1::ValidateContractRequest),
@@ -275,7 +290,7 @@ pub(crate) fn fixed_request_to_proto(
                     .map(|cursor| {
                         riffdb_api_mcp::decode_mcp_cursor(&cursor)
                             .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
-                            .map_err(|_| WireConversionError)
+                            .map_err(|_| WireConversionError::INPUT)
                     })
                     .transpose()?,
                 minimum_application_head: None,
@@ -387,7 +402,9 @@ pub(crate) fn fixed_request_to_proto(
                 event_ordinal: event_id.1,
             });
             if !nack {
-                return Err(WireConversionError);
+                // Decoding issues this arm only for a negative
+                // acknowledgement; anything else is the bridge's defect.
+                return Err(WireConversionError::INTERNAL);
             }
             FixedGrpcRequest::EventNack(v1::NegativeAcknowledgeEventStreamRequest {
                 request_id,
@@ -639,7 +656,7 @@ fn natural_value_to_proto(value: serde_json::Value) -> Result<v1::Value, WireCon
             if let Some(value) = value.as_u64() {
                 Kind::U64Value(value)
             } else {
-                Kind::I64Value(value.as_i64().ok_or(WireConversionError)?)
+                Kind::I64Value(value.as_i64().ok_or(WireConversionError::INPUT)?)
             }
         }
         serde_json::Value::String(value) => Kind::StringValue(value),
@@ -653,16 +670,16 @@ fn natural_value_to_proto(value: serde_json::Value) -> Result<v1::Value, WireCon
                 let components = values
                     .into_iter()
                     .map(|item| {
-                        let raw = item.as_f64().ok_or(WireConversionError)?;
+                        let raw = item.as_f64().ok_or(WireConversionError::INPUT)?;
                         let component = raw as f32;
                         component
                             .is_finite()
                             .then_some(component)
-                            .ok_or(WireConversionError)
+                            .ok_or(WireConversionError::INPUT)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let vector = riffdb_client_rust::CanonicalVector::new(components)
-                    .map_err(|_| WireConversionError)?;
+                    .map_err(|_| WireConversionError::INPUT)?;
                 Kind::VectorValue(v1::VectorValue {
                     components: vector.into_components(),
                 })
@@ -688,13 +705,13 @@ fn tagged_reactive_value_to_proto(
     let kind = value
         .remove("type")
         .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or(WireConversionError)?;
+        .ok_or(WireConversionError::INPUT)?;
     let wire = match kind.as_str() {
         "bool" if value.len() == 1 => Kind::BoolValue(
             value
                 .remove("value")
                 .and_then(|value| value.as_bool())
-                .ok_or(WireConversionError)?,
+                .ok_or(WireConversionError::INPUT)?,
         ),
         "i64" if value.len() == 1 => Kind::I64Value(parse_tagged_i64(value.remove("value"))?),
         "u64" if value.len() == 1 => Kind::U64Value(parse_tagged_u64(value.remove("value"))?),
@@ -705,14 +722,14 @@ fn tagged_reactive_value_to_proto(
         "bytes" if value.len() == 1 => Kind::BytesValue(
             STANDARD
                 .decode(tagged_string(value.remove("value"))?)
-                .map_err(|_| WireConversionError)?,
+                .map_err(|_| WireConversionError::INPUT)?,
         ),
         "date" if value.len() == 1 => Kind::DateValue(v1::Date {
             days_since_unix_epoch: value
                 .remove("days_since_unix_epoch")
                 .and_then(|value| value.as_i64())
                 .and_then(|value| i32::try_from(value).ok())
-                .ok_or(WireConversionError)?,
+                .ok_or(WireConversionError::INPUT)?,
         }),
         "timestamp" if value.len() == 2 => Kind::TimestampValue(v1::Timestamp {
             seconds: parse_tagged_i64(value.remove("seconds"))?,
@@ -721,19 +738,19 @@ fn tagged_reactive_value_to_proto(
                 .and_then(|value| value.as_u64())
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|value| *value < 1_000_000_000)
-                .ok_or(WireConversionError)?,
+                .ok_or(WireConversionError::INPUT)?,
         }),
         "decimal" if matches!(value.len(), 3) => Kind::DecimalValue(v1::Decimal {
             coefficient_twos_complement: STANDARD
                 .decode(tagged_string(value.remove("coefficient_twos_complement"))?)
-                .map_err(|_| WireConversionError)?,
+                .map_err(|_| WireConversionError::INPUT)?,
             scale: tagged_u32(value.remove("scale"))?,
             precision: Some(tagged_u32(value.remove("precision"))?),
         }),
         "money" if value.len() == 2 => {
             let currency = tagged_string(value.remove("currency"))?;
             let Some(serde_json::Value::Object(amount)) = value.remove("amount") else {
-                return Err(WireConversionError);
+                return Err(WireConversionError::INPUT);
             };
             let v1::value::Kind::DecimalValue(amount) = tagged_reactive_value_to_proto(
                 std::iter::once((
@@ -744,9 +761,9 @@ fn tagged_reactive_value_to_proto(
                 .collect(),
             )?
             .kind
-            .ok_or(WireConversionError)?
+            .ok_or(WireConversionError::INPUT)?
             else {
-                return Err(WireConversionError);
+                return Err(WireConversionError::INPUT);
             };
             Kind::MoneyValue(v1::Money {
                 currency,
@@ -762,7 +779,7 @@ fn tagged_reactive_value_to_proto(
                 .transpose()?
                 .unwrap_or_default(),
         }),
-        _ => return Err(WireConversionError),
+        _ => return Err(WireConversionError::INPUT),
     };
     Ok(v1::Value { kind: Some(wire) })
 }
@@ -770,23 +787,23 @@ fn tagged_reactive_value_to_proto(
 fn tagged_string(value: Option<serde_json::Value>) -> Result<String, WireConversionError> {
     value
         .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or(WireConversionError)
+        .ok_or(WireConversionError::INPUT)
 }
 
 fn parse_tagged_i64(value: Option<serde_json::Value>) -> Result<i64, WireConversionError> {
     let value = tagged_string(value)?;
     if !canonical_signed_text(&value) {
-        return Err(WireConversionError);
+        return Err(WireConversionError::INPUT);
     }
-    value.parse().map_err(|_| WireConversionError)
+    value.parse().map_err(|_| WireConversionError::INPUT)
 }
 
 fn parse_tagged_u64(value: Option<serde_json::Value>) -> Result<u64, WireConversionError> {
     let value = tagged_string(value)?;
     if !canonical_unsigned_text(&value) {
-        return Err(WireConversionError);
+        return Err(WireConversionError::INPUT);
     }
-    value.parse().map_err(|_| WireConversionError)
+    value.parse().map_err(|_| WireConversionError::INPUT)
 }
 
 fn canonical_signed_text(value: &str) -> bool {
@@ -813,7 +830,7 @@ fn tagged_u32(value: Option<serde_json::Value>) -> Result<u32, WireConversionErr
     value
         .and_then(|value| value.as_u64())
         .and_then(|value| u32::try_from(value).ok())
-        .ok_or(WireConversionError)
+        .ok_or(WireConversionError::INPUT)
 }
 
 fn parse_tagged_uuid(value: &str) -> Result<[u8; 16], WireConversionError> {
@@ -826,7 +843,7 @@ fn parse_tagged_uuid(value: &str) -> Result<[u8; 16], WireConversionError> {
             }
         })
     {
-        return Err(WireConversionError);
+        return Err(WireConversionError::INPUT);
     }
     let compact = value
         .bytes()
@@ -835,10 +852,10 @@ fn parse_tagged_uuid(value: &str) -> Result<[u8; 16], WireConversionError> {
     let mut output = [0_u8; 16];
     for (index, pair) in compact.chunks_exact(2).enumerate() {
         output[index] = u8::from_str_radix(
-            std::str::from_utf8(pair).map_err(|_| WireConversionError)?,
+            std::str::from_utf8(pair).map_err(|_| WireConversionError::INPUT)?,
             16,
         )
-        .map_err(|_| WireConversionError)?;
+        .map_err(|_| WireConversionError::INPUT)?;
     }
     Ok(output)
 }

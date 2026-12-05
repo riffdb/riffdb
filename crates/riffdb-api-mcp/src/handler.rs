@@ -1229,6 +1229,19 @@ impl McpBackendError {
             )),
         ))
     }
+
+    /// Classifies a refused tool-argument conversion: the caller's
+    /// arguments are [`McpBackendError::invalid_input`], while an adapter
+    /// tag or discovered schema the decoder cannot drive stays the internal
+    /// [`McpBackendError::InvalidResponse`].
+    #[must_use]
+    pub fn from_conversion(error: crate::McpConversionError) -> Self {
+        if error.is_caller_input() {
+            Self::invalid_input()
+        } else {
+            Self::InvalidResponse
+        }
+    }
 }
 
 impl fmt::Debug for McpBackendError {

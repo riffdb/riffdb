@@ -174,7 +174,10 @@ pub struct McpPresentedHash([u8; 32]);
 impl McpPresentedHash {
     /// Checks the exact hash width.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, McpConversionError> {
-        bytes.try_into().map(Self).map_err(|_| McpConversionError)
+        bytes
+            .try_into()
+            .map(Self)
+            .map_err(|_| McpConversionError::INPUT)
     }
 
     /// Returns the exact bytes.
@@ -405,8 +408,8 @@ pub enum McpPresentedValue {
 impl McpPresentedValue {
     /// Validates and constructs the canonical fixed-tool vector presentation.
     pub fn vector(components: Vec<f32>) -> Result<Self, McpConversionError> {
-        let vector =
-            riffdb_types::CanonicalVector::new(components).map_err(|_| McpConversionError)?;
+        let vector = riffdb_types::CanonicalVector::new(components)
+            .map_err(|_| McpConversionError::INPUT)?;
         Ok(Self::Vector {
             components: vector
                 .components()
@@ -958,7 +961,7 @@ pub fn decode_fixed_tool_request(
         21 => {
             let request: RawEventAck = arguments.deserialize().map_err(conversion)?;
             if request.leases.is_empty() || request.leases.len() > MAX_EVENT_ACK_LEASES {
-                return Err(McpConversionError);
+                return Err(McpConversionError::INPUT);
             }
             let leases = request
                 .leases
@@ -971,7 +974,7 @@ pub fn decode_fixed_tool_request(
                 })
                 .collect::<Result<Vec<_>, McpConversionError>>()?;
             if !leases.windows(2).all(|pair| pair[0].0 < pair[1].0) {
-                return Err(McpConversionError);
+                return Err(McpConversionError::INPUT);
             }
             Ok(McpFixedToolRequest::EventAck {
                 module_hash: parse_hash32(&request.module_hash)?,
@@ -1114,7 +1117,7 @@ pub fn decode_fixed_tool_request(
             let outdated_models = match request.kind.as_str() {
                 "stale_entities" => false,
                 "outdated_model_entities" => true,
-                _ => return Err(McpConversionError),
+                _ => return Err(McpConversionError::INPUT),
             };
             Ok(McpFixedToolRequest::InspectVectorState {
                 contract: request.contract.try_into()?,
@@ -1133,7 +1136,8 @@ pub fn decode_fixed_tool_request(
                 },
             })
         }
-        _ => Err(McpConversionError),
+        // A tag the fixed registry never issues is the adapter's defect.
+        _ => Err(McpConversionError::INTERNAL),
     }
 }
 
@@ -1149,7 +1153,7 @@ pub fn decode_dynamic_command_input(
     let value: Value = arguments.deserialize().map_err(conversion)?;
     let schema = Value::Object(schema.json_object());
     let McpSubmittedValue::Record(fields) = decode_schema_value(&schema, &value, 0)? else {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INPUT);
     };
     Ok(fields)
 }
@@ -1159,10 +1163,13 @@ fn decode_schema_value(
     value: &Value,
     depth: usize,
 ) -> Result<McpSubmittedValue, McpConversionError> {
+    // Failures of the discovered schema's own shape are internal; only a
+    // value the schema admits but that cannot be represented is the
+    // caller's.
     if depth > MAX_SCHEMA_DECODE_DEPTH {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INTERNAL);
     }
-    let object = schema.as_object().ok_or(McpConversionError)?;
+    let object = schema.as_object().ok_or(McpConversionError::INTERNAL)?;
     if let Some(branches) = object.get("oneOf").and_then(Value::as_array) {
         if value.is_null() {
             return Ok(McpSubmittedValue::Null);
@@ -1176,7 +1183,7 @@ fn decode_schema_value(
                     .and_then(Value::as_str)
                     != Some("null")
             })
-            .ok_or(McpConversionError)?;
+            .ok_or(McpConversionError::INTERNAL)?;
         return decode_schema_value(branch, value, depth + 1);
     }
 
@@ -1184,17 +1191,17 @@ fn decode_schema_value(
         Some("boolean") => value
             .as_bool()
             .map(McpSubmittedValue::Bool)
-            .ok_or(McpConversionError),
+            .ok_or(McpConversionError::INPUT),
         Some("integer") => decode_schema_integer(object, value),
         Some("string") => decode_schema_string(object, value),
         Some("array") => {
             if object.contains_key(JSON_VECTOR_DIMENSION) {
                 return decode_schema_vector(object, value);
             }
-            let item_schema = object.get("items").ok_or(McpConversionError)?;
+            let item_schema = object.get("items").ok_or(McpConversionError::INTERNAL)?;
             let values = value
                 .as_array()
-                .ok_or(McpConversionError)?
+                .ok_or(McpConversionError::INPUT)?
                 .iter()
                 .map(|value| decode_schema_value(item_schema, value, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1202,29 +1209,29 @@ fn decode_schema_value(
         }
         Some("object") => {
             if is_timestamp_schema(object) {
-                let value = value.as_object().ok_or(McpConversionError)?;
+                let value = value.as_object().ok_or(McpConversionError::INPUT)?;
                 return Ok(McpSubmittedValue::Timestamp {
                     seconds: parse_i64(
                         value
                             .get("seconds")
                             .and_then(Value::as_str)
-                            .ok_or(McpConversionError)?,
+                            .ok_or(McpConversionError::INPUT)?,
                     )?,
                     nanos: value
                         .get("nanos")
                         .and_then(Value::as_u64)
                         .and_then(|value| u32::try_from(value).ok())
-                        .ok_or(McpConversionError)?,
+                        .ok_or(McpConversionError::INPUT)?,
                 });
             }
             let properties = object
                 .get("properties")
                 .and_then(Value::as_object)
-                .ok_or(McpConversionError)?;
-            let values = value.as_object().ok_or(McpConversionError)?;
+                .ok_or(McpConversionError::INTERNAL)?;
+            let values = value.as_object().ok_or(McpConversionError::INPUT)?;
             let mut fields = Vec::with_capacity(values.len());
             for (name, value) in values {
-                let field_schema = properties.get(name).ok_or(McpConversionError)?;
+                let field_schema = properties.get(name).ok_or(McpConversionError::INPUT)?;
                 fields.push(McpSubmittedField {
                     identity: McpSubmittedFieldIdentity::Name(name.clone()),
                     value: decode_schema_value(field_schema, value, depth + 1)?,
@@ -1232,7 +1239,7 @@ fn decode_schema_value(
             }
             Ok(McpSubmittedValue::Record(fields))
         }
-        _ => Err(McpConversionError),
+        _ => Err(McpConversionError::INTERNAL),
     }
 }
 
@@ -1245,7 +1252,7 @@ fn decode_schema_vector(
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .and_then(riffdb_types::VectorDimension::new)
-        .ok_or(McpConversionError)?;
+        .ok_or(McpConversionError::INTERNAL)?;
     let declared = u64::from(dimension.get());
     if schema.get("minItems").and_then(Value::as_u64) != Some(declared)
         || schema.get("maxItems").and_then(Value::as_u64) != Some(declared)
@@ -1256,20 +1263,20 @@ fn decode_schema_vector(
             .and_then(Value::as_str)
             != Some("number")
     {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INTERNAL);
     }
-    let components = value.as_array().ok_or(McpConversionError)?;
+    let components = value.as_array().ok_or(McpConversionError::INPUT)?;
     if components.len() != dimension.get() as usize {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INPUT);
     }
     let components = components
         .iter()
         .map(|component| component.as_f64().map(|value| value as f32))
         .collect::<Option<Vec<_>>>()
-        .ok_or(McpConversionError)?;
+        .ok_or(McpConversionError::INPUT)?;
     riffdb_types::CanonicalVector::new(components)
         .map(McpSubmittedValue::Vector)
-        .map_err(|_| McpConversionError)
+        .map_err(|_| McpConversionError::INPUT)
 }
 
 fn decode_schema_integer(
@@ -1284,36 +1291,36 @@ fn decode_schema_integer(
             .as_i64()
             .and_then(|value| i32::try_from(value).ok())
             .map(McpSubmittedValue::Date)
-            .ok_or(McpConversionError);
+            .ok_or(McpConversionError::INPUT);
     }
     if minimum == Some(i64::MIN) && maximum_i64 == Some(i64::MAX) {
         return value
             .as_i64()
             .map(McpSubmittedValue::I64)
-            .ok_or(McpConversionError);
+            .ok_or(McpConversionError::INPUT);
     }
     if minimum == Some(0) && maximum_u64 == Some(u64::MAX) {
         return value
             .as_u64()
             .map(McpSubmittedValue::U64)
-            .ok_or(McpConversionError);
+            .ok_or(McpConversionError::INPUT);
     }
-    Err(McpConversionError)
+    Err(McpConversionError::INTERNAL)
 }
 
 fn decode_schema_string(
     schema: &Map<String, Value>,
     value: &Value,
 ) -> Result<McpSubmittedValue, McpConversionError> {
-    let text = value.as_str().ok_or(McpConversionError)?;
+    let text = value.as_str().ok_or(McpConversionError::INPUT)?;
     if let (Some(precision), Some(scale)) = (
         schema
             .get("x-riffdb-decimalPrecision")
             .and_then(Value::as_u64),
         schema.get("x-riffdb-decimalScale").and_then(Value::as_u64),
     ) {
-        let precision = u8::try_from(precision).map_err(|_| McpConversionError)?;
-        let scale = u8::try_from(scale).map_err(|_| McpConversionError)?;
+        let precision = u8::try_from(precision).map_err(|_| McpConversionError::INTERNAL)?;
+        let scale = u8::try_from(scale).map_err(|_| McpConversionError::INTERNAL)?;
         let coefficient = parse_decimal_coefficient(text, scale)?;
         if let Some(currency) = schema.get("x-riffdb-moneyCurrency").and_then(Value::as_str) {
             return Ok(McpSubmittedValue::Money {
@@ -1341,7 +1348,7 @@ fn decode_schema_string(
     if schema.get("x-riffdb-maxUtf8Bytes").is_some() {
         return Ok(McpSubmittedValue::String(text.to_owned()));
     }
-    Err(McpConversionError)
+    Err(McpConversionError::INTERNAL)
 }
 
 fn is_timestamp_schema(schema: &Map<String, Value>) -> bool {
@@ -1612,7 +1619,7 @@ impl McpFixedResultPayload {
     pub fn from_serializable<T: Serialize>(value: &T) -> Result<Self, McpConversionError> {
         let value = serde_json::to_value(value).map_err(conversion)?;
         if !value.is_object() {
-            return Err(McpConversionError);
+            return Err(McpConversionError::INPUT);
         }
         crate::bounded_json::encoded_len(&value, crate::MCP_OUTBOUND_MESSAGE_MAX_BYTES)
             .map_err(conversion)?;
@@ -1622,11 +1629,11 @@ impl McpFixedResultPayload {
     /// Creates a payload from complete UTF-8 JSON object bytes.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, McpConversionError> {
         if bytes.len() > crate::MCP_OUTBOUND_MESSAGE_MAX_BYTES {
-            return Err(McpConversionError);
+            return Err(McpConversionError::INPUT);
         }
         let value: Value = serde_json::from_slice(bytes).map_err(conversion)?;
         if !value.is_object() {
-            return Err(McpConversionError);
+            return Err(McpConversionError::INPUT);
         }
         crate::bounded_json::encoded_len(&value, crate::MCP_OUTBOUND_MESSAGE_MAX_BYTES)
             .map_err(conversion)?;
@@ -1647,7 +1654,7 @@ pub fn compose_fixed_tool_result(
     payload: Option<McpFixedResultPayload>,
 ) -> Result<McpToolResult, McpConversionError> {
     if branch.tag() != tag {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INPUT);
     }
     let value = match (branch.payload_mode(), payload) {
         (PayloadMode::Unit, None) if branch == McpFixedResultBranch::GetOutcomeNotFound => {
@@ -1666,23 +1673,46 @@ pub fn compose_fixed_tool_result(
             Value::Object(object)
         }
         (PayloadMode::Root, Some(payload)) => payload.0,
-        _ => return Err(McpConversionError),
+        _ => return Err(McpConversionError::INPUT),
     };
     let registry = fixed_tool_registry().map_err(conversion)?;
     let definition = registry
         .tools()
         .get(usize::from(tag).saturating_sub(1))
         .filter(|definition| definition.kind() == tag)
-        .ok_or(McpConversionError)?;
+        .ok_or(McpConversionError::INPUT)?;
     RiffDbSchemaValidator
         .validate(definition.result_schema(), &value)
-        .map_err(|_| McpConversionError)?;
+        .map_err(|_| McpConversionError::INPUT)?;
     McpToolResult::from_serializable(&value).map_err(conversion)
 }
 
 /// Closed conversion failure that contains no submitted content.
+///
+/// It says whether the caller's schema-valid arguments were refused, which
+/// the caller must correct, or the adapter's own material was (an unknown
+/// fixed-tool tag, or a discovery schema whose shape the decoder does not
+/// support), which is an internal defect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct McpConversionError;
+pub struct McpConversionError {
+    caller_input: bool,
+}
+
+impl McpConversionError {
+    /// The caller's arguments cannot be converted.
+    const INPUT: Self = Self { caller_input: true };
+    /// The adapter's own tag or schema cannot drive the conversion.
+    const INTERNAL: Self = Self {
+        caller_input: false,
+    };
+
+    /// True when the caller's arguments, not the adapter's own tag or
+    /// schema, were refused.
+    #[must_use]
+    pub const fn is_caller_input(self) -> bool {
+        self.caller_input
+    }
+}
 
 impl fmt::Display for McpConversionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1693,7 +1723,7 @@ impl fmt::Display for McpConversionError {
 impl Error for McpConversionError {}
 
 fn conversion<T>(_: T) -> McpConversionError {
-    McpConversionError
+    McpConversionError::INPUT
 }
 
 #[derive(Deserialize)]
@@ -2140,7 +2170,7 @@ impl TryFrom<RawTaggedValue> for McpSubmittedValue {
             }),
             RawTaggedValue::Vector { components } => riffdb_types::CanonicalVector::new(components)
                 .map(Self::Vector)
-                .map_err(|_| McpConversionError),
+                .map_err(|_| McpConversionError::INPUT),
             RawTaggedValue::List { values } => values
                 .into_iter()
                 .map(TryInto::try_into)
@@ -2165,45 +2195,45 @@ fn parse_optional_u64(value: Option<String>) -> Result<Option<u64>, McpConversio
 }
 
 fn parse_u64(value: &str) -> Result<u64, McpConversionError> {
-    value.parse().map_err(|_| McpConversionError)
+    value.parse().map_err(|_| McpConversionError::INPUT)
 }
 
 fn parse_hash32(value: &str) -> Result<[u8; 32], McpConversionError> {
     parse_hex_bytes(value)?
         .try_into()
-        .map_err(|_| McpConversionError)
+        .map_err(|_| McpConversionError::INPUT)
 }
 
 fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, McpConversionError> {
     if value.is_empty() || !value.len().is_multiple_of(2) || value.len() > 512 {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INPUT);
     }
     value
         .as_bytes()
         .chunks_exact(2)
         .map(|pair| {
-            let pair = std::str::from_utf8(pair).map_err(|_| McpConversionError)?;
-            u8::from_str_radix(pair, 16).map_err(|_| McpConversionError)
+            let pair = std::str::from_utf8(pair).map_err(|_| McpConversionError::INPUT)?;
+            u8::from_str_radix(pair, 16).map_err(|_| McpConversionError::INPUT)
         })
         .collect()
 }
 
 fn parse_event_id(value: &str) -> Result<(u64, u32), McpConversionError> {
-    let (sequence, ordinal) = value.split_once(':').ok_or(McpConversionError)?;
+    let (sequence, ordinal) = value.split_once(':').ok_or(McpConversionError::INPUT)?;
     let sequence = parse_u64(sequence)?;
-    let ordinal = ordinal.parse().map_err(|_| McpConversionError)?;
+    let ordinal = ordinal.parse().map_err(|_| McpConversionError::INPUT)?;
     if sequence == 0 {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INPUT);
     }
     Ok((sequence, ordinal))
 }
 
 fn parse_i64(value: &str) -> Result<i64, McpConversionError> {
-    value.parse().map_err(|_| McpConversionError)
+    value.parse().map_err(|_| McpConversionError::INPUT)
 }
 
 fn parse_i128(value: &str) -> Result<i128, McpConversionError> {
-    value.parse().map_err(|_| McpConversionError)
+    value.parse().map_err(|_| McpConversionError::INPUT)
 }
 
 fn parse_decimal_coefficient(value: &str, scale: u8) -> Result<i128, McpConversionError> {
@@ -2220,7 +2250,9 @@ fn parse_decimal_coefficient(value: &str, scale: u8) -> Result<i128, McpConversi
 }
 
 fn decode_base64(value: &str) -> Result<Vec<u8>, McpConversionError> {
-    STANDARD.decode(value).map_err(|_| McpConversionError)
+    STANDARD
+        .decode(value)
+        .map_err(|_| McpConversionError::INPUT)
 }
 
 fn parse_uuid(value: &str) -> Result<[u8; 16], McpConversionError> {
@@ -2230,7 +2262,7 @@ fn parse_uuid(value: &str) -> Result<[u8; 16], McpConversionError> {
         || value.as_bytes().get(18) != Some(&b'-')
         || value.as_bytes().get(23) != Some(&b'-')
     {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INPUT);
     }
     let mut bytes = [0_u8; 16];
     let mut output = 0;
@@ -2242,10 +2274,10 @@ fn parse_uuid(value: &str) -> Result<[u8; 16], McpConversionError> {
         let nibble = match byte {
             b'0'..=b'9' => byte - b'0',
             b'a'..=b'f' => byte - b'a' + 10,
-            _ => return Err(McpConversionError),
+            _ => return Err(McpConversionError::INPUT),
         };
         if let Some(high) = high.take() {
-            let target = bytes.get_mut(output).ok_or(McpConversionError)?;
+            let target = bytes.get_mut(output).ok_or(McpConversionError::INPUT)?;
             *target = high << 4 | nibble;
             output += 1;
         } else {
@@ -2253,7 +2285,7 @@ fn parse_uuid(value: &str) -> Result<[u8; 16], McpConversionError> {
         }
     }
     if output != bytes.len() || high.is_some() {
-        return Err(McpConversionError);
+        return Err(McpConversionError::INPUT);
     }
     Ok(bytes)
 }
@@ -2344,8 +2376,45 @@ mod tests {
             vec![lease("9:0"), lease("7:0")],
             vec![lease("7:0"), lease("7:0")],
         ] {
-            assert!(decode_fixed_tool_request(21, &event_ack(refused)).is_err());
+            assert!(
+                decode_fixed_tool_request(21, &event_ack(refused))
+                    .is_err_and(McpConversionError::is_caller_input)
+            );
         }
+    }
+
+    #[test]
+    fn adapter_tag_and_schema_shape_failures_are_internal_not_caller_input() {
+        assert!(
+            decode_fixed_tool_request(0, &arguments(json!({})))
+                .is_err_and(|error| !error.is_caller_input())
+        );
+        // A plain string schema carries none of the representations the
+        // decoder supports: the discovered schema, not the caller, is at fault.
+        let source = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"properties":{"x":{"type":"string"}},"required":["x"],"type":"object"}"#;
+        let schema = SchemaDocument::from_public_parts(
+            "riffdb.command-input/unsupported/v1",
+            riffdb_types::hash_schema(source.as_bytes()).as_bytes(),
+            source,
+        )
+        .expect("checked schema");
+        assert!(
+            decode_dynamic_command_input(&arguments(json!({"x": "value"})), &schema)
+                .is_err_and(|error| !error.is_caller_input())
+        );
+        // A value the schema shape admits but that cannot be represented is
+        // the caller's.
+        let source = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"properties":{"id":{"pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$","type":"string"}},"required":["id"],"type":"object"}"#;
+        let schema = SchemaDocument::from_public_parts(
+            "riffdb.command-input/uuid/v1",
+            riffdb_types::hash_schema(source.as_bytes()).as_bytes(),
+            source,
+        )
+        .expect("checked schema");
+        assert!(
+            decode_dynamic_command_input(&arguments(json!({"id": 7})), &schema)
+                .is_err_and(McpConversionError::is_caller_input)
+        );
     }
 
     #[test]
@@ -2659,7 +2728,7 @@ mod tests {
     fn fixed_result_composer_rejects_tag_and_payload_mismatch() {
         assert_eq!(
             compose_fixed_tool_result(2, McpFixedResultBranch::ValidateValid, None),
-            Err(McpConversionError)
+            Err(McpConversionError::INPUT)
         );
         assert_eq!(
             compose_fixed_tool_result(
@@ -2667,7 +2736,7 @@ mod tests {
                 McpFixedResultBranch::ValidateValid,
                 Some(McpFixedResultPayload::from_serializable(&json!({})).expect("empty payload"))
             ),
-            Err(McpConversionError)
+            Err(McpConversionError::INPUT)
         );
         compose_fixed_tool_result(1, McpFixedResultBranch::ValidateValid, None)
             .expect("valid result");

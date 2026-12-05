@@ -1070,18 +1070,24 @@ impl PublicGrpcMcpBackend {
         request: &McpToolInvocation,
     ) -> Result<McpToolResult, McpBackendError> {
         // A schema-valid argument that decoding or its gRPC conversion
-        // refuses is the caller's to correct, never a backend defect.
+        // refuses is the caller's to correct; an adapter tag or a shape only a
+        // bridge defect yields stays internal.
         let request = decode_fixed_tool_request(tag, request.arguments())
-            .map_err(|_| McpBackendError::invalid_input())?;
-        let request = wire::fixed_request_to_proto(request_id, request)
-            .map_err(|_| McpBackendError::invalid_input())?;
+            .map_err(McpBackendError::from_conversion)?;
+        let request = wire::fixed_request_to_proto(request_id, request).map_err(|error| {
+            if error.is_caller_input() {
+                McpBackendError::invalid_input()
+            } else {
+                McpBackendError::InvalidResponse
+            }
+        })?;
         let mut client = self.clone_client();
         match request {
             FixedGrpcRequest::ValidateContract(request) => response::validate_contract(
                 client
                     .validate_contract(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::GetActiveContract(request) => response::get_active_contract(
                 client
@@ -1093,38 +1099,38 @@ impl PublicGrpcMcpBackend {
                 client
                     .explain_command(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::DeployContract(request) => response::deploy_contract(
                 client
                     .deploy_contract(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::GetOutcome(request) => response::get_outcome(
                 client
                     .get_outcome(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::GetEntity(request) => response::get_entity(
                 client
                     .get_entity(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ScanIndex(request) => response::scan_index(
                 client
                     .scan_index(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::GetCommit(request) => {
                 let expected_sequence = request.commit_sequence;
                 let response = client
                     .get_commit(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?;
+                    .argument_client_result(&self.client_activity)?;
                 self.remember_client_history_incarnation(&client);
                 response::get_commit(response, expected_sequence)
             }
@@ -1132,7 +1138,7 @@ impl PublicGrpcMcpBackend {
                 let response = client
                     .scan_commits(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?;
+                    .argument_client_result(&self.client_activity)?;
                 self.remember_client_history_incarnation(&client);
                 response::scan_commits(response)
             }
@@ -1140,113 +1146,113 @@ impl PublicGrpcMcpBackend {
                 client
                     .trace_provenance(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::QueryProjection(request) => response::query_projection(
                 client
                     .query_projection(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::GetProjectionStatus(request) => response::get_projection_status(
                 client
                     .get_projection_status(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ListPendingOutboxDeliveries(request) => {
                 response::list_pending_outbox_deliveries(
                     client
                         .list_pending_outbox_deliveries(request, &self.metadata)
                         .await
-                        .authenticated_client_result(&self.client_activity)?,
+                        .argument_client_result(&self.client_activity)?,
                 )
             }
             FixedGrpcRequest::Health(request) => response::health(
                 client
                     .health(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::DescribeContract(request) => response::describe_contract(
                 client
                     .describe_contract(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ApplicationCatalog(request) => response::application_catalog(
                 client
                     .get_application_catalog(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::InspectVectorState(request) => response::inspect_vector_state(
                 client
                     .inspect_vector_state(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::CheckQuery(request) => response::check_query(
                 client
                     .check_query(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ExplainQuery(request) => response::explain_query(
                 client
                     .explain_query(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ExecuteQuery(request) => response::execute_query(
                 client
                     .execute_query(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::RunCommand(request) => response::run_command(
                 client
                     .execute(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::EventNext(request) => response::event_next(
                 client
                     .consume_event_stream(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::EventAck(request) => response::event_acknowledgements(
                 client
                     .acknowledge_event_stream(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::EventNack(request) => response::event_mutation(
                 22,
                 client
                     .negative_acknowledge_event_stream(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::EventSeek(request) => response::event_mutation(
                 23,
                 client
                     .seek_event_stream_consumer(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::EventStatus(request) => response::event_status(
                 client
                     .get_event_stream_consumer_status(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::QueryWatch(request) => {
                 let mut stream = client
                     .watch_named_query(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?;
+                    .argument_client_result(&self.client_activity)?;
                 let update = stream
                     .message()
                     .await
@@ -1258,33 +1264,33 @@ impl PublicGrpcMcpBackend {
                 client
                     .consume_contextual_subscription(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ContextualAck(request) => response::event_mutation(
                 27,
                 client
                     .acknowledge_contextual_subscription(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ContextualNack(request) => response::event_mutation(
                 28,
                 client
                     .negative_acknowledge_contextual_subscription(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ContextualStatus(request) => response::contextual_status(
                 client
                     .get_contextual_subscription_status(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
             FixedGrpcRequest::ContextualReaction(request) => response::contextual_reaction(
                 client
                     .execute_contextual_reaction(request, &self.metadata)
                     .await
-                    .authenticated_client_result(&self.client_activity)?,
+                    .argument_client_result(&self.client_activity)?,
             ),
         }
         .map_err(|_| McpBackendError::InvalidResponse)
@@ -1353,7 +1359,7 @@ impl PublicGrpcMcpBackend {
         expected_command_id: u32,
     ) -> Result<McpToolResult, McpBackendError> {
         let fields = decode_dynamic_command_input(request.arguments(), definition.input_schema())
-            .map_err(|_| McpBackendError::invalid_input())?;
+            .map_err(McpBackendError::from_conversion)?;
         let input = wire::submitted_record_to_proto(fields)
             .map_err(|_| McpBackendError::invalid_input())?;
         reject_cancelled(invocation)?;
@@ -1370,7 +1376,7 @@ impl PublicGrpcMcpBackend {
                 &self.metadata,
             )
             .await
-            .authenticated_client_result(&self.client_activity)?;
+            .argument_client_result(&self.client_activity)?;
         if let Some(uri) = response.outcome_uri.as_deref() {
             match parse_resource_locator(uri) {
                 Ok(McpResourceLocator::Outcome {
@@ -1468,7 +1474,7 @@ impl PublicGrpcMcpBackend {
             .await
             .map_err(|error| match error {
                 riffdb_client_rust::ApplicationClientError::Client(error) => {
-                    map_client_error(error)
+                    map_argument_client_error(error)
                 }
                 riffdb_client_rust::ApplicationClientError::InvalidInput => {
                     McpBackendError::invalid_input()
@@ -1654,13 +1660,6 @@ pub(crate) fn map_client_error(error: ClientError) -> McpBackendError {
             McpBackendError::AuthenticationLost
         }
         ClientError::DetailsFree(DetailsFreeStatus::Cancelled) => McpBackendError::Cancelled,
-        // The SDK refused, before sending, the request the bridge built from
-        // the caller's schema-valid arguments: the caller's to correct.
-        ClientError::Protocol(failure)
-            if failure.kind() == ProtocolFailureKind::InvalidOutboundMessage =>
-        {
-            McpBackendError::invalid_input()
-        }
         ClientError::DetailsFree(_)
         | ClientError::Protocol(_)
         | ClientError::IdentifierGeneration(_)
@@ -1670,8 +1669,30 @@ pub(crate) fn map_client_error(error: ClientError) -> McpBackendError {
     }
 }
 
+/// Maps the result of a request built from a tool call's arguments: the
+/// SDK refusing it before sending is the caller's to correct. Requests the
+/// bridge builds itself keep [`map_client_error`], where the same refusal is
+/// a bridge defect.
+fn map_argument_client_error(error: ClientError) -> McpBackendError {
+    match error {
+        ClientError::Protocol(failure)
+            if failure.kind() == ProtocolFailureKind::InvalidOutboundMessage =>
+        {
+            McpBackendError::invalid_input()
+        }
+        error => map_client_error(error),
+    }
+}
+
 trait AuthenticatedClientResult<T> {
     fn authenticated_client_result(
+        self,
+        activity: &McpStdioClientActivity,
+    ) -> Result<T, McpBackendError>;
+
+    /// [`Self::authenticated_client_result`] for a request built from a tool
+    /// call's arguments (see [`map_argument_client_error`]).
+    fn argument_client_result(
         self,
         activity: &McpStdioClientActivity,
     ) -> Result<T, McpBackendError>;
@@ -1687,6 +1708,20 @@ impl<T> AuthenticatedClientResult<T> for Result<T, ClientError> {
             return Err(McpBackendError::InvalidResponse);
         }
         self.map_err(map_client_error)
+    }
+
+    fn argument_client_result(
+        self,
+        activity: &McpStdioClientActivity,
+    ) -> Result<T, McpBackendError> {
+        match self {
+            Err(ClientError::Protocol(failure))
+                if failure.kind() == ProtocolFailureKind::InvalidOutboundMessage =>
+            {
+                Err(McpBackendError::invalid_input())
+            }
+            result => result.authenticated_client_result(activity),
+        }
     }
 }
 

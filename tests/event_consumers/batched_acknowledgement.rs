@@ -1706,10 +1706,14 @@ struct StdioBridge {
 
 impl StdioBridge {
     fn spawn(fixture: &Fixture, token: &str) -> TestResult<Self> {
+        Self::spawn_for(&fixture.database, fixture.address, token)
+    }
+
+    fn spawn_for(database: &Database, address: SocketAddr, token: &str) -> TestResult<Self> {
         use std::process::Stdio;
-        let mut child = Command::new(riffdb_mcp(&fixture.database.root)?)
+        let mut child = Command::new(riffdb_mcp(&database.root)?)
             .env_clear()
-            .env("RIFFDB_MCP_ENDPOINT", format!("http://{}", fixture.address))
+            .env("RIFFDB_MCP_ENDPOINT", format!("http://{address}"))
             .env("RIFFDB_MCP_CAPABILITY_TOKEN", token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1888,7 +1892,7 @@ fn validation_refusal_defect(response: &serde_json::Value, submitted: &[String])
         .map(|value| format!("the refusal echoes {value:?}: {text}"))
 }
 
-// req: CON-008
+// req: CON-008, MCP-023
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fixed_tool_decode_refusals_are_validation_over_hosted_and_stdio_mcp() -> TestResult<()> {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -1954,6 +1958,9 @@ async fn fixed_tool_decode_refusals_are_validation_over_hosted_and_stdio_mcp() -
             single("x:y"),
         ),
         ("a seek to checkpoint 0:0", "riffdb_event_seek", seek),
+        // Hosted refuses it building the service request; the stdio bridge
+        // converts it to gRPC and the SDK refuses it before sending
+        // (InvalidOutboundMessage), which must also read as the caller's.
         (
             "an empty contract lineage",
             "riffdb_entity_get",
@@ -2000,4 +2007,243 @@ async fn fixed_tool_decode_refusals_are_validation_over_hosted_and_stdio_mcp() -
     }
     let answers = acknowledge(&fixture, &mut client, &batch, incarnation).await?;
     expect("the leases", &answers, &repeated(APPLIED, 2))
+}
+
+/// A contract with one indexed entity, so a named query over it can page.
+const NOTE_CONTRACT_LINEAGE: &str = "McpArguments";
+const NOTE_CONTRACT: &str = r#"
+contract McpArguments version 1 {
+  entity Note {
+    key (organization_id: uuid, note_id: uuid)
+    field title: string<64>
+    index by_title (organization_id, title, note_id) text_key(title, binary_utf8_v1)
+  }
+  aggregate Notes {
+    root Note
+    partition_by organization_id
+    conflict_key (organization_id, note_id)
+  }
+  command CreateNote {
+    input request_key: uuid
+    input organization_id: uuid
+    input note_id: uuid
+    input title: string<64>
+    idempotency_key request_key
+    create Note(organization_id, note_id) as note else Exists {}
+    set note.title = title
+    return Created {}
+  }
+}
+"#;
+
+/// A paginated named query, so its generated MCP tool takes a
+/// compiler-declared cursor argument.
+const NOTE_PAGE_QUERY_NAME: &str = "NotesByTitle";
+const NOTE_PAGE_QUERY: &str = r#"
+query NotesByTitle(
+  $organization_id: Note.organization_id,
+  $after: Cursor?,
+) {
+  many notes from Note
+    where organization_id == $organization_id
+    order by title asc, note_id asc
+    take 1 after $after
+  return Found { notes: notes { note_id title } }
+  outcomes Found
+}
+"#;
+
+/// Deploys [`NOTE_PAGE_QUERY`] over the active [`NOTE_CONTRACT`] and mints
+/// a capability, for `audiences`, that may execute it. Returns the bearer
+/// token.
+async fn named_query_capability(
+    client: &mut RiffDbClient,
+    root: &CallMetadata,
+    audiences: &[String],
+) -> TestResult<String> {
+    use riffdb_client_rust::app_v1;
+    let redeployment = rpc(
+        "contract redeployment",
+        client.deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id()?,
+                source: NOTE_CONTRACT.to_owned(),
+                expected_active_version: None,
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: None,
+            },
+            root,
+        ),
+    )
+    .await?;
+    let Some(v1::deploy_contract_response::Result::AlreadyActive(active)) = redeployment.result
+    else {
+        return Err(failure("the redeployment did not name the active contract"));
+    };
+    let deployed = rpc(
+        "query module deployment",
+        client.deploy_query_module(
+            app_v1::DeployQueryModuleRequest {
+                request_id: request_id()?,
+                contract: Some(app_v1::ContractSelector {
+                    lineage: active.contract_lineage,
+                    version: active.contract_version,
+                    bundle_hash: active.bundle_hash,
+                }),
+                module_name: "note_pages".to_owned(),
+                module_version: 1,
+                queries: vec![app_v1::NamedQuerySource {
+                    name: NOTE_PAGE_QUERY_NAME.to_owned(),
+                    source: NOTE_PAGE_QUERY.to_owned(),
+                }],
+                expected_active: Some(
+                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                ),
+            },
+            root,
+        ),
+    )
+    .await?;
+    let module_hash = deployed
+        .module
+        .ok_or_else(|| failure("the query module was not deployed"))?
+        .module_hash;
+    use v1::capability_permission::Permission;
+    let created = rpc(
+        "named query capability",
+        client.create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: request_id()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.into_bytes().to_vec(),
+                principal_id: "note-page-reader".to_owned(),
+                actor_kind: v1::ActorKind::Human as i32,
+                requested_lifetime_seconds: CAPABILITY_LIFETIME_SECONDS,
+                audiences: audiences.to_vec(),
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: [
+                        Permission::ReadHealth(v1::Unit {}),
+                        Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                            contract_lineage: NOTE_CONTRACT_LINEAGE.to_owned(),
+                            query_module_hash: module_hash,
+                            query_name: NOTE_PAGE_QUERY_NAME.to_owned(),
+                        }),
+                    ]
+                    .into_iter()
+                    .map(|permission| v1::CapabilityPermission {
+                        permission: Some(permission),
+                    })
+                    .collect(),
+                    field_visibility: vec![v1::EntityFieldVisibility {
+                        contract_lineage: NOTE_CONTRACT_LINEAGE.to_owned(),
+                        entity_type_id: 1,
+                        field_ids: vec![1, 2, 3],
+                        secret_field_ids: Vec::new(),
+                    }],
+                    max_scan_rows: 100,
+                    approval_required: Vec::new(),
+                    row_policy: None,
+                    export: None,
+                    reimport: None,
+                    vector_inspection: None,
+                }),
+            },
+            root,
+        ),
+    )
+    .await?;
+    let Some(v1::create_capability_response::Result::Normal(result)) = created.result else {
+        return Err(failure(
+            "the named query capability used the wrong result family",
+        ));
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = result.result else {
+        return Err(failure("the named query capability was not created"));
+    };
+    Ok(created.token)
+}
+
+// req: MCP-023
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generated_tool_argument_refusals_are_validation_over_hosted_and_stdio_mcp()
+-> TestResult<()> {
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mcp = reservation.local_addr()?;
+    drop(reservation);
+    let mut database = Database::new("generated-mcp-decode", Profile::Standard)?;
+    let listen = mcp.to_string();
+    let daemon = Daemon::spawn(&database, &[("RIFFDB_MCP_LISTEN", listen.as_str())])?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, NOTE_CONTRACT)
+        .await?;
+    let mut client = connect(address).await?;
+    let root = database.authenticated()?;
+    let token = named_query_capability(&mut client, &root, &audiences(Some(mcp))).await?;
+
+    // The generated tool, as the hosted catalog lists it.
+    let session = mcp_session(mcp, &token)?;
+    let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let (status, _, listed) = mcp_post(mcp, &token, Some(&session), &list)?;
+    let listed = listed.ok_or_else(|| failure(format!("hosted MCP answered HTTP {status}")))?;
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .and_then(|tools| {
+            tools.iter().find(|tool| {
+                tool["inputSchema"]["x-riffdb-continuationParameter"].is_string()
+                    && tool["inputSchema"]["properties"]
+                        .get("organization_id")
+                        .is_some()
+            })
+        })
+        .ok_or_else(|| failure(format!("no paginated named-query tool is listed: {listed}")))?;
+    let name = tool["name"]
+        .as_str()
+        .ok_or_else(|| failure("the tool has no name"))?
+        .to_owned();
+    let cursor = tool["inputSchema"]["x-riffdb-continuationParameter"]
+        .as_str()
+        .ok_or_else(|| failure("the tool names no cursor parameter"))?
+        .to_owned();
+
+    // 22 URL-safe characters pass the cursor schema, but the last one
+    // carries nonzero padding bits, so no cursor encodes to it: generated
+    // tool argument decoding refuses it on both surfaces.
+    let noncanonical = "AAAAAAAAAAAAAAAAAAAAAB";
+    let mut arguments = serde_json::json!({
+        "organization_id": "7b7b7b7b-7b7b-7b7b-7b7b-7b7b7b7b7b7b",
+    });
+    arguments[cursor.as_str()] = serde_json::json!(noncanonical);
+    let message = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}
+    });
+    let submitted = [noncanonical.to_owned()];
+    let mut defects = Vec::new();
+    let (status, _, hosted) = mcp_post(mcp, &token, Some(&session), &message)?;
+    let hosted = hosted.ok_or_else(|| failure(format!("hosted MCP answered HTTP {status}")))?;
+    if let Some(defect) = validation_refusal_defect(&hosted, &submitted) {
+        defects.push(format!("hosted {name}: {defect}"));
+    }
+    let mut bridge = StdioBridge::spawn_for(&database, address, &token)?;
+    let stdio = bridge.roundtrip(&message)?;
+    if let Some(defect) = validation_refusal_defect(&stdio, &submitted) {
+        defects.push(format!("stdio {name}: {defect}"));
+    }
+    drop(bridge);
+    drop(daemon);
+    if defects.is_empty() {
+        Ok(())
+    } else {
+        Err(failure(defects.join("\n")))
+    }
 }
