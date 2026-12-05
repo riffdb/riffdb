@@ -935,7 +935,9 @@ fn start_port_failure(
             service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity)
         }
         OfflineMaintenanceStartPortError::UnsupportedFormat(_) => unsupported_format_failure(),
-        OfflineMaintenanceStartPortError::BackupNameRefused(_) => backup_name_refusal_failure(),
+        OfflineMaintenanceStartPortError::BackupNameRefused(refusal) => {
+            backup_name_refusal_failure(refusal)
+        }
     }
 }
 
@@ -952,15 +954,33 @@ fn unsupported_format_failure() -> ServiceFailure {
     .into()
 }
 
+/// The `backup_name` field of the create, restore and retire requests.
+const BACKUP_NAME_REQUEST_FIELD: u32 = 3;
+
 /// A start whose backup name can never be used (already used, not found, or
 /// retired) is the caller's input, never a storage failure: no retry of the
-/// same input can succeed, and nothing durable was written for it.
-fn backup_name_refusal_failure() -> ServiceFailure {
+/// same input can succeed, and nothing durable was written for it. ADR-0050
+/// backup-name amendment decision 3: one value-free issue at the request's
+/// `backup_name` names the cause.
+fn backup_name_refusal_failure(
+    refusal: crate::ports::OfflineMaintenanceBackupNameRefusal,
+) -> ServiceFailure {
+    use crate::ports::OfflineMaintenanceBackupNameRefusal as Refusal;
+    let code = match refusal {
+        Refusal::AlreadyUsed => riffdb_errors::ValidationCode::AlreadyExists,
+        Refusal::NotFound => riffdb_errors::ValidationCode::NotFound,
+        Refusal::Retired => riffdb_errors::ValidationCode::Retired,
+    };
+    let path = riffdb_types::FieldId::new(BACKUP_NAME_REQUEST_FIELD)
+        .and_then(|field| {
+            riffdb_errors::ValidationPath::new(vec![riffdb_errors::ValidationPathSegment::Field(
+                field,
+            )])
+            .ok()
+        })
+        .unwrap_or_else(riffdb_errors::ValidationPath::root);
     PublicError::validation(riffdb_errors::ValidationIssues::one(
-        riffdb_errors::ValidationIssue::new(
-            riffdb_errors::ValidationCode::InvalidValue,
-            riffdb_errors::ValidationPath::root(),
-        ),
+        riffdb_errors::ValidationIssue::new(code, path),
     ))
     .into()
 }
@@ -1016,7 +1036,9 @@ fn restore_retry_port_failure(
             restore_retry_internal_failure(service, MaintenanceInternalDefect::LowerIntegrity)
         }
         OfflineMaintenanceStartPortError::UnsupportedFormat(_) => unsupported_format_failure(),
-        OfflineMaintenanceStartPortError::BackupNameRefused(_) => backup_name_refusal_failure(),
+        OfflineMaintenanceStartPortError::BackupNameRefused(refusal) => {
+            backup_name_refusal_failure(refusal)
+        }
     }
 }
 

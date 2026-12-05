@@ -870,6 +870,7 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
         &mut client,
         &authenticated,
         BackupNameV1::new("no-such-backup")?,
+        riffdb_errors::ValidationCode::NotFound,
     )
     .await?;
 
@@ -902,7 +903,13 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
     if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
         return Err(test_failure("the backup was not retired"));
     }
-    refuse_restore_without_receipt(&mut client, &authenticated, retired).await?;
+    refuse_restore_without_receipt(
+        &mut client,
+        &authenticated,
+        retired,
+        riffdb_errors::ValidationCode::Retired,
+    )
+    .await?;
 
     let after = CreateOfflineBackup::new(
         generate_offline_maintenance_operation_id()?,
@@ -1048,7 +1055,13 @@ async fn a_retirement_failed_before_its_move_leaves_the_backup_restorable_and_re
     }
 
     // Only now is the name consumed.
-    refuse_restore_without_receipt(&mut client, &authenticated, name).await?;
+    refuse_restore_without_receipt(
+        &mut client,
+        &authenticated,
+        name,
+        riffdb_errors::ValidationCode::Retired,
+    )
+    .await?;
     drop(client);
     process.shutdown_cleanly()?;
 
@@ -1069,6 +1082,7 @@ async fn refuse_restore_without_receipt(
     client: &mut RiffDbClient,
     authenticated: &CallMetadata,
     backup_name: BackupNameV1,
+    cause: riffdb_errors::ValidationCode,
 ) -> TestResult<()> {
     let restore = RestoreOfflineBackup::new(
         generate_offline_maintenance_operation_id()?,
@@ -1081,21 +1095,59 @@ async fn refuse_restore_without_receipt(
     )
     .await
     .map_err(|_| test_failure("RestoreOfflineBackup of an unusable name timed out"))?;
-    match answer {
-        Err(ClientError::Public(error))
-            if error.kind() == riffdb_errors::PublicErrorKind::Validation => {}
-        other => {
-            return Err(test_failure(format!(
-                "restoring an unusable name was not a validation refusal: {other:?}"
-            )));
-        }
+    expect_name_refusal("RestoreOfflineBackup", answer.map(drop), cause)?;
+    expect_no_receipt(client, restore.operation_id(), authenticated).await
+}
+
+/// Asserts the ADR-0050 backup-name refusal: the non-retryable validation
+/// failure with one value-free issue naming `cause` at the request's
+/// `backup_name` (field 3).
+fn expect_name_refusal(
+    rpc: &str,
+    answer: Result<(), ClientError>,
+    cause: riffdb_errors::ValidationCode,
+) -> TestResult<()> {
+    let Err(ClientError::Public(error)) = answer else {
+        return Err(test_failure(format!(
+            "{rpc} of an unusable name was not refused: {answer:?}"
+        )));
+    };
+    let riffdb_errors::PublicErrorDetails::Validation(issues) = error.details() else {
+        return Err(test_failure(format!(
+            "{rpc} of an unusable name was not a validation refusal: {error:?}"
+        )));
+    };
+    let [issue] = issues.as_slice() else {
+        return Err(test_failure(format!(
+            "{rpc} refusal carried {} issues",
+            issues.as_slice().len()
+        )));
+    };
+    let at_backup_name = matches!(
+        issue.path().segments(),
+        [riffdb_errors::ValidationPathSegment::Field(field)] if field.get() == 3
+    );
+    if error.kind() != PublicErrorKind::Validation || issue.code() != cause || !at_backup_name {
+        return Err(test_failure(format!(
+            "{rpc} refusal was not {} at backup_name: {error:?}",
+            cause.code()
+        )));
     }
+    Ok(())
+}
+
+/// Asserts that no operation receipt exists for `operation_id`.
+async fn expect_no_receipt(
+    client: &mut RiffDbClient,
+    operation_id: OfflineMaintenanceOperationId,
+    authenticated: &CallMetadata,
+) -> TestResult<()> {
     let response = bounded_rpc(
-        "GetOfflineMaintenanceOperation of a refused restore",
+        "GetOfflineMaintenanceOperation of a refused start",
         client.get_offline_maintenance_operation(
             v1::GetOfflineMaintenanceOperationRequest {
                 request_id: fresh_request_id_bytes()?,
-                operation_id: restore.operation_id().into_bytes().to_vec(),
+                operation_id: operation_id.into_bytes().to_vec(),
             },
             authenticated,
         ),
@@ -1105,7 +1157,7 @@ async fn refuse_restore_without_receipt(
         response.result,
         Some(v1::get_offline_maintenance_operation_response::Result::NotFound(_))
     ) {
-        return Err(test_failure("a refused restore wrote an operation receipt"));
+        return Err(test_failure("a refused start wrote an operation receipt"));
     }
     Ok(())
 }
@@ -1135,36 +1187,27 @@ async fn create_backup_of_a_published_name_is_not_a_retryable_storage_failure() 
     .await?;
     poll_terminal_operation(&mut client, first.operation_id(), &authenticated).await?;
 
-    // A new operation ID on the same published name.
+    // A new operation ID on the same published name is refused before any
+    // receipt as `already_exists` at backup_name (ADR-0050 amendment,
+    // decision 3).
+    let duplicate_id = generate_offline_maintenance_operation_id()?;
     let answer = timeout(
         RPC_TIMEOUT,
         client.create_offline_backup(
-            create_backup_request(
-                fresh_request_id_bytes()?,
-                generate_offline_maintenance_operation_id()?,
-                &backup_name,
-            ),
+            create_backup_request(fresh_request_id_bytes()?, duplicate_id, &backup_name),
             &authenticated,
         ),
     )
     .await
     .map_err(|_| test_failure("duplicate-name CreateOfflineBackup timed out"))?;
-    let refused_as_unavailable = match answer {
-        Ok(response) => {
-            if response.disposition == v1::OfflineMaintenanceStartDisposition::Accepted as i32 {
-                return Err(test_failure(
-                    "a published backup name was accepted for a second create",
-                ));
-            }
-            false
-        }
-        Err(ClientError::Public(error)) => {
-            error.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable
-        }
-        Err(_) => false,
-    };
-    // A distinct name started right after is accepted, so the refusal above
-    // was not the bounded wait for the first task's release: it was the name.
+    expect_name_refusal(
+        "CreateOfflineBackup",
+        answer.map(drop),
+        riffdb_errors::ValidationCode::AlreadyExists,
+    )?;
+    expect_no_receipt(&mut client, duplicate_id, &authenticated).await?;
+    // A distinct name started right after is accepted: the refusal above was
+    // the name, not the bounded wait for the first task's release.
     let distinct = CreateOfflineBackup::new(
         generate_offline_maintenance_operation_id()?,
         BackupNameV1::new("distinct-name")?,
@@ -1174,12 +1217,8 @@ async fn create_backup_of_a_published_name_is_not_a_retryable_storage_failure() 
         client.create_offline_backup_with_retry(&distinct, one_attempt(), &authenticated),
     )
     .await?;
-    if refused_as_unavailable
-        && distinct_started.disposition == v1::OfflineMaintenanceStartDisposition::Accepted as i32
-    {
-        return Err(test_failure(
-            "a published backup name was refused as retryable StorageUnavailable",
-        ));
+    if distinct_started.disposition != v1::OfflineMaintenanceStartDisposition::Accepted as i32 {
+        return Err(test_failure("a distinct backup name was not accepted"));
     }
     poll_terminal_operation(&mut client, distinct.operation_id(), &authenticated).await?;
     drop(client);
@@ -1231,7 +1270,13 @@ async fn retire_of_a_missing_or_retired_name_is_a_typed_refusal_that_keeps_servi
         return Err(test_failure("the published backup was not retired"));
     }
 
-    for name in [BackupNameV1::new("no-such-backup")?, published] {
+    for (name, cause) in [
+        (
+            BackupNameV1::new("no-such-backup")?,
+            riffdb_errors::ValidationCode::NotFound,
+        ),
+        (published, riffdb_errors::ValidationCode::Retired),
+    ] {
         let refused = RetireOfflineBackup::new(generate_offline_maintenance_operation_id()?, name);
         let answer = timeout(
             RPC_TIMEOUT,
@@ -1239,15 +1284,8 @@ async fn retire_of_a_missing_or_retired_name_is_a_typed_refusal_that_keeps_servi
         )
         .await
         .map_err(|_| test_failure("RetireOfflineBackup of an unusable name timed out"))?;
-        match answer {
-            Err(ClientError::Public(error))
-                if error.kind() == riffdb_errors::PublicErrorKind::Validation => {}
-            other => {
-                return Err(test_failure(format!(
-                    "retiring an unusable name was not a validation refusal: {other:?}"
-                )));
-            }
-        }
+        expect_name_refusal("RetireOfflineBackup", answer.map(drop), cause)?;
+        expect_no_receipt(&mut client, refused.operation_id(), &authenticated).await?;
     }
 
     let after = CreateOfflineBackup::new(
