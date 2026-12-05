@@ -822,9 +822,10 @@ are not part of the `v0.2.5` artifacts.
   refusals now say to start the node with the release that created its control
   store without deleting the store, and to set the acknowledgement settings to
   the replicated policy or remove them. A configuration refused after
-  operational logging starts, such as this one, now carries its `RDB-CONFIG-0001` text as the `refusal`
-  attribute of the `RDB-LOG-0004` start failure record; before, the record
-  said only `cause: config`. See `docs/operations/TROUBLESHOOTING.md`.
+  operational logging starts, such as this one, now carries its
+  `RDB-CONFIG-0001` text as the `refusal` attribute of the `RDB-LOG-0004`
+  start failure record; before, the record said only `cause: config`. See
+  `docs/operations/TROUBLESHOOTING.md`.
 - **Cluster operator surface.** `riffdb cluster status`, `riffdb cluster
   policy` and `riffdb cluster member add|promote|remove|replace` call the new
   operator-only `AdminService/GetClusterStatus` and
