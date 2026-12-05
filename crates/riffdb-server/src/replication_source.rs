@@ -846,26 +846,39 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             // nothing; it never answers a lineage before then.
             let ready_at = crate::control_plane_host::fork_designee_readiness()
                 .map_err(|()| ReplicationFailure::Unavailable)?;
-            // ADR-0410 decision 6 (CPC-024): a member's hold this designee
-            // has not yet registered is no member's yet. Refused before
-            // anything is written: a bootstrap hold written first would sit
-            // behind the registration point and refuse every later bootstrap.
-            if matches!(
-                request.phase,
-                riffdb_service::ReplicationPhase::Bootstrap { .. }
-                    | riffdb_service::ReplicationPhase::Follower { .. }
-                    | riffdb_service::ReplicationPhase::Attach { .. }
-            ) && request
-                .named_hold()
-                .is_some_and(crate::control_plane_host::member_registration_pending)
-            {
-                return Err(ReplicationFailure::NotMember);
-            }
             let permit = Arc::new(
                 Arc::clone(&self.capacity)
                     .try_acquire_owned()
                     .map_err(|_| ReplicationFailure::Unavailable)?,
             );
+            // ADR-0410 Amendment 3 decision 6 (CPC-024): a stream naming a
+            // hold the applied membership records for another member, with
+            // no registration row for it at this source, is no member's
+            // yet. Refused before anything is written: a bootstrap hold
+            // written first would sit behind the registration point and
+            // refuse every later bootstrap of that member.
+            if matches!(
+                request.phase,
+                riffdb_service::ReplicationPhase::Bootstrap { .. }
+                    | riffdb_service::ReplicationPhase::Follower { .. }
+                    | riffdb_service::ReplicationPhase::Attach { .. }
+            ) && let Some(hold) = request
+                .named_hold()
+                .filter(|hold| crate::control_plane_host::records_member_hold(*hold))
+            {
+                let registered =
+                    bounded_read(Arc::clone(&permit), self.bootstrap.registration_check(hold))
+                        .await
+                        .map_err(|_| ReplicationFailure::Unavailable)?
+                        .map_err(|error| {
+                            ReplicationFailure::Source(
+                                riffdb_storage_api::ChangelogCursorErrorV3::Storage(error).into(),
+                            )
+                        })?;
+                if !registered {
+                    return Err(ReplicationFailure::NotMember);
+                }
+            }
             let expires = tokio::time::Instant::now() + LIFETIME_LIMIT;
             if matches!(
                 request.phase,

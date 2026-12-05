@@ -351,12 +351,27 @@ interruption, such as a source restart, logs neither.
 | `transport_unavailable` | The source could not be reached or did not answer. | That the source runs and its `[server.replication_source]` endpoint and trust root are reachable from the follower. |
 | `unavailable` | The source answered that it cannot serve replication yet, as before its first contract deploy. | That the source has a deployed contract and is ready. |
 | `authorization_denied` | The source refused the follower's credential, for example because its capability was revoked or lacks `replicate_changelog`. Not retried. | Grant the follower credential `replicate_changelog` on the source, then restart the follower. |
-| `not_member` | A control-plane node's source does not record this node's hold in its applied membership, as for a learner before the primary applies the entry that adds it. | `riffdb cluster status`: that this node is a member or learner of the cluster. |
+| `not_member` | A control-plane node's source does not record this node's hold in its applied membership, as for a learner before the primary applies the entry that adds it; or it records the node but has not yet registered its hold. The primary registers a recorded member's hold within a fraction of a second and writes nothing for the member's stream until then. A registration it cannot make is logged on the primary as `RDB-LOG-0312` (see below), and the member keeps being refused meanwhile. | `riffdb cluster status`: that this node is a member or learner of the cluster. If it is and the refusals last, the primary's log for `RDB-LOG-0312` and its `fix`. |
 | `not_designee` | A control-plane node streamed from a member that is not the designated primary; each retry streams from the member the applied designation names. | `riffdb cluster status`: that the cluster has a designated primary. |
 | `behind_fork_anchor` | After a failover that started a new history, a control-plane member's store ends before the point the new primary's history forked from. Not retried: the follower logs `RDB-LOG-0309` once with `retry` `false`, then rebuilds itself from the new primary with no operator step, and logs `RDB-LOG-0310` once it re-attaches. | `riffdb cluster status`: that the rebuild from the designated primary completes. |
 | `bootstrap_not_permitted` | A control-plane member asked to bootstrap although its registration already acknowledged writes past the designated primary's anchor: its store was lost, replaced or rewound. Not retried: the follower logs `RDB-LOG-0309` at once with `retry` `false` and its start ends. A member that has made progress is never bootstrapped again, because its earlier acknowledgements may have released commits. | Remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`); it gets a new registration. |
 | `truncate_suffix` | After a failover that started a new history, a control-plane member's store, such as the deposed primary's, holds writes past the point the new primary's history forked from that no quorum acknowledged. The new primary first records one audited suffix receipt naming the member, the fork point and the range, then answers. Not retried: the member logs `RDB-LOG-0309` once with `retry` `false`, discards exactly that range (in place when it holds no write, otherwise by rebuilding from the new primary), and logs `RDB-LOG-0310` once it re-attaches. A start interrupted at any step resumes under the same receipt. | `riffdb cluster status`: that the rebuild from the designated primary completes. |
 | `history_diverged` | A control-plane member's store holds writes past the fork point that the new primary cannot prove were never released, as when the deposed primary's epoch was designated under local acknowledgement. Nothing is written and the store is kept; the member reopens at the bounded replication backoff. | To keep the member, accept the loss of those writes: run `riffdb follower rebootstrap <node-id>` on the designated primary. Its next open discards the range under an audited receipt marked accepted loss and rebuilds it whole (see [cluster administration](CLUSTER-ADMINISTRATION.md#rejoining-a-diverged-member)). Otherwise remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`). |
+
+When the designated primary cannot register a member's or learner's hold,
+it logs `RDB-LOG-0312` (`replication`, warning, `"the primary could not
+register a member's hold; the member is refused as not a member until it is
+registered"`) with attributes `node_id`, `reason`, `retry` (`true`) and
+`fix`. It keeps retrying every registration round and repeats the record at
+most once a minute for each reason; the member's streams are refused as
+`not_member` meanwhile, with nothing written for them.
+
+| `reason` | Meaning | Fix |
+| --- | --- | --- |
+| `capacity_exhausted` | The primary's bounded set of follower holds is full. | Remove departed members (`riffdb cluster member remove`) or retire unused follower registrations. |
+| `conflict` | The hold id names a retired registration, a frozen legacy hold, or a registration of another history. | Remove the member and add it again; it gets a new registration. |
+| `not_authorized` | The control plane did not authorize the registration at the store's epoch, as while leadership moves. | `riffdb cluster status`: that the cluster has a designated primary; the next round retries. |
+| `not_permitted`, `in_progress`, `request_reused` | Not expected for a registration. | Remove the member and add it again. |
 
 An authorization refusal after the follower's bootstrap is not retried: the
 follower stops replicating, logs one `RDB-LOG-0309` at once with `reason`

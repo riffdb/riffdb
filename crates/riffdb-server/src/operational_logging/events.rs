@@ -147,6 +147,14 @@ pub(crate) enum OperationalEvent<'a> {
         reason: crate::replication_follower_refusal::SourceRefusalReason,
         refused_for: std::time::Duration,
     },
+    /// The designated primary could not register a member's or learner's
+    /// hold, so it refuses that member's streams as `not_member` (`ADR-0410`
+    /// Amendment 3 decision 6). Written at most once a minute per reason;
+    /// it names the member's node id and the closed reason, nothing else.
+    MemberRegistrationRefused {
+        node_id: u64,
+        reason: riffdb_storage_api::ControlRegistrationRefusalV1,
+    },
     /// Writes to `database` were refused for storage capacity (`ADR-0420`
     /// decision 8). Written at most once a minute per reason and database;
     /// it carries no key, value, path or principal.
@@ -321,6 +329,12 @@ impl OperationalEvent<'_> {
                 "the replication source accepts this follower again",
                 Component::Replication,
                 Level::INFO,
+            ),
+            Self::MemberRegistrationRefused { .. } => (
+                "RDB-LOG-0312",
+                "the primary could not register a member's hold; the member is refused as not a member until it is registered",
+                Component::Replication,
+                Level::WARN,
             ),
             Self::StorageCapacityRefused { .. } => (
                 "RDB-LOG-0311",
@@ -529,6 +543,10 @@ impl OperationalEvent<'_> {
             }
             Self::StorageCapacityRefused { database, reason } => {
                 json!({"database_alias": database.as_str(), "reason": reason.as_str()})
+            }
+            Self::MemberRegistrationRefused { node_id, reason } => {
+                let (reason, fix) = crate::member_registration_log::describe(*reason);
+                json!({"node_id": node_id, "reason": reason, "retry": true, "fix": fix})
             }
             Self::Failure(error) => {
                 use crate::daemon::DaemonError;

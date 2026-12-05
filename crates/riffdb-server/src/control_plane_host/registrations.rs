@@ -54,6 +54,19 @@ pub(super) fn member_holds(
         .collect()
 }
 
+/// The member or learner whose registration hold `membership` records as
+/// `hold`.
+fn member_of(
+    membership: &ControlMembershipV1,
+    hold: ReplicationSourceHoldIdV1,
+) -> Option<ControlNodeIdV1> {
+    membership
+        .members()
+        .iter()
+        .find(|(_, record)| record.registration_hold == Some(*hold.as_bytes()))
+        .map(|(id, _)| *id)
+}
+
 /// The first designation of `me`'s current run of consecutive designations,
 /// the latest last in `chain`, when that run began at an anchor: a `Fork`,
 /// after which this node minted the store's incarnation at its promotion
@@ -187,12 +200,6 @@ pub(crate) fn registered_at(epoch: LeadershipEpochV1) -> bool {
     REGISTERED_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch.get()
 }
 
-/// Whether this process's registrar has registered `hold` at `epoch`.
-pub(super) fn confirmed(epoch: LeadershipEpochV1, hold: ReplicationSourceHoldIdV1) -> bool {
-    let confirmed = CONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
-    confirmed.epoch == Some(epoch) && confirmed.holds.contains(&hold)
-}
-
 /// Waits, at most `timeout`, until the registrar has registered `hold` at
 /// this node's current epoch. Wakes it first.
 pub(crate) async fn registered(hold: ReplicationSourceHoldIdV1, timeout: Duration) -> bool {
@@ -285,6 +292,25 @@ async fn round(registrar: &Registrar) {
     let mut complete = true;
     for hold in pending {
         let registered = register(registrar, hold, placement, budget).await;
+        match &registered {
+            Some(
+                ControlRegistrationOutcomeV1::Registered(_)
+                | ControlRegistrationOutcomeV1::AlreadyRegistered,
+            ) => {
+                let mut confirmed = CONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
+                if confirmed.epoch == Some(epoch) {
+                    confirmed.holds.insert(hold);
+                }
+            }
+            Some(ControlRegistrationOutcomeV1::Refused(reason)) => {
+                complete = false;
+                // A stalled learner names its cause (`RDB-LOG-0312`).
+                if let Some(node) = member_of(&applied.membership, hold) {
+                    crate::member_registration_log::refused(node.get(), *reason);
+                }
+            }
+            None => complete = false,
+        }
         #[cfg(feature = "test-fixtures")]
         super::fixture::observe(&format!(
             "registration\t{}\t{}",
@@ -296,18 +322,6 @@ async fn round(registrar: &Registrar) {
                 None => "unavailable",
             }
         ));
-        match registered {
-            Some(
-                ControlRegistrationOutcomeV1::Registered(_)
-                | ControlRegistrationOutcomeV1::AlreadyRegistered,
-            ) => {
-                let mut confirmed = CONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
-                if confirmed.epoch == Some(epoch) {
-                    confirmed.holds.insert(hold);
-                }
-            }
-            _ => complete = false,
-        }
     }
     if complete && first {
         registrar.admission.mark_registered(epoch);

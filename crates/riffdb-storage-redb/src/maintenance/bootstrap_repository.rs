@@ -167,6 +167,12 @@ impl RedbBootstrapRepository {
     }
 
     #[doc(hidden)]
+    pub fn follower_registered(&self, id: HoldId) -> Result<bool, StorageError> {
+        self.inner.verify()?;
+        self.inner.ports.replication_follower_registered_v3(id)
+    }
+
+    #[doc(hidden)]
     pub fn validate_follower_open(
         &self,
         id: HoldId,

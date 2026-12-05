@@ -205,6 +205,32 @@ impl RedbOperationalPorts {
     }
 
     #[doc(hidden)]
+    /// Whether the source holds a follower registration row for `id`, in
+    /// whatever phase, read without writing on the published history. A
+    /// member's stream whose hold has none is no member's yet (`ADR-0410`
+    /// Amendment 3 decision 6, `CPC-024`): the caller refuses it before
+    /// anything is written, so the registration that follows still permits
+    /// its bootstrap. A legacy hold is no registration either.
+    pub fn replication_follower_registered_v3(
+        &self,
+        id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ) -> Result<bool, StorageError> {
+        if self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let source = self.shared.capture_source_validation_pin()?;
+        let table = source.open_table(SOURCE_HOLDS).map_err(table_error)?;
+        let key = Hold::storage_key_for(id, Kind::FollowerAcknowledgement);
+        let Some(row) = table.get(key.as_slice()).map_err(precommit_storage_error)? else {
+            return Ok(false);
+        };
+        let state = *decode_replication_source_hold(row.value())
+            .map_err(crate::error::codec_error)?
+            .value();
+        Ok(matches!(state, State::Registered(_)))
+    }
+
+    #[doc(hidden)]
     /// Validates a follower's open without writing. Every `Follower`-phase
     /// open is checked this way before its stream is returned, and its point
     /// is then applied as the stream's first acknowledgement (`ADR-0416`

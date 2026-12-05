@@ -105,7 +105,7 @@ async fn application_channel(fixture: &Fixture, name: &str) -> tonic::transport:
         .unwrap()
 }
 
-/// ADR-0410 decision 6 (CPC-024): a member's bootstrap before the primary
+/// ADR-0410 Amendment 3 decision 6 (CPC-024): a member's bootstrap before the primary
 /// has registered its hold is refused as not a member, with nothing written,
 /// so the registration the primary makes later still permits it. Node 1 is a
 /// seed configured with node 2: the test lets its registrar finish its first
@@ -216,6 +216,110 @@ async fn a_member_bootstrap_waits_for_its_registration_and_writes_nothing_before
             Opened::Manifest,
             "node 2's {attempt} bootstrap after its registration"
         );
+    }
+    stop(&mut seed);
+}
+
+/// ADR-0410 Amendment 3 decision 6 (CPC-024): whether a member's stream is
+/// served depends on the registration its source holds, not on what a
+/// process has seen its registrar do. Node 2, registered and bootstrapped,
+/// reconnects from the moment the primary restarts and is never refused as
+/// not a member: until the restarted primary's first registration round
+/// ends it is answered as unavailable, then served.
+// req: CPC-024
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_member_is_never_refused_as_not_a_member_across_a_primary_restart() {
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let ports = [fixture.reserve_port(), fixture.reserve_port()];
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+
+    let database = hex(lineage.database_id().as_bytes());
+    let members = format!(
+        "1@https://127.0.0.1:{},2@https://127.0.0.1:{}#{}",
+        ports[0].port(),
+        ports[1].port(),
+        hex(&MEMBER_HOLD)
+    );
+    let seed_spec = || {
+        spec(
+            &fixture,
+            &certificates,
+            &certificates.nodes[0],
+            "primary",
+            1,
+            ports[0].port(),
+            None,
+            Some((database.as_str(), members.as_str())),
+            None,
+        )
+    };
+    let cluster = |leaf: &Leaf| {
+        let leaf = leaf.clone();
+        let certificates = &certificates;
+        let port = ports[0].port();
+        async move {
+            connect(certificates, 1, port, Some(&leaf))
+                .await
+                .expect("the cluster listener accepts a member leaf")
+        }
+    };
+    let mut seed = ChildProcessController::spawn(&seed_spec()).unwrap();
+    // Node 2 recorded and registered.
+    let registered = format!("{OBSERVED}\tregistration\t");
+    while !expect_line(&seed, &registered, deadline).ends_with("\tregistered") {}
+    assert_eq!(
+        open(
+            cluster(&certificates.nodes[1]).await,
+            &replication,
+            bootstrap(lineage, MEMBER_HOLD)
+        )
+        .await,
+        Opened::Manifest,
+        "node 2's bootstrap once registered"
+    );
+    stop(&mut seed);
+
+    // Restarted: node 2 reconnects once the cluster listener is up, and
+    // keeps reconnecting.
+    let mut seed = ChildProcessController::spawn(&seed_spec()).unwrap();
+    expect_line(&seed, &format!("{OBSERVED}\tstarted\t1"), deadline);
+    let mut answers = Vec::new();
+    loop {
+        let opened = open(
+            cluster(&certificates.nodes[1]).await,
+            &replication,
+            bootstrap(lineage, MEMBER_HOLD),
+        )
+        .await;
+        assert_ne!(
+            opened,
+            Opened::Refused(ReplicationFailure::NotMember),
+            "node 2, registered before the restart, refused as not a member after it \
+             (earlier answers {answers:?})"
+        );
+        if opened == Opened::Manifest {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node 2 was never served after the restart: {answers:?}"
+        );
+        answers.push(opened);
+        assert!(!printed_within(
+            &seed,
+            "riffdbd-test-failure",
+            Duration::from_millis(100)
+        ));
     }
     stop(&mut seed);
 }

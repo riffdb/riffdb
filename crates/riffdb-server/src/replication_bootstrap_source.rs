@@ -179,6 +179,21 @@ impl BootstrapSourceJobs {
         }
     }
 
+    /// The read-only registration check of a member's stream, as a bounded
+    /// blocking read for the caller to run under its stream's own capacity
+    /// permit: whether the source holds a follower registration row for
+    /// `id` (`ADR-0410` Amendment 3 decision 6).
+    pub(crate) fn registration_check(
+        &self,
+        id: HoldId,
+    ) -> impl FnOnce() -> Result<bool, riffdb_storage_api::StorageError> + Send + 'static {
+        let backend = self.backend.clone();
+        move || match &backend {
+            SourceBackend::Direct(ports) => ports.replication_follower_registered_v3(id),
+            SourceBackend::Repository(repository) => repository.follower_registered(id),
+        }
+    }
+
     pub(crate) fn is_follower_already_acknowledged(
         &self,
         id: HoldId,
