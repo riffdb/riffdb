@@ -781,6 +781,50 @@ are not part of the `v0.2.5` artifacts.
   `QueryProjection` RPC already did, until a policy-safe event-projection
   provider exists. Callers without row policy are unchanged. No wire, storage
   or contract change. See `docs/riffql/LANGUAGE.md`.
+- **Offline retention and compaction refusals name their storage cause.**
+  When offline `riffdb retention status`, `retention hold add|remove`,
+  `retention projection-detach|projection-reattach`, `retention prune` or
+  `riffdb storage compact` fails, the JSON error keeps its command `code` and
+  `message` and adds `storage_error` (the closed storage failure kind, such as
+  `incompatible_format`, `corrupt_data` or `unavailable`), `reason` (its
+  public-safe text, also appended to the human line), `remedy`
+  (`create_new_database` or `use_newer_release` for a format refusal, else
+  null) and `format_refusal` (the retained and binary format identities and
+  the next command, as `riffdb storage preflight` reports them, or null).
+  Previously every such failure printed only the generic command code, so a
+  store another release wrote and a path with no store were indistinguishable.
+  No path or stored value is disclosed. See `docs/configuration.md`.
+- **A failed offline prune is reported as fencing only when fencing refused
+  it.** `riffdb retention prune` reports `retention_prune_refused` (with the
+  binding fencing input) only when the store shows the target is beyond the
+  maximum permissible watermark. Any other failure, such as a corrupt
+  tombstone chain, a store it cannot write, or a write that failed after
+  earlier sub-ranges committed, now exits `2` with `code:
+  retention_prune_failed`, the typed cause above, and `prune_progress`:
+  `requested_target`, `watermark_before`, `watermark_after` and
+  `history_pruned` (null when either watermark could not be read). Previously
+  every prune failure whose status still read was reported as refused by
+  fencing, and its cause was discarded. The JSON fencing refusal also now
+  carries `type: local`, `code: retention_prune_refused` and its `message`
+  beside the fencing fields; before, the code appeared only on the human line.
+- **`riffdb outbox archive inspect` refuses a signed database ID.** The hex
+  database ID must be exactly hex digits; a leading `+` was accepted before
+  and is now refused as invalid input. See
+  `docs/operations/LOCAL-OUTBOX-ARCHIVE.md`.
+- **A follower reports `storage_unavailable` while it applies a cutover.**
+  While a follower applies a replicated online-migration cutover, its reads
+  can briefly answer the retryable `storage_unavailable`; retry them. The
+  window is now documented in `docs/operations/FOLLOWER-ADMINISTRATION.md`.
+- **A control store without a control plane names a remedy that exists.**
+  `riffdbd` refused such a database by telling operators to run
+  `riffdb cluster member remove`, and a disagreeing acknowledgement policy by
+  naming `riffdb cluster policy`; neither command ships in this release. The
+  refusals now say to start the node with the release that created its control
+  store without deleting the store, and to set the acknowledgement settings to
+  the replicated policy or remove them. A configuration refused after
+  operational logging starts, such as this one, now carries its `RDB-CONFIG-0001` text as the `refusal`
+  attribute of the `RDB-LOG-0004` start failure record; before, the record
+  said only `cause: config`. See `docs/operations/TROUBLESHOOTING.md`.
 
 ## Product Binaries
 
