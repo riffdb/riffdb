@@ -153,6 +153,62 @@ pub(super) async fn followers_hold_primary_tail(
     }
 }
 
+/// The file node 1 records its counted acknowledged points in when it is
+/// started with [`acknowledged_points_environment`].
+fn acknowledged_points(voters: &Voters) -> PathBuf {
+    voters.fixture.root().join("acknowledged-points.tsv")
+}
+
+/// The environment that makes node 1 record each follower's counted
+/// acknowledged point (`RIFFDB_TEST_ACKNOWLEDGED_POINTS`), which
+/// [`followers_acknowledge_primary_tail`] reads.
+pub(super) fn acknowledged_points_environment(voters: &Voters) -> (&'static str, String) {
+    (
+        "RIFFDB_TEST_ACKNOWLEDGED_POINTS",
+        acknowledged_points(voters).to_str().unwrap().to_owned(),
+    )
+}
+
+/// Waits until node 1, started with [`acknowledged_points_environment`],
+/// has counted both followers' acknowledgements of its own durable head,
+/// read before and after the points. Returns that head.
+///
+/// Holding the tail is not enough for a primary that must stop with nothing
+/// but source-only frames past it: a follower that applied a frame on a
+/// stream that cannot carry its acknowledgement ends that stream and opens
+/// another to acknowledge (ADR-0413 decision 3), and the new stream's
+/// audited establishment appends `JournaledServiceAudit` frames on the
+/// primary after both followers already held its tail. Once both followers'
+/// acknowledgements are counted at the head, neither owes an
+/// acknowledgement, so neither reopens and nothing appends another frame
+/// until the next write. The points file is replaced under the points lock,
+/// so it never goes backwards.
+pub(super) async fn followers_acknowledge_primary_tail(
+    voters: &Voters,
+    deadline: Instant,
+) -> (u64, u64, Vec<u8>) {
+    let points = acknowledged_points(voters);
+    let mut backoff = PollBackoff::new();
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the followers never acknowledged the primary's tail"
+        );
+        let primary = head_of(&report_by(voters, 2, 1, deadline).await);
+        let counted: Vec<u64> = std::fs::read_to_string(&points)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.rsplit('\t').next().unwrap().parse().unwrap())
+            .collect();
+        let after = head_of(&report_by(voters, 2, 1, deadline).await);
+        if counted.len() == 2 && counted.iter().all(|point| *point == primary.1) && after == primary
+        {
+            return primary;
+        }
+        backoff.pause_async().await;
+    }
+}
+
 /// Reads `process`'s lines until one starts with `wanted`, returning it.
 fn line_of(process: &ChildProcessController, wanted: &str, deadline: Instant) -> String {
     expect_line(process, &format!("{OBSERVED}\t{wanted}"), deadline)

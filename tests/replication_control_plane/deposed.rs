@@ -55,8 +55,8 @@ pub(super) fn attached_in_incarnation_of(voters: &Voters, id: u64, designee: u64
     );
 }
 
-/// Kills node 1 once both followers report its own durable tail, so it
-/// dies at T with no frame past it, waits for
+/// Kills node 1 once both followers have acknowledged its own durable
+/// tail, so it dies at T with no frame past it, waits for
 /// one follower to be designated by `Fork` and the other to cross, and
 /// returns the designee, the other follower, node 1's instance and its
 /// tail as killed.
@@ -69,11 +69,12 @@ async fn killed_at_the_fork_point(
     Option<riffdb_types::StoreInstanceId>,
     riffdb_storage_api::ChangelogHistoryPointV3,
 ) {
-    voters.form(&[], deadline).await;
+    let (points, path) = super::fences::acknowledged_points_environment(voters);
+    voters.form_with(&[(points, &path)], &[], deadline).await;
     let acknowledged = released_on(voters, 1, 0x72, deadline).await;
     let written = acknowledged.commit_sequence.unwrap();
     applied_by_both(voters, written, deadline).await;
-    let held = super::fences::followers_hold_primary_tail(voters, deadline).await;
+    let held = super::fences::followers_acknowledge_primary_tail(voters, deadline).await;
     voters.kill(1);
     let before = instance(voters, 1);
     let stopped = primary_history(voters, 1).tail();
@@ -210,6 +211,7 @@ async fn a_primary_deposed_at_runtime_past_the_fork_point_converts_after_its_rec
             "deposed-answer\tbehind",
             "deposed-answer\tdiverged",
             "deposed-crossing-refused",
+            "suffix-not-source-only",
             "suffix-intent\tSibling",
         ],
         deadline,
@@ -458,8 +460,8 @@ fn assert_source_only_past(
         *probed,
         "its tail is the probed tail"
     );
-    assert!(
-        suffix.source_only,
+    assert_eq!(
+        suffix.first_not_source_only, None,
         "every frame past the stopped tail is source-only"
     );
 }
@@ -750,16 +752,18 @@ fn primary_head(voters: &Voters) -> Option<u64> {
 async fn a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in_place() {
     let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(0x7d).await;
-    voters.form(&[], deadline).await;
+    let (points, path) = super::fences::acknowledged_points_environment(&voters);
+    voters.form_with(&[(points, &path)], &[], deadline).await;
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     let written = acknowledged.commit_sequence.unwrap();
     applied_by_both(&voters, written, deadline).await;
-    // The write's journaled service-audit frame lands after its release:
-    // both followers must hold the primary's whole durable head, audit
-    // included, before it stops, or the designee's predecessor tail is
-    // below a source-only frame of node 1 and its clean close is not the
-    // only frame past T.
-    super::fences::followers_hold_primary_tail(&voters, deadline).await;
+    // The write's journaled service-audit frame lands after its release,
+    // and a follower's acknowledging reopen appends its stream's audit:
+    // both followers must have acknowledged the primary's whole durable
+    // head before it stops, or the designee's predecessor tail is below an
+    // audit frame of node 1, which is not source-only, and node 1 is
+    // answered for a sibling rebuild.
+    super::fences::followers_acknowledge_primary_tail(&voters, deadline).await;
     voters.stop(1);
     let before = instance(&voters, 1);
     let stopped = primary_history(&voters, 1).tail();
@@ -781,6 +785,7 @@ async fn a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in
             "deposed-answer\tbehind",
             "deposed-answer\tdiverged",
             "deposed-crossing-refused",
+            "suffix-not-source-only",
             "suffix-intent\tSibling",
         ],
         deadline,
@@ -865,9 +870,13 @@ pub(super) fn until_exited(
 async fn a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store() {
     let deadline = Instant::now() + 14 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(0x7e).await;
-    voters.form(&[], deadline).await;
+    let (points, path) = super::fences::acknowledged_points_environment(&voters);
+    voters.form_with(&[(points, &path)], &[], deadline).await;
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     applied_by_both(&voters, acknowledged.commit_sequence.unwrap(), deadline).await;
+    // As in the conversion proof above: nothing but source-only frames may
+    // follow the tail both followers acknowledged.
+    super::fences::followers_acknowledge_primary_tail(&voters, deadline).await;
     voters.stop(1);
     let before = instance(&voters, 1);
     let stopped = primary_history(&voters, 1).tail();

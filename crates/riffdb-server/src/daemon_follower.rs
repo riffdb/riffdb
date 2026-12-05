@@ -1211,10 +1211,19 @@ async fn truncate(
         .fork_point
         .filter(|point| point.history_hash() == fork_hash)
         .ok_or_else(corrupt)?;
-    if suffix.source_only && suffix.tail != primary.tail() {
+    if suffix.source_only() && suffix.tail != primary.tail() {
         return Err(corrupt());
     }
-    let discard = if suffix.source_only {
+    // Names the first frame that sends the range to a sibling rebuild.
+    #[cfg(feature = "test-fixtures")]
+    if let Some(attribution) = suffix.first_not_source_only {
+        crate::control_plane_host::fixture::observe(&format!(
+            "suffix-not-source-only\t{attribution:?}\t{}\t{}",
+            suffix.tail.sequence().get(),
+            fork_point.sequence().get()
+        ));
+    }
+    let discard = if suffix.source_only() {
         Path::InPlace
     } else {
         Path::Sibling

@@ -1072,7 +1072,10 @@ fn a_deposed_primary_store_converts_over_a_source_only_suffix() {
         .expect("a primary store past T");
     assert_eq!(suffix.fork_point, Some(history.tail()), "T is retained");
     assert!(suffix.tail.sequence() > history.tail().sequence());
-    assert!(suffix.source_only, "a hold record is source-only");
+    assert_eq!(
+        suffix.first_not_source_only, None,
+        "a hold record is source-only"
+    );
     let range_end = suffix.tail;
     let mut damaged = anchor.clone();
     let last = damaged.len() - 1;

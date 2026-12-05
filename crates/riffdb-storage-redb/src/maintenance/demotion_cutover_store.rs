@@ -1301,7 +1301,7 @@ fn plan_fork_demotion(
         // frame at T is the fact's, and the range is source-only.
         Some(end) if before.tail() == end && end.sequence() > fork_point.sequence() => {
             let suffix = scan_primary_suffix(read, fork_point.sequence(), end.sequence())?;
-            if suffix.fork_point != Some(fork_point) || !suffix.source_only {
+            if suffix.fork_point != Some(fork_point) || !suffix.source_only() {
                 return Err(corrupt());
             }
         }
@@ -1328,11 +1328,22 @@ fn plan_fork_demotion(
 pub struct PrimarySuffixV1 {
     /// The store's point at the fork point's sequence, if it retains it.
     pub fork_point: Option<ChangelogHistoryPointV3>,
-    /// The store's tail.
+    /// The store's tail, or the first frame past the fork point that is not
+    /// source-only.
     pub tail: ChangelogHistoryPointV3,
+    /// The attribution of the first frame from the fork point's sequence + 1
+    /// through the tail that carries a mutation or advances a frontier;
+    /// `None` when every frame in the range is source-only.
+    pub first_not_source_only: Option<ChangelogAttributionV3>,
+}
+
+impl PrimarySuffixV1 {
     /// Whether every frame from the fork point's sequence + 1 through the
     /// tail carries no mutation and advances no frontier.
-    pub source_only: bool,
+    #[must_use]
+    pub fn source_only(&self) -> bool {
+        self.first_not_source_only.is_none()
+    }
 }
 
 /// Whether `receipt` is a source-only frame: one that carries no mutation
@@ -1374,19 +1385,19 @@ fn scan_primary_suffix(
         .map(|receipt| ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt()))
         .transpose()?;
     let mut tail = fork_point.ok_or_else(corrupt)?;
-    let mut source_only = true;
+    let mut first_not_source_only = None;
     for sequence in fork_sequence.get().saturating_add(1)..=tail_sequence.get() {
         let receipt = frame(sequence)?.ok_or_else(corrupt)?;
         tail = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt())?;
         if !source_only_frame(&receipt) {
-            source_only = false;
+            first_not_source_only = Some(receipt.attribution());
             break;
         }
     }
     Ok(PrimarySuffixV1 {
         fork_point,
         tail,
-        source_only,
+        first_not_source_only,
     })
 }
 
