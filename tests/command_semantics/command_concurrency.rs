@@ -388,6 +388,94 @@ fn an_outer_unique_field_written_in_the_loop_locks_every_elements_unique_key() {
     database.assert_user_email(&reopened, user, "second-tag");
 }
 
+/// Uniqueness is judged on the row the command commits, not on each value
+/// the loop writes on the way: `RelabelUser` writes an email another user
+/// holds at an intermediate element and a free email last, and commits with
+/// the free email while the other user keeps theirs.
+// req: BLK-026
+#[test]
+fn an_intermediate_outer_unique_value_held_elsewhere_does_not_refuse_the_final_free_value() {
+    let database = UniqueUserDatabase::create("relabel-intermediate-unique");
+    let ports = database.open();
+    let holder = [0x49; 16];
+    let user = [0x4a; 16];
+    let setup = [
+        database.prepare_organization(&ports),
+        database.prepare(
+            &ports,
+            holder,
+            "taken@example.test",
+            "create-email-holder",
+            0x68,
+            0x5a,
+        ),
+        database.prepare(
+            &ports,
+            user,
+            "original@example.test",
+            "create-relabeled-user",
+            0x69,
+            0x5b,
+        ),
+    ];
+    let relabel = database.prepare_relabel(
+        &ports,
+        user,
+        &[
+            ([0x4b; 16], "taken@example.test"),
+            ([0x4c; 16], "free@example.test"),
+        ],
+        "relabel-through-taken",
+        0x6a,
+        0x5c,
+    );
+    let coordinator = start_coordinator_with_notifications(
+        ports,
+        Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        Arc::new(IncrementingProvenanceSource::new(0x77)),
+        Arc::new(RecordingApplicationCommitNotifications::default()),
+    );
+    let executor = coordinator.command_executor();
+    let relabeled = runtime().block_on(async {
+        for preparation in setup {
+            let result = executor
+                .reserve_capacity()
+                .await
+                .expect("reserve intermediate setup")
+                .submit(preparation)
+                .expect("submit intermediate setup")
+                .completion()
+                .await
+                .expect("complete intermediate setup");
+            assert!(matches!(result, CommandExecutionResult::Committed(_)));
+        }
+        executor
+            .reserve_capacity()
+            .await
+            .expect("reserve intermediate relabel")
+            .submit(relabel)
+            .expect("submit intermediate relabel")
+            .completion()
+            .await
+            .expect("complete intermediate relabel")
+    });
+    match relabeled {
+        CommandExecutionResult::Committed(_) => {}
+        CommandExecutionResult::ExecutionFailed(failure) => panic!(
+            "an intermediate unique value refused the final free value: {:?}",
+            failure.code()
+        ),
+        _ => panic!("intermediate relabel neither committed nor failed"),
+    }
+    drop(executor);
+    coordinator
+        .shutdown()
+        .expect("drain intermediate relabel coordinator");
+    let reopened = database.open();
+    database.assert_user_email(&reopened, user, "free@example.test");
+    database.assert_user_email(&reopened, holder, "taken@example.test");
+}
+
 #[test]
 fn initialized_transition_revalidates_absent_and_present_races_without_stale_conversion() {
     let database = BulkRowsDatabase::create("initialized-transition-races");
