@@ -7439,7 +7439,14 @@ pub(crate) fn apply_byte_mutation_parts(
     value: Option<&[u8]>,
     expected_hash: Option<[u8; 32]>,
 ) -> Result<(), JournalIoError> {
-    apply_byte_mutation_with_canonical(transaction, definition, key, value, value, expected_hash)
+    apply_byte_mutation_with_canonical(
+        transaction,
+        definition,
+        key,
+        value,
+        value.map(SegmentRowsSource::Canonical),
+        expected_hash,
+    )
 }
 
 /// Writes a COMMITS stub that stands for `canonical`, the segment bytes the
@@ -7450,7 +7457,43 @@ pub(crate) fn apply_commits_stub(
     stub: &[u8],
     canonical: &[u8],
 ) -> Result<(), JournalIoError> {
-    apply_byte_mutation_with_canonical(transaction, COMMITS, key, Some(stub), Some(canonical), None)
+    apply_byte_mutation_with_canonical(
+        transaction,
+        COMMITS,
+        key,
+        Some(stub),
+        Some(SegmentRowsSource::Canonical(canonical)),
+        None,
+    )
+}
+
+/// Writes a COMMITS stub for a segment this process's writer built, with the
+/// locator rows it derived from that segment's manifest when it staged it
+/// (ADR-0420 decision 2). Same-process checkpoint materialization only:
+/// recovery, receipts and every decoded frame derive through
+/// [`apply_commits_stub`], which decodes and checks the canonical segment.
+pub(crate) fn apply_commits_stub_with_rows(
+    transaction: &redb::WriteTransaction,
+    key: &[u8],
+    stub: &[u8],
+    rows: &[crate::command_locators::LocatorRow],
+) -> Result<(), JournalIoError> {
+    apply_byte_mutation_with_canonical(
+        transaction,
+        COMMITS,
+        key,
+        Some(stub),
+        Some(SegmentRowsSource::Derived(rows)),
+        None,
+    )
+}
+
+/// Where a fresh COMMITS row's locator rows come from: its canonical segment
+/// bytes, decoded and checked here, or the rows the writer already derived.
+#[derive(Clone, Copy)]
+enum SegmentRowsSource<'a> {
+    Canonical(&'a [u8]),
+    Derived(&'a [crate::command_locators::LocatorRow]),
 }
 
 /// A COMMITS insert of a segment into an absent row also inserts the
@@ -7467,7 +7510,7 @@ fn apply_byte_mutation_with_canonical(
     definition: TableDefinition<&[u8], &[u8]>,
     key: &[u8],
     value: Option<&[u8]>,
-    canonical: Option<&[u8]>,
+    canonical: Option<SegmentRowsSource<'_>>,
     expected_hash: Option<[u8; 32]>,
 ) -> Result<(), JournalIoError> {
     let name = redb::TableHandle::name(&definition);
@@ -7513,14 +7556,21 @@ fn apply_byte_mutation_with_canonical(
         && !prior_present
         && let Some(canonical) = canonical
     {
-        let rows = crate::command_locators::commits_value_rows(canonical)
-            .map_err(|_| JournalIoError::Corrupt)?;
+        let derived;
+        let rows = match canonical {
+            SegmentRowsSource::Canonical(canonical) => {
+                derived = crate::command_locators::commits_value_rows(canonical)
+                    .map_err(|_| JournalIoError::Corrupt)?;
+                derived.as_deref()
+            }
+            SegmentRowsSource::Derived(rows) => Some(rows),
+        };
         if let Some(rows) = rows {
-            crate::command_locators::insert_segment_rows(transaction, &rows)
+            crate::command_locators::insert_segment_rows(transaction, rows)
                 .map_err(|_| JournalIoError::Corrupt)?;
             crate::outbox_pending::insert_pending(
                 transaction,
-                &crate::outbox_pending::segment_event_keys(&rows),
+                &crate::outbox_pending::segment_event_keys(rows),
             )
             .map_err(|_| JournalIoError::Corrupt)?;
         }

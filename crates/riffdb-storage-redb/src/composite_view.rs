@@ -158,9 +158,22 @@ pub(crate) struct RedbCompositeMutationStage {
     root: crate::checkpoint_root::CheckpointRootOwner,
     stage: CompositeMutationStage,
     /// Staged command segments by mutation index, with the summary their
-    /// history stub carries (ADR-0263 Decision 4).
-    segments: Vec<(usize, crate::history_stub::SegmentSummary)>,
+    /// history stub carries (ADR-0263 Decision 4) and the locator rows the
+    /// writer derived from them (ADR-0420 decision 2).
+    segments: Vec<StagedSegment>,
 }
+
+/// The locator rows the writer derived from one segment it built, shared with
+/// that segment's checkpoint so materialization writes them without decoding
+/// the segment again.
+pub(crate) type StagedLocatorRows = std::sync::Arc<[crate::command_locators::LocatorRow]>;
+
+/// One staged command segment: its mutation index, stub summary and rows.
+pub(crate) type StagedSegment = (
+    usize,
+    crate::history_stub::SegmentSummary,
+    StagedLocatorRows,
+);
 
 impl RedbCompositeMutationStage {
     pub(crate) fn staged_mutations(&self) -> &[riffdb_storage_api::CompositeMutationV1] {
@@ -179,21 +192,22 @@ impl RedbCompositeMutationStage {
     }
 
     /// Records that the mutation just staged inserted the command segment
-    /// `summary` describes.
-    pub(crate) fn note_staged_segment(&mut self, summary: crate::history_stub::SegmentSummary) {
+    /// `summary` describes, whose locator rows are `rows`.
+    pub(crate) fn note_staged_segment(
+        &mut self,
+        summary: crate::history_stub::SegmentSummary,
+        rows: StagedLocatorRows,
+    ) {
         if let Some(index) = self.stage.mutation_count().checked_sub(1) {
-            self.segments.push((index, summary));
+            self.segments.push((index, summary, rows));
         }
     }
 
-    pub(crate) fn take_segments(&mut self) -> Vec<(usize, crate::history_stub::SegmentSummary)> {
+    pub(crate) fn take_segments(&mut self) -> Vec<StagedSegment> {
         std::mem::take(&mut self.segments)
     }
 
-    pub(crate) fn restore_segments(
-        &mut self,
-        segments: Vec<(usize, crate::history_stub::SegmentSummary)>,
-    ) {
+    pub(crate) fn restore_segments(&mut self, segments: Vec<StagedSegment>) {
         self.segments = segments;
     }
 
@@ -205,9 +219,9 @@ impl RedbCompositeMutationStage {
     pub(crate) fn represent_segments(
         &mut self,
         locator: crate::history_stub::StubLocator,
-    ) -> Result<Vec<(usize, crate::history_stub::SegmentSummary)>, StorageError> {
+    ) -> Result<Vec<StagedSegment>, StorageError> {
         let segments = std::mem::take(&mut self.segments);
-        for (index, summary) in &segments {
+        for (index, summary, _) in &segments {
             let stub = locator.summary_stub(*summary)?;
             self.stage
                 .represent_staged(*index, &stub)

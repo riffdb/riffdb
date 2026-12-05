@@ -1897,7 +1897,7 @@ struct ValidatedCheckpointFrame {
     placement: crate::journal::FramePlacement,
     /// Summaries of the command segments the writer staged, by mutation index,
     /// so materialization writes their stubs without decoding them again.
-    segment_summaries: Arc<[(usize, crate::history_stub::SegmentSummary)]>,
+    segment_summaries: Arc<[crate::composite_view::StagedSegment]>,
 }
 
 #[derive(Default)]
@@ -4327,7 +4327,7 @@ impl RedbWriteAccess {
         key: Vec<u8>,
         value: riffdb_storage_api::CanonicalStoredEnvelopeV1,
         summary: crate::history_stub::SegmentSummary,
-        locator_rows: &[crate::command_locators::LocatorRow],
+        locator_rows: Vec<crate::command_locators::LocatorRow>,
         command_count: usize,
         raw_envelope_bytes: usize,
     ) -> Result<bool, StorageError> {
@@ -4353,8 +4353,9 @@ impl RedbWriteAccess {
                 .try_borrow_mut()
                 .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
             stage.apply_with_proven_current(&mutation, None)?;
-            stage.note_staged_segment(summary);
-            stage.stage_locator_rows(locator_rows)?;
+            let rows: crate::composite_view::StagedLocatorRows = Arc::from(locator_rows);
+            stage.note_staged_segment(summary, Arc::clone(&rows));
+            stage.stage_locator_rows(&rows)?;
         }
         if let Some(retained) = self.journal_mutations.as_ref() {
             retained

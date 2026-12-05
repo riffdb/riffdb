@@ -925,9 +925,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // the deferred maintenance write keeps WP-1016's request-deadline
         // wait without the removed native-dependency yield, and each fence
         // keeps its capacity cause where the transient indexes left; no
-        // table recipe changed.
+        // table recipe changed. Renewed for the WP-1015 gate fix: a staged
+        // command segment keeps the locator rows the writer derived, for its
+        // checkpoint to write without decoding the segment again; no table
+        // recipe changed.
         "store.rs",
-        "4a837971e0b7613d87e6d01d107f116f71e667273f6cf375d3c0f822b7aae5ec",
+        "c57ff59c0a977302c137686ef62e81a1403079d9d2e85aa6a20bca8bd851b926",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

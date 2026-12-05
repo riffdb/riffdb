@@ -222,18 +222,29 @@ impl SharedRedb {
                 }
                 // A command segment is written as a history stub naming the
                 // retained frame (ADR-0263 Amendment 3); every other row as is.
-                if let Some(stub) = segment_stub(frame, index, mutation)? {
-                    // ADR-0420 decision 2: the segment's locator rows derive
-                    // from the frame's canonical bytes in this transaction.
-                    let canonical = mutation
-                        .value()
-                        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-                    crate::journal::apply_commits_stub(
-                        &transaction,
-                        mutation.key(),
-                        &stub,
-                        canonical,
-                    )
+                if let Some((stub, staged_rows)) = segment_stub(frame, index, mutation)? {
+                    // ADR-0420 decision 2: the segment's locator rows are
+                    // written in this transaction. A segment this writer
+                    // built carries the rows it derived from its manifest;
+                    // any other is decoded from the frame's canonical bytes.
+                    if let Some(rows) = staged_rows {
+                        crate::journal::apply_commits_stub_with_rows(
+                            &transaction,
+                            mutation.key(),
+                            &stub,
+                            rows,
+                        )
+                    } else {
+                        let canonical = mutation
+                            .value()
+                            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+                        crate::journal::apply_commits_stub(
+                            &transaction,
+                            mutation.key(),
+                            &stub,
+                            canonical,
+                        )
+                    }
                     .map_err(journal_io_error)?;
                 } else {
                     crate::journal::apply_validated_composite_mutation(&transaction, mutation)
@@ -378,14 +389,21 @@ impl SharedRedb {
     }
 }
 
-/// The history stub for a command segment the frame inserts, or `None` for
+/// The history stub for a command segment the frame inserts, with the
+/// locator rows its writer derived when this process staged it, or `None` for
 /// any other mutation (and for a COMMITS change that is not a fresh insert,
 /// which keeps its exact bytes).
-fn segment_stub(
-    frame: &super::ValidatedCheckpointFrame,
+fn segment_stub<'frame>(
+    frame: &'frame super::ValidatedCheckpointFrame,
     index: usize,
     mutation: &riffdb_storage_api::CompositeMutationV1,
-) -> Result<Option<Vec<u8>>, StorageError> {
+) -> Result<
+    Option<(
+        Vec<u8>,
+        Option<&'frame [crate::command_locators::LocatorRow]>,
+    )>,
+    StorageError,
+> {
     let (riffdb_storage_api::CompositeTableV1::Commits, Some(value), None) =
         (mutation.table(), mutation.value(), mutation.expected_hash())
     else {
@@ -396,9 +414,9 @@ fn segment_stub(
     match frame
         .segment_summaries
         .iter()
-        .find(|(staged, _)| *staged == index)
+        .find(|(staged, _, _)| *staged == index)
     {
-        Some((_, summary)) => {
+        Some((_, summary, rows)) => {
             // A summary names its segment by the COMMITS key it is stored under.
             if summary
                 .first_commit_sequence
@@ -407,9 +425,13 @@ fn segment_stub(
             {
                 return Err(storage_error(StorageErrorKind::CorruptData));
             }
-            frame_locator(frame).summary_stub(*summary).map(Some)
+            frame_locator(frame)
+                .summary_stub(*summary)
+                .map(|stub| Some((stub, Some(&rows[..]))))
         }
-        None => frame_locator(frame).segment_stub(value),
+        None => Ok(frame_locator(frame)
+            .segment_stub(value)?
+            .map(|stub| (stub, None))),
     }
 }
 

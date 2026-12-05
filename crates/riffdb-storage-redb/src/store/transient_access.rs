@@ -149,7 +149,7 @@ impl RedbOperationalPorts {
                         .to_vec(),
                     staged_encoded,
                     crate::history_stub::SegmentSummary::of(&staged).unwrap(),
-                    &crate::command_locators::manifest_rows(&staged),
+                    crate::command_locators::manifest_rows(&staged),
                     staged.commands().len(),
                     raw,
                 )
