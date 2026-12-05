@@ -21,7 +21,7 @@ use riffdb_invariant::{
     CommitCheckResult, EvaluationError, ExpressionValueSource, derive_input_command_facts,
     evaluate_commit_checks, evaluate_expression,
 };
-use riffdb_policy::AuthorizedCommandRowPolicyContextV1;
+use riffdb_policy::{AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1};
 use riffdb_storage_api::{
     ApplicationCommandTransactionPort, AtomicCommandRecordSet, CandidateAdmissionResult,
     CandidateCapacityResult, CandidateStartResult, CandidateValidationRejection,
@@ -448,7 +448,15 @@ where
                 transition.successor.as_ref(),
             ) {
                 Ok(lookups) => lookups,
-                Err(_) => return CheckedRowPolicyDecision::Denied(self.reject_row_policy()),
+                // A plan that cannot derive its own relationship lookups is a
+                // defect, not a policy decision: denying would hide it.
+                Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan) => {
+                    return CheckedRowPolicyDecision::Integrity;
+                }
+                Err(
+                    CommandRowPolicyContextErrorV1::MissingOperationBinding
+                    | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
+                ) => return CheckedRowPolicyDecision::Denied(self.reject_row_policy()),
             };
             lookup_counts.push(lookups.len());
             for lookup in lookups {

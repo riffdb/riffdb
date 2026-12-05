@@ -18,7 +18,7 @@ use riffdb_errors::{
 };
 use riffdb_policy::{
     AuthorizedApplicationQuery, AuthorizedQueryRowPolicyContextV1, Decision, OperationRequest,
-    resolve_authorized_query_row_policy_context,
+    QueryRowPolicyContextErrorV1, resolve_authorized_query_row_policy_context,
 };
 use riffdb_query_executor::{
     BoundLiveQueryDependency, QueryExecutionError, bind_live_query_dependencies,
@@ -396,8 +396,8 @@ impl ServiceLiveQuerySubscription {
                 Ok(false) => return self.end(LiveQueryTerminalReason::DefinitionChanged),
                 Err(reason) => return self.end(reason),
             }
-            if !self.authorized_now() {
-                return self.end(LiveQueryTerminalReason::AuthorizationChanged);
+            if let Err(reason) = self.authorized_now() {
+                return self.end(reason);
             }
             return self
                 .initial
@@ -533,9 +533,7 @@ impl ServiceLiveQuerySubscription {
                 if !self.current_definition_matches().await? {
                     return Err(LiveQueryTerminalReason::DefinitionChanged);
                 }
-                if !self.authorized_now() {
-                    return Err(LiveQueryTerminalReason::AuthorizationChanged);
-                }
+                self.authorized_now()?;
                 self.idle_revalidations = self.idle_revalidations.saturating_add(1);
                 Ok(None)
             }
@@ -586,9 +584,7 @@ impl ServiceLiveQuerySubscription {
         if !self.current_definition_matches().await? {
             return Err(LiveQueryTerminalReason::DefinitionChanged);
         }
-        if !self.authorized_now() {
-            return Err(LiveQueryTerminalReason::AuthorizationChanged);
-        }
+        self.authorized_now()?;
         let permit = wait_live_stream(
             self.context.control(),
             self.service.providers.deadline_scheduler.as_ref(),
@@ -601,9 +597,7 @@ impl ServiceLiveQuerySubscription {
         .await
         .map_err(map_live_wait)?
         .map_err(map_live_admission)?;
-        if !self.authorized_now() {
-            return Err(LiveQueryTerminalReason::AuthorizationChanged);
-        }
+        self.authorized_now()?;
         let receipt = permit.submit(sequence).map_err(map_live_admission)?;
         let snapshot = wait_live_stream(
             self.context.control(),
@@ -622,9 +616,7 @@ impl ServiceLiveQuerySubscription {
         if !self.current_definition_matches().await? {
             return Err(LiveQueryTerminalReason::DefinitionChanged);
         }
-        if !self.authorized_now() {
-            return Err(LiveQueryTerminalReason::AuthorizationChanged);
-        }
+        self.authorized_now()?;
         Ok(snapshot)
     }
 
@@ -637,9 +629,7 @@ impl ServiceLiveQuerySubscription {
         let authorization = self
             .authorize_application_query()
             .ok_or(LiveQueryTerminalReason::AuthorizationChanged)?;
-        let row_policy = self
-            .resolve_row_policy(&authorization)
-            .map_err(|_| LiveQueryTerminalReason::IntegrityFailure)?;
+        let row_policy = self.resolve_row_policy(&authorization)?;
         let executor = self
             .service
             .providers
@@ -661,9 +651,7 @@ impl ServiceLiveQuerySubscription {
         // rejects caller-paginated `after` queries, and every invalidation
         // re-executes this same first bounded page rather than following or
         // exposing the engine continuation.
-        if !self.authorized_now() {
-            return Err(LiveQueryTerminalReason::AuthorizationChanged);
-        }
+        self.authorized_now()?;
         let result = ExecuteSymbolicQueryResult::from_named_snapshot(
             &self.prepared.program,
             self.prepared.query_module.identity(),
@@ -730,20 +718,24 @@ impl ServiceLiveQuerySubscription {
         }
     }
 
-    fn authorized_now(&self) -> bool {
-        self.authorize_application_query()
-            .is_some_and(|authorization| self.resolve_row_policy(&authorization).is_ok())
+    /// Whether current authority still admits the watch. A row-policy plan
+    /// that cannot be resolved is an integrity failure, never a revocation.
+    fn authorized_now(&self) -> Result<(), LiveQueryTerminalReason> {
+        let authorization = self
+            .authorize_application_query()
+            .ok_or(LiveQueryTerminalReason::AuthorizationChanged)?;
+        self.resolve_row_policy(&authorization).map(|_| ())
     }
 
     fn resolve_row_policy(
         &self,
         authorization: &AuthorizedApplicationQuery,
-    ) -> Result<Option<AuthorizedQueryRowPolicyContextV1>, ()> {
+    ) -> Result<Option<AuthorizedQueryRowPolicyContextV1>, LiveQueryTerminalReason> {
         resolve_authorized_query_row_policy_context(
             authorization,
             self.prepared.catalog.bundle().bundle(),
         )
-        .map_err(|_| ())
+        .map_err(row_policy_resolution_failure)
     }
 
     fn acknowledge(&mut self, sequence: CommitSequence) -> bool {
@@ -1986,6 +1978,23 @@ fn estimated_patch_bytes(operations: &[LiveQueryPatchOperation]) -> usize {
     })
 }
 
+/// A capability that no longer binds the read policy closes the watch as an
+/// authorization change; a policy plan that cannot be resolved is a defect.
+const fn row_policy_resolution_failure(
+    error: QueryRowPolicyContextErrorV1,
+) -> LiveQueryTerminalReason {
+    match error {
+        QueryRowPolicyContextErrorV1::MissingReadBinding
+        | QueryRowPolicyContextErrorV1::StaleOrInconsistentAuthority => {
+            LiveQueryTerminalReason::AuthorizationChanged
+        }
+        QueryRowPolicyContextErrorV1::InvalidRelationshipPlan
+        | QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet => {
+            LiveQueryTerminalReason::IntegrityFailure
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1995,6 +2004,31 @@ mod tests {
 
     use super::*;
     use crate::SymbolicQueryIdentity;
+
+    // req: RAP-008
+    #[test]
+    fn a_row_policy_plan_defect_closes_a_watch_as_integrity_not_revocation() {
+        for (error, reason) in [
+            (
+                QueryRowPolicyContextErrorV1::InvalidRelationshipPlan,
+                LiveQueryTerminalReason::IntegrityFailure,
+            ),
+            (
+                QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet,
+                LiveQueryTerminalReason::IntegrityFailure,
+            ),
+            (
+                QueryRowPolicyContextErrorV1::MissingReadBinding,
+                LiveQueryTerminalReason::AuthorizationChanged,
+            ),
+            (
+                QueryRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
+                LiveQueryTerminalReason::AuthorizationChanged,
+            ),
+        ] {
+            assert_eq!(row_policy_resolution_failure(error), reason, "{error:?}");
+        }
+    }
 
     fn cursor_binding() -> LiveCursorBinding {
         LiveCursorBinding {

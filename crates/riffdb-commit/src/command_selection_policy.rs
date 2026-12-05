@@ -1,7 +1,7 @@
 //! Current selected-row policy evidence for deterministic no-mutation failures.
 use riffdb_catalog::ResolvedExecutablePlan;
 use riffdb_contract_ir::RowPolicyOperationV1;
-use riffdb_policy::AuthorizedCommandRowPolicyContextV1;
+use riffdb_policy::{AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1};
 use riffdb_storage_api::{
     EntityObservation, ExecutionFailureAwaitingDecision, StorageError, StorageErrorKind,
     TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1, TransactionCurrentState,
@@ -40,7 +40,17 @@ pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
         Some(row.fields()),
     ) {
         Ok(lookups) => lookups,
-        Err(_) => return Ok(false),
+        // A plan defect is an integrity failure, never a hidden row.
+        Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan) => {
+            return Err(StorageError::new(
+                StorageErrorKind::InvariantViolation,
+                None,
+            ));
+        }
+        Err(
+            CommandRowPolicyContextErrorV1::MissingOperationBinding
+            | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
+        ) => return Ok(false),
     };
     let lookups = lookups
         .iter()

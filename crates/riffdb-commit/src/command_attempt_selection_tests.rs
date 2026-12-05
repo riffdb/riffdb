@@ -23,7 +23,11 @@ fn selection_fixture_options(candidate: Option<u8>, root_enabled: Option<bool>, 
     if reject {
         source = source.replace("require available: slot.available", "require available: slot.available && slot.holder == holder");
     }
-    let compiled = compile_contract_source(&source).expect("selector");
+    selection_fixture_from_source(&source, candidate, root_enabled)
+}
+
+fn selection_fixture_from_source(source: &str, candidate: Option<u8>, root_enabled: Option<bool>) -> (PendingCommandAttempts, ReadSnapshot) {
+    let compiled = compile_contract_source(source).expect("selector");
     let bundle = ValidatedContractBundle::from_compiler_bundle(compiled).expect("checked bundle");
     let plan = &bundle.bundle().commands()[0];
     let reference = ExecutablePlanRef::new(bundle.lineage().clone(), bundle.contract_version(), bundle.bundle_hash(), plan.command_id(), plan.plan_hash());
@@ -154,6 +158,149 @@ fn a_selected_child_keeps_its_discovered_root_invariant_at_commit() {
     }
 }
 
+
+/// The selection contract with a relationship-bearing update policy: a slot
+/// is updatable only when a grant names its holder in the slot's partition.
+fn relationship_policy_source() -> String {
+    include_str!("../../../fixtures/compiler/indexed-selection/contract.riff")
+        .replace(
+            "  aggregate Slots {",
+            "  entity SlotGrant {\n    key (pool_id: uuid, slot_id: uuid, subject_id: uuid)\n    index by_subject (pool_id, slot_id, subject_id)\n  }\n  aggregate Slots {",
+        )
+        .replace("    root Slot", "    root Slot\n    child SlotGrant")
+        .replace(
+            "  command Allocate",
+            "  row policy SlotAccess on Slot {\n    allow read when true\n    allow update when exists SlotGrant.by_subject(pool_id, slot_id, holder)\n  }\n  command Allocate",
+        )
+}
+
+/// A current capability whose row-policy grant binds `SlotAccess` for read and
+/// update, resolved into the command lane's policy context.
+fn relationship_policy_context(state: &PendingCommandAttempts) -> riffdb_policy::AuthorizedCommandRowPolicyContextV1 {
+    use riffdb_policy::{AgentSessionAdmissionPolicy, AuthorizationClock, AuthorizationClockError, CommandExecutionClass, CurrentAuthorizer, Decision, NoopAuthorizationTelemetry, OperationRequest, UntrustedInvocationClaims};
+    use riffdb_testkit::authorization::{AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes};
+    use riffdb_types::{ApplicationRoleHash, Audience, CapabilityGrantV1, CapabilityPermissionV1, CapabilityPermissionsV1, CapabilityPrincipalFactsV1, CapabilityRowPolicyBindingV1, CapabilityRowPolicyGrantV1, CapabilityRowPolicyOperationV1, PartitionScopeV1, RowPolicyName};
+    struct Clock;
+    impl AuthorizationClock for Clock {
+        fn now(&self) -> Result<Timestamp, AuthorizationClockError> {
+            Ok(Timestamp::new(200, 0).expect("timestamp"))
+        }
+    }
+    let plan = state.resolved_plan.plan();
+    let reference = state.resolved_plan.reference();
+    let bundle = state.resolved_plan.bundle().bundle();
+    let slot = bundle.schema().entities().iter().find(|entity| entity.name() == "Slot").expect("slot");
+    let role = ApplicationRoleHash::from_bytes([0x63; 32]);
+    let grant = CapabilityGrantV1::new(
+        TenantScope::Global,
+        PartitionScopeV1::All,
+        CapabilityPermissionsV1::new(vec![
+            CapabilityPermissionV1::InvokeCommand(reference.contract_lineage().clone(), plan.command_id()),
+            CapabilityPermissionV1::ApplicationRoleIdentity(role),
+        ]).expect("permissions"),
+        Vec::new(),
+        std::num::NonZeroU16::new(10).expect("row bound"),
+        Vec::new(),
+    ).expect("grant")
+    .with_row_policy(CapabilityRowPolicyGrantV1::new(role, CapabilityPrincipalFactsV1::empty(), vec![
+        CapabilityRowPolicyBindingV1::new(
+            reference.contract_lineage().clone(),
+            RowPolicyName::new("SlotAccess").expect("policy"),
+            slot.id(),
+            vec![CapabilityRowPolicyOperationV1::Read, CapabilityRowPolicyOperationV1::Update],
+        ).expect("binding"),
+    ]).expect("row policy grant"))
+    .expect("row policy capability");
+    let environment = Environment::new("development").expect("environment");
+    let fixture = AuthorizationFixture::new(AuthorizationFixtureConfig::new(
+        database_id(),
+        environment.clone(),
+        ActorId::new(PRINCIPAL).expect("principal"),
+        ActorKind::Service,
+        Audience::new("riffdb-command-attempt").expect("audience"),
+        AuthorizationFixtureTimes::new(Timestamp::new(100, 0).expect("issued"), Timestamp::new(300, 0).expect("expires"), Timestamp::new(150, 0).expect("revision")),
+        grant,
+    )).expect("authorization fixture");
+    let resolver = fixture.current_capability_resolver();
+    let decision = CurrentAuthorizer::new(&resolver, &Clock, &NoopAuthorizationTelemetry, database_id(), environment)
+        .authorize(fixture.authenticated_principal(), OperationRequest::execute_command(
+            reference.contract_lineage().clone(),
+            reference.contract_version(),
+            plan.command_id(),
+            CommandExecutionClass::Mutation,
+            state.input_facts.partition_key().clone(),
+        ))
+        .expect("policy decision");
+    let Decision::Allow(proof) = decision else { panic!("fixture command must be allowed") };
+    let authorization = proof
+        .into_command_execution(UntrustedInvocationClaims::new(None, None, None, None, None), AgentSessionAdmissionPolicy::Discard)
+        .expect("command authorization");
+    riffdb_policy::resolve_authorized_command_row_policy_context(&authorization, bundle)
+        .expect("resolved policy")
+        .expect("protected command")
+}
+
+// req: RAP-009, RAP-011
+#[test]
+fn a_relationship_plan_defect_at_commit_is_an_integrity_failure_never_a_denial() {
+    let (mut state, snapshot) = selection_fixture_from_source(&relationship_policy_source(), Some(8), None);
+    let context = relationship_policy_context(&state);
+    state.core.row_policy = Some(context.test_fixture_without_relationship_plans());
+    let keys = state.raw_conflict_keys.clone();
+    let current = TransactionCurrentState::new(&snapshot.validation_request(), snapshot.bindings().to_vec(), vec![], vec![CurrentRangeObservation::new(snapshot.ranges()[0].target().clone(), snapshot.ranges()[0].epoch())]).expect("current");
+    let conflicts = manager();
+    let runtime = runtime();
+    let attempt = evaluate_selection(state, snapshot, &conflicts, &runtime);
+    assert_eq!(attempt.evaluated().mutations().len(), 1);
+    let bound = attempt.bind_provenance(provenance_id()).expect("provenance");
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let (port, _) = instrumented_transaction_port(&bound, current, conflicts.clone(), keys.clone(), order);
+    let crate::command_validation::CommandCandidateChainStart::Ready(candidate) = crate::command_validation::begin_bound_command_candidate(&port, bound) else { panic!("candidate") };
+    let crate::command_validation::TransactionCurrentAttemptDecision::Ready(current) = candidate.read_transaction_current() else { panic!("current") };
+    let crate::command_validation::CheckedCandidateDecision::Validated(checked) = crate::command_validation::validate_checked_transaction_current(current).expect("semantic checks") else { panic!("checked result") };
+    let decision = checked.recheck_row_policy();
+    assert!(
+        matches!(decision, crate::command_validation::CheckedRowPolicyDecision::Integrity),
+        "a plan that cannot derive its relationship lookups must not be answered as a policy denial"
+    );
+    drop(decision);
+    acquire_and_release(&runtime, &conflicts, keys);
+}
+
+/// Decision state for a selected-row fault whose policy evidence read is
+/// recognisable: reaching it means lookups were derived.
+struct PolicyReadMarker;
+
+impl ExecutionFailureAwaitingDecision for PolicyReadMarker {
+    fn read_transaction_current_policy(&self, _request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, riffdb_storage_api::StorageError> {
+        Err(riffdb_storage_api::StorageError::new(StorageErrorKind::Unavailable, None))
+    }
+
+    fn terminalize(self) -> Result<riffdb_storage_api::StoredExecutionFailedV1, riffdb_storage_api::StorageError> {
+        Err(riffdb_storage_api::StorageError::new(StorageErrorKind::InvariantViolation, None))
+    }
+
+    fn abandon(self) {}
+}
+
+// req: RAP-009, RAP-011
+#[test]
+fn a_relationship_plan_defect_before_a_selected_row_fault_is_an_integrity_failure_never_a_hidden_row() {
+    let (state, snapshot) = selection_fixture_from_source(&relationship_policy_source(), Some(8), None);
+    let context = relationship_policy_context(&state);
+    let current = TransactionCurrentState::new(&snapshot.validation_request(), snapshot.bindings().to_vec(), vec![], vec![CurrentRangeObservation::new(snapshot.ranges()[0].target().clone(), snapshot.ranges()[0].epoch())]).expect("current");
+    // A sound plan derives its lookups and reads their evidence.
+    let sound = crate::command_selection_policy::check_fault(&state.resolved_plan, Some(&context), &PolicyReadMarker, &current);
+    assert_eq!(sound.expect_err("evidence read").kind(), StorageErrorKind::Unavailable);
+    // A plan defect is an integrity failure, not a row the policy hides.
+    let defect = context.test_fixture_without_relationship_plans();
+    let decision = crate::command_selection_policy::check_fault(&state.resolved_plan, Some(&defect), &PolicyReadMarker, &current);
+    assert_eq!(
+        decision.map_err(|error| error.kind()),
+        Err(StorageErrorKind::InvariantViolation),
+        "a plan that cannot derive its relationship lookups must not be answered as a hidden row"
+    );
+}
 
 #[test]
 fn selected_row_policy_is_required_for_both_mutation_and_requirement_rejection() {

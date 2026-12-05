@@ -810,6 +810,7 @@ fn manifest_has_only_the_reviewed_dependencies_needed_by_commit_orchestration() 
         vec![
             "riffdb-auth",
             "riffdb-contract-compiler",
+            "riffdb-policy",
             "riffdb-storage-redb",
             "riffdb-testkit",
         ]

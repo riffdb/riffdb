@@ -326,6 +326,20 @@ impl std::fmt::Debug for AuthorizedCommandRowPolicyContextV1 {
 }
 
 impl AuthorizedCommandRowPolicyContextV1 {
+    /// Drops every resolved relationship plan, so each relationship probe a
+    /// selected policy needs becomes a plan defect. Cross-crate tests use it to
+    /// prove callers answer a plan defect as an integrity failure, never as a
+    /// policy decision. Shipped code cannot enable it.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_fixture_without_relationship_plans(mut self) -> Self {
+        for selected in self.policies.values_mut() {
+            selected.relationships.clear();
+        }
+        self
+    }
+
     /// Exact transaction-current authority used to construct this context.
     #[doc(hidden)]
     #[must_use]
