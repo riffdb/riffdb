@@ -11,6 +11,9 @@ store. The other gated criteria hold: Standard p50 and p99 at 32 clients,
 Standard throughput, p50 and p99 at 1 client, and flat RSS across the sustained
 run with no refusal. WP-1015 stays `awaiting_performance_gate`.
 
+That verdict is the first run's. Later runs follow in order; the latest is the
+[fourth run](#fourth-run).
+
 ## Machine and revisions
 
 - **Machine:** C3D: c3d-standard-8, 8 vCPU, AMD EPYC 9B14.
@@ -487,3 +490,122 @@ pages, so each commit writes more bytes. At 32 clients wchar rose from
 commit, from 211 KB to 264 KB. Locally that does not show in throughput, as
 1-client Hardened is bound by the fsync. The third C3D run will show whether
 it does on that disk.
+
+## Third run
+
+The gate ran a third time on 2026-12-05 on the same machine type, C3D:
+c3d-standard-8, 8 vCPU, AMD EPYC 9B14, with Amendment 4 in the binary. Standard
+c32 throughput was 3.2% below main (6077 against 6280 docs/s), outside main's
+0.8% spread; the other Standard criteria held. Hardened still lost 39.7% of its
+throughput at 32 clients (2393 against 1443 docs/s) and 33.2% at 1 client (307
+against 205), with p99 doubled at 32 clients. Device counters showed why: at 100,000 documents and 32 clients
+a Hardened run issued 5.4 device writes per document against main's 2.8, at the
+disk's write-IOPS ceiling. Locally, redb's own write calls showed 87% more
+separate write extents per document at 32 clients and 58% more at 1 client.
+Each synchronous commit dirtied the tail leaf of every locator kind's region,
+one leaf for each random idempotency key, and their branch pages.
+
+## Deferred rows
+
+ADR-0420 Amendments 5 and 6 move a Hardened direct commit's locator and
+pending-outbox rows off its synchronous commit. The rows go into an immutable
+in-memory map published with each committed root, which every reader of those
+two tables merges over redb. A background fold writes the oldest rows in
+bounded batches behind a `META` fold watermark, as the Standard checkpoint
+already does. A reopen re-derives the rows past the watermark from `COMMITS`
+and `OUTBOX`; a prune step folds through its range first; a graceful close
+folds everything. The proof `a_hardened_reopen_derives_the_rows_past_the_fold_watermark`
+kills a real Hardened daemon after acknowledged commits: with re-derivation
+skipped, an acknowledged command's retry failed with `InternalDefect`.
+
+Local redb write calls per document, traced with strace, Hardened,
+perf-surface base PublishDocument, main `eb927e807` against wp1015 `5555553df`.
+Extents are separate contiguous write ranges between two syncs of the redb
+file; they do not depend on the disk.
+
+| Round | Clients | Documents | main extents/doc | wp1015 extents/doc | main KB/doc | wp1015 KB/doc |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 1,000 | 17.98 | 18.00 | 91.8 | 92.5 |
+| 2 | 1 | 1,000 | 17.98 | 18.00 | 91.8 | 92.5 |
+| 1 | 32 | 10,000 | 1.87 | 1.67 | 27.1 | 27.5 |
+| 2 | 32 | 10,000 | 2.06 | 1.82 | 28.0 | 27.8 |
+
+Hardened now writes what main writes, within 1% at 1 client and 11% to 12%
+fewer extents at 32 clients, where the fold batches rows main wrote one commit
+at a time. main also writes its locator snapshot sidecar, which this package
+deletes.
+
+## Fourth run
+
+The gate ran a fourth time on 2026-12-05 from 16:27 to 17:33 UTC on the same
+machine type, C3D: c3d-standard-8, 8 vCPU, AMD EPYC 9B14. It compared wp1015
+`5555553df`, with Amendments 5 and 6, against main `eb927e807`, the branch's
+merge base after its rebase. The driver, modes and pass rule were the same, and
+a device-counter pass ran first.
+
+**Verdict: Hardened is within 7% of main, from 40% below. Standard c32
+throughput misses its gate by 0.05 points.** The third run missed the same
+criterion. WP-1015 stays `awaiting_performance_gate`.
+
+### Gated results
+
+| Criterion | main median [min to max] | wp1015 median [min to max] | main spread | Delta | Result |
+|---|---:|---:|---:|---:|---|
+| Standard c32 throughput (docs/s) | 6229 [6193 to 6428] | 5991 [5959 to 6205] | 3.77% | −3.82% | **Fail** |
+| Standard c32 p50 (ms) | 4.82 [4.69 to 4.86] | 4.81 [4.64 to 4.85] | 3.53% | −0.21% | Pass |
+| Standard c32 p99 (ms) | 7.93 [7.42 to 8.03] | 7.89 [7.66 to 8.21] | 7.69% | −0.50% | Pass |
+| Standard c1 throughput (docs/s) | 775 [766 to 844] | 767 [752 to 797] | 10.06% | −1.03% | Pass |
+| Standard c1 p50 (ms) | 1.27 [1.17 to 1.29] | 1.28 [1.24 to 1.30] | 9.45% | +0.79% | Pass |
+| Standard c1 p99 (ms) | 1.58 [1.42 to 1.66] | 1.60 [1.55 to 1.71] | 15.19% | +1.27% | Pass |
+| RSS, 2,000,000 against 500,000 commands | | 0.9942 (5-sample means: 1.0110) | | | Pass |
+| Sustained run exit and refusals | | exit 0, no refusal | | | Pass |
+| Reopen readiness against history | | 32 ms (20,000) against 32 to 60 ms (about 2,100,000) | | | Pass |
+
+The paired Standard c32 deltas were −4.3%, −3.4%, −3.4%, −4.8% and −2.4%.
+
+### Reported metrics
+
+| Metric | main median | wp1015 median | Delta |
+|---|---:|---:|---:|
+| Standard c32 writer busy (µs/doc) | 140.9 | 141.3 | +0.3% |
+| Standard c32 final apply (µs/doc) | 29.5 | 44.7 | +51.5% |
+| Standard c1 writer busy (µs/doc) | 389.9 | 398.9 | +2.3% |
+| Standard c1 final apply (µs/doc) | 63.7 | 122.5 | +92.3% |
+| Hardened c32 throughput (docs/s) | 2500 [2466 to 2511] | 2329 [2307 to 2381] | −6.8% (main spread 1.8%) |
+| Hardened c32 p50 / p99 (ms) | 11.79 / 20.24 | 12.53 / 21.51 | +6.3% / +6.3% |
+| Hardened c32 writer busy (µs/doc) | 328.4 | 354.8 | +8.0% |
+| Hardened c32 commit (µs/doc) | 210.9 | 210.4 | −0.2% |
+| Hardened c1 throughput (docs/s) | 323 [305 to 341] | 303 [266 to 317] | −6.2% (main spread 11.1%) |
+| Hardened c1 p50 / p99 (ms) | 3.08 / 3.62 | 3.27 / 3.83 | +6.2% / +5.8% |
+| Hardened c1 writer busy (µs/doc) | 2664.7 | 2885.5 | +8.3% |
+
+Device writes, Hardened, from the NVMe's own counters:
+
+| Pair | Clients | Documents | main writes/doc | wp1015 writes/doc | main docs/s | wp1015 docs/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 32 | 20,000 | 2.18 | 2.07 | 2529 | 2405 |
+| 2 | 32 | 20,000 | 2.26 | 2.31 | 2539 | 2405 |
+| 1 | 1 | 3,000 | 23.1 | 23.0 | 307 | 289 |
+| 2 | 1 | 3,000 | 22.9 | 22.9 | 309 | 304 |
+
+Hardened now issues the device writes main does. Its redb commit costs what
+main's does. The remaining 7% is writer time outside the commit, 26 µs per
+document at 32 clients.
+
+### Checkpoint time, sustained run and reopen
+
+Checkpoint materialization, three pairs at 300,000 documents: main 16
+checkpoints totalling 11,484 to 11,558 ms; wp1015 22 checkpoints totalling
+21,354 to 21,544 ms, as in the earlier runs.
+
+The wp1015 daemon ran 2,100,000 documents at 32 clients and exited 0 at
+5120 docs/s, p50 4.89 ms, p99 8.76 ms and maximum 847.3 ms. Its RSS ranged
+from 495.5 MiB to 546.6 MiB. main failed again, at PublishDocument 663,648
+with `StorageUnavailable`, holding 3612.2 MiB at its last sample.
+
+| Store | Commands | Readiness ms (3 reopens) | RSS at readiness (KiB) | `port_activation` µs |
+|---|---:|---|---|---|
+| wp1015 small | 20,000 | 32, 32, 32 | 42560, 41756, 41468 | 85, 59, 60 |
+| wp1015 sustained | about 2,100,000 | 60, 32, 33 | 42120, 42492, 44044 | 63, 64, 75 |
+| main small | 20,000 | 795, 1337, 1178 | 138176, 137700, 137832 | 759881, 1301989, 1152643 |
+| main sustained (failed run) | about 630,000 | 37877, 35964, 35940 | 3087736, 3351096, 3415904 | 34573137, 35932697, 35906843 |
