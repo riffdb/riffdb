@@ -97,6 +97,16 @@ contract ObservationRecheck version 1 {
     key (org_id: uuid, doc_id: uuid)
     field published: bool
     field secret: string<64>
+    delete_policy cascade {
+      relationship Note.note_document using Note.by_document maximum 255
+    }
+  }
+  entity Note {
+    key (org_id: uuid, doc_id: uuid, note_id: uuid)
+    field body: string<65700>
+    index by_document (org_id, doc_id)
+    reference note_document (org_id, doc_id) -> Document(org_id, doc_id)
+    delete_policy no_inbound
   }
   entity DocumentGrant {
     key (org_id: uuid, doc_id: uuid, subject_id: uuid)
@@ -110,6 +120,7 @@ contract ObservationRecheck version 1 {
   aggregate Documents {
     root Document
     child DocumentGrant
+    child Note
     partition_by org_id
     conflict_key (org_id, doc_id)
   }
@@ -118,10 +129,99 @@ contract ObservationRecheck version 1 {
     partition_by org_id
     conflict_key (org_id, marker_id)
   }
+  entity Vault {
+    key (org_id: uuid, vault_id: uuid)
+    field open: bool
+    field blob: string<1000000>
+  }
+  aggregate Vaults {
+    root Vault
+    partition_by org_id
+    conflict_key (org_id, vault_id)
+  }
+  entity Big {
+    key (org_id: uuid, big_id: uuid)
+    field body: string<1000000>
+  }
+  aggregate Bigs {
+    root Big
+    partition_by org_id
+    conflict_key (org_id, big_id)
+  }
+  row policy VaultAccess on Vault {
+    allow read when open == true
+    allow create when open == false || open == true
+  }
+  command CreateVault {
+    input request_key: string<128>
+    input org_id: uuid
+    input vault_id: uuid
+    input open: bool
+    input blob: string<1000000>
+    idempotency_key request_key
+    create Vault(org_id, vault_id) as vault else VaultExists {}
+    set vault.open = open
+    set vault.blob = blob
+    return VaultCreated {}
+  }
+  command CreateBig {
+    input request_key: string<128>
+    input org_id: uuid
+    input big_id: uuid
+    input body: string<1000000>
+    idempotency_key request_key
+    create Big(org_id, big_id) as big else BigExists {}
+    set big.body = body
+    return BigCreated {}
+  }
+  command ReadAll {
+    input request_key: string<128>
+    input org_id: uuid
+    input vault_id: uuid
+    input marker_id: uuid
+    input big0: uuid
+    input big1: uuid
+    input big2: uuid
+    input big3: uuid
+    input big4: uuid
+    input big5: uuid
+    input big6: uuid
+    input big7: uuid
+    input big8: uuid
+    input big9: uuid
+    input big10: uuid
+    input big11: uuid
+    input big12: uuid
+    input big13: uuid
+    input big14: uuid
+    input big15: uuid
+    idempotency_key request_key
+    read Vault(org_id, vault_id) as vault else VaultMissing {}
+    read Big(org_id, big0) as b0 else BigMissing {}
+    read Big(org_id, big1) as b1 else BigMissing {}
+    read Big(org_id, big2) as b2 else BigMissing {}
+    read Big(org_id, big3) as b3 else BigMissing {}
+    read Big(org_id, big4) as b4 else BigMissing {}
+    read Big(org_id, big5) as b5 else BigMissing {}
+    read Big(org_id, big6) as b6 else BigMissing {}
+    read Big(org_id, big7) as b7 else BigMissing {}
+    read Big(org_id, big8) as b8 else BigMissing {}
+    read Big(org_id, big9) as b9 else BigMissing {}
+    read Big(org_id, big10) as b10 else BigMissing {}
+    read Big(org_id, big11) as b11 else BigMissing {}
+    read Big(org_id, big12) as b12 else BigMissing {}
+    read Big(org_id, big13) as b13 else BigMissing {}
+    read Big(org_id, big14) as b14 else BigMissing {}
+    read Big(org_id, big15) as b15 else BigMissing {}
+    create Marker(org_id, marker_id) as marker else MarkerExists {}
+    set marker.seen = true
+    return ReadDone {}
+  }
   row policy DocumentAccess on Document {
     allow read when published == true
       || exists DocumentGrant.by_document_subject(org_id, doc_id, principal.id)
     allow create when published == false
+    allow delete when exists DocumentGrant.by_document_subject(org_id, doc_id, principal.id)
   }
   command CreateDocument {
     input request_key: string<128>
@@ -163,14 +263,42 @@ contract ObservationRecheck version 1 {
     set marker.seen = true
     return Marked { secret: doc.secret }
   }
+  command CreateNote {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input note_id: uuid
+    input body: string<65700>
+    idempotency_key request_key
+    read Document(org_id, doc_id) as doc else Missing {}
+    create Note(org_id, doc_id, note_id) as note else NoteExists {}
+    set note.body = body
+    return NoteCreated {}
+  }
+  bulk command DeleteDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_ids: list<uuid, 1..1>
+    idempotency_key request_key
+    for doc_id in doc_ids {
+      delete Document(org_id, doc_id) as doc else Missing {}
+        cascade TooManyNotes {}
+    }
+    return Deleted {}
+  }
 }
 "#;
 
-const COMMANDS: [&str; 4] = [
+const COMMANDS: [&str; 9] = [
+    "CreateVault",
+    "CreateBig",
+    "ReadAll",
     "CreateDocument",
     "GrantDocument",
     "RevokeDocument",
     "MarkDocumentSeen",
+    "CreateNote",
+    "DeleteDocument",
 ];
 
 struct RecheckDatabase {
@@ -711,6 +839,14 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
         .find(|entity| entity.name() == "Document")
         .expect("Document entity")
         .id();
+    let vault = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "Vault")
+        .expect("Vault entity")
+        .id();
     CapabilityGrantV1::new(
         TenantScope::Global,
         PartitionScopeV1::All,
@@ -726,12 +862,23 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
             CapabilityPrincipalFactsV1::empty(),
             vec![
                 CapabilityRowPolicyBindingV1::new(
+                    lineage.clone(),
+                    RowPolicyName::new("VaultAccess").expect("policy"),
+                    vault,
+                    vec![
+                        CapabilityRowPolicyOperationV1::Read,
+                        CapabilityRowPolicyOperationV1::Create,
+                    ],
+                )
+                .expect("row policy binding"),
+                CapabilityRowPolicyBindingV1::new(
                     lineage,
                     RowPolicyName::new("DocumentAccess").expect("policy"),
                     document,
                     vec![
                         CapabilityRowPolicyOperationV1::Read,
                         CapabilityRowPolicyOperationV1::Create,
+                        CapabilityRowPolicyOperationV1::Delete,
                     ],
                 )
                 .expect("row policy binding"),
@@ -1051,4 +1198,162 @@ fn uuid_v7_from_counter(counter: u64) -> [u8; 16] {
     bytes[8] = 0x80 | u8::try_from((counter >> 16) & 0x3f).expect("bits");
     bytes[9..16].copy_from_slice(&counter.to_be_bytes()[1..8]);
     bytes
+}
+
+fn outcome_or_failure(harness: &Harness, command: &str, result: &CommandExecutionResult) -> String {
+    match result {
+        CommandExecutionResult::Committed(_) => harness.database.outcome_name(command, result),
+        other => format!("{other:?}"),
+    }
+}
+
+// req: RAP-007, RAP-011
+#[test]
+fn a_hidden_delete_row_answers_absent_whatever_its_cascade_holds() {
+    const DOCUMENT: u8 = 0x31;
+    const NEVER_CREATED: u8 = 0x3f;
+    // Enough children that their bytes alone exceed the 16 MiB command
+    // read-state bound: the delete of a visible parent stops at the bound.
+    const NOTES: u8 = 255;
+    let harness = Harness::new("hidden-cascade");
+    harness.create_document(DOCUMENT);
+    let granted = harness
+        .execute(harness.grant("GrantDocument", DOCUMENT))
+        .expect("GrantDocument completes");
+    assert_eq!(
+        harness.database.outcome_name("GrantDocument", &granted),
+        "Granted"
+    );
+    let body = "n".repeat(65_700);
+    for note in 0..NOTES {
+        let created = harness
+            .execute(harness.prepare(
+                "CreateNote",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("doc_id", CanonicalValue::Uuid([DOCUMENT; 16])),
+                    ("note_id", CanonicalValue::Uuid([note; 16])),
+                    ("body", CanonicalValue::string(&body).expect("body")),
+                ],
+            ))
+            .expect("CreateNote completes");
+        assert_eq!(
+            harness.database.outcome_name("CreateNote", &created),
+            "NoteCreated"
+        );
+    }
+    let delete = |doc: u8| {
+        let result = harness.execute(harness.prepare(
+            "DeleteDocument",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                (
+                    "doc_ids",
+                    CanonicalValue::list(vec![CanonicalValue::Uuid([doc; 16])]).expect("doc ids"),
+                ),
+            ],
+        ));
+        match result {
+            Ok(result) => outcome_or_failure(&harness, "DeleteDocument", &result),
+            Err(error) => format!("{error:?}"),
+        }
+    };
+    // While the principal may see the parent, its children's bytes stop the
+    // delete at the bound: the case is near the bound, so a hidden row that
+    // still charged them would answer differently.
+    let visible = delete(DOCUMENT);
+    assert!(
+        visible.contains("ResourceLimit"),
+        "a visible parent's delete must stop at the read-state bound: {visible}"
+    );
+    let revoked = harness
+        .execute(harness.grant("RevokeDocument", DOCUMENT))
+        .expect("RevokeDocument completes");
+    assert_eq!(
+        harness.database.outcome_name("RevokeDocument", &revoked),
+        "Revoked"
+    );
+
+    let absent = delete(NEVER_CREATED);
+    assert_eq!(absent, "Missing");
+    // The parent is now hidden from the principal: its delete must answer
+    // exactly as for a key that was never created, whatever children it has.
+    assert_eq!(
+        delete(DOCUMENT),
+        absent,
+        "a hidden row's cascade children must not change the answer"
+    );
+}
+
+// req: RAP-007
+#[test]
+fn a_hidden_read_row_answers_absent_whatever_its_size() {
+    let harness = Harness::new("hidden-size");
+    let blob = "b".repeat(1_000_000);
+    // 0x41 is closed, so the principal's Read policy hides it; 0x42 is open.
+    for (vault, open) in [(0x41u8, false), (0x42u8, true)] {
+        let created = harness
+            .execute(harness.prepare(
+                "CreateVault",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("vault_id", CanonicalValue::Uuid([vault; 16])),
+                    ("open", CanonicalValue::Bool(open)),
+                    ("blob", CanonicalValue::string(&blob).expect("blob")),
+                ],
+            ))
+            .expect("CreateVault completes");
+        assert_eq!(
+            harness.database.outcome_name("CreateVault", &created),
+            "VaultCreated"
+        );
+    }
+    for big in 0..16u8 {
+        let created = harness
+            .execute(harness.prepare(
+                "CreateBig",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("big_id", CanonicalValue::Uuid([0x50 | big; 16])),
+                    ("body", CanonicalValue::string(&blob).expect("body")),
+                ],
+            ))
+            .expect("CreateBig completes");
+        assert_eq!(
+            harness.database.outcome_name("CreateBig", &created),
+            "BigCreated"
+        );
+    }
+    let read_all = |vault: u8, marker: u8| {
+        let mut fields = vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            ("vault_id", CanonicalValue::Uuid([vault; 16])),
+            ("marker_id", CanonicalValue::Uuid([marker; 16])),
+        ];
+        let names = [
+            "big0", "big1", "big2", "big3", "big4", "big5", "big6", "big7", "big8", "big9",
+            "big10", "big11", "big12", "big13", "big14", "big15",
+        ];
+        for (big, name) in names.into_iter().enumerate() {
+            fields.push((name, CanonicalValue::Uuid([0x50 | big as u8; 16])));
+        }
+        match harness.execute(harness.prepare("ReadAll", fields)) {
+            Ok(result) => outcome_or_failure(&harness, "ReadAll", &result),
+            Err(error) => format!("{error:?}"),
+        }
+    };
+    // A visible vault's bytes stop the read at the read-state bound, so a
+    // hidden one that were still charged would answer differently.
+    let visible = read_all(0x42, 0x60);
+    assert!(
+        visible.contains("ResourceLimit"),
+        "a visible vault's read must stop at the read-state bound: {visible}"
+    );
+    let absent = read_all(0x4f, 0x61);
+    assert_eq!(absent, "VaultMissing");
+    assert_eq!(
+        read_all(0x41, 0x62),
+        absent,
+        "a hidden row's size must not change the answer"
+    );
 }
