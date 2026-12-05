@@ -5,18 +5,19 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef; Amendment 7 accepted in session, 2026-12-04, exact text as it stands at 683d69dd0 on the WP-984 branch'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef; Amendment 7 accepted in session, 2026-12-04, exact text as it stands at 683d69dd0 on the WP-984 branch; Amendment 8 accepted in session, 2026-12-05, exact text as it stands at 006a67405'
 requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366, ADR-0374, ADR-0375, ADR-0376, ADR-0384]
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
 requirements: [REP-001, REP-003, REP-005, REP-006, REP-011, CPC-001, CPC-002, CPC-003, CPC-004, CPC-005, CPC-006, CPC-007, CPC-008, CPC-009, CPC-010, CPC-011, CPC-012, CPC-013, CPC-014, CPC-015, CPC-016, CPC-017, CPC-018, CPC-019, CPC-020]
-packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
+packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987, WP-1025]
 # No deferred obligation: no proof exists before building. Each proof is a
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
 # Amendment 1's, 2's, 5's, 6's and 7's proofs, listed in their items 9, 10,
-# 7, 6 and 6, are declared below.
+# 7, 6 and 6, are declared below; Amendment 8's are declared with its tests
+# under WP-1025.
 obligations:
   - id: closed-admission-refuses-audited-requests
     package: WP-984
@@ -755,7 +756,7 @@ in the writer's memory instead, which a restart loses.
    first, tagged `CPC-029`:
    `a_permission_survives_its_primary_designated_again_after_its_own_hand_off`.
 
-### Amendment 8: member streams write no audit row, and a switchover closes admission only for an attached target (proposed 2026-12-05; exact text not yet accepted)
+### Amendment 8: member streams write no audit row, and a switchover closes admission only for an attached target (accepted 2026-12-05)
 
 A stress run of `a_reused_switchover_request_id_with_another_target_is_refused`
 on 2026-12-05 found that a switchover can livelock. The stream-audit amendment

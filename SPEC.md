@@ -1635,7 +1635,10 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   primary MUST refuse every operation that appends a service audit as retryable
   `UNAVAILABLE` before the operation or its audit begins, writing nothing, and
   neither that refusal nor a writer's refusal of an audit because admission is
-  closed MAY count as an audit failure.
+  closed MAY count as an audit failure. A member stream appends no service
+  audit; a primary whose admission is closed MUST refuse it as retryable
+  `UNAVAILABLE` before it starts, except while closed for a switchover
+  hand-off, when it MUST serve it.
 - `CPC-006`: A member MUST NOT apply a newly received changelog frame of an
   epoch lower than its persisted vote, but MAY drain frames durably received
   before that vote, and a designee MUST drain them, including a prepared cutover
@@ -1715,7 +1718,13 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   MUST designate itself `Continue` at a head that ties the latest designee's
   only when that designee's report in its term states that hand-off, and the
   switchover MUST be refused as `TARGET_BEHIND`, with nothing written, when the
-  target has not acknowledged `S_handoff` within the lease duration.
+  target has not acknowledged `S_handoff` within the lease duration. A
+  switchover MUST close admission only while the target holds an established
+  member stream whose latest acknowledgement names the primary's durable tail
+  or was accepted within the lease duration, and otherwise MUST answer
+  `TARGET_BEHIND` with admission never closed; a reverted hand-off MUST reopen
+  admission before it answers, and the primary MUST NOT close admission for
+  another switchover within one lease duration of that reopening.
 - `CPC-014`: A deployment without a control plane MUST create no control store,
   run no Raft task and perform no lease check, and its interactive and
   write-only measurements MUST remain within the ADR-0171 stability rule of the
@@ -6400,7 +6409,8 @@ is separate from command provenance.
 ## 13.5 Durable service audit
 
 Every structurally valid authenticated command/control-plane mutation and
-administrative read is audited through the shared application service. The
+administrative read, except a control-plane member stream (`CPC-005`), is
+audited through the shared application service. The
 storage-owned versioned record uses one coordinator-assigned nonzero
 `AdministrationSequence`, request ID, coordinator-observed timestamp, closed operation
 and phase tags, optional authenticated principal/capability reference, trusted
@@ -6670,6 +6680,11 @@ No metadata domain, frame identity, cryptography or migration is added.
 This amendment does not authorize a follower service-audit writer or change
 its already accepted local telemetry exceptions. External promotion-attempt
 audit and offline cutover remain separately required by the accepted amendment.
+
+Under a control plane a member stream, a `StreamChangelog` exchange the cluster
+listener bound to a recorded member under `CPC-021`, appends no service-audit
+row; its establishment and end are logged as `RDB-LOG-0313` and `RDB-LOG-0314`
+(ADR-0387 Amendment 8, accepted 2026-12-05).
 
 ### Accepted amendment: registration audit authority
 

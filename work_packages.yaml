@@ -45736,6 +45736,45 @@ work_packages:
       when re-run alone; the journaled_transitions latency test passed alone on the preceding run
       and is under separate flake triage. ./scripts/check-generated passes at every commit of
       the package.
+- id: WP-1025
+  name: Member streams write no audit row, and a switchover closes admission only for an attached target
+  tier: guarantee
+  depends_on: [WP-984]
+  objective: Implement ADR-0387 Amendment 8, accepted 2026-12-05 at 006a67405. A control-plane member
+    stream appends no service-audit row and is logged as RDB-LOG-0313 and RDB-LOG-0314 (items 1 and
+    2); a primary closed for a hand-off serves member streams (item 3); a switchover closes admission
+    only for an attached, acknowledging target (item 4); and a reverted hold reopens before it
+    answers and holds off another close for one lease (item 5). It lands after the fix-flakes-030
+    branch, whose RDB-LOG-0312 rate limit the new lines follow.
+  requirements: [CPC-005, CPC-013]
+  required_adrs: [ADR-0387, ADR-0393, ADR-0410, ADR-0413, ADR-0416]
+  allowed_paths:
+  - work_packages.yaml
+  - SPEC.md
+  - adr/0387-raft-control-plane-for-leadership-membership-and-fencing.md
+  - crates/riffdb-service/src/**
+  - crates/riffdb-api-grpc/src/**
+  - crates/riffdb-server/src/**
+  - crates/riffdb-replication/src/**
+  - crates/riffdb-observability/src/**
+  - tests/replication_control_plane.rs
+  - tests/replication_control_plane/**
+  - docs/**
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - "Items 1 and 3: the transport's member binding reaches the service; a member-bound StreamChangelog appends no audit row, is served while admission is closed for a hand-off and refused before it starts while closed for any other reason; every unbound stream keeps its audit."
+  - "Item 2: RDB-LOG-0313 and RDB-LOG-0314 with node id, phase and reason class only, rate-limited per member, code and reason with a suppressed count and a bounded tracked set, documented in the operations handbook."
+  - "Items 4 and 5: the attached-target precondition before the hold, the revert reopening before the answer, and the one-lease hold-off after a reverted hold."
+  - "The four obligations' proofs, the two real-daemon tests run RED on main first, and the two existing tests updated for items 3 and 4."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1025
+  - ./scripts/ci-all
+  exit_gate: a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over and
+    a_switchover_to_a_detached_target_is_refused_before_admission_closes pass on real daemons, and
+    a_reused_switchover_request_id_with_another_target_is_refused no longer stalls under load.
+  standing_design_tests:
+    interface_safety: No field, refusal, setting or command is added; no caller chooses whether a stream is audited, and an application-listener stream cannot obtain the member binding.
+    scale: Two fewer audit rows per member stream; the log rate limit tracks at most MAX_CLUSTER_MEMBERS times its code-and-reason pairs; one timestamp per stream and one per primary.
 - id: WP-1026
   name: Hidden rows change no observable answer, with fixed hidden-work ceilings and per-caller positions
   tier: guarantee
