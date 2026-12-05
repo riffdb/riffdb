@@ -1329,19 +1329,28 @@ async fn an_archive_restore_naming_an_unconfigured_archive_is_refused_before_any
         recovery_address,
     )?;
     let mut client = connect_eventually(recovery_address).await?;
-    let missing_backup = recovery_archive_answer(
-        &mut client,
-        BackupNameV1::new("no-such-backup")?,
+    let bootstrap = load_bootstrap_credential_file(&temporary.path().join("bootstrap.credential"))?;
+    let missing_backup = recovery_archive_denial(
+        recovery_address,
+        &BackupNameV1::new("no-such-backup")?,
         "nightyl",
-        &authenticated,
+        bootstrap_token_text(&bootstrap)?,
     )
     .await?;
-    let unconfigured_archive =
-        recovery_archive_answer(&mut client, published.clone(), "nightyl", &authenticated).await?;
-    if missing_backup != "AuthorizationDenied" || unconfigured_archive != missing_backup {
+    let unconfigured_archive = recovery_archive_denial(
+        recovery_address,
+        &published,
+        "nightyl",
+        bootstrap_token_text(&bootstrap)?,
+    )
+    .await?;
+    drop(bootstrap);
+    // The uniform denial is byte-identical: the same gRPC code, message and
+    // status details once each request's own operation identity is masked.
+    if unconfigured_archive != missing_backup {
         return Err(test_failure(format!(
             "recovery mode did not deny an unconfigured archive name uniformly: \
-             missing backup {missing_backup}, unconfigured archive {unconfigured_archive}"
+             missing backup {missing_backup:?}, unconfigured archive {unconfigured_archive:?}"
         )));
     }
     if directory_listing(&receipts)? != receipts_before {
@@ -1387,52 +1396,111 @@ fn directory_listing(directory: &std::path::Path) -> TestResult<Vec<std::ffi::Os
     Ok(names)
 }
 
-/// Starts a recovery-mode archive restore of `backup_name` from `archive_name`
-/// and names the public kind of its refusal, waiting out the recovery port's
-/// startup.
-async fn recovery_archive_answer(
-    client: &mut RiffDbClient,
-    backup_name: BackupNameV1,
+/// The wire form of a refused recovery-mode archive restore: its gRPC code,
+/// message and status details, with the request's operation identity masked.
+#[derive(Debug, PartialEq, Eq)]
+struct RecoveryDenial {
+    code: tonic::Code,
+    message: String,
+    details: Vec<u8>,
+}
+
+/// Starts a recovery-mode archive restore of `backup_name` from
+/// `archive_name` over a raw gRPC channel and returns its refusal exactly as
+/// sent, waiting out the recovery port's startup. The checked public error
+/// must be the staged-authorization denial.
+async fn recovery_archive_denial(
+    address: SocketAddr,
+    backup_name: &BackupNameV1,
     archive_name: &str,
-    metadata: &CallMetadata,
-) -> TestResult<String> {
+    token: &str,
+) -> TestResult<RecoveryDenial> {
+    let authorization: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+        format!("Bearer {token}").parse()?;
     timeout(PROCESS_START_TIMEOUT, async {
         loop {
-            let answer = client
-                .restore_archived_backup(
-                    v1::RestoreArchivedBackupRequest {
-                        request_id: fresh_request_id_bytes()?,
-                        operation_id: generate_offline_maintenance_operation_id()?
-                            .into_bytes()
-                            .to_vec(),
-                        backup_name: backup_name.as_str().to_owned(),
-                        replacement_confirmation:
-                            v1::OfflineMaintenanceReplacementConfirmation::Unspecified as i32,
-                        archive_name: archive_name.to_owned(),
-                        stop_at_sequence: None,
-                    },
-                    metadata,
+            let operation_id = generate_offline_maintenance_operation_id()?.into_bytes();
+            let Ok(channel) = Endpoint::from_shared(format!("http://{address}"))?
+                .connect_timeout(RPC_TIMEOUT)
+                .timeout(RPC_TIMEOUT)
+                .connect()
+                .await
+            else {
+                tokio::task::yield_now().await;
+                continue;
+            };
+            let mut grpc = tonic::client::Grpc::new(channel);
+            if grpc.ready().await.is_err() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let mut request = tonic::Request::new(v1::RestoreArchivedBackupRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: operation_id.to_vec(),
+                backup_name: backup_name.as_str().to_owned(),
+                replacement_confirmation: v1::OfflineMaintenanceReplacementConfirmation::Unspecified
+                    as i32,
+                archive_name: archive_name.to_owned(),
+                stop_at_sequence: None,
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", authorization.clone());
+            let answer: Result<tonic::Response<v1::RestoreArchivedBackupResponse>, tonic::Status> =
+                grpc.unary(
+                    request,
+                    tonic::codegen::http::uri::PathAndQuery::from_static(
+                        "/riffdb.v1.AdminService/RestoreArchivedBackup",
+                    ),
+                    tonic_prost::ProstCodec::default(),
                 )
                 .await;
-            match answer {
+            let status = match answer {
                 Ok(_) => {
                     return Err(test_failure(
                         "a recovery archive restore naming an unconfigured archive was accepted",
                     ));
                 }
-                Err(ClientError::Public(error))
-                    if error.kind() == PublicErrorKind::StorageUnavailable =>
-                {
+                Err(status) if status.code() == tonic::Code::Unavailable => {
                     tokio::task::yield_now().await;
+                    continue;
                 }
-                Err(ClientError::Public(error)) => return Ok(format!("{:?}", error.kind())),
-                Err(ClientError::DetailsFree(status)) => return Ok(format!("{status:?}")),
-                Err(_) => tokio::task::yield_now().await,
+                Err(status) => status,
+            };
+            match ClientError::from_status(status.clone()) {
+                ClientError::Public(error)
+                    if error.kind() == PublicErrorKind::AuthorizationDenied => {}
+                other => {
+                    return Err(test_failure(format!(
+                        "a recovery archive restore was not the staged-authorization denial: \
+                         {other:?}"
+                    )));
+                }
             }
+            return Ok(RecoveryDenial {
+                code: status.code(),
+                message: status.message().to_owned(),
+                details: masked(status.details(), &operation_id),
+            });
         }
     })
     .await
     .map_err(|_| test_failure("a recovery archive restore was never answered"))?
+}
+
+/// `bytes` with every occurrence of `identity` zeroed.
+fn masked(bytes: &[u8], identity: &[u8]) -> Vec<u8> {
+    let mut masked = bytes.to_vec();
+    let mut index = 0;
+    while !identity.is_empty() && index + identity.len() <= masked.len() {
+        if masked[index..index + identity.len()] == *identity {
+            masked[index..index + identity.len()].fill(0);
+            index += identity.len();
+        } else {
+            index += 1;
+        }
+    }
+    masked
 }
 
 // A name that already holds a published backup can never be created again.

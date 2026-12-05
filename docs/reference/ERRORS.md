@@ -81,8 +81,12 @@ gives the TypeScript, Python and Go SDKs.
 Validation issues carry a closed `ValidationCode`. Besides the field-shape
 codes (`missing_required_value` through `duplicate_field`), three name the
 cause of a refused backup name at the request's `backup_name`:
-`already_exists`, `not_found` and `retired`. An issue never carries
-the name or any other value.
+`already_exists`, `not_found` and `retired`. `not_found` also names an
+archive restore on a ready database whose `archive_name`
+(`RestoreArchivedBackupRequest` field 5) matches no archive the database
+configures; in recovery mode that request instead receives the uniform
+staged-authorization denial. An issue never carries the name or any other
+value.
 
 There are two named exceptions. `Health` without a `request_id` is the
 unauthenticated liveness probe. It decodes its body without a credential, so a
