@@ -5,16 +5,16 @@ use riffdb_storage_api::{
     AuthoritativePointReader, CapabilityLifecycleV1, ConsumerDeliveryStateV1,
     ConsumerLeaseCandidateV1, ConsumerStateError, CoordinateConsumerAcknowledgementBatchV1,
     CoordinateConsumerAcknowledgementV1, CoordinateConsumerLeaseResultV1,
-    CoordinatedConsumerLeaseV1, EncodedPageItem, EntityTarget, EvaluatedEventConsumerTransitionV1,
+    CoordinatedConsumerLeaseV1, EntityTarget, EvaluatedEventConsumerTransitionV1,
     EventConsumerIdentityV1, EventConsumerRepository, EventConsumerSnapshotV1,
     EventConsumerTransitionResultV1, EventConsumerTransitionV1, EventPolicyAdmissionFenceV1,
     EventRouteContinuationV1, EventRoutePageLimit, EventRouteScanRequestV1, EventRouteScanV1,
     EventRouteUpperFenceV1, ExpectedConsumerDeliveryV1, IdempotencyIdentity,
     MAX_CONSUMER_BATCH_ITEMS, MAX_CONSUMER_DELIVERY_RECORDS, MAX_CONSUMER_IN_FLIGHT,
-    MAX_CONSUMER_SPARSE_RESOLUTIONS, MAX_EVENT_CONSUMERS, MAX_SCAN_PAGE_BYTES,
-    PartitionEventRouteReader, PolicyAuthorizedEventReplayItemV1, PreparedConsumerResolutionV1,
-    StorageError, StorageErrorKind, StoredCommitRecordV1, StoredDurableEventV1,
-    StoredEntityRecordV1, StoredEventConsumerDeliveryV1, StoredEventConsumerV1, StoredOutcomeV1,
+    MAX_CONSUMER_SPARSE_RESOLUTIONS, MAX_EVENT_CONSUMERS, PartitionEventRouteReader,
+    PolicyAuthorizedEventReplayItemV1, PreparedConsumerResolutionV1, StorageError,
+    StorageErrorKind, StoredCommitRecordV1, StoredDurableEventV1, StoredEntityRecordV1,
+    StoredEventConsumerDeliveryV1, StoredEventConsumerV1, StoredOutcomeV1,
     StoredProvenanceRecordV1, evaluate_consumer_lease_validation,
     evaluate_event_consumer_transition, normalize_consumer_recovery,
     prepare_consumer_acknowledgement_batch, prepare_consumer_resolution,
@@ -28,7 +28,7 @@ use riffdb_types::{
 use crate::codec::{
     decode_command_locator_v1, decode_database_identity_v1, decode_durable_event_v1,
     decode_entity_record_v1, decode_event_consumer_delivery_v1, decode_event_consumer_v1,
-    decode_event_route_v1, decode_index_entry_v2, decode_provenance_record_v1,
+    decode_index_entry_v2, decode_provenance_record_v1,
 };
 use crate::command_authority::CommandAuthorityMember;
 use crate::consumer_view::{ConsumerView, ConsumerWrite};
@@ -36,15 +36,42 @@ use crate::error::{precommit_storage_error, storage_error};
 use crate::journal::JournalTable;
 use crate::journal::transition_kill::TransitionLabel;
 use crate::keys::{
-    decode_event_consumer_delivery_key, decode_event_consumer_key, decode_event_route_key,
-    decode_index_entry_key, encode_entity_key, encode_event_consumer_key, encode_event_key,
-    encode_event_route_key, encode_provenance_key,
+    decode_event_consumer_delivery_key, decode_event_consumer_key, decode_index_entry_key,
+    encode_entity_key, encode_event_consumer_key, encode_event_key, encode_event_route_key,
+    encode_provenance_key,
 };
 use crate::layout::META_DATABASE_ID;
 use crate::store::RedbOperationalPorts;
 
-/// Maximum raw partition-route candidates examined by one protected replay.
+/// Maximum raw partition-route candidates examined by one protected replay:
+/// the fixed 1,024-candidate work ceiling of the domain-events contract.
 pub const MAX_PROTECTED_EVENT_REPLAY_CANDIDATES: u16 = 1024;
+
+/// The raw route candidates one protected replay may examine.
+///
+/// This is a work ceiling, not a storage scan page: the candidates are read in
+/// route pages within the generic scan page bound, up to this many in all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtectedEventReplayCandidateLimitV1(std::num::NonZeroU16);
+
+impl ProtectedEventReplayCandidateLimitV1 {
+    /// The fixed ceiling, [`MAX_PROTECTED_EVENT_REPLAY_CANDIDATES`].
+    #[must_use]
+    pub const fn maximum() -> Self {
+        match std::num::NonZeroU16::new(MAX_PROTECTED_EVENT_REPLAY_CANDIDATES) {
+            Some(value) => Self(value),
+            // The ceiling is a nonzero constant; the smallest bound is the
+            // safe answer if it were ever edited to zero.
+            None => Self(std::num::NonZeroU16::MIN),
+        }
+    }
+
+    /// The checked candidate count.
+    #[must_use]
+    pub const fn get(self) -> std::num::NonZeroU16 {
+        self.0
+    }
+}
 
 /// Move-only protected replay request evaluated at one redb safe point.
 pub struct ProtectedEventReplayV1 {
@@ -55,7 +82,7 @@ pub struct ProtectedEventReplayV1 {
     /// Maximum visible events returned.
     pub return_limit: EventRoutePageLimit,
     /// Maximum raw route candidates examined.
-    pub candidate_limit: EventRoutePageLimit,
+    pub candidate_limit: ProtectedEventReplayCandidateLimitV1,
     /// Current durable history incarnation.
     pub history_incarnation: u64,
     /// Service-owned authorization instant.
@@ -232,9 +259,7 @@ impl RedbOperationalPorts {
         &mut self,
         request: ProtectedEventReplayV1,
     ) -> Result<ProtectedEventReplayResultV1, StorageError> {
-        if request.history_incarnation == 0
-            || request.candidate_limit.get().get() > MAX_PROTECTED_EVENT_REPLAY_CANDIDATES
-        {
+        if request.history_incarnation == 0 {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let access = self.begin_composite_read()?;
@@ -245,7 +270,10 @@ impl RedbOperationalPorts {
             return Ok(ProtectedEventReplayResultV1::AuthorizationChanged);
         }
 
-        let reader = ProtectedEventReplayReader { view: &access };
+        let reader = ProtectedEventReplayReader {
+            view: &access,
+            routes: &*self,
+        };
         let one = EventRoutePageLimit::new(std::num::NonZeroU16::new(1).ok_or_else(corrupt)?)
             .map_err(|_| corrupt())?;
         let maximum_visible = usize::from(request.return_limit.get().get());
@@ -300,9 +328,7 @@ impl RedbOperationalPorts {
                 let commit = reader
                     .read_commit(route.event_id().commit_sequence())?
                     .ok_or_else(corrupt)?;
-                let provenance = reader
-                    .read_provenance(commit.provenance_id())?
-                    .ok_or_else(corrupt)?;
+                let provenance = commit_provenance(&access, &reader, &commit)?;
                 visible.push(
                     PolicyAuthorizedEventReplayItemV1::new(
                         partition_hash,
@@ -796,8 +822,18 @@ fn validate_protected_request(request: &ProtectedEventConsumerLeaseV1) -> Result
     Ok(())
 }
 
+/// The protected replay reader: event, commit, and provenance rows at the
+/// composite view, and partition routes from the operational route reader.
+///
+/// A command capsule owns its events' routes and writes no physical route row,
+/// so the view's route table alone omits them. The operational reader is the
+/// one every replay route scan uses: it merges capsule-derived and physical
+/// routes. Its upper fence was observed before the view opened, so each route
+/// at or below the fence names an event the view holds; a route the view
+/// cannot resolve is corrupt.
 struct ProtectedEventReplayReader<'a> {
     view: &'a dyn ConsumerView,
+    routes: &'a dyn PartitionEventRouteReader,
 }
 
 impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
@@ -805,112 +841,7 @@ impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
         &self,
         request: EventRouteScanRequestV1,
     ) -> Result<EventRouteScanV1, StorageError> {
-        let watermark = retention_watermark(self.view)?;
-        if watermark > 0
-            && (request
-                .after()
-                .is_none_or(|after| after.commit_sequence().get() < watermark)
-                || request.inclusive_upper().is_some_and(|upper| {
-                    crate::retention::sequence_covered_by_watermark(
-                        upper.commit_sequence().get(),
-                        watermark,
-                    )
-                }))
-        {
-            return Err(StorageError::new(StorageErrorKind::HistoryPruned, None));
-        }
-        let mut partition_lower = [0_u8; 44];
-        partition_lower[..32].copy_from_slice(request.partition_hash().as_bytes());
-        // Route keys are 44 bytes: the partition's largest key, then one
-        // byte, bounds the partition exclusively.
-        let mut partition_end = [0xff_u8; 45];
-        partition_end[..32].copy_from_slice(request.partition_hash().as_bytes());
-        partition_end[44] = 0;
-        let inclusive_upper = match request.inclusive_upper() {
-            Some(event_id) => {
-                let key = encode_event_route_key(request.partition_hash(), event_id);
-                let row = self
-                    .view
-                    .point(JournalTable::EventRoutes, key.as_slice())?
-                    .ok_or_else(corrupt)?;
-                let route = decode_event_route_v1(&row)?.into_parts().0;
-                if route.event_id() != event_id {
-                    return Err(corrupt());
-                }
-                EventRouteUpperFenceV1::Inclusive(event_id)
-            }
-            None => {
-                match self.view.last(
-                    JournalTable::EventRoutes,
-                    partition_lower.as_slice(),
-                    partition_end.as_slice(),
-                )? {
-                    Some((key, value)) => {
-                        let (partition, event_id) =
-                            decode_event_route_key(&key).map_err(|_| corrupt())?;
-                        let route = decode_event_route_v1(&value)?.into_parts().0;
-                        if partition != request.partition_hash() || route.event_id() != event_id {
-                            return Err(corrupt());
-                        }
-                        EventRouteUpperFenceV1::Inclusive(event_id)
-                    }
-                    None => EventRouteUpperFenceV1::BeforeFirst,
-                }
-            }
-        };
-        let EventRouteUpperFenceV1::Inclusive(upper) = inclusive_upper else {
-            return EventRouteScanV1::exact_end(request, inclusive_upper, Vec::new())
-                .map_err(|_| corrupt());
-        };
-        if request.after().is_some_and(|after| after >= upper) {
-            return EventRouteScanV1::exact_end(request, inclusive_upper, Vec::new())
-                .map_err(|_| corrupt());
-        }
-        let start = request.after().map_or(partition_lower.to_vec(), |after| {
-            encode_event_route_key(request.partition_hash(), after).to_vec()
-        });
-        let mut end = encode_event_route_key(request.partition_hash(), upper).to_vec();
-        end.push(0);
-        let wanted = usize::from(request.limit().get().get());
-        // One row may be the excluded `after` row, and one more proves more.
-        let rows = self.view.range(
-            JournalTable::EventRoutes,
-            &start,
-            Some(&end),
-            wanted.saturating_add(2),
-        )?;
-        let mut items = Vec::with_capacity(wanted);
-        let mut encoded_bytes = 0usize;
-        let mut has_more = false;
-        for (key, value) in rows {
-            let (partition, event_id) = decode_event_route_key(&key).map_err(|_| corrupt())?;
-            if request.after().is_some_and(|after| event_id <= after) {
-                continue;
-            }
-            if items.len() == wanted {
-                has_more = true;
-                break;
-            }
-            let decoded = decode_event_route_v1(&value)?;
-            let (route, charge) = decoded.into_parts();
-            if partition != request.partition_hash() || route.event_id() != event_id {
-                return Err(corrupt());
-            }
-            let next_bytes = encoded_bytes
-                .checked_add(charge.get())
-                .ok_or_else(corrupt)?;
-            if next_bytes > MAX_SCAN_PAGE_BYTES {
-                has_more = true;
-                break;
-            }
-            encoded_bytes = next_bytes;
-            items.push(EncodedPageItem::new(route, charge));
-        }
-        if has_more {
-            EventRouteScanV1::page(request, upper, items).map_err(|_| corrupt())
-        } else {
-            EventRouteScanV1::exact_end(request, inclusive_upper, items).map_err(|_| corrupt())
-        }
+        self.routes.scan_partition_event_routes(request)
     }
 }
 
@@ -980,6 +911,31 @@ impl AuthoritativePointReader for ProtectedEventReplayReader<'_> {
     ) -> Result<Option<StoredDurableEventV1>, StorageError> {
         current_event(self.view, event_id)
     }
+}
+
+/// The provenance of `commit` at `view`: from the command capsule that owns
+/// the commit when one does, since a capsule writes no physical provenance
+/// row, else from the physical provenance row.
+fn commit_provenance(
+    view: &dyn ConsumerView,
+    reader: &ProtectedEventReplayReader<'_>,
+    commit: &StoredCommitRecordV1,
+) -> Result<StoredProvenanceRecordV1, StorageError> {
+    let record = match view.command_member(commit.commit_sequence())? {
+        Some(command) => {
+            if command.base().commit_sequence() != commit.commit_sequence() {
+                return Err(corrupt());
+            }
+            command.base().provenance().clone()
+        }
+        None => reader
+            .read_provenance(commit.provenance_id())?
+            .ok_or_else(corrupt)?,
+    };
+    if record.provenance_id() != commit.provenance_id() {
+        return Err(corrupt());
+    }
+    Ok(record)
 }
 
 /// The event `event_id` names: from its command capsule when one owns it,

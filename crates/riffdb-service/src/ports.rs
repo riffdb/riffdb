@@ -887,6 +887,11 @@ pub enum AuthoritativeReadError {
     Unavailable,
     /// Authoritative state failed semantic or reciprocal integrity.
     Integrity,
+    /// The adapter built a lower request outside one of its own fixed internal
+    /// bounds. This is a programming defect in the request, not evidence that
+    /// authoritative state is damaged: it is answered as an internal defect
+    /// and never marks authoritative storage not ready.
+    RequestDefect,
     /// The requested history existed and was retired by retention pruning
     /// (ADR-0085 A2) — a correct-request client outcome, never an integrity
     /// failure.

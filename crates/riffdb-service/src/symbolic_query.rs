@@ -190,7 +190,8 @@ async fn resolve_admission_head_floor(
             AuthoritativeReadError::HistoryPruned
             | AuthoritativeReadError::Integrity
             | AuthoritativeReadError::InvalidInput
-            | AuthoritativeReadError::InvalidContinuation,
+            | AuthoritativeReadError::InvalidContinuation
+            | AuthoritativeReadError::RequestDefect,
         )))
         | Ok(Err(PortDriverStopped)) => {
             return Err(service.internal_failure(

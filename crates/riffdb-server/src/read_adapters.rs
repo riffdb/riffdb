@@ -1236,13 +1236,13 @@ impl ServerAuthoritativeReadPort {
         let event_storage = storage.clone();
         let event_replay = driver.executor(move |request: AuthoritativeEventReplayRequest| {
             let (replay, position, limit, history_incarnation, protected) = request.into_parts();
+            // These are the adapter's own request bounds: building one out of
+            // range is a programming defect, never damaged authoritative state.
             let limit = EventRoutePageLimit::new(limit.get())
-                .map_err(|_| AuthoritativeReadError::Integrity)?;
+                .map_err(|_| AuthoritativeReadError::RequestDefect)?;
             if let Some((observed_at, policy)) = protected {
-                let one = EventRoutePageLimit::new(
-                    std::num::NonZeroU16::new(1).ok_or(AuthoritativeReadError::Integrity)?,
-                )
-                .map_err(|_| AuthoritativeReadError::Integrity)?;
+                let one = EventRoutePageLimit::new(std::num::NonZeroU16::MIN)
+                    .map_err(|_| AuthoritativeReadError::RequestDefect)?;
                 let scan_request = match position {
                     EventReplayPosition::Initial { after } => {
                         EventRouteScanRequestV1::initial(replay.partition_hash(), after, one)
@@ -1254,13 +1254,10 @@ impl ServerAuthoritativeReadPort {
                         EventRouteScanRequestV1::continuing(continuation, one)
                     }
                 };
-                let candidate_limit = EventRoutePageLimit::new(
-                    std::num::NonZeroU16::new(
-                        riffdb_storage_redb::MAX_PROTECTED_EVENT_REPLAY_CANDIDATES,
-                    )
-                    .ok_or(AuthoritativeReadError::Integrity)?,
-                )
-                .map_err(|_| AuthoritativeReadError::Integrity)?;
+                // The fixed candidate work ceiling. Candidates are read in
+                // single-route pages, within the storage scan page bound.
+                let candidate_limit =
+                    riffdb_storage_redb::ProtectedEventReplayCandidateLimitV1::maximum();
                 let mut candidate_request = scan_request;
                 let mut candidate_events = Vec::new();
                 let mut candidate_upper_fence = None;

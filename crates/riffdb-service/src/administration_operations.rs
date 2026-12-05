@@ -1898,6 +1898,11 @@ fn authoritative_failure(
         AuthoritativeReadError::InvalidInput => {
             crate::validation_failure(ValidationCode::InvalidValue)
         }
+        // A lower request outside the adapter's own bound is a programming
+        // defect, never evidence of damaged authoritative state.
+        AuthoritativeReadError::RequestDefect => {
+            service.internal_failure(operation, InternalDefect::ProofMismatch)
+        }
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             lower_integrity_failure(service, operation)
         }

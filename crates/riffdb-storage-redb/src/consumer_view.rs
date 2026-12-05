@@ -47,14 +47,6 @@ pub(crate) trait ConsumerView {
         max_rows: usize,
     ) -> Result<Vec<ViewRow>, StorageError>;
 
-    /// The last row of `table` in `[start, end)`.
-    fn last(
-        &self,
-        table: JournalTable,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Option<ViewRow>, StorageError>;
-
     /// The command authority member at `sequence`.
     fn command_member(
         &self,
@@ -92,18 +84,6 @@ impl ConsumerView for RedbReadAccess {
             .into_iter()
             .map(|(key, value)| (key.into_vec(), value.into_vec()))
             .collect())
-    }
-
-    fn last(
-        &self,
-        table: JournalTable,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Option<ViewRow>, StorageError> {
-        Ok(self
-            .read_range_reverse(table, start, end, 1)?
-            .pop()
-            .map(|(key, value)| (key.into_vec(), value.into_vec())))
     }
 
     fn command_member(
@@ -171,22 +151,6 @@ impl ConsumerView for OperationalWriteTransaction {
                     .map_err(precommit_storage_error)
             })
             .collect()
-    }
-
-    fn last(
-        &self,
-        table: JournalTable,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Option<ViewRow>, StorageError> {
-        let table = self.open_table(byte_table(table)?).map_err(table_error)?;
-        table
-            .range::<&[u8]>(start..end)
-            .map_err(precommit_storage_error)?
-            .next_back()
-            .transpose()
-            .map_err(precommit_storage_error)
-            .map(|row| row.map(|(key, value)| (key.value().to_vec(), value.value().to_vec())))
     }
 
     fn command_member(

@@ -89,6 +89,7 @@ reactive UnboundEventActivity version 1 {
 
 const ORGANIZATION: [u8; 16] = [0x41; 16];
 const OWNER: &str = "018f0000-0000-7000-8000-000000000301";
+const OTHER: &str = "018f0000-0000-7000-8000-000000000302";
 
 /// The row-policy bindings one capability holds, by policy name.
 #[derive(Clone, Copy)]
@@ -225,6 +226,14 @@ async fn capability(
 }
 
 fn create_document(request_key: &str, document: u8) -> TestResult<ApplicationCommand> {
+    create_owned_document(request_key, document, OWNER)
+}
+
+fn create_owned_document(
+    request_key: &str,
+    document: u8,
+    owner: &str,
+) -> TestResult<ApplicationCommand> {
     Ok(ApplicationCommand::new(
         "CreateDocument",
         Some(1),
@@ -243,7 +252,7 @@ fn create_document(request_key: &str, document: u8) -> TestResult<ApplicationCom
             ),
             (
                 "owner_id".into(),
-                ApplicationValue::Uuid(ApplicationUuid::from_text(OWNER)?),
+                ApplicationValue::Uuid(ApplicationUuid::from_text(owner)?),
             ),
         ]),
     )?)
@@ -329,13 +338,19 @@ fn replay_refusal(result: Result<v1::ReplayEventsResponse, ClientError>) -> Opti
     result.err().as_ref().map(refusal)
 }
 
-// req: RAP-005, RAP-007, RAP-013, EVT-003
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_event_read_without_a_read_binding_is_refused_by_policy_not_an_internal_defect()
--> TestResult<()> {
-    let temporary = TemporaryDirectory::new()?;
-    let (mut process, address, mut client, admin) =
-        bootstrap_contract_process(&temporary, SOURCE).await?;
+/// A daemon serving the contract, the hydration query module, and the
+/// reactive module, with the identities the capabilities need.
+struct Deployed {
+    process: ServerProcess,
+    address: SocketAddr,
+    client: RiffDbClient,
+    admin: CallMetadata,
+    fixture: Fixture,
+}
+
+async fn deploy(temporary: &TemporaryDirectory) -> TestResult<Deployed> {
+    let (process, address, mut client, admin) =
+        bootstrap_contract_process(temporary, SOURCE).await?;
     let bundle = compile_contract_source(SOURCE)?;
     let lineage = bundle.lineage().as_str().to_owned();
     let entity = |name: &str| {
@@ -401,6 +416,27 @@ async fn an_event_read_without_a_read_binding_is_refused_by_policy_not_an_intern
         note_fields: sorted_fields(entity("Note")),
         module_hash,
     };
+    Ok(Deployed {
+        process,
+        address,
+        client,
+        admin,
+        fixture,
+    })
+}
+
+// req: RAP-005, RAP-007, RAP-013, EVT-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_read_without_a_read_binding_is_refused_by_policy_not_an_internal_defect()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
     // Every capability is the same principal, so they share its durable
     // consumers and leases; only their row-policy bindings differ.
     let full = capability(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
@@ -527,5 +563,135 @@ async fn an_event_read_without_a_read_binding_is_refused_by_policy_not_an_intern
         wrong.is_empty(),
         "each event read without a read binding is refused by policy: {wrong:#?}"
     );
+    Ok(())
+}
+
+/// A capability that may read health and nothing else.
+async fn health_reader(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+) -> TestResult<CallMetadata> {
+    normal_capability_metadata(
+        client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                    principal_id: "health-reader".to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![v1::CapabilityPermission {
+                            permission: Some(Permission::ReadHealth(v1::Unit {})),
+                        }],
+                        max_scan_rows: 1,
+                        ..Default::default()
+                    }),
+                },
+                admin,
+            )
+            .await?,
+    )
+}
+
+async fn health_status(client: &mut RiffDbClient, admin: &CallMetadata) -> TestResult<i32> {
+    let response = client
+        .health(
+            v1::HealthRequest {
+                request_id: Some(fresh_request_id_bytes()?),
+            },
+            admin,
+        )
+        .await?;
+    match response.result {
+        Some(v1::health_response::Result::Authenticated(report)) => Ok(report.status),
+        other => Err(test_failure(format!("authenticated health: {other:?}"))),
+    }
+}
+
+/// ADR-0116 and the domain-events handbook: a protected replay examines its
+/// partition's retained routes up to the fixed 1,024-candidate work ceiling,
+/// in storage scan pages within the generic 500-entry page bound (ADR-0004),
+/// and releases only the events whose current anchor row the principal may
+/// read. A replay is a read: it never marks the database not ready.
+// req: EVT-003, RAP-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_replay_releases_visible_events_and_keeps_the_database_ready() -> TestResult<()>
+{
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
+    let full = capability(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    for (request_key, document, owner) in [
+        ("visible-one", 0x01, OWNER),
+        ("hidden", 0x02, OTHER),
+        ("visible-two", 0x03, OWNER),
+    ] {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, owner)?,
+                one_attempt(),
+                &full,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+    let health = health_reader(&mut client, &admin).await?;
+    // The daemon serves; its status may be degraded by unrelated optional
+    // components, but it is never not-ready, and a replay must not change it.
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+
+    let replayed = client.replay_events(replay_request()?, &full).await;
+    let documents = replayed.as_ref().map(|response| {
+        response.page.as_ref().map_or_else(Vec::new, |page| {
+            page.items
+                .iter()
+                .map(|item| format!("{:?}", item.fields))
+                .collect::<Vec<_>>()
+        })
+    });
+    let after = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        after,
+        Ok(before),
+        "a protected replay must leave the database ready: {replayed:?}"
+    );
+    let documents =
+        documents.map_err(|error| test_failure(format!("protected replay: {error:?}")))?;
+    assert_eq!(
+        documents.len(),
+        2,
+        "the replay releases the two visible events and withholds the hidden one: {replayed:?}"
+    );
+    assert!(
+        documents
+            .iter()
+            .all(|fields| !fields.contains(&format!("{:?}", [0x02_u8; 16]))),
+        "the hidden event is withheld: {documents:#?}"
+    );
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
     Ok(())
 }

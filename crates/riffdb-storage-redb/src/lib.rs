@@ -514,8 +514,8 @@ pub use consumer::{
     EventConsumerAcknowledgementBatchV1, MAX_PROTECTED_EVENT_REPLAY_CANDIDATES,
     ProtectedEventConsumerLeaseV1, ProtectedEventConsumerLeaseValidationResultV1,
     ProtectedEventConsumerLeaseValidationV1, ProtectedEventConsumerResolutionV1,
-    ProtectedEventReplayDispositionV1, ProtectedEventReplayPageV1, ProtectedEventReplayResultV1,
-    ProtectedEventReplayV1,
+    ProtectedEventReplayCandidateLimitV1, ProtectedEventReplayDispositionV1,
+    ProtectedEventReplayPageV1, ProtectedEventReplayResultV1, ProtectedEventReplayV1,
 };
 pub use consumer_ports::RedbEventConsumerPorts;
 #[cfg(feature = "test-fixtures")]

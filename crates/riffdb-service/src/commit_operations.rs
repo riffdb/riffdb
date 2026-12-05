@@ -1187,6 +1187,11 @@ fn authoritative_read_failure(
         AuthoritativeReadError::InvalidInput => {
             crate::validation_failure(ValidationCode::InvalidValue)
         }
+        // A lower request outside the adapter's own bound is a programming
+        // defect, never evidence of damaged authoritative state.
+        AuthoritativeReadError::RequestDefect => {
+            service.internal_failure(operation, InternalDefect::ProofMismatch)
+        }
         AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
             lower_integrity_failure(service, operation)
         }
@@ -1250,7 +1255,8 @@ impl CommitSubscription for ServiceCommitSubscription {
                         let terminal = match error {
                             AuthoritativeReadError::Unavailable
                             | AuthoritativeReadError::Cancelled
-                            | AuthoritativeReadError::DeadlineExceeded => {
+                            | AuthoritativeReadError::DeadlineExceeded
+                            | AuthoritativeReadError::RequestDefect => {
                                 self.end(CommitSubscriptionEndReason::Unavailable)
                             }
                             // Prune is offline-only: an acknowledged live
@@ -1334,7 +1340,8 @@ impl ServiceCommitSubscription {
                 Ok(Err(
                     AuthoritativeReadError::Unavailable
                     | AuthoritativeReadError::Cancelled
-                    | AuthoritativeReadError::DeadlineExceeded,
+                    | AuthoritativeReadError::DeadlineExceeded
+                    | AuthoritativeReadError::RequestDefect,
                 )) => {
                     return self.end(CommitSubscriptionEndReason::Unavailable);
                 }
@@ -1426,7 +1433,8 @@ impl ServiceCommitSubscription {
             Ok(Ok(Err(
                 AuthoritativeReadError::Unavailable
                 | AuthoritativeReadError::Cancelled
-                | AuthoritativeReadError::DeadlineExceeded,
+                | AuthoritativeReadError::DeadlineExceeded
+                | AuthoritativeReadError::RequestDefect,
             ))) => {
                 return self.end(CommitSubscriptionEndReason::Unavailable);
             }
