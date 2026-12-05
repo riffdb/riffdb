@@ -1013,6 +1013,16 @@ are not part of the `v0.2.5` artifacts.
   `create_new_database` and no `format_refusal`. An unmarked redb store is
   still an earlier release's. See `docs/compatibility.md` and
   `docs/configuration.md`.
+- **CLI break: a failed-closed maintenance operation exits 1.** `riffdb backup
+  operation`, and `backup create`, `backup restore`, `backup retire`, `storage
+  restore` or `storage scrub` when their answer is already terminal, printed a
+  `failed_closed` operation as `ok: true` and exited 0, so a script polling to
+  the terminal state could not tell failure from success. They now print the
+  domain error `maintenance_failed_closed` (`ok: false`, details are the
+  operation with its failure class) and exit 1. The golden
+  `backup.restore.terminal.jsonl` changes to its failed form and
+  `backup.operation.failed_closed.jsonl` is added (ADR-0404 Amendment 3). See
+  `docs/backup-restore.md`.
 
 ## Product Binaries
 

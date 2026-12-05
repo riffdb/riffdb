@@ -25,8 +25,17 @@ contract diagnostics; deployment mismatch/conflict; not-found reads;
 projection wait/degraded/invalid; bootstrap/capability conflict; normal-create
 token unavailability; already-revoked and missing revoke targets; pre-bootstrap,
 not-ready, and degraded health. Their exact `status` remains machine-visible.
-Only the checked budget-runner/oracle failure is exit `1` without a server
-`PublicError`; it is a fixed CLI-local handoff error.
+The one exception is an offline-maintenance receipt in its `failed_closed`
+phase, described next.
+Three checked failures are exit `1` without a server `PublicError`. The
+budget-runner/oracle failure is a fixed CLI-local handoff error. The other two
+are domain errors rendered from a checked offline-maintenance receipt in its
+`failed_closed` phase, whether `backup operation` reads it or a maintenance
+start answers with it as already terminal:
+`unsupported_format` (`RDB-FORMAT-0101`, ADR-0404) when another release's
+format refused the restore, with both format identities, the action and its
+fix; and `maintenance_failed_closed` (ADR-0404 Amendment 3) for every other
+failure class, with the phase and the class. A `succeeded` receipt exits `0`.
 
 `capability.create` already-created token unavailability is a definitive typed
 server result, not exit `3`: the original capability exists but its one-time

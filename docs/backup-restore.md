@@ -92,6 +92,19 @@ atomically publishes the named backup directory. When resuming an interrupted
 create at startup before readiness, the server completes the operation through
 the offline recovery driver before publishing readiness.
 
+A maintenance operation that ends `failed_closed` is a failure for scripts:
+`backup operation`, and `backup create`, `backup restore`, `backup retire`,
+`storage restore` or `storage scrub` when their answer is already terminal,
+report `ok: false` and exit 1 with the domain error `maintenance_failed_closed`,
+whose details are the operation with its failure class:
+
+```text
+backup.operation: maintenance_failed_closed: failure=artifact_unavailable
+```
+
+A succeeded, accepted or still-running operation, and `not_found`, exit 0
+(`ADR-0404` Amendment 3). Before 0.3.0 a failed-closed operation exited 0.
+
 `backup operation` (`GetOfflineMaintenanceOperation`) reads the operation's
 published receipt directly and waits for no lock the backup holds. It answers
 for the whole backup, including the artifact build, whose time grows with the

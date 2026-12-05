@@ -926,7 +926,7 @@ Commands:
   create
   restore
   retire     Retires one exact immutable backup through the receipted public surface
-  operation  Reads one offline maintenance operation's published receipt. A restore refused because another release's format wrote its backup or archive exits 1 with `RDB-FORMAT-0101 unsupported_format`, both format identities, the action and its fix
+  operation  Reads one offline maintenance operation's published receipt. A `failed_closed` operation exits 1 with `maintenance_failed_closed` and its failure class; a restore refused because another release's format wrote its backup or archive exits 1 with `RDB-FORMAT-0101 unsupported_format`, both format identities, the action and its fix
 
 Options:
       --config <PATH>
@@ -4258,7 +4258,7 @@ Options:
 #### `riffdb backup operation`
 
 ```text
-Reads one offline maintenance operation's published receipt. A restore refused because another release's format wrote its backup or archive exits 1 with `RDB-FORMAT-0101 unsupported_format`, both format identities, the action and its fix
+Reads one offline maintenance operation's published receipt. A `failed_closed` operation exits 1 with `maintenance_failed_closed` and its failure class; a restore refused because another release's format wrote its backup or archive exits 1 with `RDB-FORMAT-0101 unsupported_format`, both format identities, the action and its fix
 
 Usage: riffdb backup operation [OPTIONS] <MAINTENANCE_OPERATION_ID>
 

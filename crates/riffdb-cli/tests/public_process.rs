@@ -517,22 +517,20 @@ fn backup_restore_of_another_releases_backup_reports_the_unsupported_format() ->
         let observed =
             harness.authenticated_output(&["backup", "operation", &operation_id], "json")?;
         let value: Value = serde_json::from_slice(&observed.stdout)?;
+        let expected = ExpectedFormatRefusal {
+            retained: &retained_text,
+            binary: &binary_text,
+            action,
+            fix,
+            root: &root,
+        };
         assert_eq!(
-            assert_cli_format_refusal(
-                &observed,
-                &value,
-                "backup.operation",
-                &retained_text,
-                &binary_text,
-                action,
-                fix,
-                &root,
-            )?,
+            assert_cli_format_refusal(&observed, &value, "backup.operation", &expected)?,
             operation_id
         );
         let text =
             harness.authenticated_output(&["backup", "operation", &operation_id], "human")?;
-        assert_human_format_refusal(&text, &retained_text, &binary_text, action, fix, &root)?;
+        assert_human_format_refusal(&text, &expected)?;
         // `GetOfflineMaintenanceOperation` carries the class and the detail.
         assert_eq!(
             operation.phase,
@@ -572,19 +570,135 @@ fn backup_restore_of_another_releases_backup_reports_the_unsupported_format() ->
     Ok(())
 }
 
+/// A failed-closed maintenance operation is a CLI failure: `backup operation`
+/// exits 1 with `maintenance_failed_closed` and the failure class, while a
+/// succeeded one exits 0 (ADR-0404 Amendment 3).
+#[test]
+fn backup_operation_of_a_failed_closed_restore_exits_1_and_of_a_succeeded_create_exits_0()
+-> TestResult<()> {
+    let server = resolve_riffdbd_binary()?;
+    let mut harness = Harness::start(&server)?;
+    harness.bootstrap_and_deploy()?;
+    // Each status read runs on its own runtime, dropped before the daemon
+    // stops, so no idle client connection holds the transport drain open.
+    let terminal = |harness: &Harness, operation_id: &str| -> TestResult<_> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(harness.terminal_operation(operation_id))
+    };
+
+    let mut created = Vec::new();
+    for name in ["intact", "damaged"] {
+        let create = harness.authenticated(&["backup", "create", name])?;
+        let operation_id = json_string(&create, &["result", "maintenance_operation_id"])?;
+        let operation = terminal(&harness, &operation_id)?;
+        assert_eq!(
+            operation.phase,
+            riffdb_client_rust::v1::OfflineMaintenancePhase::Succeeded as i32
+        );
+        created.push(operation_id);
+    }
+    let succeeded = harness.authenticated_output(&["backup", "operation", &created[0]], "json")?;
+    assert_eq!(succeeded.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&succeeded.stdout)?;
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["result"]["phase"], "succeeded");
+
+    // Damage one published artifact under the running server; startup would
+    // refuse a damaged published backup before readiness.
+    let artifact = harness
+        .temporary
+        .path()
+        .join("backups")
+        .join("damaged")
+        .join("database.redb");
+    let mut bytes = fs::read(&artifact)?;
+    let last = bytes
+        .last_mut()
+        .ok_or_else(|| test_failure("empty backup artifact"))?;
+    *last ^= 0xff;
+    fs::write(&artifact, bytes)?;
+
+    let restore = harness.authenticated_output(
+        &[
+            "backup",
+            "restore",
+            "damaged",
+            "--confirm-replace-current-database",
+        ],
+        "json",
+    )?;
+    let restore_value: Value = serde_json::from_slice(&restore.stdout)?;
+    let started = if restore_value["ok"] == true {
+        &restore_value["result"]
+    } else {
+        &restore_value["error"]["details"]
+    };
+    let operation_id = started["maintenance_operation_id"]
+        .as_str()
+        .ok_or_else(|| test_failure(format!("the restore printed no operation: {restore_value}")))?
+        .to_owned();
+    // The damaged artifact fails staged validation before cutover, so the
+    // database stays ready on the same listener: no drain, no reopen.
+    let operation = terminal(&harness, &operation_id)?;
+    assert_eq!(
+        operation.phase,
+        riffdb_client_rust::v1::OfflineMaintenancePhase::FailedClosed as i32
+    );
+
+    let failed = harness.authenticated_output(&["backup", "operation", &operation_id], "json")?;
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let value: Value = serde_json::from_slice(&failed.stdout)?;
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["type"], "domain");
+    assert_eq!(value["error"]["code"], "maintenance_failed_closed");
+    assert_eq!(value["error"]["details"]["phase"], "failed_closed");
+    let class = value["error"]["details"]["failure"]
+        .as_str()
+        .ok_or_else(|| test_failure("the failure class is missing"))?
+        .to_owned();
+    let human = harness.authenticated_output(&["backup", "operation", &operation_id], "human")?;
+    assert_eq!(human.status.code(), Some(1));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&human.stdout),
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert!(
+        text.contains(&format!(
+            "backup.operation: maintenance_failed_closed: failure={class}"
+        )),
+        "{text}"
+    );
+    harness.stop()
+}
+
+/// The unsupported-format refusal a restore is expected to report: both
+/// identities, the action and fix tokens, and the root it must never print.
+struct ExpectedFormatRefusal<'a> {
+    retained: &'a str,
+    binary: &'a str,
+    action: &'a str,
+    fix: &'a str,
+    root: &'a str,
+}
+
 /// Asserts one CLI JSON terminal is the ADR-0404 refusal and returns its
 /// maintenance operation identity.
-#[allow(clippy::too_many_arguments)]
 fn assert_cli_format_refusal(
     output: &Output,
     value: &Value,
     command: &str,
-    retained: &str,
-    binary: &str,
-    action: &str,
-    fix: &str,
-    root: &str,
+    expected: &ExpectedFormatRefusal<'_>,
 ) -> TestResult<String> {
+    let ExpectedFormatRefusal {
+        retained,
+        binary,
+        action,
+        fix,
+        root,
+    } = *expected;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{command}: {stdout}");
     assert_eq!(value["schema"], "riffdb.cli.output/v1", "{stdout}");
@@ -624,12 +738,15 @@ fn assert_cli_format_refusal(
 /// action and the fix token, in that order, with exit code 1.
 fn assert_human_format_refusal(
     output: &Output,
-    retained: &str,
-    binary: &str,
-    action: &str,
-    fix: &str,
-    root: &str,
+    expected: &ExpectedFormatRefusal<'_>,
 ) -> TestResult<()> {
+    let ExpectedFormatRefusal {
+        retained,
+        binary,
+        action,
+        fix,
+        root,
+    } = *expected;
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{text}");

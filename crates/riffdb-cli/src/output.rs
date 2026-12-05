@@ -350,6 +350,9 @@ const fn domain_failure_message(code: &str) -> &'static str {
             "capability identifier already exists with different parameters"
         }
         b"capability_not_found" => "capability was not found",
+        b"maintenance_failed_closed" => {
+            "the maintenance operation failed closed without claiming success"
+        }
         b"unsupported_format" => {
             "another release's format wrote the backup or archive; nothing was staged or replaced"
         }
@@ -3505,11 +3508,30 @@ impl<'a> MaintenanceOperationDto<'a> {
     }
 
     /// The terminal for this operation: an unsupported-format refusal is the
-    /// `RDB-FORMAT-0101` domain failure with exit code 1 (ADR-0404); every
+    /// `RDB-FORMAT-0101` domain failure with exit code 1 (ADR-0404), every
+    /// other failed-closed observation is the `maintenance_failed_closed`
+    /// domain failure with exit code 1 (ADR-0404 Amendment 3), and every
     /// other observation is a success.
     fn terminal(self, command: CommandIdentity, status: &str) -> Terminal {
         let Some(refusal) = &self.format_refusal else {
-            return success(command, status, &self);
+            let Some(failure) = self.failure else {
+                return success(command, status, &self);
+            };
+            let code = "maintenance_failed_closed";
+            let human = format!("{}: {code}: failure={failure}", command.as_str());
+            return Terminal::new(
+                command,
+                false,
+                &DomainError {
+                    kind: "domain",
+                    code,
+                    message: domain_failure_message(code),
+                    details: &self,
+                },
+                human,
+                true,
+                1,
+            );
         };
         let human = refusal.human_line(command);
         let code = "unsupported_format";
@@ -4168,8 +4190,12 @@ mod tests {
             });
         let value: JsonValue = serde_json::from_slice(terminal.json_bytes().unwrap()).unwrap();
         assert_eq!(value["command"], "storage.scrub");
-        assert_eq!(value["ok"], true);
-        let result = &value["result"];
+        // A failed-closed scrub is the `maintenance_failed_closed` domain
+        // failure with exit 1 (ADR-0404 Amendment 3).
+        assert_eq!(value["ok"], false);
+        assert_eq!(terminal.exit, 1);
+        assert_eq!(value["error"]["code"], "maintenance_failed_closed");
+        let result = &value["error"]["details"];
         assert_eq!(result["kind"], "storage_scrub");
         assert_eq!(result["status"], "terminal");
         assert_eq!(result["phase"], "failed_closed");
@@ -4474,6 +4500,7 @@ mod tests {
         "backup.retire.accepted.jsonl",
         "backup.operation.not_found.jsonl",
         "backup.operation.found.jsonl",
+        "backup.operation.failed_closed.jsonl",
         "demo.budget.sequential.jsonl",
         "demo.budget.contention.jsonl",
         "demo.budget.same_key_replay.jsonl",
@@ -4551,7 +4578,7 @@ mod tests {
             );
             covered.insert(name);
         }
-        assert_eq!(covered.len(), 102);
+        assert_eq!(covered.len(), 103);
     }
 
     #[test]
@@ -5095,6 +5122,7 @@ mod tests {
         let failure = match value.get("failure").and_then(JsonValue::as_str) {
             None => v1::OfflineMaintenanceFailureClass::Unspecified,
             Some("validation_failed") => v1::OfflineMaintenanceFailureClass::ValidationFailed,
+            Some("artifact_unavailable") => v1::OfflineMaintenanceFailureClass::ArtifactUnavailable,
             Some(other) => panic!("unknown maintenance failure {other}"),
         };
         v1::OfflineMaintenanceOperation {
