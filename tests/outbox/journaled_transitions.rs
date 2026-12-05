@@ -1036,18 +1036,33 @@ async fn a_backlog_of_single_command_segments_decodes_each_at_most_once() -> Tes
 /// The emitter's pause between event-emitting commands in the paced shape
 /// below, perf-surface's outbox variant at a 10 ms pause.
 const EMITTER_PAUSE: Duration = Duration::from_millis(10);
-/// How many more commands per thousand the run with the hold may find
-/// behind a transition-only sync than the same run with the hold disabled.
+/// How many more commands per thousand a round with the hold may find
+/// behind a transition-only sync than its paired round with the hold
+/// disabled, as the median over the paired rounds.
 /// The hold's own decision is proven deterministically by the lane's
 /// explicit-schedule test
 /// (`a_command_is_never_held_and_a_transition_group_is_held_at_most_the_bound`);
-/// this daemon ratio is a reported metric, compared only within one test run
-/// because both runs follow the host's contention. On a quiet host the hold
+/// this daemon ratio is a reported metric, compared only between the paired
+/// rounds of one test run because both follow the host's contention. Two
+/// consecutive runs, as this test first compared, let the load change
+/// between them: under bounded CPU load the baseline alone ranged from 23 to
+/// 92 per thousand over ten runs. On a quiet host the hold
 /// cut it from 84 to 26 to 29 per thousand; at a load average of 18 to 22 it
 /// raised it, 42 to 83, 48 to 68 and 52 to 69, because the writer's next
 /// command then follows its sync by more than the hold. The tolerance bounds
-/// that regression, not the benefit.
-const HOLD_TOLERANCE_PERMILLE: u64 = 60;
+/// that regression, not the benefit. Paired under eight CPU burners on a
+/// shared 32-core host, the median difference ranged from -63 to 72 over 20
+/// runs (one run's five pairs all lay between 46 and 103); with a 4 ms
+/// forced wait injected into every transition-only sync it ranged from 145
+/// to 161 over five runs, with and without the burners. The tolerance lies
+/// between the two.
+const HOLD_TOLERANCE_PERMILLE: i64 = 110;
+/// Paired rounds, one with the hold disabled and one with it, alternating
+/// which runs first, so the host's load reaches both sides of each pair and
+/// drift over the test cancels; an odd count gives an exact median.
+const HOLD_PAIRS: usize = 5;
+/// The paced workload of one round.
+const HOLD_ROUND_LOAD: Duration = Duration::from_secs(4);
 /// Ordered writers beside the emitter. Perf-surface measures one in a
 /// release build; a debug daemon spends several milliseconds of CPU on each
 /// command, so one writer seldom has a command in flight when a transition
@@ -1061,6 +1076,7 @@ const HOLD_WRITERS: u64 = 4;
 async fn commands_behind_transition_syncs(
     label: &str,
     environment: &[(&str, &str)],
+    load: Duration,
 ) -> TestResult<(u64, u64)> {
     // The database and its journal sit on a disk, whose syncs the census
     // measures; the sink's own commits stay off it, as in the sustained
@@ -1134,7 +1150,7 @@ async fn commands_behind_transition_syncs(
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(emitted)
         })
     };
-    tokio::time::sleep(SERIAL_LOAD).await;
+    tokio::time::sleep(load).await;
     stop.store(true, Ordering::Release);
     let emitted = emitter.await??;
     let mut ordered = 0;
@@ -1176,31 +1192,63 @@ async fn commands_behind_transition_syncs(
 /// Transition frames share the ordered writer's group sync (`ADR-0418`
 /// decision 1): a group of transition frames alone waits up to 2 ms for an
 /// active writer's next command and syncs with it. The same paced workload
-/// runs first with the hold disabled through a test-fixtures hook, then with
-/// it; the run with the hold may leave at most `HOLD_TOLERANCE_PERMILLE`
-/// more commands per thousand behind a transition-only sync than the
-/// baseline. Both ratios are reported.
+/// runs in [`HOLD_PAIRS`] pairs of rounds, one with the hold disabled through
+/// a test-fixtures hook and one with it, alternating which side of a pair
+/// runs first, so host load reaches both sides alike. The median over the
+/// pairs of the rounds' difference in commands per thousand behind a
+/// transition-only sync may be at most `HOLD_TOLERANCE_PERMILLE`. Every
+/// round is reported.
 // req: EFF-002, CON-002
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ordered_writer_seldom_waits_behind_a_transition_only_sync() -> TestResult<()> {
-    let (baseline_behind, baseline_commands) = commands_behind_transition_syncs(
-        "transition-hold-off",
-        &[("RIFFDB_TEST_DISABLE_TRANSITION_HOLD", "1")],
-    )
-    .await?;
-    let (behind, commands) = commands_behind_transition_syncs("transition-hold", &[]).await?;
-    let baseline = baseline_behind * 1_000 / baseline_commands;
-    let held = behind * 1_000 / commands;
+    let per_thousand = |(behind, commands): (u64, u64)| {
+        i64::try_from(behind * 1_000 / commands).unwrap_or(i64::MAX)
+    };
+    let mut differences = Vec::with_capacity(HOLD_PAIRS);
+    for pair in 0..HOLD_PAIRS {
+        let mut baseline = None;
+        let mut held = None;
+        for hold in [pair % 2 == 1, pair % 2 == 0] {
+            if hold {
+                held = Some(per_thousand(
+                    commands_behind_transition_syncs(
+                        &format!("transition-hold-{pair}"),
+                        &[],
+                        HOLD_ROUND_LOAD,
+                    )
+                    .await?,
+                ));
+            } else {
+                baseline = Some(per_thousand(
+                    commands_behind_transition_syncs(
+                        &format!("transition-hold-off-{pair}"),
+                        &[("RIFFDB_TEST_DISABLE_TRANSITION_HOLD", "1")],
+                        HOLD_ROUND_LOAD,
+                    )
+                    .await?,
+                ));
+            }
+        }
+        let (Some(baseline), Some(held)) = (baseline, held) else {
+            return Err(failure("a pair ran without both rounds"));
+        };
+        eprintln!(
+            "journaled-transitions: pair {pair}, commands behind a transition-only sync per \
+             thousand: without the hold {baseline}, with it {held}"
+        );
+        differences.push(held - baseline);
+    }
+    differences.sort_unstable();
+    let median = differences[HOLD_PAIRS / 2];
     eprintln!(
-        "journaled-transitions: commands behind a transition-only sync, per thousand - \
-         without the hold {baseline} ({baseline_behind} of {baseline_commands}), with it \
-         {held} ({behind} of {commands})"
+        "journaled-transitions: paired differences per thousand {differences:?}, median {median}"
     );
-    if held > baseline + HOLD_TOLERANCE_PERMILLE {
+    if median > HOLD_TOLERANCE_PERMILLE {
         return Err(failure(format!(
-            "{held} per thousand commands behind a transition-only sync with the hold, \
-             against {baseline} without it; at most {HOLD_TOLERANCE_PERMILLE} more"
+            "with the hold, a median {median} more commands per thousand behind a \
+             transition-only sync than without it over {HOLD_PAIRS} paired rounds \
+             ({differences:?}); at most {HOLD_TOLERANCE_PERMILLE}"
         )));
     }
     Ok(())
