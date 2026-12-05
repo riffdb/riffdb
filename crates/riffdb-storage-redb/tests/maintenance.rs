@@ -1582,8 +1582,22 @@ fn an_interrupted_restore_publication_reopens_beside_a_failed_then_retried_retir
     initialize(&database);
     let (mut storage, _) =
         RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    failed_then_retried_retirement(&mut storage);
+    torn_restore_publication(storage, &backup_root, 0x74, 0x75);
+
+    let (reopened, _) = RedbMaintenanceStorage::open(&database, &backup_root)
+        .expect("startup recovers the publication beside the failed-then-retried retirement");
+    drop(reopened);
+}
+
+/// Creates a backup, a retirement of it that failed closed while draining,
+/// before any move, and a retry that moved, deleted and completed it.
+/// Returns the failed retirement's operation identity.
+fn failed_then_retried_retirement(
+    storage: &mut RedbMaintenanceStorage,
+) -> OfflineMaintenanceOperationId {
     let retired = backup_name();
-    let (_, manifest) = create_completed_named_backup(&mut storage, 0x71);
+    let (_, manifest) = create_completed_named_backup(storage, 0x71);
     let retirement_input = offline_maintenance_input_hash(
         OfflineMaintenanceOperationKind::RetireBackup,
         &retired,
@@ -1670,12 +1684,21 @@ fn an_interrupted_restore_publication_reopens_beside_a_failed_then_retried_retir
     storage
         .replace_retire_receipt(&retry)
         .expect("persist the completion");
+    failed.operation_id()
+}
 
-    // A second backup, and a restore of it whose publication intent was torn
-    // by a crash while it was being written.
+/// Creates a second backup and an offline restore of it whose publication
+/// intent a crash tore while it was being written, closing `storage`.
+/// Returns the torn intent temporary.
+fn torn_restore_publication(
+    mut storage: RedbMaintenanceStorage,
+    backup_root: &Path,
+    create_seed: u8,
+    restore_seed: u8,
+) -> PathBuf {
     let restored = BackupNameV1::new("after-retirement").expect("backup name");
     let mut create = OfflineMaintenanceReceiptV1::accepted(
-        operation_id(0x74),
+        operation_id(create_seed),
         OfflineMaintenanceOperationKind::CreateBackup,
         restored.clone(),
         offline_maintenance_input_hash(
@@ -1713,7 +1736,7 @@ fn an_interrupted_restore_publication_reopens_beside_a_failed_then_retried_retir
         .replace_receipt(&create)
         .expect("persist the create completion");
     let mut restore = OfflineMaintenanceReceiptV1::accepted(
-        operation_id(0x75),
+        operation_id(restore_seed),
         OfflineMaintenanceOperationKind::RestoreBackup,
         restored.clone(),
         offline_maintenance_input_hash(
@@ -1730,21 +1753,54 @@ fn an_interrupted_restore_publication_reopens_beside_a_failed_then_retried_retir
         .create_or_read_receipt(&restore)
         .expect("persist the restore");
     drop(storage);
-    fs::write(
+    let torn = backup_root
+        .join(".maintenance")
+        .join("receipts")
+        .join(format!(
+            ".{}.publication-intent-v1.tmp",
+            restore.operation_id()
+        ));
+    fs::write(&torn, b"torn").expect("a torn publication intent");
+    torn
+}
+
+// ADR-0050 backup-name amendment, decision 2: an origin may carry failed
+// retirements that never moved its backup, but at most one retirement that
+// consumed its name. A failed retirement whose own retired stage exists did
+// move it, so beside the retry that also moved it the origin has two
+// consuming retirements. Recovering an interrupted restore publication
+// checks the whole retirement inventory first and fails closed before any
+// intent or temporary is touched.
+// req: REC-001
+#[test]
+fn an_interrupted_restore_publication_refuses_two_consuming_retirements_of_one_origin() {
+    let root = TestRoot::new("publication-beside-two-consuming-retirements");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    let failed = failed_then_retried_retirement(&mut storage);
+    let torn = torn_restore_publication(storage, &backup_root, 0x74, 0x75);
+    fs::create_dir(
         backup_root
             .join(".maintenance")
-            .join("receipts")
-            .join(format!(
-                ".{}.publication-intent-v1.tmp",
-                restore.operation_id()
-            )),
-        b"torn",
+            .join("retired")
+            .join(failed.to_string()),
     )
-    .expect("a torn publication intent");
+    .expect("the failed retirement's own stage");
 
-    let (reopened, _) = RedbMaintenanceStorage::open(&database, &backup_root)
-        .expect("startup recovers the publication beside the failed-then-retried retirement");
-    drop(reopened);
+    assert_eq!(
+        RedbMaintenanceStorage::open(&database, &backup_root)
+            .map(drop)
+            .expect_err("two consuming retirements of one origin fail closed")
+            .kind(),
+        StorageErrorKind::CorruptData
+    );
+    assert!(
+        torn.is_file(),
+        "the refused recovery removed the torn publication intent"
+    );
 }
 
 #[test]
@@ -2047,6 +2103,238 @@ fn a_retirement_failed_after_its_move_consumes_the_name() {
         );
     }
     assert!(storage.prepare_backup_retirement(&backup_name()).is_err());
+}
+
+/// A staged contract migration that has published its `pre-migration-<id>`
+/// backup and stopped at `BackupPublished`.
+fn migration_with_published_backup(
+    label: &str,
+) -> (TestRoot, RedbMaintenanceStorage, ContractMigrationReceiptV1) {
+    let root = TestRoot::new(label);
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let accepted = accepted_migration_receipt(0x47, b"candidate", b"migration");
+    let (storage, _) = RedbMaintenanceStorage::open(&database, &backup_root).expect("maintenance");
+    storage
+        .accept_contract_migration(&accepted, b"candidate", b"migration")
+        .expect("accept");
+    let mut current = accepted;
+    for phase in [
+        ContractMigrationReceiptPhaseV1::Draining,
+        ContractMigrationReceiptPhaseV1::Preflight,
+    ] {
+        let next = current.advance(phase).expect("advance migration");
+        storage
+            .replace_contract_migration_receipt(&current, &next)
+            .expect("persist migration");
+        current = next;
+    }
+    let backed_up = migration_publish_backup(&storage, &current);
+    (root, storage, backed_up)
+}
+
+/// Completes a migration at `BackupPublished` through stage publication to
+/// `Succeeded`.
+fn succeed_migration(
+    storage: &RedbMaintenanceStorage,
+    backed_up: &ContractMigrationReceiptV1,
+) -> ContractMigrationReceiptV1 {
+    let persist = |current: &ContractMigrationReceiptV1, next: ContractMigrationReceiptV1| {
+        storage
+            .replace_contract_migration_receipt(current, &next)
+            .expect("persist migration");
+        next
+    };
+    let staging = persist(
+        backed_up,
+        backed_up
+            .advance(ContractMigrationReceiptPhaseV1::Staging)
+            .expect("staging"),
+    );
+    let (_, identity) = storage
+        .materialize_contract_migration_stage(staging.operation_id())
+        .expect("stage");
+    let mut current = persist(
+        &staging,
+        staging.begin_transforming(identity).expect("transforming"),
+    );
+    for phase in [
+        ContractMigrationReceiptPhaseV1::RebuildingProjections,
+        ContractMigrationReceiptPhaseV1::ValidatingStage,
+        ContractMigrationReceiptPhaseV1::Publishing,
+    ] {
+        current = persist(&current, current.advance(phase).expect("advance migration"));
+    }
+    storage
+        .publish_contract_migration_stage(current.operation_id())
+        .expect("publish the stage");
+    for phase in [
+        ContractMigrationReceiptPhaseV1::ValidatingPublished,
+        ContractMigrationReceiptPhaseV1::Succeeded,
+    ] {
+        current = persist(&current, current.advance(phase).expect("advance migration"));
+    }
+    current
+}
+
+/// The migration's backup name, manifest identity and the retirement origin
+/// its operation identity names.
+fn migration_backup(
+    migration: &ContractMigrationReceiptV1,
+) -> (
+    BackupNameV1,
+    riffdb_storage_api::OfflineBackupManifestIdentityV1,
+    OfflineMaintenanceOperationId,
+) {
+    (
+        migration.backup_name().expect("backup name").clone(),
+        migration.backup_manifest().expect("manifest").clone(),
+        OfflineMaintenanceOperationId::from_bytes(migration.operation_id().into_bytes())
+            .expect("origin identity"),
+    )
+}
+
+// ADR-0050 pre-migration backup retirement amendment, decisions 3 and 4: the
+// backup of a migration that has not succeeded (still running, or failed
+// closed) is not retirable. Retire admission answers `NOT_FOUND`, and a
+// retirement that names that migration as its origin binds no origin, so it
+// fails closed before any receipt.
+// req: REC-001
+#[test]
+fn a_pre_migration_backup_of_an_unsucceeded_migration_is_not_retirable() {
+    let (root, mut storage, backed_up) =
+        migration_with_published_backup("retire-unsucceeded-migration");
+    let (name, manifest, origin) = migration_backup(&backed_up);
+    assert_eq!(
+        storage
+            .backup_name_refusal(OfflineMaintenanceOperationKind::RetireBackup, &name)
+            .expect("decide a running migration's backup"),
+        Some(OfflineBackupNameRefusalV1::NotFound)
+    );
+    assert_eq!(
+        storage
+            .prepare_backup_retirement(&name)
+            .expect_err("no origin binds the backup")
+            .kind(),
+        StorageErrorKind::CorruptData
+    );
+    let failed = backed_up
+        .fail(
+            ContractMigrationReceiptPhaseV1::FailedClosed,
+            ContractMigrationReceiptFailureV1::StageCorrupt,
+        )
+        .expect("fail the migration");
+    storage
+        .replace_contract_migration_receipt(&backed_up, &failed)
+        .expect("persist the failure");
+    assert_eq!(
+        storage
+            .backup_name_refusal(OfflineMaintenanceOperationKind::RetireBackup, &name)
+            .expect("decide a failed migration's backup"),
+        Some(OfflineBackupNameRefusalV1::NotFound)
+    );
+
+    // A retirement naming the failed migration as its origin binds none: it
+    // is refused before any receipt, and the store still opens.
+    let retirement = OfflineMaintenanceReceiptV2::accepted_retirement(
+        operation_id(0x91),
+        name.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::RetireBackup,
+            &name,
+            OfflineMaintenanceReplacementConfirmation::NotProvided,
+        ),
+        admission(),
+        OfflineBackupRetirementEvidenceV2::new(origin, manifest),
+    )
+    .expect("accepted retirement");
+    assert_eq!(
+        storage
+            .create_or_read_retire_receipt(&retirement)
+            .expect_err("a retirement with no origin fails closed")
+            .kind(),
+        StorageErrorKind::CorruptData
+    );
+    assert!(
+        storage
+            .read_retire_receipt(retirement.operation_id())
+            .expect("read the refused retirement")
+            .is_none(),
+        "a refused retirement wrote a receipt"
+    );
+    drop(storage);
+    let (_, reconciliation) =
+        RedbMaintenanceStorage::open(root.join("database.redb"), root.join("backups"))
+            .expect("a failed migration's kept backup still opens");
+    assert!(reconciliation.retire_receipts().receipts().is_empty());
+}
+
+// ADR-0050 pre-migration backup retirement amendment, decision 3: a
+// retirement resolves to exactly one origin. A succeeded migration's
+// `pre-migration-<id>` backup can never gain a second one: a create of its
+// name, even under the migration's own operation identity, is refused before
+// any receipt, and the backup still resolves to the migration alone. (A
+// store whose receipts were altered to carry both origins fails closed; the
+// storage crate's own tests forge that state.)
+// req: REC-001
+#[test]
+fn a_succeeded_migrations_backup_never_gains_a_second_origin() {
+    let (root, mut storage, backed_up) = migration_with_published_backup("retire-one-origin");
+    let succeeded = succeed_migration(&storage, &backed_up);
+    let (name, manifest, origin) = migration_backup(&succeeded);
+    assert_eq!(
+        storage
+            .prepare_backup_retirement(&name)
+            .expect("one succeeded migration is one origin"),
+        (origin, manifest.clone())
+    );
+    assert_eq!(
+        storage
+            .backup_name_refusal(OfflineMaintenanceOperationKind::CreateBackup, &name)
+            .expect("decide a create of the name"),
+        Some(OfflineBackupNameRefusalV1::AlreadyUsed)
+    );
+
+    // A create receipt under the migration's identity for the same name.
+    let mut create = OfflineMaintenanceReceiptV1::accepted(
+        origin,
+        OfflineMaintenanceOperationKind::CreateBackup,
+        name.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::CreateBackup,
+            &name,
+            OfflineMaintenanceReplacementConfirmation::NotProvided,
+        ),
+        OfflineMaintenanceReplacementConfirmation::NotProvided,
+        admission(),
+    )
+    .expect("create receipt");
+    create
+        .record_source_database_id(database_id())
+        .expect("source identity");
+    advance_offline(&mut create);
+    assert!(
+        storage.create_or_read_receipt(&create).is_err(),
+        "a create of a published pre-migration backup's name was persisted"
+    );
+    assert!(
+        storage
+            .read_receipt(origin)
+            .expect("read the refused create")
+            .is_none(),
+        "a refused create wrote a receipt"
+    );
+    drop(storage);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(root.join("database.redb"), root.join("backups"))
+            .expect("the refused create left the store opening");
+    assert_eq!(
+        storage
+            .prepare_backup_retirement(&name)
+            .expect("the backup still has its one origin"),
+        (origin, manifest)
+    );
 }
 
 #[test]

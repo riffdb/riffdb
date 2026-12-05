@@ -4354,6 +4354,9 @@ mod native_reconciliation;
 
 #[path = "retirement_origin.rs"]
 mod retirement_origin;
+#[cfg(test)]
+#[path = "retirement_origin_tests.rs"]
+mod retirement_origin_tests;
 
 #[path = "source_execution.rs"]
 #[cfg(unix)]
