@@ -7,7 +7,7 @@ date: 2026-11-22
 accepted: 2026-11-22
 acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0006, ADR-0028]
-amends: []
+amends: [ADR-0063]
 supersedes: []
 requirements: [API-001, SVE-001, SVE-002, SVE-003, SVE-004, SVE-005, SVE-006]
 packages: [WP-990]
@@ -65,9 +65,10 @@ the operation, the call gets `StorageUnavailable`; if it admits it, the call get
 `UNAUTHENTICATED`. An anonymous `Execute` therefore tells a `Ready`
 database apart from one still awaiting its first contract (`DeploymentRequired`).
 ADR-0062 Amendment 3 closed this for offline maintenance only. REST and hosted
-MCP already authenticate before giving any lifecycle answer. Maintainer
-decision, 2026-12-05: authenticate before readiness, as etcd and the Kubernetes
-API server answer 401 first.
+MCP already authenticate before giving any lifecycle answer. The database
+selector has the same gap (decision 5). Maintainer decisions, 2026-12-05:
+authenticate before readiness, as etcd and the Kubernetes API server answer
+401 first, and treat a selector that selects no database the same way.
 
 1. **Authenticate first.** Some routes have a security context: a database in
    `DeploymentRequired`, `Ready` or `Exhausted`, including a `Ready` database
@@ -115,9 +116,41 @@ API server answer 401 first.
      `{"status":"alive"}`. Neither reveals more than `NET-008` allows. The Helm
      readiness probe already authenticates with its own credential and is
      unchanged.
-5. **Unchanged.** Database selection still precedes authentication, because
-   each database has its own authenticator (ADR-0063). Decision 4 otherwise
-   stands: an unauthenticated caller learns nothing about its body.
+5. **A selector that selects no database is an authentication failure.** This
+   amends ADR-0063's "Routing before authentication". Selection still runs
+   first, because each database has its own authenticator, but ADR-0063's
+   "existence-blind" failure is not blind today. On gRPC every selector
+   failure answers `StorageUnavailable`, while a known alias with no
+   credential answers `UNAUTHENTICATED`. Hosted MCP answers 404 against 401.
+   An anonymous caller can therefore list a process's aliases. REST already
+   answers 401 for both.
+   - **The rule.** A request whose `riffdb-database` selector selects no
+     database gets the answer that a known alias with no credential gets on
+     a serving route. No credential can authenticate against a database that
+     is not selected. This covers a selector that is absent while several
+     databases are configured, one that is duplicated, a malformed one, and
+     an unknown one. The answer is gRPC `UNAUTHENTICATED` with the fixed
+     message and no details, or HTTP 401 with the existing body on REST and
+     hosted MCP.
+   - **A malformed alias also gets `UNAUTHENTICATED`, not
+     `INVALID_ARGUMENT`.** It answers `StorageUnavailable` today, not
+     `INVALID_ARGUMENT`. The Kubernetes API server and etcd authenticate before
+     they validate a request, so an anonymous malformed request gets 401
+     there too. Decision 4 says the same here: an unauthenticated caller
+     learns nothing about whether its request was valid. A separate syntax
+     answer would also separate "malformed" from "unknown", and it would help
+     no first-party caller. The Rust and Python SDKs, the CLI and stdio MCP
+     build the selector from a validated `DatabaseAlias`, so they refuse a
+     malformed alias locally with a typed error before sending.
+   - **What remains distinguishable.** A known alias whose database has no
+     security context (decision 2) still answers `StorageUnavailable`, so its
+     existence shows while that database cannot authenticate: before
+     bootstrap, while starting or stopping, during offline maintenance, and in
+     recovery. Answering `UNAUTHENTICATED` there would tell that database's
+     own clients a non-retryable failure during a transient state. A
+     single-database process has no alias to probe.
+   - Decision 4 otherwise stands: an unauthenticated caller learns nothing
+     about its body.
 6. **ADR-0062 Amendment 3.** Its reason, that answering before authentication
    tells an anonymous caller the database's lifecycle state, now applies to
    every route. Amendment 3 stays as accepted, as the maintenance case of
@@ -139,15 +172,29 @@ API server answer 401 first.
    - hosted MCP: `tools/list`;
    - health: the anonymous gRPC `Health` and `GET /v1/health`.
 
+   The daemon hosts two databases, so the selector cases are real. Each gRPC,
+   REST and hosted MCP probe is also sent with an unknown alias, a malformed
+   alias, a duplicated selector and no selector.
+
    The test requires:
    - In `DeploymentRequired` and `Ready`, each probe's answer is byte-identical
      (code, message and details, or HTTP status and body) and is
      `UNAUTHENTICATED` or 401.
-   - In `BootstrapRequired`, the gRPC probes answer `StorageUnavailable`.
+   - Every selector case answers exactly as the known alias does with no
+     credential and with an unissued one, in every stage.
+   - In `BootstrapRequired`, the gRPC probes to the known alias answer
+     `StorageUnavailable`.
    - The health answers are constant across all three stages.
    - Nothing was written: no receipt, and an unchanged commit sequence.
 
-   It is RED on main for `Execute` in `DeploymentRequired`.
+   It is RED on main for `Execute` in `DeploymentRequired`, and for an
+   unknown alias on gRPC and hosted MCP.
+10. **Tests that change, and why.** `hosted_mcp_selects_a_named_database_before_authentication`
+    in `tests/server_configuration/server_configuration.rs` expects 404 for
+    the absent, duplicated, malformed (`INVALID`) and unknown selectors. Those
+    four cases change to 401 with the same body as `alpha` with no credential,
+    by decision 5. The gRPC route tests change wherever they expect
+    `StorageUnavailable` for a selector that selects no database.
 
 ## Standing design tests
 
