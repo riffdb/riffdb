@@ -1,0 +1,531 @@
+//! A capability that passes operation authorization but whose row-policy
+//! grant has no read binding for a protected entity an event read needs is
+//! refused by policy on every event read path, never answered as an internal
+//! defect: plain and contextual pulls, acknowledgement and negative
+//! acknowledgement, contextual hydration, contextual reaction, and replay.
+
+use std::collections::BTreeMap;
+
+use riffdb_client_rust::{
+    ApplicationClientError, ApplicationCommand, ApplicationEventConsumer,
+    ApplicationReactiveOperation, ApplicationUuid, ApplicationValue, EventConsumerOptions,
+    StableApplicationClient,
+};
+use v1::capability_permission::Permission;
+
+use super::*;
+
+const SOURCE: &str = r#"
+contract UnboundEventReads version 1 {
+  entity Document {
+    key (org_id: uuid, doc_id: uuid)
+    field owner_id: uuid
+  }
+  entity Note {
+    key (org_id: uuid, note_id: uuid)
+    field owner_id: uuid
+    index by_org (org_id, note_id)
+  }
+  event Added {
+    partition_by (org_id)
+    policy_anchor current Document(org_id: org_id, doc_id: doc_id)
+    org_id: uuid
+    doc_id: uuid
+    amount: i64
+  }
+  aggregate Documents {
+    root Document
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }
+  aggregate Notes {
+    root Note
+    partition_by org_id
+    conflict_key (org_id, note_id)
+  }
+  row policy Ownership on Document {
+    allow read when owner_id == principal.id
+    allow create when true
+  }
+  row policy NoteOwnership on Note {
+    allow read when owner_id == principal.id
+  }
+  command CreateDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input owner_id: uuid
+    idempotency_key request_key
+    create Document(org_id, doc_id) as stored else Exists {}
+    set stored.owner_id = owner_id
+    emit Added { org_id: org_id, doc_id: doc_id, amount: 7 }
+    return Created {}
+  }
+}
+"#;
+
+const NOTES_QUERY: &str = r#"
+query NotesFor($org_id: Note.org_id) {
+  many notes from Note where org_id == $org_id order by note_id asc take 8
+  return Found { notes: notes { note_id owner_id } }
+  outcomes Found
+}
+"#;
+
+const REACTIVE: &str = r#"
+reactive UnboundEventActivity version 1 {
+  stream DocumentAdded($org_id: Document.org_id) {
+    partition (org_id = $org_id);
+    event Added select (org_id, doc_id, amount);
+  }
+  subscription TriageDocument($org_id: Document.org_id) {
+    stream DocumentAdded(org_id = $org_id);
+    hydrate notes query NotesFor(org_id = $org_id);
+    reaction redo command CreateDocument;
+    limits { batch 1; in_flight 4; lease_seconds 60; }
+  }
+}
+"#;
+
+const ORGANIZATION: [u8; 16] = [0x41; 16];
+const OWNER: &str = "018f0000-0000-7000-8000-000000000301";
+
+/// The row-policy bindings one capability holds, by policy name.
+#[derive(Clone, Copy)]
+enum Bindings {
+    /// Read on both protected entities.
+    Full,
+    /// Read on the event's anchor entity, none on the hydrated entity.
+    AnchorOnly,
+    /// Create only on the anchor entity, none on the hydrated entity.
+    WithoutRead,
+}
+
+struct Fixture {
+    lineage: String,
+    command_id: u32,
+    document: u32,
+    note: u32,
+    document_fields: Vec<u32>,
+    note_fields: Vec<u32>,
+    module_hash: Vec<u8>,
+}
+
+fn sorted_fields(entity: &riffdb_contract_ir::EntitySchema) -> Vec<u32> {
+    let mut fields: Vec<u32> = entity
+        .record()
+        .fields()
+        .iter()
+        .map(|field| field.id().get())
+        .collect();
+    fields.sort_unstable();
+    fields
+}
+
+async fn capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    fixture: &Fixture,
+    role: u8,
+    bindings: Bindings,
+) -> TestResult<CallMetadata> {
+    let role = vec![role; 32];
+    let reactive = |name: &str| v1::ReactiveOperationPermission {
+        contract_lineage: fixture.lineage.clone(),
+        reactive_module_hash: fixture.module_hash.clone(),
+        operation_name: name.to_owned(),
+    };
+    let binding = |policy: &str, entity: u32, operations: &[v1::CapabilityRowPolicyOperation]| {
+        v1::CapabilityRowPolicyBinding {
+            contract_lineage: fixture.lineage.clone(),
+            policy_name: policy.to_owned(),
+            entity_type_id: entity,
+            operations: operations
+                .iter()
+                .map(|operation| *operation as i32)
+                .collect(),
+        }
+    };
+    use v1::CapabilityRowPolicyOperation::{Create, Read};
+    let policies = match bindings {
+        Bindings::Full => vec![
+            binding("Ownership", fixture.document, &[Read, Create]),
+            binding("NoteOwnership", fixture.note, &[Read]),
+        ],
+        Bindings::AnchorOnly => vec![binding("Ownership", fixture.document, &[Read, Create])],
+        Bindings::WithoutRead => vec![binding("Ownership", fixture.document, &[Create])],
+    };
+    let mut field_visibility = vec![
+        v1::EntityFieldVisibility {
+            contract_lineage: fixture.lineage.clone(),
+            entity_type_id: fixture.document,
+            field_ids: fixture.document_fields.clone(),
+            secret_field_ids: vec![],
+        },
+        v1::EntityFieldVisibility {
+            contract_lineage: fixture.lineage.clone(),
+            entity_type_id: fixture.note,
+            field_ids: fixture.note_fields.clone(),
+            secret_field_ids: vec![],
+        },
+    ];
+    field_visibility.sort_by_key(|entry| entry.entity_type_id);
+    let mut policies = policies;
+    policies.sort_by_key(|binding| binding.entity_type_id);
+    let grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: riffdb_client_rust::canonicalize_capability_permissions(
+            [
+                Permission::InvokeCommand(v1::LineageScopedStableId {
+                    contract_lineage: fixture.lineage.clone(),
+                    stable_id: fixture.command_id,
+                }),
+                Permission::ReadCommit(v1::Unit {}),
+                Permission::ApplicationRoleIdentity(role.clone()),
+                Permission::ConsumeEventStream(reactive("DocumentAdded")),
+                Permission::ConsumeContextualSubscription(reactive("TriageDocument")),
+            ]
+            .into_iter()
+            .map(|permission| v1::CapabilityPermission {
+                permission: Some(permission),
+            })
+            .collect(),
+        )?,
+        field_visibility,
+        max_scan_rows: 100,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: role,
+            principal_facts: vec![],
+            policies,
+        }),
+        ..Default::default()
+    };
+    normal_capability_metadata(
+        client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                    principal_id: OWNER.to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(grant),
+                },
+                admin,
+            )
+            .await?,
+    )
+}
+
+fn create_document(request_key: &str, document: u8) -> TestResult<ApplicationCommand> {
+    Ok(ApplicationCommand::new(
+        "CreateDocument",
+        Some(1),
+        BTreeMap::from([
+            (
+                "request_key".into(),
+                ApplicationValue::String(request_key.into()),
+            ),
+            (
+                "org_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(ORGANIZATION)),
+            ),
+            (
+                "doc_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes([document; 16])),
+            ),
+            (
+                "owner_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_text(OWNER)?),
+            ),
+        ]),
+    )?)
+}
+
+fn consumer(
+    fixture: &Fixture,
+    operation: &str,
+    name: &str,
+) -> TestResult<ApplicationEventConsumer> {
+    let module_hash: [u8; 32] = fixture
+        .module_hash
+        .clone()
+        .try_into()
+        .map_err(|_| test_failure("module hash width"))?;
+    Ok(ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            module_hash,
+            operation,
+            BTreeMap::from([(
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(ORGANIZATION)),
+            )]),
+        )?,
+        name,
+    )?)
+}
+
+fn options() -> EventConsumerOptions {
+    EventConsumerOptions {
+        batch_limit: 4,
+        in_flight_limit: 4,
+        lease_seconds: 60,
+        maximum_wait_nanos: 0,
+    }
+}
+
+/// The refusal class of a failed call: the public error kind or the
+/// application error code, whichever the daemon answered with.
+fn refusal(error: &ClientError) -> String {
+    match error {
+        ClientError::Public(public) => format!("{:?}", public.kind()),
+        ClientError::Application(application) => format!("{:?}", application.code()),
+        other => format!("{other:?}"),
+    }
+}
+
+fn code<T>(result: &Result<T, ApplicationClientError>) -> Option<String> {
+    match result {
+        Ok(_) => None,
+        Err(ApplicationClientError::Client(error)) => Some(refusal(error)),
+        Err(other) => Some(format!("{other:?}")),
+    }
+}
+
+fn denied() -> Option<String> {
+    Some("AuthorizationDenied".to_owned())
+}
+
+fn replay_request() -> TestResult<v1::ReplayEventsRequest> {
+    Ok(v1::ReplayEventsRequest {
+        request_id: fresh_request_id_bytes()?,
+        selection: Some(v1::EventSelection {
+            event_name: "Added".to_owned(),
+            partition: vec![v1::EventPartitionComponent {
+                name: "org_id".to_owned(),
+                value: Some(v1::Value {
+                    kind: Some(v1::value::Kind::UuidValue(ORGANIZATION.to_vec())),
+                }),
+            }],
+            selected_fields: vec!["doc_id".to_owned(), "amount".to_owned()],
+        }),
+        after_event_id: None,
+        page: Some(v1::PageRequest {
+            limit: Some(10),
+            cursor: None,
+        }),
+        observed_history_incarnation: 0,
+    })
+}
+
+fn replay_refusal(result: Result<v1::ReplayEventsResponse, ClientError>) -> Option<String> {
+    result.err().as_ref().map(refusal)
+}
+
+// req: RAP-005, RAP-007, RAP-013, EVT-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_read_without_a_read_binding_is_refused_by_policy_not_an_internal_defect()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, address, mut client, admin) =
+        bootstrap_contract_process(&temporary, SOURCE).await?;
+    let bundle = compile_contract_source(SOURCE)?;
+    let lineage = bundle.lineage().as_str().to_owned();
+    let entity = |name: &str| {
+        bundle
+            .schema()
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == name)
+            .expect("declared entity")
+    };
+    let contract = app_v1::ContractSelector {
+        lineage: lineage.clone(),
+        version: 1,
+        bundle_hash: bundle.bundle_hash().as_bytes().to_vec(),
+    };
+    let queries = client
+        .deploy_query_module(
+            app_v1::DeployQueryModuleRequest {
+                request_id: fresh_request_id_bytes()?,
+                contract: Some(contract.clone()),
+                module_name: "notes".into(),
+                module_version: 1,
+                queries: vec![app_v1::NamedQuerySource {
+                    name: "NotesFor".into(),
+                    source: NOTES_QUERY.into(),
+                }],
+                expected_active: Some(
+                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                ),
+            },
+            &admin,
+        )
+        .await?
+        .module
+        .ok_or_else(|| test_failure("query module descriptor"))?
+        .module_hash;
+    let module_hash = client
+        .deploy_reactive_module(
+            app_v1::DeployReactiveModuleRequest {
+                request_id: fresh_request_id_bytes()?,
+                contract: Some(contract),
+                source: REACTIVE.to_owned(),
+                query_module_hashes: vec![queries],
+            },
+            &admin,
+        )
+        .await?
+        .module
+        .ok_or_else(|| test_failure("reactive module descriptor"))?
+        .module_hash;
+    let fixture = Fixture {
+        lineage,
+        command_id: bundle
+            .commands()
+            .iter()
+            .find(|command| command.name() == "CreateDocument")
+            .expect("CreateDocument command")
+            .command_id()
+            .get(),
+        document: entity("Document").id().get(),
+        note: entity("Note").id().get(),
+        document_fields: sorted_fields(entity("Document")),
+        note_fields: sorted_fields(entity("Note")),
+        module_hash,
+    };
+    // Every capability is the same principal, so they share its durable
+    // consumers and leases; only their row-policy bindings differ.
+    let full = capability(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
+    let anchor_only = capability(&mut client, &admin, &fixture, 0x52, Bindings::AnchorOnly).await?;
+    let without_read =
+        capability(&mut client, &admin, &fixture, 0x53, Bindings::WithoutRead).await?;
+
+    // Every refusal is collected so one run shows the answer on each path.
+    let mut answers: Vec<(&str, Option<String>)> = Vec::new();
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let written = stable
+        .execute_command(create_document("owner-doc", 0x01)?, one_attempt(), &full)
+        .await
+        .map_err(|error| test_failure(format!("owner write: {error:?}")))?;
+    assert_eq!(written.outcome.as_deref(), Some("Created"));
+
+    // Plain stream: the pull, then acknowledgement and negative
+    // acknowledgement of a lease the full capability holds.
+    let stream = consumer(&fixture, "DocumentAdded", "stream-worker")?;
+    answers.push((
+        "a stream pull without a read binding for the event's anchor entity",
+        code(
+            &stable
+                .consume_event_stream(&stream, options(), &without_read)
+                .await,
+        ),
+    ));
+    let leased = stable
+        .consume_event_stream(&stream, options(), &full)
+        .await
+        .map_err(|error| test_failure(format!("full stream pull: {error:?}")))?;
+    let [delivery] = leased.events.as_slice() else {
+        return Err(test_failure(format!("one leased event: {leased:?}")));
+    };
+    answers.push((
+        "a stream negative acknowledgement without a read binding",
+        code(
+            &stable
+                .negative_acknowledge_event(&stream, delivery, 0, &without_read)
+                .await,
+        ),
+    ));
+    answers.push((
+        "a stream acknowledgement without a read binding",
+        code(
+            &stable
+                .acknowledge_event(&stream, delivery, &without_read)
+                .await,
+        ),
+    ));
+
+    // Contextual subscription: the pull, hydration of an entity the
+    // capability has no read binding for, the reaction, and acknowledgement.
+    let pulled = consumer(&fixture, "TriageDocument", "pull-worker")?;
+    answers.push((
+        "a contextual pull without a read binding for the event's anchor entity",
+        code(
+            &stable
+                .consume_contextual_subscription(&pulled, 0, &without_read)
+                .await,
+        ),
+    ));
+    let hydrated = consumer(&fixture, "TriageDocument", "hydration-worker")?;
+    answers.push((
+        "a contextual hydration without a read binding for the hydrated entity",
+        code(
+            &stable
+                .consume_contextual_subscription(&hydrated, 0, &anchor_only)
+                .await,
+        ),
+    ));
+    let reacting = consumer(&fixture, "TriageDocument", "reaction-worker")?;
+    let batch = stable
+        .consume_contextual_subscription(&reacting, 0, &full)
+        .await
+        .map_err(|error| test_failure(format!("full contextual pull: {error:?}")))?;
+    let [item] = batch.items.as_slice() else {
+        return Err(test_failure(format!("one contextual item: {batch:?}")));
+    };
+    let reaction = item
+        .available_reactions
+        .iter()
+        .find(|reaction| reaction.name == "redo")
+        .ok_or_else(|| test_failure(format!("an available reaction: {item:?}")))?;
+    answers.push((
+        "a contextual reaction without a read binding for the event's anchor entity",
+        code(
+            &stable
+                .execute_contextual_reaction(
+                    &reacting,
+                    reaction,
+                    create_document("reaction", 0x02)?,
+                    &without_read,
+                )
+                .await,
+        ),
+    ));
+    answers.push((
+        "a contextual acknowledgement without a read binding",
+        code(
+            &stable
+                .acknowledge_contextual_item(&reacting, item, &without_read)
+                .await,
+        ),
+    ));
+
+    // Replay: the policy context is resolved before storage is read, so the
+    // refusal does not depend on the protected replay storage path.
+    answers.push((
+        "a replay without a read binding for the event's anchor entity",
+        replay_refusal(client.replay_events(replay_request()?, &without_read).await),
+    ));
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+    let wrong = answers
+        .iter()
+        .filter(|(_, answer)| *answer != denied())
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "each event read without a read binding is refused by policy: {wrong:#?}"
+    );
+    Ok(())
+}

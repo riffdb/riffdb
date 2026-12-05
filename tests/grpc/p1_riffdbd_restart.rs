@@ -107,6 +107,9 @@ const IDEMPOTENCY_DIGEST_KEY_ID: u32 = 9;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+#[path = "p1_riffdbd_restart/unbound_event_reads.rs"]
+mod unbound_event_reads;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 // req: REP-002, REP-003, REC-001
 async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestResult<()> {

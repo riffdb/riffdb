@@ -1260,13 +1260,21 @@ async fn read_event_page(
         });
     let lower_request = if protected_binding.is_some() {
         let entities = replay_policy_entities(catalog, selection.event_name())?;
-        let policy = resolve_authorized_event_replay_row_policy_context(
+        let policy = match resolve_authorized_event_replay_row_policy_context(
             &authorization,
             catalog.bundle().bundle(),
             &entities,
-        )
-        .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?
-        .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+        ) {
+            Ok(Some(policy)) => policy,
+            Ok(None) => {
+                let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+            Err(error) => {
+                let failure = service.row_policy_resolution_failure(operation, error);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+        };
         let observed_at = service
             .providers
             .consumer_clock

@@ -2000,7 +2000,7 @@ async fn submit_protected_consumer_lease(
         prepared.catalog.bundle().bundle(),
         entities,
     )
-    .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?
+    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
     .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
     let receipt = permit
         .submit(EventConsumerPortRequest::ProtectedLease {
@@ -2069,7 +2069,7 @@ async fn submit_protected_consumer_resolution(
         prepared.catalog.bundle().bundle(),
         entities,
     )
-    .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?
+    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
     .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
     let request = match eligible_at {
         None => EventConsumerPortRequest::ProtectedAcknowledge {
@@ -2792,11 +2792,9 @@ async fn hydrate_contextual_delivery(
         prepared.catalog.bundle().bundle(),
         &hydration_entities,
     )
-    .map_err(|_| {
-        service.internal_failure(
-            ServiceOperationV1::ConsumeContextualSubscription,
-            InternalDefect::ProofMismatch,
-        )
+    .map_err(|error| {
+        service
+            .row_policy_resolution_failure(ServiceOperationV1::ConsumeContextualSubscription, error)
     })?;
     let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
         service.internal_failure(
@@ -3208,17 +3206,20 @@ pub(crate) async fn execute_contextual_reaction_operation(
         &prepared,
     )?;
     let stream_entities = prepared.resolve_stream()?.policy_anchor_entities();
-    let row_policy = resolve_authorized_event_row_policy_context(
+    let row_policy = match resolve_authorized_event_row_policy_context(
         &authorization,
         prepared.catalog.bundle().bundle(),
         &stream_entities,
-    )
-    .map_err(|_| {
-        service.internal_failure(
-            ServiceOperationV1::ExecuteContextualReaction,
-            InternalDefect::ProofMismatch,
-        )
-    })?;
+    ) {
+        Ok(row_policy) => row_policy,
+        Err(error) => {
+            let failure = service.row_policy_resolution_failure(
+                ServiceOperationV1::ExecuteContextualReaction,
+                error,
+            );
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        }
+    };
     let observed_at = service
         .providers
         .consumer_clock
@@ -3680,7 +3681,7 @@ async fn submit_consumer_acknowledgement_batch(
                 prepared.catalog.bundle().bundle(),
                 entities,
             )
-            .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?
+            .map_err(|error| service.row_policy_resolution_failure(operation, error))?
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
         ),
     };
