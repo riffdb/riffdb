@@ -7,8 +7,8 @@
 - **Requires:** ADR-0007, ADR-0038, ADR-0055, ADR-0080, ADR-0111, and ADR-0114
 - **Amends:** ADR-0111 Amendment 1
 - **Defines or blocks:** WP-572, WP-573, WP-578, and WP-579
-- **Protected-page observed position amendment:** Proposed 2026-12-05;
-  direction chosen by the maintainer in session, exact text not yet accepted
+- **Protected-page observed position amendment:** Accepted 2026-12-05;
+  maintainer, in session: exact text accepted as it stands at 491a1334a
 
 ## Context
 
@@ -147,7 +147,7 @@ events were hidden. Wakeup notifications are emitted only when at least one
 currently authorized item is known within the same bounded check, or remain a
 non-authoritative hint requiring `next` to revalidate.
 
-### Proposed amendment: a protected page reports the last released position
+### Amendment: a protected page reports the last released position
 
 The decision above says the client never receives a hidden event ID,
 sequence, or gap. Protected replay did not keep that promise. Its page
