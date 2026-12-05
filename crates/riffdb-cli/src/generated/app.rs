@@ -17190,95 +17190,106 @@ fn retention_command(command: RetentionCommand) -> Terminal {
         RetentionCommand::Prune {
             database_path,
             target_sequence,
-        } => {
-            let identity = CommandIdentity::RetentionPrune;
-            if validate_path(&database_path).is_err() {
-                return local_error(identity, "path_invalid", "an input path is invalid");
-            }
-            let Ok(target) = target_sequence.parse::<u64>() else {
-                return local_error(
-                    identity,
-                    "input_invalid",
-                    "target_sequence must be an integer",
-                );
+        } => retention_prune(
+            &database_path,
+            &target_sequence,
+            |path| riffdb_storage_redb::RedbOfflineRetention::bind(path),
+        ),
+    }
+}
+
+/// `riffdb retention prune` over the offline store `bind` opens: the
+/// command binds `RedbOfflineRetention::bind`, and test fixtures bind one
+/// under a storage failpoint controller (`crate::test_fixtures`).
+pub(crate) fn retention_prune(
+    database_path: &std::ffi::OsStr,
+    target_sequence: &str,
+    bind: impl FnOnce(&std::path::Path) -> riffdb_storage_redb::RedbOfflineRetention,
+) -> Terminal {
+    let identity = CommandIdentity::RetentionPrune;
+    if validate_path(database_path).is_err() {
+        return local_error(identity, "path_invalid", "an input path is invalid");
+    }
+    let Ok(target) = target_sequence.parse::<u64>() else {
+        return local_error(
+            identity,
+            "input_invalid",
+            "target_sequence must be an integer",
+        );
+    };
+    let maintenance = bind(std::path::Path::new(database_path));
+    // Read before pruning so a failure can say whether any sub-range
+    // already committed.
+    let watermark_before = maintenance
+        .status()
+        .ok()
+        .map(|status| status.watermark_sequence);
+    match maintenance.prune_to(target) {
+        Ok(status) => {
+            let result = RetentionStatusView {
+                watermark_sequence: status.watermark_sequence.to_string(),
+                history_incarnation: status.history_incarnation.to_string(),
+                max_permissible_watermark: status
+                    .max_permissible_watermark
+                    .map(|v| v.to_string()),
+                fence_binding: status.fence_binding.as_str(),
+                hold_count: status.holds.holds().len().to_string(),
+                tombstone_count: status.tombstone_count.to_string(),
             };
-            let maintenance = riffdb_storage_redb::RedbOfflineRetention::bind(
-                std::path::Path::new(&database_path),
-            );
-            // Read before pruning so a failure can say whether any sub-range
-            // already committed.
-            let watermark_before = maintenance
-                .status()
-                .ok()
-                .map(|status| status.watermark_sequence);
-            match maintenance.prune_to(target) {
-                Ok(status) => {
-                    let result = RetentionStatusView {
-                        watermark_sequence: status.watermark_sequence.to_string(),
-                        history_incarnation: status.history_incarnation.to_string(),
-                        max_permissible_watermark: status
-                            .max_permissible_watermark
-                            .map(|v| v.to_string()),
-                        fence_binding: status.fence_binding.as_str(),
-                        hold_count: status.holds.holds().len().to_string(),
-                        tombstone_count: status.tombstone_count.to_string(),
-                    };
-                    success(identity, "ok", &result)
-                }
-                Err(prune_error) => {
-                    let status_after = maintenance.status();
-                    // Fencing refuses with an invariant violation before any
-                    // deletion. Report it as a fencing refusal only when the
-                    // re-read proves the target exceeds the maximum
-                    // permissible watermark (or no maximum exists); any other
-                    // failure, such as a corrupt tombstone chain or a write
-                    // that failed after earlier sub-ranges committed, reports
-                    // its typed cause and how far the watermark moved.
-                    if let Ok(status) = &status_after
-                        && prune_error.kind().as_str() == "invariant_violation"
-                        && status
-                            .max_permissible_watermark
-                            .is_none_or(|maximum| target > maximum)
-                    {
-                        let refusal = RetentionPruneRefusalView {
-                            error_type: "local",
-                            code: "retention_prune_refused",
-                            message: "offline retention prune refused by fencing",
-                            requested_target: target.to_string(),
-                            max_permissible_watermark: status
-                                .max_permissible_watermark
-                                .map(|v| v.to_string()),
-                            fence_binding: status.fence_binding.as_str(),
-                            watermark_sequence: status.watermark_sequence.to_string(),
-                        };
-                        crate::output::local_error_with(
-                            identity,
-                            &refusal,
-                            "retention_prune_refused",
-                            "offline retention prune refused by fencing",
-                            2,
-                        )
-                    } else {
-                        let watermark_after = status_after
-                            .ok()
-                            .map(|status| status.watermark_sequence);
-                        let progress = RetentionPruneProgressView {
-                            requested_target: target.to_string(),
-                            watermark_before: watermark_before.map(|v| v.to_string()),
-                            watermark_after: watermark_after.map(|v| v.to_string()),
-                            history_pruned: watermark_before
-                                .zip(watermark_after)
-                                .map(|(before, after)| after > before),
-                        };
-                        offline_storage_failure!(
-                            identity,
-                            &prune_error,
-                            "retention_prune_failed",
-                            "offline retention prune failed",
-                            Some(progress),
-                        )
-                    }
-                }
+            success(identity, "ok", &result)
+        }
+        Err(prune_error) => {
+            let status_after = maintenance.status();
+            // Fencing refuses with an invariant violation before any
+            // deletion. Report it as a fencing refusal only when the
+            // re-read proves the target exceeds the maximum
+            // permissible watermark (or no maximum exists); any other
+            // failure, such as a corrupt tombstone chain or a write
+            // that failed after earlier sub-ranges committed, reports
+            // its typed cause and how far the watermark moved.
+            if let Ok(status) = &status_after
+                && prune_error.kind().as_str() == "invariant_violation"
+                && status
+                    .max_permissible_watermark
+                    .is_none_or(|maximum| target > maximum)
+            {
+                let refusal = RetentionPruneRefusalView {
+                    error_type: "local",
+                    code: "retention_prune_refused",
+                    message: "offline retention prune refused by fencing",
+                    requested_target: target.to_string(),
+                    max_permissible_watermark: status
+                        .max_permissible_watermark
+                        .map(|v| v.to_string()),
+                    fence_binding: status.fence_binding.as_str(),
+                    watermark_sequence: status.watermark_sequence.to_string(),
+                };
+                crate::output::local_error_with(
+                    identity,
+                    &refusal,
+                    "retention_prune_refused",
+                    "offline retention prune refused by fencing",
+                    2,
+                )
+            } else {
+                let watermark_after = status_after
+                    .ok()
+                    .map(|status| status.watermark_sequence);
+                let progress = RetentionPruneProgressView {
+                    requested_target: target.to_string(),
+                    watermark_before: watermark_before.map(|v| v.to_string()),
+                    watermark_after: watermark_after.map(|v| v.to_string()),
+                    history_pruned: watermark_before
+                        .zip(watermark_after)
+                        .map(|(before, after)| after > before),
+                };
+                offline_storage_failure!(
+                    identity,
+                    &prune_error,
+                    "retention_prune_failed",
+                    "offline retention prune failed",
+                    Some(progress),
+                )
             }
         }
     }
