@@ -16,6 +16,8 @@
 - **Archive-restore amendment accepted:** 2026-09-15, maintainer in session,
   "Approve exact text", explicitly approving
   `docs/architecture/WP-749-ARCHIVE-RESTORE-RECEIPT-REVIEW.md`
+- **Backup-name amendment accepted:** 2026-12-05, maintainer in session,
+  exact text accepted as it stands at 4563eeb79
 - **Requires:** ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0009,
   ADR-0018, ADR-0019, ADR-0021, ADR-0025, ADR-0026, ADR-0027,
   ADR-0028, ADR-0032, ADR-0034, ADR-0037, ADR-0040, ADR-0041, and
@@ -419,6 +421,42 @@ endurance integration. The alpha endurance harness MUST use this public
 operation to enforce its retained-backup bound. Direct `remove`, `rmtree`,
 receipt deletion, or startup tolerance for an absent published backup is a
 release-gate failure.
+
+### Accepted amendment: backup name refusals and failed retirement
+
+A retirement that fails closed before it moves the backup consumes its name
+today: `backup restore` and a second `backup retire` of that name are refused
+although the immutable backup is still published and intact. Each name refusal
+(name in use, no such backup, retired) also reaches the caller as one bare
+`validation_failed` (`invalid_value`), so an operator cannot tell them apart.
+
+1. **What consumes a name.** A retirement consumes its name only once it has
+   moved the backup. A failed-closed retire receipt whose named backup is still
+   published with the receipt's exact manifest identity, and whose reserved
+   retired stage does not exist, has not moved it (startup's F-139 state "backup
+   still in named location"). That name stays restorable, and `backup retire`
+   of it is admitted again with a new operation ID. Any other retire receipt,
+   terminal or not, consumes the name exactly as above. `backup create` of the
+   name stays refused: the name is in use.
+2. **Receipt inventory.** Several retire receipts may then bind one create, but
+   at most one of them is not such an unmoved failure. Startup reconciliation
+   accepts that inventory and fails closed on any other duplicate, as today.
+   Receipt V2 bytes and the four reconciliation states are unchanged.
+3. **Cause of a name refusal.** A create, restore or retire refused for its
+   name, before any receipt, stays the non-retryable `Validation` kind with one
+   issue at path `[field 3]` (the request's `backup_name`). Its code names the
+   cause: `ValidationCode` gains `ALREADY_EXISTS = 9` (create of a used name),
+   `NOT_FOUND = 10` (restore or retire of a name with no published backup) and
+   `RETIRED = 11` (restore or retire of a consumed name). The issue carries no
+   name or other value. The CLI prints `validation_failed: <code>`; every SDK
+   decodes the three values.
+4. **Proof.** Process tests: a retirement failed closed before its rename leaves
+   the name restorable and retirable, and a restart reconciles it; a moved one
+   leaves it `RETIRED`. Each refusal carries its code, path and no receipt.
+
+Options considered: treating every failed retirement as consuming (the current
+behaviour) strands an intact backup; a separate public error kind per cause
+reaches every SDK for three refusals of one request field.
 
 ## Consequences
 
