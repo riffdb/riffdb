@@ -19,10 +19,11 @@
 # runner. As a nextest setup script this runs once, before the tests and
 # outside their limits.
 #
-# A binary this run already built in the shared profile directory is used
-# as it is. A missing one is built into a target directory of its own, never
-# the shared one: a build there would replace a binary other packages' tests
-# spawn with one lacking their features. The fixture daemon needs
+# Every binary is built here, from the current source, into a target
+# directory of its own: never taken from the shared profile directory, where
+# a binary may predate this run's source, and never built into it, where it
+# would replace a binary other packages' tests spawn with one lacking their
+# features. An unchanged binary is a cargo no-op. The fixture daemon needs
 # `test-fixtures` on riffdb-server, so it gets a further directory, keeping
 # that feature out of the plain `riffdbd` built beside it.
 #
@@ -38,15 +39,12 @@ case "$target" in
   /*) ;;
   *) target="$root/$target" ;;
 esac
-shared="$target/debug"
 cargo="${CARGO:-cargo}"
 
 lines=()
 
 # Usage: provide <target subdirectory> <features> <package:binary:variable>...
-# Records each binary already in the shared profile directory (when no extra
-# features are needed), builds the rest into the target subdirectory, and
-# records their paths.
+# Builds every named binary into the target subdirectory and records its path.
 provide() {
   local isolated="$1"
   shift
@@ -57,16 +55,9 @@ provide() {
   local entry package name variable
   for entry in "$@"; do
     IFS=: read -r package name variable <<<"$entry"
-    if [[ -z "$features" && -x "$shared/$name" ]]; then
-      lines+=("$variable=$shared/$name")
-    else
-      build+=(-p "$package" --bin "$name")
-      pending+=("$name:$variable")
-    fi
+    build+=(-p "$package" --bin "$name")
+    pending+=("$name:$variable")
   done
-  if [[ ${#build[@]} -eq 0 ]]; then
-    return
-  fi
   local feature_args=()
   if [[ -n "$features" ]]; then
     feature_args=(--features "$features")
@@ -106,15 +97,9 @@ fi
 if [[ ${#plain[@]} -gt 0 ]]; then
   provide nextest-siblings "" "${plain[@]}"
 fi
-# The fixture daemon's name is its own, so one this run built (riffdb-server
-# with test-fixtures) is used from the shared directory.
 if [[ "$fixture" == true ]]; then
-  if [[ -x "$shared/riffdbd-online-cutover-fixture" ]]; then
-    lines+=("RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN=$shared/riffdbd-online-cutover-fixture")
-  else
-    provide nextest-siblings-fixtures test-fixtures \
-      riffdb-server:riffdbd-online-cutover-fixture:RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN
-  fi
+  provide nextest-siblings-fixtures test-fixtures \
+    riffdb-server:riffdbd-online-cutover-fixture:RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN
 fi
 
 if [[ -n "${NEXTEST_ENV:-}" ]]; then
