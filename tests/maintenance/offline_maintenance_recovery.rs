@@ -849,9 +849,10 @@ async fn recovery_restore_authorizes_before_staging_and_hides_missing_backup_nam
     Ok(())
 }
 
-// A restore that names a backup the root does not hold (an operator typo) is
-// a refusal of that one request. It must leave the live database able to take
-// later backups and to restart.
+// A restore that names a backup the root does not hold (an operator typo), or
+// a retired name, is refused before any receipt as the non-retryable
+// validation failure. It must leave the live database able to take later
+// backups and to restart.
 // req: REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_working() -> TestResult<()>
@@ -863,22 +864,45 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
         authenticated,
     } = ready_fixture(&temporary).await?;
 
-    let missing_restore = RestoreOfflineBackup::new(
-        generate_offline_maintenance_operation_id()?,
+    // A typo is refused before any receipt as the non-retryable validation
+    // failure; no operation exists for it afterwards.
+    refuse_restore_without_receipt(
+        &mut client,
+        &authenticated,
         BackupNameV1::new("no-such-backup")?,
-        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
-    );
-    // Either a start refusal or a failed terminal receipt is an acceptable
-    // answer to the typo; what follows must keep working.
-    if bounded_rpc(
-        "RestoreOfflineBackup of a missing name",
-        client.restore_offline_backup_with_retry(&missing_restore, one_attempt(), &authenticated),
     )
-    .await
-    .is_ok()
-    {
-        poll_until_terminal(&mut client, missing_restore.operation_id(), &authenticated).await?;
+    .await?;
+
+    // A retired name is refused the same way.
+    let retired = BackupNameV1::new("retired-before-restore")?;
+    let create = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        retired.clone(),
+    );
+    let _ = bounded_rpc(
+        "CreateOfflineBackup to retire before a restore",
+        client.create_offline_backup_with_retry(&create, one_attempt(), &authenticated),
+    )
+    .await?;
+    poll_terminal_operation(&mut client, create.operation_id(), &authenticated).await?;
+    let retire = RetireOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        retired.clone(),
+    );
+    let _ = bounded_rpc(
+        "RetireOfflineBackup before a restore",
+        client.retire_offline_backup_with_retry(&retire, one_attempt(), &authenticated),
+    )
+    .await?;
+    // Retirement is offline: the listener closes and reopens around it.
+    drop(client);
+    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
+    let mut client = connect_eventually(address).await?;
+    let operation = poll_until_terminal(&mut client, retire.operation_id(), &authenticated).await?;
+    if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+        return Err(test_failure("the backup was not retired"));
     }
+    refuse_restore_without_receipt(&mut client, &authenticated, retired).await?;
 
     let after = CreateOfflineBackup::new(
         generate_offline_maintenance_operation_id()?,
@@ -901,6 +925,53 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
     )?;
     restarted.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
     restarted.shutdown_cleanly()?;
+    Ok(())
+}
+
+/// Starts a restore of `backup_name` and asserts the non-retryable validation
+/// refusal, with no operation receipt written for its operation ID.
+async fn refuse_restore_without_receipt(
+    client: &mut RiffDbClient,
+    authenticated: &CallMetadata,
+    backup_name: BackupNameV1,
+) -> TestResult<()> {
+    let restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        backup_name,
+        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+    );
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.restore_offline_backup_with_retry(&restore, one_attempt(), authenticated),
+    )
+    .await
+    .map_err(|_| test_failure("RestoreOfflineBackup of an unusable name timed out"))?;
+    match answer {
+        Err(ClientError::Public(error))
+            if error.kind() == riffdb_errors::PublicErrorKind::Validation => {}
+        other => {
+            return Err(test_failure(format!(
+                "restoring an unusable name was not a validation refusal: {other:?}"
+            )));
+        }
+    }
+    let response = bounded_rpc(
+        "GetOfflineMaintenanceOperation of a refused restore",
+        client.get_offline_maintenance_operation(
+            v1::GetOfflineMaintenanceOperationRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: restore.operation_id().into_bytes().to_vec(),
+            },
+            authenticated,
+        ),
+    )
+    .await?;
+    if !matches!(
+        response.result,
+        Some(v1::get_offline_maintenance_operation_response::Result::NotFound(_))
+    ) {
+        return Err(test_failure("a refused restore wrote an operation receipt"));
+    }
     Ok(())
 }
 
