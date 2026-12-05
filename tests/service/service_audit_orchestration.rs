@@ -7,7 +7,7 @@ mod follower_lifecycle;
 mod support;
 
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use riffdb_errors::PublicErrorKind;
 use riffdb_service::{
