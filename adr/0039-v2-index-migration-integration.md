@@ -696,3 +696,73 @@ migration and explicit-scope completion remain incomplete. The accepted
 decision authorizes only the exact interfaces and package reconciliation stated
 here; it waives no dependency, acceptance command, or later human-review
 trigger.
+
+## Amendment 1 — a write set over the cap on its own is a resource limit (Proposed 2026-12-05)
+
+- **Status:** Proposed. Implementation waits for acceptance of this exact text.
+- **Amends:** the capacity-result mapping in Decision and SPEC Section 9.6.
+- **Package:** WP-1022 implements it after acceptance.
+
+### Context
+
+The commit candidate maps every `ExceedsAcceptedAggregateCap` to the public,
+retryable `StorageUnavailable`. That answer is right for backpressure, where a
+later attempt can fit. ADR-0424 Amendment 2 found a case where no retry can
+fit: a `bulk` cascade delete whose visible children's prior images, charged
+twice in the conservative envelope bound, pass the 16 MiB cap. The command's
+evaluation does not change while its read set does not, so it fails the same
+way on every attempt, even on an idle system. A caller following the retry
+guidance retries forever.
+
+### Decision
+
+1. "Alone exceeds" is decided from the command's own write set only. It is the
+   result of `command_write_set_upper_bound_with_vector_evidence_v1` over the
+   one command's frozen sequence-free write plan: its intent, its index entry
+   mutations, its epoch advances and its vector evidence. That value is the
+   command's own reserved bytes compared with the accepted cap, and it is
+   deterministic. It reads no other command's reservation, no group or batch
+   occupancy, and no storage capacity state. The per-command sizing in
+   `riffdb-commit` is today the only production producer of
+   `ExceedsAcceptedAggregateCap`.
+2. When that per-command result is `ExceedsAcceptedAggregateCap`, the command
+   executor answers the existing public, non-retryable `ResourceLimit`. The
+   guarantees stay those this ADR already gives the branch:
+   - no sequence is assigned and nothing is written;
+   - the pending admission row stays byte-identical;
+   - the coordinator is neither stopped nor fenced;
+   - readiness stays true;
+   - the response exposes no size or record content.
+   The terminal answer is not stored: a retry under the same idempotency key
+   evaluates again and gets the same answer while its read set is unchanged.
+3. Every other capacity result keeps today's retryable answer:
+   - group or batch capacity (`BatchFull`), where other commands contribute;
+   - storage capacity refusals (`StorageCapacity`);
+   - any `ExceedsAcceptedAggregateCap` a future producer computes over more
+     than one command.
+   A new producer of `ExceedsAcceptedAggregateCap` maps through this decision
+   only if it sizes the one command's own write set.
+4. Nothing else changes. These stay fatal integrity failures, never mapped
+   through either answer: per-record limit failures, checked-sum overflow,
+   encoding and compatibility errors, under-reservation and retained-plan
+   substitution. Code still matches the closed result exhaustively and never
+   classifies an error string or a generic `LimitExceeded`.
+
+### Interface safety
+
+No request field, option or tool argument selects the answer. It follows from
+the command's own write set alone, so a caller cannot turn a deterministic
+refusal into a retry loop, nor backpressure into a permanent refusal.
+
+### Proof
+
+- Public boundary: `a_write_set_over_the_cap_on_its_own_answers_resource_limit`
+  in `crates/riffdb-commit/tests/command_observation_recheck.rs`. It runs
+  through the production coordinator under group durability. A `bulk` cascade
+  delete of a visible parent whose children's write set alone passes the cap
+  answers `ResourceLimit`, twice under one idempotency key on an otherwise
+  idle store, with no commit, outcome or sequence written. It is RED first
+  with today's `StorageUnavailable`.
+- Unit: `accepted_aggregate_capacity_refusal_is_redacted_and_keeps_readiness_live`
+  in `riffdb-commit` keeps proving the retryable mapping for `BatchFull` and
+  that neither answer stops or fences the coordinator.
