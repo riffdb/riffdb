@@ -61,7 +61,7 @@ obligations:
     says: Amendment 5 item 5.
 review_triggers:
   - A locator answer, including absence, comes from anything other than the reader's own composite view, or a cache entry answers absence.
-  - A command's locator rows can become durable in a different redb transaction or journal frame from the command, other than a direct commit's fold (Amendment 5), or a frame carries a derived locator put.
+  - A command's locator rows can become durable in a different redb transaction or journal frame from the command, other than a direct commit's fold (Amendment 5) or a Standard checkpoint's locator fold (Amendment 7), or a frame carries a derived locator put.
   - Startup builds, loads or folds a locator directory before readiness, or a locator-dependent operation waits on construction.
   - Any refusal on the locator path reaches a caller as StorageUnavailable or without its log reason.
   - Standard writes at 32 or 1 clients regress outside the C3D host's spread, or locator memory grows with retained history.
@@ -353,6 +353,49 @@ item 1 is restated for the direct commit:
    of decision 3, counted toward the unchanged 256 MiB ceiling. A Standard store keeps
    decision 3's overlay. No durable shape, frame or interface changes beyond Amendment 5's
    watermark key.
+
+### Amendment 7: a Standard checkpoint defers its locator rows to the fold (proposed)
+
+The fifth C3D gate ran on a quiet host, with a precheck confirming it, so main's spread was 0.4
+to 2.4%. Standard throughput at 32 clients was 5.0% below main against a 1.2% spread. Writer
+busy per document was up only 1.8%. Checkpoint materialization took 19,954 to 20,168 ms per
+300,000 documents against main's 11,119 to 11,526. With equal bytes reaching the disk, the
+device spent 64 s writing against main's 49 s. The checkpoint's scattered page writes contend
+with the journal's `fdatasync` on the one device. Each checkpoint batch inserts about 150,000
+rows of the random-keyed kinds (idempotency, audit by request, event route) into a table that
+grows with history, so nearly every row dirties its own leaf. Sorting a batch's rows before
+inserting is already done. Locally, from redb's own `pwrite` calls, at 50,000 documents and 32
+clients, the redb file received:
+
+| Variant | MB written | Write extents |
+|---|---:|---:|
+| rows inserted in frame order | 294 | 28,975 |
+| rows sorted, inserted once per batch | 231 | 14,210 |
+| sorted, inserted once per four batches | 165 | 8,922 |
+| no locator rows written (floor) | 158 | 7,589 |
+| main | 142, plus a 55 MB sidecar | 5,489 |
+
+Fewer, larger batches touch each leaf once for many rows.
+
+1. **Checkpoint.** A Standard checkpoint writes its frames' `COMMITS` stubs and pending-outbox
+   rows as decision 2 and Amendment 3 state, and none of their `COMMAND_LOCATORS` rows. Those
+   rows move from the composite overlay into Amendment 6's deferred-rows map. The map's new
+   contents are published atomically with the checkpoint's root. This replaces decision 2's
+   same-transaction rule for a Standard segment's locator rows.
+2. **Fold.** Amendment 5 item 2's fold writes them, sorted by key, and advances the same
+   watermark. A Standard fold starts once the map holds 524,288 rows, about four checkpoint
+   batches. The map counts toward the unchanged 256 MiB ceiling, and the writer waits at that
+   ceiling as Amendment 5 item 2 states.
+3. **Reads, recovery, retention.** Amendment 6 item 2 applies to a Standard store's
+   `COMMAND_LOCATORS` reads. Amendment 5 items 3 and 4 apply unchanged. Opening a store derives
+   the rows of at most the fold's start bound from canonical bytes, which bounds readiness
+   independently of history.
+4. **Proof.** OBL-0420-13 (owner WP-1015, proof
+   `a_standard_reopen_derives_the_rows_past_the_fold_watermark`): a real Standard daemon is
+   killed after checkpoints and before their fold. It reopens with a watermark below them, and
+   every acknowledged command's retry and provenance read resolves. After the next fold, the
+   table holds one provenance row per command. The second review trigger now also excepts
+   this fold, and OBL-0420-13 enters the front matter with its proof. No durable shape, frame or interface changes beyond Amendment 5's watermark key.
 
 ## Options considered
 
