@@ -847,7 +847,8 @@ fn lower_min_i64_literal(
     let Literal::UInt(lexeme) = &literal.value else {
         return None;
     };
-    (lexeme == "9223372036854775808").then_some(CanonicalValue::I64(i64::MIN))
+    (lexeme == riffdb_contract_syntax::ast::I64_MIN_MAGNITUDE_LEXEME)
+        .then_some(CanonicalValue::I64(i64::MIN))
 }
 
 fn infer_literal_pair(

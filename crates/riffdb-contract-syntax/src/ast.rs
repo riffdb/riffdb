@@ -1300,6 +1300,13 @@ pub enum Expression {
     },
 }
 
+/// The unsigned lexeme of `i64::MIN`'s magnitude.
+///
+/// It is not an `i64` on its own; a negation applied directly to it,
+/// `-9223372036854775808`, is folded by lowering into the one `i64` constant
+/// `i64::MIN`.
+pub const I64_MIN_MAGNITUDE_LEXEME: &str = "9223372036854775808";
+
 /// A source literal whose numeric and string forms remain unresolved lexemes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Literal {

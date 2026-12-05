@@ -438,7 +438,7 @@ overhead, while runtime constructs and charges only the selected graph.
 | Tokens | 131,072 |
 | AST nodes | 131,072 |
 | Nesting | 32 |
-| Expression depth, including row-policy and migration expressions (a leaf is one level, each operator one more, parentheses none) | 32 |
+| Expression depth, including row-policy and migration expressions (a leaf, including the folded `i64` literal `-9223372036854775808`, is one level, each operator one more, parentheses none) | 32 |
 | Items in one declaration | 4,096 |
 | Items in one local list | 1,024 |
 | Diagnostics | 32 |

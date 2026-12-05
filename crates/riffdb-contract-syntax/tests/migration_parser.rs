@@ -68,3 +68,30 @@ fn migration_source_obeys_the_one_mibibyte_bound() {
 
     assert_eq!(error.as_slice()[0].code().as_str(), "RDB-S001");
 }
+
+/// Migration expressions follow the contract depth rule, including the
+/// folded `i64::MIN` literal, which is one level like its IR constant.
+// req: CMP-010
+#[test]
+fn migration_expression_depth_follows_the_contract_rule() {
+    let migration = |first: &str, terms: usize| {
+        let mut predicate = String::from(first);
+        for _ in 1..terms {
+            predicate.push_str(" && old.value >= 0");
+        }
+        format!(
+            "migration M from 1 to 2 {{\n  transform Row {{\n    require {predicate}\n  }}\n}}\n"
+        )
+    };
+    for first in ["old.value >= 0", "old.value >= -9223372036854775808"] {
+        assert!(parse_migration(&migration(first, 31)).is_ok(), "{first}");
+        let diagnostics = parse_migration(&migration(first, 32)).expect_err("33 levels");
+        assert_eq!(
+            diagnostics.as_slice()[0].code().as_str(),
+            "RDB-S006",
+            "{first}"
+        );
+    }
+    let unfolded = migration("old.value >= -(9223372036854775808)", 31);
+    assert!(parse_migration(&unfolded).is_err());
+}

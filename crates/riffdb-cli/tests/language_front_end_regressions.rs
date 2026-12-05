@@ -218,6 +218,46 @@ fn expression_inside_the_parser_nesting_limit_compiles() {
     }
 }
 
+/// Lowering folds `-9223372036854775808` (negation applied directly to the
+/// magnitude of `i64::MIN`) into one i64 constant, one IR level. The parser
+/// counted it as a negation over a literal, two levels, so an invariant IR
+/// accepts at exactly 32 levels was refused at the parser with `RDB-S006`.
+/// The parser accepts exactly what IR accepts: the folded literal is a leaf,
+/// and one more level is still refused.
+// req: CMP-010
+#[test]
+fn folded_i64_minimum_counts_one_level_like_its_ir_constant() {
+    let invariant = |terms: usize| {
+        let mut predicate = String::from("amount >= -9223372036854775808");
+        for _ in 1..terms {
+            predicate.push_str(" && amount >= 0");
+        }
+        format!(
+            "contract P version 1 {{\n  entity E {{\n    key (organization_id: uuid, id: uuid)\n    field amount: i64\n    invariant bounded: {predicate}\n  }}\n  aggregate Es {{ root E partition_by organization_id conflict_key (organization_id, id) }}\n}}\n"
+        )
+    };
+    compile_contract_source(&invariant(31))
+        .unwrap_or_else(|error| panic!("32 IR levels compile: {error:?}"));
+    match compile_contract_source(&invariant(32)) {
+        Err(riffdb_contract_compiler::CompilationError::Syntax(diagnostics)) => {
+            let codes: Vec<_> = diagnostics
+                .as_slice()
+                .iter()
+                .map(|diagnostic| diagnostic.code().as_str())
+                .collect();
+            assert_eq!(codes, vec!["RDB-S006"]);
+        }
+        other => panic!("33 levels are refused at the parser: {other:?}"),
+    }
+    // A negation over a parenthesized magnitude is not folded, so it stays
+    // two levels in IR and in the parser.
+    let parenthesized = invariant(31).replace("-9223372036854775808", "-(9223372036854775808)");
+    assert!(matches!(
+        compile_contract_source(&parenthesized),
+        Err(riffdb_contract_compiler::CompilationError::Syntax(_))
+    ));
+}
+
 const DIRECTORY_CONTRACT: &str = r#"
 contract Directory version 1 {
   entity User {

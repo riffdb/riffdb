@@ -635,6 +635,7 @@ impl<'a> ExpressionParser<'a> {
                 };
                 let (operand, operand_depth) = self.prefix()?;
                 let span = token.span.cover(operand.span);
+                let depth = crate::parser::unary_depth(operator, &operand, operand_depth);
                 bounded(
                     Spanned::new(
                         Expression::Unary {
@@ -643,7 +644,7 @@ impl<'a> ExpressionParser<'a> {
                         },
                         span,
                     ),
-                    operand_depth.saturating_add(1),
+                    depth,
                 )
             }
             Token::LeftParen => {

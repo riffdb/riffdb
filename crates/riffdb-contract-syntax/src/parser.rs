@@ -443,11 +443,35 @@ pub(crate) fn parenthesized_expression(
     )
 }
 
+/// Depth of a unary expression under the contract rule.
+///
+/// A negation applied directly to the literal `9223372036854775808` is the
+/// `i64::MIN` literal, which lowering folds into one constant, so it is one
+/// level like any leaf. Every other unary operator adds one level.
+pub(crate) fn unary_depth(
+    operator: UnaryOperator,
+    operand: &Spanned<Expression>,
+    operand_depth: usize,
+) -> usize {
+    let folded_i64_minimum = matches!(operator, UnaryOperator::Negate)
+        && matches!(
+            &operand.value,
+            Expression::Literal(literal)
+                if matches!(&literal.value, Literal::UInt(lexeme) if lexeme == I64_MIN_MAGNITUDE_LEXEME)
+        );
+    if folded_i64_minimum {
+        1
+    } else {
+        operand_depth.saturating_add(1)
+    }
+}
+
 pub(crate) fn unary_expression(
     operator: Spanned<UnaryOperator>,
     operand: ParsedExpression,
     outer_span: Span,
 ) -> Result<ParsedExpression, SyntaxDiagnostic> {
+    let depth = unary_depth(operator.value, &operand.syntax, operand.depth);
     bounded_expression(
         Spanned::new(
             Expression::Unary {
@@ -456,7 +480,7 @@ pub(crate) fn unary_expression(
             },
             outer_span,
         ),
-        operand.depth.saturating_add(1),
+        depth,
         operand.nodes.saturating_add(2),
     )
 }
