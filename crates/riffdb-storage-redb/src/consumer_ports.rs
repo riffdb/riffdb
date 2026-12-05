@@ -78,7 +78,9 @@ impl RedbEventConsumerPorts {
             .coordinate_event_consumer_acknowledgement_batch(request)
     }
 
-    /// Replays through the existing transaction-current protected reader.
+    /// Replays protected events at one composite view, with partition routes
+    /// from the operational route reader (see the operational port's
+    /// `replay_protected_events`).
     pub fn replay_protected_events(
         &mut self,
         request: ProtectedEventReplayV1,

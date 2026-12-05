@@ -252,9 +252,15 @@ impl RedbOperationalPorts {
     /// Filters one symbolic replay before visible limiting and cursor release.
     ///
     /// The read-only operation evaluates at one published composite view, so
-    /// capability revision, current entity rows, relationship indexes, event
-    /// routes, commits, and provenance are one consistent state. It writes
-    /// nothing (`ADR-0418` decision 1).
+    /// capability revision, current entity rows, relationship indexes,
+    /// events, commits, and provenance are one consistent state. Partition
+    /// routes are the exception: a command capsule writes no physical route
+    /// row, so they come from the operational route reader, which merges
+    /// capsule-derived and physical routes. That reader's candidate fence was
+    /// observed before the view opened, and the view only advances, so every
+    /// route at or below the fence names an event the view holds; a route the
+    /// view cannot resolve is corrupt. It writes nothing (`ADR-0418`
+    /// decision 1).
     pub fn replay_protected_events(
         &mut self,
         request: ProtectedEventReplayV1,
