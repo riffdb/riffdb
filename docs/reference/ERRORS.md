@@ -68,7 +68,9 @@ One cause has its own answer: a bootstrapped database with no active contract
 refuses every offline-maintenance RPC (create, restore, archive restore,
 retire, scrub and operation status) with the non-retryable `ContractMismatch`
 (`FAILED_PRECONDITION`) whose `ContractMismatchDetails` carries no
-`active_contract_version` (`ADR-0062` Amendments 1 and 2). A present version is
+`active_contract_version` (`ADR-0062` Amendments 1 and 2). This answer
+precedes authentication: a request with an unknown credential, or with no
+credential, receives it instead of `UNAUTHENTICATED`. A present version is
 always nonzero and names the contract the caller must refresh to; an absent
 one means there is none, and the caller deploys one. The gRPC status message
 stays the kind's fixed text; every client renders the absent version as

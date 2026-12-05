@@ -863,6 +863,7 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
         mut process,
         mut client,
         authenticated,
+        ..
     } = ready_fixture(&temporary).await?;
 
     // A typo is refused before any receipt as the non-retryable validation
@@ -974,6 +975,7 @@ async fn a_retirement_failed_before_its_move_leaves_the_backup_restorable_and_re
         mut process,
         mut client,
         authenticated,
+        ..
     } = ready_fixture(&temporary).await?;
     let name = BackupNameV1::new("retire-failed-unmoved")?;
     let create =
@@ -1323,6 +1325,7 @@ async fn create_backup_of_a_published_name_is_not_a_retryable_storage_failure() 
         mut process,
         mut client,
         authenticated,
+        ..
     } = ready_fixture(&temporary).await?;
 
     let backup_name = BackupNameV1::new("published-once")?;
@@ -1389,6 +1392,7 @@ async fn retire_of_a_missing_or_retired_name_is_a_typed_refusal_that_keeps_servi
         mut process,
         mut client,
         authenticated,
+        ..
     } = ready_fixture(&temporary).await?;
 
     let published = BackupNameV1::new("retire-once")?;
@@ -1481,6 +1485,7 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
         mut process,
         mut client,
         authenticated,
+        address,
     } = ready_fixture_with(&temporary, false).await?;
 
     let name = BackupNameV1::new("before-first-contract")?;
@@ -1596,6 +1601,19 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
         "CreateOfflineBackup with an unknown credential",
         answer.map(|answer| answer.map(drop)),
     )?;
+    // A request with no credential at all gets the same answer.
+    let answer = timeout(
+        RPC_TIMEOUT,
+        create_offline_backup_without_credential(
+            address,
+            create_backup_request(fresh_request_id_bytes()?, create_id, &name),
+        ),
+    )
+    .await;
+    expect_no_active_contract(
+        "CreateOfflineBackup with no credential",
+        answer.map(|answer| answer.map(drop)),
+    )?;
 
     // Deploy the first contract: nothing was written for any refusal, and
     // the same create now succeeds.
@@ -1657,6 +1675,35 @@ async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_re
     Ok(())
 }
 
+/// Sends `CreateOfflineBackup` over a raw gRPC channel with no
+/// `authorization` metadata, which the typed client cannot express.
+async fn create_offline_backup_without_credential(
+    address: SocketAddr,
+    request: v1::CreateOfflineBackupRequest,
+) -> Result<v1::CreateOfflineBackupResponse, ClientError> {
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .map_err(|_| ClientError::ConnectionFailure)?
+        .connect_timeout(RPC_TIMEOUT)
+        .timeout(RPC_TIMEOUT)
+        .connect()
+        .await
+        .map_err(|_| ClientError::ConnectionFailure)?;
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready()
+        .await
+        .map_err(|_| ClientError::ConnectionFailure)?;
+    grpc.unary(
+        tonic::Request::new(request),
+        tonic::codegen::http::uri::PathAndQuery::from_static(
+            "/riffdb.v1.AdminService/CreateOfflineBackup",
+        ),
+        tonic_prost::ProstCodec::default(),
+    )
+    .await
+    .map(tonic::Response::into_inner)
+    .map_err(ClientError::from_status)
+}
+
 /// Asserts the ADR-0062 Amendment 1 refusal: `ContractMismatch` with no
 /// active contract version (Amendment 2).
 fn expect_no_active_contract(
@@ -1684,6 +1731,8 @@ struct ReadyFixture {
     process: ServerProcess,
     client: RiffDbClient,
     authenticated: CallMetadata,
+    /// The listener the fixture became ready on.
+    address: SocketAddr,
 }
 
 /// A ready primary with the bootstrap operator and the budget contract.
@@ -1738,6 +1787,7 @@ async fn ready_fixture_with(
             process,
             client,
             authenticated,
+            address,
         });
     }
     assert_contract_activated(
@@ -1761,6 +1811,7 @@ async fn ready_fixture_with(
         process,
         client,
         authenticated,
+        address,
     })
 }
 
