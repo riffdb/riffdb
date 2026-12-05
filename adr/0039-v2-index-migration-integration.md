@@ -767,3 +767,146 @@ refusal into a retry loop, nor backpressure into a permanent refusal.
 - Unit: `accepted_aggregate_capacity_refusal_is_redacted_and_keeps_readiness_live`
   in `riffdb-commit` keeps proving the retryable mapping for `BatchFull` and
   that neither answer stops or fences the coordinator.
+
+## Amendment 2 — one command writes at most 4 MiB, and its frame is admitted before its sequence (proposed)
+
+- **Status:** Proposed. Implementation waits for acceptance of this exact text.
+- **Amends:** Amendment 1's cap; the capacity-result mapping in Decision and
+  SPEC Section 9.6; SPEC Section 10's per-command write ceiling; `BLK-017`,
+  `BLK-058` and `DEL-004`'s graph ceiling.
+- **Package:** WP-1022 implements it after acceptance.
+
+### Context
+
+Amendment 1 compares one command's reserved write set with the 16 MiB staged
+cap. A smaller limit applies later, when the epoch is sealed. Each epoch is one
+journal frame, and the seal admits the frame only if recovery can hold it in
+the 64 MiB recovery window (`admit_native_layout`). The largest nested recovery
+window takes 55,741,344 bytes of that 64 MiB, a fixed 512 KiB margin follows,
+and recovery holds a frame's payload twice: as decoded rows and again in the
+fold or canonical copy. Payload means the keys and values of the frame's
+mutations. So a frame is admitted only while
+`payload <= (64 MiB - 55,741,344 - 512 KiB - frame overhead
+- per-mutation charges) / 2`. That is 5,421,078 bytes for one mutation, and it
+falls by about 84 bytes per mutation: 5,077,200 at 4,096 and 4,045,008 at
+16,384.
+
+Nothing checks this before the sequence is assigned. A command whose own write
+set is between about 5.4 MB and 16 MiB fails the seal. So does an epoch whose
+commands together pass the frame limit, such as several 2–3 MB commands in one
+group commit. The seal error is reported as an unknown commit status: every
+command in the epoch answers `OutcomeUnknown` and the coordinator is fenced. A
+visible-only command with six padded events reproduces it at pad 903,000.
+Released versions have the same defect.
+
+### Decision
+
+1. **A per-command write cap of 4 MiB.** One command's write set may be at
+   most 4 MiB (4,194,304 bytes). This cap applies both to its semantic class
+   breakdown and to its conservative encoded upper bound over the frozen
+   sequence-free plan. The two are compared separately, each against 4 MiB.
+   4 MiB is a round number that leaves about 1.2 MB of headroom under the
+   one-mutation frame limit. It stays below the frame limit for up to about
+   14,600 journal mutations. Amendment 1's "alone exceeds" now compares with
+   this cap. A command over it answers `ResourceLimit`, with Amendment 1's
+   guarantees. The 256-command and 16 MiB per-transaction aggregate ceilings
+   stay as they are.
+2. **A proven frame bound in the charge.** `CommandWriteSetChargeV1` adds a
+   per-command upper bound on the journal mutations the command adds to its
+   epoch frame.
+   - The bound is derived from the frozen plan's record counts plus the fixed
+     rows each command stages.
+   - The command's payload bound is its encoded upper bound. A test at each
+     record class's maximum shape proves that the command's actual frame
+     mutation count and payload stay within this bound.
+   - Staging more frame bytes or mutations than were reserved is an
+     under-reservation integrity failure, as for any other class.
+3. **Frame admission before the sequence.** At redb `reserve_capacity`, the
+   engine adds this command's bound to the epoch's buffered frame: its current
+   encoded length and mutation count.
+   - It applies the profile's maximum logical frame bytes and
+     `admit_native_layout`, the same check saga puts use (`fits_saga_put`).
+   - If this command fits an empty frame but not this epoch, the answer is
+     `BatchFull`. The candidate is abandoned before its sequence and retries
+     in a new epoch, as for the staged-byte ceiling.
+   - If it does not fit even an empty frame, the answer is a per-command
+     result that maps to `ResourceLimit` under Amendment 1 item 2. Nothing is
+     written.
+4. **The seal failure stays a defect.** A `LimitExceeded` from the epoch seal
+   still reports an unknown commit status. Items 2 and 3 make it unreachable,
+   and reaching it remains an integrity failure.
+5. **The compact profile.** Its logical frame is 4 MiB, including the frame
+   header, footer and 44 bytes per mutation. There, a command at the cap whose
+   overhead does not fit takes item 3's per-command `ResourceLimit`. The
+   handbook states that the compact cap is 4 MiB less that overhead.
+6. **Compile-time agreement.**
+   - The compiler refuses any command whose declared maximum write graph can
+     pass 4 MiB, with a source-spanned diagnostic. The write graph counts every
+     record the command can write at its declared byte maxima: entity
+     post-images, events and their outbox copies, the outcome, and a cascade's
+     declared deletes.
+   - This applies to every command, not only collections, reusing the
+     collection graph computation.
+   - The input-and-write graph ceiling falls from 16 MiB to 8 MiB:
+     `BLK-058`'s 4 MiB root input plus this 4 MiB write graph.
+   - `BLK-017` and `DEL-004` charge the same ceilings.
+   - The runtime bound also charges index entries, epochs, envelopes and
+     replaced prior images. So a command that passes compilation can still
+     answer `ResourceLimit` at runtime, and the runtime check stays the
+     authority.
+
+### What changes
+
+- **SPEC:**
+  - Section 9.6 (the "accepted 16 MiB aggregate cap" paragraph and its
+    Amendment 1 note);
+  - the Section 10 hard ceilings sentence ("256 commands and 16 MiB aggregate
+    staged write set per write transaction" gains "and 4 MiB per command");
+  - `BLK-017`, `BLK-058` and `DEL-004`.
+- **Handbook:**
+  - `docs/contracts/BOUNDED-COMMANDS.md`: the graph bound in the collection
+    tiers, the cascade predecessor graph, the staged-write cap paragraph, the
+    aggregate-bytes coefficient, the high-cardinality ceiling and the large
+    envelope list;
+  - `docs/reference/ERRORS.md`: `ResourceLimit` for a write set over 4 MiB,
+    and `BatchFull` retried internally;
+  - `docs/getting-started/COMMAND-BATCHES.md`: the frame admission beside the
+    256-command and 16 MiB group ceilings;
+  - the release notes.
+- **Code:**
+  - a new `MAX_COMMAND_WRITE_BYTES` (4 MiB) in `riffdb-storage-api` bounds;
+  - `MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1` becomes 8 MiB;
+  - the ADR-0424 write-margin fixtures recalibrate to the new cap;
+  - test contracts that declare several 1 MB fields in one command shrink to
+    fit.
+- **Unchanged:** the per-record 1 MiB, the frame and suffix ceilings, the
+  recovery window, and the per-transaction aggregate.
+- **Breaking:** a contract that compiled before may now be refused. Before 1.0
+  this needs no migration. `riffdb application check` reports it for
+  downstream repositories.
+
+### Interface safety
+
+No request field, option, profile setting or contract clause raises the cap or
+selects the answer. A command over the cap is refused the same way on every
+attempt. A command that only meets a full epoch is retried by the coordinator
+inside its own deadline. A caller can never make an acknowledged write reach
+the seal failure that fences the coordinator.
+
+### Proof
+
+Each item below is at the commit crate's public boundary, under group
+durability, and is RED first against the current code.
+- `concurrent_large_commands_never_fence_the_coordinator`: several 2–3 MB
+  commands are submitted concurrently so they share one epoch. Each one
+  commits, some of them after `BatchFull` and a retry in a later epoch. No
+  answer is `OutcomeUnknown`, and a following command commits.
+- `a_command_over_four_mib_answers_resource_limit`: a command just over 4 MiB
+  answers `ResourceLimit` with nothing written, and the coordinator keeps
+  serving. A command at the cap commits.
+- `hidden_cascade_children_never_move_the_write_cap`: at the new margin and one
+  byte past it, 0, 1, 2 and 4 hidden cards give the answer that no hidden card
+  gives (ADR-0424 Amendment 7).
+- A redb unit test proves item 2's bound dominates the actual frame mutation
+  count and payload at each record class's maximum shape.
+- A compiler snapshot proves item 6's diagnostic.
