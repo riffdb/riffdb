@@ -7,7 +7,6 @@
 //! refusal the store does not support.
 // req: AFC-009
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -62,19 +61,21 @@ fn a_prune_beyond_the_maximum_is_refused_by_fencing() {
 
 /// A prune that fails for a storage cause while the status still reads is
 /// not a fencing refusal: it names the typed cause and reports that no
-/// history was pruned. A read-only database file lets status read while the
-/// prune's exclusive write open fails.
+/// history was pruned. This process holds the store's shared lock, as an
+/// offline status read does, so the CLI's status reads while the prune's
+/// exclusive write open is refused. A file lock binds root as well, so the
+/// failure does not depend on who runs the test.
 #[test]
 fn a_prune_storage_failure_is_not_reported_as_fencing() {
     let root = tempfile::TempDir::new().expect("temporary directory");
     let database = root.path().join("database.redb");
     initialize(&database);
-    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o444))
-        .expect("make the database read-only");
+    let shared_lock = riffdb_storage_redb::RedbOfflineRetention::bind(&database)
+        .hold_status_view_for_test()
+        .expect("hold the store's shared lock");
 
     let (exit, json) = prune(&database, "1");
-    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644))
-        .expect("restore permissions");
+    drop(shared_lock);
     assert_eq!(exit, Some(2), "{json}");
     let error = &json["error"];
     assert_eq!(
