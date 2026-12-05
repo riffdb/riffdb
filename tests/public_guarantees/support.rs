@@ -1817,6 +1817,10 @@ impl Drop for McpStdioSession {
 }
 
 fn resolve_riffdb_mcp_bin() -> TestResult<PathBuf> {
+    // Built before the run by scripts/nextest-sibling-binaries.
+    if let Some(built) = std::env::var_os("RIFFDB_TEST_RIFFDB_MCP_BIN") {
+        return Ok(PathBuf::from(built));
+    }
     let exe = std::env::current_exe()?;
     if let Some(deps_dir) = exe.parent()
         && let Some(profile_dir) = deps_dir.parent()

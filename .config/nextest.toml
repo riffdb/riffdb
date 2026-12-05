@@ -18,15 +18,23 @@ run-wrapper = "harnessless"
 filter = "all()"
 setup = "test-scratch"
 
-# Tests that run the `riffdb` CLI or `riffdb-mcp` bridge as child processes
-# get them built once before the run, not inside their own time limit.
-[scripts.setup.sibling-binaries]
-command = { command-line = "scripts/nextest-sibling-binaries", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 10 }
+# Tests that run another package's binary as a child process get it built
+# once before the run, not inside their own time limit.
+[scripts.setup.sibling-clients]
+command = { command-line = "scripts/nextest-sibling-binaries riffdb riffdb-mcp", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 20 }
+
+[scripts.setup.sibling-daemons]
+command = { command-line = "scripts/nextest-sibling-binaries riffdbd riffdb-driverd riffdbd-online-cutover-fixture", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 20 }
 
 [[profile.default.scripts]]
-filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement)'
-setup = "sibling-binaries"
+filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement) | binary_id(=riffdb-testkit-server::public_guarantees)'
+setup = "sibling-clients"
+
+[[profile.default.scripts]]
+filter = 'binary_id(=riffdb-cli::online_migration_workflow) | binary_id(=riffdb-cli::provisioning_lifecycle)'
+setup = "sibling-daemons"
 
 [profile.ci]
 fail-fast = false
@@ -218,5 +226,9 @@ filter = "all()"
 setup = "test-scratch"
 
 [[profile.ci.scripts]]
-filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement)'
-setup = "sibling-binaries"
+filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement) | binary_id(=riffdb-testkit-server::public_guarantees)'
+setup = "sibling-clients"
+
+[[profile.ci.scripts]]
+filter = 'binary_id(=riffdb-cli::online_migration_workflow) | binary_id(=riffdb-cli::provisioning_lifecycle)'
+setup = "sibling-daemons"

@@ -1772,6 +1772,17 @@ impl WorkspaceBinaries {
     /// lacking their features (such as `test-fixtures` failpoints).
     fn resolve() -> TestResult<Self> {
         let riffdb = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
+        // Built before the run by scripts/nextest-sibling-binaries.
+        if let (Some(riffdbd), Some(driverd)) = (
+            std::env::var_os("RIFFDB_TEST_RIFFDBD_BIN"),
+            std::env::var_os("RIFFDB_TEST_RIFFDB_DRIVERD_BIN"),
+        ) {
+            return Ok(Self {
+                riffdb,
+                riffdbd: PathBuf::from(riffdbd),
+                driverd: PathBuf::from(driverd),
+            });
+        }
         let profile_dir = riffdb
             .parent()
             .ok_or_else(|| err("CARGO_BIN_EXE_riffdb has no parent"))?;

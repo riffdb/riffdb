@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
 # req: TEST-003
-# Builds the binaries of other packages that a test target runs as child
-# processes, the `riffdb` CLI and the `riffdb-mcp` stdio bridge, and exports
-# their paths as RIFFDB_TEST_RIFFDB_BIN and RIFFDB_TEST_RIFFDB_MCP_BIN.
+# Usage: nextest-sibling-binaries <binary>...
+#
+# Provides the named binaries of other packages that test targets run as
+# child processes and exports their paths. The binaries it knows:
+#
+#   RIFFDB_TEST_RIFFDB_BIN          `riffdb` (riffdb-cli)
+#   RIFFDB_TEST_RIFFDB_MCP_BIN      `riffdb-mcp` (riffdb-mcp-stdio)
+#   RIFFDB_TEST_RIFFDBD_BIN         `riffdbd` (riffdb-server)
+#   RIFFDB_TEST_RIFFDB_DRIVERD_BIN  `riffdb-driverd` (riffdb-driver-host)
+#   RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN
+#                                   `riffdbd-online-cutover-fixture`
+#                                   (riffdb-server with test-fixtures)
 #
 # Cargo gives a test only its own package's binaries (CARGO_BIN_EXE_*). A
-# test that finds no sibling binary builds one itself, which inside nextest's
-# per-test limit is a cold compile on a loaded runner. As a nextest setup
-# script this build runs once, before the tests and outside their limits.
+# test that finds no such binary built beside its own builds one itself,
+# which inside nextest's per-test limit is a cold compile on a loaded
+# runner. As a nextest setup script this runs once, before the tests and
+# outside their limits.
+#
+# A binary this run already built in the shared profile directory is used
+# as it is. A missing one is built into a target directory of its own, never
+# the shared one: a build there would replace a binary other packages' tests
+# spawn with one lacking their features. The fixture daemon needs
+# `test-fixtures` on riffdb-server, so it gets a further directory, keeping
+# that feature out of the plain `riffdbd` built beside it.
 #
 # With NEXTEST_ENV set, the lines are appended to that file instead of
 # printed.
@@ -16,31 +33,90 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-lines=()
-while IFS= read -r line; do
-  lines+=("$line")
-done < <(
-  "${CARGO:-cargo}" build --locked --quiet --message-format=json \
-    -p riffdb-cli --bin riffdb -p riffdb-mcp-stdio --bin riffdb-mcp |
-    python3 -I -c '
-import json, sys
-names = {"riffdb": "RIFFDB_TEST_RIFFDB_BIN", "riffdb-mcp": "RIFFDB_TEST_RIFFDB_MCP_BIN"}
-for line in sys.stdin:
-    message = json.loads(line)
-    if message.get("reason") != "compiler-artifact" or not message.get("executable"):
-        continue
-    name = message["target"]["name"]
-    if name in names:
-        print(names.pop(name) + "=" + message["executable"])
-if names:
-    sys.exit("nextest-sibling-binaries: not built: " + ", ".join(sorted(names)))
-'
-)
+target="${CARGO_TARGET_DIR:-$root/target}"
+case "$target" in
+  /*) ;;
+  *) target="$root/$target" ;;
+esac
+shared="$target/debug"
+cargo="${CARGO:-cargo}"
 
-if [[ ${#lines[@]} -ne 2 ]]; then
-  printf '%s\n' 'nextest-sibling-binaries: expected two binaries' >&2
-  exit 1
+lines=()
+
+# Usage: provide <target subdirectory> <features> <package:binary:variable>...
+# Records each binary already in the shared profile directory (when no extra
+# features are needed), builds the rest into the target subdirectory, and
+# records their paths.
+provide() {
+  local isolated="$1"
+  shift
+  local features="$1"
+  shift
+  local build=()
+  local pending=()
+  local entry package name variable
+  for entry in "$@"; do
+    IFS=: read -r package name variable <<<"$entry"
+    if [[ -z "$features" && -x "$shared/$name" ]]; then
+      lines+=("$variable=$shared/$name")
+    else
+      build+=(-p "$package" --bin "$name")
+      pending+=("$name:$variable")
+    fi
+  done
+  if [[ ${#build[@]} -eq 0 ]]; then
+    return
+  fi
+  local feature_args=()
+  if [[ -n "$features" ]]; then
+    feature_args=(--features "$features")
+  fi
+  "$cargo" build --locked --quiet "${feature_args[@]}" "${build[@]}" \
+    --target-dir "$target/$isolated"
+  for entry in "${pending[@]}"; do
+    IFS=: read -r name variable <<<"$entry"
+    if [[ ! -x "$target/$isolated/debug/$name" ]]; then
+      printf 'nextest-sibling-binaries: not built: %s\n' "$name" >&2
+      exit 1
+    fi
+    lines+=("$variable=$target/$isolated/debug/$name")
+  done
+}
+
+plain=()
+fixture=false
+for binary in "$@"; do
+  case "$binary" in
+    riffdb) plain+=(riffdb-cli:riffdb:RIFFDB_TEST_RIFFDB_BIN) ;;
+    riffdb-mcp) plain+=(riffdb-mcp-stdio:riffdb-mcp:RIFFDB_TEST_RIFFDB_MCP_BIN) ;;
+    riffdbd) plain+=(riffdb-server:riffdbd:RIFFDB_TEST_RIFFDBD_BIN) ;;
+    riffdb-driverd) plain+=(riffdb-driver-host:riffdb-driverd:RIFFDB_TEST_RIFFDB_DRIVERD_BIN) ;;
+    riffdbd-online-cutover-fixture) fixture=true ;;
+    *)
+      printf 'nextest-sibling-binaries: unknown binary: %s\n' "$binary" >&2
+      exit 2
+      ;;
+  esac
+done
+if [[ ${#plain[@]} -eq 0 && "$fixture" == false ]]; then
+  printf '%s\n' 'usage: nextest-sibling-binaries <binary>...' >&2
+  exit 2
 fi
+
+if [[ ${#plain[@]} -gt 0 ]]; then
+  provide nextest-siblings "" "${plain[@]}"
+fi
+# The fixture daemon's name is its own, so one this run built (riffdb-server
+# with test-fixtures) is used from the shared directory.
+if [[ "$fixture" == true ]]; then
+  if [[ -x "$shared/riffdbd-online-cutover-fixture" ]]; then
+    lines+=("RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN=$shared/riffdbd-online-cutover-fixture")
+  else
+    provide nextest-siblings-fixtures test-fixtures \
+      riffdb-server:riffdbd-online-cutover-fixture:RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN
+  fi
+fi
+
 if [[ -n "${NEXTEST_ENV:-}" ]]; then
   printf '%s\n' "${lines[@]}" >>"$NEXTEST_ENV"
 else

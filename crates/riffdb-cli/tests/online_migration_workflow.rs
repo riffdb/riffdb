@@ -2009,6 +2009,10 @@ fn stage_desk_app_with_migrations(
 /// Resolves the real daemon with fixture-only online cutover barriers.
 fn resolve_online_cutover_fixture_daemon(work: &Path) -> TestResult<PathBuf> {
     const NAME: &str = "riffdbd-online-cutover-fixture";
+    // Built before the run by scripts/nextest-sibling-binaries.
+    if let Some(built) = std::env::var_os("RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN") {
+        return Ok(PathBuf::from(built));
+    }
     let riffdb = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
     let profile_dir = riffdb
         .parent()
@@ -2408,6 +2412,13 @@ struct WorkspaceBinaries {
 impl WorkspaceBinaries {
     fn resolve(work: &Path) -> TestResult<Self> {
         let riffdb = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
+        // Built before the run by scripts/nextest-sibling-binaries.
+        if let Some(built) = std::env::var_os("RIFFDB_TEST_RIFFDBD_BIN") {
+            return Ok(Self {
+                riffdb,
+                riffdbd: PathBuf::from(built),
+            });
+        }
         let profile_dir = riffdb
             .parent()
             .ok_or_else(|| err("CARGO_BIN_EXE_riffdb has no parent"))?;
