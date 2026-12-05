@@ -149,8 +149,9 @@ pub(crate) enum OperationalEvent<'a> {
     },
     /// The designated primary could not register a member's or learner's
     /// hold, so it refuses that member's streams as `not_member` (`ADR-0410`
-    /// Amendment 3 decision 6). Written at most once a minute per reason;
-    /// it names the member's node id and the closed reason, nothing else.
+    /// Amendment 3 decision 6). Written at most once a minute per member and
+    /// reason; it names the member's node id and the closed reason, nothing
+    /// else.
     MemberRegistrationRefused {
         node_id: u64,
         reason: riffdb_storage_api::ControlRegistrationRefusalV1,

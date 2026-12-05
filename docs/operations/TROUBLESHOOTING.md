@@ -363,7 +363,8 @@ it logs `RDB-LOG-0312` (`replication`, warning, `"the primary could not
 register a member's hold; the member is refused as not a member until it is
 registered"`) with attributes `node_id`, `reason`, `retry` (`true`) and
 `fix`. It keeps retrying every registration round and repeats the record at
-most once a minute for each reason; the member's streams are refused as
+most once a minute for each member and reason, so every stalled member is
+named; the member's streams are refused as
 `not_member` meanwhile, with nothing written for them.
 
 | `reason` | Meaning | Fix |

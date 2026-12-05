@@ -2,18 +2,27 @@
 //! designated primary could not register a member's or learner's hold, so
 //! that member's streams are refused as `not_member` until it is
 //! registered. The registrar retries every round; the record is written at
-//! most once a minute per reason. It names the member's node id and the
-//! closed reason, nothing else.
+//! most once a minute per member and reason, so every stalled member is
+//! named. It names the member's node id and the closed reason, nothing else.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use riffdb_storage_api::ControlRegistrationRefusalV1 as Refusal;
+use riffdb_storage_api::control_store::MAX_CONTROL_MEMBERS_V1;
 
-/// The least interval between two `RDB-LOG-0312` records of one reason.
+/// The least interval between two `RDB-LOG-0312` records of one member and
+/// reason.
 pub(crate) const REPEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 const REASONS: usize = 6;
+
+/// At most one entry per member a membership can hold and reason.
+const TRACKED: usize = MAX_CONTROL_MEMBERS_V1 * REASONS;
+
+/// When each (member, reason) was last written.
+type Written = BTreeMap<(u64, usize), Instant>;
 
 const fn slot(reason: Refusal) -> usize {
     match reason {
@@ -56,25 +65,44 @@ pub(crate) const fn describe(reason: Refusal) -> (&'static str, &'static str) {
     }
 }
 
-static LAST: Mutex<[Option<Instant>; REASONS]> = Mutex::new([None; REASONS]);
+static LAST: Mutex<Written> = Mutex::new(BTreeMap::new());
 
-/// Whether a refusal for `reason` at `now` writes a record.
-fn admit(last: &Mutex<[Option<Instant>; REASONS]>, reason: Refusal, now: Instant) -> bool {
+/// Whether a refusal of member `node_id`'s registration for `reason` at
+/// `now` writes a record. The map stays within [`TRACKED`] entries: expired
+/// entries go first, then the oldest, which can only shorten a departed
+/// member's interval.
+fn admit(last: &Mutex<Written>, node_id: u64, reason: Refusal, now: Instant) -> bool {
     let mut last = last
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = &mut last[slot(reason)];
-    if entry.is_some_and(|written| now.saturating_duration_since(written) < REPEAT_INTERVAL) {
+    let key = (node_id, slot(reason));
+    if last
+        .get(&key)
+        .is_some_and(|written| now.saturating_duration_since(*written) < REPEAT_INTERVAL)
+    {
         return false;
     }
-    *entry = Some(now);
+    if !last.contains_key(&key) && last.len() >= TRACKED {
+        last.retain(|_, written| now.saturating_duration_since(*written) < REPEAT_INTERVAL);
+        while last.len() >= TRACKED {
+            let Some(oldest) = last
+                .iter()
+                .min_by_key(|(_, written)| **written)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            last.remove(&oldest);
+        }
+    }
+    last.insert(key, now);
     true
 }
 
 /// Records that the registrar's registration of member `node_id`'s hold
 /// was refused for `reason`.
 pub(crate) fn refused(node_id: u64, reason: Refusal) {
-    if admit(&LAST, reason, Instant::now()) {
+    if admit(&LAST, node_id, reason, Instant::now()) {
         crate::operational_logging::emit(
             crate::operational_logging::OperationalEvent::MemberRegistrationRefused {
                 node_id,
@@ -90,20 +118,40 @@ mod tests {
 
     // req: CPC-024
     #[test]
-    fn each_reason_is_logged_at_most_once_a_minute() {
-        let last = Mutex::new([None; REASONS]);
+    fn each_member_and_reason_is_logged_at_most_once_a_minute() {
+        let last = Mutex::new(Written::new());
         let start = Instant::now();
-        assert!(admit(&last, Refusal::CapacityExhausted, start));
-        assert!(!admit(&last, Refusal::CapacityExhausted, start));
+        assert!(admit(&last, 2, Refusal::CapacityExhausted, start));
+        assert!(!admit(&last, 2, Refusal::CapacityExhausted, start));
+        // Another member stalled for the same reason is named too.
+        assert!(admit(&last, 3, Refusal::CapacityExhausted, start));
         // Another reason has its own limit.
-        assert!(admit(&last, Refusal::Conflict, start));
+        assert!(admit(&last, 2, Refusal::Conflict, start));
         let almost = start + REPEAT_INTERVAL - Duration::from_millis(1);
-        assert!(!admit(&last, Refusal::CapacityExhausted, almost));
+        assert!(!admit(&last, 2, Refusal::CapacityExhausted, almost));
         assert!(admit(
             &last,
+            2,
             Refusal::CapacityExhausted,
             start + REPEAT_INTERVAL
         ));
+    }
+
+    // req: CPC-024
+    #[test]
+    fn the_tracked_members_stay_bounded() {
+        let last = Mutex::new(Written::new());
+        let start = Instant::now();
+        let all = u64::try_from(TRACKED).unwrap() + 8;
+        for (offset, node) in (0..all).enumerate() {
+            let now = start + Duration::from_millis(u64::try_from(offset).unwrap());
+            assert!(admit(&last, node, Refusal::CapacityExhausted, now));
+            assert!(last.lock().unwrap().len() <= TRACKED);
+        }
+        // The newest member is still limited; the evicted oldest is not.
+        let later = start + Duration::from_millis(all);
+        assert!(!admit(&last, all - 1, Refusal::CapacityExhausted, later));
+        assert!(admit(&last, 0, Refusal::CapacityExhausted, later));
     }
 
     // req: CPC-024
