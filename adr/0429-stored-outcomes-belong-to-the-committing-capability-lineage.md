@@ -12,6 +12,7 @@ requires: [ADR-0427, ADR-0424, ADR-0026, ADR-0080, ADR-0005, ADR-0314, ADR-0399]
 amends:
   - ADR-0424 decision 8, by releasing a stored outcome only to the committing capability's lineage instead of its principal (decision 2).
   - ADR-0026 "the full check", by adding capability lineage to the stored facts a rotated capability must match (decisions 1 and 2).
+  - ADR-0314 decision 3, by passing `rotates_capability_id` on every rotate path, online and offline.
   - ADR-0080 causation-token amendment item 3, by answering a sibling capability's reaction under a held key with IdempotencyKeyReuse, a complete answer, instead of a replay (decision 4).
 supersedes: []
 requirements: [RAP-007, DRV-001, CTX-005]
@@ -21,10 +22,11 @@ obligations: []
 # OBL-0429-1 (owner WP-1029, proof a_rotated_capability_recovers_its_predecessors_outcome): Through a real riffdbd, a capability rotated with riffdb capability rotate recovers, replays and looks up its predecessor's pending and complete outcomes.
 # OBL-0429-2 (owner WP-1029, proof a_sibling_capability_gets_key_reuse_for_a_held_key): Through a real riffdbd, a sibling capability of the same principal presenting a held key, with equal and different input, pending and complete, by retry, GetOutcome and RecoverOutcome, gets IdempotencyKeyReuse with KeyHeldByAnotherCapability, nothing committed and nothing released.
 # OBL-0429-3 (owner WP-1029, proof a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged): Through a real riffdbd and each SDK, a sibling capability that re-pulls a reacted item and reacts gets IdempotencyKeyReuse, the SDK acknowledges the item, and the reaction committed once.
-# OBL-0429-4 (owner WP-1029, proof a_store_with_lineage_free_outcome_records_is_refused_at_startup): A store whose outcome or reservation records predate the lineage field is refused at daemon startup with RDB-FORMAT-0101 and every file is unchanged.
+# OBL-0429-4 (owner WP-1029, proof a_store_with_lineage_free_outcome_records_is_refused_at_startup): A store, and a backup, written under the previous writer identity are refused before engine open with RDB-FORMAT-0101 unsupported_format, action create_new_database, and every file is unchanged.
+# OBL-0429-5 (owner WP-1029, proof a_rotation_with_unequal_grants_or_a_second_successor_is_refused): Through a real riffdbd, CreateCapability naming a predecessor with an unequal grant, one that already has a successor, or one revoked for a reason other than Replaced is refused InvalidArgument and creates nothing.
 review_triggers:
   - A stored outcome or pending reservation is released to, or recovered by, a capability outside the committing lineage, or a different principal reads one.
-  - Lineage can be set, widened or joined by anything but a rotation of the same principal recorded at capability creation.
+  - Lineage can be set, widened or joined by anything but a rotation of the same principal and tenant with equal grants, recorded once at capability creation.
   - The sibling answer varies with the stored input, its state or the operation that asked.
 ---
 # ADR-0429: Stored Outcomes Belong To The Committing Capability Lineage
@@ -43,11 +45,14 @@ lets "a rotated capability" recover, but no durable record links a rotation to i
 ## Decision
 
 1. **Lineage.** `CreateCapability` gains an optional `rotates_capability_id`. When present, the
-   named capability must exist, belong to the same principal and tenant, and be active or revoked
-   with `Replaced`; the new capability record stores that capability's `lineage_id`. Otherwise its
-   `lineage_id` is its own ID. A capability's *lineage* is every capability sharing its
-   `lineage_id`; it is set once at creation, never changed, and never joins two lineages.
-   `riffdb capability rotate` passes the rotated ID. Delegation creates a new lineage.
+   named capability must exist, belong to the same principal and tenant, be active, expired, or
+   revoked with `Replaced`, have no recorded successor, and have a scope, command, query, view,
+   stream, row-policy and field-visibility grant equal to the new one's; otherwise the request is
+   refused with `InvalidArgument`, creating nothing. The new capability record stores that
+   capability's `lineage_id` and records itself as its successor. A capability's *lineage* is every
+   capability sharing its `lineage_id`; it is set once at creation, never changed, and never joins
+   two lineages. `riffdb capability rotate` passes the rotated ID. Every capability created without
+   `rotates_capability_id` starts a new lineage, its `lineage_id` its own ID.
 2. **Outcome scope.** The stored outcome record and the pending admission (reservation) record
    store the committing capability's `lineage_id`. A stored outcome, pending or complete, is
    released, by retry, `GetOutcome` and `RecoverOutcome` alike, only to a capability of that
@@ -63,10 +68,10 @@ lets "a rotated capability" recover, but no durable record links a rotation to i
    once, and the SDKs acknowledge the item rather than retrying or reporting `OutcomeUnknown`.
    A rotation successor still replays.
 5. **Stored formats.** The outcome and reservation records gain `lineage_id` and the capability
-   record gains `lineage_id` and its optional predecessor. Before 1.0 there is no conversion
-   (ADR-0399): the writer identity advances, and a store written before it, whose outcome or
-   reservation records lack the field, is refused at daemon startup with `RDB-FORMAT-0101
-   unsupported_format`, changing no file.
+   record gains `lineage_id` and its optional predecessor. The change advances the store writer
+   identity (ADR-0399 decision 2), so a store, backup or archive written under an earlier identity
+   is refused before engine open with `RDB-FORMAT-0101 unsupported_format`, action
+   `create_new_database`, changing no file.
 6. **SPEC.** At acceptance DRV-001's sentence "`RecoverOutcome` MUST require the permission to
    invoke the command, MUST release an answer only when the stored owner, tenant, and partition
    match the caller" becomes "`RecoverOutcome` MUST require the permission to invoke the command,
@@ -94,7 +99,7 @@ lets "a rotated capability" recover, but no durable record links a rotation to i
 - Rotation keeps recovery; a credential reissued with `capability create` instead of `rotate`
   cannot recover its predecessor's uncertain outcomes and gets `IdempotencyKeyReuse`.
 - Operators rotate through the CLI or pass `rotates_capability_id`; the handbook says so.
-- A pre-1.0 store is refused once; it is rebuilt or restored from a same-release backup.
+- An earlier store, backup or archive is refused; the operator creates a new database.
 
 ## Standing design tests
 
@@ -106,6 +111,6 @@ lets "a rotated capability" recover, but no durable record links a rotation to i
 
 ## Checks
 
-WP-1029 writes OBL-0429-1 to 4 first and runs them RED under production durability
+WP-1029 writes OBL-0429-1 to 5 first and runs them RED under production durability
 (`CoordinatorDurability::Group`) through a real riffdbd in `tests/grpc/`, with OBL-0429-3 also in
 each SDK's driver conformance suite.

@@ -8,7 +8,7 @@ accepted: null
 acceptance: null
 # Its packages depend on WP-1026 (ADR-0427), WP-1022, WP-1023, rowpolicy-followups and
 # auth-before-readiness landing; it cites their accepted text as accepted.
-requires: [ADR-0427, ADR-0429, ADR-0111, ADR-0116, ADR-0424, ADR-0174, ADR-0418, ADR-0040]
+requires: [ADR-0427, ADR-0429, ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0174, ADR-0418, ADR-0040, ADR-0080, ADR-0062, ADR-0391]
 amends:
   - ADR-0040, by refusing SubscribeCommits, ListPendingOutboxDeliveries and Stats to a capability carrying a row-policy grant on gRPC and MCP alike, a pre-1.0 breaking change named in the release notes (decision 4).
 supersedes: []
@@ -26,7 +26,7 @@ obligations: []
 # OBL-0428-8 (owner WP-1028, proof scripts/check-row-noninterference): The gate of decision 7, run by ./scripts/ci-all and ./scripts/release-poc, passes on fixed seeds within its runtime bound.
 # OBL-0428-9 (owner WP-1028, proof every_public_operation_is_registered_with_the_noninterference_harness): Every gRPC method, MCP tool, resource and notification, CLI command, SDK call and stream kind is a template or a closed-reason exemption.
 # OBL-0428-10 (owner WP-1028, proof the_noninterference_harness_detects_every_recorded_leak_class): scripts/check-row-noninterference --self-test fails the gate against each committed leak class in turn.
-# OBL-0428-11 (owner WP-1028, proof the_threat_model_page_lists_exactly_the_registered_inferences): The ADR-0427 handbook page's hidden classes, channels and inferences equal the harness registries.
+# OBL-0428-11 (owner WP-1028, proof the_threat_model_page_lists_exactly_the_registered_inferences): docs/security/ROW-SECURITY.md's hidden classes, channels and inferences equal the harness registries.
 review_triggers:
   - A public read, delivery or command-observation path, riffdb-server adapters included, receives entity, event or index data other than through a policy-scoped view, or a raw reader trait becomes public.
   - A service operation changes row-policy class, or the classification gains a default arm.
@@ -66,8 +66,9 @@ export each filter on their own. `map_authoritative`, export resolver errors, ou
    `ViewConstructionToken`, a zero-sized type whose constructor is `pub(crate)` in `riffdb-policy`
    and which the resolver alone returns. The `Option` resolvers, unfiltered port methods,
    `unrestricted` replay and `None =>` fallbacks are removed; raw reader traits become `pub(crate)`
-   or sealed in the crates that build views. Projected admission and ADR-0424 Amendment 1's command
-   decider already have this shape.
+   or sealed in the crates that build views, and each raw reader method takes a
+   `&ViewConstructionToken`, so neither a view nor a raw read can be built without one. Projected
+   admission and ADR-0424 Amendment 1's command decider already have this shape.
 3. **One decision.** The row decision (lookups, evidence, three-way verdict) is one `riffdb-policy`
    function, passed to storage as a decider; storage reads evidence and evaluates no expression of
    its own. The three copies are deleted.
@@ -123,7 +124,8 @@ export each filter on their own. `map_authoritative`, export resolver errors, ou
 
    When one request meets both, corruption takes precedence: readiness fails and the request
    answers `InternalDefect`. The `AuditUnavailable` and `CoordinatorFenced` causes are unchanged.
-   Each readiness call site carries a typed `StorageCorruption` cause, enumerated by a test.
+   Each `Integrity` readiness call site carries a typed `StorageCorruption` cause, enumerated by a
+   test; readiness causes accepted elsewhere (ADR-0009, ADR-0033) are unchanged.
 6. **One absent-field normaliser.** A field absent because the writer's schema predates it reads as
    null everywhere through one function beside `null_fill_for_writer` (`riffdb-query-ir`): query,
    projection, policy, event payload, export, commit transition, exact text and the runtime. Both
@@ -142,17 +144,19 @@ export each filter on their own. `map_authoritative`, export resolver errors, ou
       hidden rows by count (0, 1, many, near each ceiling), size (1 byte to the row maximum),
       values (equal, adjacent, colliding sort keys), position, and interleaving with visible
       commits, during an open live query, tail or lease included; pairs where both sides hold
-      different hidden rows are generated too. Explicit quiescence hooks settle projections,
-      outbox and consumers before comparison; no sleeps.
+      different hidden rows are generated too. Sibling-capability writes are identical in both
+      databases. Explicit quiescence hooks settle projections, outbox and consumers before
+      comparison; no sleeps.
    3. *Operations.* Every public operation has a template generating valid requests for C. Each
       runs over gRPC, MCP (tools, resources and notifications), the CLI and the SDK driver at least
       once per CI run; gRPC runs every case.
    4. *Oracle.* Canonicalised answers on every ADR-0427 channel are equal, both databases stay
-      ready, and neither answers `InternalDefect`. Ceiling cases vary hidden candidates within one
-      quantum ⌊h/ceiling⌋ of each gap (ADR-0427 decision 5(c)) and require equal answers; different
-      quanta are not compared. Lag and staleness are compared after quiescence, where the harness
-      clock makes time lag zero and positions compare by rank. Conflict retries and backpressure
-      (ADR-0427 decision 5(f)) are not compared.
+      ready, and neither answers `InternalDefect`. Ceiling cases compare populations that, for the
+      requests the case issues, place every ceiling-th hidden candidate counted from each resume
+      point between the same pair of visible rows, and require equal answers; other pairs are not
+      compared (ADR-0427 decision 5(c)). Lag and staleness are compared after quiescence, where the
+      harness clock makes time lag zero and positions compare by rank. Conflict retries and
+      backpressure (ADR-0427 decision 5(f)) are not compared.
    5. *Canonicalisation (closed, each justified).* Request, operation and incident IDs are minted
       per request; times come from the deterministic clock; IDs that differ between the databases
       map by a bijection built from the setup log, and any unmapped ID fails the case; a token
@@ -160,7 +164,7 @@ export each filter on their own. `map_authoritative`, export resolver errors, ou
       sequences, become their rank among released positions (ADR-0427 decision 5(d)), event ranks
       exact; an opaque cursor compares by length and by the answers of resuming it to exhaustion.
    6. *Ceilings and cost.* CI runs with test-fixtures ceilings lowered so populations reach them
-      cheaply; `release-poc` also runs the real ceilings. `proptest` (1.11, already in five crates)
+      cheaply; `release-poc` also runs the real ceilings. The workspace's existing `proptest`
       runs on fixed seeds without failure persistence; a minimised counterexample's seed is
       committed as a regression case. CI takes at most 15 minutes at `--test-threads 4`.
    7. *Registration.* `every_public_operation_is_registered_with_the_noninterference_harness`
