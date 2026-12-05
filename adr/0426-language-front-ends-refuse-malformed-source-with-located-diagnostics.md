@@ -130,6 +130,34 @@ actionable located diagnostics, and RQL-001 forbids unbounded recursion.
    on upgrade, which pre-1.0 policy accepts. `CompilerBoundResource` and
    `QueryModuleErrorKind` each gain one variant.
 
+### Amendment 1: the row-policy boundary and the folded `i64::MIN` literal (proposed)
+
+Review found two places where decision 3's single rule and decision 9's text
+disagree. Row-policy IR bounds 128 nodes but not depth, and row-policy parsing
+counted a leaf as no level and parentheses as one. Lowering folds
+`-9223372036854775808` into one `i64` constant only where the expected type is
+absent or `i64`.
+
+1. **Row-policy boundary.** Row policies take decision 3's rule. Decision 9's
+   "a contract that compiled before still compiles" holds except here: a row
+   policy with exactly 32 unparenthesized operator levels (32 comparisons
+   joined by `&&`, or 31 negations of a comparison) compiled before and is now
+   refused with `RDB-S006`, which pre-1.0 policy allows. The rewrite is one
+   membership test, `field in principal.fact.<list>`, or balanced grouping,
+   since parentheses add no level: `(c1 && … && c16) && (c17 && … && c32)` is
+   18 levels. Parenthesized policies gain room.
+2. **Folded `i64::MIN`.** A negation applied directly to the literal
+   `9223372036854775808` counts as one level in the contract and migration
+   parsers, exactly as its IR constant does where the expected type is absent
+   or `i64`. Where a decimal or money is expected, lowering keeps a negation
+   over a decimal constant, two IR levels, so an expression at exactly the
+   bound parses and is then refused as `RDB-C020` (`expression_nesting`) at its
+   span, never as an internal error. Folding in those contexts would change IR
+   bytes, against decision 9.
+3. **Proof.** `row_policy_expression_depth_counts_like_contract_ir`,
+   `folded_i64_minimum_counts_one_level_like_its_ir_constant` (i64 and decimal
+   contexts) and `migration_expression_depth_follows_the_contract_rule`.
+
 ## Standing design tests
 
 - **Interface safety:** no option, flag or request field raises or skips the
