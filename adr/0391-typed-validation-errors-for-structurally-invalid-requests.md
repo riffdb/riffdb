@@ -5,7 +5,7 @@ status: accepted
 tier: surface
 date: 2026-11-22
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 0cc022288'
 requires: [ADR-0006, ADR-0028]
 amends: [ADR-0063]
 supersedes: []
@@ -55,7 +55,7 @@ Authentication, database selection and readiness admission run before either lay
 
 10. **Requirements and acceptance.** This record keeps no deferred obligation, because no proof exists at acceptance. Each planned proof is a pending requirement owned by WP-990, `SVE-001` to `SVE-006`, with wording and planned proof names in `docs/architecture/STRUCTURAL-VALIDATION-PENDING-REQUIREMENTS.md`, whose text at the accepted revision is part of this record. The acceptance commit follows that annex's mechanics: it registers `SVE-*` in SPEC Appendix E and adds the identifiers to `SPEC.md` section 11.3 with that wording, to `requirements` here and to WP-990's `requirements`; until then none of them appears in any of those files. WP-990 cannot close without a `req:` tag for each on a public-boundary test or, for `SVE-005`, on the script `./scripts/ci-all` runs.
 
-### Amendment 1: authentication precedes readiness admission (proposed 2026-12-05; exact text not yet accepted)
+### Amendment 1: authentication precedes readiness admission (accepted 2026-12-05)
 
 Decision 4 runs authentication, database selection and readiness admission
 first, but leaves their order open. On gRPC, readiness admission runs before
