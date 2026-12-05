@@ -293,6 +293,17 @@ contract BulkSurface version 1 {
         Some("1")
     );
     assert_eq!(maximum.value, "256");
+    // Each bound of the one `1..256` token is spanned by its own digits.
+    let range = source.find("1..256").expect("list range");
+    let minimum = minimum.as_ref().expect("minimum bound");
+    assert_eq!(
+        (minimum.span.start() as usize, minimum.span.end() as usize),
+        (range, range + 1)
+    );
+    assert_eq!(
+        (maximum.span.start() as usize, maximum.span.end() as usize),
+        (range + 3, range + 6)
+    );
 }
 
 // req: BLK-015

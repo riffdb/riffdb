@@ -585,8 +585,15 @@ TypeExpression: Spanned<TypeExpression> = {
 ListBound: (Option<Spanned<String>>, Spanned<String>) = {
     <maximum:UnsignedInteger> => (None, maximum),
     <lo:@L> <range:"unsigned integer range"> <hi:@R> => {
+        // The range is one `minimum..maximum` token; each bound is spanned
+        // by its own digits.
         let (minimum, maximum) = range;
-        (Some(parser::spanned(minimum, lo, hi)), parser::spanned(maximum, lo, hi))
+        let minimum_end = lo + minimum.len();
+        let maximum_start = hi - maximum.len();
+        (
+            Some(parser::spanned(minimum, lo, minimum_end)),
+            parser::spanned(maximum, maximum_start, hi),
+        )
     },
 };
 
