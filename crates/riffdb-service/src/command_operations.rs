@@ -1323,7 +1323,13 @@ async fn execute_mutation(
 fn observe_command_targets(facts: &riffdb_invariant::InputDerivedCommandFacts) {
     riffdb_observability::record_current_request_targets(
         riffdb_types::hash_partition_key(facts.partition_key().as_bytes()),
-        facts.declared_conflict_keys().len(),
+        // Distinct keys: a command declares duplicates, which the acquisition
+        // and the 256-key ceiling count once (ADR-0177 decision 2).
+        facts
+            .declared_conflict_keys()
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
     );
 }
 

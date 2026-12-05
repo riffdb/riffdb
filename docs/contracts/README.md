@@ -471,6 +471,25 @@ contain compiler-owned plan metadata only—never submitted values, keys, stored
 rows, or backend details. There is no application-selectable work budget,
 runtime fallback, partial command, or automatic command split.
 
+## Command conflict-key bounds
+
+Every mutating binding derives its aggregate's conflict key, and every
+unique-key capability derives its own. The ceiling counts distinct
+derivations after canonical deduplication: two derivations of the same
+conflict key from structurally equal expressions are one key, so any number
+of creates in one `conflict_key (organization_id)` aggregate acquire a single
+key.
+
+| Resource | Inclusive limit |
+|---|---:|
+| Distinct conflict-key derivations in one command; a collection command charges an element-dependent derivation once per declared element | 256 |
+| Conflict keys one command declares before deduplication (one per derivation, or one per element for a derivation inside the loop) | 4,096 |
+
+Either limit is refused as `RDB-C020` with the closed resource
+`command_conflict_keys`, located at the binding whose derivation crosses it,
+or at the loop for a collection charge. Deduplication changes only the count:
+the command locks exactly the distinct keys it derives.
+
 ## Author workflow
 
 ```text

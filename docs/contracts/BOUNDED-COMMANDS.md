@@ -88,10 +88,15 @@ High cardinality changes only the statically admitted envelope. It does not rela
 one-partition, conflict, index-maintenance, aggregate-byte, graph-byte, request-byte, durability,
 idempotency, or atomic-commit guarantees. A legal invocation therefore commits its complete
 authoritative mutation set and outcome once, or commits none of it; there is no partial-success or
-application-visible batching surface. A conflict derivation that is exactly the proved partition
-route is charged once because all elements share that partition; any other element-dependent
+application-visible batching surface. The 256-key conflict ceiling counts distinct derivations
+after canonical deduplication: bindings that derive one conflict key from structurally equal
+expressions are charged once. A conflict derivation that is exactly the proved partition route is
+charged once because all elements share that partition; any other distinct element-dependent
 conflict derivation is charged once per declared maximum element and must remain within the
-unchanged 256-key conflict ceiling.
+unchanged 256-key conflict ceiling. Before deduplication a command declares at most 4,096 keys, one
+per derivation outside the loop and one per element for each derivation inside it. Either refusal is
+`RDB-C020` `command_conflict_keys`; see
+[Command conflict-key bounds](README.md#command-conflict-key-bounds).
 
 ```riff
 entity Row {

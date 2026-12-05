@@ -438,25 +438,20 @@ impl CommandPlan {
             derive_relationship_checks(&expressions, &bindings, &effect_paths, contract_schema)?;
         let unique_conflicts =
             derive_unique_conflicts(&expressions, &bindings, &effect_paths, contract_schema)?;
-        if let Some(expansion) = collection_expansion.as_ref() {
-            validate_collection_conflict_instances(
-                expansion,
-                &expressions,
+        let distinct_conflict_derivations = conflict_derivations::validate_conflict_derivations(
+            &expressions,
+            &bindings,
+            collection_expansion.as_ref(),
+            &locality,
+            &unique_conflicts,
+        )?;
+        let conflict_derivations_repeat_per_element =
+            conflict_derivations::derivations_repeat_per_element(
+                &bindings,
+                collection_expansion.as_ref(),
                 &locality,
                 &unique_conflicts,
             )?;
-        }
-        checked_len(
-            "all command conflict derivations",
-            locality
-                .conflict_keys()
-                .len()
-                .checked_add(unique_conflicts.len())
-                .ok_or(IrValidationError::SizeOverflow {
-                    kind: "all command conflict derivations",
-                })?,
-            MAX_COMMAND_CONFLICT_KEYS_V1,
-        )?;
 
         let mut plan = Self {
             command_id,
@@ -490,6 +485,8 @@ impl CommandPlan {
             },
             plan_hash: PlanHash::from_bytes([0; 32]),
             write_proofs: None,
+            conflict_derivations_repeat_per_element,
+            distinct_conflict_derivations,
             lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
         };
         plan.plan_hash = admission.command_hash(&plan, contract_schema)?;

@@ -35,8 +35,19 @@ pub const MAX_RECORD_FIELDS: usize = 65_535;
 /// Maximum encoded size of one durable key, in bytes.
 pub const MAX_KEY_BYTES: usize = 4_096;
 
-/// Maximum conflict-key derivations and acquisition entries for one v1 command.
+/// Maximum distinct conflict keys one v1 command acquires, counted after
+/// canonical deduplication (ADR-0177 decision 2).
 pub const MAX_COMMAND_CONFLICT_KEYS_V1: usize = 256;
+
+/// Maximum conflict keys one command declares before canonical deduplication.
+///
+/// A command declares one conflict key per mutation instance (each top-level
+/// mutating binding once, each repeated one once per element) and one per
+/// unique-key capability instance. The compiler proves that total within this
+/// bound, which equals the command item bound and the high-cardinality
+/// mutation-instance bound, so a conflict acquisition never sorts an
+/// unbounded vector.
+pub const MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1: usize = 4_096;
 
 /// Maximum worst-case index-entry deltas produced by one v1 command.
 pub const MAX_COMMAND_INDEX_DELTAS_V1: usize = 4_096;

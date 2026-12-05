@@ -401,8 +401,7 @@ impl CommandExplain {
             command_id: plan.command_id(),
             execution_class: plan.execution_class(),
             partition_component_count: plan.locality().partition_schema().components().len(),
-            conflict_key_count: plan.locality().conflict_keys().len()
-                + plan.unique_conflicts().len(),
+            conflict_key_count: plan.distinct_conflict_derivations(),
             collection_expansion: plan.collection_expansion().cloned(),
             bindings,
             read_fields,

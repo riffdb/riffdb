@@ -34,9 +34,10 @@ use support::{
     BudgetDatabase, BulkRowsDatabase, CountingProvenanceSource,
     FailingApplicationCommitNotifications, FixedAdmissionClock, FrameworkProfileDatabase,
     IncrementingProvenanceSource, PanickingApplicationCommitNotifications,
-    RecordingApplicationCommitNotifications, UniqueUserDatabase, command_timestamp, runtime,
-    start_coordinator_with_notifications, start_group_coordinator_with_commit_telemetry,
-    start_group_coordinator_with_notifications, start_sync_coordinator_with_notifications,
+    RecordingApplicationCommitNotifications, SINGLETON_ITEM_COUNT, UniqueUserDatabase,
+    command_timestamp, runtime, start_coordinator_with_notifications,
+    start_group_coordinator_with_commit_telemetry, start_group_coordinator_with_notifications,
+    start_sync_coordinator_with_notifications,
 };
 
 const CROSS_AGGREGATE_WITH_DYNAMIC_CONFLICT: &str = r"
@@ -234,6 +235,79 @@ fn thousand_element_command_plus_root_commits_and_replays_atomically_through_red
     let reopened = database.open();
     database.assert_many_rows_present(&reopened, &row_ids);
     database.assert_commit_graph(&reopened, first.stored_outcome(), 0);
+}
+
+/// ADR-0177 decision 2 counts the 256 conflict-key ceiling after canonical
+/// deduplication. `PutSingletonItems` declares 301 conflict derivations, one
+/// per mutating binding, that all derive the SharedItems key `(tenant_id)`:
+/// it compiles, declares one key per mutation instance at runtime, acquires
+/// that one key, and commits every row atomically and idempotently.
+// req: BLK-026
+#[test]
+fn many_duplicate_conflict_derivations_commit_as_one_key_through_redb() {
+    let database = BulkRowsDatabase::create("duplicate-conflict-keys");
+    let item_ids = (1_u64..=SINGLETON_ITEM_COUNT as u64)
+        .map(|ordinal| {
+            let mut id = [0_u8; 16];
+            id[0] = 0x5a;
+            id[8..].copy_from_slice(&ordinal.to_be_bytes());
+            id
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        database.singleton_declared_conflict_keys(&item_ids),
+        (SINGLETON_ITEM_COUNT + 1, 1)
+    );
+    let ports = database.open();
+    let first = database.prepare_singleton_items(&ports, &item_ids, 0x45, 0x55, 0x65);
+    let replay = database.prepare_singleton_items(&ports, &item_ids, 0x45, 0x55, 0x66);
+    let coordinator = start_coordinator_with_notifications(
+        ports,
+        Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        Arc::new(IncrementingProvenanceSource::new(0x75)),
+        Arc::new(RecordingApplicationCommitNotifications::default()),
+    );
+    let executor = coordinator.command_executor();
+    let (first, replay) = runtime().block_on(async {
+        let first = executor
+            .reserve_capacity()
+            .await
+            .expect("reserve duplicate-key command")
+            .submit(first)
+            .expect("submit duplicate-key command")
+            .completion()
+            .await
+            .expect("complete duplicate-key command");
+        let replay = executor
+            .reserve_capacity()
+            .await
+            .expect("reserve duplicate-key replay")
+            .submit(replay)
+            .expect("submit duplicate-key replay")
+            .completion()
+            .await
+            .expect("complete duplicate-key replay");
+        (first, replay)
+    });
+    let CommandExecutionResult::Committed(first) = first else {
+        panic!("duplicate-key command must commit");
+    };
+    let CommandExecutionResult::Committed(replay) = replay else {
+        panic!("duplicate-key replay must resolve");
+    };
+    assert_eq!(
+        first.disposition(),
+        CommittedOutcomeDisposition::FirstCommit
+    );
+    assert_eq!(replay.disposition(), CommittedOutcomeDisposition::Replay);
+    assert_eq!(first.stored_outcome(), replay.stored_outcome());
+    assert_eq!(first.stored_outcome().conflict_hashes().len(), 1);
+    drop(executor);
+    coordinator
+        .shutdown()
+        .expect("drain duplicate-key coordinator");
+    let reopened = database.open();
+    database.assert_singleton_items_present(&reopened, &item_ids);
 }
 
 #[test]

@@ -23,6 +23,16 @@ pub enum IrValidationError {
         /// Immutable maximum.
         maximum: usize,
     },
+    /// A command's conflict-key derivations exceed a ceiling; names the
+    /// binding whose derivation crosses it so the refusal can be located.
+    ConflictKeysExceeded {
+        /// Binding whose derivation crossed the ceiling.
+        binding: crate::BindingId,
+        /// Checked count.
+        actual: usize,
+        /// Ceiling.
+        maximum: usize,
+    },
     /// A numeric declaration is below its required minimum (a floor
     /// violation, reported as such rather than as a ceiling violation).
     BelowMinimum {
@@ -133,6 +143,12 @@ impl fmt::Display for IrValidationError {
                 actual,
                 maximum,
             } => write!(formatter, "{kind} has size {actual}; maximum is {maximum}"),
+            Self::ConflictKeysExceeded {
+                actual, maximum, ..
+            } => write!(
+                formatter,
+                "command conflict keys has size {actual}; maximum is {maximum}"
+            ),
             Self::BelowMinimum {
                 kind,
                 actual,

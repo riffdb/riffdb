@@ -1,6 +1,7 @@
 //! Checked forward-only executable command plans.
 
 mod capacity;
+mod conflict_derivations;
 mod construction;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1577,10 +1578,13 @@ impl LocalityPlan {
         partition_expression: ExprId,
         conflict_keys: Vec<ConflictDerivationPlan>,
     ) -> Result<Self, IrValidationError> {
+        // One derivation per mutating binding, so the raw list is bounded by
+        // the command item bound; the 256-key ceiling counts distinct
+        // derivations at plan construction (ADR-0177 decision 2).
         checked_len(
             "command conflict derivations",
             conflict_keys.len(),
-            MAX_COMMAND_CONFLICT_KEYS_V1,
+            MAX_COMMAND_ITEMS,
         )?;
         // ADR-0170: one partition route per command, but its conflict ownership
         // may span aggregates that derive that route. Each conflict key already
@@ -1750,6 +1754,11 @@ pub struct CommandPlan {
     required_capability: CapabilityRequirement,
     plan_hash: PlanHash,
     write_proofs: Option<Vec<crate::WriteProof>>,
+    /// Derived at construction, never encoded: whether each locality and then
+    /// each unique-conflict derivation is owned by a repeated binding.
+    conflict_derivations_repeat_per_element: Vec<bool>,
+    /// Derived at construction, never encoded: distinct conflict derivations.
+    distinct_conflict_derivations: usize,
     lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
 }
 
@@ -2407,6 +2416,21 @@ impl CommandPlan {
     pub const fn maximum_mutation_instances(&self) -> usize {
         self.maximum_mutation_instances
     }
+    /// Whether each locality conflict derivation, then each unique-conflict
+    /// derivation, in plan order, is owned by a binding repeated once per
+    /// collection element. A command declares a repeated derivation's key
+    /// once per element and every other derivation's key once, which the
+    /// plan proves within `MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1`.
+    #[must_use]
+    pub fn conflict_derivations_repeat_per_element(&self) -> &[bool] {
+        &self.conflict_derivations_repeat_per_element
+    }
+    /// Distinct conflict-key derivations after canonical deduplication, the
+    /// count ADR-0177 decision 2 bounds at `MAX_COMMAND_CONFLICT_KEYS_V1`.
+    #[must_use]
+    pub const fn distinct_conflict_derivations(&self) -> usize {
+        self.distinct_conflict_derivations
+    }
     /// Complete compiler-declared service-owned values in stable-ID order.
     #[must_use]
     pub fn service_values(&self) -> &[ServiceValueSchema] {
@@ -2690,7 +2714,7 @@ fn validate_collection_conflict_instances(
     expansion: &CollectionExpansionPlanV1,
     expressions: &ExpressionArena,
     locality: &LocalityPlan,
-    unique_conflicts: &[UniqueConflictPlan],
+    distinct_derivations: &[&[ExprId]],
 ) -> Result<(), IrValidationError> {
     let derivation_instances = |derivation: &[ExprId]| -> Result<usize, IrValidationError> {
         let element_dependent = derivation.iter().try_fold(false, |dependent, expression| {
@@ -2708,11 +2732,8 @@ fn validate_collection_conflict_instances(
             1
         })
     };
-    let maximum = locality
-        .conflict_keys()
+    let maximum = distinct_derivations
         .iter()
-        .map(ConflictDerivationPlan::expressions)
-        .chain(unique_conflicts.iter().map(UniqueConflictPlan::expressions))
         .try_fold(0usize, |total, derivation| {
             total.checked_add(derivation_instances(derivation)?).ok_or(
                 IrValidationError::SizeOverflow {
@@ -5051,7 +5072,7 @@ fn derive_unique_conflicts(
     checked_len(
         "command unique conflict derivations",
         conflicts.len(),
-        MAX_COMMAND_CONFLICT_KEYS_V1,
+        riffdb_types::MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1,
     )?;
     Ok(conflicts)
 }
@@ -8206,8 +8227,12 @@ pub(crate) mod tests {
         );
     }
 
+    // One derivation per mutating binding: the raw locality list is bounded
+    // by the command item bound; distinct derivations are bounded at plan
+    // construction.
+    // req: BLK-026
     #[test]
-    fn locality_conflict_derivations_enforce_the_shared_v1_limit() {
+    fn locality_conflict_derivations_are_bounded_by_the_command_item_limit() {
         let aggregate_id = AggregateTypeId::first();
         let component =
             crate::KeyComponentSchema::new(crate::ValueType::u64(), vec![]).expect("component");
@@ -8223,22 +8248,22 @@ pub(crate) mod tests {
             aggregate_id,
             partition_schema.clone(),
             ExprId::new(0),
-            vec![conflict.clone(); MAX_COMMAND_CONFLICT_KEYS_V1],
+            vec![conflict.clone(); MAX_COMMAND_ITEMS],
         )
-        .expect("the inclusive v1 limit is accepted");
-        assert_eq!(accepted.conflict_keys().len(), MAX_COMMAND_CONFLICT_KEYS_V1);
+        .expect("one derivation per binding up to the item limit is accepted");
+        assert_eq!(accepted.conflict_keys().len(), MAX_COMMAND_ITEMS);
 
         assert_eq!(
             LocalityPlan::new(
                 aggregate_id,
                 partition_schema,
                 ExprId::new(0),
-                vec![conflict; MAX_COMMAND_CONFLICT_KEYS_V1 + 1],
+                vec![conflict; MAX_COMMAND_ITEMS + 1],
             ),
             Err(IrValidationError::LimitExceeded {
                 kind: "command conflict derivations",
-                actual: MAX_COMMAND_CONFLICT_KEYS_V1 + 1,
-                maximum: MAX_COMMAND_CONFLICT_KEYS_V1,
+                actual: MAX_COMMAND_ITEMS + 1,
+                maximum: MAX_COMMAND_ITEMS,
             })
         );
     }

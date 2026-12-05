@@ -826,6 +826,11 @@ fn lower_command(
     });
     result.map_err(|error| {
         let span = match &error {
+            IrValidationError::ConflictKeysExceeded { binding, .. } => command
+                .bindings
+                .iter()
+                .find(|candidate| candidate.id == *binding)
+                .map_or(command.span, |binding| binding.span),
             IrValidationError::LimitExceeded {
                 kind: "collection mutation instances" | "collection command conflict keys",
                 ..
@@ -1542,6 +1547,10 @@ fn lower_locality(
             )
         })
         .collect::<Vec<_>>();
+    let selected_spans = selected
+        .iter()
+        .map(|binding| binding.span)
+        .collect::<Vec<_>>();
     let mut conflicts = Vec::new();
     for binding in selected {
         // ADR-0170: a binding derives its conflict key from *its own*
@@ -1592,8 +1601,16 @@ fn lower_locality(
         conflicts,
     ) {
         Ok(locality) => (Some(locality), Some(aggregate_id)),
-        Err(_) => {
-            diagnostics.push(ir_diagnostic(aggregate_hir.span));
+        Err(error) => {
+            // A bound names the binding whose derivation crossed it; any other
+            // refusal is a compiler invariant at the aggregate.
+            let span = match error {
+                IrValidationError::LimitExceeded { maximum, .. } => {
+                    selected_spans.get(maximum).copied().unwrap_or(command.span)
+                }
+                _ => aggregate_hir.span,
+            };
+            diagnostics.push(CompilerDiagnostic::from_ir_error(error, span));
             (None, Some(aggregate_id))
         }
     }

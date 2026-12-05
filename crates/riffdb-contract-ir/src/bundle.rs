@@ -68,9 +68,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use riffdb_types::{
     AggregateTypeId, CommandId, ContractBundleHash, ContractLineage, ContractPlanRootHash,
     ContractVersion, CurrencyCode, DecimalSpec, EntityTypeId, EnumTypeId, EnumVariantId,
-    EventTypeId, FieldId, IndexId, InvariantId, MAX_COMMAND_CONFLICT_KEYS_V1, OutcomeId, PlanHash,
-    ProjectionId, ProjectionPlanHash, SchemaHash, SourceHash, decode_canonical_value,
-    hash_contract_bundle, hash_contract_plan_root, hash_plan, hash_projection_plan, hash_schema,
+    EventTypeId, FieldId, IndexId, InvariantId, OutcomeId, PlanHash, ProjectionId,
+    ProjectionPlanHash, SchemaHash, SourceHash, decode_canonical_value, hash_contract_bundle,
+    hash_contract_plan_root, hash_plan, hash_projection_plan, hash_schema,
 };
 
 #[cfg(test)]
@@ -7675,10 +7675,12 @@ fn decode_locality_with_admission<A: source_decode_sink::BundleDecodeAdmissionV1
     let aggregate_id = decode_aggregate_id(reader)?;
     let partition_schema = decode_key_schema_with_admission(reader, 0, admission)?;
     let partition_expression = ExprId::new(reader.u32()?);
+    // One derivation per mutating binding; distinct derivations are bounded
+    // when the plan is constructed (ADR-0177 decision 2).
     let count = decode_len(
         reader,
         "command conflict derivations",
-        MAX_COMMAND_CONFLICT_KEYS_V1,
+        crate::MAX_COMMAND_ITEMS,
     )?;
     admission.retained_vector::<ConflictDerivationPlan>(count)?;
     let mut conflicts = Vec::with_capacity(count);

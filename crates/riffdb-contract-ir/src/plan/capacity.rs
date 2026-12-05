@@ -122,7 +122,9 @@ riffdb_types::inspect_owned_capacity_struct_v1!(CommandPlan {
         retry_policy,
         required_capability,
         plan_hash,
-        write_proofs
+        write_proofs,
+        conflict_derivations_repeat_per_element,
+        distinct_conflict_derivations
     ],
     inline: [],
     lifecycle: lifecycle

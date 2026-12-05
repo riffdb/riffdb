@@ -12,7 +12,8 @@ pub enum CompilerBoundResource {
     CollectionCommandElements,
     /// Complete possible authoritative mutations in one collection command.
     CollectionCommandMutationInstances,
-    /// Maximum distinct upfront conflict keys for one collection command.
+    /// Conflict keys one command declares or acquires: distinct derivations
+    /// after canonical deduplication, and the keys declared before it.
     CommandConflictKeys,
     /// Physical secondary-index removals and additions.
     CommandIndexEntryDeltas,
@@ -67,7 +68,10 @@ impl CompilerBoundResource {
         match kind {
             "collection command elements" => Self::CollectionCommandElements,
             "collection mutation instances" => Self::CollectionCommandMutationInstances,
-            "collection command conflict keys" => Self::CommandConflictKeys,
+            "collection command conflict keys"
+            | "command conflict derivations"
+            | "command unique conflict derivations"
+            | "command declared conflict keys" => Self::CommandConflictKeys,
             "command worst-case index entry deltas" | "command worst-case index entry puts" => {
                 Self::CommandIndexEntryDeltas
             }
@@ -962,6 +966,14 @@ impl CompilerDiagnostic {
                 maximum,
             } => Self::bound_exceeded(
                 CompilerBoundResource::from_ir_kind(kind),
+                actual,
+                maximum,
+                primary_span,
+            ),
+            riffdb_contract_ir::IrValidationError::ConflictKeysExceeded {
+                actual, maximum, ..
+            } => Self::bound_exceeded(
+                CompilerBoundResource::CommandConflictKeys,
                 actual,
                 maximum,
                 primary_span,

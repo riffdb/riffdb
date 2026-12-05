@@ -346,42 +346,67 @@ fn derive_target_facts_core(
             None => evaluate_partition(&mut evaluator, None)?,
         };
 
-        let mut declared_conflict_keys = Vec::with_capacity(plan.locality().conflict_keys().len());
-        let conflict_elements = collection_elements.map_or_else(
-            || vec![None],
-            |elements| elements.iter().map(Some).collect(),
-        );
-        for element in conflict_elements {
+        // One declared key per derivation instance: a derivation owned by a
+        // binding repeated in the collection template once per element, every
+        // other derivation once. The plan proves that total within
+        // MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1; duplicates are removed when
+        // the keys are canonicalized for acquisition (ADR-0177 decision 2).
+        let derivations = plan
+            .locality()
+            .conflict_keys()
+            .iter()
+            .map(|derivation| (derivation.schema(), derivation.expressions()))
+            .chain(
+                plan.unique_conflicts()
+                    .iter()
+                    .map(|derivation| (derivation.schema(), derivation.expressions())),
+            )
+            .zip(
+                plan.conflict_derivations_repeat_per_element()
+                    .iter()
+                    .copied(),
+            )
+            .collect::<Vec<_>>();
+        if plan.locality().conflict_keys().len() + plan.unique_conflicts().len()
+            != plan.conflict_derivations_repeat_per_element().len()
+        {
+            return Err(EvaluationError::Integrity);
+        }
+        let mut declared_conflict_keys = Vec::new();
+        let mut declare = |element: Option<&CanonicalValue>,
+                           repeated: bool,
+                           keys: &mut Vec<ConflictKey>|
+         -> Result<(), EvaluationError> {
             let values = NormalizedInputValues {
                 input: normalized_input,
                 element,
                 selected_placeholders: &selected_placeholders,
             };
             let mut evaluation = evaluator.batch(&values);
-            for derivation in plan.locality().conflict_keys() {
-                let components = derivation
-                    .expressions()
+            for ((schema, expressions), derivation_repeats) in &derivations {
+                if *derivation_repeats != repeated {
+                    continue;
+                }
+                let components = expressions
                     .iter()
                     .map(|expression| evaluation.evaluate(*expression))
                     .collect::<Result<Vec<_>, _>>()?;
-                let key = derivation
-                    .schema()
-                    .encode_conflict(&components)
-                    .map_err(|_| EvaluationError::Integrity)?;
-                declared_conflict_keys.push(key);
+                keys.push(
+                    schema
+                        .encode_conflict(&components)
+                        .map_err(|_| EvaluationError::Integrity)?,
+                );
             }
-            for derivation in plan.unique_conflicts() {
-                let components = derivation
-                    .expressions()
-                    .iter()
-                    .map(|expression| evaluation.evaluate(*expression))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let key = derivation
-                    .schema()
-                    .encode_conflict(&components)
-                    .map_err(|_| EvaluationError::Integrity)?;
-                declared_conflict_keys.push(key);
+            Ok(())
+        };
+        declare(None, false, &mut declared_conflict_keys)?;
+        if let Some(elements) = collection_elements {
+            for element in elements {
+                declare(Some(element), true, &mut declared_conflict_keys)?;
             }
+        }
+        if declared_conflict_keys.len() > riffdb_types::MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1 {
+            return Err(EvaluationError::Integrity);
         }
 
         let mut binding_entity_keys = Vec::new();

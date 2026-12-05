@@ -266,6 +266,41 @@ contract BulkRowsRecovery version 1 {
   }
 }
 "#;
+/// Creates one `PutSingletonItems` command declaring
+/// `SINGLETON_ITEM_COUNT` SharedItem creates and one SharedPartition
+/// initialization. Every binding derives the SharedItems conflict key
+/// `(tenant_id)`, so the command declares 301 identical conflict derivations
+/// that deduplicate to one (ADR-0177 decision 2).
+pub(crate) const SINGLETON_ITEM_COUNT: usize = 300;
+
+fn bulk_rows_source() -> String {
+    let mut command = String::from(
+        "  command PutSingletonItems {\n    input request_id: uuid\n    input tenant_id: uuid\n",
+    );
+    for index in 0..SINGLETON_ITEM_COUNT {
+        command.push_str(&format!("    input item_{index}: uuid\n"));
+    }
+    command.push_str(
+        "    idempotency_key request_id\n    init_or_mutate SharedPartition(tenant_id) as partition initialize {\n      revision: 0,\n    }\n",
+    );
+    for index in 0..SINGLETON_ITEM_COUNT {
+        command.push_str(&format!(
+            "    create SharedItem(tenant_id, item_{index}) as stored_{index} else Exists {{}}\n"
+        ));
+    }
+    for index in 0..SINGLETON_ITEM_COUNT {
+        command.push_str(&format!("    set stored_{index}.revision = 1\n"));
+    }
+    command.push_str(
+        "    set partition.revision = partition.revision + 1\n    return SingletonsWritten { revision: partition.revision }\n  }\n}\n",
+    );
+    let body = BULK_ROWS_SOURCE
+        .trim_end()
+        .strip_suffix('}')
+        .expect("bulk rows contract closes");
+    format!("{body}{command}")
+}
+
 const FRAMEWORK_PROFILE_SOURCE: &str =
     include_str!("../../fixtures/adapters/framework-profile/riffdb/contract.riff");
 const PRINCIPAL: &str = "command-semantics-agent";
@@ -448,7 +483,7 @@ impl BulkRowsDatabase {
 
     fn from_path(path: PathBuf, scratch: Option<ScratchDir>) -> Self {
         let compiled =
-            compile_contract_source(BULK_ROWS_SOURCE).expect("bulk recovery contract compiles");
+            compile_contract_source(&bulk_rows_source()).expect("bulk recovery contract compiles");
         riffdb_contract_ir::ContractBundle::decode(compiled.canonical_bytes())
             .expect("bulk recovery bundle round trips");
         let checked_bundle = ValidatedContractBundle::from_compiler_bundle(compiled)
@@ -751,6 +786,106 @@ impl BulkRowsDatabase {
             digest_seed,
             admission_request_seed,
         )
+    }
+
+    /// Prepares `PutSingletonItems`, whose bindings all derive one conflict key.
+    pub(crate) fn prepare_singleton_items(
+        &self,
+        ports: &RedbOperationalPorts,
+        item_ids: &[[u8; 16]],
+        input_request_seed: u8,
+        digest_seed: u8,
+        admission_request_seed: u8,
+    ) -> CommandExecutionPreparation {
+        assert_eq!(item_ids.len(), SINGLETON_ITEM_COUNT);
+        let plan = self.command_plan("PutSingletonItems");
+        let mut by_name = BTreeMap::new();
+        by_name.insert(
+            "request_id".to_owned(),
+            CanonicalValue::Uuid(uuid_bytes(input_request_seed)),
+        );
+        by_name.insert(
+            "tenant_id".to_owned(),
+            CanonicalValue::Uuid(ORGANIZATION_ID),
+        );
+        for (index, item_id) in item_ids.iter().enumerate() {
+            by_name.insert(format!("item_{index}"), CanonicalValue::Uuid(*item_id));
+        }
+        let input = CanonicalRecord::new(
+            plan.input()
+                .record()
+                .fields()
+                .iter()
+                .map(|field| (field.id(), by_name[field.name()].clone()))
+                .collect(),
+        )
+        .expect("canonical singleton input");
+        let caller_key = canonical_uuid_text(input_request_seed);
+        self.prepare_command(
+            ports,
+            plan,
+            input,
+            &caller_key,
+            digest_seed,
+            admission_request_seed,
+        )
+    }
+
+    /// The single declared conflict key of `PutSingletonItems` after
+    /// deduplication, and how many keys it declared before.
+    pub(crate) fn singleton_declared_conflict_keys(
+        &self,
+        preparation_input: &[[u8; 16]],
+    ) -> (usize, usize) {
+        let plan = self.command_plan("PutSingletonItems");
+        let mut by_name = BTreeMap::new();
+        by_name.insert("request_id".to_owned(), CanonicalValue::Uuid(uuid_bytes(1)));
+        by_name.insert(
+            "tenant_id".to_owned(),
+            CanonicalValue::Uuid(ORGANIZATION_ID),
+        );
+        for (index, item_id) in preparation_input.iter().enumerate() {
+            by_name.insert(format!("item_{index}"), CanonicalValue::Uuid(*item_id));
+        }
+        let input = CanonicalRecord::new(
+            plan.input()
+                .record()
+                .fields()
+                .iter()
+                .map(|field| (field.id(), by_name[field.name()].clone()))
+                .collect(),
+        )
+        .expect("canonical singleton input");
+        let facts = derive_input_command_facts(plan, input).expect("singleton input facts");
+        let mut keys = facts.declared_conflict_keys().to_vec();
+        let declared = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        (declared, keys.len())
+    }
+
+    pub(crate) fn assert_singleton_items_present(
+        &self,
+        ports: &RedbOperationalPorts,
+        item_ids: &[[u8; 16]],
+    ) {
+        for item_id in item_ids {
+            assert!(
+                ports
+                    .read_entity(&self.shared_item_target(*item_id))
+                    .expect("read singleton item")
+                    .is_some(),
+                "every same-key create commits in the one atomic graph"
+            );
+        }
+        let partition = ports
+            .read_entity(&self.shared_partition_target())
+            .expect("read singleton summary")
+            .expect("singleton summary exists");
+        assert_eq!(
+            partition.entity_version(),
+            EntityVersion::new(1).expect("summary version one")
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -19,7 +19,8 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, ConflictKey, ConflictKeyHash, EntityKey, EntityTypeId,
-    LogicalTime, MAX_COMMAND_CONFLICT_KEYS_V1, RequestId, hash_conflict_key, hash_partition_key,
+    LogicalTime, MAX_COMMAND_CONFLICT_KEYS_V1, MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1, RequestId,
+    hash_conflict_key, hash_partition_key,
 };
 
 use crate::{
@@ -851,6 +852,12 @@ fn lower_conflict_keys(
     declared: &[ConflictKey],
     hash: &dyn Fn(&[u8]) -> ConflictKeyHash,
 ) -> Result<(Vec<ConflictKey>, Vec<ConflictKeyHash>), CommandAdmissionError> {
+    // The plan proves one declared key per derivation instance within
+    // MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1; the 256-key ceiling counts the
+    // keys after canonical deduplication (ADR-0177 decision 2).
+    if declared.len() > MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1 {
+        return Err(CommandAdmissionError::Integrity);
+    }
     let mut raw = declared.to_vec();
     raw.sort_unstable();
     raw.dedup();
@@ -2432,6 +2439,21 @@ contract ServiceValues version 1 {
         .expect_err("conflict count must be checked before hashing");
         assert!(matches!(error, CommandAdmissionError::Integrity));
         assert_eq!(hash_calls.get(), 0);
+
+        // Declared duplicates count once (ADR-0177 decision 2); the declared
+        // vector itself stays bounded.
+        let duplicates = vec![conflict(9); MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1];
+        let (keys, hashes) = lower_conflict_keys(&duplicates, &hash_conflict_key)
+            .expect("declared duplicates deduplicate to one key");
+        assert_eq!(keys, vec![conflict(9)]);
+        assert_eq!(hashes.len(), 1);
+        assert!(matches!(
+            lower_conflict_keys(
+                &vec![conflict(9); MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1 + 1],
+                &hash_conflict_key
+            ),
+            Err(CommandAdmissionError::Integrity)
+        ));
     }
 
     #[test]

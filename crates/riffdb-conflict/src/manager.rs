@@ -9,7 +9,10 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use riffdb_types::{ConflictKey, ConflictKeyHash, MAX_COMMAND_CONFLICT_KEYS_V1, hash_conflict_key};
+use riffdb_types::{
+    ConflictKey, ConflictKeyHash, MAX_COMMAND_CONFLICT_KEYS_V1,
+    MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1, hash_conflict_key,
+};
 
 use crate::cancellation::{CancellationRegistrationError, CancellationToken};
 use crate::telemetry::{
@@ -541,10 +544,14 @@ impl Acquisition {
         cancellation: CancellationToken,
     ) -> Self {
         let raw_key_count = keys.len();
-        let raw_count_error = (raw_key_count > MAX_COMMAND_CONFLICT_KEYS_V1).then_some(
+        // A command declares one key per derivation instance; its plan proves
+        // that count within MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1, so the raw
+        // vector is bounded before it is sorted. The acquisition ceiling
+        // counts keys after canonical deduplication (ADR-0177 decision 2).
+        let raw_count_error = (raw_key_count > MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1).then_some(
             ConflictError::InputKeyCountExceeded {
                 actual: raw_key_count,
-                maximum: MAX_COMMAND_CONFLICT_KEYS_V1,
+                maximum: MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1,
             },
         );
         if raw_count_error.is_none() {
@@ -825,10 +832,10 @@ impl Inner {
         cancellation: &CancellationToken,
     ) -> Result<Option<MutationLease>, ConflictError> {
         let raw_key_count = keys.len();
-        if raw_key_count > MAX_COMMAND_CONFLICT_KEYS_V1 {
+        if raw_key_count > MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1 {
             return Err(ConflictError::InputKeyCountExceeded {
                 actual: raw_key_count,
-                maximum: MAX_COMMAND_CONFLICT_KEYS_V1,
+                maximum: MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1,
             });
         }
         keys.sort();
@@ -1565,6 +1572,7 @@ mod tests {
 
     use riffdb_types::{
         AggregateTypeId, ConflictKey, ConflictKeyBuilder, MAX_COMMAND_CONFLICT_KEYS_V1,
+        MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1,
     };
 
     use super::{
@@ -1706,22 +1714,70 @@ mod tests {
         assert_eq!(manager.queued_waiters(), 0);
     }
 
+    // ADR-0177 decision 2: the 256-key ceiling counts keys after canonical
+    // deduplication. A command declares one key per mutation instance, so
+    // duplicates beyond 256 are ordinary and must be granted as one key.
+    // req: BLK-026
     #[test]
-    fn raw_key_count_is_bounded_before_duplicate_canonicalization() {
+    fn duplicate_keys_beyond_the_ceiling_are_granted_once_after_canonicalization() {
         let manager = manager();
-        let duplicate = key(1);
-        let raw_count = MAX_COMMAND_CONFLICT_KEYS_V1 + 1;
-        let input = (0..raw_count)
-            .map(|_| duplicate.clone())
+        let input = (0..=MAX_COMMAND_CONFLICT_KEYS_V1)
+            .map(|_| key(1))
+            .chain((0..=MAX_COMMAND_CONFLICT_KEYS_V1).map(|_| key(2)))
+            .collect::<Vec<_>>();
+
+        let lease = block_on(manager.acquire_mut(input, deadline(), CancellationToken::new()))
+            .expect("514 declared keys deduplicate to two");
+        assert_eq!(lease.key_count(), 2);
+    }
+
+    // More distinct keys than the ceiling are the existing typed refusal,
+    // whatever the duplicates around them.
+    // req: BLK-026
+    #[test]
+    fn distinct_keys_beyond_the_ceiling_are_too_many_keys() {
+        let manager = manager();
+        let input = (0..=MAX_COMMAND_CONFLICT_KEYS_V1)
+            .flat_map(|value| [key(value as u64), key(value as u64)])
             .collect::<Vec<_>>();
 
         assert_eq!(
             block_on(manager.acquire_mut(input, deadline(), CancellationToken::new()))
-                .expect_err("raw vector rejects even though it would deduplicate to one key"),
-            ConflictError::InputKeyCountExceeded {
-                actual: raw_count,
+                .expect_err("257 distinct keys exceed the ceiling"),
+            ConflictError::TooManyKeys {
+                actual: MAX_COMMAND_CONFLICT_KEYS_V1 + 1,
                 maximum: MAX_COMMAND_CONFLICT_KEYS_V1,
             }
+        );
+        assert_eq!(manager.queued_waiters(), 0);
+    }
+
+    // The raw vector stays bounded before it is sorted: no command can declare
+    // more keys than MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1, so a longer vector
+    // is refused without canonicalizing it.
+    // req: BLK-026
+    #[test]
+    fn raw_key_count_is_bounded_by_the_declared_key_ceiling() {
+        let manager = manager();
+        let raw_count = MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1 + 1;
+        let input = (0..raw_count).map(|_| key(1)).collect::<Vec<_>>();
+
+        assert_eq!(
+            block_on(manager.acquire_mut(input, deadline(), CancellationToken::new()))
+                .expect_err("raw vector beyond the declared-key ceiling rejects"),
+            ConflictError::InputKeyCountExceeded {
+                actual: raw_count,
+                maximum: MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1,
+            }
+        );
+        let input = (0..MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1)
+            .map(|_| key(1))
+            .collect::<Vec<_>>();
+        assert!(
+            manager
+                .try_acquire_mut(input, deadline(), CancellationToken::new())
+                .expect("the inclusive declared-key ceiling is accepted")
+                .is_some()
         );
         assert_eq!(manager.queued_waiters(), 0);
     }
