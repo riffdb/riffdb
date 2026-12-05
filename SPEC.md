@@ -11044,7 +11044,8 @@ behavior:
   entity MUST choose only among candidates its binding operation's policy
   admits, evaluated in canonical index order in the selection's read view, so
   that its outcome equals the outcome with every hidden candidate absent
-  (ADR-0425).
+  (ADR-0425). Hidden work is charged only to the fixed hidden-work ceilings of
+  ADR-0427 decision 7.
 - `RAP-007`: Unauthorized rows MUST have indistinguishable absence and MUST NOT
   affect released count, rank, page identity, cursor, aggregate, output,
   diagnostic, or observable work class beyond an explicitly accepted bounded-
@@ -11053,11 +11054,16 @@ behavior:
   for a missing row; a binding with no absence outcome MUST refuse the command
   with nothing persisted. Occupancy disclosed by create, initialize, unique,
   delete-restrict, and cascade checks is the accepted bounded inference for
-  commands, and no command discloses a hidden row's field values, version, or
-  count (ADR-0424). For indexed selection, the accepted bounded inference is
-  that a prefix holding the fixed inspection ceiling of hidden candidates ahead
-  of every admitted one ends the command with the resource-limit failure, which
-  carries no count, position, or key (ADR-0425).
+  commands, and no command discloses a hidden row's field values or version, or
+  any count of hidden rows other than a cascade's child count up to its
+  declared maximum (ADR-0424). For indexed selection, the accepted bounded
+  inference is that a prefix holding the fixed inspection ceiling of hidden
+  candidates ahead of every admitted one ends the command with the
+  resource-limit failure, which carries no count, position, or key (ADR-0425).
+  Hidden rows MUST NOT change any observable answer for a caller, as defined in
+  ADR-0427; the accepted inferences are exactly ADR-0427 decision 5. A released
+  commit position discloses database commit volume only, and an event position
+  names its rank among the commit's events visible to the caller.
 - `RAP-008`: Protected output MUST revalidate current policy/capability revision
   before release. Revocation/narrowing MUST remove no-longer-visible live values
   and close or reset streams before further delivery.

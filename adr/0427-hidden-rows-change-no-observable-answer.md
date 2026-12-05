@@ -1,11 +1,11 @@
 ---
 adr: "0427"
 title: Hidden Rows Change No Observable Answer
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-05
-accepted: null
-acceptance: null
+accepted: "2026-12-05"
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac'
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.

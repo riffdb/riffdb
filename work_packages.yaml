@@ -45736,3 +45736,59 @@ work_packages:
       when re-run alone; the journaled_transitions latency test passed alone on the preceding run
       and is under separate flake triage. ./scripts/check-generated passes at every commit of
       the package.
+- id: WP-1026
+  name: Hidden rows change no observable answer, with fixed hidden-work ceilings and per-caller positions
+  tier: guarantee
+  depends_on: [WP-1022, WP-1023]
+  objective: After exact acceptance of ADR-0427, and after the rowpolicy-followups and
+    auth-before-readiness branches land, close the observable channels of decisions 1 to 4 for
+    every surface, release per-caller event ranks (decision 6), charge hidden work only to the fixed
+    ceilings with bounded_progress or ResourceLimit (decision 7), add the policy-aligned index lint
+    (decision 8), and publish the threat-model page (decision 9).
+  requirements: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
+  required_adrs: [ADR-0427, ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0080, ADR-0086, ADR-0174, ADR-0062, ADR-0391, ADR-0004, ADR-0339]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0427-hidden-rows-change-no-observable-answer.md
+  - crates/riffdb-policy/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-client-python-native/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-query-executor/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-projection/**
+  - crates/riffdb-outbox/**
+  - crates/riffdb-contract-compiler/**
+  - crates/riffdb-diagnostics/**
+  - proto/riffdb/**
+  - clients/**
+  - fixtures/**
+  - tests/**
+  - docs/**
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - "Decisions 1 to 4: consumer status, cascade effects, live deliveries, replay counting and scanned-row work answered as for C-equivalent executions, each with its RED test."
+  - "Decision 6: per-caller event ranks within a commit for positions, causing_event_id, cursors, observed_upper, CommitToken and ProjectionFrontier."
+  - "Decision 7: the fixed hidden-work ceilings per surface, the typed bounded_progress query result on every transport and SDK, and ResourceLimit with \"hidden work ceiling\" elsewhere."
+  - "Decision 8: the policy-aligned index lint as a warning that changes no bundle bytes, identity or exit status, with source-span snapshots."
+  - "Decision 9: docs/security/ROW-SECURITY.md, linked from docs/SUMMARY.md."
+  - "Proofs OBL-0427-1 to 6, each RED on main first, declared in ADR-0427's front matter in the package's RED-test commit."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1026
+  - ./scripts/ci-all
+  exit_gate: Through a real riffdbd under production durability, on gRPC, MCP, CLI and each SDK, a
+    protected caller's answers, positions and work outcomes are identical with 0 and with ceiling - 1
+    hidden candidates, and past the ceiling differ only as decision 7 states.
+  standing_design_tests:
+    interface_safety: No request field, flag, tool argument, option or contract construct can raise a hidden-work ceiling, opt out of per-caller ranks, or learn a hidden row's count, position or key beyond decision 5.
+    scale: Hidden work per request is bounded by a fixed ceiling per surface and per-commit rank mapping by MAX_EVENT_INTENTS; nothing scales with hidden population.
+  human_review_triggers: *id001
