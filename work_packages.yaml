@@ -45661,11 +45661,15 @@ work_packages:
   - crates/riffdb-query-module/**
   - crates/riffdb-diagnostics/**
   - crates/riffdb-catalog/src/query_module.rs
+  - crates/riffdb-service/src/service.rs
+  - crates/riffdb-service/src/symbolic_query.rs
   - crates/riffdb-cli/**
   - fixtures/compatibility/operation-adapters-v1/riffdb-cli/app.rs.in
   - fixtures/compatibility/public-adapter-freeze-v1.tsv
+  - fixtures/editor-grammar/highlights-v1.json
   - fixtures/riffql/**
   - docs/**
+  - release/RELEASE_NOTES.md
   deliverables:
   - "Decisions 1 and 2: index option fields resolved by id, and reference partition routes compared only at matching arity, each refused with its existing diagnostic."
   - "Decisions 3 and 4: the shared depth rule in the contract parser, MAX_EXPRESSION_DEPTH in RiffQL and MAX_PREDICATE_DEPTH in reactive, and the expression_nesting bound resource."
