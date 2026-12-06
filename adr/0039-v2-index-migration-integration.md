@@ -989,22 +989,14 @@ These are not public-boundary proofs and are not RED first:
 ### Context
 
 redb rewrites the partition's observation row and the lineage's health row
-once per vector transition (`apply_vector_observation`), and the journal frame
-keeps every put. The encoded bound therefore charges every transition one
-observation row at its maximum: 256 model counts with two 256-byte names
-each, about 138 KB. The command-prefix copy doubles that.
-
-A command with 32 vector productions, such as `CreateTag`, is bounded at
-9,070,946 bytes, so under the 4 MiB cap it answers `ResourceLimit`. About 14
-vector productions fit in one command. Charging a row at its stored size would
-fit more. But the observation row aggregates a partition and the health row a
-lineage, so their size depends on rows the caller may not see. ADR-0427
-decisions 2 and 3(c) forbid a `ResourceLimit` answer that depends on such a
-size, and decision 5 accepts no such inference.
-
-Amendment 2 also reserves 64 KiB for each started and terminal service
-audit. A typical audit is a few hundred bytes, so an epoch holds about 40
-typical commands instead of 256.
+once per vector transition, and the journal frame keeps every put. So the
+encoded bound charges each transition one observation row at its maximum
+(256 models with two 256-byte names each, about 138 KB), doubled by the prefix
+copy. `CreateTag` (32 vector productions) is bounded at 9,070,946 bytes and
+answers `ResourceLimit` under the 4 MiB cap. Charging a stored row's size
+instead would depend on rows the caller may not see, which ADR-0427 forbids.
+Amendment 2's 64 KiB per service audit also limits an epoch to about 40
+typical commands, not 256.
 
 ### Decision
 
@@ -1013,15 +1005,12 @@ typical commands instead of 256.
      (`MAX_VECTOR_MODELS_PER_OBSERVATION`, down from 256).
    - A model identity and a model version are each at most 128 bytes
      (`MAX_MODEL_STRING_LEN`, down from 256).
-   - The health row keeps its 256-field ceiling, which the compiler already
-     bounds from below.
-   - Maximum observation row. Each model-count entry is `2 x (1 + 2 + 128)`
-     for the names plus 11 for the count, so 273 bytes, or 276 with its field
-     framing. The fixed part is the 256-byte lineage (259 framed), the
-     4,096-byte partition key (4,099), two `u32` identifiers (6 each) and
-     three `u64` counters (11 each), so 4,403 bytes. The payload is
-     `4,403 + 32 x 276 = 13,235` bytes, and the envelope is 13,251 bytes
-     with the 16-byte compact header.
+   - The health row keeps its 256-field ceiling, bounded by item 5.
+   - Maximum observation row: each model entry is `2 x (1 + 2 + 128) + 11 =
+     273` bytes, 276 framed; the fixed part is the lineage (259), partition
+     key (4,099), two `u32` (6 each) and three `u64` (11 each), 4,403 bytes.
+     Payload `4,403 + 32 x 276 = 13,235`; envelope 13,251 with the 16-byte
+     compact header.
    - Maximum health row. Each field entry is two `u32` (6 each) and three
      `u64` (11 each), so 45 bytes, or 47 framed. The payload is
      `259 + 256 x 47 + 11 = 12,302` bytes, and the envelope is 12,318 bytes.
@@ -1038,8 +1027,10 @@ typical commands instead of 256.
 3. **Each row is charged at its type maximum.**
    - Each distinct observation row the command's visible transitions touch is
      charged one 13,251-byte envelope.
-   - The health row is charged one 12,318-byte envelope when the command has
-     any visible vector transition or any reserve under item 4.
+   - The health row is charged one 12,318-byte envelope, once per command,
+     when the command has any visible vector transition or any reserve under
+     item 4. A command touches one contract lineage, so it has one health
+     row.
    - The command-prefix copy is charged once more, as for every item.
    - The charge reads no stored row: there is no base read and no ledger
      entry for these rows. It depends only on the command's plan and types,
@@ -1055,24 +1046,23 @@ typical commands instead of 256.
    - The set of rows is fixed by the plan. A reserved row that is also a
      visible row is charged once.
    - A hidden delete never adds a model, so it cannot reach item 5's refusal.
-5. **Refusals before the sequence.**
-   - A model identity or version over 128 bytes is refused when the command's
-     input is validated, as the existing `InvalidValue` validation error
-     (`INVALID_ARGUMENT`), before evaluation.
-   - A visible transition that would add a 33rd live model to its observation
-     row answers the non-retryable `ResourceLimit` before the sequence, with
-     Amendment 1 item 2's guarantees, never `OutcomeUnknown`. Today that
-     fails at staging, after the sequence.
-   - The check reads the transaction-current row at the affected-epoch read.
-     The epoch ledger also records, per row, the models that reserved but
-     unstaged commands add. A command that would pass 32 only because of an
-     earlier command in the epoch gets `BatchFull` and is retried in a fresh
-     epoch.
-   - This refusal does read the row, so its answer depends on models that
-     rows hidden from the caller may hold. That is one bit: whether the
-     partition's field already holds 32 other live models. This amendment
-     names it as an inference for ADR-0427 decision 5, to be accepted with
-     this text or replaced.
+5. **Model revisions are bounded by the contract.**
+   - A command's embedding model must equal its field's declared production
+     model (ADR-0136 decision 4), so a row's models are revisions the field
+     has declared.
+   - Contract activation refuses, with a source-spanned diagnostic, a
+     revision that would give one vector field a 33rd declared model
+     revision over its lineage's activated history, or give one lineage a
+     257th declared (entity type, vector field) pair.
+   - The compiler refuses a model identity or version over 128 bytes, and
+     bundle decode refuses one.
+   - No command reads a row to apply these limits. A row past either maximum
+     at staging is an integrity defect.
+   - Activation history: the catalog already keeps every activated bundle of
+     a lineage (`ValidatedCatalogHistory::active_lineage_bundles`), and each
+     bundle carries its fields' production specs. So activation counts a
+     field's distinct declared (identity, version) pairs across them, and the
+     activation record gains nothing.
 6. **Service audits are charged at their size.**
    - Command audits travel in the command capsule (`capsulate_command_rows`).
      The started record is fully known before the reservation and commits in
@@ -1095,23 +1085,41 @@ typical commands instead of 256.
    - `CreateTag`, 32 vector fields: 32 observation rows and one health row
      come to `2 x (32 x 13,251 + 12,318) = 872,700` bytes. Its evidence rows
      and one small post-image add well under 100 KB, so it fits 4,194,304.
-   - The `BLK-070` shape: 1,000 entities in one partition, one small embedding
-     each. Its 1,086,213 bytes without vectors, plus one observation row and
-     the health row (`2 x 25,569 = 51,138`), plus two evidence rows per
-     entity of about 450 bytes at its key and lineage sizes, charged twice
-     (about 900,000), come to about 2.04 MB.
-9. **Breaking change.** A store holding a row with more than 32 models or
-   longer names was written by an earlier writer. Amendment 2 decision 7's
-   writer identity already refuses that store before open, so nothing is
-   converted.
+   - The `BLK-070` shape: 1,000 entities in one partition, each with one
+     4-dimension `f32` embedding. The sum, about 2.09 MB, is:
+     - 1,086,213 bytes without vectors;
+     - the embedding values in the post-images, at most 24 bytes each,
+       charged twice (48,000);
+     - one observation row and the health row (`2 x 25,569 = 51,138`);
+     - two evidence rows per entity of about 450 bytes at its key and lineage
+       sizes, charged twice (about 900,000).
+   - That command has 1,001 authoritative mutation instances, the count
+     ADR-0177's 4,096 ceiling applies to. Its about 4,008 journal mutations
+     (2,005 today, plus two evidence rows per entity and the two maintained
+     rows) are journal items, and the 4,096 ceiling does not count them.
+     Amendment 2's frame admission bounds them, which admits 4 MiB up to
+     14,606 mutations.
+9. **Breaking change.**
+   - A store holding a row with more than 32 models or longer names was
+     written by an earlier writer. Amendment 2 decision 7's writer identity
+     already refuses that store before open, so nothing is converted.
+   - A contract naming a model over 128 bytes stops compiling. One whose
+     field has declared more than 32 model revisions stops activating. Each
+     field therefore has 32 model revisions for its lineage's life before
+     1.0. `riffdb application check` runs across the downstream adapters
+     during implementation, naming any that break.
+10. **Fixtures.** `StoredVectorObservationV1` and
+    `StoredVectorHealthObservationV1` register the generic `max-payload-bytes`
+    of 2,097,152 (`fixtures/proto/durable-readable-registry.txt`), not a
+    row-specific bound. The new maxima are enforced in code and charged by
+    item 3, so no registry or record-bound fixture is regenerated.
 
 ### SPEC text
 
 - `VEC-002`: "a model identity string, and a model version string" becomes "a
   model identity string and a model version string of at most 128 bytes each".
-- `VEC-012`: append "One field of one partition holds at most 32 live model
-  revisions; a write that would add a 33rd answers `ResourceLimit` with
-  nothing written."
+- `VEC-012`: append "One vector field declares at most 32 model revisions over
+  its lineage; activation refuses a 33rd."
 
 ### What else changes
 
@@ -1120,18 +1128,18 @@ typical commands instead of 256.
   - Fold the observation rows in `apply_vector_observation`.
   - Replace the per-transition maxima in the encoded bound with item 3's
     per-row charge and item 4's reserve.
-  - Add the model check and the per-row model ledger.
+  - Add the activation and compiler refusals.
   - Give `command_frame_bound` the two audit charges.
 - **Handbook:** `docs/contracts/BOUNDED-COMMANDS.md` and the vector pages
-  state the two limits and the refusals.
+  state the two limits and where they are refused.
 
 ### Interface safety
 
 No request field, option or contract clause raises a limit, picks the
 answer, or skips a charge. The row charges are fixed by the plan and the
-types. Name lengths are checked on input. The model refusal and frame
-admission apply to every command alike, and staging past the reservation
-remains an integrity failure before the seal.
+types. The model limits are contract limits, refused at compilation and
+activation. Frame admission applies to every command alike, and staging past
+the reservation remains an integrity failure before the seal.
 
 ### Proof
 
@@ -1145,15 +1153,20 @@ public boundary under group durability:
   margin, with hidden children carrying evidence.
 - `a_detached_group_sharing_an_observation_row_commits`: detached commands
   sharing one observation row and the health row each commit.
-- `a_thirty_third_model_answers_resource_limit`: nothing is written, a retry
-  answers the same, and the next command commits.
-- `an_overlong_model_name_is_refused_as_invalid`.
 - `typical_commands_fill_an_epoch_to_the_command_ceiling`: 256 commands queued
   behind a held writer commit as one group.
+
+At compilation and activation, each with a source-span snapshot:
+- `a_thirty_third_model_revision_is_refused_at_activation`, by the compiler
+  and by activation.
+- `a_two_hundred_fifty_seventh_vector_field_pair_is_refused_at_activation`.
+- `an_overlong_model_name_is_refused_as_invalid`, by the compiler.
 
 These are not public-boundary proofs:
 - A redb unit test shows one put per row per command, including with
   interleaved withheld transitions, and each put within its row's maximum.
+- A redb unit test shows that a 33rd model reaching staging is an integrity
+  failure.
 - A storage-api unit test shows, at the maximum principal, target and approval
   shapes, that the started charge equals its capsule encoding and that the
   terminal charge dominates its own.
