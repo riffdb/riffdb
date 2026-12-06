@@ -45761,6 +45761,7 @@ work_packages:
   - tests/replication_control_plane/**
   - docs/**
   - release/RELEASE_NOTES.md
+  - crates/riffdb-cli/src/cli.rs
   deliverables:
   - "Items 1 and 3: the transport's member binding reaches the service; a member-bound StreamChangelog appends no audit row, is served while admission is closed for a hand-off and refused before it starts while closed for any other reason; every unbound stream keeps its audit."
   - "Item 2: RDB-LOG-0313 and RDB-LOG-0314 with node id, phase and reason class only, rate-limited per member, code and reason with a suppressed count and a bounded tracked set, documented in the operations handbook."
