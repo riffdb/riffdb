@@ -242,6 +242,16 @@ impl Shared {
             .map(|_| BindingMembership::Applied(state.membership.clone()))
     }
 
+    /// The log index of the membership entry the state machine last
+    /// applied; `None` before any.
+    pub(crate) fn applied_membership_index(&self) -> Option<u64> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .membership_log_id
+            .map(|log_id| log_id.index)
+    }
+
     /// The recorded identities of every member but `member`, as binding
     /// reads them.
     pub(crate) fn other_identities(&self, member: ControlNodeIdV1) -> Vec<String> {

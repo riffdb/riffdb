@@ -830,13 +830,16 @@ impl Binding {
     }
 
     /// The membership entry the leader last appended has committed: no
-    /// membership change is in flight in the library.
+    /// membership change is in flight in the library. Applied is read from
+    /// the state machine, which records an entry before the library
+    /// publishes its metrics, so a change whose append has returned is never
+    /// still reported in flight.
     pub(crate) fn membership_committed(&self) -> bool {
         let Ok(metrics) = self.leader_metrics() else {
             return false;
         };
         let appended = (*metrics.membership_config.log_id()).map(|log_id| log_id.index);
-        let applied = metrics.last_applied.map(|log_id| log_id.index);
+        let applied = self.shared.applied_membership_index();
         appended <= applied
     }
 
