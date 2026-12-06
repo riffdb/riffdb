@@ -1081,7 +1081,7 @@ projections—until `live_seq - stage_seq <= 32`. Any base or delta constraint o
 transform failure MUST abort cleanly to `FailedClosed`, releasing the V3 hold
 and removing the stage with zero disruption to live `v1`. Final `CuttingOver`
 MUST hold writes while reads continue on `v1`, behind the bounded
-`CutoverHoldGate` (at most 4,096 waiters, the park ceiling before retryable `StorageUnavailable` until the cutover activates, then the request's own deadline), propose one `ContractMigrationCutover`, and swap the
+`CutoverHoldGate`, which admits and parks only a request already authenticated against the database; a request that arrives while the committed swap has no route to authenticate against waits for the successor's routes without a waiter slot or inbound permit, then authenticates (at most 4,096 waiters, the park ceiling before retryable `StorageUnavailable` until the cutover activates, then the request's own deadline), propose one `ContractMigrationCutover`, and swap the
 generation only after the followers required by `MIG-023` have durably prepared
 it; an attempt that is not prepared, or cannot begin its swap with the swap budget left of the park ceiling, MUST be withdrawn before it activates, with every stage retained, and proposed again after a backoff; after ten consecutive such attempts the migration MUST pause with the cause in its status; and the primary MUST release parked requests into
 the generation that survives.

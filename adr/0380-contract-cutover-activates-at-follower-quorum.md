@@ -5,12 +5,12 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at 289e63bc0; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at 0bce7b205; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at f7ef7daf1'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at 289e63bc0; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at 0bce7b205; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at f7ef7daf1; Amendment 4 accepted in session, 2026-12-06, exact text as it stands at 596005f0b'
 requires: [ADR-0352, ADR-0337, ADR-0353, ADR-0387]
 amends: [ADR-0352, ADR-0353]
 supersedes: []
 requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010, CQA-001, CQA-002, CQA-003, CQA-004, CQA-005, CQA-006, CQA-007, CQA-008, CQA-009, CQA-010, CQA-011, CQA-012, CQA-013, CQA-014, CQA-015, CQA-016, CQA-017]
-packages: [WP-953, WP-958, WP-959, WP-960, WP-955, WP-1013]
+packages: [WP-953, WP-958, WP-959, WP-960, WP-955, WP-1013, WP-1031]
 # No deferred obligation: no proof exists before building. Each planned proof
 # is a pending requirement CQA-001..CQA-017 owned by the package that was to
 # deliver it, worded in
@@ -164,7 +164,7 @@ never fails because of a cutover.
 8. **Interface safety.** No application, CLI, MCP, SDK or configuration surface changes. No caller can extend the hold, activate past D, withdraw after `Activating`, or change the bound; pause and resume remain the only controls. A writer parks at most once per attempt: within the ceiling while the attempt can still end, and after `Activating` until the release or its own deadline. No write is refused because of a cutover; the waiter cap of 4,096 still bounds the park.
 9. **Proofs (WP-1013).** Real daemons under production durability, written first and RED on main, in `tests/storage_recovery/online_cutover_hold_deadline.rs`: `a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write` (a test-fixtures delay before the commit point on the first two attempts, under local and quorum acknowledgement: no write fails, two `Deadline` withdrawals, the follower's markers deleted, then activation); `an_overrunning_committed_swap_delays_parked_writes_without_failing_them` (a test-fixtures delay after `Activating` pushes the swap past 3 s: every parked write succeeds on the successor, and one whose own deadline passes gets the deadline outcome); `a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion` (a process kill just before and just after the `Activating` write); `exhausted_attempts_pause_with_the_cause_in_status` (a persistent delay: ten attempts, then `PAUSED` with `last_withdrawal = DEADLINE` and no failed write; resume cuts over once it is lifted). **[U] Verify first, stop if false:** under the WP-1009 load the committed phase stays within 1,550 ms once the stage opens before the hold.
 
-### Amendment 4: authenticate, then park (proposed 2026-12-05, revised 2026-12-06; exact text not yet accepted)
+### Amendment 4: authenticate, then park (accepted 2026-12-06)
 
 The review of ADR-0391 Amendment 1 at 0a21c7e78 found that admission to the cutover gate precedes authentication. **[R]** On gRPC, `GrpcInboundService::call` takes a global inbound permit (`MAX_CONCURRENT_GRPC_INBOUND_REQUESTS`, 256, `server.rs:673`, `:1834`), then the `CutoverHoldGate` permit, and parks, all before `pre_admit_http_request` authenticates. REST takes an in-flight permit first as well (`http_ingress.rs:817`). Hosted MCP and HTTP ingress park in the gate's FIFO as a read before they authenticate (`wait_for_authentication`, `cutover_hold_gate.rs:606`, Amendment 3 item 3). An anonymous caller therefore sees a cutover by timing. Its parked requests also hold inbound permits, and on gRPC the 256-permit cap runs out before the 4,096 waiter slots: one remote peer may hold 16 pre-authentication connections of 64 streams each. Authenticated requests then get `Overloaded`, or `StorageUnavailable` once the waiter slots fill, which breaks "a write never fails because of a cutover". Maintainer decision, 2026-12-05: authenticate, then park.
 

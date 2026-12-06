@@ -46069,3 +46069,65 @@ work_packages:
     interface_safety: Leak injectors exist only under test-fixtures, and no exemption, canonicalisation or seed is configurable outside the committed registries.
     scale: The gate runs a fixed seed set and population size within its stated runtime bound, independent of the number of production rows.
   human_review_triggers: *id001
+- id: WP-1031
+  name: A cutover parks only an authenticated request, and the committed swap is waited out without a slot
+  tier: guarantee
+  depends_on: [WP-1013]
+  objective: After exact acceptance of ADR-0380 Amendment 4, authenticate every request against its
+    database before it takes an inbound permit or a cutover gate permit (item 1), wait out the
+    committed swap without a waiter slot or inbound permit, bounded by the request's deadline and the
+    connection's pre-authentication answer deadline on every surface including gRPC (item 2),
+    authenticate the three gate-skipping routes first (item 3), and install item 5's MIG-022 text.
+  requirements: [MIG-022, NET-008]
+  required_adrs: [ADR-0380, ADR-0391, ADR-0394]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0380-contract-cutover-activates-at-follower-quorum.md
+  - crates/riffdb-api-grpc/src/server.rs
+  - crates/riffdb-api-grpc/src/lib.rs
+  - crates/riffdb-api-grpc/src/maintenance.rs
+  - crates/riffdb-api-grpc/src/offline_maintenance.rs
+  - crates/riffdb-server/src/cutover_hold_gate.rs
+  - crates/riffdb-server/src/connection_auth.rs
+  - crates/riffdb-server/src/telemetry_ingress.rs
+  - crates/riffdb-server/src/hosted_mcp.rs
+  - crates/riffdb-server/src/http_ingress.rs
+  - crates/riffdb-server/src/lifecycle.rs
+  - crates/riffdb-server/src/lifecycle_service.rs
+  - crates/riffdb-server/src/hibernation.rs
+  - crates/riffdb-server/src/daemon.rs
+  - crates/riffdb-server/src/daemon_online_migration.rs
+  - crates/riffdb-server/src/daemon_promotion_retry_route.rs
+  - crates/riffdb-server/src/replication_transport_tests.rs
+  - crates/riffdb-server/tests/cutover_hold_gate_cancellation.rs
+  - crates/riffdb-server/tests/fixtures/online_cutover_daemon.rs
+  - crates/riffdb-testkit-server/Cargo.toml
+  - tests/storage_recovery/online_cutover_hold_deadline.rs
+  - tests/storage_recovery/online_cutover_authenticate_then_park.rs
+  - tests/grpc/grpc_end_to_end.rs
+  - tests/grpc/stream_event_consumer_cutover.rs
+  - tests/grpc/anonymous_lifecycle_probes.rs
+  - docs/security.md
+  - docs/reference/ERRORS.md
+  - docs/contracts/MIGRATIONS.md
+  - docs/configuration.md
+  - release/RELEASE_NOTES.md
+  - .config/nextest.toml
+  deliverables:
+  - "Item 1: on gRPC, REST and hosted MCP a request selects its database and authenticates before it takes an inbound permit or a gate permit; a failed authentication is answered at once, never parked; a parked request is admitted after release under the principal it authenticated as."
+  - "Item 1, ADR-0394: RestoreOfflineBackup and RestoreArchivedBackup take the gate permit in their handlers after decoding and authenticating; bootstrap CreateCapability and Health take none."
+  - "Item 2: a request arriving in the committed swap waits for the successor's routes holding no waiter slot and no inbound permit, until the install, its own deadline or shortly before its connection's pre-authentication deadline (now wired into gRPC); a wait that ends first answers retryable StorageUnavailable on every surface; wait_for_authentication's waiter-slot park is removed."
+  - "Item 3: StreamChangelog, PromoteFollower and DemotePrimaryToFollower authenticate first and wait as item 2 says, holding no inbound permit."
+  - "Item 5: the MIG-022 text installed in SPEC.md by the acceptance commit."
+  - "Item 8: an_anonymous_caller_neither_parks_nor_holds_a_waiter_slot_during_a_cutover (with a restore carrying an unissued bearer that never parks and is refused) and a_request_in_the_committed_swap_authenticates_after_the_successor_installs, on real daemons under production durability, written first and RED on main."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1031
+  - ./scripts/ci-all
+  exit_gate: During a held cutover no anonymous or unissued-credential request parks, holds a waiter
+    slot or an inbound permit; more than 256 anonymous gRPC streams during a held committed swap
+    leave an authenticated write to succeed after the install with no Overloaded answer.
+  standing_design_tests:
+    interface_safety: No field, flag or configuration is added and no caller chooses the order; the inbound permits and the waiter bound limit authenticated callers only.
+    scale: Waiting requests are bounded by the pre-authentication connection pools (256 per listener, 16 per remote peer by default, times max_streams_per_connection) and hold no permit or slot; the 4,096 waiters and 256 inbound permits are unchanged.
+  human_review_triggers: *id001
