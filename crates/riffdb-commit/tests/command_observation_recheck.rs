@@ -3737,3 +3737,96 @@ fn a_compact_store_refuses_a_command_its_frame_cannot_hold() {
         "BulkPut"
     );
 }
+
+/// One `Tag` or `Label` create in `ORG` with every vector production
+/// embedded, under its own idempotency key.
+fn embedded_create(
+    harness: &Harness,
+    command: &'static str,
+    id: [u8; 16],
+) -> CommandExecutionPreparation {
+    let key = if command == "CreateTag" {
+        "tag_id"
+    } else {
+        "label_id"
+    };
+    let mut fields = vec![
+        ("org_id", CanonicalValue::Uuid(ORG)),
+        (key, CanonicalValue::Uuid(id)),
+    ];
+    fields.extend(embedding_fields());
+    harness.prepare(command, fields)
+}
+
+/// ADR-0039 Amendment 3: each maintained vector row is put once per command
+/// and charged at its bounded type maximum, so `CreateTag`'s 32 vector
+/// productions fit the 4 MiB command write cap, on a fresh store and again
+/// over the rows the first tag wrote. RED against Amendment 2 as implemented
+/// in WP-1030: 32 maximal observation rows answered `ResourceLimit`.
+// req: TXN-041, VEC-002
+#[test]
+fn a_tag_with_thirty_two_vector_fields_commits() {
+    let harness = Harness::new("tag-thirty-two", 0x5a);
+    for ordinal in 0..2u8 {
+        let mut id = [0x5a; 16];
+        id[0] = 0xd0;
+        id[1] = ordinal;
+        let result = harness
+            .execute(embedded_create(&harness, "CreateTag", id))
+            .expect("CreateTag completes");
+        assert_eq!(answer_of(&harness, "CreateTag", &result), "TagCreated");
+    }
+}
+
+/// ADR-0039 Amendment 3: detached commands in one epoch that share one
+/// observation row and the lineage health row each commit, and a following
+/// command commits. RED against Amendment 2 as implemented in WP-1030.
+// req: TXN-041
+#[test]
+fn a_detached_group_sharing_an_observation_row_commits() {
+    let harness = Harness::new("shared-observation-row", 0x5b);
+    let group = (0..6u8)
+        .map(|ordinal| {
+            let mut id = [0x5b; 16];
+            id[0] = if ordinal % 2 == 0 { 0xd0 } else { 0xe0 };
+            id[1] = ordinal;
+            embedded_create(
+                &harness,
+                if ordinal % 2 == 0 {
+                    "CreateTag"
+                } else {
+                    "CreateLabel"
+                },
+                id,
+            )
+        })
+        .collect();
+    let results = harness.execute_group_behind_held_writer(harness.holder(0x5b), group);
+    for (ordinal, result) in results.iter().skip(2).enumerate() {
+        let command = if ordinal % 2 == 0 {
+            "CreateTag"
+        } else {
+            "CreateLabel"
+        };
+        let expected = if ordinal % 2 == 0 {
+            "TagCreated"
+        } else {
+            "LabelCreated"
+        };
+        assert_eq!(
+            answer_of(&harness, command, result),
+            expected,
+            "member {ordinal}"
+        );
+    }
+    let mut id = [0x5b; 16];
+    id[0] = 0xe0;
+    id[1] = 0x7f;
+    let following = harness
+        .execute(embedded_create(&harness, "CreateLabel", id))
+        .expect("CreateLabel completes");
+    assert_eq!(
+        answer_of(&harness, "CreateLabel", &following),
+        "LabelCreated"
+    );
+}
