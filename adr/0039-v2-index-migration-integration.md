@@ -969,3 +969,155 @@ These are not public-boundary proofs and are not RED first:
   maximum-key 4,096 shape is refused at compilation, and its runtime
   counterpart answers `ResourceLimit`. `BLK-070`'s 1,000-entity test passes
   unchanged (encoded 1,086,213 bytes, frame 1,154,045 at 2,006 mutations).
+
+## Amendment 3 — vector observation rows and service audits are charged at their size (proposed)
+
+- **Status:** Proposed 2026-12-05.
+- **Amends:** Amendment 2 decision 2's service-audit term ("up to 64 KiB
+  each") and its ledger (decision 3); the encoded upper bound's charge of one
+  maximal vector-observation row per vector transition and one maximal health
+  row per command.
+- **Package:** WP-1030, before its closure.
+
+### Context
+
+The encoded upper bound charges every vector transition one observation row
+at its maximum: 256 model counts of two 256-byte strings, about 138 KB. The
+command-prefix copy doubles it. A command with 32 vector productions, such as
+`CreateTag`, is bounded at 9,070,946 bytes, so under Amendment 2's 4 MiB cap it
+answers `ResourceLimit`. At most about 14 vector productions fit in one
+command, so a 15-row bulk import with one embedding each is refused too. Real
+rows are far smaller: one model count is about 35 bytes.
+
+redb rewrites the partition's observation row and the lineage's health row
+once per transition (`apply_vector_observation`). The journal frame keeps
+every put. So `k` transitions on one row write `k` versions of it, each a
+little larger than the one before.
+
+Amendment 2 also reserves 64 KiB for each command's started and terminal
+service audit. A typical audit is a few hundred bytes. On Standard, a
+command whose frame bound is otherwise 3,882 bytes reserves 134,954. So an
+epoch holds about 40 such commands, well under its ceiling of 256.
+
+### Decision
+
+1. **Observation and health rows are charged at their transaction-current
+   size plus this command's growth.**
+   - At the affected-epoch read (`read_affected_epoch_current`), before the
+     reservation, the redb candidate reads the transaction-current value of
+     each distinct observation row and of the health row the command's
+     transitions touch, in canonical key order. It uses the same write
+     transaction and snapshot as the affected epochs. The base of a row, `b`,
+     is its current payload length, or the empty row's length at its actual
+     target when the row is absent.
+   - The frame ledger also records, for each such row, the payload length
+     reserved for it by the epoch's earlier commands, `P`. Those commands may
+     be detached and not yet staged, so the current read cannot see their
+     growth. The row's base is `max(b, P)`.
+   - A transition grows an observation row by at most one model-count entry
+     at that transition's actual model and version strings, with a
+     maximum-width count. The decrement of its prior model never grows the
+     row. It grows the health row by at most one field entry at maximum width
+     (47 bytes) for its entity type and vector field.
+   - `G` is the growth of the row's fixed varint fields to maximum width,
+     from the type: 35 bytes for an observation row and 9 for a health row.
+     `D` is the sum of the command's transition growths on that row, plus
+     `G`.
+   - A row the command puts `k` times is charged `k` envelopes of
+     `base + D` payload bytes. Each is a compact envelope at
+     `maximum_encoded_compact_record_bytes`. The command-prefix copy counts
+     them again, as it does every item. The journal-mutation count bound
+     still counts one mutation per put.
+   - On reservation the ledger sets the row's `P` to `base + D`. The ledger
+     holds one entry per distinct row reserved in the epoch. That is bounded
+     by the epoch's admitted journal mutations, and each command looks up
+     only the rows it touches.
+2. **Why the charge dominates the puts.** Let `p_i` be the payload of the
+   row's `i`-th put in this command.
+   - Each put encodes the row after `i` of the command's transitions on it,
+     applied over the row as the epoch's earlier commands leave it. That
+     earlier row is at most `max(b, P)`. Each transition adds at most its
+     own growth term, and the fixed fields together grow by at most `G`. So
+     `p_i <= base + D`.
+   - The compact envelope's length is monotone in its payload. A delete
+     writes only the key and an expected hash.
+   - So the sum of all puts to the row is at most `k` times the
+     `base + D` envelope. Summed over rows, this bounds the frame's
+     observation and health payload, and the encoded upper bound stays an
+     upper bound. Staging more than the reservation remains Amendment 2's
+     integrity failure.
+3. **Service audits are charged at their size.**
+   - A command's started record is known in full before its reservation. It
+     commits with the terminal record in the same frame (ADR-0382 decision
+     9). It is charged at its actual encoded size, with its administration
+     sequence and timestamp at maximum width.
+   - The terminal record copies the started record's request, operation,
+     principal, ingress, targets and approval (`started_and_terminal`). It
+     differs only in phase, timestamp, and the `Command` link (commit
+     sequence and outcome reference). It is charged at the started record's
+     charge plus the type's maximum for those three fields. That maximum is
+     computed from the type and does not use the flat 64 KiB.
+   - `MAX_SERVICE_AUDIT_BYTES` remains the per-record validation ceiling. It
+     is no longer the reservation.
+4. **Epoch capacity for a typical command.** A typical command here is one
+   whose frame bound is 3,882 bytes besides its audits, at three journal
+   mutations, with audits of about 300 bytes each, so 4,482 bytes in all.
+   - On Standard, at 84 bytes per mutation and the 4,096-byte epoch base,
+     about 1,144 such commands would fit one frame, so the 256-command
+     ceiling binds first. Today it is about 40.
+   - On Compact, at 44 bytes per mutation, about 908 fit, so the ceiling
+     binds there too.
+
+### SPEC text
+
+None. The amendment changes how a charge is computed, not a stated ceiling:
+§10.1's 16 targets and 64 KiB per service-audit record remain the record
+limits.
+
+### What else changes
+
+- **Code:**
+  - `maximum_vector_observation_charge` and the per-command health charge
+    give way to the row-base charge.
+  - The redb affected-epoch read gains the row reads.
+  - `CommandFrameLedger` gains the per-row map.
+  - The audit term in `command_frame_bound` takes the two computed charges.
+- **Handbook:** `docs/contracts/BOUNDED-COMMANDS.md` says that vector rows are
+  charged at their current size plus the command's growth.
+- **Consequence:** a command that touches one observation row many times
+  still pays for each version. At a row's 256-model maximum (about 138 KB),
+  about 14 transitions on that one row fit the cap. Past that, the command
+  answers `ResourceLimit` with nothing written, never `OutcomeUnknown`.
+
+### Interface safety
+
+Nothing here adds a request field, option or contract clause. The charge is
+derived from stored rows and types that applications do not choose, and frame
+admission still refuses any command whose charge does not fit. An
+under-charge cannot come from what a caller sends. Staging past the
+reservation is an integrity failure, refused before the seal.
+
+### Proof
+
+At the commit crate's public boundary, under group durability:
+- `a_tag_with_thirty_two_vector_fields_commits`: `CreateTag` with 32 vector
+  productions commits on a fresh store and again over its own rows. RED today
+  with `ResourceLimit`.
+- `a_bulk_import_of_fifteen_embedded_rows_commits`: fifteen rows with one
+  embedding each, in one partition, commit in one command. RED today.
+- `a_full_observation_row_rewritten_past_the_cap_answers_resource_limit`: an
+  observation row holding 256 models, touched by enough transitions to pass
+  4 MiB. The command answers `ResourceLimit`, nothing is written, and the
+  next command commits.
+- `typical_commands_fill_an_epoch_to_the_command_ceiling`: 256 typical
+  commands, queued behind a held writer, commit as one group of 256. RED
+  today, when they split at about 40.
+
+These are not public-boundary proofs:
+- A redb unit test applies maximal transition sequences: new models, model
+  moves, and a field's first entry. It covers absent, partly full and full
+  rows, and detached commands that share a row. It asserts that each put's
+  payload is at most `base + D`.
+- A storage-api unit test asserts two things at the maximum principal,
+  target and approval shapes. The started charge equals the encoded started
+  record. The terminal charge dominates the encoded terminal record.
