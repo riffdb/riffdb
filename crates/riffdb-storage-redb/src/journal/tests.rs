@@ -1953,3 +1953,35 @@ fn sealed_extent_verified_sha_cache_bounds_its_total_frame_entries() {
     assert_eq!(cache.get(&11), None);
     assert_eq!(cache.frame_entries, 70);
 }
+
+/// ADR-0039 Amendment 2 decisions 2 and 3: the recovery window admits a
+/// command at the 4 MiB cap beside the epoch base at one mutation, and the
+/// ledger accumulates each reserved bound over what the epoch already holds.
+// req: TXN-041
+#[test]
+fn the_frame_ledger_admits_the_cap_and_accumulates_reservations() {
+    let mutations = COMMAND_EPOCH_BASE_MUTATIONS + 1;
+    let payload = riffdb_storage_api::MAX_COMMAND_WRITE_BYTES + COMMAND_EPOCH_BASE_PAYLOAD_BYTES;
+    assert!(recovery_memory::admit_native_layout(mutations, payload).is_ok());
+    assert!(command_frame_admits(
+        mutations,
+        payload,
+        MAX_JOURNAL_FRAME_BYTES
+    ));
+
+    let ledger = CommandFrameLedger::open(MAX_JOURNAL_FRAME_BYTES, 7, 900).expect("ledger");
+    assert_eq!(
+        ledger.reserved_mutations(),
+        COMMAND_EPOCH_BASE_MUTATIONS + 7
+    );
+    assert_eq!(
+        ledger.reserved_payload(),
+        COMMAND_EPOCH_BASE_PAYLOAD_BYTES + 900
+    );
+    assert!(ledger.covers(
+        COMMAND_EPOCH_BASE_MUTATIONS + 7,
+        COMMAND_EPOCH_BASE_PAYLOAD_BYTES + 900
+    ));
+    assert!(!ledger.covers(COMMAND_EPOCH_BASE_MUTATIONS + 8, 0));
+    assert!(!ledger.covers(0, COMMAND_EPOCH_BASE_PAYLOAD_BYTES + 901));
+}

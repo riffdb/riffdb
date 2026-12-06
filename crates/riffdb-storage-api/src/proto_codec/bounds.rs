@@ -10,9 +10,10 @@ use prost::Message as _;
 use riffdb_types::{CanonicalRecord, CanonicalValue};
 
 use crate::{
-    AtomicCommandRecordSet, CommandWriteClassBreakdownV1, CommitIntent, DurabilityMode,
-    DurableKeySchemaBindingV1, EncodedWriteSetUpperBound, EntityMutation, IndexEntryMutationV1,
-    IndexEpochAdvanceV1, MAX_STAGED_WRITE_BYTES, StorageValueError, StoredReadDependenciesV1,
+    AtomicCommandRecordSet, CommandFrameBoundV1, CommandWriteClassBreakdownV1, CommitIntent,
+    DurabilityMode, DurableKeySchemaBindingV1, EncodedWriteSetUpperBound, EntityMutation,
+    IndexEntryMutationV1, IndexEpochAdvanceV1, MAX_COMMAND_WRITE_BYTES, MAX_SERVICE_AUDIT_BYTES,
+    MAX_STAGED_WRITE_BYTES, StorageValueError, StoredReadDependenciesV1,
     VectorEvidenceIndexEntryV1, VectorEvidenceMutationV1, VectorEvidenceTransitionPlanV1,
 };
 
@@ -42,8 +43,21 @@ const _: () = assert!(
 );
 const _: () = assert!(SIZING_EVENT_HASH.len() == SIZING_ENTITY_RECORD_HASH.len());
 
+/// Framing of one command capsule inside its segment row, at its maximum:
+/// the capsule and base message tags and lengths, its ordinals and wire
+/// version (ADR-0039 Amendment 2 decision 2).
+pub const COMMAND_CAPSULE_FRAMING_BOUND_BYTES: usize = 512;
+/// One segment manifest entry at its maximum: kind, member, the exact
+/// derived key (at most 64 bytes) and its command, member and segment
+/// ordinals with their framing.
+pub const COMMAND_MANIFEST_ENTRY_BOUND_BYTES: usize = 128;
+/// Framing a backend adds to one physical row's key beyond the command-prefix
+/// key bytes (its table discriminant and length framing).
+pub const PHYSICAL_KEY_FRAMING_BOUND_BYTES: usize = 16;
+
 /// Codec-minted proof that complete sequence-free sizing exceeded only the
-/// accepted aggregate cap.
+/// accepted per-command cap ([`MAX_COMMAND_WRITE_BYTES`], ADR-0039
+/// Amendment 2 decision 1).
 ///
 /// This witness has no public constructor or fields. Callers can receive and
 /// consume it only through [`command_write_set_upper_bound_v1`].
@@ -1066,7 +1080,11 @@ pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
     // V7 retains complete independent command post-images inside authority.
     // Charge both the physical rows above and their nested copies before any
     // sequence is assigned. Deletes still carry their exact keys/preconditions.
-    let prefix = command_prefix_payload_bound(
+    let PrefixBound {
+        bytes: prefix,
+        items,
+        key_bytes,
+    } = command_prefix_payload_bound(
         intent,
         index_entries,
         index_epochs,
@@ -1079,7 +1097,65 @@ pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
         .commit
         .checked_add(bytes_field_len(6, prefix)?)
         .ok_or_else(DurableCodecError::invariant)?;
-    finish_upper_bound(raw)
+    finish_upper_bound(
+        raw,
+        FrameInputs {
+            prefix_items: items,
+            prefix_key_bytes: key_bytes,
+            events: intent.evaluated().event_intents().len(),
+        },
+    )
+}
+
+/// The command-prefix payload bound, its item count and the key bytes of the
+/// physical rows those items mirror.
+struct PrefixBound {
+    bytes: usize,
+    items: usize,
+    key_bytes: usize,
+}
+
+/// What the frame bound needs beyond the encoded classes.
+#[derive(Clone, Copy)]
+struct FrameInputs {
+    prefix_items: usize,
+    prefix_key_bytes: usize,
+    events: usize,
+}
+
+/// One command's frame bound by construction (ADR-0039 Amendment 2
+/// decision 2): one journal mutation per command-prefix item plus its
+/// segment row; and the encoded bound plus every physical key with its
+/// framing, the capsule framing, the manifest entries (six per command and
+/// two per event) and the started and terminal service-audit records at
+/// their maxima.
+fn command_frame_bound(
+    encoded_total: usize,
+    inputs: FrameInputs,
+) -> Result<CommandFrameBoundV1, DurableCodecError> {
+    let journal_mutations = inputs
+        .prefix_items
+        .checked_add(1)
+        .ok_or_else(DurableCodecError::invariant)?;
+    let manifest_entries = inputs
+        .events
+        .checked_mul(2)
+        .and_then(|entries| entries.checked_add(6))
+        .ok_or_else(DurableCodecError::invariant)?;
+    let payload = sum_sizes([
+        Ok(encoded_total),
+        Ok(inputs.prefix_key_bytes),
+        inputs
+            .prefix_items
+            .checked_mul(PHYSICAL_KEY_FRAMING_BOUND_BYTES)
+            .ok_or_else(DurableCodecError::invariant),
+        Ok(COMMAND_CAPSULE_FRAMING_BOUND_BYTES),
+        manifest_entries
+            .checked_mul(COMMAND_MANIFEST_ENTRY_BOUND_BYTES)
+            .ok_or_else(DurableCodecError::invariant),
+        Ok(2 * MAX_SERVICE_AUDIT_BYTES),
+    ])?;
+    CommandFrameBoundV1::new(journal_mutations, payload).map_err(|_| DurableCodecError::invariant())
 }
 
 fn sizing_chain_head_charge(target_len: usize) -> Result<usize, DurableCodecError> {
@@ -1120,7 +1196,8 @@ fn command_prefix_payload_bound(
     withheld: &WithheldWrites,
     reserve: &[CascadeDeleteReserveV1],
     raw: RawWriteClassBreakdownV1,
-) -> Result<usize, DurableCodecError> {
+) -> Result<PrefixBound, DurableCodecError> {
+    let mut key_bytes = 0_usize;
     let mut bytes = sum_sizes([
         Ok(40),
         Ok(raw.entities),
@@ -1128,13 +1205,16 @@ fn command_prefix_payload_bound(
         Ok(raw.index_epochs),
     ])?;
     let mut count = 0_usize;
-    let mut add_key = |key_bytes: usize| -> Result<(), DurableCodecError> {
+    let mut add_key = |key_bytes_of_item: usize| -> Result<(), DurableCodecError> {
         count = count
             .checked_add(1)
             .ok_or_else(DurableCodecError::invariant)?;
+        key_bytes = key_bytes
+            .checked_add(key_bytes_of_item)
+            .ok_or_else(DurableCodecError::invariant)?;
         bytes = bytes
             .checked_add(44)
-            .and_then(|n| n.checked_add(key_bytes))
+            .and_then(|n| n.checked_add(key_bytes_of_item))
             .ok_or_else(DurableCodecError::invariant)?;
         Ok(())
     };
@@ -1235,7 +1315,11 @@ fn command_prefix_payload_bound(
     let count_reservation = count
         .checked_mul(per_item)
         .ok_or_else(DurableCodecError::invariant)?;
-    Ok(bytes.max(count_reservation))
+    Ok(PrefixBound {
+        bytes: bytes.max(count_reservation),
+        items: count,
+        key_bytes,
+    })
 }
 
 fn add_vector_keys_reserved(
@@ -1255,8 +1339,10 @@ fn add_vector_keys_reserved(
 
 fn finish_upper_bound(
     raw: RawWriteClassBreakdownV1,
+    frame: FrameInputs,
 ) -> Result<EncodedWriteSetUpperBoundResultV1, DurableCodecError> {
-    if raw.total()? > MAX_STAGED_WRITE_BYTES {
+    let total = raw.total()?;
+    if total > MAX_COMMAND_WRITE_BYTES {
         return Ok(
             EncodedWriteSetUpperBoundResultV1::ExceedsAcceptedAggregateCap(
                 AggregateCapExceededOriginV1::from_final_comparison(),
@@ -1265,7 +1351,8 @@ fn finish_upper_bound(
     }
     let classes = raw.checked()?;
     let bound =
-        EncodedWriteSetUpperBound::new(classes).map_err(|_| DurableCodecError::invariant())?;
+        EncodedWriteSetUpperBound::new_with_frame(classes, command_frame_bound(total, frame)?)
+            .map_err(|_| DurableCodecError::invariant())?;
     Ok(EncodedWriteSetUpperBoundResultV1::Fits(bound))
 }
 
@@ -1916,18 +2003,31 @@ mod aggregate_classification_tests {
         StoredEventPolicyAnchorV1, derive_event_hash_v2,
     };
 
+    const FRAME: FrameInputs = FrameInputs {
+        prefix_items: 3,
+        prefix_key_bytes: 60,
+        events: 1,
+    };
+
+    // req: TXN-041
     #[test]
     fn only_a_successful_final_comparison_produces_the_aggregate_cap_variant() {
-        let exact = raw(MAX_STAGED_WRITE_BYTES);
+        let exact = raw(MAX_COMMAND_WRITE_BYTES);
         assert!(matches!(
-            finish_upper_bound(exact),
+            finish_upper_bound(exact, FRAME),
             Ok(EncodedWriteSetUpperBoundResultV1::Fits(bound))
-                if bound.total() == MAX_STAGED_WRITE_BYTES
+                if bound.total() == MAX_COMMAND_WRITE_BYTES
+                    && bound.frame().journal_mutations() == 4
+                    && bound.frame().payload_bytes()
+                        == MAX_COMMAND_WRITE_BYTES + 60 + 3 * PHYSICAL_KEY_FRAMING_BOUND_BYTES
+                            + COMMAND_CAPSULE_FRAMING_BOUND_BYTES
+                            + 8 * COMMAND_MANIFEST_ENTRY_BOUND_BYTES
+                            + 2 * MAX_SERVICE_AUDIT_BYTES
         ));
 
-        let over = raw(MAX_STAGED_WRITE_BYTES + 1);
+        let over = raw(MAX_COMMAND_WRITE_BYTES + 1);
         assert!(matches!(
-            finish_upper_bound(over),
+            finish_upper_bound(over, FRAME),
             Ok(EncodedWriteSetUpperBoundResultV1::ExceedsAcceptedAggregateCap(_))
         ));
 
@@ -1937,7 +2037,7 @@ mod aggregate_classification_tests {
             ..raw(0)
         };
         assert_eq!(
-            finish_upper_bound(overflow)
+            finish_upper_bound(overflow, FRAME)
                 .expect_err("checked aggregate overflow remains a codec error")
                 .kind(),
             DurableCodecErrorKind::LimitExceeded

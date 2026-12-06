@@ -29,12 +29,13 @@ use crate::{
     AffectedEpochCurrentState, AffectedIndexEpochTargets, ApplicationSequenceAllocator,
     AssignedCommandSequence, CommitIntent, DeclaredOutcome, DurableKeySchemaBindingV1,
     EntityMutation, EntityTarget, ExecutablePlanRef, ExpectedEntityState, IdempotencyIdentity,
-    IndexEpochPosition, MAX_COMMIT_CONFLICT_HASHES, MAX_ENTITY_MUTATIONS, MAX_EVENT_INTENTS,
-    MAX_INDEX_DELTAS, MAX_INDEX_VALIDATION_POSITIONS, MAX_INDEX_WORK_UNITS, MAX_STAGED_WRITE_BYTES,
-    PartitionIndexTarget, StorageValueError, StoredAdmittedProvenanceClaimsV1,
-    StoredReadDependenciesV1, StoredServiceAuditRecordV1, StructurallyDecodedIndexRangePrefixV1,
-    VectorEvidenceMutationV1, VectorEvidenceTransitionPlanV1, actor_semantic_bytes,
-    canonical_codec_storage_error, canonical_record_bytes, framed_bytes,
+    IndexEpochPosition, MAX_COMMAND_WRITE_BYTES, MAX_COMMIT_CONFLICT_HASHES, MAX_ENTITY_MUTATIONS,
+    MAX_EVENT_INTENTS, MAX_INDEX_DELTAS, MAX_INDEX_VALIDATION_POSITIONS, MAX_INDEX_WORK_UNITS,
+    MAX_STAGED_WRITE_BYTES, PartitionIndexTarget, StorageValueError,
+    StoredAdmittedProvenanceClaimsV1, StoredReadDependenciesV1, StoredServiceAuditRecordV1,
+    StructurallyDecodedIndexRangePrefixV1, VectorEvidenceMutationV1,
+    VectorEvidenceTransitionPlanV1, actor_semantic_bytes, canonical_codec_storage_error,
+    canonical_record_bytes, framed_bytes,
 };
 
 /// One canonical record proved byte-identical to its own canonical encoding.
@@ -2244,6 +2245,39 @@ impl CommandWriteClassBreakdownV1 {
         provenance: usize,
         commit: usize,
     ) -> Result<Self, StorageValueError> {
+        let value = Self::new_unbounded(
+            allocator,
+            pending_resolution,
+            entities,
+            index_entries,
+            index_epochs,
+            outcome,
+            events,
+            outbox_intents,
+            provenance,
+            commit,
+        )?;
+        if value.total()? > MAX_STAGED_WRITE_BYTES {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        Ok(value)
+    }
+
+    /// Checks only the class arithmetic. The caller compares the total with
+    /// the cap it owns and reports a typed origin (ADR-0039 Amendment 2).
+    #[allow(clippy::too_many_arguments)]
+    fn new_unbounded(
+        allocator: usize,
+        pending_resolution: usize,
+        entities: usize,
+        index_entries: usize,
+        index_epochs: usize,
+        outcome: usize,
+        events: usize,
+        outbox_intents: usize,
+        provenance: usize,
+        commit: usize,
+    ) -> Result<Self, StorageValueError> {
         let value = Self {
             allocator,
             pending_resolution,
@@ -2256,9 +2290,7 @@ impl CommandWriteClassBreakdownV1 {
             provenance,
             commit,
         };
-        if value.total()? > MAX_STAGED_WRITE_BYTES {
-            return Err(StorageValueError::LimitExceeded);
-        }
+        value.total()?;
         Ok(value)
     }
 
@@ -2357,16 +2389,89 @@ impl CommandWriteClassBreakdownV1 {
 pub struct EncodedWriteSetUpperBound {
     classes: CommandWriteClassBreakdownV1,
     total: usize,
+    frame: CommandFrameBoundV1,
+}
+
+/// One command's share of its durability epoch's journal frame, computed by
+/// construction from the frozen plan (ADR-0039 Amendment 2 decision 2).
+///
+/// `journal_mutations` bounds the physical rows the command stages: one per
+/// command-prefix item (independent entity row, chain head, index entry,
+/// index epoch, vector row and pending-admission delete) plus one segment
+/// row. `payload_bytes` bounds the keys and values those rows carry: the
+/// encoded upper bound, every physical key, and at their declared maxima the
+/// capsule framing, the segment manifest entries and the started and
+/// terminal service-audit records. The epoch's own fixed rows are the
+/// backend's epoch base, charged once per epoch.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CommandFrameBoundV1 {
+    journal_mutations: usize,
+    payload_bytes: usize,
+}
+
+impl CommandFrameBoundV1 {
+    /// Checks a nonzero frame bound.
+    pub fn new(journal_mutations: usize, payload_bytes: usize) -> Result<Self, StorageValueError> {
+        if journal_mutations == 0 || payload_bytes == 0 {
+            return Err(StorageValueError::Empty);
+        }
+        Ok(Self {
+            journal_mutations,
+            payload_bytes,
+        })
+    }
+
+    /// Returns the bound on physical journal mutations the command stages.
+    #[must_use]
+    pub const fn journal_mutations(self) -> usize {
+        self.journal_mutations
+    }
+
+    /// Returns the bound on the key and value bytes those mutations carry.
+    #[must_use]
+    pub const fn payload_bytes(self) -> usize {
+        self.payload_bytes
+    }
 }
 
 impl EncodedWriteSetUpperBound {
-    /// Checks a complete conservative per-class encoded reservation.
+    /// Checks a complete conservative per-class encoded reservation whose
+    /// frame bound is the encoded total in one mutation (fixtures only; the
+    /// codec derives every production bound with
+    /// [`Self::new_with_frame`]).
     pub fn new(classes: CommandWriteClassBreakdownV1) -> Result<Self, StorageValueError> {
         let total = classes.total()?;
         if total == 0 || total > MAX_STAGED_WRITE_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
-        Ok(Self { classes, total })
+        Ok(Self {
+            classes,
+            total,
+            frame: CommandFrameBoundV1::new(1, total)?,
+        })
+    }
+
+    /// Checks one command's complete conservative encoded reservation and its
+    /// frame bound against the per-command cap (ADR-0039 Amendment 2).
+    pub fn new_with_frame(
+        classes: CommandWriteClassBreakdownV1,
+        frame: CommandFrameBoundV1,
+    ) -> Result<Self, StorageValueError> {
+        let total = classes.total()?;
+        if total == 0 || total > MAX_COMMAND_WRITE_BYTES || frame.payload_bytes() < total {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        Ok(Self {
+            classes,
+            total,
+            frame,
+        })
+    }
+
+    /// Returns the command's frame bound.
+    #[must_use]
+    pub const fn frame(self) -> CommandFrameBoundV1 {
+        self.frame
     }
 
     /// Returns every conservative encoded class reservation.
@@ -2418,6 +2523,48 @@ impl CommandWriteSetChargeV1 {
     #[must_use]
     pub const fn encoded_upper_bound(self) -> EncodedWriteSetUpperBound {
         self.encoded_upper_bound
+    }
+
+    /// Returns the command's journal-mutation count bound (ADR-0039
+    /// Amendment 2 decision 2).
+    #[must_use]
+    pub const fn journal_mutation_bound(self) -> usize {
+        self.encoded_upper_bound.frame.journal_mutations
+    }
+
+    /// Returns the command's frame payload bound (ADR-0039 Amendment 2
+    /// decision 2).
+    #[must_use]
+    pub const fn frame_payload_bound(self) -> usize {
+        self.encoded_upper_bound.frame.payload_bytes
+    }
+}
+
+/// Why one command's sequence-free write shape was not frozen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandWriteShapeErrorV1 {
+    /// The command's own semantic write set exceeds
+    /// [`MAX_COMMAND_WRITE_BYTES`] (ADR-0039 Amendment 2 decision 1). No retry
+    /// can shrink it.
+    ExceedsCommandWriteCap,
+    /// Any other bound or shape failure.
+    Invalid(StorageValueError),
+}
+
+impl From<StorageValueError> for CommandWriteShapeErrorV1 {
+    fn from(error: StorageValueError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl CommandWriteShapeErrorV1 {
+    /// The legacy value error: the cap is a `LimitExceeded`.
+    #[must_use]
+    pub const fn into_value_error(self) -> StorageValueError {
+        match self {
+            Self::ExceedsCommandWriteCap => StorageValueError::LimitExceeded,
+            Self::Invalid(error) => error,
+        }
     }
 }
 
@@ -2477,6 +2624,7 @@ impl ValidatedCommandWriteSetShapeV1 {
             vector_evidence,
             crate::CascadeWithholdingV1::none(),
         )
+        .map_err(CommandWriteShapeErrorV1::into_value_error)
     }
 
     /// Validates a complete sequence-free shape whose held hidden cascade
@@ -2485,8 +2633,9 @@ impl ValidatedCommandWriteSetShapeV1 {
     ///
     /// # Errors
     ///
-    /// Returns `LimitExceeded` when the visible writes plus the reserve pass
-    /// a staged write bound, and another error for a malformed shape.
+    /// Returns `ExceedsCommandWriteCap` when the visible writes plus the
+    /// reserve pass [`MAX_COMMAND_WRITE_BYTES`], and `Invalid` for any other
+    /// bound or a malformed shape.
     pub fn new_with_cascade_reserve(
         intent: &CommitIntent,
         affected_targets: AffectedIndexEpochTargets,
@@ -2495,7 +2644,7 @@ impl ValidatedCommandWriteSetShapeV1 {
         index_epochs: Vec<IndexEpochAdvanceV1>,
         vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
         withholding: crate::CascadeWithholdingV1,
-    ) -> Result<Self, StorageValueError> {
+    ) -> Result<Self, CommandWriteShapeErrorV1> {
         let validation = intent.evaluated().validation_request();
         let validation_target_count = validation
             .binding_targets()
@@ -2514,7 +2663,7 @@ impl ValidatedCommandWriteSetShapeV1 {
         if validation_target_count > MAX_INDEX_VALIDATION_POSITIONS
             || index_work > MAX_INDEX_WORK_UNITS
         {
-            return Err(StorageValueError::LimitExceeded);
+            return Err(StorageValueError::LimitExceeded.into());
         }
         validate_index_entries(&index_entries)?;
         validate_index_epochs(&index_epochs)?;
@@ -2540,6 +2689,9 @@ impl ValidatedCommandWriteSetShapeV1 {
             &vector_evidence,
             &cascade_semantics,
         )?;
+        if semantic_classes.total()? > MAX_COMMAND_WRITE_BYTES {
+            return Err(CommandWriteShapeErrorV1::ExceedsCommandWriteCap);
+        }
         Ok(Self {
             intent: intent.clone(),
             affected_targets,
@@ -3918,7 +4070,7 @@ fn projected_atomic_semantic_breakdown(
         evaluated.event_intents().len(),
     )?;
 
-    CommandWriteClassBreakdownV1::new(
+    CommandWriteClassBreakdownV1::new_unbounded(
         // Reserve the complete fixed-width future allocator field even when
         // the maximum assigned sequence transitions the state to Exhausted.
         9,
@@ -5142,14 +5294,14 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_staged_limit_rejects_exactly_one_charged_byte_over() {
-        const BULK: usize = 900_000;
-        let mut base_events = vec![BULK; 5];
+    fn command_write_cap_rejects_exactly_one_charged_byte_over() {
+        const BULK: usize = 200_000;
+        let mut base_events = vec![BULK; 6];
         base_events.push(0);
         let base = atomic_record_set(0, &base_events).expect("base fits");
-        let remaining = MAX_STAGED_WRITE_BYTES
+        let remaining = MAX_COMMAND_WRITE_BYTES
             .checked_sub(base.semantic_bytes())
-            .expect("five bulk events leave tuning room");
+            .expect("six bulk events leave tuning room");
         drop(base);
 
         // Events still amplify three ways; entity fields amplify once (commit
@@ -5165,13 +5317,13 @@ mod tests {
             })
             .expect("one- and three-copy payloads can tune the exact boundary");
 
-        let mut exact_events = vec![BULK; 5];
+        let mut exact_events = vec![BULK; 6];
         exact_events.push(event_bytes);
         let exact = atomic_record_set(entity_bytes, &exact_events).expect("exact limit fits");
-        assert_eq!(exact.semantic_bytes(), MAX_STAGED_WRITE_BYTES);
+        assert_eq!(exact.semantic_bytes(), MAX_COMMAND_WRITE_BYTES);
         drop(exact);
 
-        let mut over_events = vec![BULK; 5];
+        let mut over_events = vec![BULK; 6];
         over_events.push(event_bytes + 1);
         assert_eq!(
             atomic_record_set(entity_bytes.saturating_sub(1), &over_events),

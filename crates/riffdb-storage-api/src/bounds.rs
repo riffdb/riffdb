@@ -48,6 +48,11 @@ pub const MAX_STAGED_COMMANDS: usize = 256;
 pub const MAX_GROUPED_WRITE_TRANSITIONS: usize = MAX_STAGED_COMMANDS;
 /// Maximum bytes staged in one authoritative transaction.
 pub const MAX_STAGED_WRITE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum semantic, and separately conservative encoded, write-set bytes of
+/// one command (ADR-0039 Amendment 2 decision 1). Entity post-images, index
+/// entries and epochs count twice: as the physical row and as the command
+/// prefix copy.
+pub const MAX_COMMAND_WRITE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum findings materialized in one integrity report.
 pub const MAX_INTEGRITY_FINDINGS: usize = 256;
 /// Maximum bytes in one immutable contract bundle.
@@ -207,6 +212,13 @@ mod tests {
         assert_eq!(MAX_GROUPED_WRITE_TRANSITIONS, 256);
         assert_eq!(MAX_GROUPED_WRITE_TRANSITIONS, MAX_STAGED_COMMANDS);
         assert_eq!(MAX_STAGED_WRITE_BYTES, 16 * 1024 * 1024);
+    }
+
+    // req: TXN-041
+    #[test]
+    fn one_command_writes_at_most_four_mib() {
+        assert_eq!(MAX_COMMAND_WRITE_BYTES, 4 * 1024 * 1024);
+        const { assert!(MAX_COMMAND_WRITE_BYTES < MAX_STAGED_WRITE_BYTES) };
     }
 
     #[test]

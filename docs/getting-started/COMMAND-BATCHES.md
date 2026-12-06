@@ -133,7 +133,10 @@ At SDK concurrency 384, Rust opens at most 24 simultaneous transport exchanges
 of at most 16 items each; the setting never creates a 384-item RPC or an
 application-visible transaction. The coordinator remains independently bounded
 at 512 queued messages and 32 MiB, and one physical transaction remains bounded
-at 256 commands and 16 MiB.
+at 256 commands and 16 MiB. Each command writes at most 4 MiB, and on journaled
+storage profiles a durability epoch's commands must also fit one journal frame:
+a command that does not fit beside the epoch's others is moved to the next
+epoch before it receives a commit sequence, and its result is unchanged.
 
 ## Per-item results and recovery
 

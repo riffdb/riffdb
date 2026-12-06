@@ -928,7 +928,17 @@ pub enum CandidateCapacityResult<P, R> {
     /// Both semantic and conservative encoded capacity are retained.
     Reserved(R),
     /// The transaction-derived plan is discarded; only prior and intent survive.
+    ///
+    /// A journaled backend returns it only when the epoch already holds a
+    /// reserved command and the candidate's frame bound does not fit beside
+    /// them (ADR-0039 Amendment 2 decision 3); the coordinator retries the
+    /// candidate in a fresh epoch.
     BatchFull(AbandonedCandidate<P>),
+    /// The candidate's own frame bound plus the epoch base cannot fit an empty
+    /// journal frame (ADR-0039 Amendment 2 decision 3). No retry can admit
+    /// it: the command answers `ResourceLimit` with nothing written. Only the
+    /// redb backend constructs it; the plan is discarded.
+    ExceedsEmptyFrame(AbandonedCandidate<P>),
     /// The immutable provenance identity already exists in committed state or
     /// the current staged prefix. The entire transaction is aborted before any
     /// application sequence is assigned.

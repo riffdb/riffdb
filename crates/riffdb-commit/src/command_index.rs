@@ -32,11 +32,12 @@ use riffdb_storage_api::{
     AffectedEpochCurrentState, AffectedIndexEpochTargets, CascadeDeleteReserveV1,
     CascadeWithholdingV1, CommandCandidateAffectedEpochRead, CommandCandidateAwaitingCapacity,
     CommandCandidateAwaitingValidation, CommandCandidateCapacityReserved,
-    CommandCandidateSequenceAssigned, CommandWriteSetPlanV1, CommitIntent, DurableCodecError,
-    EncodedWriteSetUpperBound, EncodedWriteSetUpperBoundResultV1, EntityMutation,
-    EntityObservation, EntityTarget, EvaluatedCommand, IdempotencyLookupCandidatesV1,
-    IndexEntryMutationV1, IndexEpochAdvanceError, IndexEpochAdvanceV1, IndexRangePrefixBuilder,
-    IndexRangeTarget, MAX_AFFECTED_INDEX_EPOCH_TARGETS, MAX_COMMAND_READ_TARGETS, MAX_INDEX_DELTAS,
+    CommandCandidateSequenceAssigned, CommandWriteSetPlanV1, CommandWriteShapeErrorV1,
+    CommitIntent, DurableCodecError, EncodedWriteSetUpperBound, EncodedWriteSetUpperBoundResultV1,
+    EntityMutation, EntityObservation, EntityTarget, EvaluatedCommand,
+    IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochAdvanceError,
+    IndexEpochAdvanceV1, IndexRangePrefixBuilder, IndexRangeTarget,
+    MAX_AFFECTED_INDEX_EPOCH_TARGETS, MAX_COMMAND_READ_TARGETS, MAX_INDEX_DELTAS,
     MAX_INDEX_VALIDATION_POSITIONS, MAX_INDEX_WORK_UNITS, MAX_READ_SNAPSHOT_BYTES,
     PartitionIndexTarget, ReadSnapshot, SnapshotRequest, StorageError, StoredEntityRecordV1,
     StoredIndexEntryV2, TransactionCurrentState, UniqueIndexTarget, UniqueOccupancyKind,
@@ -1044,12 +1045,14 @@ fn prepare_sequence_free_write_set(
         withholding,
     ) {
         Ok(shape) => shape,
-        // A visible write set past a staged bound is the command's own
+        // A visible write set past the per-command cap is the command's own
         // overflow, refused as its own capacity before any sequence.
-        Err(riffdb_storage_api::StorageValueError::LimitExceeded) => {
+        Err(CommandWriteShapeErrorV1::ExceedsCommandWriteCap) => {
             return SequenceFreeWriteSetPreparation::CapacityUnavailable;
         }
-        Err(_) => return SequenceFreeWriteSetPreparation::Integrity,
+        Err(CommandWriteShapeErrorV1::Invalid(_)) => {
+            return SequenceFreeWriteSetPreparation::Integrity;
+        }
     };
     match classify_sequence_free_write_set_sizing(
         command_write_set_upper_bound_with_cascade_reserve_v1(
@@ -1166,6 +1169,11 @@ where
             }
             CheckedCapacityReservation::BatchFull { prior, retry } => {
                 CheckedReserveDecision::BatchFull { prior, retry }
+            }
+            // The command's own frame cannot fit an empty epoch: its own
+            // overflow, refused before any sequence.
+            CheckedCapacityReservation::ExceedsEmptyFrame => {
+                CheckedReserveDecision::OwnWriteSetExceedsCap
             }
             CheckedCapacityReservation::ProvenanceIdCollision => {
                 CheckedReserveDecision::ProvenanceIdCollision

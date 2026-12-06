@@ -1011,8 +1011,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // (`redb::BackendError` on `ExternalKillBarrierFileBackend`, infallible
         // `FileBackend::new`, and four `.range(` calls without key turbofish);
         // no table recipe changed.
+        // Renewed for WP-1030 (ADR-0039 Amendment 2): `journal_frame_occupancy`
+        // and `command_frame_ledger` only read the retained journal buffer's
+        // length; no transaction or table recipe changed.
         "store.rs",
-        "4f568a74cd71c3cd33bbda01b7d1c2e4184840e4d8c664e6843ed4910fb863b5",
+        "bef4ee43ebd502f3704f4be7b06afba098cc458f738cb51898744fe8ae15034c",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's

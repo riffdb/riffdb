@@ -232,10 +232,17 @@ read-target, read-dependency, entity-mutation, index-delta, index-work and index
 limits, and against its affected index-epoch targets and their state bytes, whether or not the
 parent has children, so a delete with many other reads or writes can answer `ResourceLimit`
 with no children at all. A command whose own
-write set exceeds the 16 MiB staged-write cap fails with the non-retryable `ResourceLimit` error
-and writes nothing, since no retry can fit. The cap applies to a conservative encoded bound computed
-before any sequence is assigned, in which each prior image a mutation replaces or deletes counts
-twice, so a write set can be refused below 16 MiB of actual records. A cascade child the caller's
+write set exceeds the 4 MiB per-command write cap fails with the non-retryable `ResourceLimit` error
+and writes nothing, since no retry can fit. The cap applies separately to the command's semantic
+write set and to a conservative encoded bound computed before any sequence is assigned, in which
+each entity post-image, index entry and index epoch counts twice (the physical row and the
+command's capsule copy) and each prior image a mutation replaces or deletes counts too, so a write
+set can be refused at about 2 MiB of actual entity data. Before its sequence, each command is also
+admitted to its durability epoch's journal frame against a bound computed from its encoded write
+set, its journal mutations, its capsule framing and its service audits. A command whose bound
+cannot fit an empty frame answers `ResourceLimit` the same way. That can happen under 4 MiB at very
+high mutation counts, or on the Compact storage profile, whose frame is 4 MiB. A command that fits
+alone but not beside the epoch's other commands waits for a fresh epoch; callers see no error. A cascade child the caller's
 row policy hides is not counted there, nor in the evaluated-command or staged-write sizes; instead
 every cascade relationship counts its declared maximum plus one deletes, each at the child entity's
 largest key, index entries and vector evidence, against the write-set and staged-write sizes and

@@ -237,6 +237,30 @@ impl FromIterator<(usize, Result<CommandExecutionResult, CommandExecutionError>)
     }
 }
 
+/// Waits one submitted subgroup's fence and answers each of its commands.
+fn wait_submitted_subgroup(
+    subgroup: SubmittedCommandSubgroup,
+    lifecycle: &dyn CommandExecutionLifecycle,
+    telemetry: &dyn CommitTelemetry,
+) -> Vec<(usize, Result<CommandExecutionResult, CommandExecutionError>)> {
+    let committed = subgroup.fence.wait();
+    telemetry.record(CommitTelemetryEvent::CommitCallCompleted {
+        terminal: group_commit_call_terminal(&committed),
+        elapsed: subgroup.commit_started_at.elapsed(),
+        batch_size: subgroup.batch_size,
+    });
+    let completed = checked_group_result_without_lookup(committed, lifecycle);
+    if completed.len() != subgroup.indices.len() {
+        lifecycle.stop();
+        return subgroup
+            .indices
+            .into_iter()
+            .map(|index| (index, Err(internal_defect_error())))
+            .collect();
+    }
+    subgroup.indices.into_iter().zip(completed).collect()
+}
+
 fn internal_defect_error() -> CommandExecutionError {
     CommandExecutionError::without_detail(CommandExecutionErrorKind::InternalDefect)
 }
@@ -2681,7 +2705,7 @@ where
         durability,
         lifecycle,
         telemetry,
-        use_deferred_tail && carry_over.is_empty(),
+        use_deferred_tail,
         staged,
         indices,
     )
@@ -2689,9 +2713,18 @@ where
     if carry_over.is_empty() {
         return group_result;
     }
+    // The prefix committed under its own epoch: await its durability before
+    // the carried-over commands open the next one (ADR-0039 Amendment 2
+    // decision 3).
     let mut completed = match group_result {
         IndexedCommandGroupDriveResult::Complete(completed) => completed,
-        IndexedCommandGroupDriveResult::Submitted { completed, .. } => completed,
+        IndexedCommandGroupDriveResult::Submitted {
+            mut completed,
+            subgroup,
+        } => {
+            completed.extend(wait_submitted_subgroup(subgroup, lifecycle, telemetry));
+            completed
+        }
     };
     completed.extend(
         drive_pending_items(
@@ -4445,7 +4478,7 @@ where
         durability,
         lifecycle,
         telemetry,
-        use_deferred_tail && carry_over.is_empty(),
+        use_deferred_tail,
         staged,
         staged_indices,
     )
@@ -4453,9 +4486,18 @@ where
     if carry_over.is_empty() {
         return group_result;
     }
+    // The prefix committed under its own epoch: await its durability before
+    // the carried-over commands open the next one (ADR-0039 Amendment 2
+    // decision 3).
     let mut completed = match group_result {
         IndexedCommandGroupDriveResult::Complete(completed) => completed,
-        IndexedCommandGroupDriveResult::Submitted { completed, .. } => completed,
+        IndexedCommandGroupDriveResult::Submitted {
+            mut completed,
+            subgroup,
+        } => {
+            completed.extend(wait_submitted_subgroup(subgroup, lifecycle, telemetry));
+            completed
+        }
     };
     completed.extend(
         drive_pending_items(
@@ -5403,7 +5445,7 @@ where
         elapsed: staging_started.elapsed(),
     });
     let commit_started_at = Instant::now();
-    let commit_result = if use_deferred_tail && carry_over.is_empty() {
+    let commit_result = if use_deferred_tail {
         match audits {
             Some(audits) => {
                 let apply_started_at = Instant::now();
@@ -5414,15 +5456,15 @@ where
                 });
                 match applied {
                     CheckedCommandGroupApplyResult::Applied { epoch, batch } => {
-                        return match seal_checked_deferred_group(epoch, batch, telemetry) {
-                            Ok(fence) => {
+                        match seal_checked_deferred_group(epoch, batch, telemetry) {
+                            Ok(fence) if carry_over.is_empty() => {
                                 let batch_size =
                                     u16::try_from(batch_size).expect("group cap fits u16");
                                 telemetry.record(CommitTelemetryEvent::CommitSubmissionCompleted {
                                     elapsed: commit_started_at.elapsed(),
                                     batch_size,
                                 });
-                                IndexedCommandGroupDriveResult::Submitted {
+                                return IndexedCommandGroupDriveResult::Submitted {
                                     completed,
                                     subgroup: SubmittedCommandSubgroup {
                                         indices: staged_indices,
@@ -5430,19 +5472,14 @@ where
                                         commit_started_at,
                                         batch_size,
                                     },
-                                }
+                                };
                             }
-                            Err(result) => {
-                                completed.extend(complete_indexed_group_commit(
-                                    port,
-                                    lifecycle,
-                                    telemetry,
-                                    staged_indices,
-                                    result,
-                                ));
-                                completed.into()
-                            }
-                        };
+                            // Work was carried over: the prefix's durability
+                            // is awaited before the carry-over opens the next
+                            // epoch (ADR-0039 Amendment 2 decision 3).
+                            Ok(fence) => fence.wait(),
+                            Err(result) => result,
+                        }
                     }
                     CheckedCommandGroupApplyResult::Failed(result) => result,
                 }

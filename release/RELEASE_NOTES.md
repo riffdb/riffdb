@@ -164,6 +164,19 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
+- **Fix and breaking: one command writes at most 4 MiB, and a large command
+  can no longer fence the coordinator (`ADR-0039` Amendment 2, `WP-1030`).**
+  Before this change, an epoch whose commands together, or a single command
+  of about 5.4 MB or more, could not fit one journal frame failed at the
+  frame seal: every command in the epoch answered `OutcomeUnknown` and the
+  coordinator was fenced. Each command is now admitted to its epoch's
+  journal frame before it receives a commit sequence. A command that fits
+  only a fresh epoch is moved there and commits normally. A command whose own
+  write set exceeds 4 MiB, or cannot fit an empty frame, answers the
+  non-retryable `ResourceLimit` with nothing written, on every retry under its
+  key; that is a new refusal for commands between 4 MiB and the former
+  16 MiB staged-write cap. Entity post-images count twice in the write set,
+  so the cap is about 2 MiB of persisted entity data per command.
 - **Security: a command no longer returns or acts on a protected row its row
   policy hides (`ADR-0424`, `WP-1022`).** Before this change, a command could
   read a row its capability's row policy hid: a `read` binding returned the

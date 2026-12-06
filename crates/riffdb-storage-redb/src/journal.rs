@@ -275,6 +275,117 @@ const FRAME_VERSION_V5: u16 = 5;
 const FRAME_FOOTER_BYTES: usize = 8 + 8 + HASH_BYTES;
 const MUTATION_HEADER_BYTES: usize = 1 + 1 + 1 + 1 + 4 + 4 + HASH_BYTES;
 
+/// Journal mutations a command epoch adds once beside its commands' rows:
+/// the application, administration and changelog allocator rows, and one
+/// spare (ADR-0039 Amendment 2 decision 2). Each command's own count bound
+/// already carries its segment row.
+pub(crate) const COMMAND_EPOCH_BASE_MUTATIONS: usize = 4;
+/// Key and value bytes of the epoch base: the segment header (database and
+/// history identities, predecessor digest, manifest framing) and the three
+/// allocator rows, at their maxima.
+pub(crate) const COMMAND_EPOCH_BASE_PAYLOAD_BYTES: usize = 4 * 1024;
+
+/// Whether `mutations` journal mutations carrying `payload` key and value
+/// bytes fit one logical frame of `frame_limit` bytes and the recovery window
+/// (`admit_native_layout`), as [`JournalMutationBuffer::fits_saga_put`] asks.
+pub(crate) fn command_frame_admits(mutations: usize, payload: usize, frame_limit: usize) -> bool {
+    mutations
+        .checked_mul(MUTATION_HEADER_BYTES)
+        .and_then(|headers| headers.checked_add(payload))
+        .and_then(|bytes| bytes.checked_add(FRAME_HEADER_BYTES + FRAME_FOOTER_BYTES))
+        .is_some_and(|bytes| bytes <= frame_limit)
+        && recovery_memory::admit_native_layout(mutations, payload).is_ok()
+}
+
+/// One durability epoch's frame ledger (ADR-0039 Amendment 2 decision 3):
+/// the epoch base and whatever the epoch already staged, plus the reserved
+/// frame bounds of every command reserved in it, staged or detached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CommandFrameLedger {
+    frame_limit: usize,
+    mutations: usize,
+    payload: usize,
+}
+
+/// Whether one command's frame bound fits its epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommandFrameAdmission {
+    Admitted,
+    /// The epoch already holds work and the command fits only a fresh one.
+    EpochFull,
+    /// The command's bound plus the epoch base fails an empty frame.
+    ExceedsEmptyFrame,
+}
+
+impl CommandFrameLedger {
+    pub(crate) fn open(
+        frame_limit: usize,
+        staged_mutations: usize,
+        staged_payload: usize,
+    ) -> Option<Self> {
+        Some(Self {
+            frame_limit,
+            mutations: COMMAND_EPOCH_BASE_MUTATIONS.checked_add(staged_mutations)?,
+            payload: COMMAND_EPOCH_BASE_PAYLOAD_BYTES.checked_add(staged_payload)?,
+        })
+    }
+
+    pub(crate) fn admission(
+        self,
+        charge: riffdb_storage_api::CommandWriteSetChargeV1,
+    ) -> CommandFrameAdmission {
+        let (mutations, payload) = (
+            charge.journal_mutation_bound(),
+            charge.frame_payload_bound(),
+        );
+        let alone = mutations
+            .checked_add(COMMAND_EPOCH_BASE_MUTATIONS)
+            .zip(payload.checked_add(COMMAND_EPOCH_BASE_PAYLOAD_BYTES))
+            .is_some_and(|(mutations, payload)| {
+                command_frame_admits(mutations, payload, self.frame_limit)
+            });
+        if !alone {
+            return CommandFrameAdmission::ExceedsEmptyFrame;
+        }
+        match self.reserved(charge) {
+            Some(next) if command_frame_admits(next.mutations, next.payload, self.frame_limit) => {
+                CommandFrameAdmission::Admitted
+            }
+            _ => CommandFrameAdmission::EpochFull,
+        }
+    }
+
+    /// The ledger with `charge` reserved, or `None` on overflow.
+    pub(crate) fn reserved(
+        self,
+        charge: riffdb_storage_api::CommandWriteSetChargeV1,
+    ) -> Option<Self> {
+        Some(Self {
+            frame_limit: self.frame_limit,
+            mutations: self
+                .mutations
+                .checked_add(charge.journal_mutation_bound())?,
+            payload: self.payload.checked_add(charge.frame_payload_bound())?,
+        })
+    }
+
+    /// Whether a frame holding `mutations` mutations of `payload` bytes stays
+    /// within this ledger's reservation (ADR-0039 Amendment 2 decision 2).
+    pub(crate) const fn covers(self, mutations: usize, payload: usize) -> bool {
+        mutations <= self.mutations && payload <= self.payload
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn reserved_mutations(self) -> usize {
+        self.mutations
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn reserved_payload(self) -> usize {
+        self.payload
+    }
+}
+
 pub(crate) const MAX_JOURNAL_TRANSITIONS: usize = 256;
 pub(crate) const MAX_JOURNAL_COMMANDS: usize = MAX_JOURNAL_TRANSITIONS;
 /// Maximum complete published-plus-unpublished recovery suffix retained before
@@ -951,6 +1062,17 @@ impl JournalMutationBuffer {
 
     pub(crate) const fn mutation_count(&self) -> u32 {
         self.mutation_count
+    }
+
+    /// The staged mutations and the key and value bytes they carry.
+    pub(crate) fn occupancy(&self) -> Option<(usize, usize)> {
+        let count = usize::try_from(self.mutation_count).ok()?;
+        let payload = self
+            .bytes
+            .len()
+            .checked_sub(FRAME_HEADER_BYTES)?
+            .checked_sub(count.checked_mul(MUTATION_HEADER_BYTES)?)?;
+        Some((count, payload))
     }
 
     /// Returns the exact logical frame length after the fixed footer is sealed.

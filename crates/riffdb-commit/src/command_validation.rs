@@ -972,6 +972,9 @@ pub(super) enum CheckedCapacityReservation<P, C> {
         prior: P,
         retry: Box<PendingCommandAttempts>,
     },
+    /// The command's own frame bound cannot fit an empty journal frame
+    /// (ADR-0039 Amendment 2 decision 3).
+    ExceedsEmptyFrame,
     ProvenanceIdCollision,
     StorageFailure(StorageError),
     Integrity,
@@ -1049,6 +1052,20 @@ where
                 } else {
                     drop(prior);
                     drop(attempt);
+                    CheckedCapacityReservation::Integrity
+                }
+            }
+            Ok(CandidateCapacityResult::ExceedsEmptyFrame(abandoned)) => {
+                let (prior, intent) = abandoned.into_parts();
+                let exact_intent = *intent == *attempt.commit_intent();
+                drop(intent);
+                drop(prior);
+                drop(current);
+                drop(mutation_positions);
+                drop(attempt);
+                if exact_intent {
+                    CheckedCapacityReservation::ExceedsEmptyFrame
+                } else {
                     CheckedCapacityReservation::Integrity
                 }
             }

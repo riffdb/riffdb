@@ -4219,6 +4219,38 @@ impl RedbWriteAccess {
         self.journal_mutations.is_some()
     }
 
+    /// The mutations this write's journal frame holds and the key and value
+    /// bytes they carry; `None` when the write keeps no journal frame.
+    pub(crate) fn journal_frame_occupancy(&self) -> Result<Option<(usize, usize)>, StorageError> {
+        let Some(retained) = self.journal_mutations.as_ref() else {
+            return Ok(None);
+        };
+        retained
+            .try_borrow()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .occupancy()
+            .map(Some)
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+    }
+
+    /// The frame ledger of this write's journal frame, opened over what the
+    /// frame already holds; `None` when the write keeps no journal frame
+    /// (ADR-0039 Amendment 2 decisions 3 and 5).
+    pub(crate) fn command_frame_ledger(
+        &self,
+    ) -> Result<Option<crate::journal::CommandFrameLedger>, StorageError> {
+        let Some((mutations, payload)) = self.journal_frame_occupancy()? else {
+            return Ok(None);
+        };
+        crate::journal::CommandFrameLedger::open(
+            self.shared.extent_profile.max_frame_bytes(),
+            mutations,
+            payload,
+        )
+        .map(Some)
+        .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+    }
+
     pub(crate) fn record_journal_mutations(
         &self,
         mutations: Vec<crate::journal::JournalMutation>,

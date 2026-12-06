@@ -88,6 +88,10 @@ struct BatchCore {
     allocator: ApplicationSequenceAllocator,
     staged: Vec<StagedCommandEvidenceV1>,
     metrics: Option<StagedBatchMetrics>,
+    /// The epoch's frame ledger: the epoch base plus every reserved command's
+    /// frame bound; `None` for a write with no journal frame (ADR-0039
+    /// Amendment 2 decision 3).
+    frame_ledger: Option<crate::journal::CommandFrameLedger>,
     /// Exact observations already materialized inside this write transaction.
     /// Entries are updated synchronously after every staged post-image, so a
     /// cache hit is byte-for-byte equivalent to another redb transaction-local
@@ -126,11 +130,13 @@ impl BatchCore {
 
     fn open_with_access(access: RedbWriteAccess) -> Result<Self, StorageError> {
         let allocator = read_application_allocator(&access)?;
+        let frame_ledger = access.command_frame_ledger()?;
         Ok(Self {
             access,
             allocator,
             staged: Vec::new(),
             metrics: None,
+            frame_ledger,
             entity_observations: BTreeMap::new(),
             entity_observation_bytes: BTreeMap::new(),
             index_generations: BTreeMap::new(),
@@ -735,6 +741,7 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
         let committed = CommittedBatchV1::new(outcomes, durability).map_err(invariant_value)?;
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
+        verify_frame_reservation(&self.core)?;
         self.core
             .access
             .commit_for(RedbTestOperation::CommandBatch)?;
@@ -781,6 +788,7 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
         )?;
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
+        verify_frame_reservation(&self.core)?;
         let selection_resume_keys = self.core.selection_resume_keys.take();
         let index_generations = std::mem::take(&mut self.core.index_generations);
         self.core
@@ -999,6 +1007,7 @@ impl DeferredNonEmptyCommandBatch for RedbNonEmptyBatch {
         )?;
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
+        verify_frame_reservation(&self.core)?;
         let selection_resume_keys = self.core.selection_resume_keys.take();
         let index_generations = std::mem::take(&mut self.core.index_generations);
         let epoch = self.core.access.apply_unpublished(unpublished, metrics)?;
@@ -1899,6 +1908,28 @@ macro_rules! impl_candidate_chain {
                         self.intent,
                     )));
                 }
+                // Frame admission before the sequence (ADR-0039 Amendment 2
+                // decision 3): a command that cannot fit an empty frame is
+                // its own overflow; one that only meets a full epoch is
+                // retried in a fresh one.
+                match prior
+                    .core
+                    .frame_ledger
+                    .map(|ledger| ledger.admission(write_plan.charge()))
+                {
+                    None | Some(crate::journal::CommandFrameAdmission::Admitted) => {}
+                    Some(crate::journal::CommandFrameAdmission::ExceedsEmptyFrame) => {
+                        return Ok(CandidateCapacityResult::ExceedsEmptyFrame(
+                            AbandonedCandidate::new(prior, self.intent),
+                        ));
+                    }
+                    Some(crate::journal::CommandFrameAdmission::EpochFull) => {
+                        return Ok(CandidateCapacityResult::BatchFull(AbandonedCandidate::new(
+                            prior,
+                            self.intent,
+                        )));
+                    }
+                }
                 if !prior
                     .core
                     .reserved_provenance_ids
@@ -1984,6 +2015,7 @@ macro_rules! impl_candidate_chain {
                     self.prior.core.metrics,
                     self.write_plan.charge(),
                 )?);
+                reserve_frame(&mut self.prior.core, &self.write_plan)?;
                 self.prior.core.detached.push(DetachedRedbCandidate {
                     assignment: self.assignment,
                     intent: self.intent,
@@ -2011,6 +2043,7 @@ macro_rules! impl_candidate_chain {
                 let mut core = self.prior.core;
                 let entity_transitions = apply_record_set(&mut core, &records, encoded)?;
                 core.metrics = Some(metrics_after(core.metrics, &records)?);
+                reserve_frame(&mut core, &self.write_plan)?;
                 core.capsule_extensions
                     .push(records.index_epochs().to_vec());
                 core.capsule_entity_transitions.push(entity_transitions);
@@ -3672,6 +3705,33 @@ fn provenance_exists(core: &BatchCore, provenance_id: ProvenanceId) -> Result<bo
         .access
         .read_command_value(JournalTable::Provenance, key.as_slice())?
         .is_some())
+}
+
+/// Staging more than the epoch reserved is an under-reservation integrity
+/// failure, refused before the seal (ADR-0039 Amendment 2 decision 2).
+fn verify_frame_reservation(core: &BatchCore) -> Result<(), StorageError> {
+    let (Some(ledger), Some((mutations, payload))) =
+        (core.frame_ledger, core.access.journal_frame_occupancy()?)
+    else {
+        return Ok(());
+    };
+    if ledger.covers(mutations, payload) {
+        Ok(())
+    } else {
+        Err(storage_error(StorageErrorKind::InvariantViolation))
+    }
+}
+
+/// Adds one reserved command's frame bound to its epoch's ledger.
+fn reserve_frame(core: &mut BatchCore, plan: &CommandWriteSetPlanV1) -> Result<(), StorageError> {
+    if let Some(ledger) = core.frame_ledger {
+        core.frame_ledger = Some(
+            ledger
+                .reserved(plan.charge())
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
+        );
+    }
+    Ok(())
 }
 
 fn metrics_after(

@@ -797,6 +797,9 @@ macro_rules! stage_candidate_chain {
             Ok(CandidateCapacityResult::BatchFull(_)) => {
                 refuse!("reserve_capacity", "BatchFull".to_owned())
             }
+            Ok(CandidateCapacityResult::ExceedsEmptyFrame(_)) => {
+                refuse!("reserve_capacity", "ExceedsEmptyFrame".to_owned())
+            }
             Ok(CandidateCapacityResult::ProvenanceIdCollision(_)) => {
                 refuse!("reserve_capacity", "ProvenanceIdCollision".to_owned())
             }

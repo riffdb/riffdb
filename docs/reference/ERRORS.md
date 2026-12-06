@@ -34,6 +34,14 @@ repeat of such a request: nothing is written, and the call succeeds only under
 a fresh `request_id`. An operation that replays an exact repeat answers it from
 its recorded outcome instead.
 
+A command whose own write set exceeds the 4 MiB per-command write cap, or
+whose write set cannot fit an empty journal frame, fails with the
+non-retryable `ResourceLimit` execution failure. Nothing is written, the
+coordinator keeps serving, and a retry under the same idempotency key gets the
+same answer. A command that only meets a full durability epoch is moved to the
+next one by the server and never sees an error for it
+([Bounded commands](../contracts/BOUNDED-COMMANDS.md)).
+
 A structurally invalid `riffdb.v1` request returns one fixed validation error.
 This covers a body that fails the server's strict wire decoding and a request
 that decodes but cannot be converted, such as undecodable migration bundles,

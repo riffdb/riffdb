@@ -3430,7 +3430,6 @@ fn a_visible_event_overflow_answers_resource_limit_and_the_coordinator_keeps_ser
     }
 }
 
-
 /// ADR-0039 Amendment 2 fixtures: `PutBlob` writes one `Blob` of up to 1 MB,
 /// about 2 MB of write set once its post-image is charged twice;
 /// `PutBulkItems` creates four rows per item, 4,096 rows for 1,024 items,
@@ -3537,7 +3536,10 @@ impl Harness {
             vec![
                 ("org_id", CanonicalValue::Uuid(ORG)),
                 ("blob_id", CanonicalValue::Uuid([blob; 16])),
-                ("body", CanonicalValue::string("b".repeat(bytes)).expect("body")),
+                (
+                    "body",
+                    CanonicalValue::string("b".repeat(bytes)).expect("body"),
+                ),
             ],
         )
     }
@@ -3569,10 +3571,7 @@ impl Harness {
             key.to_owned(),
             vec![
                 ("org_id", CanonicalValue::Uuid(ORG)),
-                (
-                    "items",
-                    CanonicalValue::list(entries).expect("items"),
-                ),
+                ("items", CanonicalValue::list(entries).expect("items")),
             ],
         )
     }
@@ -3689,7 +3688,10 @@ fn a_frame_refusal_replays_its_answer_under_its_key() {
             "PutBulkItems",
             harness.put_bulk_items("refused", 1, OVER_CAP_ITEMS, BULK_BODY),
         );
-        assert!(answer.contains("ResourceLimit"), "attempt {attempt}: {answer}");
+        assert!(
+            answer.contains("ResourceLimit"),
+            "attempt {attempt}: {answer}"
+        );
     }
     assert_eq!(
         harness.answer("PutBlob", harness.put_blob("after-refusal", 0xb1, 10)),
@@ -3735,4 +3737,3 @@ fn a_compact_store_refuses_a_command_its_frame_cannot_hold() {
         "BulkPut"
     );
 }
-
