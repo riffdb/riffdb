@@ -76,8 +76,8 @@ contract GuaranteeSuite version 1 {
     input title: string<256>
     input body: string<1024>
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key req_key
     create Document(org_id, doc_id) as stored else AlreadyExists {}
     set stored.title = title

@@ -49,8 +49,8 @@ command SetDocumentEmbedding {
     input organization_id: uuid
     input document_id: uuid
     input embedding: vector<1536>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
 
     idempotency_key request_id
     mutate Document(organization_id, document_id) as document else Missing {}

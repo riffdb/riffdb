@@ -32,8 +32,8 @@ contract BindingMatrix version 1 {
     input token: string<128>
     input shelf: string<64>
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key idempotency_key
     create Note(organization_id, note_id) as note else NoteExists {}
     set note.title = title

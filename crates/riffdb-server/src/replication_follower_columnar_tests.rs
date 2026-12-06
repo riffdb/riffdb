@@ -34,8 +34,8 @@ contract FollowerColumnar version 1 {
     input document_id: uuid
     input title: string<64>
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
 
     idempotency_key idempotency_key
     create Document(organization_id, document_id) as document

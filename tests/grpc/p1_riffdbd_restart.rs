@@ -4407,8 +4407,8 @@ contract VectorPolicyFreshness version 1 {
     input owner_id: uuid
     input title: string<64>
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key request_key
     create Document(org_id, doc_id) as document else Exists {}
     set document.owner_id = owner_id

@@ -197,6 +197,11 @@ mod tests {
         // Vector bounds live in `crate::vector` beside their types; the v1
         // pin covers them like every other bound (previously they escaped it).
         assert_eq!(crate::MAX_VECTOR_DIMENSION, 4_096);
-        assert_eq!(crate::EmbeddingMetadata::MAX_MODEL_STRING_LEN, 256);
+        assert_eq!(crate::EmbeddingMetadata::MAX_MODEL_STRING_LEN, 128);
+        assert_eq!(crate::EmbeddingMetadata::MAX_MODEL_REVISIONS_PER_FIELD, 32);
+        assert_eq!(
+            crate::EmbeddingMetadata::MAX_PRODUCTION_FIELDS_PER_LINEAGE,
+            256
+        );
     }
 }

@@ -108,7 +108,7 @@ pub fn contract_source(mechanisms: &[Mechanism]) -> String {
     // base variant's command stays byte-identical to what it was before this
     // mechanism was added.
     let vector_inputs = if has(Mechanism::Vector) {
-        "\n    input embedding: vector<4>\n    input submitted_model: string<256>\n    input submitted_version: string<256>"
+        "\n    input embedding: vector<4>\n    input submitted_model: string<128>\n    input submitted_version: string<128>"
     } else {
         ""
     };

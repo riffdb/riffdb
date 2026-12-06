@@ -165,8 +165,8 @@ const ADDS_A_VECTOR_VIA_A_NEW_COMMAND: &str = r#"contract Live version 2 {
     input document_id: uuid
     input title: string<200>
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key idempotency_key
     create Document(org_id, document_id) as document
       else DocumentExists { document_id: document_id }

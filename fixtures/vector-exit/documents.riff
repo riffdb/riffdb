@@ -22,8 +22,8 @@ contract VectorDocuments version 1 {
     input title: string<256>
     input body: string<4096>
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
 
     idempotency_key idempotency_key
     create Document(organization_id, document_id) as document

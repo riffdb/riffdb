@@ -293,7 +293,17 @@ pub struct EmbeddingMetadata {
 
 impl EmbeddingMetadata {
     /// Maximum length for model identity and version strings.
-    pub const MAX_MODEL_STRING_LEN: usize = 256;
+    pub const MAX_MODEL_STRING_LEN: usize = 128;
+
+    /// Distinct (model identity, model version) revisions one vector field
+    /// may declare over its lineage's activated history (ADR-0039 Amendment 3
+    /// item 5). Activation refuses a 33rd.
+    pub const MAX_MODEL_REVISIONS_PER_FIELD: usize = 32;
+
+    /// Distinct (entity type, vector field) production pairs one lineage may
+    /// declare over its activated history (ADR-0039 Amendment 3 item 5).
+    /// Activation refuses a 257th.
+    pub const MAX_PRODUCTION_FIELDS_PER_LINEAGE: usize = 256;
 
     /// Creates validated embedding metadata.
     #[must_use]

@@ -237,8 +237,8 @@ contract RuntimeEmbedding version 1 {
     input org_id: uuid
     input doc_id: uuid
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key request_id
     mutate Document(org_id, doc_id) as doc else Missing { doc_id: doc_id }
     embed doc.embedding = embedding from (submitted_model, submitted_version)
