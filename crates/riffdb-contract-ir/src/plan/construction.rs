@@ -1165,7 +1165,8 @@ fn source_decision_validation_parent_work_bound(
     )
 }
 
-fn source_coverage_validation_parent_work_bound(
+pub(super) fn source_coverage_validation_parent_work_bound(
+    arena: &ExpressionArena,
     bindings: &[BindingPlan],
     reads: &[RootValidationReadPlan],
     schema: &SchemaIr,
@@ -1253,6 +1254,12 @@ fn source_coverage_validation_parent_work_bound(
         commit,
         source_growing_vector_bound::<RootValidationReadId>(reads.len())?,
     )?;
+    // Each pass hash-conses the arena and keys its bindings (and, for commit
+    // coverage, its reads) by canonical id tuples.
+    let (root_keys, commit_keys) =
+        super::commit_coverage::coverage_canonical_key_heap_bound(arena, bindings, reads)?;
+    root = add(root, root_keys)?;
+    commit = add(commit, commit_keys)?;
     // Root-read and commit-coverage calls return only unit. Their parent
     // containers do not escape; one shared dependency/comparison leaf charge
     // is added by the whole constructor while either parent's graph is alive.
@@ -1651,7 +1658,7 @@ fn source_command_constructor_heap_bound(
         arena, bindings, common, decisions, schema,
     )?);
     parents = parents.max(source_coverage_validation_parent_work_bound(
-        bindings, reads, schema,
+        arena, bindings, reads, schema,
     )?);
     parents = parents.max(source_secret_flow_validation_parent_work_bound(
         arena, bindings, common, decisions, schema,

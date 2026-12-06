@@ -134,20 +134,141 @@ pub(super) fn canonicalize_arena_expressions(
     Ok(canonical_ids)
 }
 
+type CanonicalKey = (EntityTypeId, Vec<u32>);
+
+/// The canonical-key scratch the coverage proofs build, reported with its
+/// capacity or entry count as it is allocated so a test can measure it
+/// against [`coverage_canonical_key_heap_bound`].
+#[derive(Clone, Copy)]
+pub(super) enum CoverageScratch {
+    /// The hash-consed id vector of the arena (capacity).
+    Canonical,
+    /// A set of canonical binding or prefix keys (entries).
+    KeySet,
+    /// The canonical binding keys mapped to their bindings (entries).
+    BindingKeys,
+    /// The canonical read keys mapped to their reads (entries).
+    ReadKeys,
+    /// One retained key's id vector (capacity).
+    Key,
+    /// The bindings at one binding key (capacity).
+    BindingSubjects,
+    /// The reads at one read key (capacity).
+    ReadSubjects,
+    /// A temporary prefix key that is not retained; one is alive at a time
+    /// (capacity).
+    Prefix,
+}
+
+type Record<'a> = &'a mut dyn FnMut(CoverageScratch, usize);
+
+fn report_key_set(set: &BTreeSet<CanonicalKey>, record: Record<'_>) {
+    record(CoverageScratch::KeySet, set.len());
+    for key in set {
+        record(CoverageScratch::Key, key.1.capacity());
+    }
+}
+
+fn report_key_map<V>(
+    map: &BTreeMap<CanonicalKey, Vec<V>>,
+    tree: CoverageScratch,
+    subjects: CoverageScratch,
+    record: Record<'_>,
+) {
+    record(tree, map.len());
+    for (key, values) in map {
+        record(CoverageScratch::Key, key.1.capacity());
+        record(subjects, values.capacity());
+    }
+}
+
+/// Heap bound of the canonical-key work in [`validate_root_validation_reads`]
+/// and in [`validate_commit_checks`], as `(root, commit)`. Each covers one
+/// arena hash-consing, its key trees and every key's id vector, the per-key
+/// subject vectors, and the one temporary prefix alive at a time. A prefix is
+/// never longer than its binding's key.
+pub(super) fn coverage_canonical_key_heap_bound(
+    arena: &ExpressionArena,
+    bindings: &[BindingPlan],
+    reads: &[RootValidationReadPlan],
+) -> Result<(u64, u64), riffdb_types::exact_provider_budget_v1::BudgetUnavailable> {
+    use crate::bundle::source_decode_sink::{
+        source_fixed_vector_bound, source_growing_vector_bound, source_tree_layout_bound,
+    };
+    use riffdb_types::exact_provider_budget_v1::BudgetUnavailable;
+    let add = |left: u64, right: u64| left.checked_add(right).ok_or(BudgetUnavailable);
+    let count = |items: usize| u64::try_from(items).map_err(|_| BudgetUnavailable);
+    let canonical = canonicalization_heap_bound(arena)?;
+    let mut binding_keys = 0u64;
+    let mut maximum_key = 0usize;
+    for binding in bindings {
+        maximum_key = maximum_key.max(binding.key_expressions.len());
+        binding_keys = add(
+            binding_keys,
+            source_fixed_vector_bound::<u32>(binding.key_expressions.len())?,
+        )?;
+    }
+    let mut read_keys = 0u64;
+    for read in reads {
+        read_keys = add(
+            read_keys,
+            source_fixed_vector_bound::<u32>(read.key_expressions.len())?,
+        )?;
+    }
+    let prefix = source_fixed_vector_bound::<u32>(maximum_key)?;
+    // Binding keys, then prefixes: each binding yields at most one prefix,
+    // grouped or dropped, so the binding keys bound the prefixes too.
+    let mut root = add(canonical, binding_keys)?;
+    root = add(root, binding_keys)?;
+    root = add(root, prefix)?;
+    for _ in 0..2 {
+        root = add(
+            root,
+            source_tree_layout_bound::<CanonicalKey, ()>(bindings.len())?,
+        )?;
+    }
+    // A subject vector of k entries holds at most max(4, 2k) slots, within k
+    // single-entry growth bounds, so one per subject covers every grouping.
+    let mut commit = add(canonical, binding_keys)?;
+    commit = add(commit, read_keys)?;
+    commit = add(commit, prefix)?;
+    commit = add(
+        commit,
+        source_tree_layout_bound::<CanonicalKey, Vec<BindingId>>(bindings.len())?,
+    )?;
+    commit = add(
+        commit,
+        source_tree_layout_bound::<CanonicalKey, Vec<RootValidationReadId>>(reads.len())?,
+    )?;
+    commit = add(
+        commit,
+        count(bindings.len())?
+            .checked_mul(source_growing_vector_bound::<BindingId>(1)?)
+            .ok_or(BudgetUnavailable)?,
+    )?;
+    commit = add(
+        commit,
+        count(reads.len())?
+            .checked_mul(source_growing_vector_bound::<RootValidationReadId>(1)?)
+            .ok_or(BudgetUnavailable)?,
+    )?;
+    Ok((root, commit))
+}
+
 fn canonical_tuple(
     canonical_ids: &[u32],
     expressions: &[ExprId],
 ) -> Result<Vec<u32>, IrValidationError> {
-    expressions
-        .iter()
-        .map(|expr| {
-            canonical_ids.get(expr.get() as usize).copied().ok_or(
-                IrValidationError::InvalidReference {
-                    kind: "expression comparison",
-                },
-            )
-        })
-        .collect()
+    // Exact capacity: a collect through Result loses the size hint and grows.
+    let mut tuple = Vec::with_capacity(expressions.len());
+    for expr in expressions {
+        tuple.push(canonical_ids.get(expr.get() as usize).copied().ok_or(
+            IrValidationError::InvalidReference {
+                kind: "expression comparison",
+            },
+        )?);
+    }
+    Ok(tuple)
 }
 
 pub(super) fn validate_root_validation_reads(
@@ -155,6 +276,16 @@ pub(super) fn validate_root_validation_reads(
     bindings: &[BindingPlan],
     reads: &[RootValidationReadPlan],
     schema: &SchemaIr,
+) -> Result<(), IrValidationError> {
+    validate_root_validation_reads_measured(arena, bindings, reads, schema, &mut |_, _| {})
+}
+
+pub(super) fn validate_root_validation_reads_measured(
+    arena: &ExpressionArena,
+    bindings: &[BindingPlan],
+    reads: &[RootValidationReadPlan],
+    schema: &SchemaIr,
+    record: Record<'_>,
 ) -> Result<(), IrValidationError> {
     if bindings
         .len()
@@ -187,16 +318,18 @@ pub(super) fn validate_root_validation_reads(
     }
 
     let canonical_ids = canonicalize_arena_expressions(arena)?;
-    let mut binding_keys_by_entity: BTreeSet<(EntityTypeId, Vec<u32>)> = BTreeSet::new();
+    record(CoverageScratch::Canonical, canonical_ids.capacity());
+    let mut binding_keys_by_entity: BTreeSet<CanonicalKey> = BTreeSet::new();
     for candidate in bindings {
         binding_keys_by_entity.insert((
             candidate.entity_type,
             canonical_tuple(&canonical_ids, &candidate.key_expressions)?,
         ));
     }
+    report_key_set(&binding_keys_by_entity, record);
 
     let mut required = Vec::<(BindingId, Vec<ExprId>, EntityTypeId)>::new();
-    let mut grouped_keys: BTreeSet<(EntityTypeId, Vec<u32>)> = BTreeSet::new();
+    let mut grouped_keys: BTreeSet<CanonicalKey> = BTreeSet::new();
     for aggregate_id in written_aggregates {
         let aggregate =
             schema
@@ -235,14 +368,15 @@ pub(super) fn validate_root_validation_reads(
                 });
             }
             let prefix_key = (root.id(), canonical_tuple(&canonical_ids, &prefix)?);
-            if binding_keys_by_entity.contains(&prefix_key) {
+            if binding_keys_by_entity.contains(&prefix_key) || grouped_keys.contains(&prefix_key) {
+                record(CoverageScratch::Prefix, prefix_key.1.capacity());
                 continue;
             }
-            if grouped_keys.insert(prefix_key) {
-                required.push((binding.id, prefix, root.id()));
-            }
+            grouped_keys.insert(prefix_key);
+            required.push((binding.id, prefix, root.id()));
         }
     }
+    report_key_set(&grouped_keys, record);
 
     if reads.len() != required.len() {
         return Err(IrValidationError::InvalidDependency {
@@ -317,6 +451,24 @@ pub(super) fn validate_commit_checks(
     bindings: &[BindingPlan],
     root_validation_reads: &[RootValidationReadPlan],
     schema: &SchemaIr,
+) -> Result<(), IrValidationError> {
+    validate_commit_checks_measured(
+        arena,
+        checks,
+        bindings,
+        root_validation_reads,
+        schema,
+        &mut |_, _| {},
+    )
+}
+
+pub(super) fn validate_commit_checks_measured(
+    arena: &ExpressionArena,
+    checks: &[CommitCheckPlan],
+    bindings: &[BindingPlan],
+    root_validation_reads: &[RootValidationReadPlan],
+    schema: &SchemaIr,
+    record: Record<'_>,
 ) -> Result<(), IrValidationError> {
     for check in checks {
         if arena
@@ -398,7 +550,8 @@ pub(super) fn validate_commit_checks(
         }
     }
     let canonical_ids = canonicalize_arena_expressions(arena)?;
-    let mut bindings_by_key: BTreeMap<(EntityTypeId, Vec<u32>), Vec<BindingId>> = BTreeMap::new();
+    record(CoverageScratch::Canonical, canonical_ids.capacity());
+    let mut bindings_by_key: BTreeMap<CanonicalKey, Vec<BindingId>> = BTreeMap::new();
     for candidate in bindings {
         bindings_by_key
             .entry((
@@ -408,8 +561,13 @@ pub(super) fn validate_commit_checks(
             .or_default()
             .push(candidate.id());
     }
-    let mut reads_by_key: BTreeMap<(EntityTypeId, Vec<u32>), Vec<RootValidationReadId>> =
-        BTreeMap::new();
+    report_key_map(
+        &bindings_by_key,
+        CoverageScratch::BindingKeys,
+        CoverageScratch::BindingSubjects,
+        record,
+    );
+    let mut reads_by_key: BTreeMap<CanonicalKey, Vec<RootValidationReadId>> = BTreeMap::new();
     for read in root_validation_reads {
         reads_by_key
             .entry((
@@ -419,6 +577,12 @@ pub(super) fn validate_commit_checks(
             .or_default()
             .push(read.id());
     }
+    report_key_map(
+        &reads_by_key,
+        CoverageScratch::ReadKeys,
+        CoverageScratch::ReadSubjects,
+        record,
+    );
     for aggregate_id in written_aggregates {
         let aggregate =
             schema
@@ -461,6 +625,7 @@ pub(super) fn validate_commit_checks(
                 .len()
                 .min(binding.key_expressions.len())];
             let lookup_key = (aggregate.root(), canonical_tuple(&canonical_ids, prefix)?);
+            record(CoverageScratch::Prefix, lookup_key.1.capacity());
             if let Some(matching) = bindings_by_key.get(&lookup_key) {
                 if matching.len() > 1 {
                     return Err(IrValidationError::InvalidDependency {
@@ -539,4 +704,225 @@ pub(super) fn validate_commit_checks(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use riffdb_types::{CommandId, OutcomeId};
+
+    use super::super::conflict_derivations::test_dag::{input, shared_dag};
+    use super::*;
+    use crate::bundle::source_decode_sink::{source_fixed_vector_bound, source_tree_layout_bound};
+    use crate::plan::{OutcomeConstruction, OutcomeSchema};
+    use crate::{KeyPurpose, RecordSchema, RecordTypeRef};
+
+    /// `bindings` reads and `reads` root-validation reads of one entity whose
+    /// keys are `roots` round-robin.
+    fn plans_over(
+        arena: &ExpressionArena,
+        roots: &[ExprId],
+        bindings: usize,
+        reads: usize,
+    ) -> (Vec<BindingPlan>, Vec<RootValidationReadPlan>) {
+        let entity = EntityTypeId::first();
+        let command = CommandId::first();
+        let component =
+            crate::KeyComponentSchema::new(ValueType::u64(), vec![]).expect("component");
+        let key = KeySchema::new(KeyPurpose::Entity(entity), vec![component]).expect("key");
+        let failure = OutcomeSchema::new(
+            command,
+            OutcomeId::first(),
+            "Missing",
+            RecordSchema::new(
+                RecordTypeRef::CommandOutcome {
+                    command_id: command,
+                    outcome_id: OutcomeId::first(),
+                },
+                vec![],
+            )
+            .expect("record"),
+        )
+        .expect("failure");
+        let root = |index: usize| roots[index % roots.len()];
+        let bindings = (0..bindings)
+            .map(|index| {
+                BindingPlan::new(
+                    BindingId::new(u32::try_from(index).expect("binding")),
+                    format!("read_{index}"),
+                    BindingMode::Read,
+                    entity,
+                    key.clone(),
+                    vec![root(index)],
+                    vec![],
+                    false,
+                    OutcomeConstruction::new(&failure, vec![], arena).expect("failure"),
+                )
+                .expect("binding")
+            })
+            .collect();
+        let reads = (0..reads)
+            .map(|index| {
+                RootValidationReadPlan::new(
+                    RootValidationReadId::new(u32::try_from(index).expect("read")),
+                    BindingId::new(0),
+                    entity,
+                    key.clone(),
+                    vec![root(index)],
+                    vec![],
+                )
+                .expect("read")
+            })
+            .collect();
+        (bindings, reads)
+    }
+
+    /// The canonical-key heap a pass reports: the hash-consed id vector, and
+    /// every key tree, key and subject vector it builds plus its largest
+    /// temporary prefix.
+    #[derive(Default)]
+    struct Measured {
+        canonical: u64,
+        keys: u64,
+        prefix: u64,
+    }
+
+    impl Measured {
+        fn record(&mut self, scratch: CoverageScratch, count: usize) {
+            let priced = |bytes: Result<u64, _>| bytes.expect("priced");
+            match scratch {
+                CoverageScratch::Canonical => {
+                    self.canonical += priced(source_fixed_vector_bound::<u32>(count));
+                }
+                CoverageScratch::KeySet => {
+                    self.keys += priced(source_tree_layout_bound::<CanonicalKey, ()>(count));
+                }
+                CoverageScratch::BindingKeys => {
+                    self.keys += priced(source_tree_layout_bound::<CanonicalKey, Vec<BindingId>>(
+                        count,
+                    ));
+                }
+                CoverageScratch::ReadKeys => {
+                    self.keys += priced(source_tree_layout_bound::<
+                        CanonicalKey,
+                        Vec<RootValidationReadId>,
+                    >(count));
+                }
+                CoverageScratch::Key => {
+                    self.keys += priced(source_fixed_vector_bound::<u32>(count));
+                }
+                CoverageScratch::BindingSubjects => {
+                    self.keys += priced(source_fixed_vector_bound::<BindingId>(count));
+                }
+                CoverageScratch::ReadSubjects => {
+                    self.keys += priced(source_fixed_vector_bound::<RootValidationReadId>(count));
+                }
+                CoverageScratch::Prefix => {
+                    self.prefix = self
+                        .prefix
+                        .max(priced(source_fixed_vector_bound::<u32>(count)));
+                }
+            }
+        }
+
+        /// Asserts the pass's share of the bound covers what it built, the
+        /// whole arena hash-consing included, and that the constructor's
+        /// coverage parent bound carries that share.
+        fn assert_within(&self, arena: &ExpressionArena, bound: u64, parent: u64, label: &str) {
+            assert_eq!(
+                self.canonical,
+                source_fixed_vector_bound::<u32>(arena.len()).expect("priced"),
+                "{label}: the arena was not hash-consed once"
+            );
+            let built = self.keys + self.prefix;
+            assert!(built > 0, "{label}: no canonical keys were built");
+            assert!(
+                self.canonical + built <= bound,
+                "{label}: built {} > bound {bound}",
+                self.canonical + built
+            );
+            assert!(
+                canonicalization_heap_bound(arena).expect("priced") + built <= bound,
+                "{label}: the hash-consing is not charged beside the keys"
+            );
+            assert!(parent >= bound, "{label}: parent {parent} < share {bound}");
+        }
+    }
+
+    fn measure_both(arena: &ExpressionArena, roots: &[ExprId], label: &str) {
+        let schema = SchemaIr::new(vec![], vec![], vec![], vec![]).expect("schema");
+        let items = crate::MAX_COMMAND_ITEMS;
+        // Root-validation coverage at the item limit of bindings.
+        let (bindings, _) = plans_over(arena, roots, items, 0);
+        let mut root = Measured::default();
+        let started = std::time::Instant::now();
+        validate_root_validation_reads_measured(
+            arena,
+            &bindings,
+            &[],
+            &schema,
+            &mut |scratch, count| root.record(scratch, count),
+        )
+        .expect("root-validation coverage");
+        let (root_bound, _) =
+            coverage_canonical_key_heap_bound(arena, &bindings, &[]).expect("priced");
+        let parent = super::super::construction::source_coverage_validation_parent_work_bound(
+            arena,
+            &bindings,
+            &[],
+            &schema,
+        )
+        .expect("priced");
+        root.assert_within(arena, root_bound, parent, label);
+        // Commit coverage at the item limit split between bindings and reads.
+        let (bindings, reads) = plans_over(arena, roots, items / 2, items / 2);
+        let mut commit = Measured::default();
+        validate_commit_checks_measured(
+            arena,
+            &[],
+            &bindings,
+            &reads,
+            &schema,
+            &mut |scratch, count| commit.record(scratch, count),
+        )
+        .expect("commit coverage");
+        let elapsed = started.elapsed();
+        let (_, commit_bound) =
+            coverage_canonical_key_heap_bound(arena, &bindings, &reads).expect("priced");
+        let parent = super::super::construction::source_coverage_validation_parent_work_bound(
+            arena, &bindings, &reads, &schema,
+        )
+        .expect("priced");
+        commit.assert_within(arena, commit_bound, parent, label);
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "{label}: coverage took {elapsed:?}"
+        );
+    }
+
+    // The root-validation and commit-check coverage proofs hash-cons the arena
+    // and key every binding and read by canonical id tuples. The provider
+    // decode admission prices that work through the coverage parent bound
+    // (ADR-0130): over a shared DAG of about 124,000 nodes, keys grouped into
+    // 256 structural classes are decided in one O(N log N) pass and charged,
+    // and so are 4,096 keys that each stand alone.
+    // req: BLK-026
+    #[test]
+    fn the_coverage_proofs_canonical_keys_are_charged_and_bounded_in_time() {
+        let (arena, first, second) = shared_dag(1_940, crate::MAX_EXPRESSION_NESTING);
+        assert!(arena.len() > 124_000, "{}", arena.len());
+        let classes = MAX_COMMAND_CONFLICT_KEYS_V1;
+        let grouped = first[..classes]
+            .iter()
+            .zip(&second[..classes])
+            .flat_map(|(first, second)| [*first, *second])
+            .collect::<Vec<_>>();
+        measure_both(&arena, &grouped, "shared DAG");
+
+        let items = crate::MAX_COMMAND_ITEMS;
+        let flat = ExpressionArena::new((0..items).map(input).collect()).expect("arena");
+        let alone = (0..items)
+            .map(|index| ExprId::new(u32::try_from(index).expect("id")))
+            .collect::<Vec<_>>();
+        measure_both(&flat, &alone, "distinct keys");
+    }
 }

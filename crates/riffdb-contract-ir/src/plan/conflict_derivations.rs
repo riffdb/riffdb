@@ -327,15 +327,76 @@ pub(super) fn validate_with_allocation(
     (result, (retained, workspace))
 }
 
+/// Expression arenas shared by the plan validation cost tests.
+#[cfg(test)]
+pub(super) mod test_dag {
+    use riffdb_types::FieldId;
+
+    use crate::{BinaryOperator, ExprId, ExpressionArena, ExpressionKind, ValueType};
+
+    /// An unsigned input field node reading field `field + 1`.
+    pub(in crate::plan) fn input(field: usize) -> (ExpressionKind, ValueType) {
+        (
+            ExpressionKind::InputField(
+                FieldId::new(u32::try_from(field + 1).expect("field")).expect("field"),
+            ),
+            ValueType::u64(),
+        )
+    }
+
+    /// Two structurally equal copies of one wide shared DAG of `levels`
+    /// levels, each level `width` nodes whose operands are two nodes of the
+    /// level below, so every top node's tree reaches most of the copy. Returns
+    /// the arena and the top-level roots of both copies, copy one first.
+    pub(in crate::plan) fn shared_dag(
+        width: usize,
+        levels: usize,
+    ) -> (ExpressionArena, Vec<ExprId>, Vec<ExprId>) {
+        let mut nodes = Vec::new();
+        let mut tops = Vec::new();
+        for _copy in 0..2 {
+            let base = nodes.len();
+            nodes.extend((0..width).map(|index| input(index % 512)));
+            for level in 1..levels {
+                let below = base + (level - 1) * width;
+                for index in 0..width {
+                    let left = below + (2 * index) % width;
+                    let right = below + (2 * index + 1) % width;
+                    nodes.push((
+                        ExpressionKind::Binary {
+                            operator: BinaryOperator::Add,
+                            left: ExprId::new(u32::try_from(left).expect("id")),
+                            right: ExprId::new(u32::try_from(right).expect("id")),
+                        },
+                        ValueType::u64(),
+                    ));
+                }
+            }
+            let top = base + (levels - 1) * width;
+            tops.push(
+                (top..top + width)
+                    .map(|index| ExprId::new(u32::try_from(index).expect("id")))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let second = tops.pop().expect("second copy");
+        let first = tops.pop().expect("first copy");
+        (
+            ExpressionArena::new(nodes).expect("shared DAG"),
+            first,
+            second,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use riffdb_types::{AggregateTypeId, CommandId, EntityTypeId, FieldId, OutcomeId};
+    use riffdb_types::{AggregateTypeId, CommandId, EntityTypeId, OutcomeId};
 
+    use super::test_dag::{input, shared_dag};
     use super::*;
     use crate::plan::{ConflictDerivationPlan, OutcomeConstruction, OutcomeSchema};
-    use crate::{
-        BinaryOperator, ExpressionKind, KeyPurpose, RecordSchema, RecordTypeRef, ValueType,
-    };
+    use crate::{KeyPurpose, RecordSchema, RecordTypeRef, ValueType};
 
     /// `bindings` creates over `arena` whose conflict derivations are `roots`
     /// round-robin, and the plan pieces the validation reads.
@@ -399,15 +460,6 @@ mod tests {
         )
         .expect("locality");
         (arena, plans, locality)
-    }
-
-    fn input(field: usize) -> (ExpressionKind, ValueType) {
-        (
-            ExpressionKind::InputField(
-                FieldId::new(u32::try_from(field + 1).expect("field")).expect("field"),
-            ),
-            ValueType::u64(),
-        )
     }
 
     /// `bindings` creates whose conflict derivations read `distinct` input
@@ -483,47 +535,6 @@ mod tests {
             }
             assert_within_bound(&arena, bindings, allocated);
         }
-    }
-
-    /// Two structurally equal copies of one wide shared DAG of 32 levels, each
-    /// level `width` nodes whose operands are two nodes of the level below, so
-    /// every top node's tree reaches most of the copy. Returns the arena and
-    /// the top-level roots of both copies, copy one first.
-    fn shared_dag(width: usize, levels: usize) -> (ExpressionArena, Vec<ExprId>, Vec<ExprId>) {
-        let mut nodes = Vec::new();
-        let mut tops = Vec::new();
-        for _copy in 0..2 {
-            let base = nodes.len();
-            nodes.extend((0..width).map(|index| input(index % 512)));
-            for level in 1..levels {
-                let below = base + (level - 1) * width;
-                for index in 0..width {
-                    let left = below + (2 * index) % width;
-                    let right = below + (2 * index + 1) % width;
-                    nodes.push((
-                        ExpressionKind::Binary {
-                            operator: BinaryOperator::Add,
-                            left: ExprId::new(u32::try_from(left).expect("id")),
-                            right: ExprId::new(u32::try_from(right).expect("id")),
-                        },
-                        ValueType::u64(),
-                    ));
-                }
-            }
-            let top = base + (levels - 1) * width;
-            tops.push(
-                (top..top + width)
-                    .map(|index| ExprId::new(u32::try_from(index).expect("id")))
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let second = tops.pop().expect("second copy");
-        let first = tops.pop().expect("first copy");
-        (
-            ExpressionArena::new(nodes).expect("shared DAG"),
-            first,
-            second,
-        )
     }
 
     // A crafted plan whose 4,096 derivations are distinct ids over a shared
