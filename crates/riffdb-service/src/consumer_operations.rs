@@ -1997,7 +1997,7 @@ async fn submit_protected_consumer_lease(
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
     let policy = resolve_authorized_event_row_policy_context(
         &authorization,
-        prepared.catalog.bundle().bundle(),
+        prepared.pinned_bundle.bundle(),
         entities,
     )
     .map_err(|error| service.row_policy_resolution_failure(operation, error))?
@@ -2066,7 +2066,7 @@ async fn submit_protected_consumer_resolution(
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
     let policy = resolve_authorized_event_row_policy_context(
         &authorization,
-        prepared.catalog.bundle().bundle(),
+        prepared.pinned_bundle.bundle(),
         entities,
     )
     .map_err(|error| service.row_policy_resolution_failure(operation, error))?
@@ -2789,7 +2789,7 @@ async fn hydrate_contextual_delivery(
     hydration_entities.dedup();
     let row_policy = resolve_authorized_contextual_row_policy_context(
         authorization,
-        prepared.catalog.bundle().bundle(),
+        prepared.pinned_bundle.bundle(),
         &hydration_entities,
     )
     .map_err(|error| {
@@ -3227,7 +3227,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
     let stream_entities = prepared.resolve_stream()?.policy_anchor_entities();
     let row_policy = match resolve_authorized_event_row_policy_context(
         &authorization,
-        prepared.catalog.bundle().bundle(),
+        prepared.pinned_bundle.bundle(),
         &stream_entities,
     ) {
         Ok(row_policy) => row_policy,
@@ -3697,7 +3697,7 @@ async fn submit_consumer_acknowledgement_batch(
         Some(entities) => Some(
             resolve_authorized_event_row_policy_context(
                 &authorization,
-                prepared.catalog.bundle().bundle(),
+                prepared.pinned_bundle.bundle(),
                 entities,
             )
             .map_err(|error| service.row_policy_resolution_failure(operation, error))?

@@ -17,6 +17,7 @@ const CONSUMER_SOURCE: &str = include_str!("../src/consumer_operations.rs");
 const CONTEXT_SOURCE: &str = include_str!("../src/context.rs");
 const DTO_SOURCE: &str = include_str!("../src/generated/dto.rs");
 const EVENT_SOURCE: &str = include_str!("../src/event_operations.rs");
+const LIVE_QUERY_SOURCE: &str = include_str!("../src/live_query.rs");
 const MAINTENANCE_SOURCE: &str = include_str!("../src/maintenance_operations.rs");
 const ORCHESTRATION_SOURCE: &str = include_str!("../src/orchestration.rs");
 const PORTS_SOURCE: &str = include_str!("../src/ports.rs");
@@ -1112,5 +1113,57 @@ fn mcp_record_renderings_consume_withheld_secret_fields() {
     assert!(
         MCP_BACKEND_SOURCE.contains("row.redacted_fields()"),
         "index-row rendering must pass the withheld-field list"
+    );
+}
+
+#[test]
+fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_recheck_activation() {
+    assert!(
+        !CONSUMER_SOURCE.contains("prepared.catalog.bundle().bundle()"),
+        "consumer operations authorize against pinned_bundle and must never resolve row policy against the active catalog bundle"
+    );
+    let event_resolutions = CONSUMER_SOURCE
+        .match_indices("resolve_authorized_event_row_policy_context(")
+        .count();
+    let contextual_resolutions = CONSUMER_SOURCE
+        .match_indices("resolve_authorized_contextual_row_policy_context(")
+        .count();
+    assert_eq!(
+        (event_resolutions, contextual_resolutions),
+        (4, 1),
+        "expected four event row-policy resolution sites and one contextual hydration resolution site"
+    );
+    for marker in [
+        "resolve_authorized_event_row_policy_context(",
+        "resolve_authorized_contextual_row_policy_context(",
+    ] {
+        for (offset, _) in CONSUMER_SOURCE.match_indices(marker) {
+            let window = &CONSUMER_SOURCE[offset..(offset + 240).min(CONSUMER_SOURCE.len())];
+            assert!(
+                window.contains("prepared.pinned_bundle.bundle()"),
+                "consumer row-policy resolution at offset {offset} must target prepared.pinned_bundle.bundle()"
+            );
+        }
+    }
+
+    let execute_current = LIVE_QUERY_SOURCE
+        .split_once("async fn execute_current(")
+        .expect("live query execute_current exists")
+        .1
+        .split_once("async fn current_definition_matches(")
+        .expect("live query execute_current has a closed boundary")
+        .0;
+    let (_, after_query) = execute_current
+        .split_once("execute_authorized_query_page(")
+        .expect("execute_current executes the authorized query page");
+    let post_check = after_query
+        .find("self.current_definition_matches().await?")
+        .expect("execute_current must recheck current_definition_matches after query execution");
+    let post_authorize = after_query
+        .find("self.authorized_now()?")
+        .expect("execute_current must revalidate authorization after query execution");
+    assert!(
+        post_check < post_authorize,
+        "post-execution definition/activation check must precede authorized_now"
     );
 }

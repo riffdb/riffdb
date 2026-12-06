@@ -149,7 +149,10 @@ history pruning past the commit that still contains its first required event.
 When a consumer runs under a row-policy-protected capability, its durable
 consumer identity is additionally bound to the authenticated principal and actor
 kind (`StoredEventConsumerV2`), so one principal cannot advance, seek, inspect,
-or retire another principal's progress on the same stream and consumer name.
+or retire another principal's progress on the same stream and consumer name. A
+protected stream or contextual consumer evaluates the read policy of the
+contract version its reactive module is pinned to, which may be a predecessor
+still in the serving window.
 
 Backup and restore preserve consumer state but publish a new history
 incarnation. Outstanding pre-restore lease tokens then fail closed, and the

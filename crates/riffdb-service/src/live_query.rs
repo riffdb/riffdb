@@ -651,6 +651,9 @@ impl ServiceLiveQuerySubscription {
         // rejects caller-paginated `after` queries, and every invalidation
         // re-executes this same first bounded page rather than following or
         // exposing the engine continuation.
+        if !self.current_definition_matches().await? {
+            return Err(LiveQueryTerminalReason::DefinitionChanged);
+        }
         self.authorized_now()?;
         let result = ExecuteSymbolicQueryResult::from_named_snapshot(
             &self.prepared.program,

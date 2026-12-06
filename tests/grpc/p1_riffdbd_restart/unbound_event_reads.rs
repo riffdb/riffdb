@@ -2044,7 +2044,8 @@ fn live_update(
 /// version is pinned to that version while an additive successor is active;
 /// the serving window holds both because their row policies are identical. A
 /// protected watch pinned that way is legitimate: it opens, releases only the
-/// principal's own rows, and keeps the database ready.
+/// principal's own rows on its initial snapshot and subsequent resets, and
+/// keeps the database ready.
 // req: RAP-007, RAP-008
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_protected_watch_pinned_to_the_predecessor_version_releases_its_own_rows()
@@ -2078,27 +2079,82 @@ async fn a_protected_watch_pinned_to_the_predecessor_version_releases_its_own_ro
     let before = health_status(&mut client, &health).await?;
     assert_ne!(before, v1::HealthStatus::NotReady as i32);
 
-    let opened = stable
+    let mut watcher =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let mut stream = match watcher
         .watch_named_query(&documents_watch(&predecessor)?, None, &writer)
-        .await;
-    let first = match opened {
-        Ok(mut stream) => live_update(
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            return Err(test_failure(format!(
+                "pinned watch refused {:?}, expected Snapshot owner=1 other=0",
+                code::<()>(&Err(error))
+            )));
+        }
+    };
+    let mut next = async || -> TestResult<String> {
+        live_update(
             timeout(Duration::from_secs(30), stream.message())
                 .await
-                .map_err(|_| test_failure("the pinned watch sent no first update"))??,
-        )?,
-        Err(error) => format!("refused {:?}", code::<()>(&Err(error))),
+                .map_err(|_| test_failure("the pinned watch sent no update"))??,
+        )
     };
+    let first = next().await?;
+    assert_eq!(
+        first.as_str(),
+        "Snapshot owner=1 other=0",
+        "the initial snapshot releases only the principal's own row"
+    );
+
+    // Write another principal's row first, then another row of our own, so any
+    // snapshot observing the second owner row is past the second other row too.
+    for (request_key, document, owner) in [
+        ("hidden-after", 0x03, OTHER),
+        ("visible-after", 0x04, OWNER),
+    ] {
+        let written = stable
+            .execute_command(
+                create_owned_document_at(None, request_key, document, owner)?,
+                one_attempt(),
+                &writer,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+
+    let mut updates = Vec::new();
+    for _ in 0..8 {
+        let update = next().await?;
+        let converged = update == "Reset owner=2 other=0"
+            || update.starts_with("Terminal")
+            || update == "end of stream";
+        updates.push(update);
+        if converged {
+            break;
+        }
+    }
     let after = health_status(&mut client, &health)
         .await
         .map_err(|error| error.to_string());
+    assert!(
+        updates.iter().all(|update| matches!(
+            update.as_str(),
+            "Checkpoint" | "Reset owner=1 other=0" | "Reset owner=2 other=0"
+        )),
+        "intermediate updates on the pinned watch must never release another principal's row: {updates:?}"
+    );
     assert_eq!(
-        (first.as_str(), after),
-        ("Snapshot owner=1 other=0", Ok(before)),
-        "a watch pinned to the predecessor releases only the principal's own row \
-         and keeps the database ready"
+        (updates.last().map(String::as_str), after),
+        (Some("Reset owner=2 other=0"), Ok(before)),
+        "a watch pinned to the predecessor delivers Reset owner=2 other=0 and keeps \
+         the database ready: {updates:?}"
     );
 
+    drop(stream);
+    drop(watcher);
     drop(stable);
     drop(client);
     process.shutdown_cleanly()?;
@@ -2183,5 +2239,417 @@ async fn a_successor_activation_during_a_protected_watch_closes_it_as_an_authori
     drop(watcher);
     drop(client);
     process.shutdown_cleanly()?;
+    Ok(())
+}
+
+fn create_owned_document_at(
+    expected_version: Option<u64>,
+    request_key: &str,
+    document: u8,
+    owner: &str,
+) -> TestResult<ApplicationCommand> {
+    Ok(ApplicationCommand::new(
+        "CreateDocument",
+        expected_version,
+        BTreeMap::from([
+            (
+                "request_key".into(),
+                ApplicationValue::String(request_key.into()),
+            ),
+            (
+                "org_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(ORGANIZATION)),
+            ),
+            (
+                "doc_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes([document; 16])),
+            ),
+            (
+                "owner_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_text(owner)?),
+            ),
+        ]),
+    )?)
+}
+
+fn delivered_document(delivery: &riffdb_client_rust::ApplicationEventDelivery) -> TestResult<u8> {
+    match delivery.event.fields.get("doc_id") {
+        Some(ApplicationValue::Uuid(uuid)) => Ok(uuid.as_bytes()[0]),
+        other => Err(test_failure(format!("expected uuid doc_id, got {other:?}"))),
+    }
+}
+
+/// Retires version 1 from the serving window while keeping version 2 active.
+async fn retire_predecessor_from_serving_window(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+) -> TestResult<()> {
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: fresh_request_id_bytes()?,
+                source: String::new(),
+                expected_active_version: Some(2),
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: Some(2),
+            },
+            admin,
+        )
+        .await?;
+    match deployed.result {
+        Some(v1::deploy_contract_response::Result::Activated(active))
+            if active.contract_version == 2 =>
+        {
+            Ok(())
+        }
+        other => Err(test_failure(format!(
+            "predecessor not retired in place: {other:?}"
+        ))),
+    }
+}
+
+/// A durable event stream or contextual subscription whose reactive module
+/// exists only at the predecessor contract version is pinned to that version
+/// while an additive successor is active in the serving window. Every
+/// protected consumer operation — unary and streaming pulls, batched and
+/// single acknowledgements, negative acknowledgements, contextual hydrations,
+/// and contextual reactions — resolves row policy against the pinned version,
+/// releases only the principal's own items across predecessor and successor
+/// commits, answers `ContractMismatch` once the predecessor is retired from
+/// the serving window, and keeps the database ready.
+// req: RAP-005, RAP-007, RAP-013, EVT-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_consumer_pinned_to_the_predecessor_version_delivers_and_resolves_its_own_items()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture: predecessor,
+    } = deploy(&temporary).await?;
+    let writer = capability(&mut client, &admin, &predecessor, 0x51, Bindings::Full).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+
+    for (request_key, document, owner) in [("visible-v1", 0x01, OWNER), ("hidden-v1", 0x02, OTHER)]
+    {
+        let written = stable
+            .execute_command(
+                create_owned_document_at(Some(1), request_key, document, owner)?,
+                one_attempt(),
+                &writer,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+
+    // Lease one item on dedicated consumers before activation so nack, ack,
+    // and contextual reaction are exercised directly under the successor too.
+    let pre_nack = consumer(&predecessor, "DocumentAdded", "pre-nack")?;
+    let [nack_lease] = stable
+        .consume_event_stream(&pre_nack, options(), &writer)
+        .await?
+        .events
+        .try_into()
+        .map_err(|events| test_failure(format!("expected one pre-nack lease: {events:?}")))?;
+    let pre_ack = consumer(&predecessor, "DocumentAdded", "pre-ack")?;
+    let [ack_lease] = stable
+        .consume_event_stream(&pre_ack, options(), &writer)
+        .await?
+        .events
+        .try_into()
+        .map_err(|events| test_failure(format!("expected one pre-ack lease: {events:?}")))?;
+    let pre_contextual = consumer(&predecessor, "TriageDocument", "pre-contextual")?;
+    let [pre_item] = stable
+        .consume_contextual_subscription(&pre_contextual, 0, &writer)
+        .await?
+        .items
+        .try_into()
+        .map_err(|items| test_failure(format!("expected one pre-contextual item: {items:?}")))?;
+    let pre_redo = pre_item
+        .available_reactions
+        .iter()
+        .find(|reaction| reaction.name == "redo")
+        .cloned()
+        .ok_or_else(|| test_failure(format!("expected redo reaction: {pre_item:?}")))?;
+
+    // Activate version 2 while the reactive module remains deployed at version 1 only,
+    // and write successor-version rows for both principals.
+    activate_additive_successor(&mut client, &admin).await?;
+    for (request_key, document, owner) in [("hidden-v2", 0x03, OTHER), ("visible-v2", 0x04, OWNER)]
+    {
+        let written = stable
+            .execute_command(
+                create_owned_document_at(None, request_key, document, owner)?,
+                one_attempt(),
+                &writer,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+
+    let health = health_reader(&mut client, &admin).await?;
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+
+    let mut answers: Vec<(&str, String)> = Vec::new();
+    let refused = |error: ApplicationClientError| format!("refused {:?}", code::<()>(&Err(error)));
+
+    let pinned_stream = consumer(&predecessor, "DocumentAdded", "pinned-stream")?;
+    let pull_and_ack = match stable
+        .consume_event_stream(&pinned_stream, options(), &writer)
+        .await
+    {
+        Ok(batch) => {
+            let docs = batch
+                .events
+                .iter()
+                .map(delivered_document)
+                .collect::<TestResult<Vec<_>>>()?;
+            match stable
+                .acknowledge_events(&pinned_stream, &batch.events, &writer)
+                .await
+            {
+                Ok(acks) => {
+                    let results = acks.iter().map(|ack| ack.result).collect::<Vec<_>>();
+                    format!("docs={docs:?} ack={results:?}")
+                }
+                Err(error) => format!("docs={docs:?} ack {}", refused(error)),
+            }
+        }
+        Err(error) => refused(error),
+    };
+    answers.push(("stream pull and batch ack", pull_and_ack));
+
+    let streamed = consumer(&predecessor, "DocumentAdded", "pinned-stream-rpc")?;
+    let mut streaming_client =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let stream_options = EventConsumerOptions {
+        batch_limit: 4,
+        in_flight_limit: 4,
+        lease_seconds: 60,
+        maximum_wait_nanos: 1_000_000_000,
+    };
+    let stream_rpc = match streaming_client
+        .stream_event_consumer(&streamed, stream_options, &writer)
+        .await
+    {
+        Ok(mut response_stream) => {
+            match timeout(Duration::from_secs(30), response_stream.message())
+                .await
+                .map_err(|_| test_failure("pinned stream_event_consumer timed out"))?
+            {
+                Ok(Some(batch)) => {
+                    let docs = batch
+                        .events
+                        .iter()
+                        .map(delivered_document)
+                        .collect::<TestResult<Vec<_>>>()?;
+                    format!("docs={docs:?}")
+                }
+                Ok(None) => "end of stream".to_owned(),
+                Err(error) => refused(error),
+            }
+        }
+        Err(error) => refused(error),
+    };
+    drop(streaming_client);
+    answers.push(("stream server-stream", stream_rpc));
+
+    answers.push((
+        "stream pre-leased nack",
+        match stable
+            .negative_acknowledge_event(&pre_nack, &nack_lease, 0, &writer)
+            .await
+        {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => refused(error),
+        },
+    ));
+    answers.push((
+        "stream pre-leased ack",
+        match stable
+            .acknowledge_event(&pre_ack, &ack_lease, &writer)
+            .await
+        {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => refused(error),
+        },
+    ));
+
+    let pinned_contextual = consumer(&predecessor, "TriageDocument", "pinned-contextual")?;
+    let contextual_flow = match stable
+        .consume_contextual_subscription(&pinned_contextual, 0, &writer)
+        .await
+    {
+        Ok(first_batch) => {
+            let [first_item] = first_batch.items.as_slice() else {
+                return Err(test_failure(format!(
+                    "expected one contextual item: {first_batch:?}"
+                )));
+            };
+            let doc1 = delivered_document(&first_item.delivery)?;
+            let notes = first_item
+                .hydrations
+                .iter()
+                .find(|hydration| hydration.name == "notes")
+                .map(|hydration| hydration.outcome.as_str())
+                .unwrap_or("missing");
+            match stable
+                .negative_acknowledge_contextual_item(&pinned_contextual, first_item, 0, &writer)
+                .await
+            {
+                Ok(nack) => {
+                    let redelivered_batch = stable
+                        .consume_contextual_subscription(&pinned_contextual, 0, &writer)
+                        .await?;
+                    let [redelivered] = redelivered_batch.items.as_slice() else {
+                        return Err(test_failure(format!(
+                            "expected redelivered contextual item: {redelivered_batch:?}"
+                        )));
+                    };
+                    let redelivered_doc = delivered_document(&redelivered.delivery)?;
+                    let attempt = redelivered.delivery.attempt;
+                    let ack1 = stable
+                        .acknowledge_contextual_item(&pinned_contextual, redelivered, &writer)
+                        .await?;
+                    let second_batch = stable
+                        .consume_contextual_subscription(&pinned_contextual, 0, &writer)
+                        .await?;
+                    let [second_item] = second_batch.items.as_slice() else {
+                        return Err(test_failure(format!(
+                            "expected second contextual item: {second_batch:?}"
+                        )));
+                    };
+                    let doc2 = delivered_document(&second_item.delivery)?;
+                    let redo = second_item
+                        .available_reactions
+                        .iter()
+                        .find(|reaction| reaction.name == "redo")
+                        .ok_or_else(|| {
+                            test_failure(format!("expected redo reaction: {second_item:?}"))
+                        })?;
+                    let reacted = stable
+                        .execute_contextual_reaction(
+                            &pinned_contextual,
+                            redo,
+                            create_owned_document_at(None, "pinned-react", 0x11, OWNER)?,
+                            &writer,
+                        )
+                        .await?;
+                    let ack2 = stable
+                        .acknowledge_contextual_item(&pinned_contextual, second_item, &writer)
+                        .await?;
+                    format!(
+                        "doc={doc1} notes={notes} nack={nack:?} redelivered={redelivered_doc}@{attempt} \
+                         ack1={ack1:?} doc2={doc2} reaction={} ack2={ack2:?}",
+                        reacted.outcome.as_deref().unwrap_or("none")
+                    )
+                }
+                Err(error) => format!("doc={doc1} notes={notes} nack {}", refused(error)),
+            }
+        }
+        Err(error) => refused(error),
+    };
+    answers.push((
+        "contextual pull, hydrate, nack, react, and ack",
+        contextual_flow,
+    ));
+
+    answers.push((
+        "contextual pre-leased react",
+        match stable
+            .execute_contextual_reaction(
+                &pre_contextual,
+                &pre_redo,
+                create_owned_document_at(None, "pre-react", 0x12, OWNER)?,
+                &writer,
+            )
+            .await
+        {
+            Ok(result) => result.outcome.unwrap_or_else(|| "none".to_owned()),
+            Err(error) => refused(error),
+        },
+    ));
+    answers.push((
+        "contextual pre-leased ack",
+        match stable
+            .acknowledge_contextual_item(&pre_contextual, &pre_item, &writer)
+            .await
+        {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => refused(error),
+        },
+    ));
+
+    retire_predecessor_from_serving_window(&mut client, &admin).await?;
+    answers.push((
+        "retired stream pull",
+        match stable
+            .consume_event_stream(&pinned_stream, options(), &writer)
+            .await
+        {
+            Ok(batch) => format!("unexpected ok: {} events", batch.events.len()),
+            Err(error) => refused(error),
+        },
+    ));
+    answers.push((
+        "retired contextual pull",
+        match stable
+            .consume_contextual_subscription(&pinned_contextual, 0, &writer)
+            .await
+        {
+            Ok(batch) => format!("unexpected ok: {} items", batch.items.len()),
+            Err(error) => refused(error),
+        },
+    ));
+
+    let after = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    assert_eq!(
+        after,
+        Ok(before),
+        "pinned consumer operations and retirement checks must keep the database ready"
+    );
+    assert_eq!(
+        answers,
+        vec![
+            (
+                "stream pull and batch ack",
+                "docs=[1, 4] ack=[Applied, Applied]".to_owned()
+            ),
+            ("stream server-stream", "docs=[1, 4]".to_owned()),
+            ("stream pre-leased nack", "Applied".to_owned()),
+            ("stream pre-leased ack", "Applied".to_owned()),
+            (
+                "contextual pull, hydrate, nack, react, and ack",
+                "doc=1 notes=Found nack=Applied redelivered=1@2 ack1=Applied doc2=4 reaction=Created ack2=Applied".to_owned()
+            ),
+            ("contextual pre-leased react", "Created".to_owned()),
+            ("contextual pre-leased ack", "Applied".to_owned()),
+            (
+                "retired stream pull",
+                "refused Some(\"ContractMismatch\")".to_owned()
+            ),
+            (
+                "retired contextual pull",
+                "refused Some(\"ContractMismatch\")".to_owned()
+            ),
+        ],
+        "a protected consumer pinned to a serving-window predecessor must succeed \
+         across all consumer operations until retired"
+    );
     Ok(())
 }
