@@ -89,6 +89,14 @@ expiry, service unavailability, integrity failure, and definition change.
 Authorization is revalidated before delivery. Closing for revocation discards
 the service-owned retained result before releasing the subscription.
 
+A watch on a row-policy-protected entity evaluates the read policy of the
+contract version its reactive module is pinned to, which may be a predecessor
+still in the serving window; the window keeps row policies identical across
+its versions. Activating another contract version while a protected watch is
+open closes it with the authorization-change reason; reopen it to continue
+under current authority. An unprotected watch rebinds to the new version and
+continues.
+
 ## Rust transport client
 
 The current low-level Rust transport accepts a checked

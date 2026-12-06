@@ -24,6 +24,7 @@ contract UnboundEventReads version 1 {
   entity Document {
     key (org_id: uuid, doc_id: uuid)
     field owner_id: uuid
+    index by_org (org_id, doc_id)
   }
   entity Note {
     key (org_id: uuid, note_id: uuid)
@@ -76,6 +77,14 @@ query NotesFor($org_id: Note.org_id) {
 }
 "#;
 
+const DOCUMENTS_QUERY: &str = r#"
+query DocumentsFor($org_id: Document.org_id) {
+  many documents from Document where org_id == $org_id order by doc_id asc take 8
+  return Found { documents: documents { doc_id owner_id } }
+  outcomes Found
+}
+"#;
+
 const REACTIVE: &str = r#"
 reactive UnboundEventActivity version 1 {
   stream DocumentAdded($org_id: Document.org_id) {
@@ -88,6 +97,7 @@ reactive UnboundEventActivity version 1 {
     reaction redo command CreateDocument;
     limits { batch 1; in_flight 4; lease_seconds 60; }
   }
+  watch DocumentsWatch($org_id: Document.org_id) query DocumentsFor updates reset;
 }
 "#;
 
@@ -205,6 +215,7 @@ fn grant(fixture: &Fixture, role: u8, bindings: Bindings) -> TestResult<v1::Capa
                 Permission::ApplicationRoleIdentity(role.clone()),
                 Permission::ConsumeEventStream(reactive("DocumentAdded")),
                 Permission::ConsumeContextualSubscription(reactive("TriageDocument")),
+                Permission::WatchNamedQuery(reactive("DocumentsWatch")),
             ]
             .into_iter()
             .map(|permission| v1::CapabilityPermission {
@@ -426,10 +437,16 @@ async fn deploy_modules(
                 contract: Some(contract.clone()),
                 module_name: "notes".into(),
                 module_version: version,
-                queries: vec![app_v1::NamedQuerySource {
-                    name: "NotesFor".into(),
-                    source: NOTES_QUERY.into(),
-                }],
+                queries: vec![
+                    app_v1::NamedQuerySource {
+                        name: "DocumentsFor".into(),
+                        source: DOCUMENTS_QUERY.into(),
+                    },
+                    app_v1::NamedQuerySource {
+                        name: "NotesFor".into(),
+                        source: NOTES_QUERY.into(),
+                    },
+                ],
                 expected_active: Some(
                     app_v1::deploy_query_module_request::ExpectedActive::AnyActive(true),
                 ),
@@ -956,8 +973,8 @@ fn successor_source() -> String {
     SOURCE
         .replacen("UnboundEventReads version 1", "UnboundEventReads version 2", 1)
         .replacen(
-            "    field owner_id: uuid\n  }\n  entity Note",
-            "    field owner_id: uuid\n    field delegate_id: optional<uuid>\n  }\n  entity Note",
+            "    field owner_id: uuid\n    index by_org",
+            "    field owner_id: uuid\n    field delegate_id: optional<uuid>\n    index by_org",
             1,
         )
         .replacen(
@@ -971,6 +988,52 @@ fn successor_source() -> String {
 /// read policy change is acknowledged. No row is transformed.
 const MIGRATION: &str =
     "migration UnboundEventReads from 1 to 2 {\n  acknowledge row_policy Ownership\n}\n";
+
+/// The additive successor: `Document` gains an optional `delegate_id` and
+/// every row policy stays identical, so version 1 stays in the serving window.
+fn additive_successor_source() -> String {
+    SOURCE
+        .replacen(
+            "UnboundEventReads version 1",
+            "UnboundEventReads version 2",
+            1,
+        )
+        .replacen(
+            "    field owner_id: uuid\n    index by_org",
+            "    field owner_id: uuid\n    field delegate_id: optional<uuid>\n    index by_org",
+            1,
+        )
+}
+
+/// Activates the additive successor, which needs no migration.
+async fn activate_additive_successor(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+) -> TestResult<()> {
+    let parent = compile_contract_source(SOURCE)?;
+    let candidate = compile_contract_successor(&additive_successor_source(), &parent)?;
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: fresh_request_id_bytes()?,
+                source: additive_successor_source(),
+                expected_active_version: Some(1),
+                expected_active_bundle_hash: parent.bundle_hash().as_bytes().to_vec(),
+                expected_candidate_bundle_hash: candidate.bundle_hash().as_bytes().to_vec(),
+                retire_serving_versions_before: None,
+            },
+            admin,
+        )
+        .await?;
+    match deployed.result {
+        Some(v1::deploy_contract_response::Result::Activated(active))
+            if active.contract_version == 2 =>
+        {
+            Ok(())
+        }
+        other => Err(test_failure(format!("successor not activated: {other:?}"))),
+    }
+}
 
 /// Applies the online migration to the successor and waits for it to
 /// succeed. Returns the successor bundle.
@@ -1924,5 +1987,201 @@ async fn a_causation_token_admits_only_the_capability_that_pulled_the_item() -> 
         "only the pulling capability reacts, once; the daemon withholds denial \
          diagnostics by default"
     );
+    Ok(())
+}
+
+fn documents_watch(fixture: &Fixture) -> TestResult<ApplicationReactiveOperation> {
+    let module_hash: [u8; 32] = fixture
+        .module_hash
+        .clone()
+        .try_into()
+        .map_err(|_| test_failure("module hash width"))?;
+    Ok(ApplicationReactiveOperation::new(
+        module_hash,
+        "DocumentsWatch",
+        BTreeMap::from([(
+            "org_id".to_owned(),
+            ApplicationValue::Uuid(ApplicationUuid::from_bytes(ORGANIZATION)),
+        )]),
+    )?)
+}
+
+/// How many returned documents the owner and the other principal own.
+fn owners(result: &riffdb_client_rust::NamedQueryResult) -> TestResult<String> {
+    let owner = ApplicationValue::Uuid(ApplicationUuid::from_text(OWNER)?);
+    let other = ApplicationValue::Uuid(ApplicationUuid::from_text(OTHER)?);
+    let records = result
+        .fields
+        .get("documents")
+        .map(|field| field.records.as_slice())
+        .unwrap_or_default();
+    let count = |value: &ApplicationValue| {
+        records
+            .iter()
+            .filter(|record| record.fields.get("owner_id") == Some(value))
+            .count()
+    };
+    Ok(format!("owner={} other={}", count(&owner), count(&other)))
+}
+
+/// One live update, named by kind, with the documents a snapshot or reset
+/// releases, or the reason a terminal update names.
+fn live_update(
+    update: Option<riffdb_client_rust::ApplicationLiveQueryUpdate>,
+) -> TestResult<String> {
+    use riffdb_client_rust::ApplicationLiveQueryUpdate as Update;
+    Ok(match update {
+        None => "end of stream".to_owned(),
+        Some(Update::Snapshot { result, .. }) => format!("Snapshot {}", owners(&result)?),
+        Some(Update::Reset { result, .. }) => format!("Reset {}", owners(&result)?),
+        Some(Update::Patch(_)) => "Patch".to_owned(),
+        Some(Update::Checkpoint(_)) => "Checkpoint".to_owned(),
+        Some(Update::Terminal(terminal)) => format!("Terminal {}", terminal.reason),
+    })
+}
+
+/// A live watch whose reactive module exists only at the predecessor contract
+/// version is pinned to that version while an additive successor is active;
+/// the serving window holds both because their row policies are identical. A
+/// protected watch pinned that way is legitimate: it opens, releases only the
+/// principal's own rows, and keeps the database ready.
+// req: RAP-007, RAP-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_watch_pinned_to_the_predecessor_version_releases_its_own_rows()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture: predecessor,
+    } = deploy(&temporary).await?;
+    let writer = capability(&mut client, &admin, &predecessor, 0x51, Bindings::Full).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    for (request_key, document, owner) in [("visible", 0x01, OWNER), ("hidden", 0x02, OTHER)] {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, owner)?,
+                one_attempt(),
+                &writer,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+    // The successor is active; the reactive module stays at version 1 only.
+    activate_additive_successor(&mut client, &admin).await?;
+    let health = health_reader(&mut client, &admin).await?;
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+
+    let opened = stable
+        .watch_named_query(&documents_watch(&predecessor)?, None, &writer)
+        .await;
+    let first = match opened {
+        Ok(mut stream) => live_update(
+            timeout(Duration::from_secs(30), stream.message())
+                .await
+                .map_err(|_| test_failure("the pinned watch sent no first update"))??,
+        )?,
+        Err(error) => format!("refused {:?}", code::<()>(&Err(error))),
+    };
+    let after = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (first.as_str(), after),
+        ("Snapshot owner=1 other=0", Ok(before)),
+        "a watch pinned to the predecessor releases only the principal's own row \
+         and keeps the database ready"
+    );
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
+/// A successor activation while a protected watch pinned to the predecessor
+/// is open closes the watch as an authorization change: the principal must
+/// reopen it under current authority. It is never an integrity failure, and
+/// the database stays ready.
+// req: RAP-007, RAP-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_activation_during_a_protected_watch_closes_it_as_an_authorization_change()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
+    let writer = capability(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let mut write = async |request_key: &str, document: u8| -> TestResult<()> {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, OWNER)?,
+                one_attempt(),
+                &writer,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+        Ok(())
+    };
+    write("before", 0x01).await?;
+    let mut watcher =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let mut stream = watcher
+        .watch_named_query(&documents_watch(&fixture)?, None, &writer)
+        .await?;
+    let mut next = async || -> TestResult<String> {
+        live_update(
+            timeout(Duration::from_secs(30), stream.message())
+                .await
+                .map_err(|_| test_failure("the watch sent no update"))??,
+        )
+    };
+    assert_eq!(next().await?, "Snapshot owner=1 other=0");
+
+    activate_additive_successor(&mut client, &admin).await?;
+    let health = health_reader(&mut client, &admin).await?;
+    let before = health_status(&mut client, &health).await?;
+    assert_ne!(before, v1::HealthStatus::NotReady as i32);
+    write("after", 0x03).await?;
+    let mut updates = Vec::new();
+    for _ in 0..8 {
+        let update = next().await?;
+        let terminal = update.starts_with("Terminal") || update == "end of stream";
+        updates.push(update);
+        if terminal {
+            break;
+        }
+    }
+    let after = health_status(&mut client, &health)
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (updates.last().map(String::as_str), after),
+        (
+            Some("Terminal LIVE_QUERY_TERMINAL_REASON_AUTHORIZATION_CHANGED"),
+            Ok(before)
+        ),
+        "the activation closes the watch as an authorization change: {updates:?}"
+    );
+
+    drop(stream);
+    drop(watcher);
+    drop(client);
+    process.shutdown_cleanly()?;
     Ok(())
 }

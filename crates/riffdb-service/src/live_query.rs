@@ -690,6 +690,12 @@ impl ServiceLiveQuerySubscription {
             return Ok(false);
         }
         if current.pointer() != self.prepared.catalog.pointer() {
+            // A protected watch was admitted under the authority current when
+            // it opened; an activation closes it so the principal reopens it
+            // under current authority.
+            if self.prepared.row_policy_protected {
+                return Err(LiveQueryTerminalReason::AuthorizationChanged);
+            }
             let rebound = current
                 .bind_query_program(&self.prepared.raw_program)
                 .map_err(|_| LiveQueryTerminalReason::DefinitionChanged)?;
@@ -720,6 +726,8 @@ impl ServiceLiveQuerySubscription {
 
     /// Whether current authority still admits the watch. A row-policy plan
     /// that cannot be resolved is an integrity failure, never a revocation.
+    /// The policy resolves against the pinned bundle the authorization
+    /// targets, which may precede the active one within the serving window.
     fn authorized_now(&self) -> Result<(), LiveQueryTerminalReason> {
         let authorization = self
             .authorize_application_query()
@@ -733,7 +741,7 @@ impl ServiceLiveQuerySubscription {
     ) -> Result<Option<AuthorizedQueryRowPolicyContextV1>, LiveQueryTerminalReason> {
         resolve_authorized_query_row_policy_context(
             authorization,
-            self.prepared.catalog.bundle().bundle(),
+            self.prepared.pinned_bundle.bundle(),
         )
         .map_err(row_policy_resolution_failure)
     }
@@ -804,7 +812,7 @@ async fn establish_live_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let row_policy = resolve_authorized_query_row_policy_context(
         &authorization,
-        prepared.catalog.bundle().bundle(),
+        prepared.pinned_bundle.bundle(),
     )
     .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let executor = service
