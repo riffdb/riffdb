@@ -563,7 +563,7 @@ fn command_index_derivation_preserves_the_sealed_storage_progression_chain() {
         .find("let shape = match ValidatedCommandWriteSetShapeV1::new_with_cascade_reserve(")
         .expect("sequence-free semantic shape validation");
     let codec_sizing = production
-        .find("command_write_set_upper_bound_with_cascade_reserve_v1(")
+        .find("command_write_set_upper_bound_with_audits_v1(")
         .expect("sequence-free codec sizing");
     let frozen_plan = production
         .find("CommandWriteSetPlanV1::from_validated_shape(shape, bound)")
