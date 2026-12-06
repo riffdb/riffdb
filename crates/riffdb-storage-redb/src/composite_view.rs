@@ -269,15 +269,15 @@ impl RedbCompositeMutationStage {
         &mut self,
         rows: &[crate::command_locators::LocatorRow],
     ) -> Result<(), StorageError> {
-        for (key, value) in rows {
-            let put = riffdb_storage_api::CompositeMutationV1::put(
-                CompositeTableV1::CommandLocators,
-                key.clone(),
-                value.to_vec(),
-            )
+        // One batch per segment: the same puts, admitted once and inserted in
+        // key order.
+        let puts = rows
+            .iter()
+            .map(|(key, value)| (key.as_slice(), &value[..]))
+            .collect::<Vec<_>>();
+        self.stage
+            .stage_derived_puts(CompositeTableV1::CommandLocators, &puts)
             .map_err(corrupt_value)?;
-            self.stage.stage_derived(put).map_err(corrupt_value)?;
-        }
         for event_key in crate::outbox_pending::segment_event_keys(rows) {
             self.stage_pending_put(crate::outbox_pending::STATE_PENDING, &event_key)?;
         }

@@ -780,6 +780,101 @@ impl CompositeMutationStage {
         self.apply_after_current_validation(mutation, None, true)
     }
 
+    /// Stages one segment's derived puts into `table` as one batch (ADR-0420
+    /// decision 3): exactly the puts, charges and lineage of
+    /// [`Self::stage_derived`] row by row, validated and admitted against the
+    /// overlay bound once before the tree changes, then inserted in key
+    /// order. A prior private value for any key, including a key repeated in
+    /// `rows`, refuses the whole batch with nothing staged.
+    pub fn stage_derived_puts(
+        &mut self,
+        table: CompositeTableV1,
+        rows: &[(&[u8], &[u8])],
+    ) -> Result<(), StorageValueError> {
+        if !table.is_derived() {
+            return Err(StorageValueError::InvalidShape);
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        validate_overlay_family(&self.tables)?;
+        let mut order = (0..rows.len()).collect::<Vec<_>>();
+        order.sort_unstable_by(|left, right| rows[*left].0.cmp(rows[*right].0));
+        let map = &self.tables[table.index()];
+        let mut next_charge = self.charged_bytes;
+        let mut next_staged_lineage_bytes = self.staged_lineage_bytes;
+        let mut previous: Option<&[u8]> = None;
+        for &index in &order {
+            let (key, value) = rows[index];
+            if previous == Some(key) {
+                return Err(StorageValueError::IdentityMismatch);
+            }
+            previous = Some(key);
+            match map.get(key) {
+                Some(OverlayValue::Value(_)) => return Err(StorageValueError::IdentityMismatch),
+                Some(prior) => {
+                    next_charge = next_charge
+                        .checked_sub(entry_charge(key, prior)?)
+                        .ok_or(StorageValueError::SizeOverflow)?;
+                }
+                None => {}
+            }
+            next_charge = next_charge
+                .checked_add(raw_entry_charge(key, Some(value))?)
+                .ok_or(StorageValueError::SizeOverflow)?;
+            next_staged_lineage_bytes = next_staged_lineage_bytes
+                .checked_add(lineage_key_charge(key)?)
+                .ok_or(StorageValueError::SizeOverflow)?;
+        }
+        if next_charge
+            .checked_add(self.predecessor_lineage_bytes)
+            .and_then(|n| n.checked_add(next_staged_lineage_bytes))
+            .and_then(|n| n.checked_add(OVERLAY_NODE_PLAN_BYTES))
+            .is_none_or(|n| n > MAX_COMPOSITE_OVERLAY_BYTES)
+        {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        let mut mutations = rows
+            .iter()
+            .map(|&(key, value)| CompositeMutationV1::put(table, key, value).map(Some))
+            .collect::<Result<Vec<_>, _>>()?;
+        let family = ensure_overlay_family(&mut self.tables);
+        let plan = staged_node_plan(&mut self.node_plan, &family);
+        let map = &mut self.tables[table.index()];
+        self.derived.reserve(rows.len());
+        for index in order {
+            let (key, value) = rows[index];
+            // Each row's charge and lineage are taken as it is inserted, so an
+            // allocation refusal part way leaves the stage exactly as the
+            // row-by-row path would after the same rows.
+            let charge = raw_entry_charge(key, Some(value))?;
+            let lineage = lineage_key_charge(key)?;
+            let key = OverlayBytes::try_new(key, &family)?;
+            let value = OverlayValue::Value(OverlayBytes::try_new(value, &family)?);
+            let prior = map.insert_replacing_with(key, value, plan)?;
+            let released = match &prior {
+                Some(prior) => entry_charge(rows[index].0, prior)?,
+                None => 0,
+            };
+            self.charged_bytes = self
+                .charged_bytes
+                .checked_sub(released)
+                .and_then(|n| n.checked_add(charge))
+                .ok_or(StorageValueError::SizeOverflow)?;
+            self.staged_lineage_bytes = self
+                .staged_lineage_bytes
+                .checked_add(lineage)
+                .ok_or(StorageValueError::SizeOverflow)?;
+            let mutation = mutations[index]
+                .take()
+                .ok_or(StorageValueError::InvalidShape)?;
+            self.derived.push(mutation);
+        }
+        debug_assert_eq!(self.charged_bytes, next_charge);
+        debug_assert_eq!(self.staged_lineage_bytes, next_staged_lineage_bytes);
+        Ok(())
+    }
+
     /// Stages one derived delete the staged mutations imply (ADR-0420
     /// Amendment 1): the removal of a derived row whose exact current bytes,
     /// `current`, the caller resolved from this stage. Like a derived put it
@@ -2945,6 +3040,120 @@ mod tests {
                 Ok(value.clone())
             );
         }
+    }
+
+    /// A batch of derived puts leaves exactly the overlay, charge, lineage
+    /// and derived keys that the same puts staged row by row leave, including
+    /// over a derived tombstone; a batch with a key the stage already holds,
+    /// or a key repeated, refuses with nothing staged (ADR-0420 decision 3).
+    // req: STO-012
+    #[test]
+    fn a_batch_of_derived_puts_stages_exactly_what_its_rows_stage_one_by_one() {
+        let base = Base::default();
+        let predecessor = CompositeOverlayBuilder::new(checkpoint()).freeze();
+        let mut single = CompositeMutationStage::new(&predecessor);
+        let mut batch = CompositeMutationStage::new(&predecessor);
+        let table = CompositeTableV1::OutboxPending;
+        // A derived tombstone the next batch puts over.
+        for stage in [&mut single, &mut batch] {
+            stage
+                .stage_derived(
+                    CompositeMutationV1::put(table, b"p-3".as_slice(), b"v".as_slice()).unwrap(),
+                )
+                .unwrap();
+            stage
+                .stage_derived_delete(
+                    CompositeMutationV1::delete_matching(table, b"p-3".as_slice(), b"v").unwrap(),
+                    b"v",
+                )
+                .unwrap();
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = 0_u32;
+        for round in 0..40_u32 {
+            let mut rows = Vec::new();
+            for _ in 0..(1 + round % 9) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let key = format!("k-{:016x}-{next}", state).into_bytes();
+                next += 1;
+                let value = vec![
+                    u8::try_from(round % 251).unwrap();
+                    1 + usize::try_from(state % 40).unwrap()
+                ];
+                rows.push((key, value));
+            }
+            if round == 7 {
+                rows.push((b"p-3".to_vec(), b"again".to_vec()));
+            }
+            for (key, value) in &rows {
+                single
+                    .stage_derived(
+                        CompositeMutationV1::put(table, key.as_slice(), value.as_slice()).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let borrowed = rows
+                .iter()
+                .map(|(key, value)| (key.as_slice(), value.as_slice()))
+                .collect::<Vec<_>>();
+            batch.stage_derived_puts(table, &borrowed).unwrap();
+            assert_eq!(overlay_rows(&batch), overlay_rows(&single), "round {round}");
+            assert_eq!(batch.charged_bytes, single.charged_bytes, "round {round}");
+            assert_eq!(
+                batch.charged_bytes,
+                recomputed_charge(&batch),
+                "round {round}"
+            );
+            assert_eq!(batch.staged_lineage_bytes, single.staged_lineage_bytes);
+            let keys = |stage: &CompositeMutationStage| {
+                let mut keys = stage
+                    .staged_derived()
+                    .iter()
+                    .map(|mutation| (mutation.table(), mutation.key().to_vec()))
+                    .collect::<Vec<_>>();
+                keys.sort();
+                keys
+            };
+            assert_eq!(keys(&batch), keys(&single));
+        }
+        let before = (
+            overlay_rows(&batch),
+            batch.charged_bytes,
+            batch.staged_lineage_bytes,
+            batch.staged_derived().len(),
+        );
+        let unchanged = |stage: &CompositeMutationStage| {
+            (
+                overlay_rows(stage),
+                stage.charged_bytes,
+                stage.staged_lineage_bytes,
+                stage.staged_derived().len(),
+            )
+        };
+        // A key the stage already holds, behind a fresh key.
+        assert_eq!(
+            batch.stage_derived_puts(table, &[(b"z-fresh", b"v"), (b"p-3", b"v")]),
+            Err(StorageValueError::IdentityMismatch)
+        );
+        assert_eq!(unchanged(&batch), before);
+        // A key repeated in the batch.
+        assert_eq!(
+            batch.stage_derived_puts(table, &[(b"z-twice", b"v"), (b"z-twice", b"w")]),
+            Err(StorageValueError::IdentityMismatch)
+        );
+        assert_eq!(unchanged(&batch), before);
+        // A table whose rows are not derived.
+        assert_eq!(
+            batch.stage_derived_puts(CompositeTableV1::Entities, &[(b"e", b"v")]),
+            Err(StorageValueError::InvalidShape)
+        );
+        assert_eq!(unchanged(&batch), before);
+        assert_eq!(
+            batch.resolve_point(&base, table, b"p-3"),
+            Ok(Some(b"again".to_vec()))
+        );
     }
 
     /// The node admission plan is charged its real worst-case memory: the
