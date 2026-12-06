@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef; Amendment 7 accepted in session, 2026-12-04, exact text as it stands at 683d69dd0 on the WP-984 branch; Amendment 8 accepted in session, 2026-12-05, exact text as it stands at 006a67405'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef; Amendment 7 accepted in session, 2026-12-04, exact text as it stands at 683d69dd0 on the WP-984 branch; Amendment 8 accepted in session, 2026-12-05, exact text as it stands at 006a67405; Amendment 9 accepted in session, 2026-12-06, exact text as it stands at 7954dda09'
 requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366, ADR-0374, ADR-0375, ADR-0376, ADR-0384]
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
@@ -934,7 +934,7 @@ Options considered:
 - **Back off in the harness:** this hides a livelock an operator retry loop
   reaches.
 
-### Amendment 9: a switchover waits for its target to catch up before it closes admission (proposed 2026-12-05)
+### Amendment 9: a switchover waits for its target to catch up before it closes admission (accepted 2026-12-06)
 
 Amendment 8 item 4 refuses the first switchover on a quiet cluster. The
 switchover's `Started` row (Amendment 2 item 4) is a frame appended before

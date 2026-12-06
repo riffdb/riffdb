@@ -1719,10 +1719,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   only when that designee's report in its term states that hand-off, and the
   switchover MUST be refused as `TARGET_BEHIND`, with nothing written, when the
   target has not acknowledged `S_handoff` within the lease duration. A
-  switchover MUST close admission only while the target holds an established
-  member stream whose latest acknowledgement names the primary's durable tail
-  or was accepted within the lease duration, and otherwise MUST answer
-  `TARGET_BEHIND` with admission never closed; a reverted hand-off MUST reopen
+  switchover MUST close admission only once the target, on an established
+  member stream, has acknowledged the primary's durable tail as it stood when
+  the switchover began waiting for it, and MUST answer `TARGET_BEHIND`, with
+  admission never closed, when the target is not attached or has not
+  acknowledged that tail within the lease duration; a reverted hand-off MUST reopen
   admission before it answers, and the primary MUST NOT close admission for
   another switchover within one lease duration of that reopening.
 - `CPC-014`: A deployment without a control plane MUST create no control store,
