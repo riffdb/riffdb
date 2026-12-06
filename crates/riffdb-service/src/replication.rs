@@ -306,6 +306,19 @@ pub trait ReplicationApplication: Send + Sync {
         context: RequestContext,
         request: ReplicationRequest,
     ) -> ReplicationFuture<'_, ReplicationSubscription>;
+
+    /// Opens a member stream: one the transport bound to a recorded member
+    /// under ADR-0393 decision 8 before calling, in any phase but fence
+    /// evidence. It is authorized exactly as [`Self::stream_changelog`] and
+    /// appends no service audit (ADR-0387 Amendment 8 item 1). Refused by
+    /// default, so an adapter without member streams never opens one.
+    fn stream_member_changelog(
+        &self,
+        _context: RequestContext,
+        _request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, ReplicationSubscription> {
+        Box::pin(async { Err(ReplicationFailure::Unavailable) })
+    }
 }
 
 /// Service-owned composition of current policy and the published source.
@@ -335,6 +348,7 @@ impl ReplicationApplication for ReplicationService {
             &self.owner,
             context.control().fork(),
             context.ingress(),
+            audit::StreamAudit::Audited,
             async move { audit::observe_fence(service, source, context, request, applied).await },
         )
     }
@@ -350,7 +364,39 @@ impl ReplicationApplication for ReplicationService {
             &self.owner,
             context.control().fork(),
             context.ingress(),
-            async move { audit::establish(service, source, context, request).await },
+            audit::StreamAudit::Audited,
+            async move {
+                audit::establish(service, source, context, request, audit::StreamAudit::Audited)
+                    .await
+            },
+        )
+    }
+
+    fn stream_member_changelog(
+        &self,
+        context: RequestContext,
+        request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, ReplicationSubscription> {
+        if matches!(request.phase, ReplicationPhase::FenceEvidence { .. }) {
+            return Box::pin(async { Err(ReplicationFailure::Unavailable) });
+        }
+        let service = self.owner.inner.clone();
+        let source = self.source.clone();
+        audit::submit(
+            &self.owner,
+            context.control().fork(),
+            context.ingress(),
+            audit::StreamAudit::MemberStream,
+            async move {
+                audit::establish(
+                    service,
+                    source,
+                    context,
+                    request,
+                    audit::StreamAudit::MemberStream,
+                )
+                .await
+            },
         )
     }
 }

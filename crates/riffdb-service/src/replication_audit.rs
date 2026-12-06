@@ -11,16 +11,13 @@ pub(super) fn submit<T: Send + 'static>(
     owner: &RiffDbService,
     control: crate::RequestControl,
     ingress: riffdb_types::ServiceIngressKindV1,
+    audit: StreamAudit,
     future: impl Future<Output = Result<T, ReplicationFailure>> + Send + 'static,
 ) -> ReplicationFuture<'static, T> {
     // Keep the specialized closed refusal on an existing one-shot receipt.
     // Supervision observes an ordinary ServiceResult, including real failures.
     let (sender, receipt) = port_completion_channel();
-    let completion = owner.spawn_operation(
-        control,
-        ServiceOperationV1::StreamChangelog,
-        ingress,
-        async move {
+    let job = async move {
             let result = future.await;
             let status = match &result {
                 Ok(_) => Ok(()),
@@ -31,8 +28,13 @@ pub(super) fn submit<T: Send + 'static>(
             };
             sender.complete(result);
             status
-        },
-    );
+        };
+    let completion = match audit {
+        StreamAudit::Audited => {
+            owner.spawn_operation(control, ServiceOperationV1::StreamChangelog, ingress, job)
+        }
+        StreamAudit::MemberStream => owner.spawn_member_stream_operation(control, ingress, job),
+    };
     Box::pin(async move {
         let status = completion.await;
         let result = receipt.await.map_err(|_| ReplicationFailure::Unavailable)?;
@@ -69,6 +71,28 @@ fn service_failure_class(error: &ServiceFailure) -> ReplicationFailure {
     }
 }
 
+/// Whether a stream establishment appends its service audit: every one but
+/// a member stream's (ADR-0387 Amendment 8 item 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StreamAudit {
+    Audited,
+    MemberStream,
+}
+
+/// Appends `phase` for an audited establishment; a member stream's has no
+/// audit to finish.
+async fn finish_stream(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    begun: Option<&BegunInvocationCompletion>,
+    phase: ServiceAuditPhaseV1,
+) -> Result<(), ReplicationFailure> {
+    match begun {
+        Some(begun) => finish(service, context, begun, phase).await,
+        None => Ok(()),
+    }
+}
+
 pub(super) async fn finish(
     service: &RiffDbServiceInner,
     context: &RequestContext,
@@ -97,13 +121,20 @@ pub(super) async fn establish(
     source: Arc<dyn ReplicationSourcePort>,
     context: RequestContext,
     request: ReplicationRequest,
+    audit: StreamAudit,
 ) -> Result<ReplicationSubscription, ReplicationFailure> {
     let database_id = request.database_id;
-    let begun = service
-        .begin_replication_stream(&context, database_id, request.checked_audit_targets())
-        .await?;
+    let begun = match audit {
+        StreamAudit::Audited => Some(
+            service
+                .begin_replication_stream(&context, database_id, request.checked_audit_targets())
+                .await?,
+        ),
+        StreamAudit::MemberStream => None,
+    };
+    let begun = begun.as_ref();
     if let Err(error) = authorize_context(&service, &context, database_id) {
-        finish(&service, &context, &begun, failure_phase(error)).await?;
+        finish_stream(&service, &context, begun, failure_phase(error)).await?;
         return Err(error);
     }
     // REP-010, ADR-0410 Amendment 6 decision 2: a peer of another protocol
@@ -111,11 +142,11 @@ pub(super) async fn establish(
     // any lineage is read or anything written. No shim serves it.
     if request.replication_protocol != super::REPLICATION_PROTOCOL_REVISION {
         let error = ReplicationFailure::Source(ReplicationStreamErrorV3::UnsupportedFormat);
-        finish(&service, &context, &begun, failure_phase(error)).await?;
+        finish_stream(&service, &context, begun, failure_phase(error)).await?;
         return Err(error);
     }
     if context.control().is_cancelled() || context.control().is_deadline_exceeded() {
-        finish(&service, &context, &begun, ServiceAuditPhaseV1::Cancelled).await?;
+        finish_stream(&service, &context, begun, ServiceAuditPhaseV1::Cancelled).await?;
         return Err(ReplicationFailure::Unavailable);
     }
     let custody = matches!(
@@ -137,7 +168,7 @@ pub(super) async fn establish(
         ),
         _ => Emission::Tail,
     };
-    if custody {
+    if custody && let Some(begun) = begun {
         begun.arm_replication_custody(&context)?;
     }
     // The source contract bounds its work and retains capacity through real
@@ -162,17 +193,17 @@ pub(super) async fn establish(
             } else {
                 failure_phase(error)
             };
-            finish(&service, &context, &begun, phase).await?;
+            finish_stream(&service, &context, begun, phase).await?;
             return Err(error);
         }
     };
     if let Err(error) = authorize_context(&service, &context, database_id) {
-        finish(&service, &context, &begun, failure_phase(error)).await?;
+        finish_stream(&service, &context, begun, failure_phase(error)).await?;
         return Err(error);
     }
     let cancelled = context.control().is_cancelled() || context.control().is_deadline_exceeded();
     if cancelled && !custody {
-        finish(&service, &context, &begun, ServiceAuditPhaseV1::Cancelled).await?;
+        finish_stream(&service, &context, begun, ServiceAuditPhaseV1::Cancelled).await?;
         return Err(ReplicationFailure::Unavailable);
     }
     let context = Arc::new(context);
@@ -191,10 +222,10 @@ pub(super) async fn establish(
             accepts,
         }),
     };
-    finish(
+    finish_stream(
         &service,
         &subscription.context,
-        &begun,
+        begun,
         ServiceAuditPhaseV1::Succeeded,
     )
     .await?;

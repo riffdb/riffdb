@@ -638,9 +638,9 @@ const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
 static SWITCHOVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reverts this primary's hand-off, or finds its row still `Active`, and
-/// reopens admission (ADR-0387 Amendment 5 items 1 and 2); `false` when the
-/// revert was not authorized or did not complete, which leaves admission
-/// closed.
+/// reopens admission (ADR-0387 Amendment 5 items 1 and 2), before the
+/// switchover answers; `false` when the revert was not authorized or did
+/// not complete, which leaves admission closed.
 async fn revert_handoff(executor: &riffdb_commit::ControlPlaneExecutor) -> bool {
     use riffdb_storage_api::ControlHandoffOutcomeV1 as Outcome;
     let outcome = match executor.clone().reserve_capacity().await {
@@ -717,6 +717,11 @@ async fn switchover(
     let lease = plane.lease_duration();
     // Step 2: admission closes before the drain; the hold parks new callers.
     admission.close_for_handoff(epoch);
+    #[cfg(feature = "test-fixtures")]
+    {
+        control_plane_host::fixture::observe("switchover-hold");
+        control_plane_host::fixture::switchover_drops_target_stream(target.get());
+    }
     let route = control_plane_host::cutover_route();
     if let Some(route) = &route {
         route.gate().begin_hold();

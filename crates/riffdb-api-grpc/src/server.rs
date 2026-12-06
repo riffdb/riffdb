@@ -81,7 +81,8 @@ pub use replication::ReplicationResponseStream;
 mod control_plane;
 pub use control_plane::{
     ControlPlaneRpcHandler, ControlPlaneServiceServer, DesigneeStanding, MemberStreamBinding,
-    MemberStreamGuard, VerifiedPeerCertificate, control_rpc_method_label,
+    MemberStreamEnd, MemberStreamGuard, MemberStreamPhase, VerifiedPeerCertificate,
+    control_rpc_method_label,
 };
 #[cfg(feature = "client")]
 pub use control_plane::{ControlPlaneWireClient, ControlPlaneWireError};

@@ -735,7 +735,34 @@ impl RiffDbService {
         T: ServiceResponseCharge + Send + 'static,
         F: Future<Output = ServiceResult<T>> + Send + 'static,
     {
-        self.spawn_admitted_operation(Some(control), operation, ingress, false, future)
+        self.spawn_admitted_operation(
+            Some(control),
+            operation,
+            ingress,
+            follower_admission::OperationAdmission::Classified,
+            future,
+        )
+    }
+
+    /// [`Self::spawn_operation`] for a member stream, which appends no
+    /// service audit (ADR-0387 Amendment 8 item 3).
+    pub(crate) fn spawn_member_stream_operation<T, F>(
+        &self,
+        control: crate::RequestControl,
+        ingress: riffdb_types::ServiceIngressKindV1,
+        future: F,
+    ) -> ServiceFuture<'static, T>
+    where
+        T: ServiceResponseCharge + Send + 'static,
+        F: Future<Output = ServiceResult<T>> + Send + 'static,
+    {
+        self.spawn_admitted_operation(
+            Some(control),
+            ServiceOperationV1::StreamChangelog,
+            ingress,
+            follower_admission::OperationAdmission::MemberStream,
+            future,
+        )
     }
 
     /// [`Self::spawn_operation`] for `ChangeCluster`'s `promote` arm, which a
@@ -751,7 +778,13 @@ impl RiffDbService {
         T: ServiceResponseCharge + Send + 'static,
         F: Future<Output = ServiceResult<T>> + Send + 'static,
     {
-        self.spawn_admitted_operation(Some(control), operation, ingress, true, future)
+        self.spawn_admitted_operation(
+            Some(control),
+            operation,
+            ingress,
+            follower_admission::OperationAdmission::FollowerUnaudited,
+            future,
+        )
     }
 
     /// The principal-less bootstrap branch alone retains its original entry boundary.
@@ -766,7 +799,13 @@ impl RiffDbService {
         T: ServiceResponseCharge + Send + 'static,
         F: Future<Output = ServiceResult<T>> + Send + 'static,
     {
-        self.spawn_admitted_operation(control, operation, ingress, false, future)
+        self.spawn_admitted_operation(
+            control,
+            operation,
+            ingress,
+            follower_admission::OperationAdmission::Classified,
+            future,
+        )
     }
 
     fn spawn_admitted_operation<T, F>(
@@ -774,7 +813,7 @@ impl RiffDbService {
         control: Option<crate::RequestControl>,
         operation: ServiceOperationV1,
         ingress: riffdb_types::ServiceIngressKindV1,
-        follower_unaudited: bool,
+        admission: follower_admission::OperationAdmission,
         future: F,
     ) -> ServiceFuture<'static, T>
     where
@@ -783,7 +822,7 @@ impl RiffDbService {
     {
         if let Err(failure) = self
             .inner
-            .admit_operation_on(operation, ingress, follower_unaudited)
+            .admit_operation_on(operation, ingress, admission)
         {
             return Box::pin(async move { Err(failure) });
         }

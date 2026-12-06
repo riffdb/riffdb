@@ -133,12 +133,64 @@ impl std::fmt::Debug for MemberStreamBinding {
     }
 }
 
+/// The phase a member stream opened in (ADR-0387 Amendment 8 item 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberStreamPhase {
+    /// A resume on the member's registration hold.
+    Follower,
+    /// A held snapshot for a learner or a rebuilt member.
+    Bootstrap,
+    /// An attachment at a staged manifest.
+    Attach,
+    /// A read-only tail under a leaf that names a member.
+    Tail,
+}
+
+/// Why an established member stream ended (ADR-0387 Amendment 8 item 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberStreamEnd {
+    /// The source ended it: its idle limit, its lifetime limit or its close.
+    SourceEnded,
+    /// The caller's own lifetime for the stream elapsed.
+    Lifetime,
+    /// The primary closed it (a test fixture's hook).
+    SourceClosed,
+    /// It was refused or denied mid-stream with this typed refusal.
+    Refused(riffdb_service::ReplicationFailure),
+    /// The peer cancelled it or its connection failed.
+    Transport,
+}
+
 /// A member stream's binding, rechecked at each acknowledgement.
 pub trait MemberStreamGuard: Send + Sync {
     /// Whether the stream's leaf is within its validity period now and still
     /// valid, under applied membership, for the member whose hold the stream
     /// names and for no other member. The stream closes when it is not.
     fn still_bound(&self) -> bool;
+
+    /// The node id of the recorded member this stream is bound to under
+    /// ADR-0393 decision 8, or `None` when it names no member (a hold no
+    /// member records). Only a bound member's stream is a member stream,
+    /// which appends no service audit (ADR-0387 Amendment 8 item 1).
+    fn member(&self) -> Option<std::num::NonZeroU64> {
+        None
+    }
+
+    /// The stream was established in `phase`.
+    fn established(&self, _phase: MemberStreamPhase) {}
+
+    /// The member's acknowledgement of `sequence` was accepted on this
+    /// stream, its acknowledging open's included.
+    fn acknowledged(&self, _sequence: u64) {}
+
+    /// The established stream ended for `end`. A stream dropped without
+    /// this call ended for its transport.
+    fn ended(&self, _end: MemberStreamEnd) {}
+
+    /// Completes when the primary closes this stream; never by default.
+    fn source_closed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// Tonic unary service adapter for `riffdb.control.v1.ControlPlaneService`.

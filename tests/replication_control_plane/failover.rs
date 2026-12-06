@@ -388,10 +388,38 @@ impl Voters {
         followers: [&[(&str, &str)]; 2],
         deadline: Instant,
     ) {
-        self.start(1, seed);
+        self.form_each_with(seed, followers, false, deadline).await;
+    }
+
+    /// As [`Self::form_each`], with every node writing JSON operational logs
+    /// ([`Self::records`]).
+    pub(super) async fn form_each_logged(
+        &mut self,
+        seed: &[(&str, &str)],
+        followers: [&[(&str, &str)]; 2],
+        deadline: Instant,
+    ) {
+        self.form_each_with(seed, followers, true, deadline).await;
+    }
+
+    async fn form_each_with(
+        &mut self,
+        seed: &[(&str, &str)],
+        followers: [&[(&str, &str)]; 2],
+        logged: bool,
+        deadline: Instant,
+    ) {
+        let start = |voters: &mut Self, id: u64, environment: &[(&str, &str)]| {
+            if logged {
+                voters.start_logged(id, environment);
+            } else {
+                voters.start(id, environment);
+            }
+        };
+        start(self, 1, seed);
         expect_line(self.node(1), "riffdbd-ready-v1\t", deadline);
-        self.start(2, followers[0]);
-        self.start(3, followers[1]);
+        start(self, 2, followers[0]);
+        start(self, 3, followers[1]);
         let joiners = if self.learner {
             let environment = self.learner_environment.clone();
             let environment = environment

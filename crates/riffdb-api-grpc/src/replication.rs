@@ -111,19 +111,40 @@ impl ReplicationService for GrpcApplication {
             ))));
         }
         let service = service.ok_or_else(service_not_ready)?;
+        // ADR-0387 Amendment 8 item 1: a stream bound to a recorded member
+        // is a member stream, in every phase but fence evidence.
+        let bound = member_stream_phase(&handshake.phase).and_then(|phase| {
+            member
+                .as_ref()
+                .filter(|guard| guard.member().is_some())
+                .map(|guard| (Arc::clone(guard), phase))
+        });
         let (context, cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         // The request deadline: it bounds the open, through to the item
         // source returned, and nothing after it.
         let deadline = tokio::time::Instant::from_std(context.control().deadline());
-        let mut subscription =
-            match tokio::time::timeout_at(deadline, service.stream_changelog(context, handshake))
-                .await
-            {
-                Ok(Ok(subscription)) => subscription,
-                Ok(Err(error)) => return Ok(Response::new(terminal(error))),
-                Err(_) => return Ok(Response::new(terminal(ReplicationFailure::Unavailable))),
-            };
+        let opening = service.stream_changelog(context, handshake);
+        let mut subscription = match tokio::time::timeout_at(deadline, opening).await {
+            Ok(Ok(subscription)) => subscription,
+            Ok(Err(error)) => return Ok(Response::new(terminal(error))),
+            Err(_) => return Ok(Response::new(terminal(ReplicationFailure::Unavailable))),
+        };
+        let ending = bound.as_ref().map(|(guard, phase)| {
+            guard.established(*phase);
+            MemberStreamEnding(Some(Arc::clone(guard)))
+        });
+        let closed = match &bound {
+            Some((guard, _)) => guard.source_closed(),
+            None => Box::pin(std::future::pending()),
+        };
+        let accepted: Box<dyn Fn(u64) + Send> = match &bound {
+            Some((guard, _)) => {
+                let guard = Arc::clone(guard);
+                Box::new(move |sequence| guard.acknowledged(sequence))
+            }
+            None => Box::new(|_| {}),
+        };
         // ADR-0413 decision 2: later requests are acknowledgements, applied
         // one at a time beside the frame pull. A refusal closes the stream.
         let (refused, refusals) = tokio::sync::oneshot::channel();
@@ -154,6 +175,7 @@ impl ReplicationService for GrpcApplication {
                     }
                 },
                 refused,
+                accepted,
             ))
             .abort_handle(),
         );
@@ -165,6 +187,8 @@ impl ReplicationService for GrpcApplication {
                 cancellation,
                 Some(refusals),
                 acknowledgements,
+                ending,
+                closed,
             )),
             move |state| async move {
                 let (
@@ -174,14 +198,20 @@ impl ReplicationService for GrpcApplication {
                     cancellation,
                     mut refusals,
                     acknowledgements,
+                    ending,
+                    mut closed,
                 ) = state?;
                 let admitted = || {
                     lifecycle
                         .admit_replication()
                         .is_some_and(|current| Arc::ptr_eq(&current, &service))
                 };
+                let refused = |ending: Option<MemberStreamEnding>, error| {
+                    MemberStreamEnding::end(ending, MemberStreamEnd::Refused(error));
+                    Some((Ok(refusal(error)), None))
+                };
                 if !admitted() {
-                    return Some((Ok(refusal(ReplicationFailure::Unavailable)), None));
+                    return refused(ending, ReplicationFailure::Unavailable);
                 }
                 // One pull per item, never restarted: only a refusal drops it.
                 // No request deadline bounds it; the caller's lifetime does.
@@ -197,45 +227,98 @@ impl ReplicationService for GrpcApplication {
                     tokio::pin!(pull);
                     loop {
                         match refusals.as_mut() {
-                            Some(refused) => tokio::select! {
+                            Some(refusing) => tokio::select! {
                                 biased;
-                                error = refused => match error {
+                                error = refusing => match error {
                                     // The pending pull is dropped: this stream ends.
-                                    Ok(error) => return Some((Ok(refusal(error)), None)),
+                                    Ok(error) => return refused(ending, error),
                                     // The acknowledgement half ended without a refusal.
                                     Err(_) => refusals = None,
                                 },
+                                () = &mut closed => {
+                                    MemberStreamEnding::end(ending, MemberStreamEnd::SourceClosed);
+                                    return None;
+                                }
                                 next = &mut pull => break next,
                             },
-                            None => break pull.await,
+                            None => tokio::select! {
+                                biased;
+                                () = &mut closed => {
+                                    MemberStreamEnding::end(ending, MemberStreamEnd::SourceClosed);
+                                    return None;
+                                }
+                                next = &mut pull => break next,
+                            },
                         }
                     }
                 };
                 if !admitted() {
-                    return Some((Ok(refusal(ReplicationFailure::Unavailable)), None));
+                    return refused(ending, ReplicationFailure::Unavailable);
                 }
-                let state = (
-                    subscription,
-                    lifecycle,
-                    service,
-                    cancellation,
-                    refusals,
-                    acknowledgements,
-                );
                 match next {
                     Ok(Ok(Some(frame))) => match encode_item(frame) {
-                        Ok(item) => Some((Ok(item), Some(state))),
-                        Err(error) => Some((Ok(refusal(error)), None)),
+                        Ok(item) => Some((
+                            Ok(item),
+                            Some((
+                                subscription,
+                                lifecycle,
+                                service,
+                                cancellation,
+                                refusals,
+                                acknowledgements,
+                                ending,
+                                closed,
+                            )),
+                        )),
+                        Err(error) => refused(ending, error),
                     },
-                    Ok(Ok(None)) => None,
-                    Ok(Err(error)) => Some((Ok(refusal(error)), None)),
+                    Ok(Ok(None)) => {
+                        MemberStreamEnding::end(ending, MemberStreamEnd::SourceEnded);
+                        None
+                    }
+                    Ok(Err(error)) => refused(ending, error),
                     // The caller's lifetime ended: the stream ends there, as
                     // it does at the source's own lifetime limit.
-                    Err(_) => None,
+                    Err(_) => {
+                        MemberStreamEnding::end(ending, MemberStreamEnd::Lifetime);
+                        None
+                    }
                 }
             },
         );
         Ok(Response::new(Box::pin(stream)))
+    }
+}
+
+/// The phase of a stream that is a member stream when bound to a member:
+/// every phase but fence evidence (ADR-0387 Amendment 8 item 1).
+fn member_stream_phase(phase: &ReplicationPhase) -> Option<MemberStreamPhase> {
+    match phase {
+        ReplicationPhase::Follower { .. } => Some(MemberStreamPhase::Follower),
+        ReplicationPhase::Bootstrap { .. } => Some(MemberStreamPhase::Bootstrap),
+        ReplicationPhase::Attach { .. } => Some(MemberStreamPhase::Attach),
+        ReplicationPhase::Tail => Some(MemberStreamPhase::Tail),
+        ReplicationPhase::FenceEvidence { .. } => None,
+    }
+}
+
+/// An established member stream's guard, told once how the stream ended; a
+/// stream dropped first ended for its transport.
+struct MemberStreamEnding(Option<Arc<dyn MemberStreamGuard>>);
+
+impl MemberStreamEnding {
+    fn end(ending: Option<Self>, end: MemberStreamEnd) {
+        if let Some(guard) = ending.and_then(|mut ending| ending.0.take()) {
+            guard.ended(end);
+        }
+    }
+}
+
+impl Drop for MemberStreamEnding {
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take() {
+            guard.ended(MemberStreamEnd::Transport);
+        }
     }
 }
 
@@ -396,6 +479,7 @@ async fn apply_acknowledgements(
     mut half: Option<riffdb_service::ReplicationAcknowledgements>,
     admitted: impl Fn() -> Result<(), ReplicationFailure> + Send + 'static,
     refused: tokio::sync::oneshot::Sender<ReplicationFailure>,
+    accepted: Box<dyn Fn(u64) + Send>,
 ) {
     let accepts = half.is_some();
     let mut pending = half
@@ -403,6 +487,7 @@ async fn apply_acknowledgements(
         .and_then(riffdb_service::ReplicationAcknowledgements::take_pending);
     let mut idle = half;
     let mut turn: Option<AcknowledgementTurn> = None;
+    let mut turn_sequence = 0;
     let mut reading = true;
     loop {
         if pending.is_some() && !accepts {
@@ -422,6 +507,7 @@ async fn apply_acknowledgements(
             && let Some(point) = pending.take()
             && let Some(half) = idle.take()
         {
+            turn_sequence = point.sequence().get();
             turn = Some(Box::pin(half.acknowledge_owned(point)));
         }
         if !reading && turn.is_none() {
@@ -454,6 +540,7 @@ async fn apply_acknowledgements(
                     let _ = refused.send(error);
                     return;
                 }
+                accepted(turn_sequence);
                 idle = Some(half);
             },
         }

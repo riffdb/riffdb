@@ -39,6 +39,20 @@ impl ServiceExecutors {
                 .is_ok_and(|writer| writer.audit.closed_for_handoff())
     }
 
+    /// Admission of a member stream, which appends no service audit
+    /// (ADR-0387 Amendment 8 item 3): served while the writer admits, or is
+    /// closed for a switchover hand-off; refused retryably as storage
+    /// unavailable, before it starts, while closed for any other reason.
+    pub(super) fn admit_member_stream(&self) -> ServiceResult<()> {
+        let Ok(writer) = self.writer() else {
+            return Ok(());
+        };
+        member_stream_admission(
+            writer.audit.admits_audits(),
+            writer.audit.closed_for_handoff(),
+        )
+    }
+
     /// A node that cannot audit admits no audited operation (ADR-0387
     /// Amendment 1): while the writer's control admission is closed
     /// (decision 5), the writer refuses every audit, so an operation that
@@ -53,6 +67,29 @@ impl ServiceExecutors {
         };
         closed_admission_refusal(operation, writer.audit.admits_audits())
     }
+}
+
+/// A member stream's admission on a primary whose writer `admits_audits`
+/// and is, or is not, `closed_for_handoff` (ADR-0387 Amendment 8 item 3).
+fn member_stream_admission(admits_audits: bool, closed_for_handoff: bool) -> ServiceResult<()> {
+    if admits_audits || closed_for_handoff {
+        Ok(())
+    } else {
+        Err(PublicError::storage_unavailable().into())
+    }
+}
+
+/// How an operation is admitted at the shared service boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OperationAdmission {
+    /// As its operation's classification states.
+    Classified,
+    /// `ChangeCluster`'s `promote` arm on a follower (ADR-0387 Amendment 3
+    /// item 6), and the arms a primary closed for a hand-off serves
+    /// unaudited (Amendment 5 item 4).
+    FollowerUnaudited,
+    /// A member stream, which appends no service audit (Amendment 8).
+    MemberStream,
 }
 
 /// The refusal a primary whose writer `admits_audits` gives `operation`:
@@ -83,25 +120,35 @@ impl RiffDbServiceInner {
         operation: ServiceOperationV1,
         ingress: riffdb_types::ServiceIngressKindV1,
     ) -> ServiceResult<()> {
-        self.admit_operation_on(operation, ingress, false)
+        self.admit_operation_on(operation, ingress, OperationAdmission::Classified)
     }
 
-    /// [`Self::admit_operation`]; `follower_unaudited` admits `ChangeCluster`'s
-    /// `promote` arm on a follower (ADR-0387 Amendment 3 item 6).
+    /// [`Self::admit_operation`] under `admission`: `FollowerUnaudited`
+    /// admits `ChangeCluster`'s `promote` arm on a follower (ADR-0387
+    /// Amendment 3 item 6); `MemberStream` admits a member stream without a
+    /// service audit (Amendment 8 item 3).
     pub(super) fn admit_operation_on(
         &self,
         operation: ServiceOperationV1,
         ingress: riffdb_types::ServiceIngressKindV1,
-        follower_unaudited: bool,
+        admission: OperationAdmission,
     ) -> ServiceResult<()> {
-        if follower_unaudited {
+        if admission == OperationAdmission::FollowerUnaudited {
             self.executors.admit_follower_unaudited(operation)?;
         } else {
             self.executors.admit_operation(operation)?;
         }
-        let handoff_unaudited =
-            follower_unaudited && self.executors.serves_unaudited_for_handoff(operation);
-        if !handoff_unaudited && let Err(failure) = self.executors.admit_audited(operation) {
+        let closed = match admission {
+            OperationAdmission::Classified => self.executors.admit_audited(operation),
+            OperationAdmission::FollowerUnaudited
+                if self.executors.serves_unaudited_for_handoff(operation) =>
+            {
+                Ok(())
+            }
+            OperationAdmission::FollowerUnaudited => self.executors.admit_audited(operation),
+            OperationAdmission::MemberStream => self.executors.admit_member_stream(),
+        };
+        if let Err(failure) = closed {
             let result: ServiceResult<()> = Err(failure);
             self.providers
                 .telemetry
@@ -546,6 +593,42 @@ mod tests {
                 "{operation:?}"
             );
         }
+    }
+
+    /// ADR-0387 Amendment 8 item 3: a member stream is admitted, with no
+    /// audit, while the writer admits or is closed for a hand-off, and
+    /// refused retryably before it starts while closed for any other
+    /// reason; an unbound stream stays an audited operation, refused
+    /// whenever the writer is closed.
+    // req: CPC-005
+    #[test]
+    fn a_member_stream_is_admitted_unaudited_only_while_closed_for_a_hand_off() {
+        for (admits, handoff, admitted) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            match member_stream_admission(admits, handoff) {
+                Ok(()) => assert!(admitted, "admits={admits} handoff={handoff}"),
+                Err(failure) => {
+                    assert!(!admitted, "admits={admits} handoff={handoff}");
+                    assert_eq!(
+                        failure.public_error().unwrap().kind(),
+                        PublicErrorKind::StorageUnavailable
+                    );
+                }
+            }
+        }
+        assert!(audits_on_primary(ServiceOperationV1::StreamChangelog));
+        assert!(closed_admission_refusal(ServiceOperationV1::StreamChangelog, false).is_err());
+        // A follower serves no stream as a source.
+        let follower = ServiceExecutors::follower();
+        assert!(
+            follower
+                .admit_operation(ServiceOperationV1::StreamChangelog)
+                .is_err()
+        );
     }
 
     /// ADR-0387 Amendment 3 item 6: a follower admits `ChangeCluster`

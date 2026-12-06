@@ -15,9 +15,8 @@ packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987, WP-1025]
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
-# Amendment 1's, 2's, 5's, 6's and 7's proofs, listed in their items 9, 10,
-# 7, 6 and 6, are declared below; Amendment 8's are declared with its tests
-# under WP-1025.
+# Amendment 1's, 2's, 5's, 6's, 7's and 8's proofs, listed in their items 9,
+# 10, 7, 6, 6 and 8, are declared below.
 obligations:
   - id: closed-admission-refuses-audited-requests
     package: WP-984
@@ -64,6 +63,24 @@ obligations:
     package: WP-984
     proof: a_permission_survives_its_primary_designated_again_after_its_own_hand_off
     says: Amendment 7. The handed_off row records the accepted-loss entries of the Active row it replaced, and a Continue of the same primary after its own hand-off carries them, so a new rebootstrap request is refused IN_PROGRESS and the original replays.
+  - id: member-stream-reopens-during-hand-off
+    package: WP-1025
+    proof: a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over
+    says: Amendment 8. A target whose member stream ends as the hold begins reopens it during the hold and the switchover hands over without loss; no member stream writes a service-audit row, and its open and end are logged as RDB-LOG-0313 and RDB-LOG-0314.
+  - id: switchover-precondition-and-retry-bound
+    package: WP-1025
+    proof: a_switchover_to_a_detached_target_is_refused_before_admission_closes
+    says: Amendment 8. A switchover whose target holds no attached, acknowledging member stream is answered TARGET_BEHIND without closing admission, and no switchover closes admission within one lease of a reverted hold's reopening.
+  - id: member-stream-admission-unaudited
+    package: WP-1025
+    proof: a_member_stream_is_admitted_unaudited_only_while_closed_for_a_hand_off
+    boundary_proof: a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over
+    says: Amendment 8. A member-bound stream open appends no audit; a writer closed for a hand-off admits it, a writer closed for any other reason refuses it before it starts, and an unbound open is audited as before.
+  - id: member-stream-log-rate-limit
+    package: WP-1025
+    proof: each_member_stream_line_is_logged_at_most_once_a_minute
+    boundary_proof: a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over
+    says: Amendment 8. RDB-LOG-0313 and RDB-LOG-0314 are logged at most once a minute per member, code and reason, carry the suppressed count, and track a bounded set.
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
   - An application command, outcome, event, changelog frame, registration or hold is written to the Raft log, or a Raft write joins the commit hot path.

@@ -64,6 +64,7 @@ mod maintenance_recovery_controller;
 #[cfg(feature = "test-fixtures")]
 mod maintenance_status_probe;
 mod member_registration_log;
+mod member_streams;
 mod notifications;
 #[cfg(feature = "test-fixtures")]
 mod online_cutover_probe;

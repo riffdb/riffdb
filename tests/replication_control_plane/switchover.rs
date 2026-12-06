@@ -1093,3 +1093,221 @@ async fn a_follower_behind_the_switchover_anchor_rebuilds_from_the_target() {
     voters.stop(2);
     attached_in_incarnation_of(&voters, 3, 2, next);
 }
+
+/// The first of `wanted` that node `process` observes, skipping other lines.
+fn first_of(process: &ChildProcessController, wanted: &[&str], deadline: Instant) -> String {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "none of {wanted:?} was observed");
+        let line = process
+            .wait_for_readiness("riffdb", remaining)
+            .expect("the node writes a line");
+        if wanted.iter().any(|prefix| line.starts_with(prefix)) {
+            return line;
+        }
+    }
+}
+
+/// The `StreamChangelog` service audit records in node `id`'s closed store
+/// after its first `ChangeCluster` record: while every stream was a member
+/// stream.
+fn stream_audits_after_switchover(voters: &Voters, id: u64) -> usize {
+    use riffdb_types::ServiceOperationV1 as Operation;
+    let services = administration_records(voters, id)
+        .into_iter()
+        .filter_map(|record| match record {
+            riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(record) => {
+                Some(record)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let first = services
+        .iter()
+        .position(|record| record.operation() == Operation::ChangeCluster)
+        .expect("the switchover is audited");
+    services[first..]
+        .iter()
+        .filter(|record| record.operation() == Operation::StreamChangelog)
+        .count()
+}
+
+/// ADR-0387 Amendment 8 item 8's first proof. The primary closes the
+/// target's member stream as each switchover closes admission
+/// (`RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM`). The target reopens it
+/// during the hold, a member stream needing no audit, and the switchover
+/// hands over without loss. No member stream wrote a `StreamChangelog` audit
+/// row on either store, and the primary logged the target's streams as
+/// `RDB-LOG-0313` and `RDB-LOG-0314`. RED: every attempt held admission for
+/// a lease and answered `TARGET_BEHIND`, because the target's reopen was an
+/// audited operation the closed primary refused.
+// req: CPC-005, CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xb1, true).await;
+    let dropping = voters.fixture.root().join("target-stream.drop");
+    let dropping_path = dropping.to_str().unwrap().to_owned();
+    let seed = [(
+        "RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM",
+        dropping_path.as_str(),
+    )];
+    voters.form_each_logged(&seed, [&[], &[]], deadline).await;
+    let written = released_on(&voters, 1, 0xb1, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    std::fs::write(&dropping, b"").unwrap();
+    // Every hold drops the target's stream; a reopen during the hold is the
+    // only way the switchover completes. Ten seconds is several leases.
+    let window = Instant::now() + Duration::from_secs(10);
+    let handed = loop {
+        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
+            break answer;
+        }
+        assert!(
+            Instant::now() < window,
+            "the target never reopened its stream during a hold"
+        );
+    };
+    assert_eq!(
+        handed
+            .expect("the primary answers")
+            .expect("the switchover is served")
+            .designated_node_id,
+        2
+    );
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tmember-streams-closed\t2\t"),
+        deadline,
+    );
+    let (target, _) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(target, 2);
+    assert!(
+        released_on(&voters, 2, 0xb1, deadline).await.replayed,
+        "the write released before the switchover survives"
+    );
+    let opened = voters.await_records(1, "RDB-LOG-0313", deadline);
+    assert!(
+        opened
+            .iter()
+            .any(|record| record["attributes"]["node_id"] == 2),
+        "{opened:?}"
+    );
+    let ended = voters.await_records(1, "RDB-LOG-0314", deadline);
+    assert!(
+        ended.iter().any(|record| record["attributes"]["node_id"] == 2
+            && record["attributes"]["reason"] == "source_closed"),
+        "{ended:?}"
+    );
+    std::fs::remove_file(&dropping).unwrap();
+    voters.stop(3);
+    voters.stop(1);
+    voters.stop(2);
+    // The target continued node 1's history: its store holds node 1's
+    // audit up to the hand-off and its own after it. Streams opened before
+    // the plane recorded its members were not member streams.
+    assert_eq!(
+        stream_audits_after_switchover(&voters, 2),
+        0,
+        "a member stream was audited"
+    );
+}
+
+/// ADR-0387 Amendment 8 item 8's second proof. With the target's member
+/// streams closed and refused on the primary (`RIFFDB_TEST_MEMBER_STREAMS_REFUSED`),
+/// a switchover answers `TARGET_BEHIND` without closing admission, and the
+/// primary keeps releasing writes. Once the target is attached again, a
+/// switchover whose transfer fails (`RIFFDB_TEST_SWITCHOVER_TRANSFER_FAIL`)
+/// reverts; one sent at once after it answers `TARGET_BEHIND` without
+/// closing admission again, within a lease of the reopening. RED: the
+/// primary closed admission for the detached target and held it a lease.
+// req: CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switchover_to_a_detached_target_is_refused_before_admission_closes() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xb4, true).await;
+    let refused = voters.fixture.root().join("member-streams.refused");
+    let refused_path = refused.to_str().unwrap().to_owned();
+    let failing = voters.fixture.root().join("transfer.fail");
+    let failing_path = failing.to_str().unwrap().to_owned();
+    let seed = [
+        ("RIFFDB_TEST_MEMBER_STREAMS_REFUSED", refused_path.as_str()),
+        (
+            "RIFFDB_TEST_SWITCHOVER_TRANSFER_FAIL",
+            failing_path.as_str(),
+        ),
+    ];
+    voters.form_each(&seed, [&[], &[]], deadline).await;
+    let written = released_on(&voters, 1, 0xb4, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    std::fs::write(&refused, b"2").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tmember-streams-refused\t2"),
+        deadline,
+    );
+    let hold = format!("{OBSERVED}\tswitchover-hold");
+    let detached = format!("{OBSERVED}\tswitchover-detached\t2");
+    let held_off = format!("{OBSERVED}\tswitchover-held-off");
+    assert_eq!(
+        switchover(&voters, 1, 2, fresh_request_id())
+            .await
+            .expect("the primary answers"),
+        Err(v1::ClusterRefusal::TargetBehind)
+    );
+    assert_eq!(
+        first_of(voters.node(1), &[&hold, &detached], deadline),
+        detached,
+        "the primary closed admission for a detached target"
+    );
+    let resumed = released_on(&voters, 1, 0xb5, deadline).await;
+    assert!(!resumed.replayed, "the primary keeps serving");
+    // Attached again; the transfer fails, so the hold reverts.
+    std::fs::remove_file(&refused).unwrap();
+    std::fs::write(&failing, b"").unwrap();
+    let reverted = loop {
+        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
+            break answer;
+        }
+        assert!(Instant::now() < deadline, "node 2 never attached again");
+    };
+    assert_eq!(
+        reverted
+            .expect_err("a reverted switchover is answered as an error")
+            .public_error()
+            .map(|error| error.kind()),
+        Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
+    );
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tswitchover-revert\tSome(Reverted)"),
+        deadline,
+    );
+    // Sent at once: within a lease of the reopening, nothing closes.
+    assert_eq!(
+        switchover(&voters, 1, 2, fresh_request_id())
+            .await
+            .expect("the primary answers"),
+        Err(v1::ClusterRefusal::TargetBehind)
+    );
+    assert_eq!(
+        first_of(voters.node(1), &[&hold, &held_off], deadline),
+        held_off,
+        "a retry closed admission again within a lease of the revert"
+    );
+    std::fs::remove_file(&failing).unwrap();
+    let after = released_on(&voters, 1, 0xb6, deadline).await;
+    assert!(!after.replayed, "the primary keeps serving");
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    assert_eq!(handoff_of(&voters, 1), None, "no hand-off is written");
+}

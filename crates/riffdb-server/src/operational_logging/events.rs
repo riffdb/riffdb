@@ -156,6 +156,24 @@ pub(crate) enum OperationalEvent<'a> {
         node_id: u64,
         reason: riffdb_storage_api::ControlRegistrationRefusalV1,
     },
+    /// The designated primary established a member stream, which appends no
+    /// service audit (`ADR-0387` Amendment 8 item 2). Written at most once a
+    /// minute per member; it names the member's node id, the stream's phase
+    /// and how many records were suppressed since the last, nothing else.
+    MemberStreamOpened {
+        node_id: u64,
+        phase: &'static str,
+        suppressed: u64,
+    },
+    /// An established member stream ended. Written at most once a minute per
+    /// member and reason; it names the member's node id, the phase, the
+    /// closed reason and how many records were suppressed, nothing else.
+    MemberStreamEnded {
+        node_id: u64,
+        phase: &'static str,
+        reason: &'static str,
+        suppressed: u64,
+    },
     /// Writes to `database` were refused for storage capacity (`ADR-0420`
     /// decision 8). Written at most once a minute per reason and database;
     /// it carries no key, value, path or principal.
@@ -336,6 +354,18 @@ impl OperationalEvent<'_> {
                 "the primary could not register a member's hold; the member is refused as not a member until it is registered",
                 Component::Replication,
                 Level::WARN,
+            ),
+            Self::MemberStreamOpened { .. } => (
+                "RDB-LOG-0313",
+                "a member stream was established",
+                Component::Replication,
+                Level::INFO,
+            ),
+            Self::MemberStreamEnded { .. } => (
+                "RDB-LOG-0314",
+                "a member stream ended",
+                Component::Replication,
+                Level::INFO,
             ),
             Self::StorageCapacityRefused { .. } => (
                 "RDB-LOG-0311",
@@ -549,6 +579,22 @@ impl OperationalEvent<'_> {
                 let (reason, fix) = crate::member_registration_log::describe(*reason);
                 json!({"node_id": node_id, "reason": reason, "retry": true, "fix": fix})
             }
+            Self::MemberStreamOpened {
+                node_id,
+                phase,
+                suppressed,
+            } => json!({"node_id": node_id, "phase": phase, "suppressed": suppressed}),
+            Self::MemberStreamEnded {
+                node_id,
+                phase,
+                reason,
+                suppressed,
+            } => json!({
+                "node_id": node_id,
+                "phase": phase,
+                "reason": reason,
+                "suppressed": suppressed,
+            }),
             Self::Failure(error) => {
                 use crate::daemon::DaemonError;
                 let mut attributes = json!({"cause": error.kind()});

@@ -2648,12 +2648,17 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
         let Some(peer) = peer else {
             return MemberStreamBinding::NotMember;
         };
+        #[cfg(feature = "test-fixtures")]
+        if fixture::member_streams_refused(node.get()) {
+            return MemberStreamBinding::Unavailable;
+        }
         let stream = MemberStream {
             plane: Arc::clone(&self.plane),
             tls: Arc::clone(&self.tls),
             node,
             hold,
             peer: peer.clone(),
+            registered: Mutex::new(None),
         };
         if stream.still_bound() {
             MemberStreamBinding::Bound(Arc::new(stream))
@@ -2728,6 +2733,15 @@ struct MemberStream {
     node: ControlNodeIdV1,
     hold: Option<[u8; 16]>,
     peer: VerifiedPeerCertificate,
+    /// Its place among the primary's member streams once established
+    /// (ADR-0387 Amendment 8 items 2 and 4).
+    registered: Mutex<Option<crate::member_streams::Registered>>,
+}
+
+impl MemberStream {
+    fn registered(&self) -> std::sync::MutexGuard<'_, Option<crate::member_streams::Registered>> {
+        self.registered.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl MemberStreamGuard for MemberStream {
@@ -2746,6 +2760,55 @@ impl MemberStreamGuard for MemberStream {
             && !membership.members().iter().any(|(id, other)| {
                 *id != self.node && member_tls::subject_name_accepts(leaf, &other.tls_identity)
             })
+    }
+
+    fn member(&self) -> Option<std::num::NonZeroU64> {
+        std::num::NonZeroU64::new(self.node.get())
+    }
+
+    fn established(&self, phase: riffdb_api_grpc::MemberStreamPhase) {
+        *self.registered() = crate::member_streams::established(self.node.get(), phase);
+    }
+
+    fn acknowledged(&self, sequence: u64) {
+        if let Some(registered) = self.registered().as_ref() {
+            crate::member_streams::acknowledged(registered, sequence);
+        }
+    }
+
+    fn ended(&self, end: riffdb_api_grpc::MemberStreamEnd) {
+        if let Some(registered) = self.registered().take() {
+            crate::member_streams::ended(registered, end);
+        }
+    }
+
+    fn source_closed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let Some(close) = self
+            .registered()
+            .as_ref()
+            .map(crate::member_streams::Registered::close_signal)
+        else {
+            return Box::pin(std::future::pending());
+        };
+        #[cfg(feature = "test-fixtures")]
+        let node = self.node.get();
+        Box::pin(async move {
+            #[cfg(feature = "test-fixtures")]
+            tokio::select! {
+                () = close.notified() => {}
+                () = fixture::until_member_streams_refused(node) => {}
+            }
+            #[cfg(not(feature = "test-fixtures"))]
+            close.notified().await;
+        })
+    }
+}
+
+impl Drop for MemberStream {
+    fn drop(&mut self) {
+        if let Some(registered) = self.registered().take() {
+            crate::member_streams::ended(registered, riffdb_api_grpc::MemberStreamEnd::Transport);
+        }
     }
 }
 
@@ -3416,6 +3479,46 @@ pub(crate) mod fixture {
         {
             observe(&format!("switchover-edge\t{name}"));
             std::process::exit(91);
+        }
+    }
+
+    /// The member whose streams the file named by
+    /// `RIFFDB_TEST_MEMBER_STREAMS_REFUSED` names, while it exists: the
+    /// primary closes that member's streams and refuses its opens as
+    /// unavailable, as for a member it cannot serve (ADR-0387 Amendment 8
+    /// item 8). Reports `member-streams-refused` once per episode, once the
+    /// member's streams are closed.
+    pub(crate) fn member_streams_refused(node: u64) -> bool {
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        let refused = std::env::var_os("RIFFDB_TEST_MEMBER_STREAMS_REFUSED")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|named| named.trim() == node.to_string());
+        if !refused {
+            REPORTED.store(false, Ordering::Release);
+        } else if !REPORTED.swap(true, Ordering::AcqRel) {
+            // Closed, and gone from the primary's member streams, before the
+            // report, so a test that reads it finds the member detached.
+            crate::member_streams::close_streams_of(node);
+            observe(&format!("member-streams-refused\t{node}"));
+        }
+        refused
+    }
+
+    /// Completes once member `node`'s streams are refused (polled).
+    pub(crate) async fn until_member_streams_refused(node: u64) {
+        while !member_streams_refused(node) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// While the file named by `RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM`
+    /// exists, `cluster switchover` closes the target's member streams as it
+    /// closes admission (ADR-0387 Amendment 8 item 8), and reports
+    /// `member-streams-closed`.
+    pub(crate) fn switchover_drops_target_stream(target: u64) {
+        if held("RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM") {
+            let closed = crate::member_streams::close_streams_of(target);
+            observe(&format!("member-streams-closed\t{target}\t{closed}"));
         }
     }
 
