@@ -446,6 +446,8 @@ pub struct CascadeDeleteReserveV1 {
     pub(crate) index_key_bytes: Vec<usize>,
     pub(crate) index_epochs: Vec<crate::PartitionIndexTarget>,
     pub(crate) vector_productions: usize,
+    pub(crate) vector_fields: Vec<riffdb_types::FieldId>,
+    pub(crate) partition: riffdb_types::PartitionKey,
     pub(crate) partition_key_bytes: usize,
 }
 
@@ -463,16 +465,18 @@ impl CascadeDeleteReserveV1 {
             .map(crate::PartitionIndexTarget::index_id)
     }
 
-    /// Describes one relationship's reserved children.
+    /// Describes one relationship's reserved children: `vector_fields` are
+    /// the child's vector fields, one production each, and `partition` the
+    /// root's partition, which every child shares (`DEL-003`).
     #[must_use]
-    pub const fn new(
+    pub fn new(
         children: usize,
         entity_type: riffdb_types::EntityTypeId,
         key_bytes: usize,
         index_key_bytes: Vec<usize>,
         index_epochs: Vec<crate::PartitionIndexTarget>,
-        vector_productions: usize,
-        partition_key_bytes: usize,
+        vector_fields: Vec<riffdb_types::FieldId>,
+        partition: riffdb_types::PartitionKey,
     ) -> Self {
         Self {
             children,
@@ -480,8 +484,10 @@ impl CascadeDeleteReserveV1 {
             key_bytes,
             index_key_bytes,
             index_epochs,
-            vector_productions,
-            partition_key_bytes,
+            vector_productions: vector_fields.len(),
+            partition_key_bytes: partition.as_bytes().len(),
+            vector_fields,
+            partition,
         }
     }
 }
@@ -753,12 +759,99 @@ fn repeat_reserved(
 /// hidden cascade children withheld and each relationship's reserve charged
 /// (ADR-0424 Amendment 7): the visible writes plus a reserve fixed by the
 /// plan and the schema, so no child the caller's policy hides moves it.
+///
+/// The frame bound charges the command's service audits at
+/// [`CommandAuditChargeV1::unknown_maximum`]; the commit path passes its
+/// audits' own charge to [`command_write_set_upper_bound_with_audits_v1`].
 pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
     intent: &CommitIntent,
     index_entries: &[IndexEntryMutationV1],
     index_epochs: &[IndexEpochAdvanceV1],
     vector_evidence: &[VectorEvidenceTransitionPlanV1],
     withholding: &CascadeWithholdingV1,
+) -> Result<EncodedWriteSetUpperBoundResultV1, DurableCodecError> {
+    command_write_set_upper_bound_with_audits_v1(
+        intent,
+        index_entries,
+        index_epochs,
+        vector_evidence,
+        withholding,
+        CommandAuditChargeV1::unknown_maximum(),
+    )
+}
+
+/// The service-audit records one command writes in its frame, charged at
+/// their encoded size (ADR-0039 Amendment 3 item 6).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommandAuditChargeV1 {
+    bytes: usize,
+}
+
+/// A timestamp whose encoding is as wide as any timestamp's: its sint64
+/// seconds and its nanoseconds both take their widest varint.
+pub const MAXIMUM_WIDTH_AUDIT_TIMESTAMP_V1: riffdb_types::Timestamp =
+    match riffdb_types::Timestamp::new(i64::MIN, riffdb_types::NANOS_PER_SECOND - 1) {
+        Ok(timestamp) => timestamp,
+        Err(_) => panic!("the widest timestamp is valid"),
+    };
+
+impl CommandAuditChargeV1 {
+    /// A command that writes no service audit.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self { bytes: 0 }
+    }
+
+    /// The conservative charge for audits not known to the caller: a started
+    /// and a terminal record, each at the per-record validation ceiling.
+    #[must_use]
+    pub const fn unknown_maximum() -> Self {
+        Self {
+            bytes: 2 * MAX_SERVICE_AUDIT_BYTES,
+        }
+    }
+
+    /// The started and terminal records' charge. `started` is the started
+    /// record as it will be written and `terminal` the terminal record, each
+    /// stamped with [`MAXIMUM_WIDTH_AUDIT_TIMESTAMP_V1`] and, for the
+    /// terminal, a `Command` link at the maximum commit sequence. Both are
+    /// charged at their current encoding with the administration sequence at
+    /// its maximum width, so the started charge equals its encoding and the
+    /// terminal charge dominates any terminal that copies the started record.
+    pub fn started_and_terminal(
+        started: crate::ServiceAuditAppendIntentV1,
+        terminal: crate::ServiceAuditAppendIntentV1,
+    ) -> Result<Self, DurableCodecError> {
+        let widest = riffdb_types::AdministrationSequence::new(u64::MAX)
+            .ok_or_else(DurableCodecError::invariant)?;
+        let charge = |intent| {
+            super::encode_service_audit_record_current(
+                &crate::StoredServiceAuditRecordV1::from_owned_intent(widest, intent),
+            )
+            .map(|encoded| encoded.as_bytes().len())
+        };
+        let bytes = charge(started)?
+            .checked_add(charge(terminal)?)
+            .ok_or_else(DurableCodecError::invariant)?;
+        Ok(Self { bytes })
+    }
+
+    /// The charged bytes.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.bytes
+    }
+}
+
+/// [`command_write_set_upper_bound_with_cascade_reserve_v1`] with the
+/// command's service audits charged at `audits`.
+pub fn command_write_set_upper_bound_with_audits_v1(
+    intent: &CommitIntent,
+    index_entries: &[IndexEntryMutationV1],
+    index_epochs: &[IndexEpochAdvanceV1],
+    vector_evidence: &[VectorEvidenceTransitionPlanV1],
+    withholding: &CascadeWithholdingV1,
+    audits: CommandAuditChargeV1,
 ) -> Result<EncodedWriteSetUpperBoundResultV1, DurableCodecError> {
     let withheld = WithheldWrites::check(
         intent,
@@ -957,16 +1050,14 @@ pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
         },
     ))?;
 
-    let reserved_productions = reserve
-        .iter()
-        .try_fold(0usize, |total, relationship| {
-            total.checked_add(
-                relationship
-                    .children
-                    .checked_mul(relationship.vector_productions)?,
-            )
-        })
-        .ok_or_else(DurableCodecError::invariant)?;
+    let maintained_rows = maintained_vector_rows(
+        vector_evidence
+            .iter()
+            .zip(&withheld.vectors)
+            .filter(|(_, withheld)| !**withheld)
+            .map(|(transition, _)| transition),
+        reserve,
+    );
     let epoch_binding_len = binding_to_proto(evaluated.post_image_schema_binding()).encoded_len();
     let mut raw = RawWriteClassBreakdownV1 {
         allocator: sizing_charge_len(
@@ -1022,21 +1113,21 @@ pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
             }
         }))?)
         .and_then(|value| {
+            // One put per maintained row per command, each at its type
+            // maximum, never at a stored size (ADR-0039 Amendment 3
+            // decisions 2 to 4).
             value.checked_add(
-                charged_vectors()
-                    .count()
-                    .checked_add(reserved_productions)?
+                maintained_rows
+                    .len()
                     .checked_mul(maximum_vector_observation_charge().ok()?)?,
             )
         })
         .and_then(|value| {
-            value.checked_add(
-                if charged_vectors().next().is_none() && reserved_productions == 0 {
-                    0
-                } else {
-                    maximum_vector_health_observation_charge().ok()?
-                },
-            )
+            value.checked_add(if maintained_rows.is_empty() {
+                0
+            } else {
+                maximum_vector_health_observation_charge().ok()?
+            })
         })
         .ok_or_else(DurableCodecError::invariant)?,
         index_entries: sum_sizes(index_entries.iter().filter_map(|mutation| match mutation {
@@ -1103,6 +1194,7 @@ pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
             prefix_items: items,
             prefix_key_bytes: key_bytes,
             events: intent.evaluated().event_intents().len(),
+            audit_bytes: audits.bytes(),
         },
     )
 }
@@ -1121,6 +1213,9 @@ struct FrameInputs {
     prefix_items: usize,
     prefix_key_bytes: usize,
     events: usize,
+    /// The started and terminal service-audit records' charge (ADR-0039
+    /// Amendment 3 item 6).
+    audit_bytes: usize,
 }
 
 /// One command's frame bound by construction (ADR-0039 Amendment 2
@@ -1128,7 +1223,7 @@ struct FrameInputs {
 /// segment row; and the encoded bound plus every physical key with its
 /// framing, the capsule framing, the manifest entries (six per command and
 /// two per event) and the started and terminal service-audit records at
-/// their maxima.
+/// their charge (ADR-0039 Amendment 3 item 6).
 fn command_frame_bound(
     encoded_total: usize,
     inputs: FrameInputs,
@@ -1153,7 +1248,7 @@ fn command_frame_bound(
         manifest_entries
             .checked_mul(COMMAND_MANIFEST_ENTRY_BOUND_BYTES)
             .ok_or_else(DurableCodecError::invariant),
-        Ok(2 * MAX_SERVICE_AUDIT_BYTES),
+        Ok(inputs.audit_bytes),
     ])?;
     CommandFrameBoundV1::new(journal_mutations, payload).map_err(|_| DurableCodecError::invariant())
 }
@@ -1243,47 +1338,73 @@ fn command_prefix_payload_bound(
     {
         add_key(advance.post_image().target().to_key_bytes().len())?;
     }
-    let mut add_vector_keys =
+    // These fixed framing widths follow the physical vector key grammar: an
+    // evidence row and its index entry per transition, then one put per
+    // maintained observation row and one for the lineage health row
+    // (ADR-0039 Amendment 3 decision 2).
+    let observation_key =
+        |lineage: usize, partition: usize| sum_sizes([Ok(14), Ok(lineage), Ok(partition)]);
+    let mut add_evidence_keys =
         |entity_key: usize, lineage: usize, partition: usize| -> Result<(), DurableCodecError> {
-            // These fixed framing widths follow the physical vector key
-            // grammar. Include both partition and lineage health observation
-            // keys, even when the command changes only one entity's evidence.
-            let observation_key = sum_sizes([Ok(14), Ok(lineage), Ok(partition)])?;
             add_key(
                 entity_key
                     .checked_add(4)
                     .ok_or_else(DurableCodecError::invariant)?,
             )?;
-            add_key(sum_sizes([Ok(4), Ok(observation_key), Ok(entity_key)])?)?;
-            add_key(observation_key)?;
-            add_key(
-                lineage
-                    .checked_add(7)
-                    .ok_or_else(DurableCodecError::invariant)?,
-            )
+            add_key(sum_sizes([
+                Ok(4),
+                observation_key(lineage, partition),
+                Ok(entity_key),
+            ])?)
         };
-    for (transition, _) in vectors
-        .iter()
-        .zip(&withheld.vectors)
-        .filter(|(_, withheld)| !**withheld)
-    {
+    let visible = || {
+        vectors
+            .iter()
+            .zip(&withheld.vectors)
+            .filter(|(_, withheld)| !**withheld)
+            .map(|(transition, _)| transition)
+    };
+    let mut lineage = riffdb_types::MAX_CONTRACT_LINEAGE_BYTES;
+    for transition in visible() {
         let target = transition.observation_target();
-        add_vector_keys(
+        lineage = target.lineage().as_bytes().len();
+        add_evidence_keys(
             transition.target().key().as_bytes().len(),
-            target.lineage().as_bytes().len(),
+            lineage,
             target.partition_key().as_bytes().len(),
         )?;
     }
     // Each relationship's reserved children, at their maxima (ADR-0424
     // Amendment 7).
-    let command_partition = intent.pending().partition_key().as_bytes().len();
     for relationship in reserve {
-        let partition = relationship.partition_key_bytes.max(command_partition);
-        for _ in 0..relationship.children {
-            add_vector_keys_reserved(&mut add_vector_keys, relationship, partition)?;
+        for _ in 0..relationship
+            .children
+            .checked_mul(relationship.vector_productions)
+            .ok_or_else(DurableCodecError::invariant)?
+        {
+            add_evidence_keys(
+                relationship.key_bytes,
+                riffdb_types::MAX_CONTRACT_LINEAGE_BYTES,
+                relationship.partition_key_bytes,
+            )?;
         }
     }
-    drop(add_vector_keys);
+    drop(add_evidence_keys);
+    let rows = maintained_vector_rows(visible(), reserve);
+    for (_, _, partition) in &rows {
+        add_key(observation_key(
+            riffdb_types::MAX_CONTRACT_LINEAGE_BYTES,
+            partition.len(),
+        )?)?;
+    }
+    if !rows.is_empty() {
+        add_key(
+            lineage
+                .max(riffdb_types::MAX_CONTRACT_LINEAGE_BYTES)
+                .checked_add(7)
+                .ok_or_else(DurableCodecError::invariant)?,
+        )?;
+    }
     for relationship in reserve {
         for _ in 0..relationship.children {
             add_key(relationship.key_bytes)?;
@@ -1322,19 +1443,33 @@ fn command_prefix_payload_bound(
     })
 }
 
-fn add_vector_keys_reserved(
-    add_vector_keys: &mut impl FnMut(usize, usize, usize) -> Result<(), DurableCodecError>,
-    relationship: &CascadeDeleteReserveV1,
-    partition: usize,
-) -> Result<(), DurableCodecError> {
-    for _ in 0..relationship.vector_productions {
-        add_vector_keys(
-            relationship.key_bytes,
-            riffdb_types::MAX_CONTRACT_LINEAGE_BYTES,
-            partition,
-        )?;
+/// The distinct observation rows a command puts once each: those its visible
+/// transitions touch and those its cascade reserve covers, one per (child
+/// type, vector field) in the root's partition (ADR-0039 Amendment 3
+/// decisions 2 and 4). Fixed by the plan; no stored row is read.
+fn maintained_vector_rows<'a>(
+    visible: impl Iterator<Item = &'a VectorEvidenceTransitionPlanV1>,
+    reserve: &[CascadeDeleteReserveV1],
+) -> std::collections::BTreeSet<(riffdb_types::EntityTypeId, riffdb_types::FieldId, Vec<u8>)> {
+    let mut rows = std::collections::BTreeSet::new();
+    for transition in visible {
+        let target = transition.observation_target();
+        rows.insert((
+            target.entity_type(),
+            target.vector_field(),
+            target.partition_key().as_bytes().to_vec(),
+        ));
     }
-    Ok(())
+    for relationship in reserve {
+        for field in &relationship.vector_fields {
+            rows.insert((
+                relationship.entity_type,
+                *field,
+                relationship.partition.as_bytes().to_vec(),
+            ));
+        }
+    }
+    rows
 }
 
 fn finish_upper_bound(
@@ -2007,6 +2142,7 @@ mod aggregate_classification_tests {
         prefix_items: 3,
         prefix_key_bytes: 60,
         events: 1,
+        audit_bytes: 2 * MAX_SERVICE_AUDIT_BYTES,
     };
 
     // req: TXN-041

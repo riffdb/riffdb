@@ -1628,6 +1628,89 @@ mod tests {
         )
     }
 
+    /// ADR-0039 Amendment 3 item 6: a command's audits are charged at their
+    /// encoding. The started charge equals its encoding at the widest
+    /// sequence and timestamp, and the charge dominates every stamping of
+    /// the started and terminal records.
+    // req: TXN-041
+    #[test]
+    fn command_audit_charge_equals_the_started_encoding_and_dominates_the_terminal() {
+        let intent = |timestamp, phase, link| {
+            ServiceAuditAppendIntentV1::new(
+                bootstrap_start().request_id(),
+                timestamp,
+                ServiceOperationV1::ExecuteCommand,
+                phase,
+                audit_principal(),
+                ServiceIngressKindV1::Grpc,
+                ServiceAuditTargetsV1::empty(),
+                None,
+                link,
+            )
+            .expect("command audit intent")
+        };
+        let encoded = |sequence: u64, intent| {
+            crate::proto_codec::encode_service_audit_record_current(
+                &StoredServiceAuditRecordV1::from_owned_intent(
+                    AdministrationSequence::new(sequence).expect("sequence"),
+                    intent,
+                ),
+            )
+            .expect("encodes")
+            .as_bytes()
+            .len()
+        };
+        let widest = crate::MAXIMUM_WIDTH_AUDIT_TIMESTAMP_V1;
+        let widest_link = ServiceAuditLinkV1::Command {
+            commit_sequence: riffdb_types::CommitSequence::new(u64::MAX).expect("sequence"),
+            provenance_id: match command_link() {
+                ServiceAuditLinkV1::Command { provenance_id, .. } => provenance_id,
+                _ => unreachable!(),
+            },
+        };
+        let started = intent(
+            widest,
+            ServiceAuditPhaseV1::Started,
+            ServiceAuditLinkV1::None,
+        );
+        let terminal = intent(widest, ServiceAuditPhaseV1::Succeeded, widest_link);
+        let charge =
+            crate::CommandAuditChargeV1::started_and_terminal(started.clone(), terminal.clone())
+                .expect("charge");
+        let started_charge = encoded(u64::MAX, started);
+        let terminal_charge = encoded(u64::MAX, terminal);
+        assert_eq!(charge.bytes(), started_charge + terminal_charge);
+        for (sequence, timestamp) in [
+            (1, Timestamp::new(0, 0).expect("timestamp")),
+            (
+                1 << 40,
+                Timestamp::new(1_800_000_000, 123_456_789).expect("timestamp"),
+            ),
+            (
+                u64::MAX - 1,
+                Timestamp::new(i64::MAX, 999_999_999).expect("timestamp"),
+            ),
+        ] {
+            assert!(
+                encoded(
+                    sequence,
+                    intent(
+                        timestamp,
+                        ServiceAuditPhaseV1::Started,
+                        ServiceAuditLinkV1::None
+                    )
+                ) <= started_charge
+            );
+            assert!(
+                encoded(
+                    sequence,
+                    intent(timestamp, ServiceAuditPhaseV1::Succeeded, command_link())
+                ) <= terminal_charge
+            );
+        }
+        assert!(charge.bytes() < crate::CommandAuditChargeV1::unknown_maximum().bytes());
+    }
+
     #[test]
     fn service_audit_phase_and_link_matrix_is_exhaustive() {
         for (enforcement, linkless_exclusions) in [

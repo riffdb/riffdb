@@ -20,16 +20,20 @@ use crate::{
 /// Maximum distinct live embedding model revisions retained in one logical
 /// partition/field observation row.
 ///
-/// Contract successors can introduce new versions, but a malformed workload
-/// cannot grow one authoritative counter record without bound.
-pub const MAX_VECTOR_MODELS_PER_OBSERVATION: usize = 256;
+/// A row's models are revisions its field declared, and activation refuses a
+/// field's 33rd (ADR-0039 Amendment 3 decisions 1 and 5), so a row past this
+/// at staging is an integrity defect.
+pub const MAX_VECTOR_MODELS_PER_OBSERVATION: usize =
+    EmbeddingMetadata::MAX_MODEL_REVISIONS_PER_FIELD;
 
 /// Maximum vector fields represented in one lineage-wide health observation.
 ///
-/// The contract compiler is already bounded below this ceiling. Keeping the
-/// durable summary independently bounded prevents a corrupt record from
-/// turning an authenticated health probe into unbounded allocation.
-pub const MAX_VECTOR_FIELDS_PER_HEALTH_OBSERVATION: usize = 256;
+/// Activation refuses a lineage's 257th declared (entity type, vector field)
+/// pair (ADR-0039 Amendment 3 item 5). Keeping the durable summary
+/// independently bounded also prevents a corrupt record from turning an
+/// authenticated health probe into unbounded allocation.
+pub const MAX_VECTOR_FIELDS_PER_HEALTH_OBSERVATION: usize =
+    EmbeddingMetadata::MAX_PRODUCTION_FIELDS_PER_LINEAGE;
 
 /// Durable lifecycle for one compiler-declared vector projection source.
 ///

@@ -2321,6 +2321,7 @@ fn apply_vector_evidence(
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
     let sequence = records.commit().commit_sequence();
+    let mut observations = VectorObservationFold::default();
     for ((transition, mutation), bytes) in records
         .vector_evidence_transitions()
         .iter()
@@ -2337,7 +2338,7 @@ fn apply_vector_evidence(
         if !transition.matches_current(current.as_ref()) {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        apply_vector_observation(access, transition, sequence)?;
+        observations.apply(access, transition, sequence)?;
         apply_vector_evidence_index(access, transition, mutation, current.as_ref())?;
         match (mutation, bytes, current_bytes) {
             (riffdb_storage_api::VectorEvidenceMutationV1::Put(_), Some(bytes), current) => {
@@ -2354,7 +2355,7 @@ fn apply_vector_evidence(
             _ => return Err(storage_error(StorageErrorKind::InvariantViolation)),
         }
     }
-    Ok(())
+    observations.finish(access, sequence)
 }
 
 /// Maintains the authoritative partition-ordered reciprocal index in the same
@@ -2405,79 +2406,134 @@ fn apply_vector_evidence_index(
 /// predecessor already proven in this command's exclusive write transaction.
 /// The observation mutation shares the entity/evidence journal transition, so
 /// neither state can become visible without the other.
-fn apply_vector_observation(
-    access: &RedbWriteAccess,
-    transition: &riffdb_storage_api::VectorEvidenceTransitionPlanV1,
-    sequence: CommitSequence,
-) -> Result<(), StorageError> {
-    let target = transition.observation_target();
-    let key = encode_vector_observation_key(&target)
-        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    let current_bytes = access.read_command_value(JournalTable::VectorObservations, &key)?;
-    let prior_observation = current_bytes
-        .as_deref()
-        .map(|value| decode_vector_observation_v1(value).map(decoded_value))
-        .transpose()?;
-    let mut observation = prior_observation.clone().unwrap_or_else(|| {
-        riffdb_storage_api::VectorObservationCountsV1::empty(target.clone(), sequence)
-    });
-    if observation.target() != &target {
-        return Err(storage_error(StorageErrorKind::InvariantViolation));
-    }
-    let classification = transition
-        .classification_transition(sequence)
-        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    observation
-        .apply(&classification, sequence)
-        .map_err(|error| match error {
-            StorageValueError::LimitExceeded => storage_error(StorageErrorKind::LimitExceeded),
-            _ => storage_error(StorageErrorKind::InvariantViolation),
-        })?;
-    if observation.total_entities() == 0 {
-        let Some(current) = current_bytes else {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
+/// One command's vector observation rows, folded so each distinct row and
+/// the lineage health row is put once, after the command's last transition on
+/// it, proven against the value first read (ADR-0039 Amendment 3 decision 2).
+#[derive(Default)]
+struct VectorObservationFold {
+    rows: BTreeMap<Vec<u8>, FoldedObservation>,
+}
+
+struct FoldedObservation {
+    current_bytes: Option<Vec<u8>>,
+    prior: Option<riffdb_storage_api::VectorObservationCountsV1>,
+    folded: riffdb_storage_api::VectorObservationCountsV1,
+    stale_entity_count_threshold: u64,
+}
+
+/// A row past its maximum at staging is an integrity defect: the contract
+/// bounds every row's models and fields (ADR-0039 Amendment 3 decision 5).
+fn observation_integrity(_: StorageValueError) -> StorageError {
+    storage_error(StorageErrorKind::InvariantViolation)
+}
+
+impl VectorObservationFold {
+    fn apply(
+        &mut self,
+        access: &RedbWriteAccess,
+        transition: &riffdb_storage_api::VectorEvidenceTransitionPlanV1,
+        sequence: CommitSequence,
+    ) -> Result<(), StorageError> {
+        let target = transition.observation_target();
+        let key = encode_vector_observation_key(&target)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        let row = match self.rows.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let current_bytes =
+                    access.read_command_value(JournalTable::VectorObservations, entry.key())?;
+                let prior = current_bytes
+                    .as_deref()
+                    .map(|value| decode_vector_observation_v1(value).map(decoded_value))
+                    .transpose()?;
+                let folded = prior.clone().unwrap_or_else(|| {
+                    riffdb_storage_api::VectorObservationCountsV1::empty(target.clone(), sequence)
+                });
+                entry.insert(FoldedObservation {
+                    current_bytes,
+                    prior,
+                    folded,
+                    stale_entity_count_threshold: transition.stale_entity_count_threshold(),
+                })
+            }
         };
-        access.delete_proven_command_value(JournalTable::VectorObservations, key, current)?;
-    } else {
-        let encoded = encode_vector_observation_v1(&observation)?;
-        access.put_proven_command_value(
-            JournalTable::VectorObservations,
-            key,
-            current_bytes,
-            encoded,
-        )?;
+        if row.folded.target() != &target
+            || row.stale_entity_count_threshold != transition.stale_entity_count_threshold()
+        {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let classification = transition
+            .classification_transition(sequence)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        row.folded
+            .apply(&classification, sequence)
+            .map_err(observation_integrity)
     }
 
-    let health_key = encode_vector_health_observation_key(target.lineage())
-        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    let health_current_bytes =
-        access.read_command_value(JournalTable::VectorObservations, &health_key)?;
-    let mut health = health_current_bytes
-        .as_deref()
-        .map(|value| decode_vector_health_observation_v1(value).map(decoded_value))
-        .transpose()?
-        .unwrap_or_else(|| VectorHealthObservationV1::empty(target.lineage().clone(), sequence));
-    health
-        .apply_partition(
-            target.entity_type(),
-            target.vector_field(),
-            transition.stale_entity_count_threshold(),
-            prior_observation.as_ref(),
-            (observation.total_entities() != 0).then_some(&observation),
-            sequence,
+    fn finish(
+        self,
+        access: &RedbWriteAccess,
+        sequence: CommitSequence,
+    ) -> Result<(), StorageError> {
+        let Some(lineage) = self
+            .rows
+            .values()
+            .next()
+            .map(|row| row.folded.target().lineage().clone())
+        else {
+            return Ok(());
+        };
+        let health_key = encode_vector_health_observation_key(&lineage)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        let health_current_bytes =
+            access.read_command_value(JournalTable::VectorObservations, &health_key)?;
+        let mut health = health_current_bytes
+            .as_deref()
+            .map(|value| decode_vector_health_observation_v1(value).map(decoded_value))
+            .transpose()?
+            .unwrap_or_else(|| VectorHealthObservationV1::empty(lineage.clone(), sequence));
+        for (key, row) in self.rows {
+            let target = row.folded.target().clone();
+            if target.lineage() != &lineage {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
+            let present = row.folded.total_entities() != 0;
+            health
+                .apply_partition(
+                    target.entity_type(),
+                    target.vector_field(),
+                    row.stale_entity_count_threshold,
+                    row.prior.as_ref(),
+                    present.then_some(&row.folded),
+                    sequence,
+                )
+                .map_err(observation_integrity)?;
+            match (present, row.current_bytes) {
+                (true, current) => {
+                    let encoded = encode_vector_observation_v1(&row.folded)?;
+                    access.put_proven_command_value(
+                        JournalTable::VectorObservations,
+                        key,
+                        current,
+                        encoded,
+                    )?;
+                }
+                (false, Some(current)) => access.delete_proven_command_value(
+                    JournalTable::VectorObservations,
+                    key,
+                    current,
+                )?,
+                (false, None) => {}
+            }
+        }
+        let health_encoded = encode_vector_health_observation_v1(&health)?;
+        access.put_proven_command_value(
+            JournalTable::VectorObservations,
+            health_key,
+            health_current_bytes,
+            health_encoded,
         )
-        .map_err(|error| match error {
-            StorageValueError::LimitExceeded => storage_error(StorageErrorKind::LimitExceeded),
-            _ => storage_error(StorageErrorKind::InvariantViolation),
-        })?;
-    let health_encoded = encode_vector_health_observation_v1(&health)?;
-    access.put_proven_command_value(
-        JournalTable::VectorObservations,
-        health_key,
-        health_current_bytes,
-        health_encoded,
-    )?;
-    Ok(())
+    }
 }
 
 fn journal_codec_error(error: JournalCodecError) -> StorageError {

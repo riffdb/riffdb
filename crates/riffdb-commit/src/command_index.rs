@@ -42,7 +42,7 @@ use riffdb_storage_api::{
     PartitionIndexTarget, ReadSnapshot, SnapshotRequest, StorageError, StoredEntityRecordV1,
     StoredIndexEntryV2, TransactionCurrentState, UniqueIndexTarget, UniqueOccupancyKind,
     ValidatedCommandWriteSetShapeV1, VectorEvidenceReadRequestV1, VectorEvidenceReadTargetV1,
-    VectorEvidenceTransitionPlanV1, command_write_set_upper_bound_with_cascade_reserve_v1,
+    VectorEvidenceTransitionPlanV1,
 };
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, EntityVersion, FieldId, IndexEntryKey, PartitionKey,
@@ -1026,6 +1026,7 @@ fn cascade_withholding<S>(
     Ok(CascadeWithholdingV1::new(reserve, withheld))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_sequence_free_write_set(
     intent: &CommitIntent,
     affected_targets: AffectedIndexEpochTargets,
@@ -1034,6 +1035,7 @@ fn prepare_sequence_free_write_set(
     index_epochs: Vec<IndexEpochAdvanceV1>,
     vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
     withholding: CascadeWithholdingV1,
+    audits: riffdb_storage_api::CommandAuditChargeV1,
 ) -> SequenceFreeWriteSetPreparation {
     let shape = match ValidatedCommandWriteSetShapeV1::new_with_cascade_reserve(
         intent,
@@ -1055,12 +1057,13 @@ fn prepare_sequence_free_write_set(
         }
     };
     match classify_sequence_free_write_set_sizing(
-        command_write_set_upper_bound_with_cascade_reserve_v1(
+        riffdb_storage_api::command_write_set_upper_bound_with_audits_v1(
             shape.intent(),
             shape.index_entries(),
             shape.index_epochs(),
             shape.vector_evidence(),
             shape.cascade_withholding(),
+            audits,
         ),
     ) {
         SequenceFreeWriteSetSizing::Fits(bound) => SequenceFreeWriteSetPreparation::Ready(
@@ -1131,6 +1134,21 @@ where
             drop(checked);
             return CheckedReserveDecision::Integrity;
         };
+        // The command's service audits are charged at their size (ADR-0039
+        // Amendment 3 item 6); a command with none writes none.
+        let audits = match checked.attempt().audited_lifecycle() {
+            None => riffdb_storage_api::CommandAuditChargeV1::none(),
+            Some(lifecycle) => match crate::audit_executor::command_audit_charge(
+                lifecycle.started.as_ref(),
+                checked.attempt().commit_intent().provenance_id(),
+            ) {
+                Ok(audits) => audits,
+                Err(()) => {
+                    drop(checked);
+                    return CheckedReserveDecision::Integrity;
+                }
+            },
+        };
         let write_plan = match prepare_sequence_free_write_set(
             checked.attempt().commit_intent(),
             affected_targets.clone(),
@@ -1139,6 +1157,7 @@ where
             epoch_advances,
             vector_evidence.clone(),
             withholding,
+            audits,
         ) {
             SequenceFreeWriteSetPreparation::Ready(write_plan) => *write_plan,
             SequenceFreeWriteSetPreparation::CapacityUnavailable => {
@@ -2489,11 +2508,12 @@ fn cascade_write_reserve(
         let child = schema
             .entity(child.id())
             .ok_or_else(CommandIndexError::internal_defect)?;
-        let productions = schema
+        let vector_fields = schema
             .vector_production_specs()
             .iter()
             .filter(|spec| spec.entity() == child.id())
-            .count();
+            .map(|spec| spec.field())
+            .collect();
         reserve.push(CascadeDeleteReserveV1::new(
             limit,
             child.id(),
@@ -2508,8 +2528,8 @@ fn cascade_write_reserve(
                 .iter()
                 .map(|index| PartitionIndexTarget::new(partition.clone(), index.id()))
                 .collect(),
-            productions,
-            partition.as_bytes().len(),
+            vector_fields,
+            partition.clone(),
         ));
     }
     Ok(reserve)
@@ -3338,6 +3358,7 @@ contract DeleteRestrict version 1 {
             Vec::new(),
             Vec::new(),
             CascadeWithholdingV1::none(),
+            riffdb_storage_api::CommandAuditChargeV1::unknown_maximum(),
         )
     }
 
@@ -3663,8 +3684,8 @@ contract ProductionEmbeddingIndexedRows version 1 {
     input doc_id: uuid
     input category: string<32>
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key request_key
     mutate Document(org_id, doc_id) as doc else Missing {}
     require recategorized: doc.category != category else Unchanged {}

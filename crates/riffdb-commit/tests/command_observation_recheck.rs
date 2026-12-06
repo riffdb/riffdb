@@ -750,8 +750,8 @@ contract ObservationRecheck version 1 {
     input open: bool
     input body: string<10000>
     input embedding: vector<4>
-    input model: string<256>
-    input model_version: string<256>
+    input model: string<128>
+    input model_version: string<128>
     idempotency_key request_key
     read Album(org_id, album_id) as album else AlbumMissing {}
     create Photo(org_id, album_id, photo_id) as photo else PhotoExists {}
@@ -804,8 +804,8 @@ contract ObservationRecheck version 1 {
     input org_id: uuid
     input tag_id: uuid
     input embedding: vector<4>
-    input model: string<256>
-    input model_version: string<256>
+    input model: string<128>
+    input model_version: string<128>
     idempotency_key request_key
     create Tag(org_id, tag_id) as tag else TagExists {}
     set tag.title = "t"
@@ -881,8 +881,8 @@ contract ObservationRecheck version 1 {
     input org_id: uuid
     input label_id: uuid
     input embedding: vector<4>
-    input model: string<256>
-    input model_version: string<256>
+    input model: string<128>
+    input model_version: string<128>
     idempotency_key request_key
     create Label(org_id, label_id) as label else LabelExists {}
     set label.title = "t"
@@ -3829,4 +3829,85 @@ fn a_detached_group_sharing_an_observation_row_commits() {
         answer_of(&harness, "CreateLabel", &following),
         "LabelCreated"
     );
+}
+
+/// One entity type whose collection command creates up to 1,024 rows in one
+/// partition, each with one 4-dimension embedding (the `BLK-070` shape).
+const EMBEDDED_ITEMS_SOURCE: &str = r#"
+  entity EmbeddedItem {
+    key (org_id: uuid, item_id: u64)
+    field title: string<8>
+    vector_field embedding(4, cosine, (title), staleness_slo 60, model "embed-v1", current_version "2026-08-21", replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000)
+  }
+  aggregate EmbeddedItems {
+    root EmbeddedItem
+    partition_by org_id
+    conflict_key (org_id)
+  }
+  bulk command PutEmbeddedItems {
+    input request_key: string<128>
+    input org_id: uuid
+    input model: string<128>
+    input model_version: string<128>
+    input items: list<EmbeddedItem, 1..1024>
+    idempotency_key request_key
+    for item in items {
+      create EmbeddedItem(org_id, item.item_id) as stored else ItemExists {}
+      set stored.title = item.title
+      embed stored.embedding = item.embedding from (model, model_version)
+    }
+    return ItemsPut {}
+  }
+"#;
+
+/// ADR-0039 Amendment 3: one command creating 1,000 entities in one
+/// partition, each with a small embedding, maintains one observation row and
+/// the health row, each charged once, so it fits the 4 MiB command write cap
+/// and commits. RED against Amendment 2 as implemented in WP-1030, which
+/// charged every visible transition at its row's maximum.
+// req: TXN-041, BLK-070
+#[test]
+fn a_thousand_embedded_entities_commit_in_one_command() {
+    let harness = Harness::with_generated(
+        "thousand-embedded",
+        0x5c,
+        "PutEmbeddedItems",
+        EMBEDDED_ITEMS_SOURCE,
+    );
+    let entity = harness
+        .database
+        .checked_bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "EmbeddedItem")
+        .expect("EmbeddedItem")
+        .clone();
+    let [embedding, model, model_version] = embedding_fields();
+    let items = (0..1_000u64)
+        .map(|item| {
+            CanonicalValue::Record(input_record(
+                entity.record(),
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("item_id", CanonicalValue::U64(item)),
+                    ("title", CanonicalValue::string("t").expect("title")),
+                    embedding.clone(),
+                ],
+            ))
+        })
+        .collect();
+    let result = harness
+        .execute(harness.prepare(
+            "PutEmbeddedItems",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                model,
+                model_version,
+                ("items", CanonicalValue::list(items).expect("items")),
+            ],
+        ))
+        .expect("PutEmbeddedItems completes");
+    assert_eq!(answer_of(&harness, "PutEmbeddedItems", &result), "ItemsPut");
 }

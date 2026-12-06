@@ -272,6 +272,39 @@ pub(crate) fn prepare_command_terminal_audit(
     .map_err(AdministrationAuditExecutionError::InvalidInput)
 }
 
+/// A clock that answers one fixed instant, for sizing a record before it is
+/// stamped.
+struct FixedAdministrationClock(riffdb_types::Timestamp);
+
+impl AdministrationClock for FixedAdministrationClock {
+    fn now(&self) -> Result<riffdb_types::Timestamp, AdministrationClockError> {
+        Ok(self.0)
+    }
+}
+
+/// Charges a command's started and terminal service audits at their encoded
+/// size before its sequence is assigned (ADR-0039 Amendment 3 item 6). Both
+/// are built exactly as the commit path builds them, stamped at the widest
+/// timestamp, and the terminal is linked at the widest commit sequence.
+pub(crate) fn command_audit_charge(
+    started: &dyn AdministrationAuditInputView,
+    provenance_id: riffdb_types::ProvenanceId,
+) -> Result<riffdb_storage_api::CommandAuditChargeV1, ()> {
+    let clock = FixedAdministrationClock(riffdb_storage_api::MAXIMUM_WIDTH_AUDIT_TIMESTAMP_V1);
+    let fused_start = prepare_administration_audit(&clock, started).map_err(|_| ())?;
+    let terminal = prepare_command_terminal_audit(
+        &clock,
+        started,
+        riffdb_types::ServiceAuditLinkV1::Command {
+            commit_sequence: riffdb_types::CommitSequence::new(u64::MAX).ok_or(())?,
+            provenance_id,
+        },
+    )
+    .map_err(|_| ())?;
+    riffdb_storage_api::CommandAuditChargeV1::started_and_terminal(fused_start, terminal)
+        .map_err(|_| ())
+}
+
 pub(crate) fn prepare_command_failure_terminal_audit(
     clock: &dyn AdministrationClock,
     started: &dyn AdministrationAuditInputView,
