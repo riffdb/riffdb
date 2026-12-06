@@ -5237,6 +5237,21 @@ impl SharedRedb {
             self.restore_journal_runtime(runtime)?;
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
+        // ADR-0420 Amendment 7: as a Standard direct transaction, the drain
+        // first folds every row the checkpoints deferred, so no mutation in
+        // the suffix meets a row the map still holds. The folded map is
+        // installed with this root.
+        let standard_fold = match self.fold_for_standard_direct(&transaction) {
+            Ok(folded) => folded,
+            Err(error) => {
+                let _ = transaction.abort();
+                self.restore_journal_runtime(runtime)?;
+                if error.kind() == StorageErrorKind::CorruptData {
+                    self.fence_writes(None);
+                }
+                return Err(error);
+            }
+        };
         let footprint = match self.apply_published_journal_suffix_with_limits(
             &transaction,
             &runtime,
@@ -5278,7 +5293,20 @@ impl SharedRedb {
         }
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-staged");
-        self.commit_with_source_footprint(transaction, footprint)?;
+        if let Some(snapshot) = standard_fold.and_then(crate::deferred_rows::Stage::finish)
+            && let Err(error) = self.deferred_rows.stage(snapshot)
+        {
+            let _ = transaction.abort();
+            self.restore_journal_runtime(runtime)?;
+            return Err(error);
+        }
+        let committed = self.commit_with_source_footprint(transaction, footprint);
+        let unconsumed = self.deferred_rows.take_staged();
+        committed?;
+        if unconsumed?.is_some() {
+            self.fence_writes(None);
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
         carried.committed_now(&self.hold_advance_offers);
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-committed");

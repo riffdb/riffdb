@@ -977,8 +977,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // direct transaction that has written no COMMAND_LOCATORS row reads that
         // table through the root it began from, with its stage merged over it;
         // reads only, no table recipe changed.
+        // Renewed for the Standard barrier drain's fold (WP-1015): a drain of
+        // the published suffix folds the deferred map first and installs it
+        // with its root, as a Standard direct transaction does; no table
+        // recipe changed.
         "store.rs",
-        "91e1cc549bd3e8a99c01a634c2c215137ea129890aeb1b6073e8da4f5dedd70c",
+        "11851b46690ddbd3756bb04ffda1af86c3061df57935eefd172d6d2cb4219ee1",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
