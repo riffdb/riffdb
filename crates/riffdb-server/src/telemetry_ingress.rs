@@ -35,6 +35,18 @@ pub(crate) async fn grpc(mut request: Request, next: Next) -> Response {
         if let Some(peer) = info.peer_certificate {
             request.extensions_mut().insert(peer);
         }
+        // A request waiting out a committed cutover swap before it
+        // authenticates stops shortly before this connection's
+        // pre-authentication deadline (`ADR-0380` Amendment 4 item 2).
+        let auth = std::sync::Arc::clone(&info.auth);
+        request
+            .extensions_mut()
+            .insert(riffdb_api_grpc::PreAuthenticationAnswerDeadline::new(
+                move || {
+                    auth.pre_auth_answer_deadline()
+                        .map(tokio::time::Instant::into_std)
+                },
+            ));
         Some(info.auth)
     } else {
         None

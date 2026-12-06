@@ -196,6 +196,17 @@ impl ConnectionAuthState {
         })
     }
 
+    /// Creates an unauthenticated connection state with its stream's
+    /// pre-authentication deadline recorded (`ADR-0380` Amendment 4 item 2).
+    pub(crate) fn unauthenticated_until(
+        pre_auth_permit: PreAuthPermit,
+        deadline: tokio::time::Instant,
+    ) -> Arc<Self> {
+        let auth = Self::unauthenticated(pre_auth_permit);
+        auth.record_pre_auth_deadline(deadline);
+        auth
+    }
+
     /// Records when the connection's stream stops admitting I/O unless it
     /// has authenticated.
     pub(crate) fn record_pre_auth_deadline(&self, deadline: tokio::time::Instant) {

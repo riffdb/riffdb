@@ -269,6 +269,24 @@ pub trait GrpcLifecycleRoute: Send + Sync {
         let _ = class;
         None
     }
+
+    /// Whether a committed cutover swap has taken this route's generation
+    /// down, so a request has nothing to authenticate against until the
+    /// successor's routes are installed (`ADR-0380` Amendment 4 item 2).
+    fn awaiting_successor_routes(&self) -> bool {
+        false
+    }
+
+    /// Waits, holding no inbound permit and no waiter slot, until the
+    /// successor's routes are installed or `until` passes; returns whether
+    /// routes are installed (`ADR-0380` Amendment 4 item 2).
+    fn wait_for_successor_routes(
+        &self,
+        until: Instant,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let _ = until;
+        Box::pin(std::future::ready(true))
+    }
 }
 
 /// RAII guard tracking an in-flight request across a `CutoverHoldGate` (`MIG-022`).
@@ -297,6 +315,34 @@ impl Drop for CutoverInFlightGuard {
         if let Some(on_drop) = self.on_drop.take() {
             on_drop();
         }
+    }
+}
+
+/// The latest instant a request on a connection that has not authenticated
+/// may wait before it authenticates and is still answered: the connection's
+/// pre-authentication deadline less a margin. The listener puts it in each
+/// request's extensions; it is `None` once the connection authenticated
+/// (`ADR-0380` Amendment 4 item 2).
+#[derive(Clone)]
+pub struct PreAuthenticationAnswerDeadline(Arc<dyn Fn() -> Option<Instant> + Send + Sync>);
+
+impl PreAuthenticationAnswerDeadline {
+    /// Reads the connection's answer deadline from `deadline` when asked.
+    #[must_use]
+    pub fn new(deadline: impl Fn() -> Option<Instant> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(deadline))
+    }
+
+    /// The answer deadline, while the connection has not authenticated.
+    #[must_use]
+    pub fn get(&self) -> Option<Instant> {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for PreAuthenticationAnswerDeadline {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PreAuthenticationAnswerDeadline")
     }
 }
 
@@ -438,6 +484,12 @@ impl GrpcDatabaseRoutes {
     ) -> Option<Arc<dyn ControlPlaneRpcHandler>> {
         let alias = self.select(metadata).map(|(alias, _)| alias)?;
         self.control_endpoints.read().ok()?.get(&alias).cloned()
+    }
+
+    /// Current lifecycle route registered for `alias`, if any.
+    #[must_use]
+    pub fn route(&self, alias: &DatabaseAlias) -> Option<Arc<dyn GrpcLifecycleRoute>> {
+        self.routes.read().ok()?.get(alias).cloned()
     }
 
     /// Atomically replaces one existing alias after its old graph is closed.
@@ -1435,6 +1487,20 @@ impl GrpcApplication {
         self.routes.select(metadata).ok_or_else(unauthenticated)
     }
 
+    /// The principal the transport authenticated before it took the
+    /// request's permits, or, where it did not, the caller authenticated now
+    /// (`ADR-0380` Amendment 4 item 1).
+    fn authenticated_or_now(
+        authenticated: Option<&(AuthenticatedPrincipal, Duration)>,
+        lifecycle: &dyn GrpcLifecycleRoute,
+        metadata: &MetadataMap,
+    ) -> Result<Option<(AuthenticatedPrincipal, Duration)>, Status> {
+        match authenticated {
+            Some(authenticated) => Ok(Some(authenticated.clone())),
+            None => Self::authenticate_before_admission(lifecycle, metadata),
+        }
+    }
+
     /// ADR-0391 Amendment 1 decision 1: where the route can authenticate, the
     /// caller is authenticated before any readiness admission. Returns the
     /// principal and the time authentication took, or `None` where the route
@@ -1832,9 +1898,162 @@ where
     }
 
     fn call(&mut self, req: tonic::codegen::http::Request<B>) -> Self::Future {
-        let Ok(permit) = Arc::clone(&self.application.inbound_permits).try_acquire_owned() else {
-            let status =
-                if let Some((_, app_operation)) = application_query_method(req.uri().path()) {
+        let path = req.uri().path();
+        if !is_known_grpc_method(path) {
+            return Box::pin(self.inner.call(req));
+        }
+        let metadata = MetadataMap::from_headers(req.headers().clone());
+        if is_unauthenticated_liveness_health(path, &metadata) {
+            let inner_future = self.inner.call(req);
+            let pre_admitted = PreAdmittedState {
+                started_at: Some(Instant::now()),
+                ..PreAdmittedState::default()
+            };
+            return Box::pin(
+                PRE_ADMITTED_STATE.scope(std::sync::Mutex::new(pre_admitted), inner_future),
+            );
+        }
+        // A control-plane RPC is served by a process-held handler that checks
+        // the verified leaf first (`ADR-0393` decision 4) and takes its gate
+        // permit there after the member certificate check.
+        let lifecycle = if riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some() {
+            None
+        } else {
+            self.application.select_lifecycle(&metadata).ok()
+        };
+        if let Some(lifecycle) = lifecycle
+            .as_ref()
+            .filter(|lifecycle| lifecycle.awaiting_successor_routes())
+        {
+            // `ADR-0380` Amendment 4 item 2: the committed swap has no route
+            // to authenticate against. The request waits for the successor's
+            // routes holding no inbound permit and no waiter slot, then
+            // authenticates.
+            let lifecycle = Arc::clone(lifecycle);
+            let app = self.application.clone();
+            let clone = self.inner.clone();
+            let inner = std::mem::replace(&mut self.inner, clone);
+            return Box::pin(async move {
+                serve_after_successor_routes(app, inner, req, metadata, lifecycle).await
+            });
+        }
+        match self
+            .application
+            .admit_inbound(&req, &metadata, lifecycle.as_deref())
+        {
+            Err(status) => Box::pin(async move { Ok(status.into_http()) }),
+            Ok(InboundAdmission::Ready {
+                pre_admitted,
+                permit,
+                guard,
+            }) => {
+                let inner_future = self.inner.call(req);
+                Box::pin(PRE_ADMITTED_STATE.scope(
+                    std::sync::Mutex::new(*pre_admitted),
+                    async move {
+                        let _permit = permit;
+                        let _guard = guard;
+                        inner_future.await
+                    },
+                ))
+            }
+            Ok(InboundAdmission::Parked {
+                permit,
+                parked,
+                deadline,
+                authenticated,
+            }) => {
+                let app = self.application.clone();
+                let clone = self.inner.clone();
+                let inner = std::mem::replace(&mut self.inner, clone);
+                let arrival = Instant::now();
+                let park = Park {
+                    arrival,
+                    permit,
+                    parked,
+                    deadline,
+                    authenticated,
+                };
+                Box::pin(async move { serve_after_park(app, inner, req, park).await })
+            }
+        }
+    }
+}
+
+/// The routes that bypass the cutover gate at the transport (`ADR-0380`
+/// decision 3, Amendment 4 item 3): the role-transition RPCs drive the gate
+/// themselves while they await completion, attached followers drain fenced
+/// primaries over `StreamChangelog`, and credentialed `Health` takes no gate
+/// permit. They authenticate first like every other route.
+fn skips_cutover_gate(path: &str) -> bool {
+    matches!(
+        path,
+        "/riffdb.v1.ReplicationService/StreamChangelog"
+            | "/riffdb.v1.AdminService/PromoteFollower"
+            | "/riffdb.v1.AdminService/DemotePrimaryToFollower"
+            | "/riffdb.v1.AdminService/Health"
+    )
+}
+
+fn is_unauthenticated_liveness_health(path: &str, metadata: &MetadataMap) -> bool {
+    path == "/riffdb.v1.AdminService/Health"
+        && !has_normal_or_bootstrap_credentials(metadata)
+        && !metadata.contains_key(DATABASE_METADATA_KEY)
+}
+
+fn is_known_grpc_method(path: &str) -> bool {
+    normal_v1_method(path).is_some()
+        || application_query_method(path).is_some()
+        || ready_maintenance_method(path).is_some()
+        || ready_migration_method(path).is_some()
+        || ready_export_method(path).is_some()
+        || ready_reimport_method(path).is_some()
+        || skips_cutover_gate(path)
+        || matches!(
+            path,
+            "/riffdb.v1.AdminService/CreateCapability"
+                | "/riffdb.v1.AdminService/RestoreOfflineBackup"
+                | "/riffdb.v1.AdminService/RestoreArchivedBackup"
+        )
+        || riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some()
+}
+
+/// The cutover gate's future for a parked caller.
+type ParkedCutoverPermit =
+    Pin<Box<dyn Future<Output = Result<CutoverInFlightGuard, PublicError>> + Send + 'static>>;
+
+/// What an inbound request was admitted with (`ADR-0380` Amendment 4 item
+/// 1): it selected its database and authenticated first, then took an
+/// inbound permit, then a gate permit.
+enum InboundAdmission {
+    /// Admitted now. `permit` is `None` for handler-authenticated routes
+    /// (`RestoreOfflineBackup`, `RestoreArchivedBackup`, bootstrap
+    /// `CreateCapability`), which acquire their inbound permit after decoding
+    /// and authenticating in their handler.
+    Ready {
+        pre_admitted: Box<PreAdmittedState>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        guard: Option<CutoverInFlightGuard>,
+    },
+    /// Authenticated as `authenticated`, and parked behind a cutover until
+    /// `deadline`; admitted after the release.
+    Parked {
+        permit: tokio::sync::OwnedSemaphorePermit,
+        parked: ParkedCutoverPermit,
+        deadline: Instant,
+        authenticated: Option<(AuthenticatedPrincipal, Duration)>,
+    },
+}
+
+impl GrpcApplication {
+    fn try_acquire_inbound_permit(
+        &self,
+        path: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
+        Arc::clone(&self.inbound_permits)
+            .try_acquire_owned()
+            .map_err(|_| {
+                if let Some((_, app_operation)) = application_query_method(path) {
                     status_from_application_error(&ApplicationError::new(
                         ApplicationErrorCode::Overloaded,
                         app_operation,
@@ -1843,117 +2062,418 @@ where
                     ))
                 } else {
                     status_from_public_error(&PublicError::overloaded())
-                };
-            return Box::pin(async move { Ok(status.into_http()) });
-        };
+                }
+            })
+    }
 
-        // Only administrative role-transition RPCs (`PromoteFollower`, `DemotePrimaryToFollower`)
-        // and replication `StreamChangelog` bypass `CutoverHoldGate` at HTTP ingress: the
-        // role-transition RPCs drive `CutoverHoldGate` themselves while awaiting completion, and
-        // attached followers drain fenced primaries over `StreamChangelog`. Application/client
-        // streaming RPCs (`ApplicationSessionService/Open`, `WatchNamedQuery`, `SubscribeCommits`,
-        // `StreamEventConsumer`) MUST acquire a setup permit before `pre_admit_http_request` so
-        // arrivals during `clear_active_for_swap()` park in FIFO order instead of failing with
-        // `StorageUnavailable` (`MIG-022`); Tonic's `inner.call(req)` resolves as soon as
-        // `Response::new(stream)` returns, releasing the setup permit before ongoing stream pulls.
-        let skips_cutover_gate = matches!(
-            req.uri().path(),
-            "/riffdb.v1.ReplicationService/StreamChangelog"
-                | "/riffdb.v1.AdminService/PromoteFollower"
-                | "/riffdb.v1.AdminService/DemotePrimaryToFollower"
-        );
-        let immediate_cutover_guard = if skips_cutover_gate {
-            None
-        } else {
-            let metadata = MetadataMap::from_headers(req.headers().clone());
-            let attempt = self
-                .application
-                .select_lifecycle(&metadata)
-                .ok()
-                .and_then(|lifecycle| {
-                    lifecycle
-                        .try_acquire_cutover_permit(cutover_hold_class_for_path(req.uri().path()))
-                });
-            match attempt {
+    /// Authenticates, then takes the inbound permit, then the cutover gate
+    /// permit, then admits (`ADR-0380` Amendment 4 item 1). A caller that
+    /// fails authentication is answered at once and holds neither permit.
+    /// Readiness admission follows the gate, so a request parked behind a
+    /// cutover is admitted on the routes installed by its release. Only a
+    /// request the transport authenticated takes a gate permit here: a
+    /// restore and the control-plane RPCs take their permit in their handler
+    /// after authenticating (or checking the member certificate), and
+    /// bootstrap `CreateCapability` and credentialed `Health` take none.
+    fn admit_inbound<B>(
+        &self,
+        req: &tonic::codegen::http::Request<B>,
+        metadata: &MetadataMap,
+        lifecycle: Option<&dyn GrpcLifecycleRoute>,
+    ) -> Result<InboundAdmission, Status> {
+        let path = req.uri().path();
+        if let Some(method) = riffdb_proto::control::ControlRpcMethodV1::from_path(path) {
+            self.check_control_inbound_head(method, req, metadata)?;
+            let permit = self.try_acquire_inbound_permit(path)?;
+            let pre_admitted =
+                self.pre_admit_http_request(path, req.headers(), req.extensions(), None)?;
+            return Ok(InboundAdmission::Ready {
+                pre_admitted: Box::new(pre_admitted),
+                permit: Some(permit),
+                guard: None,
+            });
+        }
+        let authenticated = match self.authenticate_inbound(path, metadata) {
+            Ok(authenticated) => authenticated,
+            Err(status) => {
+                return Err(
+                    if let Some((_, app_operation)) = application_query_method(path) {
+                        let boundary = ApplicationErrorContextBuilder::without_trace(app_operation);
+                        status_from_application_boundary(status, &boundary)
+                    } else {
+                        status
+                    },
+                );
+            }
+        };
+        let handler_authenticates = matches!(
+            path,
+            "/riffdb.v1.AdminService/RestoreOfflineBackup"
+                | "/riffdb.v1.AdminService/RestoreArchivedBackup"
+        ) || (path == "/riffdb.v1.AdminService/CreateCapability"
+            && !metadata.contains_key(AUTHORIZATION_METADATA_KEY));
+        if handler_authenticates
+            || (path == "/riffdb.v1.AdminService/Health" && authenticated.is_none())
+        {
+            let pre_admitted = self.pre_admit_http_request(
+                path,
+                req.headers(),
+                req.extensions(),
+                authenticated.as_ref(),
+            )?;
+            return Ok(InboundAdmission::Ready {
+                pre_admitted: Box::new(pre_admitted),
+                permit: None,
+                guard: None,
+            });
+        }
+        if authenticated.is_none() {
+            // Route has no serving security context yet (e.g. pre-bootstrap or
+            // a mock route without `serving_security_context`): admit/authenticate
+            // before taking an inbound permit so an unauthenticated caller never
+            // acquires one.
+            let pre_admitted =
+                self.pre_admit_http_request(path, req.headers(), req.extensions(), None)?;
+            let permit = self.try_acquire_inbound_permit(path)?;
+            let guard = match lifecycle
+                .filter(|_| !skips_cutover_gate(path))
+                .and_then(|l| l.try_acquire_cutover_permit(cutover_hold_class_for_path(path)))
+            {
                 None => None,
                 Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
-                Some(CutoverPermitAttempt::Rejected(err)) => {
-                    drop(permit);
-                    let status = cutover_rejection_status(req.uri().path(), &err);
-                    return Box::pin(async move { Ok(status.into_http()) });
+                Some(CutoverPermitAttempt::Rejected(error)) => {
+                    return Err(cutover_rejection_status(path, &error));
                 }
-                Some(CutoverPermitAttempt::Parked(parked_fut)) => {
-                    let app = self.application.clone();
-                    let clone = self.inner.clone();
-                    let mut inner = std::mem::replace(&mut self.inner, clone);
-                    let arrival = Instant::now();
-                    let deadline = app.limits.parked_cutover_deadline(&metadata);
-                    return Box::pin(async move {
-                        let _permit = permit;
-                        let guard = match park_within_deadline(parked_fut, deadline).await {
-                            Ok(guard) => guard,
-                            Err(end) => {
-                                let status = end
-                                    .status(|err| cutover_rejection_status(req.uri().path(), err));
-                                return Ok(status.into_http());
-                            }
-                        };
-                        // The deadline after the park is the arrival's, not
-                        // a fresh one from `grpc-timeout`.
-                        let mut req = req;
-                        if !restate_grpc_timeout_after_park(
-                            req.headers_mut(),
-                            arrival,
-                            Instant::now(),
-                        ) {
-                            drop(guard);
-                            return Ok(ParkedCutoverEnd::DeadlineExceeded
-                                .status(|err| cutover_rejection_status(req.uri().path(), err))
-                                .into_http());
-                        }
-                        let pre_admitted = match app.pre_admit_http_request(
-                            req.uri().path(),
-                            req.headers(),
-                            req.extensions(),
-                        ) {
-                            Ok(state) => state,
-                            Err(status) => return Ok(status.into_http()),
-                        };
-                        let _ = std::future::poll_fn(|cx| inner.poll_ready(cx)).await;
-                        let inner_future = inner.call(req);
-                        PRE_ADMITTED_STATE
-                            .scope(std::sync::Mutex::new(pre_admitted), async move {
-                                let _guard = guard;
-                                inner_future.await
-                            })
-                            .await
+                Some(CutoverPermitAttempt::Parked(parked)) => {
+                    return Ok(InboundAdmission::Parked {
+                        permit,
+                        parked,
+                        deadline: self.limits.parked_cutover_deadline(metadata),
+                        authenticated: None,
                     });
                 }
+            };
+            return Ok(InboundAdmission::Ready {
+                pre_admitted: Box::new(pre_admitted),
+                permit: Some(permit),
+                guard,
+            });
+        }
+        let permit = self.try_acquire_inbound_permit(path)?;
+        let attempt = lifecycle
+            .filter(|_| !skips_cutover_gate(path))
+            .and_then(|lifecycle| {
+                lifecycle.try_acquire_cutover_permit(cutover_hold_class_for_path(path))
+            });
+        let guard = match attempt {
+            None => None,
+            Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
+            Some(CutoverPermitAttempt::Rejected(error)) => {
+                return Err(cutover_rejection_status(path, &error));
+            }
+            Some(CutoverPermitAttempt::Parked(parked)) => {
+                return Ok(InboundAdmission::Parked {
+                    permit,
+                    parked,
+                    deadline: self.limits.parked_cutover_deadline(metadata),
+                    authenticated,
+                });
             }
         };
-
-        let pre_admitted = match self.application.pre_admit_http_request(
-            req.uri().path(),
+        let pre_admitted = self.pre_admit_http_request(
+            path,
             req.headers(),
             req.extensions(),
-        ) {
-            Ok(state) => state,
-            Err(status) => {
-                drop(immediate_cutover_guard);
-                drop(permit);
-                return Box::pin(async move { Ok(status.into_http()) });
-            }
-        };
-
-        let inner_future = self.inner.call(req);
-        Box::pin(
-            PRE_ADMITTED_STATE.scope(std::sync::Mutex::new(pre_admitted), async move {
-                let _permit = permit;
-                let _guard = immediate_cutover_guard;
-                inner_future.await
-            }),
-        )
+            authenticated.as_ref(),
+        )?;
+        Ok(InboundAdmission::Ready {
+            pre_admitted: Box::new(pre_admitted),
+            permit: Some(permit),
+            guard,
+        })
     }
+
+    /// Authenticates a request whose route the transport authenticates,
+    /// before it takes any permit (`ADR-0380` Amendment 4 item 1). `Ok(None)`
+    /// when the transport does not authenticate this route, or the database
+    /// cannot authenticate yet and admission answers instead; `Err(Status)`
+    /// when the caller is refused.
+    fn authenticate_inbound(
+        &self,
+        path: &str,
+        metadata: &MetadataMap,
+    ) -> Result<Option<(AuthenticatedPrincipal, Duration)>, Status> {
+        let authenticates = normal_v1_method(path).is_some()
+            || application_query_method(path).is_some()
+            || ready_maintenance_method(path).is_some()
+            || ready_migration_method(path).is_some()
+            || ready_export_method(path).is_some()
+            || ready_reimport_method(path).is_some()
+            || skips_cutover_gate(path)
+            || (path == "/riffdb.v1.AdminService/CreateCapability"
+                && metadata.contains_key(AUTHORIZATION_METADATA_KEY));
+        if !authenticates {
+            return Ok(None);
+        }
+        if path == "/riffdb.v1.ReplicationService/StreamChangelog" && !self.replication_confidential
+        {
+            return Err(Status::permission_denied(
+                "replication requires a confidential connection",
+            ));
+        }
+        if path == "/riffdb.v1.AdminService/Health" {
+            let _ = retain_normal_request_credential(metadata)?;
+        }
+        let lifecycle = self.select_lifecycle(metadata)?;
+        Self::authenticate_before_admission(lifecycle.as_ref(), metadata)
+    }
+
+    /// Checks a control-plane request head (`ADR-0393` decision 4 (a)-(c))
+    /// before taking an inbound permit (`ADR-0380` Amendment 4 item 1).
+    fn check_control_inbound_head<B>(
+        &self,
+        method: riffdb_proto::control::ControlRpcMethodV1,
+        req: &tonic::codegen::http::Request<B>,
+        metadata: &MetadataMap,
+    ) -> Result<(), Status> {
+        let refuse_unauthenticated = || {
+            riffdb_observability::record_control_rpc_refusal(
+                riffdb_observability::ControlRpcRefusalKind::Unauthenticated,
+                control_rpc_method_label(method),
+            );
+            unauthenticated()
+        };
+        if !self.replication_confidential {
+            return Err(Status::permission_denied(
+                "replication requires a confidential connection",
+            ));
+        }
+        let peer = req
+            .extensions()
+            .get::<VerifiedPeerCertificate>()
+            .ok_or_else(refuse_unauthenticated)?;
+        let deadline = self.limits.deadline(metadata)?;
+        if deadline <= Instant::now() {
+            return Err(Status::deadline_exceeded(
+                crate::error::DEADLINE_EXCEEDED_MESSAGE,
+            ));
+        }
+        let handler = self.select_control_endpoint(metadata)?;
+        if !handler.peer_valid_now(peer) {
+            return Err(refuse_unauthenticated());
+        }
+        Ok(())
+    }
+
+    /// Takes the inbound permit and cutover gate permit of a route that
+    /// authenticates in its handler, once it has authenticated (`ADR-0380`
+    /// Amendment 4 item 1). The restores decode, admit by their exact
+    /// operation and input, then authenticate (`ADR-0394`), so only an
+    /// authenticated caller acquires either permit or parks. A caller that
+    /// parked is admitted again on the routes installed by its release, as the
+    /// principal it authenticated as.
+    async fn admitted_after_cutover_permit<T>(
+        &self,
+        lifecycle: &dyn GrpcLifecycleRoute,
+        metadata: &MetadataMap,
+        admitted: T,
+        admit_again: impl FnOnce(&dyn GrpcLifecycleRoute) -> Option<T>,
+    ) -> Result<
+        (
+            (
+                tokio::sync::OwnedSemaphorePermit,
+                Option<CutoverInFlightGuard>,
+            ),
+            T,
+        ),
+        Status,
+    > {
+        let permit = self.try_acquire_inbound_permit("")?;
+        match lifecycle.try_acquire_cutover_permit(CutoverHoldClassV1::Write) {
+            None => Ok(((permit, None), admitted)),
+            Some(CutoverPermitAttempt::Immediate(guard)) => Ok(((permit, Some(guard)), admitted)),
+            Some(CutoverPermitAttempt::Rejected(error)) => Err(status_from_public_error(&error)),
+            Some(CutoverPermitAttempt::Parked(parked)) => {
+                let guard =
+                    park_within_deadline(parked, self.limits.parked_cutover_deadline(metadata))
+                        .await
+                        .map_err(|end| end.status(status_from_public_error))?;
+                let admitted = admit_again(lifecycle)
+                    .ok_or_else(|| maintenance_not_admitted(lifecycle, metadata))?;
+                Ok(((permit, Some(guard)), admitted))
+            }
+        }
+    }
+}
+
+/// Serves a request that arrived while the committed swap had no route to
+/// authenticate against (`ADR-0380` Amendment 4 item 2). It waits for the
+/// successor's routes holding no inbound permit and no waiter slot, until
+/// they are installed, its own deadline, or shortly before its connection's
+/// pre-authentication deadline, whichever comes first; then it is admitted
+/// as any other request. A wait that ends before the install is answered
+/// retryable `StorageUnavailable`, or the deadline outcome once the
+/// request's own deadline has passed.
+async fn serve_after_successor_routes<S, B>(
+    app: GrpcApplication,
+    inner: S,
+    mut req: tonic::codegen::http::Request<B>,
+    metadata: MetadataMap,
+    lifecycle: Arc<dyn GrpcLifecycleRoute>,
+) -> Result<tonic::codegen::http::Response<tonic::body::Body>, std::convert::Infallible>
+where
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        > + Send
+        + 'static,
+    S::Future: Send + 'static,
+    B: Send + 'static,
+{
+    let arrival = Instant::now();
+    let caller_deadline = grpc_timeout(&metadata).ok().flatten().map(|timeout| {
+        let lead = timeout.saturating_sub(PARKED_CUTOVER_DEADLINE_LEAD);
+        arrival.checked_add(lead).unwrap_or(arrival)
+    });
+    let request_deadline = app.limits.parked_cutover_deadline(&metadata);
+    let until = req
+        .extensions()
+        .get::<PreAuthenticationAnswerDeadline>()
+        .and_then(PreAuthenticationAnswerDeadline::get)
+        .map_or(request_deadline, |connection| {
+            connection.min(request_deadline)
+        });
+    if !lifecycle.wait_for_successor_routes(until).await {
+        let now = Instant::now();
+        let status = if caller_deadline.is_some_and(|deadline| now >= deadline) {
+            ParkedCutoverEnd::DeadlineExceeded.status(|_| service_not_ready())
+        } else {
+            cutover_rejection_status(req.uri().path(), &PublicError::storage_unavailable())
+        };
+        return Ok(status.into_http());
+    }
+    // The deadline after the wait is the arrival's, not a fresh one from
+    // `grpc-timeout`; capture `post_swap` so a subsequent gate park subtracts
+    // only the gate wait from the restated header.
+    let post_swap = Instant::now();
+    if !restate_grpc_timeout_after_park(req.headers_mut(), arrival, post_swap) {
+        return Ok(ParkedCutoverEnd::DeadlineExceeded
+            .status(|_| service_not_ready())
+            .into_http());
+    }
+    let metadata = MetadataMap::from_headers(req.headers().clone());
+    match app.admit_inbound(&req, &metadata, Some(lifecycle.as_ref())) {
+        Err(status) => Ok(status.into_http()),
+        Ok(InboundAdmission::Ready {
+            pre_admitted,
+            permit,
+            guard,
+        }) => serve_admitted(inner, req, *pre_admitted, permit, guard).await,
+        Ok(InboundAdmission::Parked {
+            permit,
+            parked,
+            deadline,
+            authenticated,
+        }) => {
+            let park = Park {
+                arrival: post_swap,
+                permit,
+                parked,
+                deadline: deadline.min(request_deadline),
+                authenticated,
+            };
+            serve_after_park(app, inner, req, park).await
+        }
+    }
+}
+
+/// An authenticated request parked behind a cutover.
+struct Park {
+    arrival: Instant,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    parked: ParkedCutoverPermit,
+    deadline: Instant,
+    authenticated: Option<(AuthenticatedPrincipal, Duration)>,
+}
+
+/// Serves an authenticated request parked behind a cutover once the gate
+/// admits it, or answers it when its own deadline passes first (`ADR-0380`
+/// Amendment 3 item 3). It is admitted on the routes installed by its
+/// release, as the principal it authenticated as before it parked
+/// (Amendment 4 item 1); the service reloads current capability state when
+/// it executes.
+async fn serve_after_park<S, B>(
+    app: GrpcApplication,
+    inner: S,
+    mut req: tonic::codegen::http::Request<B>,
+    park: Park,
+) -> Result<tonic::codegen::http::Response<tonic::body::Body>, std::convert::Infallible>
+where
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        > + Send
+        + 'static,
+    S::Future: Send + 'static,
+    B: Send + 'static,
+{
+    let guard = match park_within_deadline(park.parked, park.deadline).await {
+        Ok(guard) => guard,
+        Err(end) => {
+            let status = end.status(|err| cutover_rejection_status(req.uri().path(), err));
+            return Ok(status.into_http());
+        }
+    };
+    // The deadline after the park is the arrival's, not a fresh one from
+    // `grpc-timeout`.
+    if !restate_grpc_timeout_after_park(req.headers_mut(), park.arrival, Instant::now()) {
+        drop(guard);
+        return Ok(ParkedCutoverEnd::DeadlineExceeded
+            .status(|err| cutover_rejection_status(req.uri().path(), err))
+            .into_http());
+    }
+    let pre_admitted = match app.pre_admit_http_request(
+        req.uri().path(),
+        req.headers(),
+        req.extensions(),
+        park.authenticated.as_ref(),
+    ) {
+        Ok(state) => state,
+        Err(status) => return Ok(status.into_http()),
+    };
+    serve_admitted(inner, req, pre_admitted, Some(park.permit), Some(guard)).await
+}
+
+/// Calls the wrapped service with the request's admission in scope, holding
+/// its inbound and gate permits until the handler's future completes.
+async fn serve_admitted<S, B>(
+    mut inner: S,
+    req: tonic::codegen::http::Request<B>,
+    pre_admitted: PreAdmittedState,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    guard: Option<CutoverInFlightGuard>,
+) -> Result<tonic::codegen::http::Response<tonic::body::Body>, std::convert::Infallible>
+where
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        > + Send
+        + 'static,
+    S::Future: Send + 'static,
+    B: Send + 'static,
+{
+    let _ = std::future::poll_fn(|cx| inner.poll_ready(cx)).await;
+    let inner_future = inner.call(req);
+    PRE_ADMITTED_STATE
+        .scope(std::sync::Mutex::new(pre_admitted), async move {
+            let _permit = permit;
+            let _guard = guard;
+            inner_future.await
+        })
+        .await
 }
 
 fn cutover_rejection_status(path: &str, err: &PublicError) -> Status {
@@ -2285,11 +2805,16 @@ impl GrpcApplication {
         Ok((principal, deadline))
     }
 
+    /// Selects, authenticates and admits a request before its body is read.
+    /// `authenticated` is the principal the transport authenticated before it
+    /// took the request's permits (`ADR-0380` Amendment 4 item 1); it is
+    /// admitted as that principal rather than authenticated again.
     fn pre_admit_http_request(
         &self,
         path: &str,
         headers: &tonic::codegen::http::HeaderMap,
         extensions: &tonic::codegen::http::Extensions,
+        authenticated: Option<&(AuthenticatedPrincipal, Duration)>,
     ) -> Result<PreAdmittedState, Status> {
         let started_at = Instant::now();
         let metadata = MetadataMap::from_headers(headers.clone());
@@ -2297,7 +2822,7 @@ impl GrpcApplication {
         if let Some((operation, needs_incarnation, needs_generation)) = normal_v1_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
             let admission_started = Instant::now();
-            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+            let early = Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
             if needs_generation {
                 lifecycle
                     .server_generation()
@@ -2332,7 +2857,8 @@ impl GrpcApplication {
             let attempt = (|| -> Result<PreAdmittedInvocation, Status> {
                 let lifecycle = self.select_lifecycle(&metadata)?;
                 let admission_started = Instant::now();
-                let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+                let early =
+                    Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
                 let (service, security) =
                     self.normal_admission(lifecycle.as_ref(), &metadata, operation)?;
                 let (principal, authn_elapsed) =
@@ -2369,7 +2895,7 @@ impl GrpcApplication {
 
         if let Some(maintenance_op) = ready_maintenance_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
-            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+            let early = Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_offline_maintenance(maintenance_op)
                 .ok_or_else(|| maintenance_not_admitted(lifecycle.as_ref(), &metadata))?;
@@ -2387,7 +2913,7 @@ impl GrpcApplication {
 
         if let Some(migration_op) = ready_migration_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
-            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+            let early = Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_contract_migration(migration_op)
                 .ok_or_else(service_not_ready)?;
@@ -2405,7 +2931,7 @@ impl GrpcApplication {
 
         if let Some(export_op) = ready_export_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
-            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+            let early = Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_application_export(export_op)
                 .ok_or_else(service_not_ready)?;
@@ -2423,7 +2949,7 @@ impl GrpcApplication {
 
         if let Some(reimport_op) = ready_reimport_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
-            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+            let early = Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_application_reimport(reimport_op)
                 .ok_or_else(service_not_ready)?;
@@ -2447,7 +2973,8 @@ impl GrpcApplication {
                 // route can authenticate, then readiness admission, then the
                 // body. Admission is a pure check here; the handler admits
                 // again so a cutover in between is observed.
-                let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+                let early =
+                    Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
                 let admitted = if path == "/riffdb.v1.AdminService/PromoteFollower" {
                     lifecycle.admit_follower_promotion().is_some()
                 } else {
@@ -2471,9 +2998,20 @@ impl GrpcApplication {
             // authenticate here leaves the parse to its handler, which
             // authenticates first. Health keeps its unauthenticated liveness
             // mode, so its handler alone decides.
+            "/riffdb.v1.AdminService/Health" => {
+                if let Some((principal, authn_elapsed)) = authenticated.cloned() {
+                    let deadline = self.limits.deadline(&metadata)?;
+                    return Ok(PreAdmittedState {
+                        started_at: Some(started_at),
+                        security: Some((principal, deadline, authn_elapsed)),
+                        ..PreAdmittedState::default()
+                    });
+                }
+            }
             "/riffdb.v1.AdminService/RestoreOfflineBackup"
             | "/riffdb.v1.AdminService/RestoreArchivedBackup" => {
                 let _ = retain_normal_request_credential(&metadata)?;
+                let _ = self.select_lifecycle(&metadata)?;
                 // The restore paths admit, and choose their authenticator, from
                 // the exact operation id and input hash in the body: a restore
                 // retry authenticates only for its exact interrupted input and
@@ -2491,7 +3029,8 @@ impl GrpcApplication {
                     // Authentication where the route can authenticate, then
                     // readiness admission, as on every normal riffdb.v1
                     // operation (ADR-0391 Amendment 1).
-                    let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+                    let early =
+                        Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
                     let (_, security) = self.normal_admission(
                         lifecycle.as_ref(),
                         &metadata,
@@ -2522,7 +3061,8 @@ impl GrpcApplication {
                 // Admit, then authenticate, before the strict decoder reads the
                 // body. Admission is a pure check; the handler admits again.
                 let lifecycle = self.select_lifecycle(&metadata)?;
-                let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+                let early =
+                    Self::authenticated_or_now(authenticated, lifecycle.as_ref(), &metadata)?;
                 // A member that is not the designee is admitted only to
                 // answer `NOT_DESIGNEE` once the stream binds (ADR-0414
                 // Amendment 3).
@@ -2719,6 +3259,17 @@ fn application_session_overloaded(
     application_session_public_error(correlation_id, operation, PublicError::overloaded())
 }
 
+fn application_session_not_ready(
+    correlation_id: u64,
+    operation: SessionOperationKind,
+) -> v1::ApplicationSessionResponse {
+    application_session_public_error(
+        correlation_id,
+        operation,
+        PublicError::storage_unavailable(),
+    )
+}
+
 fn application_session_request_matches(
     request: &v1::application_session_request::Request,
     contract: &app_v1::ContractSelector,
@@ -2787,30 +3338,92 @@ fn application_session_operation(
 ) -> (ApplicationSessionOperation, AbortHandle) {
     let (abort, registration) = AbortHandle::new_pair();
     let operation = async move {
+        let started_at = Instant::now();
+        let mut op_metadata = metadata.copy_for_operation();
+        // The operation's deadline from its arrival, for the swap wait, park and after.
+        let mut arrival = Instant::now();
+        let caller_deadline = grpc_timeout(&op_metadata).ok().flatten().map(|timeout| {
+            let lead = timeout.saturating_sub(PARKED_CUTOVER_DEADLINE_LEAD);
+            arrival.checked_add(lead).unwrap_or(arrival)
+        });
+        let op_deadline = application.limits.parked_cutover_deadline(&op_metadata);
+        let session_status = |status: Status| match kind {
+            SessionOperationKind::Command => status,
+            SessionOperationKind::Query => status_from_application_boundary(
+                status,
+                &ApplicationErrorContextBuilder::without_trace(ApplicationOperation::ExecuteQuery),
+            ),
+        };
+        let session_deadline_exceeded = || {
+            let status = match kind {
+                SessionOperationKind::Command => {
+                    status_from_service_failure(&ServiceFailure::DeadlineExceeded)
+                }
+                SessionOperationKind::Query => status_from_application_failure(
+                    &ServiceFailure::DeadlineExceeded,
+                    &ApplicationErrorContextBuilder::without_trace(
+                        ApplicationOperation::ExecuteQuery,
+                    ),
+                ),
+            };
+            application_session_failure(correlation_id, kind, status)
+        };
+        let service_op = match kind {
+            SessionOperationKind::Command => ServiceOperationV1::ExecuteCommand,
+            SessionOperationKind::Query => ServiceOperationV1::ExecuteQuery,
+        };
+        let lifecycle = match application.select_lifecycle(&op_metadata) {
+            Ok(lifecycle) => lifecycle,
+            Err(status) => {
+                return application_session_failure(correlation_id, kind, session_status(status));
+            }
+        };
+        // ADR-0380 Amendment 4 item 2: wait out a committed swap holding no
+        // inbound permit and no gate waiter slot.
+        if lifecycle.awaiting_successor_routes() {
+            if !lifecycle.wait_for_successor_routes(op_deadline).await {
+                let now = Instant::now();
+                return if caller_deadline.is_some_and(|deadline| now >= deadline) {
+                    session_deadline_exceeded()
+                } else {
+                    application_session_not_ready(correlation_id, kind)
+                };
+            }
+            let post_swap = Instant::now();
+            let mut headers = op_metadata.clone().into_headers();
+            if !restate_grpc_timeout_after_park(&mut headers, arrival, post_swap) {
+                return session_deadline_exceeded();
+            }
+            op_metadata = MetadataMap::from_headers(headers);
+            arrival = post_swap;
+        }
+        // ADR-0380 Amendment 4 item 1: authenticate before taking an inbound
+        // permit or a cutover gate permit.
+        let early = match GrpcApplication::authenticate_before_admission(
+            lifecycle.as_ref(),
+            &op_metadata,
+        ) {
+            Ok(early) => early,
+            Err(status) => {
+                return application_session_failure(correlation_id, kind, session_status(status));
+            }
+        };
         let Ok(_permit) = application.inbound_permits.try_acquire() else {
             return application_session_overloaded(correlation_id, kind);
         };
-        let mut op_metadata = metadata.copy_for_operation();
-        // The operation's deadline from its arrival, for the park and after.
-        let arrival = Instant::now();
-        let op_deadline = application.limits.parked_cutover_deadline(&op_metadata);
         let mut parked = false;
-        let hold_class = match kind {
-            SessionOperationKind::Command => ServiceOperationV1::ExecuteCommand,
-            SessionOperationKind::Query => ServiceOperationV1::ExecuteQuery,
-        }
-        .cutover_hold_class();
-        let cutover_guard = match application
-            .select_lifecycle(&op_metadata)
-            .ok()
-            .and_then(|lifecycle| lifecycle.try_acquire_cutover_permit(hold_class))
-        {
+        let hold_class = service_op.cutover_hold_class();
+        let cutover_guard = match lifecycle.try_acquire_cutover_permit(hold_class) {
             None => Ok(None),
             Some(CutoverPermitAttempt::Immediate(guard)) => Ok(Some(guard)),
             Some(CutoverPermitAttempt::Rejected(err)) => Err(ParkedCutoverEnd::Refused(err)),
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 parked = true;
-                park_within_deadline(parked_fut, op_deadline)
+                let park_deadline = application
+                    .limits
+                    .parked_cutover_deadline(&op_metadata)
+                    .min(op_deadline);
+                park_within_deadline(parked_fut, park_deadline)
                     .await
                     .map(Some)
             }
@@ -2833,51 +3446,78 @@ fn application_session_operation(
                 return application_session_public_error(correlation_id, kind, err);
             }
             Err(ParkedCutoverEnd::DeadlineExceeded) => {
-                let status = match kind {
-                    SessionOperationKind::Command => {
-                        status_from_service_failure(&ServiceFailure::DeadlineExceeded)
+                return session_deadline_exceeded();
+            }
+        };
+        let pre_admitted = (|| -> Result<PreAdmittedState, Status> {
+            let admission_started = Instant::now();
+            if kind == SessionOperationKind::Command {
+                lifecycle
+                    .history_incarnation()
+                    .ok_or_else(service_not_ready)?;
+            }
+            let (service, security) =
+                application.normal_admission(lifecycle.as_ref(), &op_metadata, service_op)?;
+            let (principal, authn_elapsed) =
+                authenticated_after_admission(early, &op_metadata, &security)?;
+            let deadline = application.limits.deadline(&op_metadata)?;
+            let admission_elapsed = admission_started.elapsed().saturating_sub(authn_elapsed);
+            Ok(PreAdmittedState {
+                started_at: Some(started_at),
+                invocation: Some(PreAdmittedInvocation {
+                    operation: service_op,
+                    service,
+                    principal,
+                    deadline,
+                    authn_elapsed,
+                    admission_elapsed,
+                }),
+                ..PreAdmittedState::default()
+            })
+        })();
+        let pre_admitted = match pre_admitted {
+            Ok(state) => state,
+            Err(status) => {
+                return application_session_failure(correlation_id, kind, session_status(status));
+            }
+        };
+        let result = PRE_ADMITTED_STATE
+            .scope(std::sync::Mutex::new(pre_admitted), async {
+                match request {
+                    v1::application_session_request::Request::Command(command) => {
+                        let mut request = Request::new(command);
+                        *request.metadata_mut() = op_metadata;
+                        CommandService::execute(&application, request)
+                            .await
+                            .map(|response| v1::ApplicationSessionResponse {
+                                correlation_id,
+                                response: Some(
+                                    v1::application_session_response::Response::Command(
+                                        response.into_inner(),
+                                    ),
+                                ),
+                            })
                     }
-                    SessionOperationKind::Query => status_from_application_failure(
-                        &ServiceFailure::DeadlineExceeded,
-                        &ApplicationErrorContextBuilder::without_trace(
-                            ApplicationOperation::ExecuteQuery,
-                        ),
-                    ),
-                };
-                return application_session_failure(correlation_id, kind, status);
-            }
-        };
-        let result = match request {
-            v1::application_session_request::Request::Command(command) => {
-                let mut request = Request::new(command);
-                *request.metadata_mut() = op_metadata;
-                CommandService::execute(&application, request)
-                    .await
-                    .map(|response| v1::ApplicationSessionResponse {
-                        correlation_id,
-                        response: Some(v1::application_session_response::Response::Command(
-                            response.into_inner(),
-                        )),
-                    })
-            }
-            v1::application_session_request::Request::Query(query) => {
-                let mut request = Request::new(query);
-                *request.metadata_mut() = op_metadata;
-                request.extensions_mut().insert(DisableWireFrameShortcut);
-                ApplicationQueryService::execute_query(&application, request)
-                    .await
-                    .map(|response| v1::ApplicationSessionResponse {
-                        correlation_id,
-                        response: Some(v1::application_session_response::Response::Query(
-                            response.into_inner(),
-                        )),
-                    })
-            }
-            v1::application_session_request::Request::Open(_)
-            | v1::application_session_request::Request::Cancel(_) => {
-                Err(structural_validation_status())
-            }
-        };
+                    v1::application_session_request::Request::Query(query) => {
+                        let mut request = Request::new(query);
+                        *request.metadata_mut() = op_metadata;
+                        request.extensions_mut().insert(DisableWireFrameShortcut);
+                        ApplicationQueryService::execute_query(&application, request)
+                            .await
+                            .map(|response| v1::ApplicationSessionResponse {
+                                correlation_id,
+                                response: Some(v1::application_session_response::Response::Query(
+                                    response.into_inner(),
+                                )),
+                            })
+                    }
+                    v1::application_session_request::Request::Open(_)
+                    | v1::application_session_request::Request::Cancel(_) => {
+                        Err(structural_validation_status())
+                    }
+                }
+            })
+            .await;
         result.unwrap_or_else(|status| application_session_failure(correlation_id, kind, status))
     };
     let future = async move {
@@ -4780,6 +5420,23 @@ impl EventService for GrpcApplication {
             ))
         } else {
             let lifecycle = self.select_lifecycle(&metadata)?;
+            let arrival = Instant::now();
+            let caller_deadline = grpc_timeout(&metadata).ok().flatten().map(|timeout| {
+                let lead = timeout.saturating_sub(PARKED_CUTOVER_DEADLINE_LEAD);
+                arrival.checked_add(lead).unwrap_or(arrival)
+            });
+            let request_deadline = self.limits.parked_cutover_deadline(&metadata);
+            if lifecycle.awaiting_successor_routes()
+                && !lifecycle.wait_for_successor_routes(request_deadline).await
+            {
+                let now = Instant::now();
+                return Err(if caller_deadline.is_some_and(|d| now >= d) {
+                    ParkedCutoverEnd::DeadlineExceeded.status(status_from_public_error)
+                } else {
+                    status_from_public_error(&PublicError::storage_unavailable())
+                });
+            }
+            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
             let direct_guard = match lifecycle.try_acquire_cutover_permit(
                 ServiceOperationV1::ConsumeEventStream.cutover_hold_class(),
             ) {
@@ -4789,20 +5446,19 @@ impl EventService for GrpcApplication {
                     return Err(status_from_public_error(&err));
                 }
                 Some(CutoverPermitAttempt::Parked(parked_fut)) => Some(
-                    park_within_deadline(
-                        parked_fut,
-                        self.limits.parked_cutover_deadline(&metadata),
-                    )
-                    .await
-                    .map_err(|end| end.status(status_from_public_error))?,
+                    park_within_deadline(parked_fut, request_deadline)
+                        .await
+                        .map_err(|end| end.status(status_from_public_error))?,
                 ),
             };
             let _direct_guard = direct_guard;
-            let (service, principal, deadline) = self.normal_batch_invocation_with(
+            let (service, security) = self.normal_admission(
                 lifecycle.as_ref(),
-                ServiceOperationV1::ConsumeEventStream,
                 &metadata,
+                ServiceOperationV1::ConsumeEventStream,
             )?;
+            let (principal, _) = authenticated_after_admission(early, &metadata, &security)?;
+            let deadline = self.limits.deadline(&metadata)?;
             drop(service);
             Some((principal, deadline, lifecycle.server_generation()))
         };
@@ -4833,67 +5489,113 @@ impl EventService for GrpcApplication {
                     break Err(Status::resource_exhausted(EMERGENCY_INTERNAL_MESSAGE));
                 };
                 state.pull_ordinal = next_ordinal;
-                let cutover_guard = match state.application.select_lifecycle(&state.metadata) {
-                    Ok(lifecycle) => match lifecycle.try_acquire_cutover_permit(
-                        ServiceOperationV1::ConsumeEventStream.cutover_hold_class(),
+                let lifecycle = match state.application.select_lifecycle(&state.metadata) {
+                    Ok(lifecycle) => lifecycle,
+                    Err(status) => break Err(status),
+                };
+                let per_pull = state
+                    .application
+                    .limits
+                    .parked_cutover_deadline(&state.metadata);
+                let pull_deadline = state
+                    .stream_deadline
+                    .map_or(per_pull, |stream| stream.min(per_pull));
+                let caller_deadline = grpc_timeout(&state.metadata).ok().flatten().map(|timeout| {
+                    let lead = timeout.saturating_sub(PARKED_CUTOVER_DEADLINE_LEAD);
+                    pull_started.checked_add(lead).unwrap_or(pull_started)
+                });
+                let own_deadline = match (caller_deadline, state.stream_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let first_auth = state.first_auth.take();
+                // ADR-0380 Amendment 4 items 1 and 2: wait out a committed
+                // swap holding no gate waiter slot and no inbound permit, then
+                // authenticate before acquiring permits or parking.
+                if lifecycle.awaiting_successor_routes()
+                    && !lifecycle.wait_for_successor_routes(pull_deadline).await
+                {
+                    let now = Instant::now();
+                    break Err(if own_deadline.is_some_and(|d| now >= d) {
+                        ParkedCutoverEnd::DeadlineExceeded.status(status_from_public_error)
+                    } else {
+                        status_from_public_error(&PublicError::storage_unavailable())
+                    });
+                }
+                let early = match &first_auth {
+                    Some((principal, _, _)) => Some((principal.clone(), Duration::ZERO)),
+                    None => match Self::authenticate_before_admission(
+                        lifecycle.as_ref(),
+                        &state.metadata,
                     ) {
-                        None => None,
-                        Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
-                        Some(CutoverPermitAttempt::Rejected(err)) => {
-                            break Err(status_from_public_error(&err));
-                        }
-                        Some(CutoverPermitAttempt::Parked(parked_fut)) => {
-                            let per_pull = state
-                                .application
-                                .limits
-                                .parked_cutover_deadline(&state.metadata);
-                            let deadline = state
-                                .stream_deadline
-                                .map_or(per_pull, |stream| stream.min(per_pull));
-                            match park_within_deadline(parked_fut, deadline).await {
-                                Ok(guard) => Some(guard),
-                                Err(end) => {
-                                    break Err(end.status(status_from_public_error));
-                                }
+                        Ok(early) => early,
+                        Err(status) => break Err(status),
+                    },
+                };
+                let cutover_guard = match lifecycle.try_acquire_cutover_permit(
+                    ServiceOperationV1::ConsumeEventStream.cutover_hold_class(),
+                ) {
+                    None => None,
+                    Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
+                    Some(CutoverPermitAttempt::Rejected(err)) => {
+                        break Err(status_from_public_error(&err));
+                    }
+                    Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                        match park_within_deadline(parked_fut, pull_deadline).await {
+                            Ok(guard) => Some(guard),
+                            Err(end) => {
+                                break Err(end.status(status_from_public_error));
                             }
                         }
-                    },
-                    Err(status) => {
-                        break Err(status);
                     }
                 };
                 let _cutover_guard = cutover_guard;
-                let invocation = match state.first_auth.take() {
-                    Some((principal, deadline, auth_generation)) => state
+                let invocation = match first_auth {
+                    Some((principal, deadline, _)) => state
                         .application
-                        .select_lifecycle(&state.metadata)
-                        .and_then(|lifecycle| {
-                            if lifecycle.server_generation() == auth_generation {
-                                let (service, _security) = state.application.normal_admission(
-                                    lifecycle.as_ref(),
-                                    &state.metadata,
-                                    ServiceOperationV1::ConsumeEventStream,
-                                )?;
-                                let (context, cancellation) = Self::finish_normal_invocation(
-                                    pull_request_id,
-                                    principal,
-                                    deadline,
-                                );
-                                Ok((service, context, cancellation))
-                            } else {
-                                state.application.normal_invocation_with(
-                                    lifecycle.as_ref(),
-                                    ServiceOperationV1::ConsumeEventStream,
-                                    &state.metadata,
-                                    pull_request_id,
-                                )
-                            }
+                        .normal_admission(
+                            lifecycle.as_ref(),
+                            &state.metadata,
+                            ServiceOperationV1::ConsumeEventStream,
+                        )
+                        .map(|(service, _security)| {
+                            let (context, cancellation) = Self::finish_normal_invocation(
+                                pull_request_id,
+                                principal,
+                                deadline,
+                            );
+                            (service, context, cancellation)
                         }),
-                    None => state.application.normal_invocation(
-                        ServiceOperationV1::ConsumeEventStream,
-                        &state.metadata,
-                        pull_request_id,
-                    ),
+                    None => (|| -> Result<_, Status> {
+                        let telemetry = Self::read_stage_telemetry_for_operation(
+                            lifecycle.as_ref(),
+                            ServiceOperationV1::ConsumeEventStream,
+                        );
+                        let admission_started = Instant::now();
+                        let (service, security) = state.application.normal_admission(
+                            lifecycle.as_ref(),
+                            &state.metadata,
+                            ServiceOperationV1::ConsumeEventStream,
+                        )?;
+                        let (principal, authn_elapsed) =
+                            authenticated_after_admission(early, &state.metadata, &security)?;
+                        let deadline = state.application.limits.deadline(&state.metadata)?;
+                        if let Some(telemetry) = telemetry.as_ref() {
+                            telemetry.record(ServiceTelemetryEvent::ReadPipelineStageCompleted {
+                                stage: ReadPipelineStage::Authn,
+                                elapsed: authn_elapsed,
+                            });
+                            telemetry.record(ServiceTelemetryEvent::ReadPipelineStageCompleted {
+                                stage: ReadPipelineStage::AdmissionContext,
+                                elapsed: admission_started.elapsed().saturating_sub(authn_elapsed),
+                            });
+                        }
+                        let (context, cancellation) =
+                            Self::finish_normal_invocation(pull_request_id, principal, deadline);
+                        Ok((service, context, cancellation))
+                    })(),
                 };
                 match invocation {
                     Ok((service, context, cancellation)) => {
@@ -5245,6 +5947,9 @@ impl AdminService for GrpcApplication {
                 authentication_audience: String::new(),
             }));
         };
+        if !metadata.contains_key(AUTHORIZATION_METADATA_KEY) {
+            return Err(unauthenticated());
+        }
         let (database_alias, lifecycle) = self.select_database(&metadata)?;
         let (service, context, _cancellation) = self.normal_invocation_with(
             lifecycle.as_ref(),
@@ -5329,6 +6034,8 @@ impl AdminService for GrpcApplication {
                     bootstrap_capability_request_from_proto(message, &security.authentication)?;
                 let (context, _cancellation) =
                     self.bootstrap_context(&metadata, peer, request_id, &security)?;
+                let _permit =
+                    self.try_acquire_inbound_permit("/riffdb.v1.AdminService/CreateCapability")?;
                 let service = lifecycle.begin_bootstrap().ok_or_else(service_not_ready)?;
                 let lifecycle_guard = BootstrapLifecycleGuard::new(lifecycle.as_ref());
                 let invocation = CreateCapabilityInvocation::Bootstrap { context, request };
@@ -5627,6 +6334,16 @@ impl AdminService for GrpcApplication {
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
                 let (context, credential, _cancellation) =
                     self.restore_context(&metadata, request_id, &security)?;
+                let (_cutover, service) = self
+                    .admitted_after_cutover_permit(lifecycle.as_ref(), &metadata, service, |l| {
+                        l.admit_offline_maintenance(
+                            GrpcOfflineMaintenanceOperation::RestoreBackup {
+                                operation_id,
+                                input_hash,
+                            },
+                        )
+                    })
+                    .await?;
                 let invocation = RestoreOfflineBackupInvocation::new(context, request, credential);
                 map_service(service.restore_offline_backup(invocation).await)?
             }
@@ -5636,12 +6353,18 @@ impl AdminService for GrpcApplication {
                     .ok_or_else(service_not_ready)?;
                 let (context, credential, _cancellation) =
                     self.restore_retry_context(&metadata, request_id, &security)?;
+                let (_cutover, service) = self
+                    .admitted_after_cutover_permit(lifecycle.as_ref(), &metadata, service, |l| {
+                        l.admit_restore_retry(operation_id, input_hash)
+                    })
+                    .await?;
                 let invocation = RestoreOfflineBackupInvocation::new(context, request, credential);
                 map_service(service.restore_offline_backup(invocation).await)?
             }
             (None, None, Some(service)) => {
                 let (invocation, _cancellation) =
                     self.recovery_restore_context(&metadata, request_id, request)?;
+                let _permit = self.try_acquire_inbound_permit("")?;
                 map_service(service.restore_offline_backup(invocation).await)?
             }
             _ => return Err(maintenance_not_admitted(lifecycle.as_ref(), &metadata)),
@@ -5679,6 +6402,16 @@ impl AdminService for GrpcApplication {
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
                 let (context, credential, _cancellation) =
                     self.restore_context(&metadata, request_id, &security)?;
+                let (_cutover, service) = self
+                    .admitted_after_cutover_permit(lifecycle.as_ref(), &metadata, service, |l| {
+                        l.admit_offline_maintenance(
+                            GrpcOfflineMaintenanceOperation::RestoreBackup {
+                                operation_id,
+                                input_hash,
+                            },
+                        )
+                    })
+                    .await?;
                 map_service(
                     service
                         .restore_archived_backup(
@@ -5695,6 +6428,11 @@ impl AdminService for GrpcApplication {
                     .ok_or_else(service_not_ready)?;
                 let (context, credential, _cancellation) =
                     self.restore_retry_context(&metadata, request_id, &security)?;
+                let (_cutover, service) = self
+                    .admitted_after_cutover_permit(lifecycle.as_ref(), &metadata, service, |l| {
+                        l.admit_restore_retry(operation_id, input_hash)
+                    })
+                    .await?;
                 map_service(
                     service
                         .restore_archived_backup(
@@ -5708,6 +6446,7 @@ impl AdminService for GrpcApplication {
             (None, None, Some(service)) => {
                 let credential = retain_normal_request_credential(&metadata)?;
                 let deadline = self.limits.deadline(&metadata)?;
+                let _permit = self.try_acquire_inbound_permit("")?;
                 let (control, cancellation) = RequestControl::new(deadline);
                 let _cancellation = CancellationGuard(cancellation);
                 map_service(service.restore_archived_backup(

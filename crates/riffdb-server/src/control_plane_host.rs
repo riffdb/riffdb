@@ -2237,6 +2237,15 @@ impl EndpointHold {
     }
 }
 
+/// The database's current lifecycle route in the served gRPC registry, when
+/// one is registered (`ADR-0380` Amendment 4 item 1).
+fn current_lifecycle_route() -> Option<Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute>> {
+    let hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let routes = hold.routes.as_ref()?.upgrade()?;
+    let (alias, _) = hold.endpoint.as_ref()?;
+    routes.route(alias)
+}
+
 /// Hands the route registry the daemon now serves to the control-plane
 /// host: the plane's endpoint is registered there, now if the plane already
 /// started, else when it starts.
@@ -2255,7 +2264,11 @@ static GRAPH: std::sync::LazyLock<Arc<graph::GraphCell>> =
 /// so every graph's lifecycle receives the endpoint exactly once.
 struct EndpointInstaller {
     lifecycle: Option<(Arc<ProductionLifecycleRoute>, Arc<dyn CurrentPolicyPort>)>,
-    running: Option<(std::sync::Weak<ControlPlane>, Arc<MemberTlsSource>)>,
+    running: Option<(
+        std::sync::Weak<ControlPlane>,
+        ControlClusterIdV1,
+        Arc<MemberTlsSource>,
+    )>,
 }
 
 static INSTALLER: Mutex<EndpointInstaller> = Mutex::new(EndpointInstaller {
@@ -2267,14 +2280,17 @@ impl EndpointInstaller {
     /// Installs the running plane's endpoint into the latest lifecycle.
     fn install(&self) -> Option<()> {
         let (lifecycle, policy) = self.lifecycle.as_ref()?;
-        let (plane, tls) = self.running.as_ref()?;
+        let (plane, cluster_id, tls) = self.running.as_ref()?;
         let plane = plane.upgrade()?;
         lifecycle
             .install_control_plane(Arc::new(ControlPlaneEndpoint {
                 plane,
+                cluster_id: *cluster_id,
                 tls: Arc::clone(tls),
                 policy: Some(Arc::clone(policy)),
                 capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
+                #[cfg(test)]
+                route_override: None,
             }))
             .ok()
     }
@@ -2405,7 +2421,9 @@ async fn start(
         Some(initial) => initial.membership,
         None => store.read_state_machine().ok()?.membership,
     };
-    let me = store.identity().node_id;
+    let identity = store.identity();
+    let me = identity.node_id;
+    let cluster_id = identity.cluster_id;
     let others = recorded
         .members()
         .iter()
@@ -2444,16 +2462,19 @@ async fn start(
             alias,
             Arc::new(ControlPlaneEndpoint {
                 plane: Arc::clone(&plane),
+                cluster_id,
                 tls: Arc::clone(&tls),
                 policy: None,
                 capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
+                #[cfg(test)]
+                route_override: None,
             }),
         ));
         hold.register();
     }
     *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
     let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
-    installer.running = Some((Arc::downgrade(&plane), tls));
+    installer.running = Some((Arc::downgrade(&plane), cluster_id, tls));
     // A plane started before any graph bound has no lifecycle yet; the first
     // graph's attach installs the endpoint into its own.
     let _ = installer.install();
@@ -2589,11 +2610,14 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
 /// credential checks.
 struct ControlPlaneEndpoint {
     plane: Arc<ControlPlane>,
+    cluster_id: ControlClusterIdV1,
     tls: Arc<MemberTlsSource>,
     /// The serving graph's policy; `None` on the process-held endpoint,
     /// which binds no stream.
     policy: Option<Arc<dyn CurrentPolicyPort>>,
     capacity: Arc<Semaphore>,
+    #[cfg(test)]
+    route_override: Option<Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute>>,
 }
 
 /// A caller's verified client certificate, checked against the TLS identity
@@ -2709,6 +2733,28 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
                 Err(refusal) => return refuse(refusal),
             };
             let peer = PeerCertificate(peer);
+            // ADR-0380 Amendment 4 item 1: only a request whose leaf binds to
+            // a recorded member takes a cutover gate permit or parks; a
+            // non-member reaches `handle` directly for its refusal.
+            let _cutover = if self.binds_to_member(&request, &peer) {
+                match self.lifecycle_route().and_then(|route| {
+                    route.try_acquire_cutover_permit(riffdb_types::CutoverHoldClassV1::Write)
+                }) {
+                    None => None,
+                    Some(riffdb_api_grpc::CutoverPermitAttempt::Immediate(guard)) => Some(guard),
+                    Some(riffdb_api_grpc::CutoverPermitAttempt::Rejected(_)) => {
+                        return refuse(ControlRpcRefusal::Unavailable);
+                    }
+                    Some(riffdb_api_grpc::CutoverPermitAttempt::Parked(parked)) => {
+                        match parked.await {
+                            Ok(guard) => Some(guard),
+                            Err(_) => return refuse(ControlRpcRefusal::Unavailable),
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             let reply = self.plane.handle(request, &peer).await;
             // ADR-0393 Amendment 1: a member-binding refusal is counted by
             // method alone, with no identity, leaf or name.
@@ -2720,6 +2766,55 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
             }
             wire::encode_reply(method, &reply)
         })
+    }
+}
+
+impl ControlPlaneEndpoint {
+    fn lifecycle_route(&self) -> Option<Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute>> {
+        #[cfg(test)]
+        if let Some(route) = &self.route_override {
+            return Some(Arc::clone(route));
+        }
+        current_lifecycle_route()
+    }
+
+    /// Whether `request` names this cluster and target and `peer` binds to
+    /// its recorded sender under the membership `handle` checks.
+    fn binds_to_member(
+        &self,
+        request: &riffdb_replication::rpc::ControlRpcRequest,
+        peer: &PeerCertificate,
+    ) -> bool {
+        let Some(membership) = self.plane.binding_membership() else {
+            return false;
+        };
+        let sender = request.header.sender;
+        if request.header.cluster_id != self.cluster_id
+            || request.header.target != self.plane.node_id()
+            || sender == self.plane.node_id()
+        {
+            return false;
+        }
+        let Some(member) = membership.members().get(&sender) else {
+            return false;
+        };
+        if !peer.is_valid_for(&member.tls_identity)
+            || membership
+                .members()
+                .iter()
+                .any(|(id, other)| *id != sender && peer.subject_name_accepts(&other.tls_identity))
+        {
+            return false;
+        }
+        !self.plane.is_joining()
+            || (matches!(
+                request.body,
+                riffdb_replication::rpc::ControlRpc::Append(_)
+                    | riffdb_replication::rpc::ControlRpc::InstallSnapshot(_)
+            ) && membership
+                .configurations()
+                .iter()
+                .any(|voters| voters.contains(&sender)))
     }
 }
 
@@ -4602,5 +4697,238 @@ mod tests {
         write("member-ca.pem", other.certificate_pem(), false);
         reload();
         assert!(Arc::ptr_eq(&revoking, &source.current()));
+    }
+
+    /// ADR-0380 Amendment 4 item 1: a control-plane RPC takes a cutover gate
+    /// permit in its handler only after the caller's leaf binds to a recorded
+    /// member; a certificate that does not bind is refused at once without
+    /// parking.
+    // req: MIG-022
+    #[tokio::test]
+    async fn control_rpc_parks_behind_cutover_only_after_member_certificate_check() {
+        use riffdb_api_grpc::{ControlPlaneRpcHandler as _, VerifiedPeerCertificate};
+        use riffdb_config::{SystemRandom, TlsServerIdentity, issue_member_ca, issue_member_leaf};
+        use riffdb_replication::rpc::{
+            ControlRpc, ControlRpcHeader, ControlRpcRefusal, ControlRpcRequest,
+            ControlTransportError, ControlVoteRequest,
+        };
+        use riffdb_storage_api::control_store::{
+            ControlClusterIdV1, ControlInitialMembershipV1, ControlMemberV1, ControlMembershipV1,
+            ControlNodeEntropyV1, ControlNodeIdV1, ControlVoteV1,
+        };
+        use rustls_pki_types::CertificateDer;
+        use rustls_pki_types::pem::PemObject as _;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        let rng = SystemRandom::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |name: &str, contents: &str, private: bool| {
+            let path = root.join(name);
+            riffdb_config::write_protected_pem_file(&path, contents, private).unwrap();
+            path
+        };
+        let ca = issue_member_ca(&rng, now - 60, now + 365 * 86_400).unwrap();
+        let leaf = |name: &str| {
+            issue_member_leaf(
+                &rng,
+                &ca,
+                &TlsServerIdentity::parse(name).unwrap(),
+                now - 60,
+                now + 3_600,
+            )
+            .unwrap()
+        };
+        let node1_pem = leaf("node-1.example.com");
+        let node2_pem = leaf("node-2.example.com");
+        let outsider_pem = leaf("node-3.example.com");
+        let cert = |pem: &riffdb_config::IssuedTlsIdentityPem| {
+            let der = CertificateDer::from_pem_slice(pem.certificate_pem().as_bytes()).unwrap();
+            VerifiedPeerCertificate::new(der.as_ref())
+        };
+        let node1_cert = cert(&node1_pem);
+        let outsider_cert = cert(&outsider_pem);
+
+        let cluster = ControlClusterIdV1::new([0x7c; 16]).unwrap();
+        let node1_id = ControlNodeIdV1::new(1).unwrap();
+        let node2_id = ControlNodeIdV1::new(2).unwrap();
+        let node1_member = ControlMemberV1 {
+            endpoint: "https://node-1.example.com:7444".to_owned(),
+            tls_identity: "node-1.example.com".to_owned(),
+            registration_hold: None,
+        };
+        let node2_member = ControlMemberV1 {
+            endpoint: "https://node-2.example.com:7444".to_owned(),
+            tls_identity: "node-2.example.com".to_owned(),
+            registration_hold: None,
+        };
+        let membership = ControlMembershipV1::new(
+            vec![BTreeSet::from([node1_id, node2_id])],
+            std::collections::BTreeMap::from([
+                (node1_id, node1_member),
+                (node2_id, node2_member.clone()),
+            ]),
+        )
+        .unwrap();
+        let initial = ControlInitialMembershipV1 {
+            cluster_id: cluster,
+            membership,
+        };
+
+        let (owner, _) = riffdb_storage_redb::RedbMaintenanceStorage::open(
+            root.join("database.redb"),
+            root.join("backups"),
+        )
+        .unwrap();
+        let store = super::create_control_store(
+            &owner,
+            Some(ControlNodeEntropyV1::from_bytes(2_u64.to_le_bytes())),
+            cluster,
+            |identity| {
+                assert_eq!(identity.node_id, node2_id);
+                riffdb_replication::ControlPlane::initial_genesis(
+                    identity,
+                    initial.clone(),
+                    &node2_member,
+                )
+            },
+        )
+        .unwrap();
+        let settings: &'static super::ControlPlaneSettings =
+            Box::leak(Box::new(super::ControlPlaneSettings {
+                node_entropy: None,
+                cluster_id: None,
+                seed: None,
+                initial: None,
+                trust_root: write("member-ca.pem", ca.certificate_pem(), false),
+                revocation_list: None,
+                listen: "127.0.0.1:7444".parse().unwrap(),
+                own: node2_member,
+                credential_file: root.join("credential"),
+                certificate_chain: write("member.pem", node2_pem.certificate_pem(), false),
+                private_key: write("member.key", node2_pem.private_key_pem(), true),
+                database: "default".to_owned(),
+                config: riffdb_replication::ControlPlaneConfig::default(),
+                #[cfg(feature = "test-fixtures")]
+                driver: None,
+                joins_from_file: false,
+                join_refusal: None,
+                first_bootstrap: None,
+            }));
+        let tls = Arc::new(super::MemberTlsSource::load(settings).await.unwrap());
+        let clock = Arc::new(super::lease_clock(super::boottime_source()).unwrap());
+        let plane = Arc::new(
+            riffdb_replication::ControlPlane::start(
+                Arc::new(store),
+                riffdb_replication::ControlPlaneConfig::default(),
+                super::cells_over(clock),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let (initializing, _activator, issuer) =
+            riffdb_service::RiffDbService::begin_initialization();
+        let lifecycle = Arc::new(crate::lifecycle::ProductionLifecycleRoute::new(
+            initializing,
+            issuer,
+            crate::runtime_support::RuntimeRoutingState::new(),
+        ));
+        let cutover_route = crate::cutover_hold_gate::CutoverHoldRoute::new_initializing(lifecycle);
+        cutover_route.gate().begin_proposal();
+
+        let endpoint = Arc::new(super::ControlPlaneEndpoint {
+            plane: Arc::clone(&plane),
+            cluster_id: cluster,
+            tls,
+            policy: None,
+            capacity: Arc::new(tokio::sync::Semaphore::new(super::MAX_INBOUND_CONTROL_RPCS)),
+            route_override: Some(cutover_route.clone()),
+        });
+
+        let append_request = ControlRpcRequest {
+            header: ControlRpcHeader {
+                cluster_id: cluster,
+                sender: node1_id,
+                target: node2_id,
+            },
+            body: ControlRpc::Append(riffdb_replication::rpc::ControlAppendRequest {
+                vote: ControlVoteV1 {
+                    term: 1,
+                    node_id: node1_id,
+                    committed: true,
+                },
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            }),
+        };
+        let (method, encoded) = super::wire::encode_request(&append_request).unwrap();
+
+        // A certificate not valid for `node1_id` is refused at once and never parks.
+        let refused = endpoint
+            .handle_control_rpc(outsider_cert, method, encoded.clone())
+            .await;
+        assert_eq!(
+            super::wire::decode_reply(method, &refused),
+            Err(ControlTransportError::Refused(ControlRpcRefusal::NotMember))
+        );
+        assert_eq!(cutover_route.gate().parked_waiter_count(), 0);
+
+        // A joining node refuses a Vote from a voter before parking too.
+        let vote_request = ControlRpcRequest {
+            header: ControlRpcHeader {
+                cluster_id: cluster,
+                sender: node1_id,
+                target: node2_id,
+            },
+            body: ControlRpc::Vote(ControlVoteRequest {
+                vote: ControlVoteV1 {
+                    term: 2,
+                    node_id: node1_id,
+                    committed: false,
+                },
+                last_log_id: None,
+                leadership_transfer_from: None,
+            }),
+        };
+        let (vote_method, vote_encoded) = super::wire::encode_request(&vote_request).unwrap();
+        let vote_refused = endpoint
+            .handle_control_rpc(node1_cert.clone(), vote_method, vote_encoded)
+            .await;
+        assert_eq!(
+            super::wire::decode_reply(vote_method, &vote_refused),
+            Err(ControlTransportError::Refused(ControlRpcRefusal::NotMember))
+        );
+        assert_eq!(cutover_route.gate().parked_waiter_count(), 0);
+
+        // A valid member Append parks on the gate until released, then succeeds.
+        let endpoint_call = Arc::clone(&endpoint);
+        let parked_append = tokio::spawn(async move {
+            endpoint_call
+                .handle_control_rpc(node1_cert, method, encoded)
+                .await
+        });
+        while cutover_route.gate().parked_waiter_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cutover_route.gate().parked_waiter_count(), 1);
+        assert!(!parked_append.is_finished());
+
+        cutover_route.gate().release_hold();
+        let completed = parked_append.await.unwrap();
+        assert!(
+            super::wire::decode_reply(method, &completed).is_ok(),
+            "member Append succeeds after gate release"
+        );
+        drop(endpoint);
+        if let Ok(plane) = Arc::try_unwrap(plane) {
+            plane.shutdown().await;
+        }
     }
 }

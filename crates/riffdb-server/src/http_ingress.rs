@@ -814,13 +814,6 @@ async fn admit_health_request(
     if !routes.allow_remote_peers && !peer.ip().is_loopback() {
         return json_error(StatusCode::FORBIDDEN, "forbidden", "peer is not permitted");
     }
-    let Ok(_inflight_permit) = Arc::clone(&routes.inflight_permits).try_acquire_owned() else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded",
-            "service is over capacity",
-        );
-    };
     crate::connection_auth::scope_connection_auth(auth, next.run(request)).await
 }
 
@@ -843,13 +836,6 @@ async fn admit_and_authenticate_database_request(
     if !routes.allow_remote_peers && !peer.ip().is_loopback() {
         return json_error(StatusCode::FORBIDDEN, "forbidden", "peer is not permitted");
     }
-    let Ok(_inflight_permit) = Arc::clone(&routes.inflight_permits).try_acquire_owned() else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded",
-            "service is over capacity",
-        );
-    };
 
     let (mut parts, body) = request.into_parts();
     let Ok(retained) = take_authorization(&mut parts.headers) else {
@@ -860,7 +846,9 @@ async fn admit_and_authenticate_database_request(
         return unauthorized_response();
     };
     let deps = route.deps;
-    wait_for_cutover_before_authentication(&deps, deadline, auth.as_deref()).await;
+    if !wait_for_routes_before_authentication(&deps, deadline, auth.as_deref()).await {
+        return map_public_error_response(&PublicError::storage_unavailable());
+    }
     let principal = match deps
         .authenticator
         .authenticate(retained.borrow(), &deps.authentication)
@@ -871,6 +859,15 @@ async fn admit_and_authenticate_database_request(
     if let Some(auth) = auth {
         auth.mark_authenticated();
     }
+    // `ADR-0380` Amendment 4 item 1: the in-flight permit is taken only by
+    // an authenticated request, so no anonymous caller can exhaust it.
+    let Ok(_inflight_permit) = Arc::clone(&routes.inflight_permits).try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+            "service is over capacity",
+        );
+    };
     let operation = rest_database_route_operation(&path_params);
     if let Some(response) =
         admit_rest_post_authentication(&route.rate_limiter, &principal, operation)
@@ -938,25 +935,30 @@ async fn admit_and_authenticate_database_request(
     next.run(Request::from_parts(parts, Body::empty())).await
 }
 
-/// Waits, without holding a thread, while a committed cutover swaps this
-/// database's generation, at most until the request's own deadline
-/// (`ADR-0380` Amendment 3 item 3); authentication itself never waits.
+/// Waits, holding no thread, no in-flight permit and no gate waiter slot,
+/// while a committed cutover swap has no routes for this database to
+/// authenticate against, at most until the request's own deadline
+/// (`ADR-0380` Amendment 4 item 2); authentication itself never waits.
+/// Returns whether routes are installed: a wait that ends first is answered
+/// retryable storage unavailability, whether or not the request would
+/// authenticate.
 ///
 /// On a connection that has not authenticated yet the wait also ends shortly
 /// before the connection's pre-authentication deadline, so the request is
-/// still answered, retryably if no route is installed by then.
-async fn wait_for_cutover_before_authentication(
+/// still answered.
+async fn wait_for_routes_before_authentication(
     deps: &HostedHttpDependencies,
     deadline: Instant,
     connection: Option<&crate::connection_auth::ConnectionAuthState>,
-) {
-    if let Some(route) = deps.cutover_route.as_ref() {
-        let request = tokio::time::Instant::from_std(deadline);
-        let until = connection
-            .and_then(crate::connection_auth::ConnectionAuthState::pre_auth_answer_deadline)
-            .map_or(request, |connection| connection.min(request));
-        route.wait_for_authentication(until).await;
-    }
+) -> bool {
+    let Some(route) = deps.cutover_route.as_ref() else {
+        return true;
+    };
+    let request = tokio::time::Instant::from_std(deadline);
+    let until = connection
+        .and_then(crate::connection_auth::ConnectionAuthState::pre_auth_answer_deadline)
+        .map_or(request, |connection| connection.min(request));
+    route.wait_for_successor_routes(until).await
 }
 
 /// A failed authentication's answer: retryable storage unavailability when no
@@ -1039,7 +1041,9 @@ async fn handle_health(
         return unauthorized_response();
     };
     let deps = route.deps;
-    wait_for_cutover_before_authentication(&deps, deadline, auth.as_deref()).await;
+    if !wait_for_routes_before_authentication(&deps, deadline, auth.as_deref()).await {
+        return map_public_error_response(&PublicError::storage_unavailable());
+    }
 
     let principal = match deps
         .authenticator
@@ -1047,6 +1051,19 @@ async fn handle_health(
     {
         Ok(principal) => principal,
         Err(failure) => return authentication_failure_response(failure),
+    };
+    if let Some(auth) = auth {
+        auth.mark_authenticated();
+    }
+    // `ADR-0380` Amendment 4 item 1: unauthenticated liveness probes take no
+    // in-flight permit, and credentialed health takes its permit only after
+    // authentication succeeds.
+    let Ok(_inflight_permit) = Arc::clone(&routes.inflight_permits).try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+            "service is over capacity",
+        );
     };
     if let Some(response) = admit_rest_post_authentication(
         &route.rate_limiter,
@@ -3424,5 +3441,164 @@ extent_profile = "compact"
             .await
             .expect_err("idle stream must time out");
         assert_eq!(idle_err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    // ADR-0380 Amendment 4 item 1, NET-008: `GET /v1/health` takes no
+    // in-flight permit before authentication. Unauthenticated liveness serves
+    // 200 even when all in-flight permits are held by authenticated requests,
+    // an unissued bearer gets 401 rather than 503 overloaded, and an
+    // unissued-bearer health probe waiting out a committed swap holds zero
+    // in-flight permits.
+    // req: MIG-022, NET-008
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_route_acquires_inflight_permit_only_after_authentication_and_liveness_serves_when_saturated()
+     {
+        let (scope, db_path) = temporary_database_scope("http-health-permits");
+        let cap_key = scope.path().join("cap.key");
+        let idem_key = scope.path().join("idem.key");
+        let bootstrap_path = scope.path().join("bootstrap.credential");
+        write_protected_file(
+            &cap_key,
+            b"riffdb-capability-digest-keys-v1\n1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n",
+        );
+        write_protected_file(
+            &idem_key,
+            b"riffdb-idempotency-digest-keys-v1\n1:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100\n",
+        );
+        let generated_bootstrap = generate_bootstrap_credential(1_700_000_000_000, &SystemEntropy)
+            .expect("generate bootstrap credential");
+        write_protected_file(
+            &bootstrap_path,
+            generated_bootstrap.render_document().expose_secret(),
+        );
+        drop(generated_bootstrap);
+        let http_probe =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("allocate ephemeral HTTP port");
+        let http_addr = http_probe.local_addr().expect("http local_addr");
+        drop(http_probe);
+        let backup_root = scope.path().join("backups");
+        let projections_root = scope.path().join("projections");
+        ensure_protected_dir(&backup_root);
+        ensure_protected_dir(&projections_root);
+
+        let config_toml = format!(
+            r#"[server]
+grpc_listen = "127.0.0.1:7443"
+http_listen = "{http_addr}"
+audience = "riffdb-http-health-test"
+capability_keys = "{}"
+idempotency_keys = "{}"
+
+[databases.default]
+path = "{}"
+backup_root = "{}"
+projections_root = "{}"
+environment = "local"
+
+[databases.default.limits]
+extent_profile = "compact"
+"#,
+            cap_key.display(),
+            idem_key.display(),
+            db_path.display(),
+            backup_root.display(),
+            projections_root.display(),
+        );
+        let config_path = scope.path().join("riffdbd.toml");
+        fs::write(&config_path, config_toml).expect("write riffdbd.toml");
+        let config = ServerConfig::parse_config_file(&config_path, scope.path())
+            .expect("parse ServerConfig");
+        let started_at = Timestamp::new(1_700_000_000, 0).expect("started_at");
+        let migration_exclusion = Arc::new(MigrationProcessExclusion::new());
+        let provisioned = build_provisioned_database_graph(
+            &config,
+            &config.databases()[0],
+            started_at,
+            &migration_exclusion,
+            crate::maintenance_recovery_controller::MaintenanceRecoveryController::disabled(),
+        )
+        .expect("build provisioned database graph");
+        let running_graph = provisioned
+            .graph
+            .as_ref()
+            .expect("running production graph");
+        let base_deps = running_graph.hosted_http_dependencies();
+        let active_routes = crate::hibernation::ActiveGenerationRoutes {
+            lifecycle: provisioned.lifecycle.clone(),
+            hosted_authenticator: Arc::clone(&base_deps.authenticator),
+        };
+        let cutover_route = crate::cutover_hold_gate::CutoverHoldRoute::new(active_routes.clone());
+        let wrapped_deps = cutover_route.wrap_hosted_http_dependencies(base_deps);
+        let mut hosted_http = HostedHttp::bind_listener(
+            config.http_listener().expect("configured http_listener"),
+            wrapped_deps,
+        )
+        .await
+        .expect("bind HostedHttp listener");
+
+        let total_permits = hosted_http.routes.inflight_permits.available_permits();
+        let unissued = format!("Bearer {}", "A".repeat(43));
+
+        // 1. Committed swap active: unissued `GET /v1/health` waiting for
+        // successor routes must hold zero in-flight permits.
+        cutover_route.clear_active_for_swap();
+        let entered = cutover_route.swap_waiter_entered().notified();
+        let addr = http_addr;
+        let bearer_header = unissued.clone();
+        let waiting_health = tokio::spawn(async move {
+            send_http_json(
+                addr,
+                "GET",
+                "/v1/health",
+                &[("Authorization", bearer_header.as_str())],
+                &[],
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("unissued GET /v1/health enters wait_for_successor_routes");
+        assert_eq!(
+            hosted_http.routes.inflight_permits.available_permits(),
+            total_permits,
+            "unissued GET /v1/health waiting out a committed swap must hold zero inflight_permits"
+        );
+        cutover_route.install_active(active_routes);
+        let (wait_status, _, _) = waiting_health.await.unwrap();
+        assert_eq!(wait_status, 401);
+
+        // 2. When all `inflight_permits` are legitimately saturated by
+        // authenticated requests, unauthenticated liveness `GET /v1/health`
+        // must still serve 200 {"status": "alive"}, and an unissued-bearer
+        // `GET /v1/health` must still answer 401 rather than 503 overloaded.
+        let held = hosted_http
+            .routes
+            .inflight_permits
+            .acquire_many(u32::try_from(total_permits).unwrap())
+            .await
+            .expect("saturate inflight permits");
+        let (liveness_status, _, liveness_json) =
+            send_http_json(http_addr, "GET", "/v1/health", &[], &[]).await;
+        assert_eq!(
+            liveness_status, 200,
+            "liveness GET /v1/health must answer 200 even when inflight_permits are full: {liveness_json}"
+        );
+        assert_eq!(liveness_json["status"], "alive");
+
+        let (unissued_status, _, unissued_json) = send_http_json(
+            http_addr,
+            "GET",
+            "/v1/health",
+            &[("Authorization", unissued.as_str())],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            unissued_status, 401,
+            "unissued GET /v1/health must answer 401 rather than 503 overloaded: {unissued_json}"
+        );
+        drop(held);
+
+        hosted_http.drain_after_signal().await.expect("drain http");
     }
 }

@@ -1144,6 +1144,25 @@ are not part of the `v0.2.5` artifacts.
   health is unchanged. No proto, stored byte or registry value changes. See
   `docs/reference/ERRORS.md`, `docs/security.md` and
   `docs/operations/MULTIPLE-DATABASES.md`.
+- **Only an authenticated request parks behind a contract cutover (ADR-0380
+  Amendment 4).** A gRPC request took an inbound permit (256 per process) and a
+  `CutoverHoldGate` permit before it authenticated, and REST took its in-flight
+  permit first, so anonymous requests parked behind a cutover could exhaust the
+  permits or the 4,096 waiter slots and get an authenticated write answered
+  `Overloaded` or `StorageUnavailable`. Every surface now selects the database
+  and authenticates first; a caller that fails is answered at once, during a
+  cutover as at any other time, and holds no permit or waiter slot. While a
+  committed swap has no routes to authenticate against, a request waits for the
+  successor's routes holding neither, until they are installed, its own
+  deadline, or shortly before its connection's pre-authentication deadline
+  (now on gRPC too); a wait that ends first is answered retryable
+  `StorageUnavailable`. `StreamChangelog`, `PromoteFollower` and
+  `DemotePrimaryToFollower` authenticate before they wait. A restore and the
+  control-plane RPCs take their gate permit in their handler, after
+  authenticating or checking the member certificate; bootstrap
+  `CreateCapability` and credentialed `Health` take none. No proto,
+  configuration or stored byte changes. See `docs/contracts/MIGRATIONS.md` and
+  `docs/security.md`.
 
 ## Product Binaries
 

@@ -1191,11 +1191,12 @@ fn http_keep_alive_save_row(token: &str, id: u64, value: i64) -> String {
     )
 }
 
-// A committed swap held longer than an HTTP request may wait before
-// authenticating (`ADR-0380` Amendment 3 items 3 and 8). Nothing about a
-// valid credential was decided, so the request is answered `503`
-// `storage_unavailable`, retryable, never `401` nor a dropped connection: on
-// a connection that already authenticated, once the request's own deadline,
+// A committed swap held longer than an HTTP or gRPC request may wait before
+// authenticating (`ADR-0380` Amendment 3 items 3 and 8, Amendment 4 item 2).
+// Nothing about a valid credential was decided, so the request is answered
+// retryable `storage_unavailable` (`503` on HTTP, `UNAVAILABLE` with that
+// public error on gRPC), never `401` nor a dropped connection: on a
+// connection that already authenticated, once the request's own deadline,
 // taken on arrival, passes; on a fresh connection, shortly before its 15 s
 // pre-authentication deadline. The same writes retried once the swap
 // completes are served.
@@ -1203,9 +1204,9 @@ fn http_keep_alive_save_row(token: &str, id: u64, value: i64) -> String {
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_outwaited_by_a_committed_swap_is_answered_retryably() {
-    /// Longer than the 30 s an HTTP request may take.
+    /// Longer than the 30 s an HTTP or gRPC request may take.
     const HELD_PAST_THE_WAIT_MS: &str = "32000";
-    let mut local = LocalPrimary::start_with_http(
+    let mut local = LocalPrimary::start_with_http_and_mcp(
         "hold-deadline-outwaited",
         0xc1,
         &[
@@ -1216,6 +1217,7 @@ async fn a_request_outwaited_by_a_committed_swap_is_answered_retryably() {
     )
     .await;
     let port = local.http_port.expect("HTTP");
+    let mcp_port = local.mcp.as_ref().expect("MCP").port;
     // A connection that authenticates before the migration and is kept
     // alive for a write during the swap.
     let (go, wait_for_go) = std::sync::mpsc::channel::<()>();
@@ -1249,10 +1251,121 @@ async fn a_request_outwaited_by_a_committed_swap_is_answered_retryably() {
         STARTUP_TIMEOUT,
     )
     .await;
+    let swapped = local
+        .barrier_dir
+        .join("delayed.CutoverCommittedBeforeRename@1");
     go.send(()).expect("the kept-alive connection waits");
+    // Unauthenticated liveness probes on gRPC and REST skip the swap wait and
+    // answer immediately (`NET-008`).
+    let liveness_channel = fresh_channel(&local.fixture).await;
+    let grpc_liveness = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            grpc_unary_code::<_, v1::HealthResponse>(
+                liveness_channel,
+                "/riffdb.v1.AdminService/Health",
+                v1::HealthRequest { request_id: None },
+                None,
+            ),
+        )
+        .await
+    });
+    let (rest_live_status, rest_live_body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        http_exchange(
+            port,
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+        ),
+    )
+    .await
+    .expect("unauthenticated REST liveness Health must not stall behind a committed swap");
+    assert_eq!(rest_live_status, 200, "{rest_live_body}");
+
+    // Hosted MCP anonymous and malformed-Authorization calls outwaited by the
+    // committed swap must also receive retryable 503 StorageUnavailable
+    // (ADR-0380 Amendment 4 item 2) without charging the failed-auth limiter.
+    let mcp_anon = tokio::spawn(async move {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        let started = std::time::Instant::now();
+        let (st, resp) = http_exchange(
+            mcp_port,
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{mcp_port}\r\nConnection: close\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        (st, resp, started.elapsed())
+    });
+    let mcp_malformed = tokio::spawn(async move {
+        let body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let started = std::time::Instant::now();
+        let (st, resp) = http_exchange(
+            mcp_port,
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{mcp_port}\r\nConnection: close\r\n\
+                 Authorization: Basic dXNlcjpwYXNz\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        (st, resp, started.elapsed())
+    });
+    let grpc_fresh = {
+        let mut client = local.fixture.client("primary").await;
+        let meta = local.app_meta.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let outcome = authenticated_save_row(&mut client, &meta, "grpc-outwaited", 8_004).await;
+            (outcome, started.elapsed())
+        })
+    };
     let started = std::time::Instant::now();
     let (status, response) = local.http_save_row(8_002, 3).await;
     let took = started.elapsed();
+    let (mcp_anon_status, mcp_anon_body, mcp_anon_took) =
+        mcp_anon.await.expect("anonymous MCP task");
+    let (mcp_mal_status, mcp_mal_body, mcp_mal_took) =
+        mcp_malformed.await.expect("malformed-auth MCP task");
+    let liveness_res = grpc_liveness.await.expect("gRPC liveness task");
+    assert_eq!(
+        (mcp_anon_status, mcp_mal_status),
+        (503, 503),
+        "anonymous and malformed-auth MCP requests outwaited by a committed swap must get 503 \
+         StorageUnavailable rather than 401/429 (after {mcp_anon_took:?} / {mcp_mal_took:?}): \
+         {mcp_anon_body} / {mcp_mal_body}"
+    );
+    assert!(
+        mcp_anon_body.contains("\"code\":\"storage_unavailable\"")
+            && mcp_mal_body.contains("\"code\":\"storage_unavailable\""),
+        "MCP 503 body carries StorageUnavailable: {mcp_anon_body} / {mcp_mal_body}"
+    );
+    assert!(
+        mcp_anon_took < Duration::from_secs(15) && mcp_mal_took < Duration::from_secs(15),
+        "MCP answered before the connection's pre-authentication deadline: \
+         {mcp_anon_took:?} / {mcp_mal_took:?}"
+    );
+    let liveness_code = liveness_res
+        .expect("unauthenticated gRPC liveness Health must not stall behind a committed swap");
+    assert_eq!(liveness_code, tonic::Code::Ok);
+    let _ = swapped;
+    let (grpc_outcome, grpc_took) = grpc_fresh.await.expect("fresh gRPC connection task");
+    let grpc_err = grpc_outcome.expect_err("fresh gRPC write is outwaited by the swap");
+    assert_eq!(
+        grpc_err.public_error().map(|public| public.kind()),
+        Some(PublicErrorKind::StorageUnavailable),
+        "a gRPC write on a fresh connection outwaited by the swap is answered retryably \
+         before the connection's pre-authentication deadline after {grpc_took:?}: {grpc_err:?}"
+    );
+    assert!(
+        grpc_took < Duration::from_secs(15),
+        "gRPC answered before the connection's pre-authentication deadline: {grpc_took:?}"
+    );
     let ((first, first_response), (second, second_response), second_took) =
         kept_alive.await.expect("kept-alive connection task");
     assert_eq!(first, 200, "HTTP ingress serves writes: {first_response}");
@@ -1304,6 +1417,11 @@ async fn a_request_outwaited_by_a_committed_swap_is_answered_retryably() {
         let (status, response) = local.http_save_row(id, value).await;
         assert_eq!(status, 200, "the retried write {id} is served: {response}");
     }
+    let retried_grpc =
+        authenticated_save_row(&mut local.client, &local.app_meta, "grpc-outwaited", 8_004)
+            .await
+            .expect("the retried gRPC write is served");
+    assert!(retried_grpc.commit_sequence > 0, "{retried_grpc:?}");
     local.assert_successor_serves().await;
     local.fixture.stop(&mut local.primary);
 }

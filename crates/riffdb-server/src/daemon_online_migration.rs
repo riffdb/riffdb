@@ -827,15 +827,11 @@ pub(crate) async fn execute_single_db_online_cutover(
     let _ = cutover_route.clear_active_for_swap();
     let _ = graph.begin_transport_shutdown();
     if let Err(err) = graph.quiesce_authoritative_writers_for_cutover().await {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(DaemonError::GraphShutdown(err));
     }
     if commit_on_stage(maintenance, activating).await.is_err() {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(DaemonError::MaintenanceDriver);
     }
 
@@ -844,9 +840,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     // clean close after P, which the rename discards.
     graph.shared_read_ports().release_cutover_seal();
     if let Err(err) = graph.shutdown_for_maintenance(recovery).await {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(DaemonError::GraphShutdown(err));
     }
 
@@ -854,9 +848,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     let gen_inputs = match GenerationInputs::load(config) {
         Ok(inputs) => inputs,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(err);
         }
     };
@@ -882,18 +874,14 @@ pub(crate) async fn execute_single_db_online_cutover(
     })
     .await
     .map_err(|_| {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         DaemonError::MaintenanceDriver
     })?;
 
     let startup = match open_res {
         Ok(startup) => startup,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(err);
         }
     };
@@ -901,9 +889,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     let build = match build_info(&startup) {
         Ok(b) => b,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(err);
         }
     };
@@ -933,9 +919,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     {
         Ok(g) => g,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(DaemonError::GraphBuild(err));
         }
     };
@@ -951,9 +935,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     )
     .await
     {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(err);
     }
     drop(audit_freeze);
@@ -1343,40 +1325,30 @@ pub(crate) async fn execute_multi_db_online_cutover(
     generation.lifecycle = Arc::clone(&next_lifecycle);
     generation.routing = next_routing;
     let mut old_graph = generation.graph.take().ok_or_else(|| {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         DaemonError::MaintenanceDriver
     })?;
     let _ = old_graph.begin_transport_shutdown();
     if let Err(err) = old_graph.quiesce_authoritative_writers_for_cutover().await {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(DaemonError::GraphShutdown(err));
     }
     let commit_profile = config.redb_commit_profile();
     if commit_on_stage(&maintenance, activating).await.is_err() {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(DaemonError::MaintenanceDriver);
     }
     // The predecessor's writers have stopped: clear the store flag so its
     // close can record the clean close the rename discards.
     old_graph.shared_read_ports().release_cutover_seal();
     if let Err(err) = old_graph.shutdown_for_maintenance(recovery).await {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(DaemonError::GraphShutdown(err));
     }
     let gen_inputs = match GenerationInputs::load(config) {
         Ok(inputs) => inputs,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(err);
         }
     };
@@ -1402,17 +1374,13 @@ pub(crate) async fn execute_multi_db_online_cutover(
     })
     .await
     .map_err(|_| {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         DaemonError::MaintenanceDriver
     })?;
     let startup = match open_res {
         Ok(startup) => startup,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(err);
         }
     };
@@ -1420,9 +1388,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
     let build = match build_info(&startup) {
         Ok(build) => build,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(err);
         }
     };
@@ -1444,9 +1410,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
     {
         Ok(graph) => graph,
         Err(err) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            cutover_route.stop();
             return Err(DaemonError::GraphBuild(err));
         }
     };
@@ -1460,9 +1424,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
     )
     .await
     {
-        cutover_route
-            .gate()
-            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        cutover_route.stop();
         return Err(err);
     }
     drop(audit_freeze);

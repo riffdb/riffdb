@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -486,6 +487,12 @@ impl CutoverHoldGate {
 pub(crate) struct CutoverHoldRoute {
     active: Mutex<Option<ActiveGenerationRoutes>>,
     gate: Arc<CutoverHoldGate>,
+    /// Wakes the requests waiting for routes to authenticate against once
+    /// routes are installed, or routing stops (`ADR-0380` Amendment 4 item 2).
+    installed: Notify,
+    #[cfg(test)]
+    swap_waiter_entered: Notify,
+    stopped: AtomicBool,
 }
 
 impl fmt::Debug for CutoverHoldRoute {
@@ -496,7 +503,7 @@ impl fmt::Debug for CutoverHoldRoute {
 
 impl CutoverHoldRoute {
     pub(crate) fn new(active: ActiveGenerationRoutes) -> Arc<Self> {
-        Self::with_gate(active, Arc::new(CutoverHoldGate::new()))
+        Self::with_gate(active, Arc::new(production_gate()))
     }
 
     pub(crate) fn new_initializing(lifecycle: Arc<ProductionLifecycleRoute>) -> Arc<Self> {
@@ -513,12 +520,19 @@ impl CutoverHoldRoute {
         Arc::new(Self {
             active: Mutex::new(Some(active)),
             gate,
+            installed: Notify::new(),
+            #[cfg(test)]
+            swap_waiter_entered: Notify::new(),
+            stopped: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn install_active(&self, next: ActiveGenerationRoutes) {
-        let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(next);
+        {
+            let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            *slot = Some(next);
+        }
+        self.installed.notify_waiters();
     }
 
     #[must_use]
@@ -535,13 +549,16 @@ impl CutoverHoldRoute {
             .take()
     }
 
-    /// Installs the newly opened `v2` routes and releases all FIFO-parked callers.
+    /// Installs the newly opened `v2` routes and releases all FIFO-parked
+    /// callers, then wakes the requests that waited for routes to
+    /// authenticate against: they authenticate behind the parked callers.
     pub(crate) fn install_and_release(&self, next: ActiveGenerationRoutes) {
         {
             let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             *slot = Some(next);
         }
         self.gate.release_hold();
+        self.installed.notify_waiters();
     }
 
     /// Stops routing permanently on server shutdown.
@@ -550,6 +567,8 @@ impl CutoverHoldRoute {
             let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             *slot = None;
         }
+        self.stopped.store(true, Ordering::Release);
+        self.installed.notify_waiters();
         self.gate.fail_hold(PublicError::storage_unavailable());
     }
 
@@ -584,36 +603,62 @@ impl CutoverHoldRoute {
             .clone()
     }
 
-    /// Waits, without holding a thread, until a hosted MCP or HTTP request
-    /// can authenticate on this database (`ADR-0380` Amendment 3 item 3).
-    ///
-    /// While the local swap holds every class, the predecessor's routes are
-    /// gone and the successor's not yet installed, so the request parks in
-    /// the gate's FIFO as a read: a committed swap is waited out until it
-    /// releases (installing the successor) or fails, and the wait ends at the
-    /// request's own `deadline`. Outside the swap it returns at once. The
-    /// permit is returned before the caller authenticates, so no request
-    /// holds the swap's drain. Authentication itself never waits
-    /// ([`CredentialAuthenticator::authenticate`] on this route reads the
-    /// installed routes), so no thread is held across a swap.
-    ///
-    /// However the wait ends (released, its deadline passed, the gate's
-    /// waiter cap full, or the hold failed), the caller then authenticates:
-    /// when no route is installed by then, that answers
-    /// [`AuthenticationFailure::Unavailable`], which every transport answers
-    /// as retryable storage unavailability (`ADR-0380` Amendment 3 item 8),
-    /// never as a refused credential.
-    pub(crate) async fn wait_for_authentication(&self, deadline: tokio::time::Instant) {
-        match self.gate.try_acquire(CutoverHoldClassV1::Read) {
-            CutoverPermitAttempt::Immediate(guard) => drop(guard),
-            CutoverPermitAttempt::Rejected(_) => {}
-            CutoverPermitAttempt::Parked(parked) => {
-                if let Ok(Ok(guard)) = tokio::time::timeout_at(deadline, parked).await {
-                    drop(guard);
-                }
+    fn routes_installed(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Waits, holding no thread, no inbound permit and no gate waiter slot,
+    /// until this database has routes to authenticate against (`ADR-0380`
+    /// Amendment 4 item 2), or `until` passes; returns whether routes are
+    /// installed. Outside a committed swap it returns at once. A request
+    /// authenticates only after this wait, so only an authenticated request
+    /// ever parks in the gate (item 1). Routing stopped for shutdown ends the
+    /// wait with no routes.
+    pub(crate) async fn wait_for_successor_routes(&self, until: tokio::time::Instant) -> bool {
+        loop {
+            let notified = self.installed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.routes_installed() {
+                return true;
+            }
+            if self.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            #[cfg(test)]
+            self.swap_waiter_entered.notify_waiters();
+            if tokio::time::timeout_at(until, notified).await.is_err() {
+                return self.routes_installed();
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn swap_waiter_entered(&self) -> &Notify {
+        &self.swap_waiter_entered
+    }
+}
+
+/// The gate a database's routes use: 4,096 waiters and a 3 s park ceiling.
+/// Fixture builds only: `RIFFDB_TEST_CUTOVER_MAX_WAITERS=<n>` lowers the
+/// waiter bound, so a test can show that only authenticated callers take
+/// waiter slots (`ADR-0380` Amendment 4 item 8).
+fn production_gate() -> CutoverHoldGate {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(waiters) = std::env::var("RIFFDB_TEST_CUTOVER_MAX_WAITERS")
+        .ok()
+        .and_then(|waiters| waiters.parse::<usize>().ok())
+        .filter(|waiters| *waiters > 0)
+    {
+        return CutoverHoldGate::with_bounds(
+            waiters,
+            Duration::from_millis(CUTOVER_HOLD_MAX_DURATION_MS),
+        );
+    }
+    CutoverHoldGate::new()
 }
 
 impl CredentialAuthenticator for CutoverHoldRoute {
@@ -623,7 +668,7 @@ impl CredentialAuthenticator for CutoverHoldRoute {
         context: &AuthenticationContext,
     ) -> Result<AuthenticatedPrincipal, AuthenticationFailure> {
         // Never waits: a hosted transport waits asynchronously first
-        // (`Self::wait_for_authentication`).
+        // (`Self::wait_for_successor_routes`).
         let Some(active) = self.current_active() else {
             return Err(AuthenticationFailure::Unavailable);
         };
@@ -643,6 +688,20 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
         class: CutoverHoldClassV1,
     ) -> Option<CutoverPermitAttempt> {
         Some(self.gate.try_acquire(class))
+    }
+
+    fn awaiting_successor_routes(&self) -> bool {
+        !self.routes_installed()
+    }
+
+    fn wait_for_successor_routes(
+        &self,
+        until: std::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(CutoverHoldRoute::wait_for_successor_routes(
+            self,
+            tokio::time::Instant::from_std(until),
+        ))
     }
 
     fn admit_follower_promotion(&self) -> Option<Arc<dyn FollowerPromotionApplication>> {

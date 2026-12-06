@@ -6637,23 +6637,19 @@ where
                         self.pre_auth_pool.try_acquire(peer_ip),
                     ) {
                         (Ok(permit), Some(pre_auth_permit)) => {
-                            let pre_auth_deadline =
-                                tokio::time::Instant::now() + self.pre_auth_timeout;
+                            let deadline = tokio::time::Instant::now() + self.pre_auth_timeout;
                             return Poll::Ready(Some(Ok(AdmittedConnection {
                                 io,
                                 _permit: permit,
-                                auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
+                                auth: crate::connection_auth::ConnectionAuthState::unauthenticated_until(
                                     pre_auth_permit,
+                                    deadline,
                                 ),
                                 idle_timeout: self.idle_timeout,
                                 read_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
                                 write_idle: Box::pin(tokio::time::sleep(self.idle_timeout)),
-                                pre_auth_read: Box::pin(tokio::time::sleep_until(
-                                    pre_auth_deadline,
-                                )),
-                                pre_auth_write: Box::pin(tokio::time::sleep_until(
-                                    pre_auth_deadline,
-                                )),
+                                pre_auth_read: Box::pin(tokio::time::sleep_until(deadline)),
+                                pre_auth_write: Box::pin(tokio::time::sleep_until(deadline)),
                             })));
                         }
                         _ => drop(io),

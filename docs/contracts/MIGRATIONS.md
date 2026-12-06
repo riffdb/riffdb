@@ -135,16 +135,31 @@ that runs past 3 s delays them and refuses none; a write whose own request
 deadline passes while it waits gets the deadline outcome, over gRPC, on an
 application session, and over HTTP and MCP ingress. A request's deadline is
 taken once, on its arrival: time spent parked counts against it, and the
-service call after the park gets only what is left. A request that arrives
-while the swap has the predecessor's routes down waits for the successor
-the same way, without holding a server thread. If its deadline passes
-first, or on a connection that has not authenticated yet shortly before the
-connection's 15 s pre-authentication limit, it is answered as retryable
-storage unavailability: HTTP `503` with code `storage_unavailable`, MCP
+service call after the park gets only what is left.
+
+Only a request that has authenticated against its database parks, and only
+it takes an inbound request permit (`ADR-0380` Amendment 4). A request with
+no credential, or one that fails to authenticate, is answered at once with
+its usual refusal (`UNAUTHENTICATED`, the `riffdb.app.v1`
+`AuthorizationDenied` envelope, or `401`) and holds neither a waiter slot nor
+a permit, so anonymous requests cannot fill the gate or the 256 gRPC inbound
+permits. A request that arrives while the swap has the predecessor's routes
+down has nothing to authenticate against yet: it waits for the successor's
+routes holding no server thread, permit or waiter slot, then authenticates
+and is served. If its deadline passes first, or on a connection that has not
+authenticated yet shortly before the connection's 15 s pre-authentication
+limit (gRPC included), it is answered as retryable storage unavailability,
+whatever its credential: HTTP `503` with code `storage_unavailable`, MCP
 `503` without charging the pre-authentication rate limit, and gRPC
-`UNAVAILABLE`. A valid credential is never refused with `401` for it. The
-4,096-waiter cap still bounds the park, and a request refused by a full cap
-gets the same retryable answer. A process that stops at the commit point restarts
+`UNAVAILABLE` (the `StorageUnavailable` envelope on `riffdb.app.v1`); a gRPC
+request whose own deadline has passed gets the deadline outcome. A valid
+credential is never refused with `401` for it. Any caller can therefore tell
+by timing that a swap is in progress, and nothing more. `StreamChangelog`,
+`PromoteFollower` and `DemotePrimaryToFollower`, which skip the gate,
+authenticate first and wait the same way. A restore and the control-plane RPCs take their gate permit in their handler,
+after authenticating or checking the member certificate; bootstrap
+`CreateCapability` and credentialed `Health` take none. The 4,096-waiter cap bounds the authenticated requests
+parked, and one refused by a full cap gets the same retryable answer. A process that stops at the commit point restarts
 either `Proposed`, which start-up withdraws before the cutover is tried
 again, or `Activating`, which start-up completes.
 

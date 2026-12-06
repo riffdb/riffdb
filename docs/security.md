@@ -48,6 +48,16 @@ provider or feature-set change. See the
   Unauthenticated health stays constant: gRPC `Health` with no request id,
   credential or database metadata, and `GET /v1/health` without
   `Authorization`, report only that the process is alive.
+- Only an authenticated request parks behind a contract cutover or holds an
+  inbound request permit (`ADR-0380` Amendment 4). A caller that fails
+  authentication gets the answer above at once, during a cutover as at any
+  other time, and holds no waiter slot and no permit, so anonymous requests can
+  fill neither the gate's 4,096 waiter slots nor gRPC's 256 inbound permits,
+  and cannot fail an authenticated write. While a committed swap has no routes
+  to authenticate against, a request waits for the successor's routes holding
+  neither, then authenticates. That wait shows by timing that a swap is in
+  progress, and nothing else; see
+  [contract migrations](contracts/MIGRATIONS.md#cutover-holds-deadlines-and-retries).
 - Administrative V3 replication requires the explicit `ReplicateChangelog`
   permission, global tenant scope and all partitions. Application-role grants
   and bootstrap convenience capabilities cannot carry it. Each release uses

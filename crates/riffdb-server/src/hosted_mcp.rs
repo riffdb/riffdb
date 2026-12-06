@@ -892,33 +892,63 @@ async fn proxy(
     let Some((registration, cutover_route)) = registration else {
         return inactive_database_rejection();
     };
-    // While a committed cutover swaps this database's generation the request
-    // waits here, without holding a thread, at most until its own deadline;
-    // authentication inside the MCP service never waits (`ADR-0380`
-    // Amendment 3 item 3). On a connection not yet authenticated it also
-    // stops shortly before the connection's pre-authentication deadline, so
-    // the request is answered, retryably if no route is installed by then.
-    if let Some(route) = cutover_route {
-        route
-            .wait_for_authentication(
-                auth.as_deref()
-                    .and_then(crate::connection_auth::ConnectionAuthState::pre_auth_answer_deadline)
-                    .map_or(Instant::from_std(arrival_deadline), |connection| {
-                        connection.min(Instant::from_std(arrival_deadline))
-                    }),
-            )
-            .await;
-    }
     let Ok(mut connection) = registration.service_for_peer(peer) else {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(Body::empty())
             .expect("the static MCP peer rejection response is valid");
     };
+    // While a committed cutover swap has no routes for this database to
+    // authenticate against, the request waits here for the successor's,
+    // holding no thread and no gate waiter slot, at most until its own
+    // deadline; authentication inside the MCP service never waits, and only
+    // an authenticated request reaches the gate (`ADR-0380` Amendment 4
+    // items 1 and 2). On a connection not yet authenticated it also stops
+    // shortly before the connection's pre-authentication deadline, so the
+    // request is answered retryable 503 `StorageUnavailable` without charging
+    // the failed-authentication rate limiter if no route is installed by then.
+    if let Some(route) = cutover_route {
+        let until = auth
+            .as_deref()
+            .and_then(crate::connection_auth::ConnectionAuthState::pre_auth_answer_deadline)
+            .map_or(Instant::from_std(arrival_deadline), |connection| {
+                connection.min(Instant::from_std(arrival_deadline))
+            });
+        if !route.wait_for_successor_routes(until).await {
+            return swap_storage_unavailable_response();
+        }
+    }
     match crate::connection_auth::scope_connection_auth(auth, connection.call(request)).await {
         Ok(response) => response.map(Body::new),
         Err(never) => match never {},
     }
+}
+
+fn swap_storage_unavailable_response() -> Response<Body> {
+    let public_error = riffdb_errors::PublicError::storage_unavailable();
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": serde_json::Value::Null,
+        "error": {
+            "code": -32000,
+            "message": public_error.safe_message(),
+            "data": {
+                "code": public_error.code(),
+                "message": public_error.safe_message(),
+                "class": "unavailable",
+                "recovery_action": "retry",
+            },
+        }
+    });
+    let body = serde_json::to_vec(&payload)
+        .map(Body::from)
+        .unwrap_or_else(|_| Body::empty());
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("the static MCP storage-unavailable response is valid")
 }
 
 /// The answer for a configured database whose hosted MCP route is not
