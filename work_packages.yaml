@@ -45740,12 +45740,15 @@ work_packages:
   name: Member streams write no audit row, and a switchover closes admission only for an attached target
   tier: guarantee
   depends_on: [WP-984]
-  objective: Implement ADR-0387 Amendment 8, accepted 2026-12-05 at 006a67405. A control-plane member
-    stream appends no service-audit row and is logged as RDB-LOG-0313 and RDB-LOG-0314 (items 1 and
-    2); a primary closed for a hand-off serves member streams (item 3); a switchover closes admission
-    only for an attached, acknowledging target (item 4); and a reverted hold reopens before it
-    answers and holds off another close for one lease (item 5). It lands after the fix-flakes-030
-    branch, whose RDB-LOG-0312 rate limit the new lines follow.
+  objective: Implement ADR-0387 Amendment 8 (accepted 2026-12-05 at 006a67405) and Amendment 9
+    (accepted 2026-12-06 at 7954dda09). A control-plane member stream appends no service-audit row
+    and is logged as RDB-LOG-0313 and RDB-LOG-0314 (Amendment 8 items 1 and 2); a primary closed for
+    a hand-off serves member streams (item 3); a switchover requires its target to hold an
+    established member stream and waits at most one lease, with admission open, for the target to
+    acknowledge the durable tail before repeating step 1 and closing admission (Amendment 9 item 1,
+    replacing Amendment 8 item 4); and a reverted hold reopens before it answers and holds off
+    another close for one lease (Amendment 8 item 5, Amendment 9 item 2). It lands after the
+    fix-flakes-030 branch, whose RDB-LOG-0312 rate limit the new lines follow.
   requirements: [CPC-005, CPC-013]
   required_adrs: [ADR-0387, ADR-0393, ADR-0410, ADR-0413, ADR-0416]
   allowed_paths:
@@ -45763,19 +45766,89 @@ work_packages:
   - release/RELEASE_NOTES.md
   - crates/riffdb-cli/src/cli.rs
   deliverables:
-  - "Items 1 and 3: the transport's member binding reaches the service; a member-bound StreamChangelog appends no audit row, is served while admission is closed for a hand-off and refused before it starts while closed for any other reason; every unbound stream keeps its audit."
+  - "Items 1 and 3: the transport's member binding reaches the service; a member-bound StreamChangelog appends no audit row, validates pre-start cancellation and request selection as an audited stream does, is served while admission is closed for a hand-off and refused before it starts while closed for any other reason; every unbound stream keeps its audit."
   - "Item 2: RDB-LOG-0313 and RDB-LOG-0314 with node id, phase and reason class only, rate-limited per member, code and reason with a suppressed count and a bounded tracked set, documented in the operations handbook."
-  - "Items 4 and 5: the attached-target precondition before the hold, the revert reopening before the answer, and the one-lease hold-off after a reverted hold."
-  - "The four obligations' proofs, the two real-daemon tests run RED on main first, and the two existing tests updated for items 3 and 4."
+  - "Amendment 9 item 1 and Amendment 8 item 5: the established-member-stream attachment check, the bounded catch-up wait with admission open and repeated step-1 check before the hold, the revert reopening before the answer, and the one-lease hold-off after a reverted hold."
+  - "The five obligations' proofs, the real-daemon tests run RED first, and the existing lagging-target and closed-writer tests updated for Amendment 8 item 3 and Amendment 9 item 1."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1025
   - ./scripts/ci-all
-  exit_gate: a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over and
-    a_switchover_to_a_detached_target_is_refused_before_admission_closes pass on real daemons, and
-    a_reused_switchover_request_id_with_another_target_is_refused no longer stalls under load.
+  exit_gate: a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over,
+    a_switchover_to_a_detached_target_is_refused_before_admission_closes and
+    a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli pass on real
+    daemons, and a_reused_switchover_request_id_with_another_target_is_refused no longer stalls under
+    load.
   standing_design_tests:
-    interface_safety: No field, refusal, setting or command is added; no caller chooses whether a stream is audited, and an application-listener stream cannot obtain the member binding.
-    scale: Two fewer audit rows per member stream; the log rate limit tracks at most MAX_CLUSTER_MEMBERS times its code-and-reason pairs; one timestamp per stream and one per primary.
+    interface_safety: No field, refusal, setting or command is added; no caller chooses whether a stream is audited, an application-listener stream cannot obtain the member binding, and the bounded catch-up wait keeps admission open so writes and reads are never paused for a target that cannot catch up.
+    scale: Two fewer audit rows per member stream; the log rate limit tracks at most MAX_CLUSTER_MEMBERS times its code-and-reason pairs; zero per-stream timestamps, one bounded wait per switchover on existing acknowledgements, and one timestamp per primary for the retry bound.
+  closure:
+    status: complete
+    completed_at: '2026-12-06'
+    requirements_satisfied: [CPC-005, CPC-013]
+    evidence: >-
+      Branch fix-switchover-hang on main f9c780f97 - RED at 212eac93a and GREEN across
+      846fdc691, 323d06a64, cc33b67a6, 171e68624, a806d0f86, f4528c096 and review-fix commit
+      e6f50862f. All five ADR-0387 obligations owned by WP-1025 are proven -
+      member-stream-reopens-during-hand-off
+      (a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over, RED on 212eac93a with
+      TARGET_BEHIND on every retry while reopens were refused during the hold, tightened in e6f50862f
+      to advance S_handoff past T before dropping the stream and to assert member-stream-established
+      after member-stream-ended source_closed, and verified RED by mutating member_stream_admission
+      to refuse during hand-off), switchover-precondition-and-retry-bound
+      (a_switchover_to_a_detached_target_is_refused_before_admission_closes, RED closing admission
+      for a detached target, GREEN answering TARGET_BEHIND with no hold and enforcing the one-lease
+      hold-off after a reverted hold), member-stream-admission-unaudited
+      (a_member_stream_is_admitted_unaudited_only_while_closed_for_a_hand_off, upgraded in e6f50862f
+      to drive RiffDbService stream_member_changelog and stream_changelog across open,
+      hand-off-closed, other-closed and follower states with zero member-stream audit rows and
+      source.opens == 0 on closed refusals), member-stream-log-rate-limit
+      (each_member_stream_line_is_logged_at_most_once_a_minute, proving the 60 s per-member-and-key
+      rate limit, suppressed count and MAX_CONTROL_MEMBERS_V1 * KEYS bound for RDB-LOG-0313 and
+      RDB-LOG-0314), and switchover-waits-for-target-catch-up
+      (a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli, RED
+      cluster_target_behind on a quiet cluster after stream reopen, GREEN on cli.once at the first
+      attempt). Adversarial review fix in e6f50862f - StreamAudit::MemberStream now checks pre-start
+      cancellation/deadline and request.checked_audit_targets() before source.open; on the unpatched
+      daemon a_member_stream_validates_its_request_before_the_source_opens was RED (a resumed
+      Bootstrap on the cluster listener with manifest.epoch < request.leadership_epoch returned
+      Manifest instead of InvalidPosition, bypassing CPC-027) and GREEN after, supplemented by
+      member_stream_validates_request_and_cancellation_before_opening_the_source in riffdb-service.
+      At e6f50862f ./scripts/acceptance --wp WP-1025 --base main passed 20 of 21 steps on the first
+      run (check-allowed-paths, cargo fmt, cargo clippy -D warnings with zero warnings in both
+      all-features and default-features builds, check-generated including CLI reference 165 commands,
+      check-version-topology, handbook check, check-requirement-coverage 882 of 882 claimed and 627
+      proven, check-adr-obligations 388 of 388 proven, adr-new --self-test, adr-index --check,
+      check-acceptance-commits, check-performance-freeze, check-named-artifacts and --self-test,
+      check-file-size-guard, check-panic-allowances, check-production-prints and --self-test,
+      check-container-startup, and check-helm-render); in cargo nextest --profile ci 2,827 of 2,831
+      tests passed on the first run (every switchover, member_streams, cluster_cli and riffdb-service
+      test passed), and the 4 unrelated shared-host load failures
+      (acknowledgement::quorum_releases_every_write_while_the_source_reclaims_history,
+      journaled_outbox_crash::journaled_transition_crash_at_each_step_applies_exactly_once, and both
+      consumer_acknowledgement_prefix tests) passed 4 of 4 rerun at NEXTEST_TEST_THREADS=1.
+    decisions_taken:
+    - A member stream registry in riffdb-server (member_streams::STREAMS, bounded at 256 open
+      streams) tracks established member streams so cluster switchover checks target attachment in
+      O(open streams) with zero per-stream timestamps, while catch-up is judged on the target hold's
+      counted registration progress across any stream under the primary's epoch (ADR-0387 Amendment
+      9 item 1).
+    - StreamAudit::MemberStream runs the same pre-start cancellation/deadline check and
+      request.checked_audit_targets() validation as StreamAudit::Audited before source.open, skipping
+      only the service-audit lifecycle and durable audit appends.
+    - The RDB-LOG-0313 and RDB-LOG-0314 rate-limit map is bounded at MAX_CONTROL_MEMBERS_V1 * 22
+      entries, evicting expired entries older than 60 s first and then the oldest entry so a churned
+      membership never grows unboundedly.
+    - 'Test-only hooks RIFFDB_TEST_MEMBER_STREAMS_REFUSED, RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM, RIFFDB_TEST_SWITCHOVER_CAUGHT_UP_HOLD, member_streams::Stream.close, Registered::close_signal and member-stream-ended observation lines are gated behind #[cfg(feature = "test-fixtures")] and absent from shipped binaries.'
+    hazards: >-
+      A switchover can take about 3L plus the drain (Amendment 9 Consequences - up to L for
+      the open-admission catch-up wait, up to L for step 3's hand-off acknowledgement wait, and up to
+      L for step 6's designation wait), so deployments configuring L above about 10 s exceed the
+      default 30 s client deadline and see an unknown outcome resolved by retrying the same
+      request_id. Open member streams past the 256-entry registry ceiling are still served, and a
+      switchover to an untracked stream's member fails closed with TARGET_BEHIND rather than closing
+      admission blind; the replication source itself caps concurrent streams at 16. The one-lease
+      retry hold-off after a reverted hold lives in process memory (REOPENED), which matches
+      enable_leader_restore being off across a restart.
 - id: WP-1026
   name: Hidden rows change no observable answer, with fixed hidden-work ceilings and per-caller positions
   tier: guarantee
