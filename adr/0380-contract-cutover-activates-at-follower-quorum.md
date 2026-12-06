@@ -164,76 +164,18 @@ never fails because of a cutover.
 8. **Interface safety.** No application, CLI, MCP, SDK or configuration surface changes. No caller can extend the hold, activate past D, withdraw after `Activating`, or change the bound; pause and resume remain the only controls. A writer parks at most once per attempt: within the ceiling while the attempt can still end, and after `Activating` until the release or its own deadline. No write is refused because of a cutover; the waiter cap of 4,096 still bounds the park.
 9. **Proofs (WP-1013).** Real daemons under production durability, written first and RED on main, in `tests/storage_recovery/online_cutover_hold_deadline.rs`: `a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write` (a test-fixtures delay before the commit point on the first two attempts, under local and quorum acknowledgement: no write fails, two `Deadline` withdrawals, the follower's markers deleted, then activation); `an_overrunning_committed_swap_delays_parked_writes_without_failing_them` (a test-fixtures delay after `Activating` pushes the swap past 3 s: every parked write succeeds on the successor, and one whose own deadline passes gets the deadline outcome); `a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion` (a process kill just before and just after the `Activating` write); `exhausted_attempts_pause_with_the_cause_in_status` (a persistent delay: ten attempts, then `PAUSED` with `last_withdrawal = DEADLINE` and no failed write; resume cuts over once it is lifted). **[U] Verify first, stop if false:** under the WP-1009 load the committed phase stays within 1,550 ms once the stage opens before the hold.
 
-### Amendment 4: authenticate, then park (proposed 2026-12-05; exact text not yet accepted)
+### Amendment 4: authenticate, then park (proposed 2026-12-05, revised 2026-12-06; exact text not yet accepted)
 
-The review of ADR-0391 Amendment 1 at 0a21c7e78 found that the cutover gate
-admits before authentication. **[R]** On gRPC the transport takes the
-`CutoverHoldGate` permit, and parks, before `pre_admit_http_request`
-authenticates (`server.rs`, the inbound `call`). Hosted MCP and HTTP ingress
-park in the gate's FIFO as a read before they authenticate
-(`wait_for_authentication`, item 3 of Amendment 3). An anonymous caller
-therefore sees a cutover by timing, and its parked requests take the
-`CUTOVER_HOLD_MAX_WAITERS` slots (4,096). Once those are full, every
-authenticated write gets `StorageUnavailable`, which breaks "a write never
-fails because of a cutover". Maintainer decision, 2026-12-05: authenticate,
-then park.
+The review of ADR-0391 Amendment 1 at 0a21c7e78 found that admission to the cutover gate precedes authentication. **[R]** On gRPC, `GrpcInboundService::call` takes a global inbound permit (`MAX_CONCURRENT_GRPC_INBOUND_REQUESTS`, 256, `server.rs:673`, `:1834`), then the `CutoverHoldGate` permit, and parks, all before `pre_admit_http_request` authenticates. REST takes an in-flight permit first as well (`http_ingress.rs:817`). Hosted MCP and HTTP ingress park in the gate's FIFO as a read before they authenticate (`wait_for_authentication`, `cutover_hold_gate.rs:606`, Amendment 3 item 3). An anonymous caller therefore sees a cutover by timing. Its parked requests also hold inbound permits, and on gRPC the 256-permit cap runs out before the 4,096 waiter slots: one remote peer may hold 16 pre-authentication connections of 64 streams each. Authenticated requests then get `Overloaded`, or `StorageUnavailable` once the waiter slots fill, which breaks "a write never fails because of a cutover". Maintainer decision, 2026-12-05: authenticate, then park.
 
-1. **Order.** On every surface the gate covers, a request selects its
-   database, authenticates against that database's security context, and only
-   then takes a gate permit. Surfaces: unary and streaming gRPC, multiplexed
-   sessions, hosted MCP, HTTP ingress, administrative RPCs, consumer pull and
-   acknowledgement, reactions and reimport. A caller that fails authentication
-   gets ADR-0391 Amendment 1's answer at once: `UNAUTHENTICATED`, the
-   `riffdb.app.v1` `AuthorizationDenied` envelope, or `401`. It never parks
-   and never holds a waiter slot. Only an authenticated caller parks, and the
-   principal it was authenticated as is the one admitted after release.
-2. **The security context is unchanged across the swap.** The capability facts
-   a credential is checked against are the same before and after activation,
-   because capability writes are write-class and park. The digest keys are
-   per process. While the predecessor is open (proposal mode, before
-   `Activating`), authentication reads them there. In the committed phase the
-   predecessor is closed and the successor is not yet installed, so for that
-   window there is nothing to read them from. A request arriving then waits
-   for the successor's routes to be installed, then authenticates, then takes
-   its permit. The wait is bounded by the swap budget, by the request's own
-   deadline and, before a connection is authenticated, by its pre-authentication
-   deadline (Amendment 3 item 3). It takes no waiter slot. Listener bounds and
-   the per-peer pre-authentication rate limit bound how many requests can wait
-   this way. An anonymous caller can therefore see a committed swap of at most
-   the swap budget by timing. It cannot fill the waiter slots or fail an
-   authenticated write.
-3. **Routes that skip the gate.** `StreamChangelog`, `PromoteFollower` and
-   `DemotePrimaryToFollower` bypass the gate at the transport (decision 3).
-   They also authenticate first. In the swap window they wait as item 2
-   describes, and only an authenticated caller gets their `StorageUnavailable`.
-4. **Database aliases are not secret.** A caller may infer from timing that an
-   alias exists, the same way it can infer a hostname. Answers stay identical
-   (ADR-0391 Amendment 1, decision 5). No dummy lookup is added, and `MDB-005`
-   is unchanged.
-5. **SPEC.** In `MIG-022`, the acceptance commit replaces "behind the bounded
-   `CutoverHoldGate` (at most 4,096 waiters," with "behind the bounded
-   `CutoverHoldGate`, which admits and parks only a request already
-   authenticated against the database (at most 4,096 waiters,".
-6. **Interface safety.** No field, flag or configuration is added, and no
-   caller can choose the order. The waiter bound now limits authenticated
-   callers only, and an anonymous caller can neither take nor exhaust it.
-7. **Proofs.** All run on real daemons under production durability, are
-   written first, and must be RED on main. They are tagged `MIG-022, NET-008`
-   in `tests/storage_recovery/online_cutover_hold_deadline.rs`.
-   - `an_anonymous_caller_neither_parks_nor_holds_a_waiter_slot_during_a_cutover`:
-     a cutover is held open by the test-fixtures delay before the commit
-     point. Anonymous and unissued-credential writes on gRPC, a
-     `riffdb.app.v1` RPC, REST and hosted MCP are answered before the
-     release, with their Amendment 1 answers. The gate's waiter count stays
-     zero. With the waiter bound lowered to 4 through test fixtures, 16
-     anonymous writes leave an authenticated write parked, and that write
-     then succeeds.
-   - `a_request_in_the_committed_swap_authenticates_after_the_successor_installs`:
-     the test-fixtures delay after `Activating` holds the swap open. An
-     authenticated write succeeds on the successor. An anonymous one gets
-     `UNAUTHENTICATED` after the install without holding a waiter slot.
-     `StreamChangelog`, `PromoteFollower` and `DemotePrimaryToFollower`
-     without a credential answer `UNAUTHENTICATED`, not `StorageUnavailable`.
+1. **Order.** On every surface the gate covers, a request selects its database, authenticates against that database's security context, and only then takes an inbound permit and a gate permit. These surfaces are unary and streaming gRPC, multiplexed sessions, hosted MCP, HTTP ingress, administrative RPCs, consumer pull and acknowledgement, reactions and reimport. A caller that fails authentication gets ADR-0391 Amendment 1's answer at once: `UNAUTHENTICATED`, the `riffdb.app.v1` `AuthorizationDenied` envelope, or `401`. It never parks, and it holds neither an inbound permit nor a waiter slot. Only an authenticated caller parks. The principal it was authenticated as is the one admitted after release. That is normal request-start authentication. The service also reloads current capability state at its policy safe point when the request executes (`CurrentPolicyPort::authorize`, `ports.rs:346`). So a revocation queued ahead in the FIFO, which commits before a parked write that was authenticated earlier, denies that write when it executes.
+2. **The committed swap.** The capability facts a credential is checked against are the same before and after activation. Capability writes are write-class (`CreateCapability` and `RevokeCapability`, `service_operation_cutover_hold.rs:22-23`) and park, and the digest keys are per process. While the predecessor is open, which covers proposal mode until `Activating`, authentication reads it. In the committed phase the predecessor is closed and the successor not yet installed, so there is nothing to read. A request arriving then waits for the successor's routes to be installed, then authenticates, then takes its permits. A request waiting for the successor holds no inbound request permit and no waiter slot; it takes its inbound permit after authentication. The wait ends when the successor's routes are installed, at the request's own deadline, or shortly before the connection's pre-authentication deadline, whichever comes first, on every surface including gRPC. The gRPC wait gains the pre-authentication answer deadline that hosted MCP (`hosted_mcp.rs:905`) and HTTP (`http_ingress.rs:956`) already apply. The committed phase is sized by the swap budget but may overrun it (Amendment 3 item 3), so an anonymous caller can observe a committed swap of that phase's duration by timing. A request whose wait ends before the install gets retryable `StorageUnavailable` on every surface: gRPC `UNAVAILABLE` with that public error, the `riffdb.app.v1` envelope, and `503` on REST and hosted MCP, as MCP answers today. A gRPC caller whose own deadline has already passed sees its deadline outcome, as today. This tells the caller only that a swap was in progress, which the same caller can already learn by timing, and that bit is accepted. The bound on these waiters is the pre-authentication connection pools, not a rate limiter: at most 256 connections per listener and 16 per remote peer, each with at most `max_streams_per_connection` streams (64 by default on gRPC, 1 on HTTP/1.1). The per-peer failed-authentication limiter is charged only after a failed authentication, and only on MCP, so it bounds nothing here. This item supersedes Amendment 3 item 3's park of a not-yet-authenticated hosted MCP or HTTP request as a read waiter (`wait_for_authentication`). An anonymous caller can neither take nor exhaust an inbound permit or a waiter slot, so it cannot fail an authenticated request.
+3. **Routes that skip the gate.** `StreamChangelog`, `PromoteFollower` and `DemotePrimaryToFollower` bypass the gate at the transport (decision 3). They also authenticate first. In the swap window they wait as item 2 describes, holding no inbound permit while they wait, and only an authenticated caller gets their `StorageUnavailable`.
+4. **Database aliases are not secret.** A caller may infer from timing that an alias exists, as it can a hostname. The answers stay identical (ADR-0391 Amendment 1, decision 5). No dummy lookup is added, and `MDB-005` is unchanged.
+5. **SPEC.** In `MIG-022`, the acceptance commit replaces "behind the bounded `CutoverHoldGate` (at most 4,096 waiters," with "behind the bounded `CutoverHoldGate`, which admits and parks only a request already authenticated against the database; a request that arrives while the committed swap has no route to authenticate against waits for the successor's routes without a waiter slot or inbound permit, then authenticates (at most 4,096 waiters,".
+6. **Interface safety.** No field, flag or configuration is added, and no caller can choose the order. The inbound permits and the waiter bound now limit authenticated callers only.
+7. **Package and obligations.** A new guarantee package, created by the acceptance commit with `./scripts/wp-new ADR-0380` (the next free number, WP-1025 at this writing), owns items 1 to 5. The acceptance commit adds obligations OBL-0380-5 and OBL-0380-6 for item 8's two proofs, owned by that package.
+8. **Proofs.** Real daemons under production durability, written first and RED on main, tagged `MIG-022, NET-008`, in `tests/storage_recovery/online_cutover_hold_deadline.rs`. Each anonymous call uses its own unauthenticated connection. `an_anonymous_caller_neither_parks_nor_holds_a_waiter_slot_during_a_cutover`: a cutover is held open by the test-fixtures delay before the commit point. Anonymous and unissued-credential writes on gRPC, a `riffdb.app.v1` RPC, REST and hosted MCP are answered before the release with their Amendment 1 answers. The gate's waiter count stays zero. With the waiter bound lowered to 4 through a new test-fixtures override, 16 anonymous writes still leave an authenticated write parked, and that write then succeeds. `a_request_in_the_committed_swap_authenticates_after_the_successor_installs`: the test-fixtures delay after `Activating` holds the swap open. More than 256 anonymous unissued-credential gRPC streams over several connections arrive with one authenticated write. The write succeeds after the install. Each anonymous stream gets `UNAUTHENTICATED`, the waiter count stays zero, and nothing is answered `Overloaded`. `StreamChangelog`, `PromoteFollower` and `DemotePrimaryToFollower` without a credential answer `UNAUTHENTICATED`, not `StorageUnavailable`.
 
 ## Options considered
 
