@@ -14,6 +14,7 @@ mod hosted_mcp_session_failures;
 mod idempotency_group_epochs;
 mod invariant_rejection_boundary;
 mod long_pattern_cold_partitions;
+mod mcp_bound_diagnostics;
 mod query_role_auth_agreement;
 mod reaction_uncertainty_reexecution;
 mod rolling_client_rollout;
@@ -203,6 +204,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         hosted_mcp_session_failures::run().await?;
         eprintln!(
             "[public_guarantees] hosted_mcp_session_failures passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "mcp_bound_diagnostics") {
+        let started = Instant::now();
+        mcp_bound_diagnostics::run().await?;
+        eprintln!(
+            "[public_guarantees] mcp_bound_diagnostics passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;
