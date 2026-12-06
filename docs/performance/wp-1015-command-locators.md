@@ -12,7 +12,7 @@ Standard throughput, p50 and p99 at 1 client, and flat RSS across the sustained
 run with no refusal. WP-1015 stays `awaiting_performance_gate`.
 
 That verdict is the first run's. Later runs follow in order; the latest is the
-[fourth run](#fourth-run).
+[seventh run](#seventh-run).
 
 ## Machine and revisions
 
@@ -777,3 +777,166 @@ The Standard c32 gap that remains is in the writer's final apply: 43.6 against
 composite overlay one row at a time. The Hardened gap is writer time, 15 to 20
 µs per document. The fold checkpoint's 2 s duration also shows up as the
 sustained run's maximum write latency.
+
+## Seventh run
+
+The gate ran a seventh time on 2026-12-06 from 19:13 to 19:59 UTC on C3D:
+c3d-standard-8, 8 vCPU, AMD EPYC 9B14. It compared wp1015 `249667714` against
+main `fc357f40f` (the branch's merge base). Two changes were new since the
+sixth run:
+
+- A Standard barrier drain (graceful close, source turn or administration
+  barrier) folds the deferred-rows map before it applies the published journal
+  suffix (`3dab976b0`).
+- A segment's derived `COMMAND_LOCATORS` rows enter the composite overlay as
+  one sorted batch (`stage_derived_puts`, `249667714`) rather than one row at a
+  time.
+
+The host's quiet-check passed before both measured phases, at loads 0.35 and
+0.42, with periodic timers disabled and no secondary SSH login during the run.
+
+### Binary digests (SHA-256)
+
+| Binary | main (`fc357f40f`) | wp1015 (`249667714`) |
+|---|---|---|
+| `riffdbd`, release profile | `c75e3aba0da199a18c7a68f48ec10cf6d777a2b07fb7c122951ef463e893edf4` | `f32d8165dba65dba0c18ff76455ba749acdb83b30ac21887812047cb725dd803` |
+| `riffdbd`, profiling profile | `5a5af68436dc808843bdd40ec72c90e4d52046fbeef938312943b6b23276c2d6` | `4484d58a28695f5099921c584a17800f6c01a1b9b339cd5bff05308abe38733c` |
+| `riffdb-perf-surface` driver, release, built from wp1015 | `ae17053bb006f580d08e3aaf661bfaddab525a720cf64701b68fe2644c7d98d4` | (same) |
+
+**Verdict: every ADR-0420 gated criterion passes; Hardened c32 p99 (reported,
+not gated) is 5.0% above main against a 2.7% spread.** Standard c32 and c1
+throughput, p50 and p99, sustained RSS and exit, and reopen readiness all
+satisfy the fixed pass rule. In this run main's five-run Standard c32 spread
+widened to 8.0% (5925 in pair 1 and 6042 in pair 5 against 6426 in pair 2);
+the paired Standard c32 throughput deltas were +1.0%, -3.1%, -5.6%, -2.2% and
+-5.2% (median -3.1%). Hardened c32 and c1 throughput and p50 and Hardened c1
+p99 also lie within main's spread.
+
+| Criterion | main median [min to max] | wp1015 median [min to max] | main spread | Delta | Result |
+|---|---:|---:|---:|---:|---|
+| Standard c32 docs/s | 6275 [5925 to 6426] | 5987 [5726 to 6229] | 8.0% | -4.6% | Pass |
+| Standard c32 p50 ms | 4.83 [4.69 to 5.11] | 4.85 [4.59 to 5.09] | 8.7% | +0.4% | Pass |
+| Standard c32 p99 ms | 7.79 [7.56 to 8.54] | 7.62 [7.38 to 8.18] | 12.6% | -2.2% | Pass |
+| Standard c1 docs/s | 784 [771 to 803] | 775 [721 to 792] | 4.1% | -1.1% | Pass |
+| Standard c1 p50 ms | 1.25 [1.23 to 1.28] | 1.27 [1.24 to 1.36] | 4.0% | +1.6% | Pass |
+| Standard c1 p99 ms | 1.62 [1.49 to 1.63] | 1.59 [1.57 to 1.93] | 8.6% | -1.9% | Pass |
+| Hardened c32 docs/s (reported) | 2455 [2411 to 2621] | 2337 [2298 to 2457] | 8.6% | -4.8% | Pass |
+| Hardened c32 p50 ms (reported) | 12.88 [11.27 to 13.60] | 13.73 [11.68 to 14.05] | 18.1% | +6.6% | Pass |
+| Hardened c32 p99 ms (reported) | 19.83 [19.46 to 20.00] | 20.82 [20.44 to 21.57] | 2.7% | +5.0% | Fail |
+| Hardened c1 docs/s (reported) | 321 [307 to 352] | 309 [290 to 336] | 14.0% | -3.7% | Pass |
+| Hardened c1 p50 ms (reported) | 3.09 [2.75 to 3.23] | 3.21 [2.95 to 3.40] | 15.5% | +3.9% | Pass |
+| Hardened c1 p99 ms (reported) | 3.83 [3.67 to 4.06] | 3.79 [3.45 to 4.26] | 10.2% | -1.0% | Pass |
+| RSS, 2,000,000 against 500,000 commands | | 1.0178 (5-sample means: 1.0328) | | | Pass |
+| Sustained run exit and refusals | | exit 0, no refusal | | | Pass |
+| Reopen readiness against history | | 322, 33, 33 ms (20,000) against 62, 34, 33 ms (2,074,355) | | | Pass |
+
+Reported metrics, wp1015 against main:
+
+| Mode | Writer busy µs/doc | Commit µs/doc | Final apply µs/doc | Frame bytes B/doc |
+|---|---|---|---|---|
+| Standard c32 | 140.7 vs 139.0 | 143.3 vs 134.8 | 42.5 vs 28.9 | 5940.9 vs 5939.6 |
+| Standard c1 | 393.0 vs 382.5 | 667.6 vs 655.0 | 121.7 vs 63.0 | 6750.3 vs 6750.3 |
+| Hardened c32 | 350.4 vs 331.3 | 210.6 vs 216.0 | none | none |
+| Hardened c1 | 2813.5 vs 2691.0 | 2419.6 vs 2334.7 | none | none |
+
+With `stage_derived_puts`, Standard c32 `final_apply` fell from 43.6 µs/doc in
+the sixth run to 42.5 µs/doc (42.3 to 45.4), and writer busy was +1.2% against
+main.
+
+### Every perf run
+
+| profile | clients | pair | revision | docs/s | p50 ms | p99 ms | writer busy µs/doc | commit µs/doc | final apply µs/doc |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| Standard | 32 | 1 | main | 5925 | 5.11 | 8.54 | 142.7 | 149.7 | 29.1 |
+| Standard | 32 | 1 | wp1015 | 5987 | 4.85 | 7.64 | 142.2 | 143.3 | 42.5 |
+| Standard | 32 | 2 | wp1015 | 6229 | 4.59 | 7.55 | 138.7 | 132.7 | 42.3 |
+| Standard | 32 | 2 | main | 6426 | 4.69 | 7.56 | 136.6 | 131.0 | 28.8 |
+| Standard | 32 | 3 | main | 6275 | 4.83 | 7.79 | 139.0 | 134.8 | 28.9 |
+| Standard | 32 | 3 | wp1015 | 5923 | 4.88 | 7.62 | 140.4 | 144.5 | 42.4 |
+| Standard | 32 | 4 | wp1015 | 6191 | 4.61 | 7.38 | 140.7 | 132.0 | 42.7 |
+| Standard | 32 | 4 | main | 6329 | 4.78 | 7.72 | 137.1 | 131.1 | 28.8 |
+| Standard | 32 | 5 | main | 6042 | 4.95 | 8.26 | 140.7 | 135.3 | 29.2 |
+| Standard | 32 | 5 | wp1015 | 5726 | 5.09 | 8.18 | 150.4 | 143.7 | 45.4 |
+| Standard | 1 | 1 | main | 771 | 1.28 | 1.62 | 381.7 | 682.9 | 62.7 |
+| Standard | 1 | 1 | wp1015 | 721 | 1.36 | 1.93 | 401.2 | 746.7 | 123.3 |
+| Standard | 1 | 2 | wp1015 | 786 | 1.25 | 1.57 | 388.1 | 662.5 | 119.9 |
+| Standard | 1 | 2 | main | 803 | 1.23 | 1.49 | 372.0 | 635.2 | 61.7 |
+| Standard | 1 | 3 | main | 788 | 1.25 | 1.63 | 384.5 | 643.0 | 63.1 |
+| Standard | 1 | 3 | wp1015 | 765 | 1.29 | 1.66 | 394.6 | 676.1 | 122.0 |
+| Standard | 1 | 4 | wp1015 | 792 | 1.24 | 1.57 | 390.7 | 654.8 | 120.3 |
+| Standard | 1 | 4 | main | 784 | 1.25 | 1.61 | 382.5 | 656.4 | 63.0 |
+| Standard | 1 | 5 | main | 775 | 1.27 | 1.62 | 391.3 | 655.0 | 63.3 |
+| Standard | 1 | 5 | wp1015 | 775 | 1.27 | 1.59 | 393.0 | 667.6 | 121.7 |
+| Hardened | 32 | 1 | main | 2433 | 13.11 | 20.00 | 334.4 | 218.5 | 0.0 |
+| Hardened | 32 | 1 | wp1015 | 2329 | 13.82 | 21.42 | 351.6 | 212.2 | 0.0 |
+| Hardened | 32 | 2 | wp1015 | 2337 | 13.73 | 20.82 | 350.4 | 210.6 | 0.0 |
+| Hardened | 32 | 2 | main | 2411 | 13.60 | 20.00 | 337.2 | 221.1 | 0.0 |
+| Hardened | 32 | 3 | main | 2455 | 12.88 | 19.79 | 331.3 | 216.0 | 0.0 |
+| Hardened | 32 | 3 | wp1015 | 2298 | 14.05 | 21.57 | 355.9 | 215.0 | 0.0 |
+| Hardened | 32 | 4 | wp1015 | 2385 | 12.61 | 20.70 | 343.6 | 204.4 | 0.0 |
+| Hardened | 32 | 4 | main | 2523 | 11.97 | 19.46 | 322.1 | 207.8 | 0.0 |
+| Hardened | 32 | 5 | main | 2621 | 11.27 | 19.83 | 311.1 | 195.7 | 0.0 |
+| Hardened | 32 | 5 | wp1015 | 2457 | 11.68 | 20.44 | 332.9 | 192.9 | 0.0 |
+| Hardened | 1 | 1 | main | 323 | 3.08 | 3.67 | 2661.2 | 2303.8 | 0.0 |
+| Hardened | 1 | 1 | wp1015 | 309 | 3.21 | 3.79 | 2813.5 | 2419.6 | 0.0 |
+| Hardened | 1 | 2 | wp1015 | 314 | 3.16 | 3.72 | 2765.6 | 2375.6 | 0.0 |
+| Hardened | 1 | 2 | main | 318 | 3.11 | 3.83 | 2706.9 | 2349.5 | 0.0 |
+| Hardened | 1 | 3 | main | 321 | 3.09 | 3.77 | 2691.0 | 2334.7 | 0.0 |
+| Hardened | 1 | 3 | wp1015 | 304 | 3.25 | 3.99 | 2860.2 | 2467.7 | 0.0 |
+| Hardened | 1 | 4 | wp1015 | 290 | 3.40 | 4.26 | 2989.3 | 2580.5 | 0.0 |
+| Hardened | 1 | 4 | main | 307 | 3.23 | 4.06 | 2797.9 | 2433.6 | 0.0 |
+| Hardened | 1 | 5 | main | 352 | 2.75 | 3.97 | 2422.3 | 2070.8 | 0.0 |
+| Hardened | 1 | 5 | wp1015 | 336 | 2.95 | 3.45 | 2566.8 | 2176.1 | 0.0 |
+
+### Device writes, checkpoint time, sustained run and reopen
+
+At Standard c32 and 100,000 documents (two pairs), wp1015 issued 23,801 and
+23,875 device writes (1.97 and 1.97 GB, 49.0 s and 48.5 s device write time)
+against main's 23,979 and 23,911 writes (2.05 and 2.05 GB, 50.2 s and 49.9 s).
+At Hardened c32 (20,000 documents), wp1015 issued 2.27 and 2.40 writes per
+document against main's 2.35 and 2.33; at Hardened c1 (3,000 documents), both
+issued 23.0 writes per document.
+
+Checkpoint materialization at 300,000 documents (three pairs, Standard c32,
+profiling-profile daemons) took 17,567.2, 17,604.3 and 17,608.2 ms over 22
+checkpoints for wp1015 (maximum single fold checkpoint 2,028.0 to 2,041.7 ms;
+5785, 5774 and 5743 docs/s), against main's 11,480.4, 11,492.4 and 11,786.5 ms
+over 16 checkpoints (maximum 942.8 to 944.0 ms; 5816, 5778 and 5657 docs/s).
+
+The wp1015 daemon ran 2,100,000 documents at 32 clients and exited 0 with an
+empty error stream, `rotation_waits=0` and `checkpoint_rotation_waits=0`. It
+averaged 5154 docs/s, p50 5.10 ms, p99 9.05 ms and maximum 2,285.5 ms, with
+writer busy 174.3 µs/doc, frame bytes 5941.7 B/doc and final apply 45.2 µs/doc
+over 40 rotations and 146,927 group commits. Over 40 active samples (last at
+2,074,355 commands), RSS ranged from 508.1 MiB to 588.3 MiB:
+
+| Target (commands) | Nearest sample (commands) | RSS (MiB) | Time since first active sample |
+|---:|---:|---:|---:|
+| 100,000 | 118,503 | 538.5 | 10 s |
+| 250,000 | 229,650 | 550.1 | 30 s |
+| 500,000 | 502,327 | 555.6 | 81 s |
+| 1,000,000 | 1,022,242 | 574.2 | 181 s |
+| 1,500,000 | 1,473,893 | 536.9 | 272 s |
+| 2,000,000 | 2,017,485 | 565.5 | 382 s |
+
+The ratio of the sample nearest 2,000,000 to the sample nearest 500,000 is
+**1.0178**. The five samples nearest 500,000 (399,347 to 612,748 commands)
+average 550.3 MiB, and the five nearest 2,000,000 (1,874,239 to 2,074,355
+commands) average 568.4 MiB, a ratio of **1.0328**. main failed again at
+PublishDocument 663,104 with `StorageUnavailable`, holding 3,630.4 MiB at its
+last sample (656,318 commands).
+
+| Store | Commands | Store size (bytes) | Readiness ms (3 reopens) | RSS at readiness (KiB) | `port_activation` µs |
+|---|---:|---:|---|---|---|
+| wp1015 small | 20,000 | 410,530,295 | 322, 33, 33 | 53044, 41864, 42312 | 67, 84, 62 |
+| wp1015 sustained | 2,074,355 | 20,075,758,071 | 62, 34, 33 | 43080, 43496, 43248 | 73, 66, 93 |
+| main small | 20,000 | 419,845,121 | 793, 1292, 1240 | 141380, 142520, 143320 | 763607, 1264957, 1204520 |
+| main sustained (failed run) | 656,318 | 6,692,348,797 | 38404, 36643, 36525 | 3333016, 3248884, 3255168 | 35245375, 36605599, 36497586 |
+
+With `3dab976b0` folding the deferred map during the barrier drain, the
+sustained store's first reopen fell from 594 ms in the sixth run to 62 ms
+(`store_open` 9.3 ms), followed by 34 and 33 ms. After a SIGKILL at 150,000
+documents (watermark 132,309, just folded), wp1015 reached readiness in 7,975,
+8,059 and 8,009 ms (`82,592` to `82,932 KiB`, `port_activation` 66 to 74 µs),
+against main's 13,897, 13,952 and 13,859 ms (`868,980` to `869,652 KiB`,
+`port_activation` 6.98 to 7.11 s).
