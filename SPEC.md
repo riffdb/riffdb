@@ -7366,8 +7366,8 @@ Requirements registered here; evidence is delivered by WP-591 through WP-595.
 
 - `VEC-002`: An application MUST write an embedding to a declared vector
   field through a typed command that carries the vector value (exactly
-  matching the declared dimension), a model identity string, and a model
-  version string. The command MUST reject a vector whose length does not
+  matching the declared dimension), a model identity string and a model
+  version string of at most 128 bytes each. The command MUST reject a vector whose length does not
   equal the declared dimension. The write MUST produce authoritative state
   with provenance, idempotency, and commit atomicity identical to any other
   mutation.
@@ -7433,7 +7433,8 @@ Requirements registered here; evidence is delivered by WP-591 through WP-595.
 - `VEC-012`: Model version observability MUST be supported: entities whose
   stored embedding carries a model version different from the contract's
   declared current version MUST be queryable and countable, enabling
-  application-driven re-embedding campaigns.
+  application-driven re-embedding campaigns. One vector field declares at most 32 model revisions over
+  its lineage; activation refuses a 33rd.
 
 ---
 # 16. Operations, configuration, and observability

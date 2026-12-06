@@ -21,6 +21,7 @@
 - **Acceptance reference:** `21a8cfb`
 - **Amendment 1 accepted:** maintainer, in session, 2026-12-05: exact text accepted as it stands at 6ec212f2e.
 - **Amendment 2 accepted:** maintainer, in session, 2026-12-05: exact text accepted as it stands at 4871f6a35.
+- **Amendment 3 accepted:** maintainer, in session, 2026-12-06: exact text accepted as it stands at 5b368e5fc.
 - **Requires:** ADR-0004, ADR-0006, ADR-0007, ADR-0011, ADR-0016,
   ADR-0022, ADR-0023, ADR-0030, ADR-0035, and ADR-0038
 - **Amends:** ADR-0004 pre-sequence capacity reservation,
@@ -970,10 +971,9 @@ These are not public-boundary proofs and are not RED first:
   counterpart answers `ResourceLimit`. `BLK-070`'s 1,000-entity test passes
   unchanged (encoded 1,086,213 bytes, frame 1,154,045 at 2,006 mutations).
 
-## Amendment 3 — bounded vector observation rows, one put each, and service audits at their size (proposed)
+## Amendment 3 — bounded vector observation rows, one put each, and service audits at their size (accepted 2026-12-06; exact text accepted in session at 5b368e5fc)
 
-- **Status:** Proposed 2026-12-05; revised 2026-12-06 under the maintainer's
-  rulings to coalesce the rows and lower their maximum.
+- **Status:** Accepted 2026-12-06. Exact text accepted in session at 5b368e5fc.
 - **Amends:**
   - Amendment 2 decision 2: its service-audit term ("up to 64 KiB each") and
     its "computed by construction, not measured", since the audit charge now
