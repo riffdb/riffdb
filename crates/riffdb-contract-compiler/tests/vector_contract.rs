@@ -8,7 +8,9 @@
 //! decode — which is exactly where the hardcoded JSON-schema preflight size
 //! and the dropped vector dimension previously broke every vector contract.
 
-use riffdb_contract_compiler::compile_contract_source;
+use riffdb_contract_compiler::{
+    compile_contract_source, compile_contract_successor, compile_contract_successor_over_history,
+};
 use riffdb_contract_ir::{
     BUNDLE_FORMAT_VERSION_V12, BUNDLE_FORMAT_VERSION_V15, ContractBundle,
     EXECUTABLE_IR_VERSION_V12, EXECUTABLE_IR_VERSION_V15, GRAMMAR_VERSION_V12, GRAMMAR_VERSION_V15,
@@ -77,8 +79,8 @@ contract Docs version 1 {{
     input org_id: uuid
     input doc_id: uuid
     input embedding: vector<128>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key request_id
     mutate Document(org_id, doc_id) as doc else Missing {{ doc_id: doc_id }}
     {effect}
@@ -578,4 +580,157 @@ fn distance_metric_and_slo_are_part_of_the_bundle_identity() {
         "the staleness SLO must reach the canonical bundle bytes"
     );
     assert_ne!(bundle.bundle_hash(), slo_changed.bundle_hash());
+}
+
+fn revision_contract(version: u32, model_version: u32) -> String {
+    format!(
+        r#"
+contract Docs version {version} {{
+  entity Document {{
+    key (org_id: uuid, doc_id: uuid)
+    field title: string<256>
+    vector_field embedding(4, cosine, (title), staleness_slo 60, model "embed", current_version "r{model_version}", replay_age_seconds 86400, replay_bytes 1048576, replay_backlog 1000)
+  }}
+}}
+"#
+    )
+}
+
+fn bound_of(
+    error: &riffdb_contract_compiler::CompilationError,
+    source: &str,
+) -> (String, &'static str, usize, usize) {
+    let diagnostic = &error.semantic().expect("semantic diagnostic").as_slice()[0];
+    assert_eq!(diagnostic.code().as_str(), "RDB-C020");
+    let bound = diagnostic.bound().expect("a bound observation");
+    let span = diagnostic.primary_span();
+    (
+        source[span.start() as usize..span.end() as usize].to_owned(),
+        bound.resource().as_str(),
+        bound.actual(),
+        bound.maximum(),
+    )
+}
+
+/// ADR-0039 Amendment 3 item 5: one vector field declares at most 32 model
+/// revisions over its lineage. Thirty-two successive revisions compile over
+/// the whole history; the 33rd is refused at the vector field declaration,
+/// although the predecessor-only offline check accepts it.
+// req: VEC-012
+#[test]
+fn a_thirty_third_model_revision_is_refused_at_activation() {
+    let mut lineage = vec![compile_contract_source(&revision_contract(1, 1)).expect("genesis")];
+    for revision in 2..=32 {
+        let parent = lineage.last().expect("parent").clone();
+        let history: Vec<&ContractBundle> = lineage.iter().collect();
+        lineage.push(
+            compile_contract_successor_over_history(
+                &revision_contract(revision, revision),
+                &parent,
+                &history,
+            )
+            .expect("revisions up to 32 compile"),
+        );
+    }
+    let source = revision_contract(33, 33);
+    let parent = lineage.last().expect("parent");
+    compile_contract_successor(&source, parent)
+        .expect("the predecessor-only offline check sees two revisions");
+    let history: Vec<&ContractBundle> = lineage.iter().collect();
+    let error = compile_contract_successor_over_history(&source, parent, &history)
+        .expect_err("a 33rd revision over the lineage is refused");
+    let (spanned, resource, actual, maximum) = bound_of(&error, &source);
+    assert!(
+        spanned.starts_with("vector_field embedding(4, cosine"),
+        "the vector field declaration owns the span: {spanned}"
+    );
+    assert_eq!(
+        (resource, actual, maximum),
+        ("vector_model_revisions", 33, 32)
+    );
+    // Re-declaring an earlier revision adds none.
+    compile_contract_successor_over_history(&revision_contract(33, 7), parent, &history)
+        .expect("a re-declared revision counts once");
+}
+
+fn pair_contract(entities: usize, fields_per_entity: usize) -> String {
+    let mut source = String::from("\ncontract Wide version 1 {\n");
+    for entity in 0..entities {
+        source.push_str(&format!(
+            "  entity E{entity} {{\n    key (org_id: uuid, id: uuid)\n    field title: string<64>\n"
+        ));
+        for field in 0..fields_per_entity {
+            source.push_str(&format!(
+                "    vector_field v{field}(4, cosine, (title), staleness_slo 60, model \"embed\", current_version \"r1\", replay_age_seconds 86400, replay_bytes 1048576, replay_backlog 1000)\n"
+            ));
+        }
+        source.push_str("  }\n");
+    }
+    source.push_str("}\n");
+    source
+}
+
+/// ADR-0039 Amendment 3 item 5: one lineage declares at most 256 (entity
+/// type, vector field) production pairs; the 257th is refused at its
+/// declaration, by the offline compiler and at deploy alike.
+// req: VEC-012
+#[test]
+fn a_two_hundred_fifty_seventh_vector_field_pair_is_refused_at_activation() {
+    compile_contract_source(&pair_contract(8, 32)).expect("256 pairs compile");
+    let source = pair_contract(9, 29);
+    let error = compile_contract_source(&source).expect_err("a 257th pair is refused");
+    let (spanned, resource, actual, maximum) = bound_of(&error, &source);
+    assert!(
+        spanned.starts_with("vector_field v24(4, cosine"),
+        "the 257th declaration owns the span: {spanned}"
+    );
+    assert_eq!(
+        (resource, actual, maximum),
+        ("vector_production_fields", 257, 256)
+    );
+}
+
+/// ADR-0039 Amendment 3 item 5: a model identity or version over 128 bytes
+/// is refused at its literal; 128 bytes compile.
+// req: VEC-002
+#[test]
+fn an_overlong_model_name_is_refused_as_invalid() {
+    let longest = "m".repeat(128);
+    compile_contract_source(&production_vector_contract(&longest, "v1", 1, 1, 1))
+        .expect("a 128-byte model identity compiles");
+    compile_contract_source(&production_vector_contract("model", &longest, 1, 1, 1))
+        .expect("a 128-byte model version compiles");
+    let overlong = "m".repeat(129);
+    for source in [
+        production_vector_contract(&overlong, "v1", 1, 1, 1),
+        production_vector_contract("model", &overlong, 1, 1, 1),
+    ] {
+        let error = compile_contract_source(&source).expect_err("129 bytes is refused");
+        let (spanned, resource, actual, maximum) = bound_of(&error, &source);
+        assert_eq!(spanned, format!("\"{overlong}\""));
+        assert_eq!((resource, actual, maximum), ("value_bytes", 129, 128));
+    }
+}
+
+/// ADR-0039 Amendment 3 item 5: an embedding command's model inputs declared
+/// wider than the 128-byte model bound fail to compile.
+// req: VEC-002
+#[test]
+fn a_model_input_wider_than_the_model_bound_fails_to_compile() {
+    let narrow = embedding_command_contract(
+        "embed doc.embedding = embedding from (submitted_model, submitted_version)",
+        true,
+    );
+    compile_contract_source(&narrow).expect("string<128> model inputs compile");
+    let wide = narrow.replace(
+        "input submitted_model: string<128>",
+        "input submitted_model: string<129>",
+    );
+    let error = compile_contract_source(&wide).expect_err("a wider model input is refused");
+    let diagnostic = &error.semantic().expect("semantic diagnostic").as_slice()[0];
+    let span = diagnostic.primary_span();
+    assert_eq!(
+        &wide[span.start() as usize..span.end() as usize],
+        "submitted_model"
+    );
 }

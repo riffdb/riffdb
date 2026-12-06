@@ -517,6 +517,30 @@ impl ValidatedMigrationPlan {
                 migration_finding_code::ARTIFACT_MISMATCH,
             ));
         }
+        // ADR-0039 Amendment 3 item 5: a migrated candidate is held to the
+        // same lineage vector bounds as a deployed one, over every activated
+        // bundle the plan can see.
+        let lineage_schemas: Vec<&riffdb_contract_ir::SchemaIr> =
+            parent_lineage.as_ref().map_or_else(
+                || vec![parent.bundle().schema()],
+                |proof| {
+                    proof
+                        .bundles()
+                        .iter()
+                        .map(|bundle| bundle.bundle().schema())
+                        .collect()
+                },
+            );
+        if riffdb_contract_ir::check_vector_lineage_bounds(
+            lineage_schemas,
+            candidate.bundle().schema(),
+        )
+        .is_err()
+        {
+            return Err(MigrationFinding::new(
+                migration_finding_code::RESOURCE_LIMIT,
+            ));
+        }
 
         let mut expected = expected_gate_a_steps(&parent, &candidate)?;
         let mut actual = BTreeSet::new();

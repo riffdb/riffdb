@@ -420,8 +420,13 @@ bundle, where it is part of the contract's durable identity:
   amendment, not a v1 interpretation of this declaration.
 - The production clause is atomic: `model`, `current_version`,
   `replay_age_seconds`, `replay_bytes`, and `replay_backlog` must all appear in
-  that order or all be absent. Model strings are nonempty and at most 256
-  bytes. Replay limits are positive and compiler-bounded (one year, one TiB,
+  that order or all be absent. Model strings are nonempty and at most 128
+  bytes. One vector field declares at most 32 model revisions over its
+  application's activated history, and an application declares at most 256
+  (entity type, vector field) pairs; deploy refuses a 33rd revision or a
+  257th pair at activation. `riffdb application check` sees only the active
+  predecessor and the candidate, so it warns early, and the full-history
+  check happens at deploy. Replay limits are positive and compiler-bounded (one year, one TiB,
   and 100,000,000 sequences respectively). They are projection retention
   ceilings, not request parameters.
 - Omitting the production clause preserves legacy exact-vector bundle bytes,
@@ -455,8 +460,8 @@ command SetDocumentEmbedding {
     input org_id: uuid
     input doc_id: uuid
     input embedding: vector<1536>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
 
     idempotency_key request_id
     mutate Document(org_id, doc_id) as document else Missing {}
@@ -469,7 +474,8 @@ command SetDocumentEmbedding {
 ```
 
 The vector dimension is part of the input type. Model identity and version are
-distinct direct command inputs and must exactly match the field's compiled
+distinct direct command inputs declared no wider than `string<128>` (a wider
+declaration fails to compile) and must exactly match the field's compiled
 production declaration; a mismatch is rejected before admission with the
 symbolic input path. The entity post-image and its authoritative embedding
 evidence (model identity, model version, and commit sequence) are derived from

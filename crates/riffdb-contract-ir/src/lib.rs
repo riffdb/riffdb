@@ -24,6 +24,7 @@ mod row_policy;
 mod schema;
 mod serving_floor;
 mod value_type;
+mod vector_lineage;
 mod workflow;
 mod write_evidence;
 
@@ -45,5 +46,8 @@ pub use row_policy::*;
 pub use schema::*;
 pub use serving_floor::*;
 pub use value_type::*;
+pub use vector_lineage::{
+    VectorLineageBound, VectorLineageBoundExceeded, check_vector_lineage_bounds,
+};
 pub use workflow::*;
 pub use write_evidence::*;

@@ -37,6 +37,12 @@ pub enum CompilerBoundResource {
     DeclarationCount,
     /// Operator levels in one checked expression tree, counting a leaf as one.
     ExpressionNesting,
+    /// Distinct declared model revisions of one vector field over its
+    /// lineage's activated history (ADR-0039 Amendment 3).
+    VectorModelRevisions,
+    /// Distinct declared (entity type, vector field) production pairs over a
+    /// lineage's activated history (ADR-0039 Amendment 3).
+    VectorProductionFields,
     /// Redacted fallback for a ceiling not yet assigned a narrower public name.
     CompiledArtifact,
 }
@@ -60,6 +66,8 @@ impl CompilerBoundResource {
             Self::ValueBytes => "value_bytes",
             Self::DeclarationCount => "declaration_count",
             Self::ExpressionNesting => "expression_nesting",
+            Self::VectorModelRevisions => "vector_model_revisions",
+            Self::VectorProductionFields => "vector_production_fields",
             Self::CompiledArtifact => "compiled_artifact",
         }
     }

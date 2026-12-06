@@ -177,6 +177,27 @@ are not part of the `v0.2.5` artifacts.
   key; that is a new refusal for commands between 4 MiB and the former
   16 MiB staged-write cap. Entity post-images count twice in the write set,
   so the cap is about 2 MiB of persisted entity data per command.
+- **Breaking: vector model names are bounded at 128 bytes and 32 revisions
+  per field (`ADR-0039` Amendment 3, `WP-1030`).** A vector production's
+  model identity and model version are each at most 128 bytes, down from 256:
+  a contract whose `embed ... from (model, model_version)` inputs are
+  declared wider than `string<128>`, or whose production clause names a
+  longer model string, now fails to compile. Migrate those inputs to
+  `string<128>`. Deploying a contract whose vector field has declared a 33rd
+  model revision over the application's activated history, or a 257th
+  (entity type, vector field) pair, is refused at activation with a
+  source-spanned diagnostic; `riffdb application check` compares only the
+  predecessor and the candidate, so the full-history check happens at deploy.
+  Vector observation rows are now charged at a fixed type maximum, so a
+  command embedding many vector fields fits the 4 MiB command write cap.
+- **Fix: gRPC answers a bound-exceeded contract diagnostic instead of an
+  internal error (`WP-1030`).** Before this change, deploying or validating
+  source refused with an `RDB-C020` bound diagnostic over gRPC failed with a
+  details-free internal error, because the response carried the compiler's
+  value-bearing summary where the public schema admits only the code's
+  registered summary. The semantic diagnostic now carries the registered
+  summary with its source span; the CLI and compiler still name the bound
+  and its values.
 - **Security: a command no longer returns or acts on a protected row its row
   policy hides (`ADR-0424`, `WP-1022`).** Before this change, a command could
   read a row its capability's row policy hid: a `read` binding returned the

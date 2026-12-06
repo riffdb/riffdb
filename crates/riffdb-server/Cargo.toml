@@ -215,6 +215,10 @@ name = "replication_follower"
 path = "../../tests/replication_follower.rs"
 
 [[test]]
+name = "vector_model_revision_history"
+path = "../../tests/vector_model_revision_history.rs"
+
+[[test]]
 name = "online_migration_cutover_matrix"
 path = "../../tests/storage_recovery/online_migration_cutover_matrix.rs"
 

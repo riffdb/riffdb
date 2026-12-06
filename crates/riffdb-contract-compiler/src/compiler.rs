@@ -85,6 +85,8 @@ pub fn validate_contract_source(source: &str) -> Result<(), CompilationError> {
     let locality = analyze_locality(&hir).map_err(CompilationError::Semantic)?;
     let _owned_entity_count = locality.entity_owner.len();
     let mut schema = lower_schema(&hir).map_err(CompilationError::Semantic)?;
+    crate::vector_history::check_vector_model_history(&hir, std::iter::empty(), &schema)
+        .map_err(CompilationError::Semantic)?;
     lower_row_policy_catalog(&document, &symbols, &types, &hir, &locality, &schema)
         .map_err(CompilationError::Semantic)?;
     lower_workflow_catalog(&hir).map_err(CompilationError::Semantic)?;
@@ -106,7 +108,7 @@ pub fn validate_contract_source(source: &str) -> Result<(), CompilationError> {
 
 /// Compiles a lineage genesis source into one immutable checked bundle.
 pub fn compile_contract_source(source: &str) -> Result<ContractBundle, CompilationError> {
-    compile(source, None, Vec::new())
+    compile(source, None, &[], Vec::new())
 }
 
 /// Compiles an exact-parent successor while retaining lineage IDs and tombstones.
@@ -114,7 +116,24 @@ pub fn compile_contract_successor(
     source: &str,
     parent: &ContractBundle,
 ) -> Result<ContractBundle, CompilationError> {
-    compile(source, Some(parent), Vec::new())
+    compile(source, Some(parent), &[parent], Vec::new())
+}
+
+/// Compiles an exact-parent successor and checks its vector productions
+/// against every activated bundle of the lineage (ADR-0039 Amendment 3 item
+/// 5): a vector field's 33rd declared model revision, or a lineage's 257th
+/// declared (entity type, vector field) pair, is refused at the field's
+/// declaration.
+///
+/// [`compile_contract_successor`] sees only the predecessor, so it is an early
+/// warning; deploy passes the catalog's whole activated lineage here and is
+/// the authoritative check. `history` must hold `parent`.
+pub fn compile_contract_successor_over_history(
+    source: &str,
+    parent: &ContractBundle,
+    history: &[&ContractBundle],
+) -> Result<ContractBundle, CompilationError> {
+    compile(source, Some(parent), history, Vec::new())
 }
 
 /// Source file that produced a failure during combined migration compilation.
@@ -177,12 +196,13 @@ pub fn compile_contract_migration_successor_with_source(
                 error,
             }
         })?;
-    let candidate = compile(contract_source, Some(parent), renames).map_err(|error| {
-        MigrationSuccessorCompilationError {
-            source: MigrationSuccessorErrorSource::Contract,
-            error,
-        }
-    })?;
+    let candidate =
+        compile(contract_source, Some(parent), &[parent], renames).map_err(|error| {
+            MigrationSuccessorCompilationError {
+                source: MigrationSuccessorErrorSource::Contract,
+                error,
+            }
+        })?;
     if let Some((command, cause)) =
         crate::migration::incompatible_successor_command(parent, &candidate)
         && let Some(span) = command_declaration_span(contract_source, command)
@@ -239,6 +259,7 @@ pub fn compile_contract_migration_successor(
 fn compile(
     source: &str,
     parent: Option<&ContractBundle>,
+    history: &[&ContractBundle],
     renames: Vec<riffdb_contract_ir::StableIdentityRename>,
 ) -> Result<ContractBundle, CompilationError> {
     let document = parse_contract(source).map_err(CompilationError::Syntax)?;
@@ -274,6 +295,12 @@ fn compile(
     validate_commands(&hir).map_err(CompilationError::Semantic)?;
     let locality = analyze_locality(&hir).map_err(CompilationError::Semantic)?;
     let mut schema = lower_schema(&hir).map_err(CompilationError::Semantic)?;
+    crate::vector_history::check_vector_model_history(
+        &hir,
+        history.iter().map(|bundle| bundle.schema()),
+        &schema,
+    )
+    .map_err(CompilationError::Semantic)?;
     let row_policies =
         lower_row_policy_catalog(&document, &symbols, &types, &hir, &locality, &schema)
             .map_err(CompilationError::Semantic)?;
@@ -366,7 +393,7 @@ mod tests {
         let migration = "migration EnumRename from 1 to 2 { rename enum Old to New }";
         let document = riffdb_contract_syntax::parse_migration(migration).expect("migration");
         let renames = crate::migration::bind_identity_renames(&document, &parent).expect("binding");
-        let candidate = compile(source, Some(&parent), renames).expect("candidate");
+        let candidate = compile(source, Some(&parent), &[&parent], renames).expect("candidate");
 
         assert_eq!(candidate.ledger().aliases().len(), 1);
         assert_eq!(

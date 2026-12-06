@@ -472,6 +472,14 @@ impl ActiveCatalogSnapshot {
         &self.published.bundle
     }
 
+    /// Every activated bundle of the active lineage, genesis first and the
+    /// active bundle last. Deploy counts vector productions over them
+    /// (ADR-0039 Amendment 3 item 5).
+    #[must_use]
+    pub fn lineage_bundles(&self) -> &[ValidatedContractBundle] {
+        self.published.lineage_proof.bundles()
+    }
+
     pub(crate) fn lineage_proof(
         &self,
     ) -> &riffdb_types::OwnedCapacitySharedV1<LineageMaterializationProof> {
@@ -1391,8 +1399,8 @@ contract CatalogEmbedding version 1 {
     input org_id: uuid
     input doc_id: uuid
     input embedding: vector<4>
-    input submitted_model: string<256>
-    input submitted_version: string<256>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key request_id
     mutate Document(org_id, doc_id) as doc else Missing {}
     embed doc.embedding = embedding from (submitted_model, submitted_version)

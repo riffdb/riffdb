@@ -11,7 +11,7 @@ use riffdb_commit::{
     ControlPlaneExecutionError, ControlPlaneExecutionErrorKind, ControlPlaneTerminalAudit,
 };
 use riffdb_contract_compiler::{
-    compile_contract_source, compile_contract_successor, validate_contract_source,
+    compile_contract_source, compile_contract_successor_over_history, validate_contract_source,
 };
 use riffdb_contract_ir::{CommandExplain, ContractBundle, SchemaArtifactKey, StableIdNamespaceTag};
 use riffdb_errors::{
@@ -168,6 +168,9 @@ async fn validate_contract(
         match compile_deployment_candidate(
             request.source().as_str(),
             active.as_ref().map(ActiveCatalogSnapshot::bundle),
+            active
+                .as_ref()
+                .map_or(&[][..], ActiveCatalogSnapshot::lineage_bundles),
         ) {
             Ok(candidate) => ContractValidationResult::Candidate(Box::new(
                 crate::CompiledContractCandidate::from_bundle(&candidate),
@@ -635,6 +638,9 @@ async fn deploy_contract(
         match compile_deployment_candidate(
             request.source().as_str(),
             active.as_ref().map(ActiveCatalogSnapshot::bundle),
+            active
+                .as_ref()
+                .map_or(&[][..], ActiveCatalogSnapshot::lineage_bundles),
         ) {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -1412,18 +1418,35 @@ fn shape_explanation(
     Ok(ExplainCommandResult::Found(Box::new(explained)))
 }
 
+/// Compiles a deploy candidate. A successor is checked against every
+/// activated bundle of the lineage, which is the authoritative check of the
+/// vector production bounds (ADR-0039 Amendment 3 item 5); the offline
+/// compiler sees only the predecessor.
+///
+/// `lineage` is the active lineage's activated bundles, genesis first.
 fn compile_deployment_candidate(
     source: &str,
     active: Option<&ValidatedContractBundle>,
+    lineage: &[ValidatedContractBundle],
 ) -> Result<ContractBundle, riffdb_contract_compiler::CompilationError> {
-    match active {
-        Some(active) if active.bundle().source_hash() == hash_source(source.as_bytes()) => {
-            validate_contract_source(source)?;
-            Ok(active.bundle().clone())
-        }
-        Some(active) => compile_contract_successor(source, active.bundle()),
-        None => compile_contract_source(source),
+    let Some(active) = active else {
+        return compile_contract_source(source);
+    };
+    if active.bundle().source_hash() == hash_source(source.as_bytes()) {
+        validate_contract_source(source)?;
+        return Ok(active.bundle().clone());
     }
+    let history: Vec<&ContractBundle> = lineage
+        .iter()
+        .map(ValidatedContractBundle::bundle)
+        .chain(
+            lineage
+                .last()
+                .is_none_or(|last| last.bundle_hash() != active.bundle_hash())
+                .then(|| active.bundle()),
+        )
+        .collect();
+    compile_contract_successor_over_history(source, active.bundle(), &history)
 }
 
 fn contract_descriptor(bundle: &ContractBundle) -> ContractDescriptor {
@@ -2003,6 +2026,7 @@ mod tests {
     use riffdb_types::AdministrationSequence;
 
     use super::*;
+    use riffdb_contract_compiler::compile_contract_successor;
 
     #[test]
     fn lineage_limits_have_the_exact_root_validation_mapping() {
@@ -2044,8 +2068,9 @@ mod tests {
         let active = ValidatedContractBundle::from_compiler_bundle(compiled.clone())
             .expect("compiler bundle validates at catalog boundary");
 
-        let replay = compile_deployment_candidate(source, Some(&active))
-            .expect("exact active source remains deployable as a replay");
+        let replay =
+            compile_deployment_candidate(source, Some(&active), std::slice::from_ref(&active))
+                .expect("exact active source remains deployable as a replay");
 
         assert_eq!(replay.canonical_bytes(), compiled.canonical_bytes());
         assert_eq!(replay.bundle_hash(), compiled.bundle_hash());
