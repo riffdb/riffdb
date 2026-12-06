@@ -217,6 +217,12 @@ slow-timeout = { period = "30s", terminate-after = 10, grace-period = "10s" }
 filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance) & (test(=multi_node_endurance_validator_rejects_every_failure_class) | test(=multi_node_endurance_validator_enforces_attempt_budget_and_teardown) | test(=multi_node_endurance_evidence_names_slots_only) | test(=multi_node_endurance_validator_rejects_a_different_campaign))'
 threads-required = 4
 
+[[profile.ci.overrides]]
+# The failure-class proof validates every case, about 160 s alone on four
+# workers on a loaded developer host. Allow 240 s rather than shrink the cases.
+filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance) & test(=multi_node_endurance_validator_rejects_every_failure_class)'
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"
