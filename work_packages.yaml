@@ -46814,7 +46814,7 @@ work_packages:
     reserve_capacity with BatchFull and ExceedsEmptyFrame (decision 3), refuse at compilation every
     command whose declared write graph can pass 4 MiB with an 8 MiB input-and-write graph
     (decision 6), advance the writer identity (decision 7), and land the SPEC text.
-  requirements: [TXN-041, BLK-017, BLK-058, DEL-004]
+  requirements: [TXN-041, BLK-017, BLK-058, BLK-069, DEL-004]
   required_adrs: [ADR-0039, ADR-0098, ADR-0107, ADR-0126, ADR-0147, ADR-0176, ADR-0177, ADR-0317, ADR-0399, ADR-0424]
   allowed_paths:
   - SPEC.md
@@ -46828,6 +46828,7 @@ work_packages:
   - crates/riffdb-contract-compiler/**
   - crates/riffdb-types/**
   - crates/riffdb-server/**
+  - crates/riffdb-sim/**
   - crates/riffdb-proto/fixtures/**
   - fixtures/**
   - tests/**

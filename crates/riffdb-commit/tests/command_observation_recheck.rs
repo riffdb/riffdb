@@ -927,6 +927,7 @@ struct RecheckDatabase {
     /// capability never mix tests running on other threads.
     capability_seed: u8,
     path: PathBuf,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
     checked_bundle: ValidatedContractBundle,
     plans: BTreeMap<&'static str, ResolvedExecutablePlan>,
     request_counter: AtomicU64,
@@ -945,10 +946,30 @@ impl RecheckDatabase {
         capability_seed: u8,
         generated: Option<(&'static str, &str)>,
     ) -> Self {
+        let names = generated.map(|(name, _)| vec![name]).unwrap_or_default();
+        Self::create_in(
+            label,
+            capability_seed,
+            &names,
+            generated.map(|(_, source)| source),
+            riffdb_storage_redb::JournalExtentProfile::Standard,
+        )
+    }
+
+    /// The fixture contract with `source` added, its `names` commands
+    /// resolved, on a store of `extent_profile`.
+    fn create_in(
+        label: &str,
+        capability_seed: u8,
+        names: &[&'static str],
+        source: Option<&str>,
+        extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    ) -> Self {
+        let generated = source;
         let scratch = ScratchDir::new(&format!("observation-recheck-{label}")).expect("scratch");
         let path = scratch.join("recheck.redb");
         let source = match generated {
-            Some((_, command)) => {
+            Some(command) => {
                 let end = SOURCE.rfind('}').expect("contract end");
                 format!("{}{command}\n{}", &SOURCE[..end], &SOURCE[end..])
             }
@@ -959,7 +980,12 @@ impl RecheckDatabase {
         )
         .expect("validate bundle");
 
-        let mut store = RedbStore::open(&path).expect("create redb store");
+        let mut store = RedbStore::open_with_commit_and_extent_profile(
+            &path,
+            riffdb_storage_redb::RedbCommitProfile::Standard,
+            extent_profile,
+        )
+        .expect("create redb store");
         store
             .initialize_database(database_id())
             .expect("initialize database");
@@ -1023,7 +1049,7 @@ impl RecheckDatabase {
         ));
         let plans = COMMANDS
             .into_iter()
-            .chain(generated.map(|(name, _)| name))
+            .chain(names.iter().copied())
             .map(|name| {
                 let plan = checked_bundle
                     .bundle()
@@ -1048,6 +1074,7 @@ impl RecheckDatabase {
         Self {
             capability_seed,
             path,
+            extent_profile,
             checked_bundle,
             plans,
             request_counter: AtomicU64::new(10),
@@ -1056,6 +1083,17 @@ impl RecheckDatabase {
     }
 
     fn open_with_controller(&self, controller: RedbTestController) -> RedbOperationalPorts {
+        if self.extent_profile != riffdb_storage_redb::JournalExtentProfile::Standard {
+            drop(controller);
+            return open_operational(
+                RedbStore::open_with_commit_and_extent_profile(
+                    &self.path,
+                    riffdb_storage_redb::RedbCommitProfile::Standard,
+                    self.extent_profile,
+                )
+                .expect("open database in its extent profile"),
+            );
+        }
         open_operational(
             RedbStore::open_with_test_controller(&self.path, controller)
                 .expect("open database with a storage schedule"),
@@ -1190,8 +1228,34 @@ impl Harness {
     }
 
     fn with_database(database: RecheckDatabase) -> Self {
+        Self::with_database_on(database, true)
+    }
+
+    /// A harness whose writer evaluates in `parallel` (detached groups) or
+    /// serially (each command staged into the open epoch), both under group
+    /// durability.
+    fn with_database_on(database: RecheckDatabase, parallel: bool) -> Self {
         let (controller, pauses) = RedbTestController::checkpoint_schedule();
         let ports = database.open_with_controller(controller);
+        if !parallel {
+            let coordinator = RunningCommandCoordinator::start(
+                CoordinatorWorkloadCapacity::new(16).expect("capacity"),
+                riffdb_commit::CoordinatorDurability::Group,
+                ports,
+                Arc::new(
+                    ShardedConflictManager::new(ConflictManagerConfig::default())
+                        .expect("conflict manager"),
+                ),
+                Arc::new(FixedClock(timestamp(1_700_000_010))),
+                Arc::new(SequentialUuidV7Source::new(0x200)),
+                Arc::new(FixedClock(timestamp(1_700_000_010))),
+                Arc::new(FixedClock(timestamp(200))),
+                Arc::new(SequentialUuidV7Source::new(0x800)),
+                Arc::new(NoopCommitNotifications),
+            )
+            .expect("start coordinator");
+            return Self::around(database, coordinator, pauses);
+        }
         let reads = ports.shared_ports();
         let coordinator = RunningCommandCoordinator::start_with_parallel_evaluation_fixture(
             CoordinatorWorkloadCapacity::new(16).expect("capacity"),
@@ -1209,6 +1273,14 @@ impl Harness {
             Arc::new(NoopCommitNotifications),
         )
         .expect("start coordinator");
+        Self::around(database, coordinator, pauses)
+    }
+
+    fn around(
+        database: RecheckDatabase,
+        coordinator: RunningCommandCoordinator,
+        pauses: riffdb_storage_redb::RedbCheckpointTestSchedule,
+    ) -> Self {
         let executor = coordinator.command_executor();
         let inspector =
             coordinator.command_idempotency_inspector(Arc::new(DeterministicKeyDigests));
@@ -1297,6 +1369,38 @@ impl Harness {
                 .block_on(receipt.completion())
                 .expect("command completes")
         })
+    }
+
+    /// Holds the writer at the epoch open of an unrelated command, queues a
+    /// duplicate of it and then `group` in order, and releases the writer:
+    /// the dispatcher forms one group of every queued command. Returns the
+    /// held command's answer, the duplicate's, and each of `group`'s.
+    fn execute_group_behind_held_writer(
+        &self,
+        (holder, duplicate): (CommandExecutionPreparation, CommandExecutionPreparation),
+        group: Vec<CommandExecutionPreparation>,
+    ) -> Vec<CommandExecutionResult> {
+        self.pauses.arm(Point::BeforeCommandApply);
+        let submit = |preparation| {
+            self.runtime
+                .block_on(self.executor.reserve_capacity())
+                .expect("capacity")
+                .submit(preparation)
+                .expect("submit")
+        };
+        let held = submit(holder);
+        self.pauses.wait(Point::BeforeCommandApply);
+        let mut receipts = vec![held, submit(duplicate)];
+        receipts.extend(group.into_iter().map(submit));
+        self.pauses.release(Point::BeforeCommandApply);
+        receipts
+            .into_iter()
+            .map(|receipt| {
+                self.runtime
+                    .block_on(receipt.completion())
+                    .expect("command completes")
+            })
+            .collect()
     }
 
     fn create_document(&self, doc: u8) {
@@ -3325,3 +3429,310 @@ fn a_visible_event_overflow_answers_resource_limit_and_the_coordinator_keeps_ser
         }
     }
 }
+
+
+/// ADR-0039 Amendment 2 fixtures: `PutBlob` writes one `Blob` of up to 1 MB,
+/// about 2 MB of write set once its post-image is charged twice;
+/// `PutBulkItems` creates four rows per item, 4,096 rows for 1,024 items,
+/// each with a body of up to 200 bytes.
+const FRAME_SOURCE: &str = r#"
+  entity Blob {
+    key (org_id: uuid, blob_id: uuid)
+    field body: string<1000000>
+  }
+  aggregate Blobs {
+    root Blob
+    partition_by org_id
+    conflict_key (org_id, blob_id)
+  }
+  command PutBlob {
+    input request_key: string<128>
+    input org_id: uuid
+    input blob_id: uuid
+    input body: string<1000000>
+    idempotency_key request_key
+    create Blob(org_id, blob_id) as blob else BlobExists {}
+    set blob.body = body
+    return BlobPut {}
+  }
+  entity BulkRun {
+    key (org_id: uuid)
+  }
+  entity BulkA {
+    key (org_id: uuid, item_id: u64)
+    field body: string<200>
+  }
+  entity BulkB {
+    key (org_id: uuid, item_id: u64)
+    field body: string<200>
+  }
+  entity BulkC {
+    key (org_id: uuid, item_id: u64)
+    field body: string<200>
+  }
+  entity BulkD {
+    key (org_id: uuid, item_id: u64)
+    field body: string<200>
+  }
+  aggregate BulkRuns {
+    root BulkRun
+    child BulkA
+    child BulkB
+    child BulkC
+    child BulkD
+    partition_by org_id
+    conflict_key (org_id)
+  }
+  bulk command PutBulkItems {
+    input request_key: string<128>
+    input org_id: uuid
+    input items: list<BulkA, 1..1024>
+    idempotency_key request_key
+    for item in items {
+      create BulkA(org_id, item.item_id) as a else ExistsA {}
+      create BulkB(org_id, item.item_id) as b else ExistsB {}
+      create BulkC(org_id, item.item_id) as c else ExistsC {}
+      create BulkD(org_id, item.item_id) as d else ExistsD {}
+      set a.body = item.body
+      set b.body = item.body
+      set c.body = item.body
+      set d.body = item.body
+    }
+    return BulkPut {}
+  }
+"#;
+
+const FRAME_COMMANDS: [&str; 2] = ["PutBlob", "PutBulkItems"];
+
+fn frame_database(
+    label: &str,
+    seed: u8,
+    profile: riffdb_storage_redb::JournalExtentProfile,
+) -> RecheckDatabase {
+    RecheckDatabase::create_in(
+        &format!("frame-{label}"),
+        seed,
+        &FRAME_COMMANDS,
+        Some(FRAME_SOURCE),
+        profile,
+    )
+}
+
+fn frame_harness(label: &str, seed: u8, parallel: bool) -> Harness {
+    Harness::with_database_on(
+        frame_database(
+            label,
+            seed,
+            riffdb_storage_redb::JournalExtentProfile::Standard,
+        ),
+        parallel,
+    )
+}
+
+impl Harness {
+    fn put_blob(&self, key: &str, blob: u8, bytes: usize) -> CommandExecutionPreparation {
+        self.prepare_with_key(
+            "PutBlob",
+            key.to_owned(),
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("blob_id", CanonicalValue::Uuid([blob; 16])),
+                ("body", CanonicalValue::string("b".repeat(bytes)).expect("body")),
+            ],
+        )
+    }
+
+    /// `PutBulkItems` over `items` items numbered from `first`, each body of
+    /// `body` bytes.
+    fn put_bulk_items(
+        &self,
+        key: &str,
+        first: u64,
+        items: u64,
+        body: usize,
+    ) -> CommandExecutionPreparation {
+        let body = CanonicalValue::string("i".repeat(body)).expect("body");
+        let entries = (first..first + items)
+            .map(|item| {
+                bulk_item_record(
+                    &self.database.checked_bundle,
+                    vec![
+                        ("org_id", CanonicalValue::Uuid(ORG)),
+                        ("item_id", CanonicalValue::U64(item)),
+                        ("body", body.clone()),
+                    ],
+                )
+            })
+            .collect();
+        self.prepare_with_key(
+            "PutBulkItems",
+            key.to_owned(),
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                (
+                    "items",
+                    CanonicalValue::list(entries).expect("items"),
+                ),
+            ],
+        )
+    }
+
+    fn answer(&self, command: &str, preparation: CommandExecutionPreparation) -> String {
+        match self.execute(preparation) {
+            Ok(result) => outcome_or_failure(self, command, &result),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+}
+
+/// One `BulkA` element record, in the entity's field order.
+fn bulk_item_record(
+    bundle: &ValidatedContractBundle,
+    fields: Vec<(&str, CanonicalValue)>,
+) -> CanonicalValue {
+    let entity = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "BulkA")
+        .expect("BulkA");
+    CanonicalValue::Record(input_record(entity.record(), fields))
+}
+
+fn answer_of(harness: &Harness, command: &str, result: &CommandExecutionResult) -> String {
+    outcome_or_failure(harness, command, result)
+}
+
+/// Several 2 MB commands queued into one epoch, staged one by one into the
+/// open epoch, each commit: the ones the frame cannot hold beside the earlier
+/// ones meet `BatchFull` and are retried in a fresh epoch. None answers
+/// `OutcomeUnknown`, the coordinator is not fenced, and a following command
+/// commits (ADR-0039 Amendment 2 decision 3).
+// req: TXN-041
+#[test]
+fn concurrent_large_commands_never_fence_the_coordinator() {
+    assert_large_group_commits(&frame_harness("staged-group", 0x91, false));
+}
+
+/// The same through the parallel writer's detached group.
+// req: TXN-041
+#[test]
+fn a_detached_group_never_overfills_its_frame() {
+    assert_large_group_commits(&frame_harness("detached-group", 0x92, true));
+}
+
+fn assert_large_group_commits(harness: &Harness) {
+    let group = (0..4)
+        .map(|blob| harness.put_blob(&format!("large-{blob}"), 0xa0 + blob, 1_000_000))
+        .collect();
+    let answers = harness.execute_group_behind_held_writer(harness.holder(0x91), group);
+    let (held, rest) = answers.split_first().expect("held");
+    let (replayed, group) = rest.split_first().expect("duplicate");
+    assert_holder_and_replay(harness, held, replayed);
+    for (ordinal, answer) in group.iter().enumerate() {
+        assert_eq!(
+            answer_of(harness, "PutBlob", answer),
+            "BlobPut",
+            "large command {ordinal} answered {answer:?}"
+        );
+    }
+    assert_eq!(
+        harness.answer("PutBlob", harness.put_blob("after-group", 0xaf, 10)),
+        "BlobPut",
+        "the coordinator keeps serving"
+    );
+}
+
+/// The over-cap command: 1,024 items create 4,096 rows of 100-byte bodies,
+/// past 4 MiB of encoded write set though its declared graph compiles.
+const OVER_CAP_ITEMS: u64 = 1_024;
+/// Under the cap: 768 items create 3,072 rows of the same bodies.
+const UNDER_CAP_ITEMS: u64 = 768;
+const BULK_BODY: usize = 100;
+
+/// A command whose own write set passes 4 MiB answers `ResourceLimit` with
+/// nothing written and the coordinator serving; a smaller one of the same
+/// shape commits (ADR-0039 Amendment 2 decision 1).
+// req: TXN-041, BLK-017
+#[test]
+fn a_command_over_four_mib_answers_resource_limit() {
+    let harness = frame_harness("over-cap", 0x93, true);
+    let over = harness.answer(
+        "PutBulkItems",
+        harness.put_bulk_items("over-cap", 1, OVER_CAP_ITEMS, BULK_BODY),
+    );
+    assert!(over.contains("ResourceLimit"), "{over}");
+    assert_eq!(
+        harness.answer("PutBlob", harness.put_blob("after-over", 0xb0, 10)),
+        "BlobPut"
+    );
+    // Nothing was written: the same items commit afterwards in a command
+    // under the cap.
+    assert_eq!(
+        harness.answer(
+            "PutBulkItems",
+            harness.put_bulk_items("under-cap", 1, UNDER_CAP_ITEMS, BULK_BODY),
+        ),
+        "BulkPut"
+    );
+}
+
+/// A refused command's retry under its key answers the same `ResourceLimit`,
+/// and nothing was written in between.
+// req: TXN-041
+#[test]
+fn a_frame_refusal_replays_its_answer_under_its_key() {
+    let harness = frame_harness("refusal-replay", 0x94, true);
+    for attempt in 0..2 {
+        let answer = harness.answer(
+            "PutBulkItems",
+            harness.put_bulk_items("refused", 1, OVER_CAP_ITEMS, BULK_BODY),
+        );
+        assert!(answer.contains("ResourceLimit"), "attempt {attempt}: {answer}");
+    }
+    assert_eq!(
+        harness.answer("PutBlob", harness.put_blob("after-refusal", 0xb1, 10)),
+        "BlobPut"
+    );
+}
+
+/// Items of the Compact command: under the 4 MiB cap, but with a frame past
+/// Compact's 4 MiB logical frame.
+const COMPACT_ITEMS: u64 = 900;
+const COMPACT_BODY: usize = 40;
+
+/// On a Compact store a command under the cap whose frame the profile's
+/// 4 MiB logical frame cannot hold answers `ResourceLimit` and the
+/// coordinator keeps serving; the same command commits on a Standard store
+/// (ADR-0039 Amendment 2 decision 5).
+// req: TXN-041
+#[test]
+fn a_compact_store_refuses_a_command_its_frame_cannot_hold() {
+    let compact = Harness::with_database_on(
+        frame_database(
+            "compact",
+            0x95,
+            riffdb_storage_redb::JournalExtentProfile::Compact,
+        ),
+        true,
+    );
+    let refused = compact.answer(
+        "PutBulkItems",
+        compact.put_bulk_items("compact", 1, COMPACT_ITEMS, COMPACT_BODY),
+    );
+    assert!(refused.contains("ResourceLimit"), "{refused}");
+    assert_eq!(
+        compact.answer("PutBlob", compact.put_blob("after-compact", 0xb2, 10)),
+        "BlobPut"
+    );
+    let standard = frame_harness("compact-contrast", 0x96, true);
+    assert_eq!(
+        standard.answer(
+            "PutBulkItems",
+            standard.put_bulk_items("standard", 1, COMPACT_ITEMS, COMPACT_BODY),
+        ),
+        "BulkPut"
+    );
+}
+
