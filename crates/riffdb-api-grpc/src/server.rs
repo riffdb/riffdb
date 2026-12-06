@@ -2353,24 +2353,16 @@ impl GrpcApplication {
                     invocation: Some(invocation),
                     ..PreAdmittedState::default()
                 }),
-                // A failed authentication, and a route that cannot admit the
-                // operation, are answered before the body is read: a database
-                // that cannot authenticate yet answers `StorageUnavailable`
-                // whatever the body holds (ADR-0391 decision 4 and Amendment 1
-                // decision 2), in the same envelope a cutover refusal uses.
-                Err(status)
-                    if matches!(
-                        status.code(),
-                        tonic::Code::Unauthenticated | tonic::Code::Unavailable
-                    ) =>
-                {
+                // Every pre-admission refusal is answered here, before the
+                // body is read, so no refusal depends on whether the body
+                // would decode (ADR-0391 decision 4 and Amendment 1 decision
+                // 2): a failed authentication, a revoked credential, and a
+                // route that cannot admit the operation, in the same envelope
+                // a cutover refusal uses.
+                Err(status) => {
                     let boundary = ApplicationErrorContextBuilder::without_trace(app_operation);
                     Err(status_from_application_boundary(status, &boundary))
                 }
-                Err(_) => Ok(PreAdmittedState {
-                    started_at: Some(started_at),
-                    ..PreAdmittedState::default()
-                }),
             };
         }
 

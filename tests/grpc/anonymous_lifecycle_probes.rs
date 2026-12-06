@@ -32,8 +32,8 @@ use riffdb_client_rust::generated::legal_spend::CONTRACT_LINEAGE;
 use riffdb_client_rust::{
     BackupNameV1, BearerCredential, BootstrapCallMetadata,
     BootstrapCredential as TransportBootstrapCredential, CallMetadata, DatabaseAlias, RiffDbClient,
-    generate_contract_migration_operation_id, generate_offline_maintenance_operation_id,
-    generate_request_id, v1,
+    generate_capability_id, generate_contract_migration_operation_id,
+    generate_offline_maintenance_operation_id, generate_request_id, v1,
 };
 use riffdb_errors::PublicErrorKind;
 use riffdb_proto::app::v1 as app_v1;
@@ -298,8 +298,8 @@ fn anonymous_callers_cannot_tell_serving_lifecycle_stages_apart() -> TestResult<
 
     // First run: BootstrapRequired, DeploymentRequired and Ready.
     let mut daemon = Daemon::start(&runtime, &root, &config, &ports, false)?;
-    let first = (|| -> TestResult<Administrator> {
-        let probes = Probes::new(&runtime, &daemon, &ports, &unissued);
+    let first = (|| -> TestResult<(Administrator, String)> {
+        let probes = Probes::new(&runtime, &daemon, &ports, &unissued)?;
         probes.record(Stage::BootstrapRequired, &mut answers)?;
         health.push(probes.anonymous_health()?);
         let mut admin = runtime.block_on(Administrator::bootstrap(daemon.channel.clone()))?;
@@ -310,10 +310,12 @@ fn anonymous_callers_cannot_tell_serving_lifecycle_stages_apart() -> TestResult<
             probes.record_without_writes(stage, &mut admin, &root, &mut answers, &mut failures)?;
             health.push(probes.anonymous_health()?);
         }
-        Ok(admin)
+        let revoked = runtime.block_on(admin.revoked_credential())?;
+        probes.check_revoked(Stage::Ready, &revoked, &mut failures)?;
+        Ok((admin, revoked))
     })();
     daemon.stop()?;
-    let mut admin = first?;
+    let (mut admin, revoked) = first?;
 
     // Second run: the same store with an exhausted application allocator.
     let daemon = Daemon::start(&runtime, &root, &config, &ports, true)?;
@@ -322,7 +324,7 @@ fn anonymous_callers_cannot_tell_serving_lifecycle_stages_apart() -> TestResult<
         if !runtime.block_on(admin.coordinator_unavailable())? {
             return Err("the exhausted-allocator fixture did not reach Exhausted".into());
         }
-        let probes = Probes::new(&runtime, &daemon, &ports, &unissued);
+        let probes = Probes::new(&runtime, &daemon, &ports, &unissued)?;
         probes.record_without_writes(
             Stage::Exhausted,
             &mut admin,
@@ -331,6 +333,7 @@ fn anonymous_callers_cannot_tell_serving_lifecycle_stages_apart() -> TestResult<
             &mut failures,
         )?;
         health.push(probes.anonymous_health()?);
+        probes.check_revoked(Stage::Exhausted, &revoked, &mut failures)?;
         Ok(())
     })();
     let mut daemon = daemon;
@@ -475,6 +478,9 @@ fn is_storage_unavailable(probe: Probe, answer: &Answer) -> bool {
 /// One running `riffdbd` and a verified TLS channel to it.
 struct Daemon {
     process: Option<ChildProcessController>,
+    address: SocketAddr,
+    trust_root: Vec<u8>,
+    /// The administrator's connection. Probes never share it.
     channel: Channel,
 }
 
@@ -497,23 +503,41 @@ impl Daemon {
         let process = ChildProcessController::spawn(&specification)?;
         process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
         let trust_root = fs::read(root.trust_root())?;
-        let channel = runtime.block_on(
-            Endpoint::from_shared(format!("https://{}", ports.grpc))?
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(RPC_TIMEOUT)
-                .tls_config(
-                    ClientTlsConfig::new()
-                        .domain_name("127.0.0.1")
-                        .ca_certificate(Certificate::from_pem(trust_root)),
-                )?
-                .connect(),
-        )?;
+        let channel = connect(runtime, ports.grpc, &trust_root)?;
         Ok(Self {
             process: Some(process),
+            address: ports.grpc,
+            trust_root,
             channel,
         })
     }
 
+    /// A new, unauthenticated HTTP/2 connection to this daemon.
+    fn connect(&self, runtime: &tokio::runtime::Runtime) -> TestResult<Channel> {
+        connect(runtime, self.address, &self.trust_root)
+    }
+}
+
+/// A new HTTP/2 connection over verified TLS.
+fn connect(
+    runtime: &tokio::runtime::Runtime,
+    address: SocketAddr,
+    trust_root: &[u8],
+) -> TestResult<Channel> {
+    Ok(runtime.block_on(
+        Endpoint::from_shared(format!("https://{address}"))?
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(RPC_TIMEOUT)
+            .tls_config(
+                ClientTlsConfig::new()
+                    .domain_name("127.0.0.1")
+                    .ca_certificate(Certificate::from_pem(trust_root)),
+            )?
+            .connect(),
+    )?)
+}
+
+impl Daemon {
     fn stop(&mut self) -> TestResult<()> {
         let Some(mut process) = self.process.take() else {
             return Ok(());
@@ -540,18 +564,19 @@ struct Probes<'a> {
 }
 
 impl<'a> Probes<'a> {
+    /// Probes on their own connection, never the administrator's.
     fn new(
         runtime: &'a tokio::runtime::Runtime,
         daemon: &Daemon,
         ports: &'a Ports,
         unissued: &'a str,
-    ) -> Self {
-        Self {
+    ) -> TestResult<Self> {
+        Ok(Self {
             runtime,
-            channel: daemon.channel.clone(),
+            channel: daemon.connect(runtime)?,
             ports,
             unissued,
-        }
+        })
     }
 
     fn record(&self, stage: Stage, answers: &mut BTreeMap<Key, Answer>) -> TestResult<()> {
@@ -608,29 +633,10 @@ impl<'a> Probes<'a> {
         selector: Selector,
         credential: Credential,
     ) -> TestResult<Option<Answer>> {
-        if let Some((path, shape)) = probe.grpc() {
-            let mut metadata = MetadataMap::new();
-            for value in selector.values() {
-                metadata.append(
-                    riffdb_proto::DATABASE_METADATA_KEY,
-                    MetadataValue::from_static(value),
-                );
-            }
-            if let Some(bearer) = self.bearer(credential) {
-                let mut value: MetadataValue<_> = bearer.parse()?;
-                value.set_sensitive(true);
-                metadata.insert("authorization", value);
-            }
-            let body = grpc_body(probe)?;
-            let status = self
-                .runtime
-                .block_on(call(&self.channel, path, shape, body, metadata))
-                .ok_or_else(|| format!("anonymous {probe:?} was served"))?;
-            return Ok(Some(Answer::Grpc {
-                code: status.code(),
-                message: status.message().to_owned(),
-                details: status.details().to_vec(),
-            }));
+        if probe.grpc().is_some() {
+            return self
+                .grpc_answer(probe, selector, self.bearer(credential).as_deref())
+                .map(Some);
         }
         let bearer = self.bearer(credential);
         match probe {
@@ -671,6 +677,79 @@ impl<'a> Probes<'a> {
             }
             _ => Err(format!("{probe:?} has no transport").into()),
         }
+    }
+
+    fn grpc_answer(
+        &self,
+        probe: Probe,
+        selector: Selector,
+        bearer: Option<&str>,
+    ) -> TestResult<Answer> {
+        let (path, shape) = probe
+            .grpc()
+            .ok_or_else(|| format!("{probe:?} is not a gRPC probe"))?;
+        let mut metadata = MetadataMap::new();
+        for value in selector.values() {
+            metadata.append(
+                riffdb_proto::DATABASE_METADATA_KEY,
+                MetadataValue::from_static(value),
+            );
+        }
+        if let Some(bearer) = bearer {
+            let mut value: MetadataValue<_> = bearer.parse()?;
+            value.set_sensitive(true);
+            metadata.insert("authorization", value);
+        }
+        let body = grpc_body(probe)?;
+        let status = self
+            .runtime
+            .block_on(call(&self.channel, path, shape, body, metadata))
+            .ok_or_else(|| format!("{probe:?} was served"))?;
+        Ok(Answer::Grpc {
+            code: status.code(),
+            message: status.message().to_owned(),
+            details: status.details().to_vec(),
+        })
+    }
+
+    /// A revoked credential's answers to a valid and a malformed
+    /// `DescribeContract`. They must be equal: the revoked holder cannot use
+    /// the refusal to test a body (ADR-0391 decision 4).
+    fn check_revoked(
+        &self,
+        stage: Stage,
+        revoked: &str,
+        failures: &mut Vec<String>,
+    ) -> TestResult<()> {
+        let bearer = format!("Bearer {revoked}");
+        let valid = self.grpc_answer(
+            Probe::ApplicationDescribeContract,
+            Selector::Known,
+            Some(&bearer),
+        )?;
+        let malformed = self.grpc_answer(
+            Probe::ApplicationDescribeContractMalformed,
+            Selector::Known,
+            Some(&bearer),
+        )?;
+        let revoked_envelope = matches!(
+            &valid,
+            Answer::Grpc { code, details, .. }
+                if *code == Code::PermissionDenied && !details.is_empty()
+        );
+        if !revoked_envelope {
+            failures.push(format!(
+                "a revoked credential in {stage:?} is not refused with the application \
+                 envelope: {valid:?}"
+            ));
+        }
+        if valid != malformed {
+            failures.push(format!(
+                "a revoked credential in {stage:?} tells bodies apart: valid {valid:?}, \
+                 malformed {malformed:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// The anonymous gRPC `Health` and `GET /v1/health`, both without a
@@ -864,6 +943,53 @@ impl Administrator {
         Ok(health)
     }
 
+    /// Issues a normal capability, revokes it, and returns its token.
+    async fn revoked_credential(&mut self) -> TestResult<String> {
+        use v1::capability_permission::Permission;
+
+        let metadata = self.call_metadata()?;
+        let capability_id = generate_capability_id()?;
+        let mut request = bootstrap_request_for(capability_id.into_bytes().to_vec())?;
+        request.mode = v1::CapabilityCreateMode::Normal as i32;
+        request.principal_id = "anonymous-probe-revoked".to_owned();
+        if let Some(grant) = request.grant.as_mut() {
+            grant.permissions = vec![v1::CapabilityPermission {
+                permission: Some(Permission::ReadContract(v1::Unit {})),
+            }];
+        }
+        let created = tokio::time::timeout(
+            RPC_TIMEOUT,
+            self.client.create_capability(request, &metadata),
+        )
+        .await?
+        .map_err(|error| format!("normal capability: {error:?}"))?;
+        let Some(v1::create_capability_response::Result::Normal(
+            v1::NormalCreateCapabilityResult {
+                result: Some(v1::normal_create_capability_result::Result::Created(created)),
+            },
+        )) = created.result
+        else {
+            return Err(format!("the normal capability was not created: {created:?}").into());
+        };
+        let revoked = tokio::time::timeout(
+            RPC_TIMEOUT,
+            self.client.revoke_capability(
+                v1::RevokeCapabilityRequest {
+                    request_id: generate_request_id()?.into_bytes().to_vec(),
+                    capability_id: capability_id.into_bytes().to_vec(),
+                    reason: v1::RevocationReason::Requested as i32,
+                },
+                &metadata,
+            ),
+        )
+        .await?
+        .map_err(|error| format!("revocation: {error:?}"))?;
+        let Some(v1::revoke_capability_response::Result::Revoked(_)) = revoked.result else {
+            return Err(format!("the capability was not revoked: {revoked:?}").into());
+        };
+        Ok(created.token)
+    }
+
     async fn deploy_budget_contract(&mut self) -> TestResult<()> {
         let metadata = self.call_metadata()?;
         let deployed = tokio::time::timeout(
@@ -892,12 +1018,16 @@ impl Administrator {
 fn bootstrap_request(
     credential: &RetainedBootstrapCredential,
 ) -> TestResult<v1::CreateCapabilityRequest> {
+    bootstrap_request_for(credential.capability_id().into_bytes().to_vec())
+}
+
+fn bootstrap_request_for(capability_id: Vec<u8>) -> TestResult<v1::CreateCapabilityRequest> {
     use v1::capability_permission::Permission;
 
     Ok(v1::CreateCapabilityRequest {
         request_id: generate_request_id()?.into_bytes().to_vec(),
         mode: v1::CapabilityCreateMode::Bootstrap as i32,
-        capability_id: credential.capability_id().into_bytes().to_vec(),
+        capability_id,
         principal_id: "anonymous-probe-maintainer".to_owned(),
         actor_kind: v1::ActorKind::Human as i32,
         requested_lifetime_seconds: 3_600,
