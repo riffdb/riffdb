@@ -93,13 +93,13 @@ idempotency, or atomic-commit guarantees. A legal invocation therefore commits i
 authoritative mutation set and outcome once, or commits none of it; there is no partial-success or
 application-visible batching surface. The 256-key conflict ceiling counts distinct derivations
 after canonical deduplication: bindings that derive one conflict key from structurally equal
-expressions are charged once. A conflict derivation that is exactly the proved partition route is
-charged once because all elements share that partition; any other distinct element-dependent
-conflict derivation is charged once per declared maximum element and must remain within the
-unchanged 256-key conflict ceiling. A derivation is element-dependent when its binding is inside the
-loop or any of its expressions reads the element; a binding outside the loop whose unique key is
-written from the element therefore declares one key per element. Before deduplication a command
-declares at most 4,096 keys: one per element for each element-dependent derivation and one for every
+expressions are charged once. Against that ceiling, a distinct derivation whose expressions read the
+element is charged once per declared maximum element, unless it is exactly the proved partition
+route, which all elements share and which is charged once; every other distinct derivation is
+charged once. The declared-key count is separate: a derivation whose binding is inside the loop, or
+whose expressions read the element, is evaluated once per element, so a binding outside the loop
+whose unique key is written from the element declares one key per element. Before deduplication a
+command declares at most 4,096 keys: one per element for each such derivation and one for every
 other derivation. Either refusal is
 `RDB-C020` `command_conflict_keys`; see "Command conflict-key bounds" in the
 [contract language overview](./).

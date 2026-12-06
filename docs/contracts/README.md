@@ -482,7 +482,7 @@ key.
 
 | Resource | Inclusive limit |
 |---|---:|
-| Distinct conflict-key derivations in one command; a collection command charges an element-dependent derivation once per declared element | 256 |
+| Distinct conflict-key derivations in one command; a collection command charges a derivation whose expressions read the element (other than the partition route) once per declared element | 256 |
 | Conflict keys one command declares before deduplication (one per element for a derivation whose binding is inside the loop or whose expressions read the element, one for every other derivation) | 4,096 |
 
 Either limit is refused as `RDB-C020` with the closed resource

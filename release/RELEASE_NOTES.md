@@ -1082,8 +1082,8 @@ are not part of the `v0.2.5` artifacts.
   `docs/reference/ERRORS.md`.
 - **The 256-key conflict ceiling counts distinct keys (ADR-0177 decision
   2).** Every mutating binding derives its aggregate's conflict key, so 257
-  creates into one `conflict_key (organization_id)` aggregate, or a bulk
-  cascade delete beside 256 creates, failed to compile with an unlocated
+  creates into one `conflict_key (organization_id)` aggregate, or 256 creates
+  beside a bulk command's cascade-delete loop, failed to compile with an unlocated
   internal `RDB-C023`, and the conflict manager refused more than 256 declared
   keys even when they were duplicates. Derivations with the same key schema
   and structurally equal expressions now count once. More than 256 distinct
