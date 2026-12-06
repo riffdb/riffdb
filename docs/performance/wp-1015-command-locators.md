@@ -688,3 +688,92 @@ again at about 627,000 documents, holding 3740 MiB.
 The Hardened writer still spends about 22 µs per document more than main. In
 the last local profile, the main remaining cost is the locator point reads,
 which open their tables inside the write transaction.
+
+## Sixth run
+
+The gate ran a sixth time from 23:35 on 2026-12-05 to 00:45 UTC on
+2026-12-06, on C3D: c3d-standard-8, 8 vCPU, AMD EPYC 9B14. It compared wp1015
+`4cd4757a8` against main `fc357f40f`. Three changes were new in this run:
+
+- ADR-0420 Amendment 7 is implemented. A Standard checkpoint stages its locator
+  rows in the deferred-rows map. Once the map reaches 524,288 rows, the
+  checkpoint folds it, sorted, in its own transaction.
+- A Hardened writer reads `COMMAND_LOCATORS` through the root its transaction
+  began from.
+- The host's quiet-check passed before both measured phases, at load 0.31.
+
+**Verdict: Standard c1 now passes; Standard c32 and Hardened still fail.**
+WP-1015 stays `awaiting_performance_gate`.
+
+| Criterion | main median [min to max] | wp1015 median [min to max] | main spread | Delta | Result |
+|---|---:|---:|---:|---:|---|
+| Standard c32 docs/s | 6287 [6227 to 6377] | 6091 [6058 to 6136] | 2.4% | -3.1% | Fail |
+| Standard c32 p50 ms | 4.78 | 4.69 | 2.5% | -1.9% | Pass |
+| Standard c32 p99 ms | 7.76 | 7.65 | 3.1% | -1.4% | Pass |
+| Standard c1 docs/s | 808 [792 to 821] | 793 [765 to 802] | 3.6% | -1.9% | Pass |
+| Standard c1 p50 ms | 1.23 | 1.25 | 4.1% | +1.6% | Pass |
+| Standard c1 p99 ms | 1.53 | 1.55 | 3.3% | +1.3% | Pass |
+| Hardened c32 docs/s | 2495 [2438 to 2536] | 2395 [2376 to 2411] | 3.9% | -4.0% | Fail |
+| Hardened c32 p50 ms | 11.79 | 11.90 | 5.9% | +0.9% | Pass |
+| Hardened c32 p99 ms | 20.11 | 21.04 | 3.8% | +4.6% | Fail |
+| Hardened c1 docs/s | 329 [324 to 337] | 310 [307 to 315] | 4.0% | -5.8% | Fail |
+| Hardened c1 p50 ms | 3.01 | 3.18 | 3.0% | +5.6% | Fail |
+| Hardened c1 p99 ms | 3.62 | 3.86 | 9.1% | +6.6% | Pass |
+
+Reported metrics, wp1015 against main:
+
+| Mode | Writer busy µs/doc | Final apply µs/doc |
+|---|---|---|
+| Standard c32 | 142.7 vs 140.3 | 43.6 vs 29.2 |
+| Standard c1 | 392.0 vs 382.6 | 120.4 vs 62.9 |
+| Hardened c32 | 342.0 vs 326.9 | none |
+| Hardened c1 | 2797.6 vs 2593.6 | none |
+
+At Standard c32 and 100,000 documents, the device now spends less time
+writing for wp1015 than for main: 46.4 s and 45.0 s against 50.0 s and 48.8 s.
+In the fifth run wp1015 took 31% longer.
+
+Checkpoint materialization at 300,000 documents took 17,740 to 17,774 ms over
+22 checkpoints, down from 19,954 to 20,168 ms. Main took 11,531 to 11,757 ms
+over 16. The longest single checkpoint is a fold checkpoint, at 2,034 to
+2,063 ms against main's 935 to 949 ms.
+
+The sustained run reached 2,100,000 documents and exited 0. It ran at
+5203 docs/s, with p50 5.03 ms, p99 8.64 ms and a maximum write latency of
+2,022 ms. RSS was 553.3 MiB at 500,000 documents and 532.2 MiB at 2,000,000, a
+ratio of 0.96. main failed again at about 625,000 documents, holding
+3407 MiB.
+
+Clean reopens took 33 ms, after a first reopen of 320 ms for the small store
+and 594 ms for the sustained one. Main took 797 to 1,323 ms for the small store
+and 36,118 to 38,325 ms for the sustained one.
+
+### Reopen after a kill with a full map
+
+Amendment 7 bounds the rows a reopen derives by the fold's start, 524,288
+rows. To measure the worst case, perf-surface ran Standard at 32 clients and
+a wrapper SIGKILLed the daemon when the run ended. Each reopen ran on a fresh
+copy of the killed store, timed to its ready line. The map size is estimated
+from the closed store: commands in checkpointed segments past the fold
+watermark, times its 8.0 locator rows per command. Every reopen also replays
+the journal suffix the kill left unmaterialized.
+
+| Host | Build | Documents | Map entries (est.) | Ready ms (three reopens) | RSS at ready (KiB) |
+|---|---|---:|---:|---|---|
+| C3D | wp1015 | 150,000 | 0, just folded | 8095, 8030, 8001 | 81472, 80812, 81672 |
+| C3D | main | 150,000 | none | 13814, 13771, 13865 | 865336, 865196, 864252 |
+| C3D | wp1015 | 175,000 | 305,047 | 5483, 5450, 5506 | 97588, 97980, 98088 |
+| C3D | wp1015 | 190,000 | 417,247 | 6406, 6402, 6482 | 111180, 111180, 110740 |
+| local | wp1015 | 150,000 | 522,574 | 7354, 9300, 6979 | 126300, 126360, 126616 |
+| local | before Amendment 7 | 150,000 | none | 7931, 5169, 6345 | 58376, 58856, 58828 |
+
+The local machine was heavily loaded by other work, so its times vary. The
+largest map measured, 522,574 entries, cost about 1 s more of store open and
+68 MB more RSS at readiness. On C3D, a store killed with a 417,247-entry map
+became ready in 6.4 s; main took 13.8 s after a kill at 150,000 documents.
+
+The Standard c32 gap that remains is in the writer's final apply: 43.6 against
+29.2 µs per document. Decision 3 stages each segment's locator rows into the
+composite overlay one row at a time. The Hardened gap is writer time, 15 to 20
+µs per document. The fold checkpoint's 2 s duration also shows up as the
+sustained run's maximum write latency.
