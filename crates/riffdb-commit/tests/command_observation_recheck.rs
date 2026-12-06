@@ -382,7 +382,7 @@ contract ObservationRecheck version 1 {
     }
     return FolderDeleted {}
   }
-  bulk command DeleteFolderBesideThirteenBigs {
+  bulk command DeleteFolderBesideSixteenBigs {
     input request_key: string<128>
     input org_id: uuid
     input folder_ids: list<uuid, 1..1>
@@ -399,6 +399,9 @@ contract ObservationRecheck version 1 {
     input big10: uuid
     input big11: uuid
     input big12: uuid
+    input big13: uuid
+    input big14: uuid
+    input big15: uuid
     idempotency_key request_key
     read Big(org_id, big0) as b0 else BigMissing {}
     read Big(org_id, big1) as b1 else BigMissing {}
@@ -413,6 +416,9 @@ contract ObservationRecheck version 1 {
     read Big(org_id, big10) as b10 else BigMissing {}
     read Big(org_id, big11) as b11 else BigMissing {}
     read Big(org_id, big12) as b12 else BigMissing {}
+    read Big(org_id, big13) as b13 else BigMissing {}
+    read Big(org_id, big14) as b14 else BigMissing {}
+    read Big(org_id, big15) as b15 else BigMissing {}
     for folder_id in folder_ids {
       delete Folder(org_id, folder_id) as folder else FolderMissing {}
         cascade TooManyPages {}
@@ -902,7 +908,7 @@ const COMMANDS: [&str; 25] = [
     "CreatePage",
     "ShrinkPage",
     "DeleteFolder",
-    "DeleteFolderBesideThirteenBigs",
+    "DeleteFolderBesideSixteenBigs",
     "CreateVaultBesideBigs",
     "CreateShelf",
     "CreateShelfCard",
@@ -2478,21 +2484,23 @@ fn a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal() {
 /// deletes with no hidden child gives the same answer with 1 and with 12
 /// hidden children, and one byte more refuses all three alike, so padding
 /// cannot count hidden children. RED before Amendment 5: one hidden child
-/// answered `ResourceLimit` where none deleted the folder.
+/// answered `ResourceLimit` where none deleted the folder. The read state is
+/// filled by reads, not by deleted rows, so the delete's write set stays
+/// within the 4 MiB command write cap (ADR-0039 Amendment 2).
 // req: RAP-007
 #[test]
 fn hidden_cascade_children_never_tip_the_read_state_bound() {
     let harness = Harness::new("read-state-margin", 0x6e);
     let megabyte = "p".repeat(MEGABYTE);
-    harness.create_bigs(13, &megabyte);
-    // Visible reads: 13 x 1 MB bigs, the folder, three open 1 MB pages and
+    harness.create_bigs(16, &megabyte);
+    // Visible reads: 16 x 1 MB bigs, the folder, three small open pages and
     // one open padding page. Four visible and 12 hidden children stay within
     // the cascade's declared maximum of 16.
     let mut next_folder: u8 = 0x80;
     let mut delete = |padding: usize, hidden: u8| -> String {
         let folder = next_folder;
         next_folder += 1;
-        harness.create_folder(folder, &"f".repeat(700_000), 0, true, "p");
+        harness.create_folder(folder, "f", 0, true, "p");
         let page = |page_id: u8, open: bool, body: &str| {
             harness.expect_outcome(
                 "CreatePage",
@@ -2508,7 +2516,7 @@ fn hidden_cascade_children_never_tip_the_read_state_bound() {
         };
         page(0xb0, true, &"v".repeat(padding));
         for visible in 0..3u8 {
-            page(0xa0 | visible, true, &megabyte);
+            page(0xa0 | visible, true, "v");
         }
         for hidden_page in 0..hidden {
             page(hidden_page, false, "p");
@@ -2522,13 +2530,13 @@ fn hidden_cascade_children_never_tip_the_read_state_bound() {
         ];
         let names = [
             "big0", "big1", "big2", "big3", "big4", "big5", "big6", "big7", "big8", "big9",
-            "big10", "big11", "big12",
+            "big10", "big11", "big12", "big13", "big14", "big15",
         ];
         for (big, name) in names.into_iter().enumerate() {
             fields.push((name, CanonicalValue::Uuid([0x50 | big as u8; 16])));
         }
-        match harness.execute(harness.prepare("DeleteFolderBesideThirteenBigs", fields)) {
-            Ok(result) => outcome_or_failure(&harness, "DeleteFolderBesideThirteenBigs", &result),
+        match harness.execute(harness.prepare("DeleteFolderBesideSixteenBigs", fields)) {
+            Ok(result) => outcome_or_failure(&harness, "DeleteFolderBesideSixteenBigs", &result),
             Err(error) => format!("{:?}", error.kind()),
         }
     };
@@ -2959,14 +2967,27 @@ impl Albums {
         }
     }
 
+    /// The fewest visible 1 MB posters that bring an album delete's write set
+    /// to within an album body of at most 1 MB of the command write cap, with
+    /// that body's margin. The search keeps the proof at the margin whatever
+    /// the cap and the cascade's reserve.
+    fn margin_posters(&self) -> (u8, usize) {
+        (0..=8)
+            .map(|posters| (posters, self.margin_at(posters)))
+            .find(|(_, (_, bounded))| *bounded)
+            .map(|(posters, (fits, _))| (posters, fits))
+            .expect("eight posters pass the write cap")
+    }
+
     /// The largest album body, at most 1 MB, whose delete beside `posters`
-    /// visible posters and no hidden child still deletes, by bisection.
-    fn write_margin(&self, posters: u8) -> usize {
+    /// visible posters and no hidden child still deletes, by bisection, and
+    /// whether a body of 1 MB answers otherwise.
+    fn margin_at(&self, posters: u8) -> (usize, bool) {
         let none = Children::NONE;
         let (mut fits, mut over) = (1_usize, MEGABYTE);
         assert_eq!(self.delete(fits, posters, none, &[]), "AlbumDeleted");
         if self.delete(over, posters, none, &[]) == "AlbumDeleted" {
-            return over;
+            return (over, false);
         }
         while over - fits > 1 {
             let middle = fits + (over - fits) / 2;
@@ -2976,7 +2997,7 @@ impl Albums {
                 over = middle;
             }
         }
-        fits
+        (fits, true)
     }
 }
 
@@ -2996,21 +3017,17 @@ fn embedding_fields() -> [(&'static str, CanonicalValue); 3] {
     ]
 }
 
-/// Visible posters that bring an album delete's write set to within a
-/// padded album body of the 16 MiB cap.
-const MARGIN_POSTERS: u8 = 6;
-
 /// Asserts that every `hidden` case answers as no hidden child does at the
 /// write margin and one visible byte past it, then that those answers are a
 /// delete and `ResourceLimit`.
 fn assert_write_margin_answers(albums: &Albums, hidden: &[Children<'_>]) {
-    let fits = albums.write_margin(MARGIN_POSTERS);
+    let (posters, fits) = albums.margin_posters();
     for body in [fits, fits + 1] {
-        let visible = albums.delete(body, MARGIN_POSTERS, Children::NONE, &[]);
+        let visible = albums.delete(body, posters, Children::NONE, &[]);
         for children in hidden {
             let (count, size) = (children.count, children.body.len());
             assert_eq!(
-                albums.delete(body, MARGIN_POSTERS, *children, &[]),
+                albums.delete(body, posters, *children, &[]),
                 visible,
                 "{count} hidden children of {size} bytes changed the answer to an album \
                  body of {body} bytes"
