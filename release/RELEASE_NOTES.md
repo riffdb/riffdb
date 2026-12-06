@@ -967,11 +967,14 @@ are not part of the `v0.2.5` artifacts.
   each member, code and reason at most once a minute with a `suppressed`
   count. A primary closed for a hand-off serves member streams; closed for
   any other reason it refuses them as `unavailable` before they start. A
-  switchover now closes admission only for a target holding an established
-  member stream whose latest acknowledgement names the primary's tail or is
-  less than the lease duration old, and for the lease duration after a
-  reverted hold reopens it closes for no switchover; both answer
-  `cluster_target_behind` at once. See
+  switchover now refuses at once a target holding no established,
+  acknowledging member stream, and otherwise first waits at most the lease
+  duration, still serving, for the target to acknowledge the primary's tail
+  (`ADR-0387` Amendment 9, after etcd's `MoveLeader`); only then does it
+  close admission, so the pause covers only the drain. A target that does
+  not catch up, and any switchover within the lease duration after a
+  reverted hold, answers `cluster_target_behind` with admission never
+  closed. See
   `docs/operations/CLUSTER-ADMINISTRATION.md` and
   `docs/operations/TROUBLESHOOTING.md`.
 - **Breaking: an expression is at most 32 levels deep in every language

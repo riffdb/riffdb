@@ -374,11 +374,14 @@ riffdb cluster switchover --target 2
 
 The target must be another voter, and no membership change may be in
 progress. The target must also be attached: the primary holds an
-established member stream from it whose latest acknowledgement names the
-primary's durable tail or was accepted less than L ago. A target that is not
-attached is refused `cluster_target_behind` at once, before anything closes,
+established member stream from it on which it has acknowledged at least
+once. A target that is not attached is refused `cluster_target_behind` at
+once. For an attached target the primary first waits at most the lease
+duration L, still serving writes and reads, until the target has
+acknowledged the primary's durable tail; a target that does not catch up
+within L is refused `cluster_target_behind`. Either way nothing has closed,
 so writes and reads are never paused for a target that cannot catch up.
-The primary then:
+Once the target has caught up, the primary:
 
 1. closes writes and reads and drains its in-flight commits, so its
    history ends at a hand-off position;
@@ -459,7 +462,7 @@ The policy cannot change while a membership change is in progress.
 | `cluster_designated` | A primary is already designated in this term. |
 | `cluster_no_majority` | Frontier reports from a majority of every voter configuration could not be collected; nothing was written. |
 | `cluster_target_not_frontier` | Another voter's frontier ranks above the target's; nothing was written. |
-| `cluster_target_behind` | `cluster switchover`'s target was not attached by an acknowledging member stream, a switchover had reverted less than the lease duration before, or the target did not acknowledge the primary's drained position within the lease duration; nothing was written and the primary serves again. |
+| `cluster_target_behind` | `cluster switchover`'s target was not attached by an acknowledging member stream, did not catch up with the primary's tail within the lease duration, or did not acknowledge the primary's drained position within the lease duration, or a switchover had reverted less than the lease duration before; nothing was written and the primary serves again. |
 | `cluster_loss_not_accepted` | The promotion could lose writes acknowledged under local acknowledgement; repeat with `--accept-loss`. |
 
 A change that runs out of time or loses its connection has an unknown

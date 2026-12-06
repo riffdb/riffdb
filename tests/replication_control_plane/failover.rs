@@ -124,7 +124,8 @@ impl Voters {
         let deadline = Instant::now() + GROUP_TIMEOUT;
         let mut primary = fixture.start("primary", None);
         stop(&mut primary);
-        let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+        let (lineage, admin, token) = seed_primary(&fixture.database("primary"));
+        fixture.write_protected("admin.token", token.as_bytes());
         primary = fixture.start("primary", None);
         let mut client = fixture.client("primary").await;
         let replication = create_replication_capability(&mut client, &admin).await;

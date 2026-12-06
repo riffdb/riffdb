@@ -637,6 +637,41 @@ const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
 /// refused `IN_PROGRESS`, so no revert races another hand-off.
 static SWITCHOVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether the target registered under `hold` acknowledges this primary's
+/// durable tail, as it stands now, within `lease`; admission stays open
+/// meanwhile (ADR-0387 Amendment 9 item 1). An unreadable tail never
+/// catches up.
+async fn caught_up(
+    barrier: &ReleaseBarrier,
+    hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    lease: Duration,
+) -> bool {
+    let Some(tail) = barrier.tail() else {
+        return false;
+    };
+    let deadline = tokio::time::Instant::now() + lease;
+    let mut acknowledgements = barrier.acknowledgements.clone();
+    loop {
+        let acknowledged = barrier
+            .release_progress(&[hold])
+            .and_then(|progress| progress.kth_follower_acknowledged(std::num::NonZeroU32::MIN));
+        if acknowledged.is_some_and(|point| point.sequence().get() >= tail) {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let pause = SWITCHOVER_TICK.min(deadline - now);
+        match acknowledgements.as_mut() {
+            Some(watch) => {
+                let _ = tokio::time::timeout(pause, watch.changed()).await;
+            }
+            None => tokio::time::sleep(pause).await,
+        }
+    }
+}
+
 /// When this primary last reopened admission from a reverted hold
 /// (ADR-0387 Amendment 8 item 5).
 static REOPENED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -734,19 +769,23 @@ async fn switchover(
         return Err(ClusterAdministrationPortError::Unavailable);
     };
     let lease = plane.lease_duration();
-    // Amendment 8 items 4 and 5: admission closes only for a target holding
-    // an attached, acknowledging member stream, and not within a lease of
-    // reopening from a reverted hold.
-    let now = std::time::Instant::now();
-    if reopened_within(lease, now) {
+    // Amendment 8 item 5: not within a lease of reopening from a reverted
+    // hold.
+    if reopened_within(lease, std::time::Instant::now()) {
         #[cfg(feature = "test-fixtures")]
         control_plane_host::fixture::observe("switchover-held-off");
         return refused(ClusterRefusal::TargetBehind);
     }
-    if !crate::member_streams::attached_and_acknowledging(target.get(), barrier.tail(), lease, now)
-    {
+    // Amendment 9 item 1: only an attached target, and only once it has
+    // acknowledged the durable tail, within a lease and with admission open.
+    if !crate::member_streams::attached(target.get()) {
         #[cfg(feature = "test-fixtures")]
         control_plane_host::fixture::observe(&format!("switchover-detached\t{}", target.get()));
+        return refused(ClusterRefusal::TargetBehind);
+    }
+    if !caught_up(&barrier, hold, lease).await {
+        #[cfg(feature = "test-fixtures")]
+        control_plane_host::fixture::observe(&format!("switchover-behind\t{}", target.get()));
         return refused(ClusterRefusal::TargetBehind);
     }
     // Step 2: admission closes before the drain; the hold parks new callers.

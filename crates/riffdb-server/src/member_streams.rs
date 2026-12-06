@@ -8,9 +8,9 @@
 //! member's node id, the stream's phase and, when it ended, a closed reason:
 //! no hold, position, hash, address, certificate, credential or principal.
 //!
-//! A switchover closes admission only for a target that holds an
-//! established stream whose latest acknowledgement names the primary's
-//! durable tail or was accepted less than one lease ago (item 4).
+//! A switchover waits for its target to catch up only while the target is
+//! attached: it holds an established stream on which it has acknowledged
+//! (Amendment 9 item 1).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -169,22 +169,13 @@ pub(crate) fn ended(stream: Registered, end: MemberStreamEnd) {
     }
 }
 
-/// Whether member `node` holds an established stream whose latest
-/// acknowledgement names `tail` or later, or was accepted less than
-/// `lease` before `now` (ADR-0387 Amendment 8 item 4).
-pub(crate) fn attached_and_acknowledging(
-    node: u64,
-    tail: Option<u64>,
-    lease: Duration,
-    now: Instant,
-) -> bool {
-    streams().open.values().any(|stream| {
-        stream.node == node
-            && stream.acknowledged.is_some_and(|(at, sequence)| {
-                tail.is_some_and(|tail| sequence >= tail)
-                    || now.saturating_duration_since(at) < lease
-            })
-    })
+/// Whether member `node` is attached: it holds an established stream on
+/// which it has acknowledged at least once (ADR-0387 Amendment 9 item 1).
+pub(crate) fn attached(node: u64) -> bool {
+    streams()
+        .open
+        .values()
+        .any(|stream| stream.node == node && stream.acknowledged.is_some())
 }
 
 /// Closes every established stream of member `node`, which leaves the
@@ -316,45 +307,20 @@ mod tests {
         assert!(names.len() <= KEYS, "{names:?}");
     }
 
-    /// Item 4's precondition: an established stream whose acknowledgement
-    /// names the tail, or is recent, attaches its member; none otherwise.
+    /// Amendment 9 item 1: a member is attached by an established stream
+    /// on which it has acknowledged; not before its first acknowledgement,
+    /// and not once the stream ends.
     // req: CPC-013
     #[test]
     fn a_target_is_attached_only_by_an_acknowledging_stream() {
-        let lease = Duration::from_millis(1_500);
         let node = 0x7a7a_0001;
-        assert!(!attached_and_acknowledging(
-            node,
-            Some(5),
-            lease,
-            Instant::now()
-        ));
+        assert!(!attached(node));
         let stream = established(node, MemberStreamPhase::Follower).unwrap();
-        // Established, but nothing acknowledged yet.
-        assert!(!attached_and_acknowledging(
-            node,
-            Some(5),
-            lease,
-            Instant::now()
-        ));
+        assert!(!attached(node), "established, nothing acknowledged");
         acknowledged(&stream, 3);
-        let now = Instant::now();
-        assert!(attached_and_acknowledging(node, Some(5), lease, now));
-        // Old, but at the tail.
-        assert!(attached_and_acknowledging(
-            node,
-            Some(3),
-            lease,
-            now + 2 * lease
-        ));
-        // Old and behind.
-        assert!(!attached_and_acknowledging(
-            node,
-            Some(5),
-            lease,
-            now + 2 * lease
-        ));
+        assert!(attached(node));
+        assert!(!attached(node + 1), "another member");
         ended(stream, MemberStreamEnd::SourceEnded);
-        assert!(!attached_and_acknowledging(node, Some(3), lease, now));
+        assert!(!attached(node));
     }
 }

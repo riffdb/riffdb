@@ -37,6 +37,8 @@ pub(super) async fn switchover(
 
 /// One write attempt of `probe` on node `id`: its commit sequence once
 /// released, or `None` for any refusal, unknown outcome or unavailability.
+/// Its input is [`released_on`]'s, so a later `released_on` of the same
+/// probe replays it wherever it was kept.
 async fn attempt_once(voters: &Voters, id: u64, probe: u8) -> Option<u64> {
     use riffdb_ticketdesk::*;
     let connection = tokio::time::timeout(
@@ -53,9 +55,9 @@ async fn attempt_once(voters: &Voters, id: u64, probe: u8) -> Option<u64> {
     tokio::time::timeout(
         GROUP_TIMEOUT,
         client.create_organization(CreateOrganizationInput {
-            name: "switchover probe".into(),
+            name: "failover probe".into(),
             organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
-            idempotency_key: format!("switchover-probe-{probe:02x}"),
+            idempotency_key: format!("acknowledgement-probe-{probe:02x}"),
         }),
     )
     .await
@@ -349,9 +351,9 @@ async fn a_switchover_hands_over_without_loss_and_the_former_primary_attaches() 
 /// (`RIFFDB_TEST_STREAM_HOLD`) while node 3 acknowledges them, so it stays
 /// behind the drained tail. The switchover is refused `TARGET_BEHIND`, no
 /// hand-off is written, and the primary releases a write afterwards.
-/// Amendment 8 item 4: a target whose acknowledgement is stale is refused
-/// before admission closes; one acknowledged within the lease holds, and
-/// the hold reverts before the answer. RED: the arm does not exist.
+/// Amendment 9 item 1: the primary waits a lease for the attached target
+/// to catch up with admission open, and refuses it with no hold. RED: the
+/// arm does not exist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving() {
     let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
@@ -380,14 +382,12 @@ async fn a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_servi
         Err(v1::ClusterRefusal::TargetBehind)
     );
     let hold = format!("{OBSERVED}\tswitchover-hold");
-    let detached = format!("{OBSERVED}\tswitchover-detached\t2");
-    if first_of(voters.node(1), &[&hold, &detached], deadline) == hold {
-        expect_line(
-            voters.node(1),
-            &format!("{OBSERVED}\tswitchover-revert\tSome("),
-            deadline,
-        );
-    }
+    let behind = format!("{OBSERVED}\tswitchover-behind\t2");
+    assert_eq!(
+        first_of(voters.node(1), &[&hold, &behind], deadline),
+        behind,
+        "the primary closed admission for a target that never caught up"
+    );
     let (primary, _) = primary_among(&voters, &[1], deadline).await;
     assert_eq!(primary, 1, "the primary is still designated");
     let after = released_on(&voters, 1, 0xa5, deadline).await;
@@ -1324,4 +1324,51 @@ async fn a_switchover_to_a_detached_target_is_refused_before_admission_closes() 
     voters.stop(3);
     voters.stop(1);
     assert_eq!(handoff_of(&voters, 1), None, "no hand-off is written");
+}
+
+/// ADR-0387 Amendment 9's proof. Three voters are formed and left idle for
+/// longer than the lease, so the target's latest acknowledgement is old and
+/// the switchover's own `Started` row is past it. One `riffdb cluster
+/// switchover --target 2` on the primary hands over at its first attempt,
+/// and the write released before it is on the target. RED: the check
+/// before the hold found the target's acknowledgement neither at the tail
+/// nor within the lease, and the CLI answered `cluster_target_behind`.
+// req: CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let binary = super::cluster_cli::riffdb_binary();
+    let mut voters = Voters::prepare_with(0xb7, true).await;
+    voters.form_each(&[], [&[], &[]], deadline).await;
+    let written = released_on(&voters, 1, 0xb7, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    // Quiet for twice the default lease (2 s), longer than the fixture's:
+    // no write and no administration.
+    let quiet = Instant::now() + Duration::from_secs(4);
+    let mut clock = tokio::time::interval(Duration::from_millis(100));
+    while Instant::now() < quiet {
+        clock.tick().await;
+    }
+    let cli = super::cluster_cli::Cli {
+        binary,
+        endpoint: voters.fixture.endpoint(name(1)),
+        trust_root: voters.fixture.root().join("ca.crt"),
+        credential: voters.fixture.root().join("admin.token"),
+    };
+    let handed = cli
+        .run(&["switchover", "--target", "2"])
+        .expect("the first switchover hands over");
+    assert_eq!(handed["designated_node_id"], 2, "{handed}");
+    let (target, _) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(target, 2);
+    assert!(
+        released_on(&voters, 2, 0xb7, deadline).await.replayed,
+        "the write released before the switchover survives"
+    );
+    voters.stop(3);
+    voters.stop(1);
+    voters.stop(2);
 }

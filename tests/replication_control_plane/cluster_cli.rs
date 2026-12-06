@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::process::Command;
 
 /// The `riffdb` CLI binary, built into this test's own target directory.
-fn riffdb_binary() -> PathBuf {
+pub(super) fn riffdb_binary() -> PathBuf {
     let daemon = PathBuf::from(env!("CARGO_BIN_EXE_riffdbd-control-plane-fixture"));
     let profile = daemon.parent().expect("a profile directory");
     let target = profile.parent().expect("a target directory");
@@ -37,17 +37,17 @@ fn riffdb_binary() -> PathBuf {
 
 /// One CLI invocation: `Ok(result)` on success, `Err(code)` for a typed
 /// refusal or error.
-struct Cli {
-    binary: PathBuf,
-    endpoint: String,
-    trust_root: PathBuf,
-    credential: PathBuf,
+pub(super) struct Cli {
+    pub(super) binary: PathBuf,
+    pub(super) endpoint: String,
+    pub(super) trust_root: PathBuf,
+    pub(super) credential: PathBuf,
 }
 
 impl Cli {
     /// One answer; an answer refused as unavailable before the request
     /// started changed nothing and is retried, within the group budget.
-    fn run(&self, args: &[&str]) -> Result<Value, String> {
+    pub(super) fn run(&self, args: &[&str]) -> Result<Value, String> {
         let deadline = Instant::now() + GROUP_TIMEOUT;
         loop {
             match self.once(args) {
