@@ -637,6 +637,51 @@ const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
 /// refused `IN_PROGRESS`, so no revert races another hand-off.
 static SWITCHOVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Step 1's checks (ADR-0387 Amendment 2 item 4): this node leads with its
+/// own applied designation, no membership change is in progress, and
+/// `target` is another voter with a registration hold. Its epoch, the
+/// target's node id and its hold, or the refusal.
+fn switchover_target(
+    plane: &riffdb_replication::ControlPlane,
+    target: NonZeroU64,
+) -> Result<
+    (
+        riffdb_types::LeadershipEpochV1,
+        ControlNodeIdV1,
+        riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ),
+    ClusterRefusal,
+> {
+    let me = plane.node_id();
+    let applied = plane.applied();
+    let epoch = applied
+        .designation
+        .filter(|designation| designation.node_id == me)
+        .map(|designation| designation.epoch)
+        .ok_or(ClusterRefusal::NotLeader)?;
+    if !plane.is_leader() {
+        return Err(ClusterRefusal::NotLeader);
+    }
+    let configurations = applied.membership.configurations();
+    if configurations.len() > 1 {
+        return Err(ClusterRefusal::InProgress);
+    }
+    let target = node(target).ok_or(ClusterRefusal::NotVoter)?;
+    let voter = configurations
+        .last()
+        .is_some_and(|voters| voters.contains(&target));
+    let hold = applied
+        .membership
+        .members()
+        .get(&target)
+        .and_then(|member| member.registration_hold)
+        .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new);
+    match (voter && target != me, hold) {
+        (true, Some(hold)) => Ok((epoch, target, hold)),
+        _ => Err(ClusterRefusal::NotVoter),
+    }
+}
+
 /// Whether the target registered under `hold` acknowledges this primary's
 /// durable tail, as it stands now, within `lease`; admission stays open
 /// meanwhile (ADR-0387 Amendment 9 item 1). An unreadable tail never
@@ -735,35 +780,10 @@ async fn switchover(
         return refused(ClusterRefusal::InProgress);
     };
     let me = plane.node_id();
-    let applied = plane.applied();
-    let Some(epoch) = applied
-        .designation
-        .filter(|designation| designation.node_id == me)
-        .map(|designation| designation.epoch)
-    else {
-        return refused(ClusterRefusal::NotLeader);
-    };
-    if !plane.is_leader() {
-        return refused(ClusterRefusal::NotLeader);
-    }
-    let configurations = applied.membership.configurations();
-    if configurations.len() > 1 {
-        return refused(ClusterRefusal::InProgress);
-    }
-    let Some(target) = node(target) else {
-        return refused(ClusterRefusal::NotVoter);
-    };
-    let voter = configurations
-        .last()
-        .is_some_and(|voters| voters.contains(&target));
-    let hold = applied
-        .membership
-        .members()
-        .get(&target)
-        .and_then(|member| member.registration_hold)
-        .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new);
-    let (true, Some(hold)) = (voter && target != me, hold) else {
-        return refused(ClusterRefusal::NotVoter);
+    let requested = target;
+    let (epoch, target, hold) = match switchover_target(&plane, requested) {
+        Ok(checked) => checked,
+        Err(refusal) => return refused(refusal),
     };
     let Some(admission) = control_plane_host::current_admission() else {
         return Err(ClusterAdministrationPortError::Unavailable);
@@ -777,16 +797,25 @@ async fn switchover(
         return refused(ClusterRefusal::TargetBehind);
     }
     // Amendment 9 item 1: only an attached target, and only once it has
-    // acknowledged the durable tail, within a lease and with admission open.
-    if !crate::member_streams::attached(target.get()) {
-        #[cfg(feature = "test-fixtures")]
-        control_plane_host::fixture::observe(&format!("switchover-detached\t{}", target.get()));
-        return refused(ClusterRefusal::TargetBehind);
-    }
-    if !caught_up(&barrier, hold, lease).await {
-        #[cfg(feature = "test-fixtures")]
-        control_plane_host::fixture::observe(&format!("switchover-behind\t{}", target.get()));
-        return refused(ClusterRefusal::TargetBehind);
+    // acknowledged the durable tail, within a lease and with admission open;
+    // then step 1's checks again. A retry from the record, which closed
+    // admission for good, skips it, as it skips the drain and the record.
+    if !admission.closed_for_handoff() {
+        if !crate::member_streams::attached(target.get()) {
+            #[cfg(feature = "test-fixtures")]
+            control_plane_host::fixture::observe(&format!("switchover-detached\t{}", target.get()));
+            return refused(ClusterRefusal::TargetBehind);
+        }
+        if !caught_up(&barrier, hold, lease).await {
+            #[cfg(feature = "test-fixtures")]
+            control_plane_host::fixture::observe(&format!("switchover-behind\t{}", target.get()));
+            return refused(ClusterRefusal::TargetBehind);
+        }
+        match switchover_target(&plane, requested) {
+            Ok(checked) if checked == (epoch, target, hold) => {}
+            Ok(_) => return refused(ClusterRefusal::InProgress),
+            Err(refusal) => return refused(refusal),
+        }
     }
     // Step 2: admission closes before the drain; the hold parks new callers.
     admission.close_for_handoff(epoch);

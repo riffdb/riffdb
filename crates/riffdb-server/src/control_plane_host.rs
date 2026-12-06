@@ -2770,12 +2770,8 @@ impl MemberStreamGuard for MemberStream {
 
     fn established(&self, phase: riffdb_api_grpc::MemberStreamPhase) {
         *self.registered() = crate::member_streams::established(self.node.get(), phase);
-    }
-
-    fn acknowledged(&self, sequence: u64) {
-        if let Some(registered) = self.registered().as_ref() {
-            crate::member_streams::acknowledged(registered, sequence);
-        }
+        #[cfg(feature = "test-fixtures")]
+        fixture::observe(&format!("member-stream-established\t{}", self.node.get()));
     }
 
     fn ended(&self, end: riffdb_api_grpc::MemberStreamEnd) {

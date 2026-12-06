@@ -449,8 +449,8 @@ The target voter was not attached, did not catch up with the primary's tail
 within the lease duration L, or had not acknowledged the primary's drained
 position within L. Attached means the primary holds an established member
 stream from it (an `RDB-LOG-0313` line with no later `RDB-LOG-0314` for its
-`node_id`) on which it has acknowledged; a target that is not attached, or
-that does not catch up, is refused before writes and reads close. Within L of a switchover that closed
+`node_id`); a target that is not attached, or that does not catch up, is
+refused before writes and reads close. Within L of a switchover that closed
 and reverted, every switchover is refused the same way, before anything
 closes. Nothing was written: the primary reopened writes and reads at its
 own designation and serves as before. Check that the target streams from the

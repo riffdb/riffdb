@@ -1656,13 +1656,16 @@ pub(crate) enum ClusterCommand {
         accept_loss: bool,
     },
     /// Hands the primary role to another voter without losing a write
-    /// (ADR-0387 Amendment 2). Run it on the designated primary. It closes
-    /// writes and reads, drains in-flight commits, waits at most the lease
-    /// duration for the target to acknowledge the drained position, records
-    /// the hand-off and transfers leadership; the target continues the same
-    /// history and the former primary rejoins as a follower. A target that
-    /// does not acknowledge in time is refused `cluster_target_behind` with
-    /// nothing written, and the primary keeps serving.
+    /// (ADR-0387 Amendments 2 and 9). Run it on the designated primary. It
+    /// first waits at most the lease duration, still serving, for the target
+    /// to catch up with its tail; then it closes writes and reads, drains
+    /// in-flight commits, waits at most the lease duration for the target to
+    /// acknowledge the drained position, records the hand-off and transfers
+    /// leadership; the target continues the same history and the former
+    /// primary rejoins as a follower. A target with no member stream, or
+    /// that does not catch up or acknowledge in time, is refused
+    /// `cluster_target_behind` with nothing written, and the primary keeps
+    /// serving.
     Switchover {
         /// The node id of the voter to hand the primary role to.
         #[arg(long, value_name = "NONZERO_U64")]

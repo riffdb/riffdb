@@ -141,13 +141,6 @@ impl ReplicationService for GrpcApplication {
             Some((guard, _)) => guard.source_closed(),
             None => Box::pin(std::future::pending()),
         };
-        let accepted: Box<dyn Fn(u64) + Send> = match &bound {
-            Some((guard, _)) => {
-                let guard = Arc::clone(guard);
-                Box::new(move |sequence| guard.acknowledged(sequence))
-            }
-            None => Box::new(|_| {}),
-        };
         // ADR-0413 decision 2: later requests are acknowledgements, applied
         // one at a time beside the frame pull. A refusal closes the stream.
         let (refused, refusals) = tokio::sync::oneshot::channel();
@@ -178,7 +171,6 @@ impl ReplicationService for GrpcApplication {
                     }
                 },
                 refused,
-                accepted,
             ))
             .abort_handle(),
         );
@@ -482,7 +474,6 @@ async fn apply_acknowledgements(
     mut half: Option<riffdb_service::ReplicationAcknowledgements>,
     admitted: impl Fn() -> Result<(), ReplicationFailure> + Send + 'static,
     refused: tokio::sync::oneshot::Sender<ReplicationFailure>,
-    accepted: Box<dyn Fn(u64) + Send>,
 ) {
     let accepts = half.is_some();
     let mut pending = half
@@ -490,7 +481,6 @@ async fn apply_acknowledgements(
         .and_then(riffdb_service::ReplicationAcknowledgements::take_pending);
     let mut idle = half;
     let mut turn: Option<AcknowledgementTurn> = None;
-    let mut turn_sequence = 0;
     let mut reading = true;
     loop {
         if pending.is_some() && !accepts {
@@ -510,7 +500,6 @@ async fn apply_acknowledgements(
             && let Some(point) = pending.take()
             && let Some(half) = idle.take()
         {
-            turn_sequence = point.sequence().get();
             turn = Some(Box::pin(half.acknowledge_owned(point)));
         }
         if !reading && turn.is_none() {
@@ -543,7 +532,6 @@ async fn apply_acknowledgements(
                     let _ = refused.send(error);
                     return;
                 }
-                accepted(turn_sequence);
                 idle = Some(half);
             },
         }

@@ -1,6 +1,6 @@
 //! The designated primary's member streams (`ADR-0387` Amendment 8): which
-//! are established now, the latest acknowledgement each carried, and their
-//! `RDB-LOG-0313` (opened) and `RDB-LOG-0314` (ended) records.
+//! are established now, and their `RDB-LOG-0313` (opened) and
+//! `RDB-LOG-0314` (ended) records.
 //!
 //! A member stream appends no service audit; these records are its trace.
 //! Each (member, code, reason) is written at most once a minute, and the
@@ -9,8 +9,9 @@
 //! no hold, position, hash, address, certificate, credential or principal.
 //!
 //! A switchover waits for its target to catch up only while the target is
-//! attached: it holds an established stream on which it has acknowledged
-//! (Amendment 9 item 1).
+//! attached: it holds an established stream, whose open is its first
+//! acknowledgement (Amendment 9 item 1). The catch-up itself is judged on
+//! the target's registration progress, from any of its streams.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -40,7 +41,6 @@ const TRACKED: usize = MAX_CONTROL_MEMBERS_V1 * KEYS;
 /// One established stream.
 struct Stream {
     node: u64,
-    acknowledged: Option<(Instant, u64)>,
     close: Arc<tokio::sync::Notify>,
 }
 
@@ -122,7 +122,6 @@ pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registe
                 id,
                 Stream {
                     node,
-                    acknowledged: None,
                     close: Arc::clone(&close),
                 },
             );
@@ -146,13 +145,6 @@ pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registe
     registered
 }
 
-/// The member's acknowledgement of `sequence` was accepted on `stream`.
-pub(crate) fn acknowledged(stream: &Registered, sequence: u64) {
-    if let Some(open) = streams().open.get_mut(&stream.id) {
-        open.acknowledged = Some((Instant::now(), sequence));
-    }
-}
-
 /// `stream` ended for `end`: it leaves the registry and is recorded.
 pub(crate) fn ended(stream: Registered, end: MemberStreamEnd) {
     streams().open.remove(&stream.id);
@@ -169,13 +161,11 @@ pub(crate) fn ended(stream: Registered, end: MemberStreamEnd) {
     }
 }
 
-/// Whether member `node` is attached: it holds an established stream on
-/// which it has acknowledged at least once (ADR-0387 Amendment 9 item 1).
+/// Whether member `node` is attached: it holds an established, unclosed
+/// stream, whose open is its first acknowledgement (ADR-0387 Amendment 9
+/// item 1).
 pub(crate) fn attached(node: u64) -> bool {
-    streams()
-        .open
-        .values()
-        .any(|stream| stream.node == node && stream.acknowledged.is_some())
+    streams().open.values().any(|stream| stream.node == node)
 }
 
 /// Closes every established stream of member `node`, which leaves the
@@ -307,18 +297,17 @@ mod tests {
         assert!(names.len() <= KEYS, "{names:?}");
     }
 
-    /// Amendment 9 item 1: a member is attached by an established stream
-    /// on which it has acknowledged; not before its first acknowledgement,
-    /// and not once the stream ends.
+    /// Amendment 9 item 1: a member is attached by an established stream,
+    /// whose open is its first acknowledgement, so a stream reopened with
+    /// nothing acknowledged since attaches it; another member's does not,
+    /// and none once the stream ends.
     // req: CPC-013
     #[test]
-    fn a_target_is_attached_only_by_an_acknowledging_stream() {
+    fn a_target_is_attached_by_an_established_stream() {
         let node = 0x7a7a_0001;
         assert!(!attached(node));
         let stream = established(node, MemberStreamPhase::Follower).unwrap();
-        assert!(!attached(node), "established, nothing acknowledged");
-        acknowledged(&stream, 3);
-        assert!(attached(node));
+        assert!(attached(node), "the open is the first acknowledgement");
         assert!(!attached(node + 1), "another member");
         ended(stream, MemberStreamEnd::SourceEnded);
         assert!(!attached(node));

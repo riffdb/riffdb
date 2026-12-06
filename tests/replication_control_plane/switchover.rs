@@ -1328,23 +1328,43 @@ async fn a_switchover_to_a_detached_target_is_refused_before_admission_closes() 
 
 /// ADR-0387 Amendment 9's proof. Three voters are formed and left idle for
 /// longer than the lease, so the target's latest acknowledgement is old and
-/// the switchover's own `Started` row is past it. One `riffdb cluster
-/// switchover --target 2` on the primary hands over at its first attempt,
-/// and the write released before it is on the target. RED: the check
-/// before the hold found the target's acknowledgement neither at the tail
-/// nor within the lease, and the CLI answered `cluster_target_behind`.
+/// the switchover's own `Started` row is past it. While idle, the primary
+/// ends the target's member stream once (`RIFFDB_TEST_MEMBER_STREAMS_REFUSED`,
+/// then released), so the stream the target reopens carries its open as its
+/// only acknowledgement, as after the idle limit. One `riffdb cluster
+/// switchover --target 2` on the primary then hands over at its first
+/// attempt, and the write released before it is on the target. RED: the
+/// target was found detached, or behind, and the CLI answered
+/// `cluster_target_behind`.
 // req: CPC-013
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli() {
     let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
     let binary = super::cluster_cli::riffdb_binary();
     let mut voters = Voters::prepare_with(0xb7, true).await;
-    voters.form_each(&[], [&[], &[]], deadline).await;
+    let refused = voters.fixture.root().join("member-streams.refused");
+    let refused_path = refused.to_str().unwrap().to_owned();
+    let seed = [("RIFFDB_TEST_MEMBER_STREAMS_REFUSED", refused_path.as_str())];
+    voters.form_each(&seed, [&[], &[]], deadline).await;
     let written = released_on(&voters, 1, 0xb7, deadline)
         .await
         .commit_sequence
         .unwrap();
     super::deposed::applied_by_both(&voters, written, deadline).await;
+    // The target's stream ends once and is reopened, acknowledging nothing
+    // after its open.
+    std::fs::write(&refused, b"2").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tmember-streams-refused\t2"),
+        deadline,
+    );
+    std::fs::remove_file(&refused).unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tmember-stream-established\t2"),
+        deadline,
+    );
     // Quiet for twice the default lease (2 s), longer than the fixture's:
     // no write and no administration.
     let quiet = Instant::now() + Duration::from_secs(4);

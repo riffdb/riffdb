@@ -967,8 +967,8 @@ are not part of the `v0.2.5` artifacts.
   each member, code and reason at most once a minute with a `suppressed`
   count. A primary closed for a hand-off serves member streams; closed for
   any other reason it refuses them as `unavailable` before they start. A
-  switchover now refuses at once a target holding no established,
-  acknowledging member stream, and otherwise first waits at most the lease
+  switchover now refuses at once a target holding no established member
+  stream, and otherwise first waits at most the lease
   duration, still serving, for the target to acknowledge the primary's tail
   (`ADR-0387` Amendment 9, after etcd's `MoveLeader`); only then does it
   close admission, so the pause covers only the drain. A target that does

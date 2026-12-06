@@ -176,12 +176,9 @@ pub trait MemberStreamGuard: Send + Sync {
         None
     }
 
-    /// The stream was established in `phase`.
+    /// The stream was established in `phase`. Its open is the member's
+    /// first acknowledgement on it (ADR-0387 Amendment 9 item 1).
     fn established(&self, _phase: MemberStreamPhase) {}
-
-    /// The member's acknowledgement of `sequence` was accepted on this
-    /// stream, its acknowledging open's included.
-    fn acknowledged(&self, _sequence: u64) {}
 
     /// The established stream ended for `end`. A stream dropped without
     /// this call ended for its transport.

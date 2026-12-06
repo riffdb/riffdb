@@ -374,14 +374,16 @@ riffdb cluster switchover --target 2
 
 The target must be another voter, and no membership change may be in
 progress. The target must also be attached: the primary holds an
-established member stream from it on which it has acknowledged at least
-once. A target that is not attached is refused `cluster_target_behind` at
-once. For an attached target the primary first waits at most the lease
-duration L, still serving writes and reads, until the target has
-acknowledged the primary's durable tail; a target that does not catch up
+established member stream from it. A target that is not attached is refused
+`cluster_target_behind` at once. For an attached target the primary first
+waits at most the lease duration L, still serving writes and reads, until
+the target has acknowledged the primary's durable tail as it stood when the
+wait began, on any of its member streams; a target that does not catch up
 within L is refused `cluster_target_behind`. Either way nothing has closed,
 so writes and reads are never paused for a target that cannot catch up.
-Once the target has caught up, the primary:
+Once the target has caught up, the primary checks again that it leads, that
+the target is still a voter and that no membership change is in progress,
+and then:
 
 1. closes writes and reads and drains its in-flight commits, so its
    history ends at a hand-off position;
