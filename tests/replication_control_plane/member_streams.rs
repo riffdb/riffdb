@@ -86,6 +86,32 @@ pub(super) async fn open(
     }
 }
 
+/// Opens `request` on `channel` and returns its bootstrap manifest and stated
+/// sender lineage.
+async fn open_manifest(
+    channel: tonic::transport::Channel,
+    token: &str,
+    request: ReplicationRequest,
+) -> Result<(Vec<u8>, riffdb_service::ReplicationSenderLineage), Opened> {
+    let client = riffdb_api_grpc::ReplicationWireClient::new(channel);
+    let mut authorization: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+        format!("Bearer {token}").parse().unwrap();
+    authorization.set_sensitive(true);
+    let request_id =
+        riffdb_types::RequestId::from_bytes(fresh_request_id().as_slice().try_into().unwrap())
+            .unwrap();
+    let database = riffdb_types::DatabaseAlias::default_alias();
+    let mut stream = client
+        .open(request, request_id, authorization, &database)
+        .await
+        .map_err(Opened::Refused)?;
+    match stream.next_item().await {
+        Ok(Some(ReplicationItem::BootstrapManifest { manifest, sender })) => Ok((manifest, sender)),
+        Ok(_) => Err(Opened::Other),
+        Err(failure) => Err(Opened::Refused(failure)),
+    }
+}
+
 /// A channel to `name`'s application listener, with the fixture's CA and no
 /// client certificate.
 async fn application_channel(fixture: &Fixture, name: &str) -> tonic::transport::Channel {
@@ -479,4 +505,176 @@ async fn a_member_stream_is_bound_to_its_member_on_the_cluster_listener() {
         "a hold no member records"
     );
     stop(&mut seed);
+}
+
+/// ADR-0387 Amendment 8 item 1, ADR-0403 decision 6 (`CPC-027`, `CPC-005`):
+/// a member stream skips only the service-audit writes; it still validates
+/// the request before the source opens. Over the cluster listener, a member
+/// bootstrap carrying cutover reports (admissible only on a follower resume),
+/// a resumed member bootstrap whose manifest epoch is below the request's
+/// epoch after the primary stepped its epoch across a restart, and a member
+/// attachment whose manifest epoch is above the request's epoch are all
+/// refused `INVALID_POSITION`.
+// req: CPC-027, CPC-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_stream_validates_its_request_before_the_source_opens() {
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let ports = [fixture.reserve_port(), fixture.reserve_port()];
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+
+    let database = hex(lineage.database_id().as_bytes());
+    let members = format!(
+        "1@https://127.0.0.1:{},2@https://127.0.0.1:{}#{}",
+        ports[0].port(),
+        ports[1].port(),
+        hex(&MEMBER_HOLD)
+    );
+    let seed_spec = || {
+        spec(
+            &fixture,
+            &certificates,
+            &certificates.nodes[0],
+            "primary",
+            1,
+            ports[0].port(),
+            None,
+            Some((database.as_str(), members.as_str())),
+            None,
+        )
+    };
+    let cluster = || async {
+        connect(
+            &certificates,
+            1,
+            ports[0].port(),
+            Some(&certificates.nodes[1]),
+        )
+        .await
+        .expect("the cluster listener accepts node 2's leaf")
+    };
+    let mut seed = ChildProcessController::spawn(&seed_spec()).unwrap();
+    let registered = format!("{OBSERVED}\tregistration\t");
+    while !expect_line(&seed, &registered, deadline).ends_with("\tregistered") {}
+
+    let (manifest, sender) = open_manifest(
+        cluster().await,
+        &replication,
+        bootstrap(lineage, MEMBER_HOLD),
+    )
+    .await
+    .expect("node 2's bootstrap opens once registered");
+
+    let invalid = Opened::Refused(ReplicationFailure::Source(
+        riffdb_errors::ReplicationStreamErrorV3::InvalidPosition,
+    ));
+
+    // An attachment whose catalog digest or epoch disagrees with its manifest
+    // is refused InvalidPosition by `checked_audit_targets()` before the source
+    // opens (where a substituted catalog would answer UnsupportedCatalog).
+    let decoded = riffdb_auth::ReplicationBootstrapManifestV1::decode(&manifest).unwrap();
+    let tail_point = decoded.fence().history().tail();
+    let mut substituted_catalog_attach = ReplicationRequest {
+        leadership_epoch: sender.leadership_epoch,
+        phase: ReplicationPhase::Attach {
+            manifest: manifest.clone(),
+        },
+        after_sequence: tail_point.sequence().get(),
+        after_hash: tail_point.history_hash(),
+        after_frontier: tail_point.frontier(),
+        ..bootstrap(lineage, MEMBER_HOLD)
+    };
+    substituted_catalog_attach.catalog_digest[0] ^= 1;
+    let catalog_answer = open(cluster().await, &replication, substituted_catalog_attach).await;
+
+    let stale_attach = ReplicationRequest {
+        leadership_epoch: sender.leadership_epoch - 1,
+        phase: ReplicationPhase::Attach {
+            manifest: manifest.clone(),
+        },
+        after_sequence: tail_point.sequence().get(),
+        after_hash: tail_point.history_hash(),
+        after_frontier: tail_point.frontier(),
+        ..bootstrap(lineage, MEMBER_HOLD)
+    };
+    let attach_answer = open(cluster().await, &replication, stale_attach).await;
+
+    stop(&mut seed);
+
+    // Restarted: node 1 designates itself Continue at `sender.leadership_epoch + 1`,
+    // while keeping the held bootstrap artifact cut at `sender.leadership_epoch`.
+    let mut seed = ChildProcessController::spawn(&seed_spec()).unwrap();
+    let (mut designated, mut registered_again) = (false, false);
+    while !(designated && registered_again) {
+        let line = expect_line(&seed, OBSERVED, deadline);
+        designated |= line.ends_with("\tDesignated");
+        registered_again |= line.starts_with(&format!("{OBSERVED}\tregistered\t"));
+    }
+
+    // Resuming the epoch-2 manifest while claiming epoch 3 in the request violates
+    // CPC-027 (`manifest.epoch >= request.leadership_epoch`).
+    let stale_manifest_resume = ReplicationRequest {
+        leadership_epoch: sender.leadership_epoch + 1,
+        phase: ReplicationPhase::Bootstrap {
+            hold_id: MEMBER_HOLD,
+            resume_manifest: manifest.clone(),
+            after_page: 0,
+        },
+        ..bootstrap(lineage, MEMBER_HOLD)
+    };
+    let resume_answer = loop {
+        let answer = open(cluster().await, &replication, stale_manifest_resume.clone()).await;
+        if answer == Opened::Refused(ReplicationFailure::Unavailable) && Instant::now() < deadline {
+            continue;
+        }
+        break answer;
+    };
+
+    // Resuming the same epoch-2 manifest while naming epoch 2 (the follower's own
+    // epoch before the step) remains valid under CPC-027.
+    let valid_resume = ReplicationRequest {
+        leadership_epoch: sender.leadership_epoch,
+        phase: ReplicationPhase::Bootstrap {
+            hold_id: MEMBER_HOLD,
+            resume_manifest: manifest,
+            after_page: 0,
+        },
+        ..bootstrap(lineage, MEMBER_HOLD)
+    };
+    let valid_answer = open(cluster().await, &replication, valid_resume).await;
+    stop(&mut seed);
+
+    assert_eq!(
+        [
+            ("attach_substituted_catalog", catalog_answer),
+            ("attach_below_manifest_epoch", attach_answer),
+            ("resume_below_request_epoch", resume_answer),
+            ("valid_resume_at_manifest_epoch", valid_answer),
+        ],
+        [
+            ("attach_substituted_catalog", invalid),
+            (
+                "attach_below_manifest_epoch",
+                Opened::Refused(ReplicationFailure::Source(
+                    riffdb_errors::ReplicationStreamErrorV3::InvalidPosition,
+                )),
+            ),
+            (
+                "resume_below_request_epoch",
+                Opened::Refused(ReplicationFailure::Source(
+                    riffdb_errors::ReplicationStreamErrorV3::InvalidPosition,
+                )),
+            ),
+            ("valid_resume_at_manifest_epoch", Opened::Manifest),
+        ]
+    );
 }

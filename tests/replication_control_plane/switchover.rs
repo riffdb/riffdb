@@ -648,6 +648,7 @@ async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
         .await
         .expect("the designated primary permits node 3");
     std::fs::write(&failing, b"").unwrap();
+    let mut backoff = PollBackoff::new();
     let answer = loop {
         let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
         if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind)))
@@ -655,6 +656,7 @@ async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
         {
             break answer;
         }
+        backoff.pause_async().await;
     };
     let refused = answer.expect_err("a reverted switchover is answered as an error");
     assert_eq!(
@@ -679,6 +681,7 @@ async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
     );
     // Once the transfer can succeed, a retry hands over without loss.
     std::fs::remove_file(&failing).unwrap();
+    let mut backoff = PollBackoff::new();
     let handed = loop {
         let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
         if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind)))
@@ -686,6 +689,7 @@ async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
         {
             break answer;
         }
+        backoff.pause_async().await;
     };
     assert_eq!(
         handed
@@ -1155,35 +1159,120 @@ async fn a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over() 
     let mut voters = Voters::prepare_with(0xb1, true).await;
     let dropping = voters.fixture.root().join("target-stream.drop");
     let dropping_path = dropping.to_str().unwrap().to_owned();
-    let seed = [(
-        "RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM",
-        dropping_path.as_str(),
-    )];
+    let caught_up = voters.fixture.root().join("caught-up.hold");
+    let caught_up_path = caught_up.to_str().unwrap().to_owned();
+    let stream_hold = voters.fixture.root().join("target-receive.hold");
+    let stream_hold_path = stream_hold.to_str().unwrap().to_owned();
+    let seed = [
+        (
+            "RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM",
+            dropping_path.as_str(),
+        ),
+        (
+            "RIFFDB_TEST_SWITCHOVER_CAUGHT_UP_HOLD",
+            caught_up_path.as_str(),
+        ),
+    ];
+    let target_env = [("RIFFDB_TEST_STREAM_HOLD", stream_hold_path.as_str())];
     // The stopped seed's last record: the fixture streamed to followers
     // that were not yet members before it.
     let seeded = administration_records(&voters, 1)
         .last()
         .map(|record| record.administration_sequence())
         .expect("the seed is audited");
-    voters.form_each_logged(&seed, [&[], &[]], deadline).await;
+    voters
+        .form_each_logged(&seed, [&target_env, &[]], deadline)
+        .await;
     let written = released_on(&voters, 1, 0xb1, deadline)
         .await
         .commit_sequence
         .unwrap();
     super::deposed::applied_by_both(&voters, written, deadline).await;
     std::fs::write(&dropping, b"").unwrap();
-    // Every hold drops the target's stream; a reopen during the hold is the
-    // only way the switchover completes. Ten seconds is several leases.
-    let window = Instant::now() + Duration::from_secs(10);
+    // Every attempt that reaches `close_for_handoff` first advances `S_handoff`
+    // past what node 2 acknowledged during `caught_up` (holding node 2's
+    // receive so it cannot acknowledge on its existing stream), then closes
+    // node 2's established stream as the hold begins; only a member stream
+    // reopened during the hold can acknowledge `S_handoff` and complete it.
+    let window = Instant::now() + Duration::from_secs(20);
+    let mut backoff = PollBackoff::new();
+    let mut committed = vec![0xb1_u8];
+    let mut next_probe = 0xb2_u8;
     let handed = loop {
-        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        std::fs::write(&caught_up, b"").unwrap();
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let probe = next_probe;
+        let commanded = async {
+            let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            answer
+        };
+        let advance_and_drop = async {
+            let caught_up_line = format!("{OBSERVED}\tswitchover-caught-up");
+            let mut reached_hold = false;
+            let mut poll = PollBackoff::new();
+            while !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "switchover hung before caught-up"
+                );
+                if printed_within(voters.node(1), &caught_up_line, Duration::from_millis(5)) {
+                    reached_hold = true;
+                    break;
+                }
+                poll.pause_async().await;
+            }
+            if !reached_hold {
+                let _ = std::fs::remove_file(&caught_up);
+                return false;
+            }
+            // Hold node 2's incoming frames while keeping its stream attached,
+            // commit a new write on node 1 (released via voter 3) so `S_handoff`
+            // is strictly ahead of node 2's acknowledged point, then let the
+            // primary close admission and drop node 2's stream before releasing
+            // node 2 to apply and reopen during the hold.
+            std::fs::write(&stream_hold, b"").unwrap();
+            let advanced = released_on(&voters, 1, probe, deadline).await;
+            assert!(!advanced.replayed, "probe {probe:02x} advances the tail");
+            expect_line(
+                voters.node(2),
+                &format!("{OBSERVED}\tstream-held\t"),
+                deadline,
+            );
+            std::fs::remove_file(&caught_up).unwrap();
+            // `member-stream-ended\t2\tsource_closed` fires only once
+            // `close_streams_of(2)` closed node 2's established stream and the
+            // primary's stream task exited (dropping its acknowledgement task).
+            expect_line(
+                voters.node(1),
+                &format!("{OBSERVED}\tmember-stream-ended\t2\tsource_closed"),
+                deadline,
+            );
+            std::fs::remove_file(&stream_hold).unwrap();
+            expect_line(
+                voters.node(2),
+                &format!("{OBSERVED}\tstream-released"),
+                deadline,
+            );
+            true
+        };
+        let (answer, advanced) = tokio::join!(commanded, advance_and_drop);
+        if advanced {
+            committed.push(probe);
+            next_probe = next_probe.checked_add(1).expect("bounded probes");
+        }
         if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
+            assert!(
+                advanced,
+                "the winning switchover must cross the dropped hold"
+            );
             break answer;
         }
         assert!(
             Instant::now() < window,
             "the target never reopened its stream during a hold"
         );
+        backoff.pause_async().await;
     };
     assert_eq!(
         handed
@@ -1192,17 +1281,22 @@ async fn a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over() 
             .designated_node_id,
         2
     );
+    // Consumed strictly after `member-streams-closed\t2\t1` on node 1's stdout:
+    // node 2 reopened a member stream on node 1 while admission was closed for
+    // the hand-off.
     expect_line(
         voters.node(1),
-        &format!("{OBSERVED}\tmember-streams-closed\t2\t"),
+        &format!("{OBSERVED}\tmember-stream-established\t2"),
         deadline,
     );
     let (target, _) = primary_among(&voters, &[2], deadline).await;
     assert_eq!(target, 2);
-    assert!(
-        released_on(&voters, 2, 0xb1, deadline).await.replayed,
-        "the write released before the switchover survives"
-    );
+    for probe in committed {
+        assert!(
+            released_on(&voters, 2, probe, deadline).await.replayed,
+            "write {probe:02x} released before the switchover survives"
+        );
+    }
     let opened = voters.await_records(1, "RDB-LOG-0313", deadline);
     assert!(
         opened
@@ -1286,12 +1380,14 @@ async fn a_switchover_to_a_detached_target_is_refused_before_admission_closes() 
     // Attached again; the transfer fails, so the hold reverts.
     std::fs::remove_file(&refused).unwrap();
     std::fs::write(&failing, b"").unwrap();
+    let mut backoff = PollBackoff::new();
     let reverted = loop {
         let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
         if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
             break answer;
         }
         assert!(Instant::now() < deadline, "node 2 never attached again");
+        backoff.pause_async().await;
     };
     assert_eq!(
         reverted
@@ -1379,7 +1475,7 @@ async fn a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through
         credential: voters.fixture.root().join("admin.token"),
     };
     let handed = cli
-        .run(&["switchover", "--target", "2"])
+        .once(&["switchover", "--target", "2"])
         .expect("the first switchover hands over");
     assert_eq!(handed["designated_node_id"], 2, "{handed}");
     let (target, _) = primary_among(&voters, &[2], deadline).await;

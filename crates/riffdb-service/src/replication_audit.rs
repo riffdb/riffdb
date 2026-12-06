@@ -130,7 +130,13 @@ pub(super) async fn establish(
                 .begin_replication_stream(&context, database_id, request.checked_audit_targets())
                 .await?,
         ),
-        StreamAudit::MemberStream => None,
+        StreamAudit::MemberStream => {
+            if context.control().is_cancelled() || context.control().is_deadline_exceeded() {
+                return Err(ReplicationFailure::Unavailable);
+            }
+            request.checked_audit_targets()?;
+            None
+        }
     };
     let begun = begun.as_ref();
     if let Err(error) = authorize_context(&service, &context, database_id) {

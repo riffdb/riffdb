@@ -14,7 +14,9 @@
 //! the target's registration progress, from any of its streams.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(feature = "test-fixtures")]
+use std::sync::Arc;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use riffdb_api_grpc::{MemberStreamEnd, MemberStreamPhase};
@@ -41,6 +43,7 @@ const TRACKED: usize = MAX_CONTROL_MEMBERS_V1 * KEYS;
 /// One established stream.
 struct Stream {
     node: u64,
+    #[cfg(feature = "test-fixtures")]
     close: Arc<tokio::sync::Notify>,
 }
 
@@ -65,9 +68,11 @@ pub(crate) struct Registered {
     id: u64,
     node: u64,
     phase: MemberStreamPhase,
+    #[cfg(feature = "test-fixtures")]
     close: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(feature = "test-fixtures")]
 impl Registered {
     /// Completes when the primary closes this stream.
     pub(crate) fn close_signal(&self) -> Arc<tokio::sync::Notify> {
@@ -117,11 +122,13 @@ pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registe
         } else {
             let id = streams.next;
             streams.next = streams.next.wrapping_add(1);
+            #[cfg(feature = "test-fixtures")]
             let close = Arc::new(tokio::sync::Notify::new());
             streams.open.insert(
                 id,
                 Stream {
                     node,
+                    #[cfg(feature = "test-fixtures")]
                     close: Arc::clone(&close),
                 },
             );
@@ -129,6 +136,7 @@ pub(crate) fn established(node: u64, phase: MemberStreamPhase) -> Option<Registe
                 id,
                 node,
                 phase,
+                #[cfg(feature = "test-fixtures")]
                 close,
             })
         }

@@ -57,7 +57,7 @@ impl Cli {
         }
     }
 
-    fn once(&self, args: &[&str]) -> Result<Value, String> {
+    pub(super) fn once(&self, args: &[&str]) -> Result<Value, String> {
         let output = Command::new(&self.binary)
             .env_clear()
             .arg("--output")

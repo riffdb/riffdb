@@ -811,6 +811,8 @@ async fn switchover(
             control_plane_host::fixture::observe(&format!("switchover-behind\t{}", target.get()));
             return refused(ClusterRefusal::TargetBehind);
         }
+        #[cfg(feature = "test-fixtures")]
+        control_plane_host::fixture::wait_switchover_caught_up().await;
         match switchover_target(&plane, requested) {
             Ok(checked) if checked == (epoch, target, hold) => {}
             Ok(_) => return refused(ClusterRefusal::InProgress),

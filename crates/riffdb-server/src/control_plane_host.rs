@@ -2777,28 +2777,37 @@ impl MemberStreamGuard for MemberStream {
     fn ended(&self, end: riffdb_api_grpc::MemberStreamEnd) {
         if let Some(registered) = self.registered().take() {
             crate::member_streams::ended(registered, end);
+            #[cfg(feature = "test-fixtures")]
+            fixture::observe(&format!(
+                "member-stream-ended\t{}\t{}",
+                self.node.get(),
+                crate::member_streams::end_name(end)
+            ));
         }
     }
 
     fn source_closed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        let Some(close) = self
-            .registered()
-            .as_ref()
-            .map(crate::member_streams::Registered::close_signal)
-        else {
-            return Box::pin(std::future::pending());
-        };
         #[cfg(feature = "test-fixtures")]
-        let node = self.node.get();
-        Box::pin(async move {
-            #[cfg(feature = "test-fixtures")]
-            tokio::select! {
-                () = close.notified() => {}
-                () = fixture::until_member_streams_refused(node) => {}
-            }
-            #[cfg(not(feature = "test-fixtures"))]
-            close.notified().await;
-        })
+        {
+            let Some(close) = self
+                .registered()
+                .as_ref()
+                .map(crate::member_streams::Registered::close_signal)
+            else {
+                return Box::pin(std::future::pending());
+            };
+            let node = self.node.get();
+            Box::pin(async move {
+                tokio::select! {
+                    () = close.notified() => {}
+                    () = fixture::until_member_streams_refused(node) => {}
+                }
+            })
+        }
+        #[cfg(not(feature = "test-fixtures"))]
+        {
+            Box::pin(std::future::pending())
+        }
     }
 }
 
@@ -3506,6 +3515,25 @@ pub(crate) mod fixture {
     pub(crate) async fn until_member_streams_refused(node: u64) {
         while !member_streams_refused(node) {
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// While the file named by `RIFFDB_TEST_SWITCHOVER_CAUGHT_UP_HOLD` exists,
+    /// `cluster switchover` pauses right after `caught_up` succeeds and before
+    /// closing admission, reporting `switchover-caught-up` once so a test can
+    /// advance the primary's durable tail past what the target acknowledged
+    /// before the hold begins; gives up after two minutes.
+    pub(crate) async fn wait_switchover_caught_up() {
+        if !held("RIFFDB_TEST_SWITCHOVER_CAUGHT_UP_HOLD") {
+            return;
+        }
+        observe("switchover-caught-up");
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..12_000 {
+            if !held("RIFFDB_TEST_SWITCHOVER_CAUGHT_UP_HOLD") {
+                break;
+            }
+            tick.tick().await;
         }
     }
 

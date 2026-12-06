@@ -599,11 +599,14 @@ mod tests {
         }
     }
 
-    /// ADR-0387 Amendment 8 item 3: a member stream is admitted, with no
-    /// audit, while the writer admits or is closed for a hand-off, and
-    /// refused retryably before it starts while closed for any other
-    /// reason; an unbound stream stays an audited operation, refused
-    /// whenever the writer is closed.
+    /// ADR-0387 Amendment 8 items 1, 3 and 8: through `RiffDbService`, a
+    /// member-bound stream (`stream_member_changelog`) is admitted and appends
+    /// no service audit while the writer's admission is open or closed for a
+    /// switchover hand-off; the same open is refused retryably before the
+    /// source opens while admission is closed for any other reason; an unbound
+    /// `stream_changelog` appends `Started` and `Succeeded` while open and is
+    /// refused before starting whenever admission is closed (including for a
+    /// hand-off); and a follower refuses both before starting.
     // req: CPC-005
     #[test]
     fn a_member_stream_is_admitted_unaudited_only_while_closed_for_a_hand_off() {
@@ -626,13 +629,608 @@ mod tests {
         }
         assert!(audits_on_primary(ServiceOperationV1::StreamChangelog));
         assert!(closed_admission_refusal(ServiceOperationV1::StreamChangelog, false).is_err());
-        // A follower serves no stream as a source.
-        let follower = ServiceExecutors::follower();
-        assert!(
-            follower
-                .admit_operation(ServiceOperationV1::StreamChangelog)
-                .is_err()
-        );
+
+        member_stream_harness::run_admission_and_audit_proof();
+    }
+
+    /// ADR-0387 Amendment 8 item 1, ADR-0403 decision 6 (`CPC-027`, `CPC-005`):
+    /// `stream_member_changelog` enforces pre-start cancellation/deadline and
+    /// `checked_audit_targets()` (`CutoverStreamReportsV1::admissible_on`,
+    /// `after_page` bounds, and manifest lineage/epoch bounds) before opening
+    /// the replication source, writing zero service-audit rows.
+    // req: CPC-027, CPC-005
+    #[test]
+    fn member_stream_validates_request_and_cancellation_before_opening_the_source() {
+        member_stream_harness::run_pre_source_validation_proof();
+    }
+
+    mod member_stream_harness {
+        use super::*;
+        use crate::primary_admission_test_support::{
+            IncrementingAdministrationClock, ReadCommitMode, ServiceHarness, environment,
+            request_id, run_async,
+        };
+        use crate::{
+            CutoverStreamReportsV1, ReplicationApplication, ReplicationFailure, ReplicationFuture,
+            ReplicationItem, ReplicationItemSource, ReplicationPhase, ReplicationRequest,
+            ReplicationService, ReplicationSourcePort, ReplicationStreamErrorV3, RequestContext,
+            RequestControl,
+        };
+        use riffdb_auth::{AuthenticatedPrincipal, ReplicationBootstrapManifestV1};
+        use riffdb_commit::{
+            AdmissionAuthorityCell, AuthorityInstant, ControlAdmission, ControlVoteCell,
+            CoordinatorMonotonicClock, CoordinatorWorkloadCapacity, MonotonicLeaseClock,
+            RunningCommandCoordinator,
+        };
+        use riffdb_policy::{
+            AuthorizationClock, AuthorizationClockError, AuthorizationError, CurrentAuthorizer,
+            Decision, NoopAuthorizationTelemetry, OperationRequest, ReplicationDecision,
+        };
+        use riffdb_storage_api::{
+            ChangelogHistoryStateV3, ChangelogLineageV3, ServiceAuditAppendIntentV1,
+            ServiceAuditAppendRepository, ServiceAuditAppendResult, StorageError,
+            StoredServiceAuditRecordV1,
+        };
+        use riffdb_testkit::authorization::{
+            AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
+        };
+        use riffdb_types::{
+            ActorId, ActorKind, AdministrationSequence, Audience, CapabilityGrantV1,
+            CapabilityPermissionKindV1, CapabilityPermissionV1, CapabilityPermissionsV1,
+            ContractMigrationOperationId, DatabaseId, DualFrontier, LeadershipEpochV1,
+            PartitionScopeV1, ServiceAuditPhaseV1, TenantScope, Timestamp,
+        };
+        use std::future::Future;
+        use std::num::NonZeroU16;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn ts(seconds: i64) -> Timestamp {
+            Timestamp::new(seconds, 0).unwrap()
+        }
+
+        struct Policy {
+            database: DatabaseId,
+            fixture: AuthorizationFixture,
+        }
+
+        impl Policy {
+            fn new(database: DatabaseId) -> Arc<Self> {
+                let grant = CapabilityGrantV1::new(
+                    TenantScope::Global,
+                    PartitionScopeV1::All,
+                    CapabilityPermissionsV1::new(vec![
+                        CapabilityPermissionV1::unparameterized(
+                            CapabilityPermissionKindV1::ReplicateChangelog,
+                        )
+                        .unwrap(),
+                    ])
+                    .unwrap(),
+                    vec![],
+                    NonZeroU16::MIN,
+                    vec![],
+                )
+                .unwrap();
+                Arc::new(Self {
+                    database,
+                    fixture: AuthorizationFixture::new(AuthorizationFixtureConfig::new(
+                        database,
+                        environment(),
+                        ActorId::new("replication-administrator").unwrap(),
+                        ActorKind::Service,
+                        Audience::new("grpc").unwrap(),
+                        AuthorizationFixtureTimes::new(ts(100), ts(200), ts(150)),
+                        grant,
+                    ))
+                    .unwrap(),
+                })
+            }
+
+            fn principal(&self) -> AuthenticatedPrincipal {
+                self.fixture.authenticated_principal().clone()
+            }
+        }
+
+        impl AuthorizationClock for Policy {
+            fn now(&self) -> Result<Timestamp, AuthorizationClockError> {
+                Ok(ts(150))
+            }
+        }
+
+        impl crate::CurrentPolicyPort for Policy {
+            fn authorize(
+                &self,
+                _: &AuthenticatedPrincipal,
+                _: OperationRequest,
+            ) -> Result<Decision, AuthorizationError> {
+                Err(AuthorizationError::CurrentCapabilityUnavailable)
+            }
+
+            fn authorize_replication(
+                &self,
+                principal: &AuthenticatedPrincipal,
+            ) -> Result<ReplicationDecision, AuthorizationError> {
+                CurrentAuthorizer::new(
+                    &self.fixture.current_capability_resolver(),
+                    self,
+                    &NoopAuthorizationTelemetry,
+                    self.database,
+                    environment(),
+                )
+                .authorize_replication(principal)
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordedAudits(Mutex<Vec<StoredServiceAuditRecordV1>>);
+
+        impl RecordedAudits {
+            fn phases(&self) -> Vec<ServiceAuditPhaseV1> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(StoredServiceAuditRecordV1::phase)
+                    .collect()
+            }
+        }
+
+        #[derive(Clone)]
+        struct AuditRepo(Arc<RecordedAudits>);
+
+        impl ServiceAuditAppendRepository for AuditRepo {
+            fn append_service_audit(
+                &mut self,
+                intent: &ServiceAuditAppendIntentV1,
+            ) -> Result<ServiceAuditAppendResult, StorageError> {
+                let mut rows = self.0.0.lock().unwrap();
+                let seq = AdministrationSequence::new((rows.len() + 1) as u64).unwrap();
+                let stored = StoredServiceAuditRecordV1::from_intent(seq, intent);
+                rows.push(stored.clone());
+                Ok(ServiceAuditAppendResult::Appended(stored))
+            }
+
+            fn append_service_audit_fused_pair(
+                &mut self,
+                started: &ServiceAuditAppendIntentV1,
+                terminal: &ServiceAuditAppendIntentV1,
+            ) -> Result<ServiceAuditAppendResult, StorageError> {
+                let _ = self.append_service_audit(started)?;
+                self.append_service_audit(terminal)
+            }
+        }
+
+        struct SimClock;
+
+        impl CoordinatorMonotonicClock for SimClock {
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+
+            fn sleep_until(
+                &self,
+                deadline: Instant,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    deadline,
+                )))
+            }
+        }
+
+        struct EmptyItems;
+
+        impl ReplicationItemSource for EmptyItems {
+            fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn take_acknowledgements(
+                &mut self,
+            ) -> Option<Box<dyn crate::ReplicationAcknowledgementSink>> {
+                None
+            }
+        }
+
+        #[derive(Default)]
+        struct CountingSource {
+            opens: AtomicUsize,
+        }
+
+        impl ReplicationSourcePort for CountingSource {
+            fn open(
+                &self,
+                _request: ReplicationRequest,
+            ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Box::new(EmptyItems) as Box<dyn ReplicationItemSource>) })
+            }
+        }
+
+        fn manifest_bytes() -> Vec<u8> {
+            include_str!("../../../fixtures/replication/bootstrap-manifest-v1.hex")
+                .trim()
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        }
+
+        fn base_request() -> (ReplicationBootstrapManifestV1, ReplicationRequest) {
+            let bytes = manifest_bytes();
+            let manifest = ReplicationBootstrapManifestV1::decode(&bytes).unwrap();
+            let history = manifest.fence().history();
+            let lineage = history.lineage();
+            let request = ReplicationRequest {
+                database_id: lineage.database_id(),
+                phase: ReplicationPhase::Follower {
+                    hold_id: *manifest.fence().hold_id().as_bytes(),
+                },
+                history_incarnation: lineage.history_incarnation(),
+                leadership_epoch: lineage.leadership_epoch().get(),
+                after_sequence: history.tail().sequence().get(),
+                after_hash: history.tail().history_hash(),
+                after_frontier: history.tail().frontier(),
+                readable_format: "riffdb-changelog-v3".into(),
+                catalog_digest: lineage.catalog_digest(),
+                maximum_frame_bytes: 32 * 1024 * 1024,
+                maximum_transitions: 256,
+                cutover_reports: CutoverStreamReportsV1::NONE,
+                replication_protocol: crate::REPLICATION_PROTOCOL_REVISION,
+            };
+            (manifest, request)
+        }
+
+        fn fresh_context(policy: &Policy, seed: u8) -> RequestContext {
+            let (control, _cancel) = RequestControl::new(Instant::now() + Duration::from_secs(30));
+            RequestContext::from_authenticated_grpc(
+                request_id(seed),
+                policy.principal(),
+                control,
+                None,
+            )
+        }
+
+        pub(super) fn run_admission_and_audit_proof() {
+            run_async(async {
+                let (manifest, request) = base_request();
+                let epoch = manifest.fence().history().lineage().leadership_epoch();
+                let database = request.database_id;
+                let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, false);
+                let policy = Policy::new(database);
+                let template = harness.replication_owner(database, environment(), policy.clone());
+                let primary_template = template.inner.executors.writer().unwrap();
+
+                let audits = Arc::new(RecordedAudits::default());
+                let actor = RunningCommandCoordinator::start_audit_simulation(
+                    CoordinatorWorkloadCapacity::new(8).unwrap(),
+                    AuditRepo(Arc::clone(&audits)),
+                    IncrementingAdministrationClock::new(),
+                    Arc::new(SimClock),
+                )
+                .unwrap();
+                let authority = Arc::new(AdmissionAuthorityCell::closed());
+                let writer = authority.try_claim_writer().unwrap();
+                let vote = Arc::new(ControlVoteCell::new());
+                vote.publish(epoch);
+                writer.open(epoch, AuthorityInstant::UNBOUNDED);
+                let admission = Arc::new(ControlAdmission::new(
+                    Arc::clone(&authority),
+                    vote,
+                    Arc::new(MonotonicLeaseClock::new()),
+                    Some(epoch),
+                ));
+                assert!(actor.bind_control_admission(Arc::clone(&admission)));
+
+                let executors = ServiceExecutors::new(
+                    actor.administration_audit_executor(),
+                    actor.control_plane_executor(),
+                    primary_template.command.clone(),
+                    primary_template.idempotency.clone(),
+                );
+                let owner = RiffDbService::new(
+                    template.inner.identity.clone(),
+                    template.inner.process.clone(),
+                    executors,
+                    template.inner.providers.clone(),
+                );
+                let source = Arc::new(CountingSource::default());
+                let service = ReplicationService::new(owner, Arc::clone(&source) as _);
+
+                // 1. Open admission: member stream opens with zero audit rows;
+                //    unbound stream opens and appends Started + Succeeded.
+                let _member = service
+                    .stream_member_changelog(fresh_context(&policy, 1), request.clone())
+                    .await
+                    .expect("an open writer serves a member stream");
+                assert_eq!(source.opens.load(Ordering::SeqCst), 1);
+                assert!(audits.phases().is_empty(), "a member stream wrote an audit");
+
+                let mut unbound = request.clone();
+                unbound.phase = ReplicationPhase::Tail;
+                let _audited = service
+                    .stream_changelog(fresh_context(&policy, 2), unbound.clone())
+                    .await
+                    .expect("an open writer serves and audits an unbound stream");
+                assert_eq!(source.opens.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    audits.phases(),
+                    vec![ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded]
+                );
+
+                // 2. Closed for a switchover hand-off: member stream is admitted
+                //    with zero new audit rows; unbound stream is refused before
+                //    the source opens.
+                writer.close();
+                admission.close_for_handoff(epoch);
+                assert!(!actor.administration_audit_executor().admits_audits());
+                assert!(actor.administration_audit_executor().closed_for_handoff());
+
+                let _handoff_member = service
+                    .stream_member_changelog(fresh_context(&policy, 3), request.clone())
+                    .await
+                    .expect("a writer closed for a hand-off serves a member stream");
+                assert_eq!(source.opens.load(Ordering::SeqCst), 3);
+                assert_eq!(
+                    audits.phases().len(),
+                    2,
+                    "a member stream during a hand-off wrote an audit"
+                );
+
+                assert_eq!(
+                    service
+                        .stream_changelog(fresh_context(&policy, 4), unbound.clone())
+                        .await
+                        .err(),
+                    Some(ReplicationFailure::Unavailable)
+                );
+                assert_eq!(source.opens.load(Ordering::SeqCst), 3);
+                assert_eq!(audits.phases().len(), 2);
+
+                // 3. Closed for any other reason (authority closed, not handed off):
+                //    both member stream and unbound stream are refused before starting.
+                admission.reopen_after_handoff(epoch);
+                assert!(!actor.administration_audit_executor().admits_audits());
+                assert!(!actor.administration_audit_executor().closed_for_handoff());
+
+                assert_eq!(
+                    service
+                        .stream_member_changelog(fresh_context(&policy, 5), request.clone())
+                        .await
+                        .err(),
+                    Some(ReplicationFailure::Unavailable)
+                );
+                assert_eq!(
+                    service
+                        .stream_changelog(fresh_context(&policy, 6), unbound.clone())
+                        .await
+                        .err(),
+                    Some(ReplicationFailure::Unavailable)
+                );
+                assert_eq!(
+                    source.opens.load(Ordering::SeqCst),
+                    3,
+                    "a member stream closed for a non-handoff reason reached the source"
+                );
+                assert_eq!(audits.phases().len(), 2);
+
+                // 4. Follower service refuses both before starting.
+                let follower_owner = RiffDbService::new(
+                    template.inner.identity.clone(),
+                    template.inner.process.clone(),
+                    ServiceExecutors::follower(),
+                    template.inner.providers.clone(),
+                );
+                let follower_service =
+                    ReplicationService::new(follower_owner, Arc::clone(&source) as _);
+                assert_eq!(
+                    follower_service
+                        .stream_member_changelog(fresh_context(&policy, 7), request)
+                        .await
+                        .err(),
+                    Some(ReplicationFailure::Unavailable)
+                );
+                assert_eq!(
+                    follower_service
+                        .stream_changelog(fresh_context(&policy, 8), unbound)
+                        .await
+                        .err(),
+                    Some(ReplicationFailure::Unavailable)
+                );
+                assert_eq!(source.opens.load(Ordering::SeqCst), 3);
+
+                let _ = actor.shutdown();
+                harness.stop_coordinator();
+            });
+        }
+
+        pub(super) fn run_pre_source_validation_proof() {
+            run_async(async {
+                let (manifest, valid) = base_request();
+                let database = valid.database_id;
+                let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, false);
+                let policy = Policy::new(database);
+                let template = harness.replication_owner(database, environment(), policy.clone());
+                let primary_template = template.inner.executors.writer().unwrap();
+
+                let audits = Arc::new(RecordedAudits::default());
+                let actor = RunningCommandCoordinator::start_audit_simulation(
+                    CoordinatorWorkloadCapacity::new(8).unwrap(),
+                    AuditRepo(Arc::clone(&audits)),
+                    IncrementingAdministrationClock::new(),
+                    Arc::new(SimClock),
+                )
+                .unwrap();
+                let executors = ServiceExecutors::new(
+                    actor.administration_audit_executor(),
+                    actor.control_plane_executor(),
+                    primary_template.command.clone(),
+                    primary_template.idempotency.clone(),
+                );
+                let owner = RiffDbService::new(
+                    template.inner.identity.clone(),
+                    template.inner.process.clone(),
+                    executors,
+                    template.inner.providers.clone(),
+                );
+                let source = Arc::new(CountingSource::default());
+                let service = ReplicationService::new(owner, Arc::clone(&source) as _);
+
+                // Pre-cancelled and expired-deadline requests stop before source.open.
+                let (cancelled_control, cancel) =
+                    RequestControl::new(Instant::now() + Duration::from_secs(30));
+                cancel.cancel();
+                let cancelled_ctx = RequestContext::from_authenticated_grpc(
+                    request_id(10),
+                    policy.principal(),
+                    cancelled_control,
+                    None,
+                );
+                assert_eq!(
+                    service
+                        .stream_member_changelog(cancelled_ctx, valid.clone())
+                        .await
+                        .err(),
+                    Some(ReplicationFailure::Unavailable)
+                );
+
+                let (expired_control, _expired_cancel) =
+                    RequestControl::new(Instant::now() - Duration::from_secs(1));
+                let expired_ctx = RequestContext::from_authenticated_grpc(
+                    request_id(11),
+                    policy.principal(),
+                    expired_control,
+                    None,
+                );
+                assert_eq!(
+                    service
+                        .stream_member_changelog(expired_ctx, valid.clone())
+                        .await
+                        .err(),
+                    Some(ReplicationFailure::Unavailable)
+                );
+                assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+
+                // Invalid requests rejected by `checked_audit_targets()` before `source.open`.
+                let invalid_pos = Some(ReplicationFailure::Source(
+                    ReplicationStreamErrorV3::InvalidPosition,
+                ));
+                let hold_bytes = *manifest.fence().hold_id().as_bytes();
+                let encoded = manifest.encode().unwrap();
+
+                let mut cutover_on_bootstrap = valid.clone();
+                cutover_on_bootstrap.after_sequence = 0;
+                cutover_on_bootstrap.after_hash = [0; 32];
+                cutover_on_bootstrap.after_frontier = DualFrontier::INITIAL;
+                cutover_on_bootstrap.phase = ReplicationPhase::Bootstrap {
+                    hold_id: hold_bytes,
+                    resume_manifest: Vec::new(),
+                    after_page: 0,
+                };
+                cutover_on_bootstrap.cutover_reports = CutoverStreamReportsV1 {
+                    stage_ready: Some(
+                        ContractMigrationOperationId::from_unix_milliseconds_and_random(1, [2; 10])
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                };
+
+                let mut wrapping_after_page = valid.clone();
+                wrapping_after_page.after_sequence = 0;
+                wrapping_after_page.after_hash = [0; 32];
+                wrapping_after_page.after_frontier = DualFrontier::INITIAL;
+                wrapping_after_page.phase = ReplicationPhase::Bootstrap {
+                    hold_id: hold_bytes,
+                    resume_manifest: encoded.clone(),
+                    after_page: u32::MAX,
+                };
+
+                let mut stale_manifest_resume = valid.clone();
+                stale_manifest_resume.leadership_epoch += 1;
+                stale_manifest_resume.after_sequence = 0;
+                stale_manifest_resume.after_hash = [0; 32];
+                stale_manifest_resume.after_frontier = DualFrontier::INITIAL;
+                stale_manifest_resume.phase = ReplicationPhase::Bootstrap {
+                    hold_id: hold_bytes,
+                    resume_manifest: encoded.clone(),
+                    after_page: 0,
+                };
+
+                let history = manifest.fence().history();
+                let lineage = history.lineage();
+                let stepped_lineage = ChangelogLineageV3::new_with_catalog(
+                    lineage.database_id(),
+                    lineage.history_incarnation(),
+                    lineage
+                        .leadership_epoch()
+                        .checked_next()
+                        .and_then(LeadershipEpochV1::checked_next)
+                        .unwrap(),
+                    lineage.catalog_digest(),
+                )
+                .unwrap();
+                let stepped_manifest = manifest
+                    .with_history_for_test(
+                        ChangelogHistoryStateV3::new_unstepped_for_test(
+                            stepped_lineage,
+                            history.anchor(),
+                            history.tail(),
+                            history.minimum_resume(),
+                        )
+                        .unwrap(),
+                    )
+                    .encode()
+                    .unwrap();
+
+                let mut attach_above_request_epoch = valid.clone();
+                attach_above_request_epoch.phase = ReplicationPhase::Attach {
+                    manifest: stepped_manifest,
+                };
+
+                let mut attach_substituted_incarnation = valid.clone();
+                attach_substituted_incarnation.history_incarnation += 1;
+                attach_substituted_incarnation.phase =
+                    ReplicationPhase::Attach { manifest: encoded };
+
+                let mut bad_format = valid.clone();
+                bad_format.readable_format = "x".repeat(129);
+
+                for (idx, bad) in [
+                    cutover_on_bootstrap,
+                    wrapping_after_page,
+                    stale_manifest_resume,
+                    attach_above_request_epoch,
+                    attach_substituted_incarnation,
+                    bad_format,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let seed = u8::try_from(20 + idx).unwrap();
+                    assert_eq!(
+                        service
+                            .stream_member_changelog(fresh_context(&policy, seed), bad)
+                            .await
+                            .err(),
+                        invalid_pos,
+                        "bad case {idx}"
+                    );
+                }
+                assert_eq!(
+                    source.opens.load(Ordering::SeqCst),
+                    0,
+                    "no invalid member stream may reach source.open"
+                );
+                assert!(
+                    audits.phases().is_empty(),
+                    "no member stream refusal may append a service audit"
+                );
+
+                let _ = actor.shutdown();
+                harness.stop_coordinator();
+            });
+        }
     }
 
     /// ADR-0387 Amendment 3 item 6: a follower admits `ChangeCluster`

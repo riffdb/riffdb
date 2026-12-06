@@ -464,7 +464,7 @@ The policy cannot change while a membership change is in progress.
 | `cluster_designated` | A primary is already designated in this term. |
 | `cluster_no_majority` | Frontier reports from a majority of every voter configuration could not be collected; nothing was written. |
 | `cluster_target_not_frontier` | Another voter's frontier ranks above the target's; nothing was written. |
-| `cluster_target_behind` | `cluster switchover`'s target was not attached by an acknowledging member stream, did not catch up with the primary's tail within the lease duration, or did not acknowledge the primary's drained position within the lease duration, or a switchover had reverted less than the lease duration before; nothing was written and the primary serves again. |
+| `cluster_target_behind` | `cluster switchover`'s target was not attached by an established member stream, did not catch up with the primary's tail within the lease duration, or did not acknowledge the primary's drained position within the lease duration, or a switchover had reverted less than the lease duration before; nothing was written and the primary serves again. |
 | `cluster_loss_not_accepted` | The promotion could lose writes acknowledged under local acknowledgement; repeat with `--accept-loss`. |
 
 A change that runs out of time or loses its connection has an unknown
