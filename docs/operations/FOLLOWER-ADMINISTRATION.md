@@ -274,8 +274,9 @@ quorum is back.
   frame holds: application
   writes, administrative audit only, or the primary's own hold receipts. It
   does not reopen the stream to acknowledge, so one stream establishment (one
-  `StreamChangelog` Started/Succeeded audit pair) carries every
-  acknowledgement for the stream's life, and an answer whose only durable
+  `StreamChangelog` Started/Succeeded audit pair, or for a control-plane
+  member's stream, which writes no audit, one `RDB-LOG-0313` record) carries
+  every acknowledgement for the stream's life, and an answer whose only durable
   effect is audit is released like any other. A follower whose persisted
   vote is above the stream's epoch sends no acknowledgement. A follower
   that finished its bootstrap but has not attached yet, and whose vote moved
@@ -348,7 +349,9 @@ quorum is back.
   seconds, at its lifetime (15 minutes, or the caller's `grpc-timeout` when
   shorter), on a typed refusal, on cancellation, or when the connection's
   HTTP/2 keepalive fails. A busy follower therefore keeps one stream, and
-  one `StreamChangelog` Started/Succeeded audit pair, for up to 15 minutes.
+  one `StreamChangelog` Started/Succeeded audit pair, for up to 15 minutes; a
+  control-plane member's stream writes no audit pair (see [member stream
+  records](TROUBLESHOOTING.md#member-stream-records)).
   The follower bounds its own open by 30 seconds and reopens after the
   lifetime, when its own cutover reports change (they ride only on an
   open), or when it owes an acknowledgement across a leadership-epoch step.

@@ -955,6 +955,25 @@ are not part of the `v0.2.5` artifacts.
   next acknowledgement. Streams without a member's hold keep their rules on
   the application listener. See
   `docs/operations/CONTROL-PLANE-CONFIGURATION.md`.
+- **Member streams write no audit, and a switchover pauses only for an
+  attached target (`ADR-0387` Amendment 8, `CPC-005`, `CPC-013`).** A
+  switchover closed admission while its target's stream reopen was an
+  audited operation, so a target whose stream ended as the hold began (at
+  the idle limit, say) could not reopen it, and every retry paused writes
+  for the lease duration and answered `cluster_target_behind`. A member
+  stream (bound to a recorded member on the cluster listener, any phase but
+  fence evidence) now writes no `StreamChangelog` service audit; the primary
+  logs its establishment as `RDB-LOG-0313` and its end as `RDB-LOG-0314`,
+  each member, code and reason at most once a minute with a `suppressed`
+  count. A primary closed for a hand-off serves member streams; closed for
+  any other reason it refuses them as `unavailable` before they start. A
+  switchover now closes admission only for a target holding an established
+  member stream whose latest acknowledgement names the primary's tail or is
+  less than the lease duration old, and for the lease duration after a
+  reverted hold reopens it closes for no switchover; both answer
+  `cluster_target_behind` at once. See
+  `docs/operations/CLUSTER-ADMINISTRATION.md` and
+  `docs/operations/TROUBLESHOOTING.md`.
 - **Breaking: an expression is at most 32 levels deep in every language
   (ADR-0426).** A leaf (literal, path, parameter) is one level, each operator,
   `is null`, `exists` or `when` guard adds one, and parentheses add none, so at

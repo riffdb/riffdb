@@ -374,6 +374,32 @@ named; the member's streams are refused as
 | `not_authorized` | The control plane did not authorize the registration at the store's epoch, as while leadership moves. | `riffdb cluster status`: that the cluster has a designated primary; the next round retries. |
 | `not_permitted`, `in_progress`, `request_reused` | Not expected for a registration. | Remove the member and add it again. |
 
+### Member stream records
+
+A control-plane member's replication stream writes no service audit record.
+The designated primary logs its establishment as `RDB-LOG-0313`
+(`replication`, info, `"a member stream was established"`) and its end as
+`RDB-LOG-0314` (`replication`, info, `"a member stream ended"`). Each carries
+`node_id`, `phase` (`follower`, `bootstrap`, `attach` or `tail`) and
+`suppressed`; `RDB-LOG-0314` also carries `reason`. Each member, code and
+reason is logged at most once a minute, and `suppressed` counts the records
+left out since the last one, so a member that reconnects in a loop shows as a
+growing count rather than a flood. No record names a position, hold,
+address, certificate or credential.
+
+| `reason` | Meaning |
+| --- | --- |
+| `source_ended` | The primary ended the stream, as at the 30-second idle limit. |
+| `lifetime` | The stream reached its lifetime. |
+| `source_closed` | The primary closed the stream itself. |
+| `transport` | The connection ended or the member cancelled. |
+| `unavailable` | The primary could not serve the stream, as while it is not ready. |
+| a typed refusal | One of the replication refusals above, such as `not_member` or `stale_epoch`. |
+
+These are expected in normal operation; a member that keeps ending with
+`transport` or a typed refusal is the one to check with `riffdb cluster
+status` and its own `RDB-LOG-0309` lines.
+
 An authorization refusal after the follower's bootstrap is not retried: the
 follower stops replicating, logs one `RDB-LOG-0309` at once with `reason`
 `authorization_denied` and `retry` `false`, and stops serving, health
@@ -419,12 +445,19 @@ is freed, and its health component may report degraded.
 
 ## `cluster switchover` is refused `cluster_target_behind`
 
-The target voter had not acknowledged the primary's drained position within
-the lease duration L. Nothing was written: the primary reopened writes and
-reads at its own designation and serves as before. Check that the target
-streams from the primary (`riffdb cluster status`, and the target's
-replication health and `RDB-LOG-0309` lines), and that no write load keeps it
-more than L behind, then retry. See [cluster
+The target voter was not attached, or had not acknowledged the primary's
+drained position within the lease duration L. Attached means the primary
+holds an established member stream from it (an `RDB-LOG-0313` line with no
+later `RDB-LOG-0314` for its `node_id`) whose latest acknowledgement names
+the primary's tail or is less than L old; a target that is not attached is
+refused before writes and reads close. Within L of a switchover that closed
+and reverted, every switchover is refused the same way, before anything
+closes. Nothing was written: the primary reopened writes and reads at its
+own designation and serves as before. Check that the target streams from the
+primary (`riffdb cluster status`, the primary's `RDB-LOG-0313` and
+`RDB-LOG-0314` lines, and the target's replication health and `RDB-LOG-0309`
+lines), and that no write load keeps it more than L behind, then retry after
+L. See [cluster
 administration](CLUSTER-ADMINISTRATION.md#handing-the-primary-role-to-another-voter).
 
 ## A `replication-conversion-pending-v1` file in the data directory

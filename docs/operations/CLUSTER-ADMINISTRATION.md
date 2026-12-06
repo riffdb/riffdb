@@ -219,7 +219,11 @@ again (see [Troubleshooting](TROUBLESHOOTING.md)).
 
 A new primary answers its members only once it is ready: its applied
 designation names it, its promotion has succeeded, it serves the new
-history, and it has registered every member. Until then every member stream
+history, and it has registered every member. A member stream (a stream the
+cluster listener bound to a recorded member, in any phase but fence
+evidence) writes no service audit record; the primary logs its
+establishment as `RDB-LOG-0313` and its end as `RDB-LOG-0314` (see
+[Troubleshooting](TROUBLESHOOTING.md#member-stream-records)). Until then every member stream
 is answered `unavailable`, and each member keeps its store and retries at
 the bounded replication backoff; it neither crosses nor rebuilds. A ready
 primary then answers each member from its own history:
@@ -369,7 +373,12 @@ riffdb cluster switchover --target 2
 ```
 
 The target must be another voter, and no membership change may be in
-progress. The primary then:
+progress. The target must also be attached: the primary holds an
+established member stream from it whose latest acknowledgement names the
+primary's durable tail or was accepted less than L ago. A target that is not
+attached is refused `cluster_target_behind` at once, before anything closes,
+so writes and reads are never paused for a target that cannot catch up.
+The primary then:
 
 1. closes writes and reads and drains its in-flight commits, so its
    history ends at a hand-off position;
@@ -387,9 +396,15 @@ the moment it closes, applies the target's designation, and rejoins as a
 follower at the next position, converting its store in place with no
 rebuild.
 
-A target that has not acknowledged the hand-off position within L is refused
-with `cluster_target_behind`. Nothing is recorded, and the primary reopens
-writes and reads at once; check the target's replication and retry. If the
+While writes and reads are closed for the hand-off, the primary still
+serves its members' replication streams, so a target whose stream ends
+during the wait reopens it and acknowledges. A target that has not
+acknowledged the hand-off position within L is refused with
+`cluster_target_behind`. Nothing is recorded, and the primary reopens writes
+and reads before it answers; check the target's replication and retry. For L
+after such a reopening, the primary closes for no switchover: one sent in
+that window is refused `cluster_target_behind` at once, so retries cannot
+keep writes paused. If the
 leadership transfer fails after the hand-off is recorded, and the primary
 still leads its term with no later designation, it reverts the hand-off in
 one durable transaction, keeping any accepted-loss permissions, reopens
@@ -444,7 +459,7 @@ The policy cannot change while a membership change is in progress.
 | `cluster_designated` | A primary is already designated in this term. |
 | `cluster_no_majority` | Frontier reports from a majority of every voter configuration could not be collected; nothing was written. |
 | `cluster_target_not_frontier` | Another voter's frontier ranks above the target's; nothing was written. |
-| `cluster_target_behind` | `cluster switchover`'s target did not acknowledge the primary's drained position within the lease duration; nothing was written and the primary serves again. |
+| `cluster_target_behind` | `cluster switchover`'s target was not attached by an acknowledging member stream, a switchover had reverted less than the lease duration before, or the target did not acknowledge the primary's drained position within the lease duration; nothing was written and the primary serves again. |
 | `cluster_loss_not_accepted` | The promotion could lose writes acknowledged under local acknowledgement; repeat with `--accept-loss`. |
 
 A change that runs out of time or loses its connection has an unknown
