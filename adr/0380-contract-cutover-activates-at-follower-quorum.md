@@ -34,6 +34,14 @@ obligations:
     package: WP-1013
     proof: exhausted_attempts_pause_with_the_cause_in_status
     says: Ten consecutive attempts ended at their deadline pause the migration with the stage kept and last_withdrawal DEADLINE in status, no write fails meanwhile, and a resume starts a new count that cuts over.
+  - id: OBL-0380-5
+    package: WP-1031
+    proof: an_anonymous_caller_neither_parks_nor_holds_a_waiter_slot_during_a_cutover
+    says: During a held cutover, anonymous and unissued-credential writes on gRPC, a riffdb.app.v1 RPC, REST and hosted MCP are answered before the release with their ADR-0391 Amendment 1 answers, the gate's waiter count stays zero, and with the waiter bound lowered to 4, 16 anonymous writes leave an authenticated write parked that then succeeds.
+  - id: OBL-0380-6
+    package: WP-1031
+    proof: a_request_in_the_committed_swap_authenticates_after_the_successor_installs
+    says: With the committed swap held open, more than 256 anonymous unissued-credential gRPC streams and one authenticated write arrive; the write succeeds after the install, each anonymous stream gets UNAUTHENTICATED, the waiter count stays zero, nothing is answered Overloaded, and StreamChangelog, PromoteFollower and DemotePrimaryToFollower without a credential answer UNAUTHENTICATED.
 review_triggers:
   - Any primary or follower surface answers under the successor before the activation threshold has durably prepared the cutover, live or after a restart or promotion.
   - The predecessor store is closed or renamed over before the durable activating phase, or any stage contains the cutover or loses its journal row before it.

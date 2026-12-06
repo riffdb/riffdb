@@ -131,21 +131,36 @@ struct LocalPrimary {
     token: String,
     /// The loopback HTTP ingress port, when the daemon serves one.
     http_port: Option<u16>,
+    /// The loopback hosted MCP port, when the daemon serves one, and its
+    /// reservation for the daemon's lifetime.
+    mcp: Option<ReservedPort>,
     operation_id: ContractMigrationOperationId,
 }
 
 impl LocalPrimary {
     async fn start(label: &str, seed: u8, envs: &[(&str, &str)]) -> Self {
-        Self::start_with(label, seed, envs, false).await
+        Self::start_with(label, seed, envs, false, false).await
     }
 
     /// As [`Self::start`], with loopback HTTP ingress on the fixture's
     /// otherwise unused follower port.
     async fn start_with_http(label: &str, seed: u8, envs: &[(&str, &str)]) -> Self {
-        Self::start_with(label, seed, envs, true).await
+        Self::start_with(label, seed, envs, true, false).await
     }
 
-    async fn start_with(label: &str, seed: u8, envs: &[(&str, &str)], http: bool) -> Self {
+    /// As [`Self::start_with_http`], with loopback hosted MCP as well, on a
+    /// port of its own.
+    async fn start_with_http_and_mcp(label: &str, seed: u8, envs: &[(&str, &str)]) -> Self {
+        Self::start_with(label, seed, envs, true, true).await
+    }
+
+    async fn start_with(
+        label: &str,
+        seed: u8,
+        envs: &[(&str, &str)],
+        http: bool,
+        mcp: bool,
+    ) -> Self {
         let fixture = ClusterFixture::new(label);
         let barrier_dir = fixture.root.path().join("cutover-barriers");
         fs::create_dir_all(&barrier_dir).expect("create barrier dir");
@@ -154,9 +169,27 @@ impl LocalPrimary {
         let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
         let http_port = http.then_some(fixture.follower.port);
         let listen = http_port.map(|port| format!("127.0.0.1:{port}"));
+        let mcp = mcp.then(|| {
+            let reservations = fixture
+                .root
+                .path()
+                .parent()
+                .expect("scratch parent")
+                .join(DAEMON_PORT_RESERVATIONS);
+            let (listener, reserved) =
+                reserve_non_ephemeral_listener(&reservations, Some(fixture.primary.port));
+            drop(listener);
+            reserved
+        });
+        let mcp_listen = mcp
+            .as_ref()
+            .map(|reserved| format!("127.0.0.1:{}", reserved.port));
         let mut all_envs = envs.to_vec();
         if let Some(listen) = listen.as_deref() {
             all_envs.push(("RIFFDB_HTTP_LISTEN", listen));
+        }
+        if let Some(listen) = mcp_listen.as_deref() {
+            all_envs.push(("RIFFDB_MCP_LISTEN", listen));
         }
         let primary = fixture.start_cutover_fixture(&barrier_dir, &all_envs);
         let mut client = fixture.client("primary").await;
@@ -184,6 +217,7 @@ impl LocalPrimary {
             app_meta,
             token,
             http_port,
+            mcp,
             operation_id: operation_id(seed.wrapping_add(1)),
         }
     }
@@ -1270,6 +1304,514 @@ async fn a_request_outwaited_by_a_committed_swap_is_answered_retryably() {
         let (status, response) = local.http_save_row(id, value).await;
         assert_eq!(status, 200, "the retried write {id} is served: {response}");
     }
+    local.assert_successor_serves().await;
+    local.fixture.stop(&mut local.primary);
+}
+
+/// A well-formed bearer that was never issued to this database: no
+/// capability names it.
+fn unissued_bearer() -> String {
+    let keys = CapabilityDigestKeyProvider::parse_document(CAPABILITY_KEYS).expect("keys");
+    let issued = issue_capability_token(&SystemEntropy, &keys).expect("issue token");
+    std::str::from_utf8(issued.text().expose_secret())
+        .expect("utf8")
+        .to_owned()
+}
+
+/// A new HTTP/2 connection to the primary's gRPC listener over verified TLS,
+/// on which nothing has authenticated.
+async fn fresh_channel(fixture: &ClusterFixture) -> tonic::transport::Channel {
+    let trust_root = fs::read(fixture.root.path().join("ca.crt")).expect("read the CA");
+    tonic::transport::Endpoint::from_shared(fixture.endpoint("primary"))
+        .expect("endpoint")
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(RPC_TIMEOUT)
+        .tls_config(
+            tonic::transport::ClientTlsConfig::new()
+                .domain_name("127.0.0.1")
+                .ca_certificate(tonic::transport::Certificate::from_pem(trust_root)),
+        )
+        .expect("TLS configuration")
+        .connect()
+        .await
+        .expect("connect")
+}
+
+/// One unary gRPC call at `path` with `bearer`, if any; returns its status
+/// code, `Ok` when it was served.
+async fn grpc_unary_code<Q, R>(
+    channel: tonic::transport::Channel,
+    path: &'static str,
+    message: Q,
+    bearer: Option<&str>,
+) -> tonic::Code
+where
+    Q: tonic_prost::prost::Message + Send + Sync + 'static,
+    R: tonic_prost::prost::Message + Default + Send + Sync + 'static,
+{
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.expect("gRPC client ready");
+    let mut request = tonic::Request::new(message);
+    if let Some(bearer) = bearer {
+        let mut value: tonic::metadata::MetadataValue<_> =
+            format!("Bearer {bearer}").parse().expect("bearer metadata");
+        value.set_sensitive(true);
+        request.metadata_mut().insert("authorization", value);
+    }
+    let codec = tonic_prost::ProstCodec::<Q, R>::default();
+    match client
+        .unary(
+            request,
+            tonic::codegen::http::uri::PathAndQuery::from_static(path),
+            codec,
+        )
+        .await
+    {
+        Ok(_) => tonic::Code::Ok,
+        Err(status) => status.code(),
+    }
+}
+
+/// An anonymous or unissued-credential `SaveRow` over gRPC.
+async fn grpc_save_row_code(
+    channel: tonic::transport::Channel,
+    id: u64,
+    bearer: Option<&str>,
+) -> tonic::Code {
+    grpc_unary_code::<_, v1::ExecuteCommandResponse>(
+        channel,
+        "/riffdb.v1.CommandService/Execute",
+        v1::ExecuteCommandRequest {
+            request_id: next_request_id(),
+            command_name: "SaveRow".into(),
+            expected_contract_version: Some(1),
+            input: Some(record_val(vec![
+                ("idempotency_key", str_val(&format!("anonymous-{id}"))),
+                ("id", u64_val(id)),
+                ("value", i64_val(1)),
+            ])),
+        },
+        bearer,
+    )
+    .await
+}
+
+/// A hosted MCP `tools/call` over a plain loopback connection; returns the
+/// HTTP status.
+async fn mcp_tool_call_status(port: u16, bearer: Option<&str>) -> u16 {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"SaveRow","arguments":{}}}"#;
+    let authorization = bearer
+        .map(|bearer| format!("Authorization: Bearer {bearer}\r\n"))
+        .unwrap_or_default();
+    let (status, _) = http_exchange(
+        port,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+             {authorization}Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    status
+}
+
+/// A REST `SaveRow` with `bearer`, if any; returns the HTTP status.
+async fn rest_save_row_status(port: u16, bearer: Option<&str>) -> u16 {
+    let body = r#"{"expected_contract_version":1,"arguments":{"idempotency_key":"rest-anonymous","id":7001,"value":1}}"#;
+    let authorization = bearer
+        .map(|bearer| format!("Authorization: Bearer {bearer}\r\n"))
+        .unwrap_or_default();
+    let (status, _) = http_exchange(
+        port,
+        format!(
+            "POST /v1/databases/default/commands/SaveRow HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: close\r\n{authorization}Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    status
+}
+
+/// Every count of parked gate callers the fixture reported while the cutover
+/// was held.
+fn reported_parked_counts(barrier_dir: &Path) -> Vec<usize> {
+    let mut counts: Vec<usize> = fs::read_dir(barrier_dir)
+        .expect("read barrier dir")
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("gate-parked.")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    counts.sort_unstable();
+    counts
+}
+
+/// How long an anonymous answer may take while the cutover is held: shorter
+/// than the 3 s park ceiling, so a caller that parked cannot pass.
+const ANONYMOUS_ANSWER_WITHIN: Duration = Duration::from_millis(2_500);
+
+/// A `SaveRow` on an authenticated client; returns its result.
+async fn authenticated_save_row(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    key: &str,
+    id: u64,
+) -> Result<v1::ExecuteCommandResponse, ClientError> {
+    client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "SaveRow".into(),
+                expected_contract_version: Some(1),
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val(key)),
+                    ("id", u64_val(id)),
+                    ("value", i64_val(4)),
+                ])),
+            },
+            meta,
+        )
+        .await
+}
+
+// Only an authenticated caller parks behind a cutover (`ADR-0380` Amendment
+// 4 items 1 and 8). The cutover is held open before the commit point, in
+// proposal mode where writes park, by the fixture's barrier at
+// `ProposalDurable`, which reports the gate's parked callers; the gate's
+// waiter bound is lowered to 4. Anonymous and unissued-credential writes on
+// gRPC, on a `riffdb.app.v1` RPC, on REST and on hosted MCP, each on its own
+// unauthenticated connection, are answered while the cutover is held, with
+// ADR-0391 Amendment 1's answers. A restore carrying an unissued bearer,
+// whose handler authenticates after decoding (`ADR-0394`), is refused too.
+// Nothing parks. Then 16 anonymous writes arrive with one authenticated
+// write: the authenticated write is the one caller that parks, and it
+// succeeds once the cutover is released.
+// req: MIG-022, NET-008
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anonymous_caller_neither_parks_nor_holds_a_waiter_slot_during_a_cutover() {
+    let mut local = LocalPrimary::start_with_http_and_mcp(
+        "hold-anonymous-park",
+        0xc3,
+        &[
+            ("RIFFDB_CUTOVER_PARK_AT", "ProposalDurable"),
+            ("RIFFDB_TEST_CUTOVER_MAX_WAITERS", "4"),
+        ],
+    )
+    .await;
+    let unissued = unissued_bearer();
+    let http = local.http_port.expect("HTTP");
+    let mcp = local.mcp.as_ref().expect("MCP").port;
+    local.apply().await;
+    wait_marker(
+        &local.barrier_dir,
+        "parked.ProposalDurable",
+        STARTUP_TIMEOUT,
+    )
+    .await;
+    wait_marker(&local.barrier_dir, "gate-parked.0", STARTUP_TIMEOUT).await;
+
+    for bearer in [None, Some(unissued.as_str())] {
+        let who = if bearer.is_some() {
+            "unissued-credential"
+        } else {
+            "anonymous"
+        };
+        let answered = tokio::time::timeout(ANONYMOUS_ANSWER_WITHIN, async {
+            let grpc = grpc_save_row_code(fresh_channel(&local.fixture).await, 7_000, bearer).await;
+            let app = grpc_unary_code::<_, riffdb_proto::app::v1::DeployQueryModuleResponse>(
+                fresh_channel(&local.fixture).await,
+                "/riffdb.app.v1.ApplicationQueryService/DeployQueryModule",
+                riffdb_proto::app::v1::DeployQueryModuleRequest::default(),
+                bearer,
+            )
+            .await;
+            let rest = rest_save_row_status(http, bearer).await;
+            let mcp = mcp_tool_call_status(mcp, bearer).await;
+            (grpc, app, rest, mcp)
+        })
+        .await;
+        let Ok(answers) = answered else {
+            panic!("an {who} write was not answered while the cutover was held");
+        };
+        assert_eq!(
+            answers,
+            (
+                tonic::Code::Unauthenticated,
+                tonic::Code::PermissionDenied,
+                401,
+                401
+            ),
+            "{who} writes on gRPC, riffdb.app.v1, REST and hosted MCP get ADR-0391 \
+             Amendment 1's answers during the cutover"
+        );
+    }
+    // ADR-0394: the restore decodes, then authenticates; an unissued bearer
+    // is refused and never takes a gate permit.
+    let operation =
+        riffdb_client_rust::generate_offline_maintenance_operation_id().expect("operation id");
+    let restore_request = v1::RestoreOfflineBackupRequest {
+        request_id: next_request_id(),
+        operation_id: operation.into_bytes().to_vec(),
+        backup_name: "unissued-restore".to_owned(),
+        replacement_confirmation:
+            v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget as i32,
+    };
+    let restore = tokio::time::timeout(
+        ANONYMOUS_ANSWER_WITHIN,
+        grpc_unary_code::<_, v1::RestoreOfflineBackupResponse>(
+            fresh_channel(&local.fixture).await,
+            "/riffdb.v1.AdminService/RestoreOfflineBackup",
+            restore_request,
+            Some(&unissued),
+        ),
+    )
+    .await
+    .expect("the unissued-credential restore was answered while the cutover was held");
+    assert_eq!(
+        restore,
+        tonic::Code::Unauthenticated,
+        "a restore with an unissued bearer is refused"
+    );
+    assert_eq!(
+        reported_parked_counts(&local.barrier_dir),
+        vec![0],
+        "no anonymous or unissued-credential caller parked"
+    );
+
+    // Sixteen anonymous writes, four times the waiter bound, with one
+    // authenticated write among them.
+    let mut channels = Vec::new();
+    for _ in 0..16 {
+        channels.push(fresh_channel(&local.fixture).await);
+    }
+    let anonymous: Vec<_> = channels
+        .into_iter()
+        .enumerate()
+        .map(|(n, channel)| {
+            let bearer = (n % 2 == 1).then(|| unissued.clone());
+            tokio::spawn(async move {
+                grpc_save_row_code(channel, 7_100 + n as u64, bearer.as_deref()).await
+            })
+        })
+        .collect();
+    let authenticated = {
+        let mut client = local.fixture.client("primary").await;
+        let meta = local.app_meta.clone();
+        tokio::spawn(async move {
+            authenticated_save_row(&mut client, &meta, "authenticated-parked", 7_200).await
+        })
+    };
+    for (n, write) in anonymous.into_iter().enumerate() {
+        let code = tokio::time::timeout(ANONYMOUS_ANSWER_WITHIN, write)
+            .await
+            .unwrap_or_else(|_| panic!("anonymous write {n} was not answered while held"))
+            .expect("anonymous write task");
+        assert_eq!(
+            code,
+            tonic::Code::Unauthenticated,
+            "anonymous write {n} is refused, never parked or answered unavailable"
+        );
+    }
+    wait_marker(&local.barrier_dir, "gate-parked.1", STARTUP_TIMEOUT).await;
+    assert_eq!(
+        reported_parked_counts(&local.barrier_dir),
+        vec![0, 1],
+        "the authenticated write is the only caller that parked"
+    );
+    release_barrier_file(&local.barrier_dir, "release.ProposalDurable");
+    let written = authenticated
+        .await
+        .expect("authenticated write task")
+        .expect("the parked authenticated write succeeds after the release");
+    assert!(written.commit_sequence > 0, "{written:?}");
+    let terminal =
+        wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id).await;
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    local.assert_successor_serves().await;
+    local.fixture.stop(&mut local.primary);
+}
+
+/// A call without a credential on a route that skips the cutover gate:
+/// `StreamChangelog`, `PromoteFollower` or `DemotePrimaryToFollower`.
+async fn anonymous_gate_skipping_code(
+    channel: tonic::transport::Channel,
+    path: &'static str,
+) -> tonic::Code {
+    match path {
+        "/riffdb.v1.ReplicationService/StreamChangelog" => {
+            let mut client = tonic::client::Grpc::new(channel);
+            client.ready().await.expect("gRPC client ready");
+            let request = tonic::Request::new(tonic::codegen::tokio_stream::iter(vec![
+                v1::StreamChangelogRequest::default(),
+            ]));
+            let codec = tonic_prost::ProstCodec::<
+                v1::StreamChangelogRequest,
+                v1::StreamChangelogResponse,
+            >::default();
+            match client
+                .streaming(
+                    request,
+                    tonic::codegen::http::uri::PathAndQuery::from_static(path),
+                    codec,
+                )
+                .await
+            {
+                Ok(_) => tonic::Code::Ok,
+                Err(status) => status.code(),
+            }
+        }
+        "/riffdb.v1.AdminService/PromoteFollower" => {
+            grpc_unary_code::<_, v1::PromoteFollowerResponse>(
+                channel,
+                path,
+                v1::PromoteFollowerRequest::default(),
+                None,
+            )
+            .await
+        }
+        _ => {
+            grpc_unary_code::<_, v1::DemotePrimaryToFollowerResponse>(
+                channel,
+                path,
+                v1::DemotePrimaryToFollowerRequest::default(),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// A request that arrives while the committed swap has no route to
+// authenticate against waits for the successor's routes holding no waiter
+// slot and no inbound permit, then authenticates (`ADR-0380` Amendment 4
+// items 2, 3 and 8). The fixture slows the swap after `Activating`, at
+// `CutoverCommittedBeforeRename`, and reports the gate's parked callers
+// meanwhile. Into that window arrive 300 unissued-credential gRPC calls over
+// five unauthenticated connections, more than the 256 inbound permits, one
+// authenticated write, and anonymous `StreamChangelog`, `PromoteFollower`
+// and `DemotePrimaryToFollower`. Each waits out the swap: the write
+// succeeds on the successor, each unissued call and each route that skips
+// the gate is answered `UNAUTHENTICATED` once the swap ended, none is
+// answered `Overloaded` or unavailable, and nothing parks in the gate.
+// req: MIG-022, NET-008
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_in_the_committed_swap_authenticates_after_the_successor_installs() {
+    const CONNECTIONS: usize = 5;
+    const CALLS_PER_CONNECTION: usize = 60;
+    let mut local = LocalPrimary::start(
+        "hold-committed-authenticate",
+        0xc5,
+        &[
+            ("RIFFDB_CUTOVER_DELAY_AT", "CutoverCommittedBeforeRename"),
+            ("RIFFDB_CUTOVER_DELAY_MS", "6000"),
+            ("RIFFDB_CUTOVER_DELAY_TIMES", "1"),
+        ],
+    )
+    .await;
+    let unissued = unissued_bearer();
+    // A connection that authenticated before the migration.
+    let mut writer = local.fixture.client("primary").await;
+    exec_save_row(&mut writer, &local.app_meta, Some(1), 7_300, 1).await;
+    local.apply().await;
+    wait_marker(
+        &local.barrier_dir,
+        "delaying.CutoverCommittedBeforeRename@1",
+        STARTUP_TIMEOUT,
+    )
+    .await;
+    let swapped = local
+        .barrier_dir
+        .join("delayed.CutoverCommittedBeforeRename@1");
+    let mut calls = Vec::new();
+    for connection in 0..CONNECTIONS {
+        let channel = fresh_channel(&local.fixture).await;
+        for call in 0..CALLS_PER_CONNECTION {
+            let (channel, bearer, swapped) = (channel.clone(), unissued.clone(), swapped.clone());
+            let id = 8_000 + (connection * CALLS_PER_CONNECTION + call) as u64;
+            calls.push(tokio::spawn(async move {
+                let code = grpc_save_row_code(channel, id, Some(&bearer)).await;
+                (code, swapped.exists())
+            }));
+        }
+    }
+    let mut skipping = Vec::new();
+    for path in [
+        "/riffdb.v1.ReplicationService/StreamChangelog",
+        "/riffdb.v1.AdminService/PromoteFollower",
+        "/riffdb.v1.AdminService/DemotePrimaryToFollower",
+    ] {
+        let channel = fresh_channel(&local.fixture).await;
+        let swapped = swapped.clone();
+        skipping.push(tokio::spawn(async move {
+            let code = anonymous_gate_skipping_code(channel, path).await;
+            (path, code, swapped.exists())
+        }));
+    }
+    let meta = local.app_meta.clone();
+    let write = tokio::spawn(async move {
+        authenticated_save_row(&mut writer, &meta, "committed-swap-write", 7_301).await
+    });
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(60),
+        wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id),
+    )
+    .await
+    .expect("the swap completed");
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    let written = write
+        .await
+        .expect("write task")
+        .expect("the authenticated write waits out the swap and succeeds on the successor");
+    assert!(written.commit_sequence > 0, "{written:?}");
+    let mut answers = std::collections::BTreeMap::<String, usize>::new();
+    for call in calls {
+        let (code, after_swap) = call.await.expect("call task");
+        *answers
+            .entry(format!("{code:?}, answered after the swap: {after_swap}"))
+            .or_default() += 1;
+    }
+    assert_eq!(
+        answers,
+        std::collections::BTreeMap::from([(
+            "Unauthenticated, answered after the swap: true".to_owned(),
+            CONNECTIONS * CALLS_PER_CONNECTION
+        )]),
+        "every unissued-credential call waited for the successor and was then refused; \
+         none was answered Overloaded or unavailable"
+    );
+    for call in skipping {
+        let (path, code, after_swap) = call.await.expect("gate-skipping call task");
+        assert_eq!(
+            (code, after_swap),
+            (tonic::Code::Unauthenticated, true),
+            "{path} without a credential waits out the swap and is refused, not \
+             answered unavailable"
+        );
+    }
+    assert_eq!(
+        reported_parked_counts(&local.barrier_dir),
+        vec![0],
+        "nothing parked in the gate while the swap was held"
+    );
     local.assert_successor_serves().await;
     local.fixture.stop(&mut local.primary);
 }

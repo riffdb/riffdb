@@ -175,7 +175,26 @@ fn main() -> std::process::ExitCode {
                 let occurrence = delayed.fetch_add(1, Ordering::AcqRel) + 1;
                 if delay_times.is_none_or(|times| occurrence <= times) {
                     write_marker(&dir, &format!("delaying.{at}@{occurrence}"));
-                    thread::sleep(delay_for);
+                    // The delay reports the gate's parked callers as a
+                    // barrier park does (`gate-parked.<n>`), so a test can
+                    // show what parked while the step was slowed.
+                    let gate = captured_gate.lock().expect("captured gate lock").clone();
+                    let until = Instant::now() + delay_for;
+                    let mut reported = None;
+                    loop {
+                        if let Some(gate) = &gate {
+                            let parked = gate.parked_waiter_count();
+                            if reported != Some(parked) {
+                                write_marker(&dir, &format!("gate-parked.{parked}"));
+                                reported = Some(parked);
+                            }
+                        }
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        thread::sleep(left.min(Duration::from_millis(1)));
+                    }
                     write_marker(&dir, &format!("delayed.{at}@{occurrence}"));
                 }
             }
