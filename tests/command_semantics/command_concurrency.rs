@@ -476,6 +476,123 @@ fn an_intermediate_outer_unique_value_held_elsewhere_does_not_refuse_the_final_f
     database.assert_user_email(&reopened, holder, "taken@example.test");
 }
 
+/// The negative control: `RelabelUser` writes a free email at an
+/// intermediate element and one another user holds last. The final value is
+/// taken, so the command answers `UniqueConflict` and persists nothing; the
+/// unique index stays intact, refusing the taken email to a new user and
+/// granting the intermediate free one.
+// req: BLK-026
+#[test]
+fn a_final_outer_unique_value_held_elsewhere_is_a_unique_conflict_and_keeps_the_index() {
+    let database = UniqueUserDatabase::create("relabel-final-unique");
+    let ports = database.open();
+    let holder = [0x4d; 16];
+    let user = [0x4e; 16];
+    let setup = [
+        database.prepare_organization(&ports),
+        database.prepare(
+            &ports,
+            holder,
+            "taken@example.test",
+            "create-final-holder",
+            0x6b,
+            0x5d,
+        ),
+        database.prepare(
+            &ports,
+            user,
+            "original@example.test",
+            "create-final-relabeled",
+            0x6c,
+            0x5e,
+        ),
+    ];
+    let relabel = database.prepare_relabel(
+        &ports,
+        user,
+        &[
+            ([0x4f; 16], "free@example.test"),
+            ([0x50; 16], "taken@example.test"),
+        ],
+        "relabel-onto-taken",
+        0x6d,
+        0x5f,
+    );
+    let taken = database.prepare(
+        &ports,
+        [0x51; 16],
+        "taken@example.test",
+        "create-taken-after",
+        0x6e,
+        0x60,
+    );
+    let free = database.prepare(
+        &ports,
+        [0x52; 16],
+        "free@example.test",
+        "create-free-after",
+        0x6f,
+        0x61,
+    );
+    let coordinator = start_coordinator_with_notifications(
+        ports,
+        Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        Arc::new(IncrementingProvenanceSource::new(0x78)),
+        Arc::new(RecordingApplicationCommitNotifications::default()),
+    );
+    let executor = coordinator.command_executor();
+    let results = runtime().block_on(async {
+        for preparation in setup {
+            let result = executor
+                .reserve_capacity()
+                .await
+                .expect("reserve final setup")
+                .submit(preparation)
+                .expect("submit final setup")
+                .completion()
+                .await
+                .expect("complete final setup");
+            assert!(matches!(result, CommandExecutionResult::Committed(_)));
+        }
+        let mut results = Vec::new();
+        for preparation in [relabel, taken, free] {
+            results.push(
+                executor
+                    .reserve_capacity()
+                    .await
+                    .expect("reserve final command")
+                    .submit(preparation)
+                    .expect("submit final command")
+                    .completion()
+                    .await
+                    .expect("complete final command"),
+            );
+        }
+        results
+    });
+    let [relabeled, taken, free] = <[_; 3]>::try_from(results).expect("three results");
+    let CommandExecutionResult::ExecutionFailed(relabeled) = relabeled else {
+        panic!("a taken final unique value must be a deterministic failure");
+    };
+    assert_eq!(relabeled.code(), ExecutionFailureCode::UniqueConflict);
+    let CommandExecutionResult::ExecutionFailed(taken) = taken else {
+        panic!("the index must still refuse the taken email");
+    };
+    assert_eq!(taken.code(), ExecutionFailureCode::UniqueConflict);
+    assert!(
+        matches!(free, CommandExecutionResult::Committed(_)),
+        "the intermediate free email was never claimed"
+    );
+    drop(executor);
+    coordinator
+        .shutdown()
+        .expect("drain final relabel coordinator");
+    let reopened = database.open();
+    database.assert_user_email(&reopened, user, "original@example.test");
+    database.assert_user_email(&reopened, holder, "taken@example.test");
+    database.assert_user_email(&reopened, [0x52; 16], "free@example.test");
+}
+
 #[test]
 fn initialized_transition_revalidates_absent_and_present_races_without_stale_conversion() {
     let database = BulkRowsDatabase::create("initialized-transition-races");
