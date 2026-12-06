@@ -1604,7 +1604,11 @@ fn source_command_constructor_heap_bound(
         .checked_add(uniques)
         .ok_or(BudgetUnavailable)?;
     let (conflict_retained, conflict_parent) =
-        super::conflict_derivations::conflict_derivation_heap_bound(bindings.len(), derivations)?;
+        super::conflict_derivations::conflict_derivation_heap_bound(
+            arena,
+            bindings.len(),
+            derivations,
+        )?;
     retained = add(retained, conflict_retained)?;
     retained = add(
         retained,

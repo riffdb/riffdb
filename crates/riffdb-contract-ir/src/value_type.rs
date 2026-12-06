@@ -368,6 +368,17 @@ impl ValueType {
             && !matches!(self.0, ValueTypeKind::Decimal(_) | ValueTypeKind::Money(_))
     }
 
+    /// Heap boxes a clone of this type allocates: one per optional or list
+    /// nesting level. Prices clones held by a provider-admitted constructor.
+    pub(crate) fn owned_box_count(&self) -> usize {
+        match &self.0 {
+            ValueTypeKind::Optional(inner) | ValueTypeKind::List { element: inner, .. } => {
+                inner.owned_box_count().saturating_add(1)
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether values of this type support v1 equality operators.
     #[must_use]
     pub fn supports_equality(&self) -> bool {

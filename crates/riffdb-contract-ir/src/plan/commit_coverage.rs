@@ -26,9 +26,42 @@ enum CanonicalExprKind {
     Binary(BinaryOperator, u32, u32),
 }
 
+/// Heap bound of one [`canonicalize_arena_expressions`] call: the canonical id
+/// vector, the interning tree over every node, and the heap each interned key
+/// owns (boxed nested value types and encoded constants). A duplicate node's
+/// temporary key is itself one of the nodes summed, so the sum over all nodes
+/// covers the interned set plus the one temporary alive at a time.
+pub(super) fn canonicalization_heap_bound(
+    arena: &ExpressionArena,
+) -> Result<u64, riffdb_types::exact_provider_budget_v1::BudgetUnavailable> {
+    use crate::bundle::source_decode_sink::{source_fixed_vector_bound, source_tree_layout_bound};
+    use riffdb_types::exact_provider_budget_v1::BudgetUnavailable;
+    let add = |left: u64, right: u64| left.checked_add(right).ok_or(BudgetUnavailable);
+    let nodes = arena.nodes();
+    let mut bytes = add(
+        source_fixed_vector_bound::<u32>(nodes.len())?,
+        source_tree_layout_bound::<(ValueType, CanonicalExprKind), u32>(nodes.len())?,
+    )?;
+    let boxed = source_fixed_vector_bound::<ValueType>(1)?;
+    for node in nodes {
+        let boxes =
+            u64::try_from(node.result_type().owned_box_count()).map_err(|_| BudgetUnavailable)?;
+        bytes = add(bytes, boxed.checked_mul(boxes).ok_or(BudgetUnavailable)?)?;
+        if let ExpressionKind::Constant(value) = node.kind() {
+            // encode_canonical_value reserves exactly the encoded length; a
+            // constant that does not encode fails before any key is kept.
+            let length = riffdb_types::canonical_value_encoded_len(value).unwrap_or(0);
+            bytes = add(bytes, source_fixed_vector_bound::<u8>(length)?)?;
+        }
+    }
+    Ok(bytes)
+}
+
 /// Bottom-up DAG hash-consing of an [`ExpressionArena`] into canonical node IDs
 /// matching [`expression_trees_equal`] semantics in O(N log N) total time.
-fn canonicalize_arena_expressions(arena: &ExpressionArena) -> Result<Vec<u32>, IrValidationError> {
+pub(super) fn canonicalize_arena_expressions(
+    arena: &ExpressionArena,
+) -> Result<Vec<u32>, IrValidationError> {
     let nodes = arena.nodes();
     let mut canonical_ids = Vec::with_capacity(nodes.len());
     let mut interned: BTreeMap<(ValueType, CanonicalExprKind), u32> = BTreeMap::new();

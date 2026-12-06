@@ -25,14 +25,18 @@
 //!   declared maximum element).
 //!
 //! Either refusal names the binding whose derivation crosses the bound, so the
-//! compiler can locate it. Every scratch vector is sized exactly up front and
-//! priced by [`conflict_derivation_heap_bound`].
+//! compiler can locate it. Structural equality is decided on canonical node
+//! ids from the arena's O(N log N) hash-consing, so a shared expression DAG is
+//! walked once, not once per comparison. Every scratch vector is sized
+//! exactly up front and, with the hash-consing, priced by
+//! [`conflict_derivation_heap_bound`].
 // req: BLK-026
 use riffdb_types::{MAX_COMMAND_CONFLICT_KEYS_V1, MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1};
 
+use super::commit_coverage::{canonicalization_heap_bound, canonicalize_arena_expressions};
 use super::{
     BindingMode, BindingPlan, CollectionExpansionPlanV1, LocalityPlan, UniqueConflictPlan,
-    expression_tuples_equal, validate_collection_conflict_instances,
+    validate_collection_conflict_instances,
 };
 use crate::{BindingId, ExprId, ExpressionArena, IrValidationError, KeySchema};
 
@@ -56,6 +60,7 @@ pub(super) struct ConflictDerivations {
 /// One scratch vector whose exact capacity the heap-bound proof measures.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Scratch {
+    Canonical,
     Owners,
     Derivations,
     Distinct,
@@ -185,15 +190,37 @@ fn validate_measured(
 
     // Each derivation is compared with the distinct ones found so far, of
     // which there are at most MAX + 1: the first one past the ceiling is
-    // refused at its owner.
+    // refused at its owner. Expressions compare by canonical node id, which
+    // is equal exactly when the trees are structurally equal.
+    let canonical = canonicalize_arena_expressions(expressions)?;
+    record(Scratch::Canonical, canonical.capacity());
+    let canonical_id = |expression: &ExprId| {
+        canonical.get(expression.get() as usize).copied().ok_or(
+            IrValidationError::InvalidReference {
+                kind: "conflict derivation expression",
+            },
+        )
+    };
+    let tuples_equal = |left: &[ExprId], right: &[ExprId]| -> Result<bool, IrValidationError> {
+        if left == right {
+            return Ok(true);
+        }
+        if left.len() != right.len() {
+            return Ok(false);
+        }
+        for (left, right) in left.iter().zip(right) {
+            if left != right && canonical_id(left)? != canonical_id(right)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
     let mut distinct: Vec<(&KeySchema, &[ExprId])> =
         Vec::with_capacity(total.min(MAX_COMMAND_CONFLICT_KEYS_V1 + 1));
     for derivation in &derivations {
         let mut seen = false;
         for (schema, known) in &distinct {
-            if *schema == derivation.schema
-                && expression_tuples_equal(expressions, known, expressions, derivation.expressions)?
-            {
+            if *schema == derivation.schema && tuples_equal(known, derivation.expressions)? {
                 seen = true;
                 break;
             }
@@ -203,6 +230,7 @@ fn validate_measured(
         }
         distinct.push((derivation.schema, derivation.expressions));
         if distinct.len() > MAX_COMMAND_CONFLICT_KEYS_V1 {
+            record(Scratch::Distinct, distinct.capacity());
             return Err(IrValidationError::ConflictKeysExceeded {
                 binding: derivation.owner,
                 actual: distinct.len(),
@@ -228,13 +256,14 @@ fn validate_measured(
     })
 }
 
-/// Heap bound of [`validate_conflict_derivations`] for a command with
-/// `bindings` bindings and `derivations` locality plus unique-conflict
-/// derivations: the retained per-element flags, and the scratch alive at once
-/// (owners, owned derivations and the distinct list). Expression dependency
-/// and comparison work is one leaf at a time, priced by the caller's shared
-/// expression leaf bound.
+/// Heap bound of [`validate_conflict_derivations`] over `arena` for a
+/// command with `bindings` bindings and `derivations` locality plus
+/// unique-conflict derivations: the retained per-element flags, and the
+/// scratch counted as alive at once (the arena hash-consing, owners, owned
+/// derivations and the distinct list). Expression dependency work is one leaf
+/// at a time, priced by the caller's shared expression leaf bound.
 pub(super) fn conflict_derivation_heap_bound(
+    arena: &ExpressionArena,
     bindings: usize,
     derivations: usize,
 ) -> Result<(u64, u64), riffdb_types::exact_provider_budget_v1::BudgetUnavailable> {
@@ -242,6 +271,7 @@ pub(super) fn conflict_derivation_heap_bound(
     use riffdb_types::exact_provider_budget_v1::BudgetUnavailable;
     let retained = source_fixed_vector_bound::<bool>(derivations)?;
     let workspace = [
+        canonicalization_heap_bound(arena)?,
         source_fixed_vector_bound::<BindingId>(bindings)?,
         source_fixed_vector_bound::<OwnedDerivation<'static>>(derivations)?,
         source_fixed_vector_bound::<(&'static KeySchema, &'static [ExprId])>(
@@ -276,6 +306,7 @@ pub(super) fn validate_with_allocation(
         unique_conflicts,
         &mut |scratch, capacity| {
             let bytes = match scratch {
+                Scratch::Canonical => source_fixed_vector_bound::<u32>(capacity),
                 Scratch::Owners => source_fixed_vector_bound::<BindingId>(capacity),
                 Scratch::Derivations => {
                     source_fixed_vector_bound::<OwnedDerivation<'static>>(capacity)
@@ -302,13 +333,16 @@ mod tests {
 
     use super::*;
     use crate::plan::{ConflictDerivationPlan, OutcomeConstruction, OutcomeSchema};
-    use crate::{KeyPurpose, RecordSchema, RecordTypeRef, ValueType};
+    use crate::{
+        BinaryOperator, ExpressionKind, KeyPurpose, RecordSchema, RecordTypeRef, ValueType,
+    };
 
-    /// `bindings` creates whose conflict derivations read `distinct` input
-    /// fields round-robin, and the plan pieces the validation reads.
-    fn command(
+    /// `bindings` creates over `arena` whose conflict derivations are `roots`
+    /// round-robin, and the plan pieces the validation reads.
+    fn command_over(
+        arena: ExpressionArena,
+        roots: &[ExprId],
         bindings: usize,
-        distinct: usize,
     ) -> (ExpressionArena, Vec<BindingPlan>, LocalityPlan) {
         let entity = EntityTypeId::first();
         let aggregate = AggregateTypeId::first();
@@ -321,19 +355,6 @@ mod tests {
             .expect("conflict");
         let partition =
             KeySchema::new(KeyPurpose::Partition(aggregate), vec![component]).expect("partition");
-        let arena = ExpressionArena::new(
-            (0..distinct)
-                .map(|field| {
-                    (
-                        crate::ExpressionKind::InputField(
-                            FieldId::new(u32::try_from(field + 1).expect("field")).expect("field"),
-                        ),
-                        ValueType::u64(),
-                    )
-                })
-                .collect(),
-        )
-        .expect("arena");
         let failure = OutcomeSchema::new(
             command,
             OutcomeId::first(),
@@ -348,7 +369,7 @@ mod tests {
             .expect("record"),
         )
         .expect("failure");
-        let expression = |index: usize| ExprId::new(u32::try_from(index % distinct).expect("id"));
+        let root = |index: usize| roots[index % roots.len()];
         let plans = (0..bindings)
             .map(|index| {
                 BindingPlan::new(
@@ -357,7 +378,7 @@ mod tests {
                     BindingMode::Create,
                     entity,
                     entity_key.clone(),
-                    vec![expression(index)],
+                    vec![root(index)],
                     vec![],
                     false,
                     OutcomeConstruction::new(&failure, vec![], &arena).expect("failure"),
@@ -371,7 +392,7 @@ mod tests {
             ExprId::new(0),
             (0..bindings)
                 .map(|index| {
-                    ConflictDerivationPlan::new(conflict.clone(), vec![expression(index)])
+                    ConflictDerivationPlan::new(conflict.clone(), vec![root(index)])
                         .expect("derivation")
                 })
                 .collect(),
@@ -380,10 +401,56 @@ mod tests {
         (arena, plans, locality)
     }
 
+    fn input(field: usize) -> (ExpressionKind, ValueType) {
+        (
+            ExpressionKind::InputField(
+                FieldId::new(u32::try_from(field + 1).expect("field")).expect("field"),
+            ),
+            ValueType::u64(),
+        )
+    }
+
+    /// `bindings` creates whose conflict derivations read `distinct` input
+    /// fields round-robin.
+    fn command(
+        bindings: usize,
+        distinct: usize,
+    ) -> (ExpressionArena, Vec<BindingPlan>, LocalityPlan) {
+        let arena = ExpressionArena::new((0..distinct).map(input).collect()).expect("arena");
+        let roots = (0..distinct)
+            .map(|index| ExprId::new(u32::try_from(index).expect("id")))
+            .collect::<Vec<_>>();
+        command_over(arena, &roots, bindings)
+    }
+
+    fn assert_within_bound(
+        arena: &ExpressionArena,
+        bindings: usize,
+        (retained, workspace): (u64, u64),
+    ) {
+        let (retained_bound, workspace_bound) =
+            conflict_derivation_heap_bound(arena, bindings, bindings).expect("priced");
+        assert!(
+            retained <= retained_bound,
+            "{bindings}: retained {retained} > {retained_bound}"
+        );
+        assert!(
+            workspace <= workspace_bound,
+            "{bindings}: workspace {workspace} > {workspace_bound}"
+        );
+        assert!(workspace > 0);
+        // The arena hash-consing is charged in full, not only its id vector.
+        assert!(
+            workspace_bound >= canonicalization_heap_bound(arena).expect("priced"),
+            "{bindings}: the hash-consing is not charged"
+        );
+    }
+
     // The provider decode admission prices the derivation validation through
-    // conflict_derivation_heap_bound (ADR-0130): every vector it allocates,
-    // retained or scratch, fits that bound, at the item-limit binding count
-    // with duplicates, at the distinct ceiling, and on the refusal past it.
+    // conflict_derivation_heap_bound (ADR-0130). Every vector the validation
+    // allocates is measured by its exact capacity on each path it takes,
+    // the refusals included, and fits that bound: at the item-limit binding
+    // count with duplicates, at the distinct ceiling, and past it.
     // req: BLK-026
     #[test]
     fn the_heap_bound_covers_every_allocation_of_the_derivation_validation() {
@@ -395,7 +462,7 @@ mod tests {
             (ceiling + 1, ceiling + 1, true),
         ] {
             let (arena, plans, locality) = command(bindings, distinct);
-            let (result, (retained, workspace)) =
+            let (result, allocated) =
                 validate_with_allocation(&arena, &plans, None, &locality, &[]);
             match result {
                 Ok(derivations) => {
@@ -414,17 +481,77 @@ mod tests {
                 }
                 Err(error) => panic!("unexpected refusal {error:?}"),
             }
-            let (retained_bound, workspace_bound) =
-                conflict_derivation_heap_bound(bindings, bindings).expect("priced");
-            assert!(
-                retained <= retained_bound,
-                "{bindings}/{distinct}: retained {retained} > {retained_bound}"
-            );
-            assert!(
-                workspace <= workspace_bound,
-                "{bindings}/{distinct}: workspace {workspace} > {workspace_bound}"
-            );
-            assert!(workspace > 0);
+            assert_within_bound(&arena, bindings, allocated);
         }
+    }
+
+    /// Two structurally equal copies of one wide shared DAG of 32 levels, each
+    /// level `width` nodes whose operands are two nodes of the level below, so
+    /// every top node's tree reaches most of the copy. Returns the arena and
+    /// the top-level roots of both copies, copy one first.
+    fn shared_dag(width: usize, levels: usize) -> (ExpressionArena, Vec<ExprId>, Vec<ExprId>) {
+        let mut nodes = Vec::new();
+        let mut tops = Vec::new();
+        for _copy in 0..2 {
+            let base = nodes.len();
+            nodes.extend((0..width).map(|index| input(index % 512)));
+            for level in 1..levels {
+                let below = base + (level - 1) * width;
+                for index in 0..width {
+                    let left = below + (2 * index) % width;
+                    let right = below + (2 * index + 1) % width;
+                    nodes.push((
+                        ExpressionKind::Binary {
+                            operator: BinaryOperator::Add,
+                            left: ExprId::new(u32::try_from(left).expect("id")),
+                            right: ExprId::new(u32::try_from(right).expect("id")),
+                        },
+                        ValueType::u64(),
+                    ));
+                }
+            }
+            let top = base + (levels - 1) * width;
+            tops.push(
+                (top..top + width)
+                    .map(|index| ExprId::new(u32::try_from(index).expect("id")))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let second = tops.pop().expect("second copy");
+        let first = tops.pop().expect("first copy");
+        (
+            ExpressionArena::new(nodes).expect("shared DAG"),
+            first,
+            second,
+        )
+    }
+
+    // A crafted plan whose 4,096 derivations are distinct ids over a shared
+    // DAG of about 124,000 nodes, in 256 structural classes each present in
+    // two copies, is decided by one O(N log N) hash-consing of the arena, not
+    // by re-walking the DAG per comparison, and its work is charged.
+    // req: BLK-026
+    #[test]
+    fn a_large_shared_dag_is_deduplicated_in_bounded_time_and_charged() {
+        let ceiling = MAX_COMMAND_CONFLICT_KEYS_V1;
+        let (arena, first, second) = shared_dag(1_940, crate::MAX_EXPRESSION_NESTING);
+        assert!(arena.len() > 124_000, "{}", arena.len());
+        // Bindings alternate between the two copies of each class.
+        let roots = first[..ceiling]
+            .iter()
+            .zip(&second[..ceiling])
+            .flat_map(|(first, second)| [*first, *second])
+            .collect::<Vec<_>>();
+        let (arena, plans, locality) = command_over(arena, &roots, crate::MAX_COMMAND_ITEMS);
+        let started = std::time::Instant::now();
+        let (result, allocated) = validate_with_allocation(&arena, &plans, None, &locality, &[]);
+        let elapsed = started.elapsed();
+        let derivations = result.expect("256 structural classes are within the ceiling");
+        assert_eq!(derivations.distinct, ceiling);
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "deduplication took {elapsed:?}"
+        );
+        assert_within_bound(&arena, crate::MAX_COMMAND_ITEMS, allocated);
     }
 }
