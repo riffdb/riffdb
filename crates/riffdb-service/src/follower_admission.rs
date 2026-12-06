@@ -508,10 +508,14 @@ mod tests {
     /// ADR-0387 Amendment 1 item 9: a closed writer refuses exactly the
     /// operations that append a service audit on a primary (every operation
     /// a follower refuses, and statistics), retryably, and no other; an open
-    /// writer refuses none.
+    /// writer refuses none. Amendment 8 item 3: a member stream is not an
+    /// audited operation; it is refused only while closed for a reason other
+    /// than a hand-off, and an unbound `StreamChangelog` stays audited.
     // req: CPC-005
     #[test]
     fn a_closed_writer_refuses_exactly_the_audited_operations() {
+        assert!(member_stream_admission(false, true).is_ok());
+        assert!(member_stream_admission(false, false).is_err());
         let follower = ServiceExecutors::follower();
         for operation in ServiceOperationV1::ALL {
             let audited = follower.admit_operation(operation).is_err()

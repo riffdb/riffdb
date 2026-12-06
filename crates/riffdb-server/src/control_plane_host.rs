@@ -2740,7 +2740,9 @@ struct MemberStream {
 
 impl MemberStream {
     fn registered(&self) -> std::sync::MutexGuard<'_, Option<crate::member_streams::Registered>> {
-        self.registered.lock().unwrap_or_else(PoisonError::into_inner)
+        self.registered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -3693,6 +3695,20 @@ pub(crate) mod fixture {
         RESTART_REQUESTED.store(true, Ordering::Release);
         observe("generation-restart");
         true
+    }
+
+    /// Completes once [`generation_restart_due`] would request a restart, so
+    /// a follower waiting on a quiet stream observes the request without a
+    /// frame; a member stream writes no audit (ADR-0387 Amendment 8), so an
+    /// idle cluster sends none until the source's idle limit.
+    pub(crate) async fn generation_restart_pending() {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            if !RESTART_DONE.load(Ordering::Acquire) && held("RIFFDB_TEST_GENERATION_RESTART") {
+                return;
+            }
+            tick.tick().await;
+        }
     }
 
     /// Takes a restart [`generation_restart_due`] requested.

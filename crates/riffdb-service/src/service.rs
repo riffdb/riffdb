@@ -820,10 +820,7 @@ impl RiffDbService {
         T: ServiceResponseCharge + Send + 'static,
         F: Future<Output = ServiceResult<T>> + Send + 'static,
     {
-        if let Err(failure) = self
-            .inner
-            .admit_operation_on(operation, ingress, admission)
-        {
+        if let Err(failure) = self.inner.admit_operation_on(operation, ingress, admission) {
             return Box::pin(async move { Err(failure) });
         }
         let request_span = control

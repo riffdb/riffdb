@@ -169,6 +169,24 @@ pub(crate) fn ended(stream: Registered, end: MemberStreamEnd) {
     }
 }
 
+/// Whether member `node` holds an established stream whose latest
+/// acknowledgement names `tail` or later, or was accepted less than
+/// `lease` before `now` (ADR-0387 Amendment 8 item 4).
+pub(crate) fn attached_and_acknowledging(
+    node: u64,
+    tail: Option<u64>,
+    lease: Duration,
+    now: Instant,
+) -> bool {
+    streams().open.values().any(|stream| {
+        stream.node == node
+            && stream.acknowledged.is_some_and(|(at, sequence)| {
+                tail.is_some_and(|tail| sequence >= tail)
+                    || now.saturating_duration_since(at) < lease
+            })
+    })
+}
+
 /// Closes every established stream of member `node`, which leaves the
 /// registry at once; returns how many.
 #[cfg(feature = "test-fixtures")]
@@ -190,12 +208,7 @@ pub(crate) fn close_streams_of(node: u64) -> usize {
 /// with the number suppressed since the last one. The map stays within
 /// [`TRACKED`] entries: expired entries go first, then the oldest, which can
 /// only shorten a departed member's interval.
-fn admit(
-    written: &Mutex<Written>,
-    node_id: u64,
-    key: &'static str,
-    now: Instant,
-) -> Option<u64> {
+fn admit(written: &Mutex<Written>, node_id: u64, key: &'static str, now: Instant) -> Option<u64> {
     let mut written = written.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (node_id, key);
     if let Some((at, suppressed)) = written.get_mut(&key)
@@ -301,5 +314,47 @@ mod tests {
             names.insert(end_name(end));
         }
         assert!(names.len() <= KEYS, "{names:?}");
+    }
+
+    /// Item 4's precondition: an established stream whose acknowledgement
+    /// names the tail, or is recent, attaches its member; none otherwise.
+    // req: CPC-013
+    #[test]
+    fn a_target_is_attached_only_by_an_acknowledging_stream() {
+        let lease = Duration::from_millis(1_500);
+        let node = 0x7a7a_0001;
+        assert!(!attached_and_acknowledging(
+            node,
+            Some(5),
+            lease,
+            Instant::now()
+        ));
+        let stream = established(node, MemberStreamPhase::Follower).unwrap();
+        // Established, but nothing acknowledged yet.
+        assert!(!attached_and_acknowledging(
+            node,
+            Some(5),
+            lease,
+            Instant::now()
+        ));
+        acknowledged(&stream, 3);
+        let now = Instant::now();
+        assert!(attached_and_acknowledging(node, Some(5), lease, now));
+        // Old, but at the tail.
+        assert!(attached_and_acknowledging(
+            node,
+            Some(3),
+            lease,
+            now + 2 * lease
+        ));
+        // Old and behind.
+        assert!(!attached_and_acknowledging(
+            node,
+            Some(5),
+            lease,
+            now + 2 * lease
+        ));
+        ended(stream, MemberStreamEnd::SourceEnded);
+        assert!(!attached_and_acknowledging(node, Some(3), lease, now));
     }
 }

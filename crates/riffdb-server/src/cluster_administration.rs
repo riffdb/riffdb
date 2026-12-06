@@ -637,6 +637,19 @@ const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
 /// refused `IN_PROGRESS`, so no revert races another hand-off.
 static SWITCHOVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// When this primary last reopened admission from a reverted hold
+/// (ADR-0387 Amendment 8 item 5).
+static REOPENED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Whether admission reopened from a reverted hold less than `lease`
+/// before `now`, so no switchover may close it again yet.
+fn reopened_within(lease: Duration, now: std::time::Instant) -> bool {
+    REOPENED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|reopened| now.saturating_duration_since(reopened) < lease)
+}
+
 /// Reverts this primary's hand-off, or finds its row still `Active`, and
 /// reopens admission (ADR-0387 Amendment 5 items 1 and 2), before the
 /// switchover answers; `false` when the revert was not authorized or did
@@ -652,7 +665,13 @@ async fn revert_handoff(executor: &riffdb_commit::ControlPlaneExecutor) -> bool 
     };
     #[cfg(feature = "test-fixtures")]
     control_plane_host::fixture::observe(&format!("switchover-revert\t{outcome:?}"));
-    matches!(outcome, Some(Outcome::Reverted | Outcome::Active))
+    let reopened = matches!(outcome, Some(Outcome::Reverted | Outcome::Active));
+    if reopened {
+        *REOPENED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    }
+    reopened
 }
 
 /// `cluster switchover --target` on this node (ADR-0387 Amendment 2 item 4):
@@ -715,6 +734,21 @@ async fn switchover(
         return Err(ClusterAdministrationPortError::Unavailable);
     };
     let lease = plane.lease_duration();
+    // Amendment 8 items 4 and 5: admission closes only for a target holding
+    // an attached, acknowledging member stream, and not within a lease of
+    // reopening from a reverted hold.
+    let now = std::time::Instant::now();
+    if reopened_within(lease, now) {
+        #[cfg(feature = "test-fixtures")]
+        control_plane_host::fixture::observe("switchover-held-off");
+        return refused(ClusterRefusal::TargetBehind);
+    }
+    if !crate::member_streams::attached_and_acknowledging(target.get(), barrier.tail(), lease, now)
+    {
+        #[cfg(feature = "test-fixtures")]
+        control_plane_host::fixture::observe(&format!("switchover-detached\t{}", target.get()));
+        return refused(ClusterRefusal::TargetBehind);
+    }
     // Step 2: admission closes before the drain; the hold parks new callers.
     admission.close_for_handoff(epoch);
     #[cfg(feature = "test-fixtures")]

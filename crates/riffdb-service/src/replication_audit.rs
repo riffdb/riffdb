@@ -18,17 +18,17 @@ pub(super) fn submit<T: Send + 'static>(
     // Supervision observes an ordinary ServiceResult, including real failures.
     let (sender, receipt) = port_completion_channel();
     let job = async move {
-            let result = future.await;
-            let status = match &result {
-                Ok(_) => Ok(()),
-                Err(ReplicationFailure::AuthorizationDenied) => {
-                    Err(PublicError::authorization_denied().into())
-                }
-                Err(_) => Err(PublicError::storage_unavailable().into()),
-            };
-            sender.complete(result);
-            status
+        let result = future.await;
+        let status = match &result {
+            Ok(_) => Ok(()),
+            Err(ReplicationFailure::AuthorizationDenied) => {
+                Err(PublicError::authorization_denied().into())
+            }
+            Err(_) => Err(PublicError::storage_unavailable().into()),
         };
+        sender.complete(result);
+        status
+    };
     let completion = match audit {
         StreamAudit::Audited => {
             owner.spawn_operation(control, ServiceOperationV1::StreamChangelog, ingress, job)

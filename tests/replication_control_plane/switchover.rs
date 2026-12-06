@@ -348,8 +348,10 @@ async fn a_switchover_hands_over_without_loss_and_the_former_primary_attaches() 
 /// Item 10's second proof. The target holds the frames it receives
 /// (`RIFFDB_TEST_STREAM_HOLD`) while node 3 acknowledges them, so it stays
 /// behind the drained tail. The switchover is refused `TARGET_BEHIND`, no
-/// hand-off is written, and the primary releases a write afterwards. RED:
-/// the arm does not exist.
+/// hand-off is written, and the primary releases a write afterwards.
+/// Amendment 8 item 4: a target whose acknowledgement is stale is refused
+/// before admission closes; one acknowledged within the lease holds, and
+/// the hold reverts before the answer. RED: the arm does not exist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving() {
     let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
@@ -377,6 +379,15 @@ async fn a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_servi
             .expect("the primary answers"),
         Err(v1::ClusterRefusal::TargetBehind)
     );
+    let hold = format!("{OBSERVED}\tswitchover-hold");
+    let detached = format!("{OBSERVED}\tswitchover-detached\t2");
+    if first_of(voters.node(1), &[&hold, &detached], deadline) == hold {
+        expect_line(
+            voters.node(1),
+            &format!("{OBSERVED}\tswitchover-revert\tSome("),
+            deadline,
+        );
+    }
     let (primary, _) = primary_among(&voters, &[1], deadline).await;
     assert_eq!(primary, 1, "the primary is still designated");
     let after = released_on(&voters, 1, 0xa5, deadline).await;
@@ -1109,26 +1120,22 @@ fn first_of(process: &ChildProcessController, wanted: &[&str], deadline: Instant
 }
 
 /// The `StreamChangelog` service audit records in node `id`'s closed store
-/// after its first `ChangeCluster` record: while every stream was a member
-/// stream.
-fn stream_audits_after_switchover(voters: &Voters, id: u64) -> usize {
-    use riffdb_types::ServiceOperationV1 as Operation;
-    let services = administration_records(voters, id)
+/// after `seeded`.
+fn stream_audits_after(
+    voters: &Voters,
+    id: u64,
+    seeded: riffdb_types::AdministrationSequence,
+) -> usize {
+    administration_records(voters, id)
         .into_iter()
-        .filter_map(|record| match record {
-            riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(record) => {
-                Some(record)
-            }
-            _ => None,
+        .filter(|record| {
+            matches!(
+                record,
+                riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(record)
+                    if record.operation() == riffdb_types::ServiceOperationV1::StreamChangelog
+                        && record.administration_sequence() > seeded
+            )
         })
-        .collect::<Vec<_>>();
-    let first = services
-        .iter()
-        .position(|record| record.operation() == Operation::ChangeCluster)
-        .expect("the switchover is audited");
-    services[first..]
-        .iter()
-        .filter(|record| record.operation() == Operation::StreamChangelog)
         .count()
 }
 
@@ -1152,6 +1159,12 @@ async fn a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over() 
         "RIFFDB_TEST_SWITCHOVER_DROPS_TARGET_STREAM",
         dropping_path.as_str(),
     )];
+    // The stopped seed's last record: the fixture streamed to followers
+    // that were not yet members before it.
+    let seeded = administration_records(&voters, 1)
+        .last()
+        .map(|record| record.administration_sequence())
+        .expect("the seed is audited");
     voters.form_each_logged(&seed, [&[], &[]], deadline).await;
     let written = released_on(&voters, 1, 0xb1, deadline)
         .await
@@ -1199,8 +1212,10 @@ async fn a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over() 
     );
     let ended = voters.await_records(1, "RDB-LOG-0314", deadline);
     assert!(
-        ended.iter().any(|record| record["attributes"]["node_id"] == 2
-            && record["attributes"]["reason"] == "source_closed"),
+        ended
+            .iter()
+            .any(|record| record["attributes"]["node_id"] == 2
+                && record["attributes"]["reason"] == "source_closed"),
         "{ended:?}"
     );
     std::fs::remove_file(&dropping).unwrap();
@@ -1208,10 +1223,9 @@ async fn a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over() 
     voters.stop(1);
     voters.stop(2);
     // The target continued node 1's history: its store holds node 1's
-    // audit up to the hand-off and its own after it. Streams opened before
-    // the plane recorded its members were not member streams.
+    // audit up to the hand-off and its own after it.
     assert_eq!(
-        stream_audits_after_switchover(&voters, 2),
+        stream_audits_after(&voters, 2, seeded),
         0,
         "a member stream was audited"
     );

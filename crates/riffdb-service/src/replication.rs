@@ -366,8 +366,14 @@ impl ReplicationApplication for ReplicationService {
             context.ingress(),
             audit::StreamAudit::Audited,
             async move {
-                audit::establish(service, source, context, request, audit::StreamAudit::Audited)
-                    .await
+                audit::establish(
+                    service,
+                    source,
+                    context,
+                    request,
+                    audit::StreamAudit::Audited,
+                )
+                .await
             },
         )
     }

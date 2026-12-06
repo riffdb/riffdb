@@ -690,9 +690,19 @@ impl FollowerReceiver {
             } else {
                 // A pending pull dropped at its deadline keeps the stream.
                 stop.network(async {
-                    tokio::time::timeout_at(item_deadline, stream.source.next_item())
-                        .await
-                        .ok()
+                    let item = tokio::time::timeout_at(item_deadline, stream.source.next_item());
+                    // A test's generation restart ends the quiet window as
+                    // its deadline does.
+                    #[cfg(feature = "test-fixtures")]
+                    let item = async {
+                        tokio::select! {
+                            item = item => item.ok(),
+                            () = crate::control_plane_host::fixture::generation_restart_pending() => None,
+                        }
+                    };
+                    #[cfg(not(feature = "test-fixtures"))]
+                    let item = async { item.await.ok() };
+                    item.await
                 })
                 .await
             };

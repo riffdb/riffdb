@@ -124,7 +124,10 @@ impl ReplicationService for GrpcApplication {
         // The request deadline: it bounds the open, through to the item
         // source returned, and nothing after it.
         let deadline = tokio::time::Instant::from_std(context.control().deadline());
-        let opening = service.stream_changelog(context, handshake);
+        let opening = match &bound {
+            Some(_) => service.stream_member_changelog(context, handshake),
+            None => service.stream_changelog(context, handshake),
+        };
         let mut subscription = match tokio::time::timeout_at(deadline, opening).await {
             Ok(Ok(subscription)) => subscription,
             Ok(Err(error)) => return Ok(Response::new(terminal(error))),
