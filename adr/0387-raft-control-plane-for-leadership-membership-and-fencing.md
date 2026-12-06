@@ -15,8 +15,8 @@ packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987, WP-1025]
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
-# Amendment 1's, 2's, 5's, 6's, 7's and 8's proofs, listed in their items 9,
-# 10, 7, 6, 6 and 8, are declared below.
+# Amendment 1's, 2's, 5's, 6's, 7's, 8's and 9's proofs, listed in their
+# items 9, 10, 7, 6, 6, 8 and 5, are declared below.
 obligations:
   - id: closed-admission-refuses-audited-requests
     package: WP-984
@@ -38,7 +38,7 @@ obligations:
   - id: switchover-to-lagging-target-refused
     package: WP-984
     proof: a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving
-    says: Amendment 2. A target that does not acknowledge S_handoff within L is refused TARGET_BEHIND with nothing recorded, and the primary reopens and keeps serving.
+    says: Amendments 2 and 9. A target that does not acknowledge the primary's tail within L is refused TARGET_BEHIND with admission never closed and nothing recorded, and the primary keeps serving.
   - id: killed-switchover-never-writes-at-its-epoch
     package: WP-984
     proof: a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_again
@@ -70,7 +70,7 @@ obligations:
   - id: switchover-precondition-and-retry-bound
     package: WP-1025
     proof: a_switchover_to_a_detached_target_is_refused_before_admission_closes
-    says: Amendment 8. A switchover whose target holds no attached, acknowledging member stream is answered TARGET_BEHIND without closing admission, and no switchover closes admission within one lease of a reverted hold's reopening.
+    says: Amendment 8. A switchover whose target holds no attached member stream is answered TARGET_BEHIND without closing admission, and no switchover closes admission within one lease of a reverted hold's reopening.
   - id: member-stream-admission-unaudited
     package: WP-1025
     proof: a_member_stream_is_admitted_unaudited_only_while_closed_for_a_hand_off
@@ -81,6 +81,10 @@ obligations:
     proof: each_member_stream_line_is_logged_at_most_once_a_minute
     boundary_proof: a_switchover_whose_target_stream_drops_as_the_hold_begins_hands_over
     says: Amendment 8. RDB-LOG-0313 and RDB-LOG-0314 are logged at most once a minute per member, code and reason, carry the suppressed count, and track a bounded set.
+  - id: switchover-waits-for-target-catch-up
+    package: WP-1025
+    proof: a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli
+    says: Amendment 9. A switchover on a quiet cluster, whose target's stream reopened with its open as its only acknowledgement, waits with admission open for the target to acknowledge the tail and hands over at its first attempt.
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
   - An application command, outcome, event, changelog frame, registration or hold is written to the Raft log, or a Raft write joins the commit hot path.
@@ -944,54 +948,61 @@ not retry. etcd's `MoveLeader` waits, with the leader still serving, until
 the transferee's log matches before it stops proposals. This amendment
 follows it.
 
-1. **Replaces Amendment 8 item 4.** Before Amendment 2 item 4's step 2, P
-   checks the target:
-   - **Attached:** P holds an established, unclosed member stream bound to the
-     target, on which the target has acknowledged at least once (its
-     acknowledging open counts).
-   - A target that is not attached is answered `TARGET_BEHIND` at once.
-   - An attached target: P waits at most L, admission open and the gate not
-     held, until the target has acknowledged P's durable tail as it stood
-     when the wait began. Only then does P take step 2 (close admission and
-     drain) and step 3, whose wait of at most L now covers the writes
-     admitted during the catch-up and the drain.
-   - A target that has not caught up within L is answered `TARGET_BEHIND`.
-
-   Either refusal writes no `ControlHandoffV1`, never closes admission and
-   never holds the gate; the switchover's `Started` row and its terminal row
-   are written as for any refusal (Amendment 6). Step 3's revert is unchanged
-   for a target that caught up and then fell behind.
-2. **Amendment 8 item 5 is unchanged.** The retry bound still starts when P
-   reopens from a reverted hold, which now follows only a step 3 that timed
-   out. A switchover refused in item 1 closed nothing and starts no bound.
+1. **Replaces Amendment 8 item 4.** After Amendment 8 item 5's check and
+   before Amendment 2 item 4's step 2, P checks the target; a retry from the
+   record (Amendment 2 item 5) skips this item, as it skips steps 2 and 4.
+   The target is *attached* when P holds an established, unclosed member
+   stream bound to it; the position the stream opened at is its first
+   acknowledgement. A target that is not attached is answered
+   `TARGET_BEHIND` at once. For an attached target, P notes its durable tail
+   T and waits at most L, admission open and the gate not held, until the
+   target has acknowledged T or later on a member stream bound to it under
+   P's epoch; a stream ending during the wait does not end it, and an
+   acknowledgement on a stream the target reopens counts. Once it has, P
+   takes step 1's checks again, then step 2 (close admission, drain) and
+   step 3, whose wait of at most L covers the writes admitted after T and the
+   drain. A target that has not acknowledged T within L is answered
+   `TARGET_BEHIND`. Either refusal writes no `ControlHandoffV1`, never closes
+   admission and never holds the gate; the switchover's `Started` row and its
+   terminal row are written as for any refusal (Amendment 6). Step 3's revert
+   is unchanged for a target that caught up and then fell behind.
+2. **Amendment 8 item 5 is unchanged.** Its retry bound starts whenever P
+   reopens from a reverted hold (after step 3 times out, or after Amendment
+   5's revert); a switchover arriving within it is answered `TARGET_BEHIND`
+   before item 1's wait. A switchover refused in item 1 closed nothing and
+   starts no bound.
 3. **Text.** The acceptance commit replaces `CPC-013`'s sentence "A
    switchover MUST close admission only while the target holds an
    established member stream whose latest acknowledgement names the
    primary's durable tail or was accepted within the lease duration, and
    otherwise MUST answer `TARGET_BEHIND` with admission never closed" with
-   "A switchover MUST close admission only once the target, holding an
-   established member stream, has acknowledged the primary's durable tail
-   within one lease duration, and otherwise MUST answer `TARGET_BEHIND` with
-   admission never closed". The rest of the sentence is unchanged.
+   "A switchover MUST close admission only once the target, on an
+   established member stream, has acknowledged the primary's durable tail as
+   it stood when the switchover began waiting for it, and MUST answer
+   `TARGET_BEHIND`, with admission never closed, when the target is not
+   attached or has not acknowledged that tail within the lease duration".
+   The rest of the sentence is unchanged.
 4. **Design tests.**
    - **Interface safety:** no field, refusal, setting or command is added. The
      wait is bounded by L, during which P serves as before, so a switchover
      never pauses writes or reads for a target that cannot catch up.
    - **Scale:** one bounded wait per switchover, on the stream's existing
-     acknowledgements. No timer, keepalive or row is added. The pause shortens
-     to the drain plus the target's last acknowledgement, because the hold
-     starts only once the target has caught up.
+     acknowledgements. No periodic timer, keepalive or row is added. The
+     pause shortens to the drain plus the target's replication lag, because
+     the hold starts only once the target has caught up.
 5. **Proof**, real-daemon tests in `tests/replication_control_plane/`, RED
    first and tagged `CPC-013`:
    - `a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli`.
-     Three voters are formed and left idle for longer than L. One
-     `riffdb cluster switchover --target 2` on the primary hands over at its
-     first attempt, and every write released before it is on the target.
-     RED: `cluster_target_behind`.
+     Three voters are formed and left idle for longer than L. A test-fixtures
+     hook ends the target's member stream once while idle, so the stream it
+     reopens carries its open as its only acknowledgement, as after the idle
+     limit. One `riffdb cluster switchover --target 2` on the primary then
+     hands over at its first attempt, and every write released before it is
+     on the target. RED: `cluster_target_behind`.
    - Amendment 8's `a_switchover_to_a_detached_target_is_refused_before_admission_closes`
-     and `a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving`
-     hold unchanged: the lagging target never catches up, so it is refused
-     after L with no closure.
+     holds unchanged. `a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving`
+     asserts that the target, which never catches up, is refused after L with
+     no hold taken and nothing recorded.
 
 Options considered:
 - **Compare against the tail before the `Started` row:** the smallest change,
@@ -1025,6 +1036,10 @@ Options considered:
   (ADR-0393 Amendment 1), and confer no authority: only the audited `member
   add` and the member CA confer it (ADR-0393). Their `UNAUTHENTICATED` and
   `NOT_MEMBER` refusals are counted per refusal and method, with no identity.
+- A switchover can take about 3L plus the drain (Amendment 9): the catch-up
+  wait, step 3's wait and step 6's wait for the target's designation. With L
+  above about 10 s that exceeds the default 30 s client deadline, and the
+  caller sees an unknown outcome it resolves by retrying the request id.
 
 ## Standing design tests
 
