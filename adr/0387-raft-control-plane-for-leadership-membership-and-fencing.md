@@ -930,6 +930,77 @@ Options considered:
 - **Back off in the harness:** this hides a livelock an operator retry loop
   reaches.
 
+### Amendment 9: a switchover waits for its target to catch up before it closes admission (proposed 2026-12-05)
+
+Amendment 8 item 4 refuses the first switchover on a quiet cluster. The
+switchover's `Started` row (Amendment 2 item 4) is a frame appended before
+the check, so P's durable tail is past every acknowledgement the target has
+sent. On an idle cluster the target last acknowledged more than L ago: an
+attached stream sends no keepalive acknowledgement, and reopens only at the
+30 s idle limit. Both arms of the check fail, and P answers `TARGET_BEHIND`.
+A retry a moment later usually passes, since the target has just
+acknowledged the first attempt's rows, but `riffdb cluster switchover` does
+not retry. etcd's `MoveLeader` waits, with the leader still serving, until
+the transferee's log matches before it stops proposals. This amendment
+follows it.
+
+1. **Replaces Amendment 8 item 4.** Before Amendment 2 item 4's step 2, P
+   checks the target:
+   - **Attached:** P holds an established, unclosed member stream bound to the
+     target, on which the target has acknowledged at least once (its
+     acknowledging open counts).
+   - A target that is not attached is answered `TARGET_BEHIND` at once.
+   - An attached target: P waits at most L, admission open and the gate not
+     held, until the target has acknowledged P's durable tail as it stood
+     when the wait began. Only then does P take step 2 (close admission and
+     drain) and step 3, whose wait of at most L now covers the writes
+     admitted during the catch-up and the drain.
+   - A target that has not caught up within L is answered `TARGET_BEHIND`.
+
+   Either refusal writes no `ControlHandoffV1`, never closes admission and
+   never holds the gate; the switchover's `Started` row and its terminal row
+   are written as for any refusal (Amendment 6). Step 3's revert is unchanged
+   for a target that caught up and then fell behind.
+2. **Amendment 8 item 5 is unchanged.** The retry bound still starts when P
+   reopens from a reverted hold, which now follows only a step 3 that timed
+   out. A switchover refused in item 1 closed nothing and starts no bound.
+3. **Text.** The acceptance commit replaces `CPC-013`'s sentence "A
+   switchover MUST close admission only while the target holds an
+   established member stream whose latest acknowledgement names the
+   primary's durable tail or was accepted within the lease duration, and
+   otherwise MUST answer `TARGET_BEHIND` with admission never closed" with
+   "A switchover MUST close admission only once the target, holding an
+   established member stream, has acknowledged the primary's durable tail
+   within one lease duration, and otherwise MUST answer `TARGET_BEHIND` with
+   admission never closed". The rest of the sentence is unchanged.
+4. **Design tests.**
+   - **Interface safety:** no field, refusal, setting or command is added. The
+     wait is bounded by L, during which P serves as before, so a switchover
+     never pauses writes or reads for a target that cannot catch up.
+   - **Scale:** one bounded wait per switchover, on the stream's existing
+     acknowledgements. No timer, keepalive or row is added. The pause shortens
+     to the drain plus the target's last acknowledgement, because the hold
+     starts only once the target has caught up.
+5. **Proof**, real-daemon tests in `tests/replication_control_plane/`, RED
+   first and tagged `CPC-013`:
+   - `a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli`.
+     Three voters are formed and left idle for longer than L. One
+     `riffdb cluster switchover --target 2` on the primary hands over at its
+     first attempt, and every write released before it is on the target.
+     RED: `cluster_target_behind`.
+   - Amendment 8's `a_switchover_to_a_detached_target_is_refused_before_admission_closes`
+     and `a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving`
+     hold unchanged: the lagging target never catches up, so it is refused
+     after L with no closure.
+
+Options considered:
+- **Compare against the tail before the `Started` row:** the smallest change,
+  but the service would have to capture the tail before its audit append and
+  pass it across the port. It also still refuses a target whose quiet stream
+  has not acknowledged within L.
+- **A keepalive acknowledgement:** this adds traffic to every idle cluster to
+  serve a rare command, and still races the `Started` row.
+
 ## Options considered
 
 1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
