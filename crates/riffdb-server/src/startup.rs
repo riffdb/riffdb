@@ -977,6 +977,21 @@ fn validate_retained_join(
             ValidatedAllocatorCapacity::BothExhausted
         }
     };
+    // Fixture builds only: `RIFFDB_TEST_APPLICATION_ALLOCATOR_EXHAUSTED=1`
+    // reports an exhausted application allocator for every bootstrapped
+    // store, so a real daemon can be brought to the `Exhausted` lifecycle
+    // stage without 2^64 commits. A store still awaiting bootstrap is left
+    // alone: exhaustion without a marker is an integrity failure.
+    #[cfg(feature = "test-fixtures")]
+    let allocator_capacity = if allocator_capacity == ValidatedAllocatorCapacity::Available
+        && lifecycle != ValidatedStartupLifecycle::BootstrapRequired
+        && std::env::var_os("RIFFDB_TEST_APPLICATION_ALLOCATOR_EXHAUSTED")
+            .is_some_and(|value| value == "1")
+    {
+        ValidatedAllocatorCapacity::ApplicationExhausted
+    } else {
+        allocator_capacity
+    };
     Ok((lifecycle, allocator_capacity))
 }
 

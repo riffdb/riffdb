@@ -61,8 +61,11 @@ it, every `riffdb.v1`, `riffdb.app.v1`, offline-maintenance and
 contract-migration RPC authenticates the caller before readiness admission
 (`ADR-0391` Amendment 1). A caller with no credential, or with one the database
 cannot authenticate, receives `UNAUTHENTICATED` with the fixed message
-`authentication failed` and no details (the `riffdb.app.v1` application error
-envelope on those RPCs). The answer is the same in all three stages, so an
+`authentication failed` and no details. On `riffdb.app.v1` RPCs it receives
+the existing application envelope for that case instead: `PERMISSION_DENIED`
+with the message `application operation is not authorized` and the
+`AuthorizationDenied` application error. The answer is the same in all three
+stages, so an
 anonymous caller cannot tell a `Ready` database from one still awaiting its
 first contract. Authentication writes nothing: no receipt, audit record or
 idempotency record.
@@ -70,7 +73,8 @@ idempotency record.
 A `riffdb-database` selector that selects no database is answered as a failed
 authentication: an unknown alias, a malformed one, a duplicated selector, or no
 selector while the process hosts several databases. gRPC answers
-`UNAUTHENTICATED` with the fixed message and no details, and REST and hosted
+`UNAUTHENTICATED` with the fixed message and no details (`riffdb.app.v1`, the
+`AuthorizationDenied` envelope above), and REST and hosted
 MCP answer `401` with the same body a known alias without a credential gets, so
 an anonymous caller cannot list a process's aliases. A malformed alias is not a
 validation error. The Rust and Python SDKs, the CLI and stdio MCP refuse a
@@ -86,7 +90,8 @@ A database that cannot authenticate yet answers `StorageUnavailable` before
 authenticating or reading the body: before bootstrap, while starting or
 stopping, with its store offline for maintenance, and in recovery mode. A known
 alias whose database is in one of those states therefore still answers
-`StorageUnavailable`. On a database that can authenticate, an authenticated
+`StorageUnavailable` (on `riffdb.app.v1`, the `StorageUnavailable` application
+envelope), whether or not the body would decode. On a database that can authenticate, an authenticated
 caller whose operation the route has not admitted receives `StorageUnavailable`
 without the body being read, so it learns nothing about a body the route would
 not accept.

@@ -31,14 +31,20 @@ provider or feature-set change. See the
 - Authentication precedes readiness admission (`ADR-0391` Amendment 1). On a
   database that can authenticate (`DeploymentRequired`, `Ready` or
   `Exhausted`), gRPC, REST and hosted MCP refuse a caller with no credential, or
-  one the database cannot authenticate, with the same `UNAUTHENTICATED` or
-  `401` in each stage, before any readiness answer. A `riffdb-database`
+  one the database cannot authenticate, with the same answer in each stage,
+  before any readiness answer: `UNAUTHENTICATED` on `riffdb.v1`,
+  `PERMISSION_DENIED` "application operation is not authorized"
+  (`AuthorizationDenied`) on `riffdb.app.v1`, and `401` on REST and hosted
+  MCP. A `riffdb-database`
   selector that selects no database (unknown, malformed, duplicated, or absent
   among several databases) gets that same answer, so an anonymous caller can
   neither tell those stages apart nor list a process's aliases. What it can
   still tell, on gRPC, is one bit per known alias: whether that database can
   authenticate yet. Before bootstrap, while starting or stopping, during
   offline maintenance and in recovery it answers `StorageUnavailable`.
+  Database aliases are not secret: a caller may infer from timing that an
+  alias exists, the same way it can infer a hostname. The answers themselves
+  stay identical, and no dummy lookup is performed to hide the difference.
   Unauthenticated health stays constant: gRPC `Health` with no request id,
   credential or database metadata, and `GET /v1/health` without
   `Authorization`, report only that the process is alive.

@@ -2353,7 +2353,17 @@ impl GrpcApplication {
                     invocation: Some(invocation),
                     ..PreAdmittedState::default()
                 }),
-                Err(status) if status.code() == tonic::Code::Unauthenticated => {
+                // A failed authentication, and a route that cannot admit the
+                // operation, are answered before the body is read: a database
+                // that cannot authenticate yet answers `StorageUnavailable`
+                // whatever the body holds (ADR-0391 decision 4 and Amendment 1
+                // decision 2), in the same envelope a cutover refusal uses.
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unauthenticated | tonic::Code::Unavailable
+                    ) =>
+                {
                     let boundary = ApplicationErrorContextBuilder::without_trace(app_operation);
                     Err(status_from_application_boundary(status, &boundary))
                 }

@@ -1106,16 +1106,18 @@ are not part of the `v0.2.5` artifacts.
   without a credential could tell the two apart. Every `riffdb.v1`,
   `riffdb.app.v1`, offline-maintenance and contract-migration RPC on a database
   in `DeploymentRequired`, `Ready` or `Exhausted` now authenticates first: a
-  missing or unauthenticatable credential gets the same `UNAUTHENTICATED` in
-  each stage, and an authenticated caller gets the admission answer it got
-  before. A `riffdb-database` selector that selects no database (unknown,
+  missing or unauthenticatable credential gets the same answer in each stage
+  (`UNAUTHENTICATED` on `riffdb.v1`; on `riffdb.app.v1` the existing
+  `PERMISSION_DENIED` "application operation is not authorized"
+  `AuthorizationDenied` envelope), and an authenticated caller gets the
+  admission answer it got before. A `riffdb-database` selector that selects no database (unknown,
   malformed, duplicated, or absent while several databases are hosted) now gets
   that same answer: gRPC `UNAUTHENTICATED` where it was `StorageUnavailable`,
   and hosted MCP `401` where it was `404`. REST already answered `401`. A known
   alias whose database cannot authenticate yet (before bootstrap, while starting
   or stopping, during offline maintenance, in recovery) still answers
-  `StorageUnavailable`, and hosted MCP keeps `404` for a configured database
-  whose route is not active yet. Unauthenticated health is unchanged. No proto,
+  `StorageUnavailable`, on `riffdb.app.v1` too, before its body is read.
+  Unauthenticated health is unchanged. No proto,
   stored byte or registry value changes. See `docs/reference/ERRORS.md`,
   `docs/security.md` and `docs/operations/MULTIPLE-DATABASES.md`.
 

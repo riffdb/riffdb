@@ -15,9 +15,13 @@ when an explicit selection is unknown or malformed.
 A selection that selects no database is answered as a failed authentication,
 exactly as a known alias without a credential is answered: an unknown alias, a
 malformed one, a duplicated `riffdb-database` selector, or no selector while
-the process hosts several databases. gRPC answers `UNAUTHENTICATED`, and REST
-and hosted MCP answer `401`. An anonymous caller therefore cannot list the
-aliases a process hosts. A known alias whose database cannot authenticate yet
+the process hosts several databases. gRPC answers `UNAUTHENTICATED`
+(`riffdb.app.v1`, its `AuthorizationDenied` envelope), and REST and hosted MCP
+answer `401`. An anonymous caller therefore cannot list the aliases a process
+hosts from its answers. Aliases are not secret, though: a caller may infer from
+timing that an alias exists, the same way it can infer a hostname. RiffDB keeps
+the answers identical and performs no dummy lookup to hide that difference, so
+do not put anything confidential in an alias. A known alias whose database cannot authenticate yet
 (before bootstrap, while starting or stopping, during offline maintenance, or in
 recovery) still answers gRPC `StorageUnavailable`, so its own clients retry
 through that window. See [Errors and Outcomes](../reference/ERRORS.md).

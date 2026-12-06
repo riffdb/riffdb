@@ -5,11 +5,13 @@
 //! the serving lifecycle stages of a database apart, and a selector that
 //! selects no database is answered as a failed authentication.
 //!
-//! One `riffdbd` child hosts two databases under production durability. The
-//! test brings `alpha` through `BootstrapRequired`, `DeploymentRequired` and
-//! `Ready` and, in each stage, sends every probe over gRPC, REST and hosted
-//! MCP with no credential and with a well-formed credential that was never
-//! issued, to the known alias and through each failing selector.
+//! One `riffdbd` child hosts two databases under production durability, with
+//! gRPC on a verified direct-TLS listener and REST and hosted MCP on loopback.
+//! The test brings `alpha` through `BootstrapRequired`, `DeploymentRequired`
+//! and `Ready`, then restarts it with an exhausted application allocator
+//! (`Exhausted`). In each stage it sends every probe with no credential and
+//! with a well-formed credential that was never issued, to the known alias
+//! and through each failing selector.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -17,7 +19,7 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -40,10 +42,12 @@ use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::metadata::{MetadataMap, MetadataValue};
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
 
 const CHILD_MODE: &str = "RIFFDB_ANONYMOUS_LIFECYCLE_PROBES_CHILD";
+/// The fixture switch that reports an exhausted application allocator.
+const EXHAUSTED_FIXTURE: &str = "RIFFDB_TEST_APPLICATION_ALLOCATOR_EXHAUSTED";
 const READY_PREFIX: &str = "riffdbd-ready-v1\t";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,6 +86,18 @@ enum Stage {
     BootstrapRequired,
     DeploymentRequired,
     Ready,
+    Exhausted,
+}
+
+impl Stage {
+    /// The stages in which the database can authenticate (decision 1).
+    const SERVING: [Self; 3] = [Self::DeploymentRequired, Self::Ready, Self::Exhausted];
+    const ALL: [Self; 4] = [
+        Self::BootstrapRequired,
+        Self::DeploymentRequired,
+        Self::Ready,
+        Self::Exhausted,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -144,6 +160,13 @@ enum Answer {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Unary,
+    ServerStreaming,
+    Bidirectional,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Probe {
     Execute,
@@ -152,41 +175,106 @@ enum Probe {
     CreateOfflineBackup,
     RestoreOfflineBackup,
     CheckContractMigration,
+    StartApplicationExport,
+    StartApplicationReimport,
+    PromoteFollower,
+    DemotePrimaryToFollower,
+    NormalCreateCapability,
+    StreamChangelog,
+    SessionOpen,
+    SubscribeCommits,
+    WatchNamedQuery,
     ApplicationDescribeContract,
+    ApplicationDescribeContractMalformed,
+    ApplicationExecuteQuery,
     RestCommand,
     McpToolsList,
 }
 
 impl Probe {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 20] = [
         Self::Execute,
         Self::GetEntity,
         Self::Stats,
         Self::CreateOfflineBackup,
         Self::RestoreOfflineBackup,
         Self::CheckContractMigration,
+        Self::StartApplicationExport,
+        Self::StartApplicationReimport,
+        Self::PromoteFollower,
+        Self::DemotePrimaryToFollower,
+        Self::NormalCreateCapability,
+        Self::StreamChangelog,
+        Self::SessionOpen,
+        Self::SubscribeCommits,
+        Self::WatchNamedQuery,
         Self::ApplicationDescribeContract,
+        Self::ApplicationDescribeContractMalformed,
+        Self::ApplicationExecuteQuery,
         Self::RestCommand,
         Self::McpToolsList,
     ];
 
-    fn grpc_path(self) -> Option<&'static str> {
+    fn grpc(self) -> Option<(&'static str, Shape)> {
+        use Shape::{Bidirectional, ServerStreaming, Unary};
         Some(match self {
-            Self::Execute => "/riffdb.v1.CommandService/Execute",
-            Self::GetEntity => "/riffdb.v1.QueryService/GetEntity",
-            Self::Stats => "/riffdb.v1.AdminService/Stats",
-            Self::CreateOfflineBackup => "/riffdb.v1.AdminService/CreateOfflineBackup",
-            Self::RestoreOfflineBackup => "/riffdb.v1.AdminService/RestoreOfflineBackup",
-            Self::CheckContractMigration => "/riffdb.v1.AdminService/CheckContractMigration",
-            Self::ApplicationDescribeContract => {
-                "/riffdb.app.v1.ApplicationQueryService/DescribeContract"
+            Self::Execute => ("/riffdb.v1.CommandService/Execute", Unary),
+            Self::GetEntity => ("/riffdb.v1.QueryService/GetEntity", Unary),
+            Self::Stats => ("/riffdb.v1.AdminService/Stats", Unary),
+            Self::CreateOfflineBackup => ("/riffdb.v1.AdminService/CreateOfflineBackup", Unary),
+            Self::RestoreOfflineBackup => ("/riffdb.v1.AdminService/RestoreOfflineBackup", Unary),
+            Self::CheckContractMigration => {
+                ("/riffdb.v1.AdminService/CheckContractMigration", Unary)
+            }
+            Self::StartApplicationExport => {
+                ("/riffdb.v1.AdminService/StartApplicationExport", Unary)
+            }
+            Self::StartApplicationReimport => {
+                ("/riffdb.v1.AdminService/StartApplicationReimport", Unary)
+            }
+            Self::PromoteFollower => ("/riffdb.v1.AdminService/PromoteFollower", Unary),
+            Self::DemotePrimaryToFollower => {
+                ("/riffdb.v1.AdminService/DemotePrimaryToFollower", Unary)
+            }
+            Self::NormalCreateCapability => ("/riffdb.v1.AdminService/CreateCapability", Unary),
+            Self::StreamChangelog => (
+                "/riffdb.v1.ReplicationService/StreamChangelog",
+                Bidirectional,
+            ),
+            Self::SessionOpen => ("/riffdb.v1.ApplicationSessionService/Open", Bidirectional),
+            Self::SubscribeCommits => {
+                ("/riffdb.v1.CommitService/SubscribeCommits", ServerStreaming)
+            }
+            Self::WatchNamedQuery => ("/riffdb.v1.QueryService/WatchNamedQuery", ServerStreaming),
+            Self::ApplicationDescribeContract | Self::ApplicationDescribeContractMalformed => (
+                "/riffdb.app.v1.ApplicationQueryService/DescribeContract",
+                Unary,
+            ),
+            Self::ApplicationExecuteQuery => {
+                ("/riffdb.app.v1.ApplicationQueryService/ExecuteQuery", Unary)
             }
             Self::RestCommand | Self::McpToolsList => return None,
         })
     }
 
     fn is_application(self) -> bool {
-        self == Self::ApplicationDescribeContract
+        matches!(
+            self,
+            Self::ApplicationDescribeContract
+                | Self::ApplicationDescribeContractMalformed
+                | Self::ApplicationExecuteQuery
+        )
+    }
+
+    /// Probes that refuse a missing credential before selecting a database,
+    /// in every stage: the restore exception (ADR-0394) and `CreateCapability`,
+    /// whose mode is in the body. Without a credential they answer the serving
+    /// refusal even before bootstrap, which reveals nothing.
+    fn refuses_a_missing_credential_first(self) -> bool {
+        matches!(
+            self,
+            Self::RestoreOfflineBackup | Self::NormalCreateCapability
+        )
     }
 }
 
@@ -198,86 +286,78 @@ fn anonymous_callers_cannot_tell_serving_lifecycle_stages_apart() -> TestResult<
     let root = TestRoot::new()?;
     let ports = Ports::reserve()?;
     let config = root.write_daemon_config(&ports)?;
-    let mut process = ChildProcessController::spawn(&child_specification(config)?)?;
-    process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let outcome = (|| -> TestResult<()> {
-        let channel = runtime.block_on(
-            Endpoint::from_shared(format!("http://{}", ports.grpc))?
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(RPC_TIMEOUT)
-                .connect(),
-        )?;
-        let unissued = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
-        let probes = Probes {
-            runtime: &runtime,
-            channel: channel.clone(),
-            ports: &ports,
-            unissued: std::str::from_utf8(unissued.token().expose_secret())?.to_owned(),
-        };
-        let mut answers = BTreeMap::new();
-        let mut health = Vec::new();
-        let mut failures = Vec::new();
+    let unissued = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
+    let unissued = std::str::from_utf8(unissued.token().expose_secret())?.to_owned();
+    let mut answers = BTreeMap::new();
+    let mut health = Vec::new();
+    let mut failures = Vec::new();
 
+    // First run: BootstrapRequired, DeploymentRequired and Ready.
+    let mut daemon = Daemon::start(&runtime, &root, &config, &ports, false)?;
+    let first = (|| -> TestResult<Administrator> {
+        let probes = Probes::new(&runtime, &daemon, &ports, &unissued);
         probes.record(Stage::BootstrapRequired, &mut answers)?;
         health.push(probes.anonymous_health()?);
-
-        let mut admin = runtime.block_on(Administrator::bootstrap(channel))?;
+        let mut admin = runtime.block_on(Administrator::bootstrap(daemon.channel.clone()))?;
         for stage in [Stage::DeploymentRequired, Stage::Ready] {
             if stage == Stage::Ready {
                 runtime.block_on(admin.deploy_budget_contract())?;
             }
-            let before = (
-                runtime.block_on(admin.last_commit_sequence())?,
-                root.backup_listing(KNOWN_ALIAS)?,
-            );
-            probes.record(stage, &mut answers)?;
+            probes.record_without_writes(stage, &mut admin, &root, &mut answers, &mut failures)?;
             health.push(probes.anonymous_health()?);
-            let after = (
-                runtime.block_on(admin.last_commit_sequence())?,
-                root.backup_listing(KNOWN_ALIAS)?,
-            );
-            if before != after {
-                failures.push(format!(
-                    "anonymous probes wrote in {stage:?}: (commit sequence, backup root) \
-                     {before:?} -> {after:?}"
-                ));
-            }
         }
-
-        check_serving_answers(&answers, &mut failures);
-        check_selector_answers(&answers, &mut failures);
-        check_bootstrap_answers(&answers, &mut failures);
-        if health.windows(2).any(|pair| pair[0] != pair[1]) {
-            failures.push(format!(
-                "anonymous health changed across stages: {health:?}"
-            ));
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            for failure in &failures {
-                eprintln!("anonymous-lifecycle-probes FAILED: {failure}");
-            }
-            Err(format!("{} requirement violations", failures.len()).into())
-        }
+        Ok(admin)
     })();
+    daemon.stop()?;
+    let mut admin = first?;
+
+    // Second run: the same store with an exhausted application allocator.
+    let daemon = Daemon::start(&runtime, &root, &config, &ports, true)?;
+    let second = (|| -> TestResult<()> {
+        admin.reconnect(daemon.channel.clone());
+        if !runtime.block_on(admin.coordinator_unavailable())? {
+            return Err("the exhausted-allocator fixture did not reach Exhausted".into());
+        }
+        let probes = Probes::new(&runtime, &daemon, &ports, &unissued);
+        probes.record_without_writes(
+            Stage::Exhausted,
+            &mut admin,
+            &root,
+            &mut answers,
+            &mut failures,
+        )?;
+        health.push(probes.anonymous_health()?);
+        Ok(())
+    })();
+    let mut daemon = daemon;
+    daemon.stop()?;
+    second?;
     drop(runtime);
-    let exit = process.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
-    outcome?;
-    if !exit.status.success() {
-        return Err("the daemon did not drain cleanly".into());
+
+    check_serving_answers(&answers, &mut failures);
+    check_selector_answers(&answers, &mut failures);
+    check_bootstrap_answers(&answers, &mut failures);
+    if health.windows(2).any(|pair| pair[0] != pair[1]) {
+        failures.push(format!(
+            "anonymous health changed across stages: {health:?}"
+        ));
+    }
+    if !failures.is_empty() {
+        for failure in &failures {
+            eprintln!("anonymous-lifecycle-probes FAILED: {failure}");
+        }
+        return Err(format!("{} requirement violations", failures.len()).into());
     }
     eprintln!("anonymous-lifecycle-probes phase=complete");
     Ok(())
 }
 
-/// In `DeploymentRequired` and `Ready` every probe to the known alias is
-/// refused identically, with no credential and with an unissued one.
+/// In every serving stage each probe to the known alias is refused
+/// identically, with no credential and with an unissued one.
 fn check_serving_answers(answers: &BTreeMap<Key, Answer>, failures: &mut Vec<String>) {
     for probe in Probe::ALL {
         let reference = &answers[&(Stage::Ready, probe, Selector::Known, Credential::Absent)];
@@ -287,7 +367,7 @@ fn check_serving_answers(answers: &BTreeMap<Key, Answer>, failures: &mut Vec<Str
                  {reference:?}"
             ));
         }
-        for stage in [Stage::DeploymentRequired, Stage::Ready] {
+        for stage in Stage::SERVING {
             for credential in [Credential::Absent, Credential::Unissued] {
                 let answer = &answers[&(stage, probe, Selector::Known, credential)];
                 if answer != reference {
@@ -306,11 +386,7 @@ fn check_serving_answers(answers: &BTreeMap<Key, Answer>, failures: &mut Vec<Str
 fn check_selector_answers(answers: &BTreeMap<Key, Answer>, failures: &mut Vec<String>) {
     for probe in Probe::ALL {
         let reference = &answers[&(Stage::Ready, probe, Selector::Known, Credential::Absent)];
-        for stage in [
-            Stage::BootstrapRequired,
-            Stage::DeploymentRequired,
-            Stage::Ready,
-        ] {
+        for stage in Stage::ALL {
             for selector in Selector::FAILING {
                 for credential in [Credential::Absent, Credential::Unissued] {
                     let Some(answer) = answers.get(&(stage, probe, selector, credential)) else {
@@ -329,24 +405,21 @@ fn check_selector_answers(answers: &BTreeMap<Key, Answer>, failures: &mut Vec<St
 }
 
 /// Before bootstrap the known alias cannot authenticate, so its gRPC probes
-/// keep answering `StorageUnavailable` (decision 2).
-///
-/// `RestoreOfflineBackup` with no credential is the named exception of
-/// ADR-0394: it refuses a missing credential before decoding in every stage,
-/// so it answers the serving refusal there too and reveals nothing.
+/// keep answering `StorageUnavailable` without reading the body (decision 2),
+/// except where a missing credential is refused first.
 fn check_bootstrap_answers(answers: &BTreeMap<Key, Answer>, failures: &mut Vec<String>) {
     for probe in Probe::ALL
         .into_iter()
-        .filter(|probe| probe.grpc_path().is_some())
+        .filter(|probe| probe.grpc().is_some())
     {
         for credential in [Credential::Absent, Credential::Unissued] {
             let answer = &answers[&(Stage::BootstrapRequired, probe, Selector::Known, credential)];
-            if probe == Probe::RestoreOfflineBackup && credential == Credential::Absent {
+            if probe.refuses_a_missing_credential_first() && credential == Credential::Absent {
                 let serving = &answers[&(Stage::Ready, probe, Selector::Known, Credential::Absent)];
                 if answer != serving {
                     failures.push(format!(
-                        "RestoreOfflineBackup BootstrapRequired with no credential: \
-                         {answer:?} differs from the serving refusal {serving:?}"
+                        "{probe:?} BootstrapRequired with no credential: {answer:?} differs \
+                         from the serving refusal {serving:?}"
                     ));
                 }
                 continue;
@@ -399,14 +472,88 @@ fn is_storage_unavailable(probe: Probe, answer: &Answer) -> bool {
             .is_ok_and(|error| error.kind() == PublicErrorKind::StorageUnavailable)
 }
 
+/// One running `riffdbd` and a verified TLS channel to it.
+struct Daemon {
+    process: Option<ChildProcessController>,
+    channel: Channel,
+}
+
+impl Daemon {
+    fn start(
+        runtime: &tokio::runtime::Runtime,
+        root: &TestRoot,
+        config: &Path,
+        ports: &Ports,
+        exhausted: bool,
+    ) -> TestResult<Self> {
+        let mut specification = ChildProcessSpec::new(std::env::current_exe()?)?
+            .clear_environment()
+            .arg("--config")?
+            .arg(config.as_os_str().to_owned())?
+            .env(CHILD_MODE, "1")?;
+        if exhausted {
+            specification = specification.env(EXHAUSTED_FIXTURE, "1")?;
+        }
+        let process = ChildProcessController::spawn(&specification)?;
+        process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
+        let trust_root = fs::read(root.trust_root())?;
+        let channel = runtime.block_on(
+            Endpoint::from_shared(format!("https://{}", ports.grpc))?
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(RPC_TIMEOUT)
+                .tls_config(
+                    ClientTlsConfig::new()
+                        .domain_name("127.0.0.1")
+                        .ca_certificate(Certificate::from_pem(trust_root)),
+                )?
+                .connect(),
+        )?;
+        Ok(Self {
+            process: Some(process),
+            channel,
+        })
+    }
+
+    fn stop(&mut self) -> TestResult<()> {
+        let Some(mut process) = self.process.take() else {
+            return Ok(());
+        };
+        let exit = process.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+        if !exit.status.success() {
+            return Err("the daemon did not drain cleanly".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
 struct Probes<'a> {
     runtime: &'a tokio::runtime::Runtime,
     channel: Channel,
     ports: &'a Ports,
-    unissued: String,
+    unissued: &'a str,
 }
 
-impl Probes<'_> {
+impl<'a> Probes<'a> {
+    fn new(
+        runtime: &'a tokio::runtime::Runtime,
+        daemon: &Daemon,
+        ports: &'a Ports,
+        unissued: &'a str,
+    ) -> Self {
+        Self {
+            runtime,
+            channel: daemon.channel.clone(),
+            ports,
+            unissued,
+        }
+    }
+
     fn record(&self, stage: Stage, answers: &mut BTreeMap<Key, Answer>) -> TestResult<()> {
         for probe in Probe::ALL {
             for selector in [Selector::Known].into_iter().chain(Selector::FAILING) {
@@ -416,6 +563,34 @@ impl Probes<'_> {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Records a serving stage and requires that the probes wrote nothing:
+    /// the commit sequence and the backup root are unchanged.
+    fn record_without_writes(
+        &self,
+        stage: Stage,
+        admin: &mut Administrator,
+        root: &TestRoot,
+        answers: &mut BTreeMap<Key, Answer>,
+        failures: &mut Vec<String>,
+    ) -> TestResult<()> {
+        let before = (
+            self.runtime.block_on(admin.last_commit_sequence())?,
+            root.backup_listing(KNOWN_ALIAS)?,
+        );
+        self.record(stage, answers)?;
+        let after = (
+            self.runtime.block_on(admin.last_commit_sequence())?,
+            root.backup_listing(KNOWN_ALIAS)?,
+        );
+        if before != after {
+            failures.push(format!(
+                "anonymous probes wrote in {stage:?}: (commit sequence, backup root) \
+                 {before:?} -> {after:?}"
+            ));
         }
         Ok(())
     }
@@ -433,7 +608,7 @@ impl Probes<'_> {
         selector: Selector,
         credential: Credential,
     ) -> TestResult<Option<Answer>> {
-        if let Some(path) = probe.grpc_path() {
+        if let Some((path, shape)) = probe.grpc() {
             let mut metadata = MetadataMap::new();
             for value in selector.values() {
                 metadata.append(
@@ -446,16 +621,15 @@ impl Probes<'_> {
                 value.set_sensitive(true);
                 metadata.insert("authorization", value);
             }
-            let answer =
-                self.runtime
-                    .block_on(unary(&self.channel, path, grpc_body(probe)?, metadata));
-            return Ok(Some(match answer {
-                Ok(_) => return Err(format!("anonymous {probe:?} was served").into()),
-                Err(status) => Answer::Grpc {
-                    code: status.code(),
-                    message: status.message().to_owned(),
-                    details: status.details().to_vec(),
-                },
+            let body = grpc_body(probe)?;
+            let status = self
+                .runtime
+                .block_on(call(&self.channel, path, shape, body, metadata))
+                .ok_or_else(|| format!("anonymous {probe:?} was served"))?;
+            return Ok(Some(Answer::Grpc {
+                code: status.code(),
+                message: status.message().to_owned(),
+                details: status.details().to_vec(),
             }));
         }
         let bearer = self.bearer(credential);
@@ -546,7 +720,9 @@ impl Probes<'_> {
     }
 }
 
-/// Valid request bodies, so a refusal is never a body-validation answer.
+/// Request bodies. Every probe but the malformed one carries a body that
+/// decodes, so a refusal is never a body-validation answer; the probes
+/// without a body-dependent route send the empty (default) message.
 fn grpc_body(probe: Probe) -> TestResult<Vec<u8>> {
     let request_id = generate_request_id()?.into_bytes().to_vec();
     Ok(match probe {
@@ -585,10 +761,32 @@ fn grpc_body(probe: Probe) -> TestResult<Vec<u8>> {
             candidate_bundle: Vec::new(),
             migration_bundle: Vec::new(),
         }),
+        Probe::NormalCreateCapability => prost_bytes(&v1::CreateCapabilityRequest {
+            request_id,
+            mode: v1::CapabilityCreateMode::Normal as i32,
+            ..v1::CreateCapabilityRequest::default()
+        }),
         Probe::ApplicationDescribeContract => prost_bytes(&app_v1::DescribeContractRequest {
             contract: None,
             request_id,
         }),
+        // A one-byte request id does not convert: before bootstrap the route
+        // must still answer `StorageUnavailable` without reading it.
+        Probe::ApplicationDescribeContractMalformed => {
+            prost_bytes(&app_v1::DescribeContractRequest {
+                contract: None,
+                request_id: vec![1],
+            })
+        }
+        Probe::StartApplicationExport
+        | Probe::StartApplicationReimport
+        | Probe::PromoteFollower
+        | Probe::DemotePrimaryToFollower
+        | Probe::StreamChangelog
+        | Probe::SessionOpen
+        | Probe::SubscribeCommits
+        | Probe::WatchNamedQuery
+        | Probe::ApplicationExecuteQuery => Vec::new(),
         Probe::RestCommand | Probe::McpToolsList => {
             return Err(format!("{probe:?} is not a gRPC probe").into());
         }
@@ -621,6 +819,21 @@ impl Administrator {
         })
     }
 
+    /// Keeps the credential across a daemon restart.
+    fn reconnect(&mut self, channel: Channel) {
+        self.client = RiffDbClient::from_channel(channel);
+    }
+
+    /// Whether authenticated health reports the commit coordinator
+    /// unavailable, which is how an exhausted allocator shows.
+    async fn coordinator_unavailable(&mut self) -> TestResult<bool> {
+        let health = self.authenticated_health().await?;
+        Ok(health.components.iter().any(|component| {
+            component.component == v1::HealthComponentKind::CommitCoordinator as i32
+                && component.status == v1::HealthComponentStatus::Unavailable as i32
+        }))
+    }
+
     fn call_metadata(&self) -> TestResult<CallMetadata> {
         Ok(
             CallMetadata::authenticated(BearerCredential::new(&self.bearer)?)
@@ -629,6 +842,10 @@ impl Administrator {
     }
 
     async fn last_commit_sequence(&mut self) -> TestResult<Option<u64>> {
+        Ok(self.authenticated_health().await?.last_commit_sequence)
+    }
+
+    async fn authenticated_health(&mut self) -> TestResult<v1::AuthenticatedHealth> {
         let metadata = self.call_metadata()?;
         let health = tokio::time::timeout(
             RPC_TIMEOUT,
@@ -644,7 +861,7 @@ impl Administrator {
         let Some(v1::health_response::Result::Authenticated(health)) = health.result else {
             return Err("authenticated health returned no authenticated result".into());
         };
-        Ok(health.last_commit_sequence)
+        Ok(health)
     }
 
     async fn deploy_budget_contract(&mut self) -> TestResult<()> {
@@ -721,6 +938,47 @@ fn bootstrap_request(
             vector_inspection: None,
         }),
     })
+}
+
+/// One call of any shape. Returns the refusal, or `None` when the route
+/// served the call (answered a message).
+async fn call(
+    channel: &Channel,
+    path: &'static str,
+    shape: Shape,
+    body: Vec<u8>,
+    metadata: MetadataMap,
+) -> Option<Status> {
+    if shape == Shape::Unary {
+        return unary(channel, path, body, metadata).await.err();
+    }
+    let attempt = async {
+        let mut client = Grpc::new(channel.clone());
+        client
+            .ready()
+            .await
+            .map_err(|_| Status::unknown("raw client not ready"))?;
+        let path = PathAndQuery::from_static(path);
+        let response = if shape == Shape::ServerStreaming {
+            let mut request = Request::new(body);
+            *request.metadata_mut() = metadata;
+            client.server_streaming(request, path, RawCodec).await?
+        } else {
+            let mut request = Request::new(tonic::codegen::tokio_stream::iter(vec![body]));
+            *request.metadata_mut() = metadata;
+            client.streaming(request, path, RawCodec).await?
+        };
+        let mut stream = response.into_inner();
+        match stream.message().await? {
+            Some(_) => Ok(()),
+            None => Err(Status::unknown("stream ended without a status")),
+        }
+    };
+    match tokio::time::timeout(RPC_TIMEOUT, attempt).await {
+        Ok(Ok(())) => None,
+        Ok(Err(status)) => Some(status),
+        Err(_) => Some(Status::deadline_exceeded("raw call timed out")),
+    }
 }
 
 async fn unary(
@@ -879,14 +1137,6 @@ impl Ports {
     }
 }
 
-fn child_specification(config: PathBuf) -> TestResult<ChildProcessSpec> {
-    Ok(ChildProcessSpec::new(std::env::current_exe()?)?
-        .clear_environment()
-        .arg("--config")?
-        .arg(config.into_os_string())?
-        .env(CHILD_MODE, "1")?)
-}
-
 struct TestRoot(PathBuf);
 
 impl TestRoot {
@@ -902,6 +1152,11 @@ impl TestRoot {
         fs::create_dir_all(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         Ok(Self(root))
+    }
+
+    /// The CA certificate the daemon auto-issues on first start.
+    fn trust_root(&self) -> PathBuf {
+        self.0.join("tls").join("ca.pem")
     }
 
     /// The sorted entry names of one database's backup root.
@@ -920,9 +1175,14 @@ impl TestRoot {
         Ok(path)
     }
 
-    /// Two named databases behind plaintext loopback gRPC, REST and hosted
-    /// MCP listeners, under the default (production) commit profile.
+    /// Two named databases under the default (production) commit profile.
+    /// gRPC listens on direct TLS with an auto-issued certificate, so
+    /// replication routes are exposed; REST and hosted MCP listen on
+    /// plaintext loopback.
     fn write_daemon_config(&self, ports: &Ports) -> TestResult<PathBuf> {
+        let tls = self.0.join("tls");
+        fs::create_dir(&tls)?;
+        fs::set_permissions(&tls, fs::Permissions::from_mode(0o700))?;
         let capability_keys = self.write_protected("capability.keys", CAPABILITY_KEYS)?;
         let idempotency_keys = self.write_protected("idempotency.keys", IDEMPOTENCY_KEYS)?;
         let mut databases = String::new();
@@ -943,16 +1203,29 @@ impl TestRoot {
             &config,
             format!(
                 "[server]\n\
-                 grpc_listen = \"{grpc}\"\n\
                  http_listen = \"{http}\"\n\
                  mcp_listen = \"{mcp}\"\n\
                  audience = \"{AUDIENCE}\"\n\
                  capability_keys = {capability_keys:?}\n\
                  idempotency_keys = {idempotency_keys:?}\n\
+                 \n\
+                 [server.application_listener]\n\
+                 mode = \"direct_tls\"\n\
+                 listen = \"{grpc}\"\n\
+                 public_endpoint = \"https://{grpc}\"\n\
+                 certificate_chain = {chain:?}\n\
+                 private_key = {key:?}\n\
+                 auto_issue = true\n\
+                 ca_certificate = {ca:?}\n\
+                 ca_private_key = {ca_key:?}\n\
                  {databases}",
                 grpc = ports.grpc,
                 http = ports.http,
                 mcp = ports.mcp,
+                chain = tls.join("server-chain.pem"),
+                key = tls.join("server-key.pem"),
+                ca = self.trust_root(),
+                ca_key = tls.join("ca-key.pem"),
             ),
         )?;
         Ok(config)
