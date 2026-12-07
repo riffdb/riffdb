@@ -45936,7 +45936,7 @@ work_packages:
   human_review_triggers: *id001
   closure:
     status: complete
-    completed_at: '2026-12-05'
+    completed_at: '2026-12-06'
     requirements_satisfied: [RAP-007, RAP-008, RAP-011]
     evidence: >-
       Through a real riffdbd under group durability (tests/grpc/p1_riffdbd_restart.rs):
@@ -45954,9 +45954,9 @@ work_packages:
       one changed recheck per direction (OBL-0424-5);
       a_hidden_read_row_answers_absent_whatever_its_size and
       a_hidden_delete_row_answers_absent_whatever_its_cascade_holds (OBL-0424-9 and 10,
-      Amendment 1), RED at c445b5471 where the hidden row answered ResourceLimit, GREEN with the
-      decision taken in the read view, and each with a visible-row control that still answers
-      ResourceLimit. Amendment 2 in the same file:
+      Amendment 1 and proposed Amendment 8 at c21bea4b6 under the 4 MiB write-graph bound), RED at
+      c445b5471 where the hidden row answered ResourceLimit, GREEN with the decision taken in the
+      read view, and each with a visible-row control that still answers ResourceLimit. Amendment 2 in the same file:
       a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size and
       hidden_cascade_children_never_change_a_visible_delete_answer (OBL-0424-11 and 12), RED at
       b3080bb53 (ResourceLimit for the create and the visible delete) and GREEN with the amendment.
@@ -45975,18 +45975,18 @@ work_packages:
       reserve (4,077 reads, 4,079 deltas), the same answer for 0, 1 and 12 hidden children at each,
       and ResourceLimit for all three one past it.
       Amendment 7 (OBL-0424-16 and 17), over an album fixture whose cascade has Photo children with
-      a vector production, Sticker children without one and always-visible 1 MB Poster children:
+      a vector production, Sticker children without one and always-visible 900 KB Poster children:
       hidden_cascade_children_never_tip_the_write_bound, RED at 3a8000eec with the cascade refusal
-      (TooManyChildren) for 12 hidden 300 KB children at the write margin where none deleted the
-      album, GREEN with the same answer for 1 and 12 hidden children of 1 byte and 300 KB at the
-      margin (AlbumDeleted) and one visible byte past it (ResourceLimit);
+      (TooManyChildren) for 12 hidden children at the write margin where none deleted the
+      album, GREEN with the same answer for 1 and 12 hidden children of 1 byte and 100 KB at the
+      4 MiB margin (AlbumDeleted) and one visible byte past it (ResourceLimit);
       hidden_cascade_vector_evidence_never_tips_a_bound, RED at 3a8000eec with the cascade refusal
       for 12 hidden children at the write margin, GREEN with the same answer for 1 and 12 hidden
       photos and stickers at the write margin and one byte past it, and beside generated
       DeleteAlbumBesideTags contracts at the evidence read-target margin (127 tags of 32
       productions and 19 labels of one, 4,083 visible targets plus the 13-target reserve) and one
       and 13 targets past it (ResourceLimit). In the same file
-      hidden_cascade_children_within_the_maximum_delete_whatever_their_size (16 hidden 1 MB
+      hidden_cascade_children_within_the_maximum_delete_whatever_their_size (16 hidden 220 KB
       children delete the folder, 17 answer TooManyPages) and
       only_visible_writes_past_the_write_bound_answer_resource_limit, both RED at 3a8000eec with
       TooManyPages. a_vector_child_cascade_beside_a_later_vector_binding_deletes, RED with
@@ -46193,7 +46193,8 @@ work_packages:
     - A held hidden cascade predecessor keeps its prior image in memory, outside the read-state
       and write charges, for its delete record (Amendment 7). Those bytes are bounded by each
       relationship's maximum plus one times the child's maximum encoded row size, which the
-      compiler's 16 MiB collection graph bound already counts; the read view no longer cuts off.
+      compiler's 4 MiB write-graph bound and 8 MiB collection graph bound count; the read view no
+      longer cuts off.
     - Cascade discovery entries and hidden cascade predecessors are outside the read-state charge
       (Amendment 5). They stay bounded by each relationship's declared maximum plus one and DEL-004's
       256 cascade instances; the count bounds charge them at that reserve (Amendment 6).
@@ -46861,3 +46862,63 @@ work_packages:
     interface_safety: No request field, option, profile setting or contract clause can raise the per-command cap, choose the answer, or skip frame admission.
     scale: One constant-time ledger comparison per reserved command; the bounds come from the frozen plan's counts, never from scanning staged bytes.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-06'
+    requirements_satisfied: [TXN-041, BLK-017, BLK-058, BLK-069, DEL-004]
+    evidence: >-
+      ADR-0039 Amendment 2 coordinator and boundary proofs
+      (crates/riffdb-commit/tests/command_observation_recheck.rs):
+      four_large_commands_in_one_group_each_commit commits four ~2.5 MB commands in one group epoch
+      on Standard and Compact with no OutcomeUnknown or fenced coordinator;
+      a_command_over_the_four_mib_cap_answers_resource_limit answers ResourceLimit with nothing
+      written; typical_commands_fill_an_epoch_to_the_command_ceiling queues 256 commands behind a
+      held writer via the test-fixtures AfterCommandSeal hook and commits all 256 in one group;
+      hidden_cascade_children_never_tip_the_write_bound and
+      hidden_cascade_vector_evidence_never_tips_a_bound hold at the 4 MiB margin;
+      a_thousand_embedded_entities_commit_in_one_command preserves BLK-070;
+      four_thousand_ninety_six_small_key_mutations_commit and
+      maximum_key_four_thousand_ninety_six_runtime_counterpart_answers_resource_limit prove the
+      BLK-069 runtime boundaries. ADR-0039 Amendment 3 proofs:
+      tests/mcp/mcp_tools.rs hosted_mcp_production_embedding_command_commits_and_replays_at_new_bounds
+      commits and replays through hosted MCP; tests/vector_model_revision_history.rs proves the
+      32-revision lineage ceiling and RDB-M109 migration refusal; crates/riffdb-storage-redb proves
+      one put per vector observation row per command (including interleaved withheld transitions),
+      staging integrity refusal on a 33rd model or 257th vector field, frame-bound dominance over
+      staged record classes, and const admission of 4 MiB plus epoch base on Standard and Compact;
+      crates/riffdb-storage-api proves the service-audit bound at maximum principal, target and
+      approval widths. Decision 6 compile-time agreement (crates/riffdb-contract-ir and
+      crates/riffdb-contract-compiler): MAX_COMMAND_WRITE_GRAPH_BYTES_V1 (4 MiB) and
+      MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1 (8 MiB) enforced at compilation and bundle decode,
+      RDB-C020 command_write_graph_bytes source-spanned snapshot and semantic assertion, and
+      high_cardinality_collections BLK-069 compile boundaries. Decision 7 writer identity
+      (crates/riffdb-storage-api, crates/riffdb-storage-redb, tests/replication_follower.rs):
+      release format markers advanced to epoch 2, layout 1, minimum reader 6, writer 6, refusing
+      earlier stores before engine open with RDB-FORMAT-0101. Crash recovery
+      (tests/storage_recovery/in_place_checkpoint_crash.rs):
+      near_limit_journal_frame_recovers_after_kill_and_restart and
+      small_commands_then_a_large_one_fill_seal_retire_and_back_up pass. Downstream read-only
+      riffdb application check verified across adapter repositories.
+    decisions_taken:
+    - MAX_COMMAND_WRITE_BYTES (4 MiB) bounds both semantic and encoded per-command write sets with
+      closed OwnWriteSetExceedsCap mapped to ResourceLimit; CommandWriteSetChargeV1 carries
+      by-construction journal-mutation count and frame-byte bounds admitted against a per-epoch
+      frame ledger at reserve_capacity (ExceedsEmptyFrame vs BatchFull fresh-epoch retry).
+    - ADR-0039 Amendment 3 caps vector model names at 128 UTF-8 bytes, distinct models per lineage
+      at 32 (RDB-M109 on migration, full-history check at server deploy, predecessor plus candidate
+      offline), and vector fields per entity at 256, folds vector observation transitions to at most
+      one put per row per command, and charges service-audit records at their actual encoded widths.
+    - validate_command_write_graph_bytes runs on every command (entity post-images counted twice at
+      min(declared_max, 1 MiB) or aggregate_bytes, events once, cascade declared deletes once,
+      outbox entries as references) with MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1 lowered to 8 MiB at
+      both compilation and bundle validation.
+    - Store writer identity advances to epoch 2, layout 1, minimum reader 6, writer 6 under
+      ADR-0399 decision 2, with regenerated durable format manifest and version topology.
+    hazards:
+    - Proposed ADR-0424 Amendment 8 (c21bea4b6) updates OBL-0424-10 for the 4 MiB write-graph
+      bound and requires human acceptance before merge.
+    - Downstream adapters riffdb-langgraph (PutCheckpointWithBlobs, PutCheckpointBlobs,
+      PutCheckpointWrites) and riffdb-mlflow (LogBatch) declare batch write graphs above 4 MiB and
+      must lower their batch maxima when adopting this contract compiler.
+    - Stores written by writer 5 or earlier are refused before engine open with RDB-FORMAT-0101 and
+      must be recreated from contract source and application data pre-1.0.
