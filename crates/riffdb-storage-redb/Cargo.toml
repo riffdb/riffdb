@@ -41,6 +41,10 @@ riffdb-riffql-syntax = { version = "0.2.5", path = "../riffdb-riffql-syntax", de
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", features = ["test-fixtures"] }
 
 [[test]]
+name = "redb4_engine_store"
+required-features = ["benchmark-support"]
+
+[[test]]
 name = "storage_recovery_matrix"
 path = "../../tests/storage_recovery/storage_recovery_matrix.rs"
 
