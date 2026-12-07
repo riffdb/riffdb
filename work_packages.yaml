@@ -46620,6 +46620,12 @@ work_packages:
   - crates/riffdb-cli/**
   - crates/riffdb-client-rust/**
   - crates/riffdb-client-python-native/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-operation-registry/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-errors/**
+  - crates/riffdb-types/**
   - crates/riffdb-proto/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
@@ -46679,6 +46685,9 @@ work_packages:
   - crates/riffdb-client-rust/**
   - crates/riffdb-client-python-native/**
   - crates/riffdb-driver-host/**
+  - crates/riffdb-operation-registry/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-types/**
   - crates/riffdb-proto/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
@@ -46687,6 +46696,8 @@ work_packages:
   - fixtures/**
   - tests/**
   - docs/**
+  - release/durable-format-manifest-v1.json
+  - release/distribution/manifest-v1.json
   - release/RELEASE_NOTES.md
   deliverables:
   - "Decision 1: rotates_capability_id on CreateCapability and every rotate path, online and offline, refused for unequal grants or a second successor, with the successor recorded in the same transaction."
@@ -46736,6 +46747,11 @@ work_packages:
   - crates/riffdb-outbox/**
   - crates/riffdb-application/**
   - crates/riffdb-operation-registry/**
+  - crates/riffdb-runtime/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-contract-ir/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-types/**
   - fixtures/**
   - tests/**
   - docs/**
