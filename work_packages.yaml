@@ -46820,8 +46820,18 @@ work_packages:
   - SPEC.md
   - work_packages.yaml
   - adr/0039-v2-index-migration-integration.md
+  - adr/0387-raft-control-plane-for-leadership-membership-and-fencing.md
+  - adr/0424-a-command-releases-no-row-its-binding-policy-hides.md
   - adr/form-sections-v1.yaml
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-cli/**
   - crates/riffdb-commit/**
+  - crates/riffdb-policy/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-runtime/**
+  - crates/riffdb-service/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
   - crates/riffdb-contract-ir/**
@@ -46833,7 +46843,7 @@ work_packages:
   - fixtures/**
   - tests/**
   - docs/**
-  - release/RELEASE_NOTES.md
+  - release/**
   deliverables:
   - "Decision 1: MAX_COMMAND_WRITE_BYTES and the closed per-command origin for the semantic and encoded comparisons, answered as ResourceLimit."
   - "Decision 2: the frame bound and journal-mutation count bound in CommandWriteSetChargeV1, with the epoch base, computed by construction."
