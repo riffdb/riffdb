@@ -1159,6 +1159,53 @@ test("generated TypeScript client normalizes batch idempotency keys, updates cau
       /invalid RiffDB application error/u,
     );
 
+    const registryTsvPath = new URL("../../../../fixtures/application-errors/registry-v1.tsv", import.meta.url).pathname;
+    const registryRows = (await readFile(registryTsvPath, "utf8")).trim().split("\n").slice(1);
+    const allOperations = [
+      "DescribeContract",
+      "CheckQuery",
+      "ExplainQuery",
+      "ExecuteQuery",
+      "DeployQueryModule",
+      "DeployReactiveModule",
+      "GetQueryModule",
+      "ExecuteCommand",
+      "BatchCommand",
+      "ExecuteProjectedQuery",
+      "InspectVectorState",
+    ];
+    for (const operation of allOperations) {
+      for (const row of registryRows) {
+        const [code, category, recoveryAction, fixesRaw, message] = row.split("\t");
+        const fixes = fixesRaw ? fixesRaw.split(",") : [];
+        const decoded = agentAlphaMod.decodeApplicationError({
+          type: "application",
+          code,
+          message,
+          category,
+          recoveryAction,
+          operation,
+          symbolPath: [],
+          fixes,
+        });
+        assert.equal(decoded.details.code, code);
+      }
+    }
+    assert.throws(
+      () =>
+        agentAlphaMod.decodeApplicationError({
+          type: "application",
+          code: "RDB-REP-0101",
+          message: "operation is unavailable in follower mode",
+          category: "control",
+          recoveryAction: "correct_request",
+          operation: "NotAnOperation",
+          symbolPath: [],
+          fixes: [],
+        }),
+      /invalid RiffDB application error/u,
+    );
+
     fixture = await DriverFixture.start(
       (request) => {
         if (request.type === "batch") {

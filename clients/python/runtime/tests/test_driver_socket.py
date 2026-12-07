@@ -271,6 +271,83 @@ class DriverSocketCommandUncertaintyTests(unittest.TestCase):
             transport.close()
             peer.finish()
 
+    # req: DRV-001, DRV-012, DRV-015, PYD-002
+    def test_replication_and_projected_source_errors_decode_as_typed_application_errors(
+        self,
+    ) -> None:
+        from riffdb_application import RiffDbApplicationError
+
+        cases = [
+            (
+                "RDB-REP-0101",
+                "control",
+                "operation is unavailable in follower mode",
+                "correct_request",
+            ),
+            (
+                "RDB-REP-0102",
+                "control",
+                "primary is durably fenced",
+                "contact_operator",
+            ),
+            (
+                "RDB-PROJECTION-0104",
+                "query",
+                "nearest query requires a compiler-owned projected source",
+                "refresh_contract",
+            ),
+        ]
+
+        def script(peer: _ScriptedDriver) -> None:
+            conn = peer.accept_verified()
+            for code, category, message, recovery_action in cases:
+                request_id = peer.read_invoke_id(conn)
+                _write_frame(
+                    conn,
+                    {
+                        "type": "error",
+                        "request_id": request_id,
+                        "code": code,
+                        "category": category,
+                        "operation": "GetOrder",
+                        "symbol_path": [],
+                        "contract_lineage": None,
+                        "contract_version": None,
+                        "trace_id": None,
+                        "incident_id": None,
+                        "message": message,
+                        "retryability": "not_retryable",
+                        "recovery_action": recovery_action,
+                        "outcome_uncertain": False,
+                    },
+                )
+            conn.close()
+
+        peer = _ScriptedDriver(script)
+        transport = SyncApplicationTransport.connect_driver_socket(peer.path, _METADATA)
+        try:
+            for code, category, _message, recovery_action in cases:
+                with self.subTest(code):
+                    with self.assertRaises(RiffDbApplicationError) as raised:
+                        transport._execute_named_query(
+                            contract_lineage="orders",
+                            contract_version=1,
+                            contract_bundle_hash="c" * 64,
+                            module_hash="2" * 64,
+                            query_name="GetOrder",
+                            plan_hash="3" * 64,
+                            parameters={},
+                            options=QueryOptions(),
+                        )
+                    self.assertEqual(raised.exception.details.code.value, code)
+                    self.assertEqual(raised.exception.details.category, category)
+                    self.assertEqual(
+                        raised.exception.details.recovery_action, recovery_action
+                    )
+        finally:
+            transport.close()
+            peer.finish()
+
 
 _TICKETDESK_CLIENT = Path(__file__).resolve().parents[2] / "ticketdesk" / "generated.py"
 _ROW_POLICY_CLIENT = (

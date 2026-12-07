@@ -4972,7 +4972,7 @@ fn emit_typescript_application_errors(output: &mut String) {
 } as const;
 
 export type ApplicationErrorCode = keyof typeof APPLICATION_ERROR_REGISTRY;
-export type ApplicationOperation = "DescribeContract" | "CheckQuery" | "ExplainQuery" | "ExecuteQuery" | "DeployQueryModule" | "GetQueryModule" | "ExecuteCommand" | "BatchCommand" | "InspectVectorState";
+export type ApplicationOperation = "DescribeContract" | "CheckQuery" | "ExplainQuery" | "ExecuteQuery" | "DeployQueryModule" | "DeployReactiveModule" | "GetQueryModule" | "ExecuteCommand" | "BatchCommand" | "ExecuteProjectedQuery" | "InspectVectorState";
 export type ApplicationErrorCategory = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][1];
 export type ApplicationRecoveryAction = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][2];
 export type ApplicationFixCode = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][3][number];
@@ -5005,7 +5005,8 @@ export class RiffDbApplicationError extends Error {
 
 const APPLICATION_OPERATIONS: ReadonlySet<string> = new Set([
   "DescribeContract", "CheckQuery", "ExplainQuery", "ExecuteQuery",
-  "DeployQueryModule", "GetQueryModule", "ExecuteCommand", "BatchCommand", "InspectVectorState",
+  "DeployQueryModule", "DeployReactiveModule", "GetQueryModule",
+  "ExecuteCommand", "BatchCommand", "ExecuteProjectedQuery", "InspectVectorState",
 ]);
 const AUTHORIZATION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "missing_permission", "scan_budget_exceeded", "tenant_scope_mismatch",

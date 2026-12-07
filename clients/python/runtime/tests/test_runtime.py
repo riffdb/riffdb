@@ -388,6 +388,58 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(translated.details.code, ApplicationErrorCode.STORAGE_UNAVAILABLE)
         self.assertEqual(translated.details.recovery_action, "retry")
 
+    # req: DRV-001, DRV-012, DRV-015, PYD-002
+    def test_every_registry_application_error_code_translates_as_typed_application_error(
+        self,
+    ) -> None:
+        from pathlib import Path
+
+        registry_tsv = (
+            Path(__file__).resolve().parents[4]
+            / "fixtures"
+            / "application-errors"
+            / "registry-v1.tsv"
+        )
+        lines = registry_tsv.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(lines[0], "code\tcategory\trecovery_action\tfixes\tmessage")
+        expected_codes: list[str] = []
+        for row in lines[1:]:
+            code, category, recovery_action, fixes_raw, message = row.split("\t")
+            expected_codes.append(code)
+            fixes = [fix for fix in fixes_raw.split(",") if fix]
+            encoded = json.dumps(
+                {
+                    "code": code,
+                    "message": message,
+                    "category": category,
+                    "recovery_action": recovery_action,
+                    "operation": "ExecuteCommand",
+                    "contract_lineage": None,
+                    "contract_version": None,
+                    "operation_symbol": None,
+                    "symbol_path": [],
+                    "source_span": None,
+                    "fixes": fixes,
+                    "trace_id": None,
+                    "incident_id": None,
+                }
+            )
+            translated = _translate_native(_native.NativeError("application", encoded))
+            self.assertIsInstance(
+                translated,
+                RiffDbApplicationError,
+                f"{code} translated to {type(translated).__name__}: {translated}",
+            )
+            assert isinstance(translated, RiffDbApplicationError)
+            self.assertEqual(translated.details.code.value, code)
+            self.assertEqual(translated.details.category, category)
+            self.assertEqual(translated.details.recovery_action, recovery_action)
+            self.assertEqual(translated.details.fixes, tuple(fixes))
+        self.assertEqual(
+            [member.value for member in ApplicationErrorCode],
+            expected_codes,
+        )
+
     def test_generated_batch_concurrency_accepts_384_and_rejects_385(self) -> None:
         _validate_batch([object()], CommandBatchOptions(384))
         with self.assertRaises(InvalidInput):
