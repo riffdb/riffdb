@@ -1629,26 +1629,14 @@ mod tests {
     }
 
     /// ADR-0039 Amendment 3 item 6: a command's audits are charged at their
-    /// encoding. The started charge equals its encoding at the widest
-    /// sequence and timestamp, and the charge dominates every stamping of
-    /// the started and terminal records.
+    /// encoding. At both minimal and maximum principal, target and approval
+    /// shapes, the started charge equals its encoding at the widest sequence
+    /// and timestamp, the terminal charge dominates every stamping of the
+    /// terminal record, and the total dominates the command capsule's audit
+    /// encoding.
     // req: TXN-041
     #[test]
     fn command_audit_charge_equals_the_started_encoding_and_dominates_the_terminal() {
-        let intent = |timestamp, phase, link| {
-            ServiceAuditAppendIntentV1::new(
-                bootstrap_start().request_id(),
-                timestamp,
-                ServiceOperationV1::ExecuteCommand,
-                phase,
-                audit_principal(),
-                ServiceIngressKindV1::Grpc,
-                ServiceAuditTargetsV1::empty(),
-                None,
-                link,
-            )
-            .expect("command audit intent")
-        };
         let encoded = |sequence: u64, intent| {
             crate::proto_codec::encode_service_audit_record_current(
                 &StoredServiceAuditRecordV1::from_owned_intent(
@@ -1660,6 +1648,56 @@ mod tests {
             .as_bytes()
             .len()
         };
+        let max_principal = AuditPrincipalV1::new(
+            ActorId::new("p".repeat(riffdb_types::MAX_ACTOR_ID_BYTES)).expect("max actor"),
+            ActorKind::Agent,
+            CapabilityId::from_bytes([
+                0x01, 0x8f, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xbf, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff,
+            ])
+            .expect("valid UUIDv7"),
+            NonZeroU64::MAX,
+        );
+        let max_approval =
+            Some(ApprovalId::new("a".repeat(riffdb_types::MAX_APPROVAL_ID_BYTES)).expect("max"));
+        let max_consumer_target = |ordinal: u8| riffdb_types::ServiceAuditTargetV1::EventConsumer {
+            lineage: riffdb_types::ContractLineage::new(
+                "l".repeat(riffdb_types::MAX_CONTRACT_LINEAGE_BYTES),
+            )
+            .expect("max lineage"),
+            module_hash: riffdb_types::ReactiveModuleHash::from_bytes([0xee; 32]),
+            operation_name: riffdb_types::ReactiveOperationName::new(
+                "o".repeat(riffdb_types::ReactiveOperationName::MAX_BYTES),
+            )
+            .expect("max operation"),
+            consumer_identity_hash: riffdb_types::EventConsumerIdentityHash::from_bytes(
+                [ordinal; 32],
+            ),
+        };
+        let max_v7_targets = ServiceAuditTargetsV1::new(
+            (0..riffdb_types::MAX_SERVICE_AUDIT_TARGETS as u8).map(max_consumer_target),
+        )
+        .expect("16 maximal V7 targets");
+        let max_v8_targets = ServiceAuditTargetsV1::new(
+            (0..(riffdb_types::MAX_SERVICE_AUDIT_TARGETS - 1) as u8)
+                .map(max_consumer_target)
+                .chain(std::iter::once(
+                    riffdb_types::ServiceAuditTargetV1::SagaCompensation(
+                        riffdb_types::SagaCompensationAuditTargetV1::new(
+                            riffdb_types::SagaId::from_bytes([
+                                0x01, 0x8f, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xbf, 0xff, 0xff,
+                                0xff, 0xff, 0xff, 0xff, 0xfe,
+                            ])
+                            .expect("valid UUIDv7"),
+                            u16::MAX,
+                            max_principal.capability_id(),
+                            NonZeroU64::MAX,
+                        ),
+                    ),
+                )),
+        )
+        .expect("15 maximal consumer targets plus compensation target");
+
         let widest = crate::MAXIMUM_WIDTH_AUDIT_TIMESTAMP_V1;
         let widest_link = ServiceAuditLinkV1::Command {
             commit_sequence: riffdb_types::CommitSequence::new(u64::MAX).expect("sequence"),
@@ -1668,47 +1706,111 @@ mod tests {
                 _ => unreachable!(),
             },
         };
-        let started = intent(
-            widest,
-            ServiceAuditPhaseV1::Started,
-            ServiceAuditLinkV1::None,
-        );
-        let terminal = intent(widest, ServiceAuditPhaseV1::Succeeded, widest_link);
-        let charge =
-            crate::CommandAuditChargeV1::started_and_terminal(started.clone(), terminal.clone())
-                .expect("charge");
-        let started_charge = encoded(u64::MAX, started);
-        let terminal_charge = encoded(u64::MAX, terminal);
-        assert_eq!(charge.bytes(), started_charge + terminal_charge);
-        for (sequence, timestamp) in [
-            (1, Timestamp::new(0, 0).expect("timestamp")),
+
+        for (principal, ingress, targets, approval) in [
             (
-                1 << 40,
-                Timestamp::new(1_800_000_000, 123_456_789).expect("timestamp"),
+                audit_principal(),
+                ServiceIngressKindV1::Grpc,
+                ServiceAuditTargetsV1::empty(),
+                None,
             ),
             (
-                u64::MAX - 1,
-                Timestamp::new(i64::MAX, 999_999_999).expect("timestamp"),
+                max_principal.clone(),
+                ServiceIngressKindV1::McpHttp,
+                max_v7_targets,
+                max_approval.clone(),
+            ),
+            (
+                max_principal,
+                ServiceIngressKindV1::RestHttp,
+                max_v8_targets,
+                max_approval,
             ),
         ] {
-            assert!(
-                encoded(
-                    sequence,
-                    intent(
-                        timestamp,
-                        ServiceAuditPhaseV1::Started,
-                        ServiceAuditLinkV1::None
-                    )
-                ) <= started_charge
+            let intent = |timestamp, phase, link| {
+                ServiceAuditAppendIntentV1::new(
+                    bootstrap_start().request_id(),
+                    timestamp,
+                    ServiceOperationV1::ExecuteCommand,
+                    phase,
+                    principal.clone(),
+                    ingress,
+                    targets.clone(),
+                    approval.clone(),
+                    link,
+                )
+                .expect("command audit intent")
+            };
+            let started = intent(
+                widest,
+                ServiceAuditPhaseV1::Started,
+                ServiceAuditLinkV1::None,
             );
+            let terminal = intent(widest, ServiceAuditPhaseV1::Succeeded, widest_link);
+            let charge = crate::CommandAuditChargeV1::started_and_terminal(
+                started.clone(),
+                terminal.clone(),
+            )
+            .expect("charge");
+            let started_charge = encoded(u64::MAX, started.clone());
+            let terminal_charge = encoded(u64::MAX, terminal.clone());
+            assert_eq!(charge.bytes(), started_charge + terminal_charge);
+
+            let widest_seq = AdministrationSequence::new(u64::MAX).expect("sequence");
+            let capsule_bytes = crate::proto_codec::command_capsule_audit_encoded_len(
+                &StoredServiceAuditRecordV1::from_owned_intent(widest_seq, started),
+                &StoredServiceAuditRecordV1::from_owned_intent(widest_seq, terminal),
+            )
+            .expect("capsule audit encodes");
             assert!(
-                encoded(
-                    sequence,
-                    intent(timestamp, ServiceAuditPhaseV1::Succeeded, command_link())
-                ) <= terminal_charge
+                capsule_bytes <= charge.bytes(),
+                "capsule audit bytes {capsule_bytes} exceeded charge {}",
+                charge.bytes()
             );
+
+            for (sequence, timestamp) in [
+                (1, Timestamp::new(0, 0).expect("timestamp")),
+                (
+                    1 << 40,
+                    Timestamp::new(1_800_000_000, 123_456_789).expect("timestamp"),
+                ),
+                (
+                    u64::MAX - 1,
+                    Timestamp::new(i64::MAX, 999_999_999).expect("timestamp"),
+                ),
+            ] {
+                assert!(
+                    encoded(
+                        sequence,
+                        intent(
+                            timestamp,
+                            ServiceAuditPhaseV1::Started,
+                            ServiceAuditLinkV1::None
+                        )
+                    ) <= started_charge
+                );
+                assert!(
+                    encoded(
+                        sequence,
+                        intent(timestamp, ServiceAuditPhaseV1::Succeeded, command_link())
+                    ) <= terminal_charge
+                );
+                for failure_phase in [
+                    ServiceAuditPhaseV1::Denied,
+                    ServiceAuditPhaseV1::Cancelled,
+                    ServiceAuditPhaseV1::Failed,
+                    ServiceAuditPhaseV1::OutcomeUncertain,
+                ] {
+                    assert!(
+                        encoded(
+                            sequence,
+                            intent(timestamp, failure_phase, ServiceAuditLinkV1::None)
+                        ) <= terminal_charge
+                    );
+                }
+            }
+            assert!(charge.bytes() < crate::CommandAuditChargeV1::unknown_maximum().bytes());
         }
-        assert!(charge.bytes() < crate::CommandAuditChargeV1::unknown_maximum().bytes());
     }
 
     #[test]

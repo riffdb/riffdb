@@ -1235,11 +1235,15 @@ impl Harness {
     /// serially (each command staged into the open epoch), both under group
     /// durability.
     fn with_database_on(database: RecheckDatabase, parallel: bool) -> Self {
+        Self::with_database_capacity(database, parallel, 16)
+    }
+
+    fn with_database_capacity(database: RecheckDatabase, parallel: bool, capacity: u16) -> Self {
         let (controller, pauses) = RedbTestController::checkpoint_schedule();
         let ports = database.open_with_controller(controller);
         if !parallel {
             let coordinator = RunningCommandCoordinator::start(
-                CoordinatorWorkloadCapacity::new(16).expect("capacity"),
+                CoordinatorWorkloadCapacity::new(capacity).expect("capacity"),
                 riffdb_commit::CoordinatorDurability::Group,
                 ports,
                 Arc::new(
@@ -1258,7 +1262,7 @@ impl Harness {
         }
         let reads = ports.shared_ports();
         let coordinator = RunningCommandCoordinator::start_with_parallel_evaluation_fixture(
-            CoordinatorWorkloadCapacity::new(16).expect("capacity"),
+            CoordinatorWorkloadCapacity::new(capacity).expect("capacity"),
             ports,
             reads,
             Arc::new(
@@ -3910,4 +3914,135 @@ fn a_thousand_embedded_entities_commit_in_one_command() {
         ))
         .expect("PutEmbeddedItems completes");
     assert_eq!(answer_of(&harness, "PutEmbeddedItems", &result), "ItemsPut");
+}
+
+/// ADR-0039 Amendment 3 item 7: with service audits charged at their own
+/// encoded size instead of 64 KiB each, 256 typical commands queued behind a
+/// held writer commit together in one durability epoch.
+// req: TXN-041
+#[test]
+fn typical_commands_fill_an_epoch_to_the_command_ceiling() {
+    let ceiling = riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS;
+    assert_eq!(ceiling, 256);
+    let database = RecheckDatabase::create("epoch-ceiling", 0x5d);
+    let harness = Harness::with_database_capacity(database, true, 512);
+    let submit = |preparation| {
+        harness
+            .runtime
+            .block_on(harness.executor.reserve_capacity())
+            .expect("capacity")
+            .submit(preparation)
+            .expect("submit")
+    };
+    let prepare_doc = |ordinal: usize| {
+        let mut doc_id = [0x5d; 16];
+        doc_id[0] = 0xc0;
+        doc_id[1..3].copy_from_slice(&(ordinal as u16).to_be_bytes());
+        harness.prepare_with_key(
+            "CreateDocument",
+            format!("epoch-fill-{ordinal}"),
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("doc_id", CanonicalValue::Uuid(doc_id)),
+                ("secret", CanonicalValue::string("typical").expect("secret")),
+            ],
+        )
+    };
+
+    // Prepare every command before holding the writer: `prepare` inspects
+    // idempotency through the coordinator actor.
+    let holder = prepare_doc(0);
+    let prepared: Vec<_> = (1..=ceiling).map(prepare_doc).collect();
+    let following_prepared = prepare_doc(ceiling + 1);
+
+    // Hold the writer inside `holder`'s singleton epoch while queuing 256
+    // conflict-free typical commands.
+    harness.pauses.arm(Point::BeforeCommandApply);
+    let held = submit(holder);
+    harness.pauses.wait(Point::BeforeCommandApply);
+
+    let queued: Vec<_> = prepared.into_iter().map(submit).collect();
+
+    // Advance `holder` to its seal, then let the 256-command group enter its
+    // durability epoch.
+    harness.pauses.arm(Point::AfterCommandSeal);
+    harness.pauses.release(Point::BeforeCommandApply);
+    harness.pauses.wait(Point::AfterCommandSeal);
+
+    harness.pauses.arm(Point::BeforeCommandApply);
+    harness.pauses.release(Point::AfterCommandSeal);
+    harness.pauses.wait(Point::BeforeCommandApply);
+
+    let held_result = harness
+        .runtime
+        .block_on(held.completion())
+        .expect("holder commits");
+    let CommandExecutionResult::Committed(held_committed) = &held_result else {
+        panic!("expected holder to commit: {held_result:?}");
+    };
+    assert_eq!(
+        held_committed.stored_outcome().commit_sequence(),
+        CommitSequence::first()
+    );
+
+    // Let the 256-command group stage and pause at its single epoch seal.
+    harness.pauses.arm(Point::AfterCommandSeal);
+    harness.pauses.release(Point::BeforeCommandApply);
+    harness.pauses.wait(Point::AfterCommandSeal);
+
+    let mut futures: Vec<_> = queued
+        .into_iter()
+        .map(|receipt| Box::pin(receipt.completion()))
+        .collect();
+    let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let completed_at_seal: usize = futures
+        .iter_mut()
+        .map(|f| usize::from(f.as_mut().poll(&mut noop_cx).is_ready()))
+        .sum();
+    assert_eq!(
+        completed_at_seal, 0,
+        "queued commands must still be awaiting durability at AfterCommandSeal"
+    );
+
+    // Arm `BeforeCommandApply` BEFORE releasing `AfterCommandSeal`: if any of
+    // the 256 commands spilled (`BatchFull`) into a second durability epoch,
+    // the writer would block in `BeforeCommandApply` and never complete all
+    // 256 futures.
+    harness.pauses.arm(Point::BeforeCommandApply);
+    harness.pauses.release(Point::AfterCommandSeal);
+
+    let mut sequences = Vec::with_capacity(ceiling);
+    for (idx, future) in futures.into_iter().enumerate() {
+        let result = harness
+            .runtime
+            .block_on(future)
+            .unwrap_or_else(|err| panic!("member {idx} failed: {err:?}"));
+        assert_eq!(answer_of(&harness, "CreateDocument", &result), "Created");
+        let CommandExecutionResult::Committed(committed) = result else {
+            panic!("member {idx} did not commit");
+        };
+        assert_eq!(
+            committed.disposition(),
+            CommittedOutcomeDisposition::FirstCommit
+        );
+        sequences.push(committed.stored_outcome().commit_sequence().get());
+    }
+    sequences.sort_unstable();
+    let expected: Vec<u64> = (2..=(ceiling as u64 + 1)).collect();
+    assert_eq!(sequences, expected);
+
+    // Prove `BeforeCommandApply` remained armed untouched across the entire
+    // 256-command group by submitting one following command and observing it
+    // enter that armed pause.
+    let following = submit(following_prepared);
+    harness.pauses.wait(Point::BeforeCommandApply);
+    harness.pauses.release(Point::BeforeCommandApply);
+    let following_result = harness
+        .runtime
+        .block_on(following.completion())
+        .expect("following command commits");
+    assert_eq!(
+        answer_of(&harness, "CreateDocument", &following_result),
+        "Created"
+    );
 }

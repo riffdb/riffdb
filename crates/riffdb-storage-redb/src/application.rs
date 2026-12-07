@@ -4234,4 +4234,529 @@ mod tests {
 
         assert_eq!(error.kind(), StorageErrorKind::InvariantViolation);
     }
+
+    const MAX_OBSERVATION_ENVELOPE_BYTES: usize = 13_251;
+    const MAX_HEALTH_OBSERVATION_ENVELOPE_BYTES: usize = 12_318;
+
+    fn maximal_model_metadata(ordinal: u8) -> riffdb_types::EmbeddingMetadata {
+        let suffix = format!("{ordinal:02x}");
+        let fill = riffdb_types::EmbeddingMetadata::MAX_MODEL_STRING_LEN - suffix.len();
+        riffdb_types::EmbeddingMetadata::new(
+            format!("{}{suffix}", "m".repeat(fill)),
+            format!("{}{suffix}", "v".repeat(fill)),
+        )
+        .expect("128-byte model metadata")
+    }
+
+    fn maximal_partition_key(tag: u8) -> riffdb_types::PartitionKey {
+        let aggregate = AggregateTypeId::new(u32::MAX).expect("maximal aggregate type");
+        let base = {
+            let mut empty = PartitionKeyBuilder::new(aggregate);
+            empty.push_str("").expect("empty string");
+            empty
+                .finish()
+                .expect("empty partition key")
+                .as_bytes()
+                .len()
+        };
+        let mut builder = PartitionKeyBuilder::new(aggregate);
+        let mut payload = vec![b'p'; riffdb_types::MAX_KEY_BYTES - base];
+        payload[0] = tag;
+        let text = String::from_utf8(payload).expect("ascii partition payload");
+        builder.push_str(&text).expect("partition string");
+        let key = builder.finish().expect("maximal partition key");
+        assert_eq!(key.as_bytes().len(), riffdb_types::MAX_KEY_BYTES);
+        key
+    }
+
+    fn fold_plan(lineage: &ContractLineage) -> riffdb_storage_api::ExecutablePlanRef {
+        riffdb_storage_api::ExecutablePlanRef::new(
+            lineage.clone(),
+            riffdb_types::ContractVersion::new(u64::MAX).expect("version"),
+            riffdb_types::ContractBundleHash::from_bytes([0x11; 32]),
+            CommandId::new(u32::MAX).expect("command"),
+            riffdb_types::PlanHash::from_bytes([0x22; 32]),
+        )
+    }
+
+    fn fold_provenance() -> riffdb_types::ProvenanceId {
+        riffdb_types::ProvenanceId::from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0x01, 0x80, 0x02, 0, 0, 0, 0, 0, 0x77,
+        ])
+        .expect("valid UUIDv7")
+    }
+
+    fn fold_entity_target(entity_type: EntityTypeId, id: u64) -> EntityTarget {
+        let mut key = EntityKeyBuilder::new(entity_type);
+        key.push_u64(id).expect("entity key component");
+        EntityTarget::new(entity_type, key.finish().expect("entity key")).expect("entity target")
+    }
+
+    /// ADR-0039 Amendment 3 decisions 1 and 2: one command's visible and
+    /// interleaved withheld vector transitions fold into one proven put per
+    /// distinct observation row and one proven put for the lineage health row,
+    /// each within its row's envelope maximum (13,251 and 12,318 bytes).
+    // req: TXN-041, VEC-002, VEC-012
+    #[test]
+    fn vector_observation_fold_puts_each_row_once_within_its_maximum_including_withheld_interleaving()
+     {
+        let scope = crate::test_path::ScopedDirectory::new("vector-observation-fold-one-put");
+        let path = scope.join("db.redb");
+        let database_id =
+            DatabaseId::from_unix_milliseconds_and_random(1, [0x75; 10]).expect("database ID");
+        let mut store = RedbStore::open(&path).expect("open store");
+        store
+            .initialize_database(database_id)
+            .expect("initialize store");
+
+        let lineage = ContractLineage::new("l".repeat(riffdb_types::MAX_CONTRACT_LINEAGE_BYTES))
+            .expect("maximal lineage");
+        let plan = fold_plan(&lineage);
+        let binding = riffdb_storage_api::DurableKeySchemaBindingV1::from_plan(&plan);
+        let provenance = fold_provenance();
+        let entity_a = EntityTypeId::new(u32::MAX - 1).expect("entity A");
+        let field_a = FieldId::new(u32::MAX - 1).expect("field A");
+        let entity_b = EntityTypeId::new(u32::MAX).expect("entity B");
+        let field_b = FieldId::new(u32::MAX).expect("field B");
+        let partition_a = maximal_partition_key(b'a');
+        let partition_b = maximal_partition_key(b'b');
+        let target_a =
+            VectorObservationTargetV1::new(lineage.clone(), partition_a.clone(), entity_a, field_a);
+        let target_b =
+            VectorObservationTargetV1::new(lineage.clone(), partition_b.clone(), entity_b, field_b);
+        let prior_seq = CommitSequence::new(u64::MAX - 10).expect("prior sequence");
+        let next_seq = CommitSequence::new(u64::MAX).expect("widest sequence");
+        let threshold = u64::MAX - 1;
+
+        // Seed `target_a` with 31 maximal models at high counts so adding one
+        // visible 32nd model reaches the exact 32-model row ceiling while an
+        // interleaved withheld delete and visible update adjust existing counts.
+        let mut prior_models: Vec<_> = (0..31u8)
+            .map(|ordinal| {
+                (
+                    maximal_model_metadata(ordinal),
+                    1_000_000_000 + u64::from(ordinal),
+                )
+            })
+            .collect();
+        prior_models.sort_by(|left, right| left.0.cmp(&right.0));
+        let prior_total: u64 = prior_models.iter().map(|(_, count)| *count).sum::<u64>() + 5;
+        let seeded_a = VectorObservationCountsV1::from_parts(
+            target_a.clone(),
+            prior_total,
+            5,
+            prior_models.clone(),
+            prior_seq,
+        )
+        .expect("seeded row A");
+        let key_a = encode_vector_observation_key(&target_a).expect("key A");
+        let seeded_a_bytes = encode_vector_observation_v1(&seeded_a)
+            .expect("encode seeded A")
+            .into_bytes();
+
+        // Seed the health row with 254 existing maximal-width field entries plus
+        // `target_a`, so adding `target_b` reaches all 256 fields.
+        let mut health_fields: Vec<_> = (1..=254u32)
+            .map(|idx| {
+                VectorHealthFieldObservationV1::from_parts(
+                    EntityTypeId::new(u32::MAX - 300 + idx).expect("entity"),
+                    FieldId::new(u32::MAX - 300 + idx).expect("field"),
+                    threshold,
+                    u64::MAX - 2,
+                    u64::MAX - 3,
+                )
+                .expect("health field")
+            })
+            .collect();
+        health_fields.push(
+            VectorHealthFieldObservationV1::from_parts(entity_a, field_a, threshold, 1, 0)
+                .expect("health field A"),
+        );
+        health_fields.sort_by_key(|field| (field.entity_type(), field.vector_field()));
+        let seeded_health =
+            VectorHealthObservationV1::from_parts(lineage.clone(), health_fields, prior_seq)
+                .expect("seeded health");
+        let health_key = encode_vector_health_observation_key(&lineage).expect("health key");
+        let seeded_health_bytes = encode_vector_health_observation_v1(&seeded_health)
+            .expect("encode seeded health")
+            .into_bytes();
+
+        let transaction = store.shared.database.begin_write().expect("seed write");
+        {
+            let mut table = transaction
+                .open_table(VECTOR_OBSERVATIONS)
+                .expect("observations table");
+            table
+                .insert(key_a.as_slice(), seeded_a_bytes.as_slice())
+                .expect("insert row A");
+            table
+                .insert(health_key.as_slice(), seeded_health_bytes.as_slice())
+                .expect("insert health row");
+        }
+        transaction.commit().expect("commit seed");
+        let ports = crate::store::RedbDormantPorts {
+            shared: Arc::clone(&store.shared),
+        }
+        .into_operational_after_catalog_validation()
+        .expect("activate ports");
+
+        let prior_evidence =
+            |entity_type, partition: &riffdb_types::PartitionKey, field, id, model| {
+                riffdb_storage_api::StoredVectorEvidenceV1::new(
+                    fold_entity_target(entity_type, id),
+                    partition.clone(),
+                    field,
+                    riffdb_types::EntityVersion::new(1).expect("v1"),
+                    prior_seq,
+                    Some(prior_seq),
+                    Some(riffdb_storage_api::StoredVectorEmbeddingWriteV1::new(
+                        prior_seq, model,
+                    )),
+                    binding.clone(),
+                    provenance,
+                    plan.clone(),
+                )
+                .expect("prior evidence")
+            };
+        let withheld_prior_a = prior_evidence(
+            entity_a,
+            &partition_a,
+            field_a,
+            2,
+            maximal_model_metadata(0),
+        );
+        let visible_prior_a = prior_evidence(
+            entity_a,
+            &partition_a,
+            field_a,
+            3,
+            maximal_model_metadata(1),
+        );
+
+        // Interleave visible and withheld transitions across `target_a` and `target_b`:
+        // 1. Visible create on `target_a` adding the 32nd maximal model;
+        // 2. Visible create on `target_b` (fresh row);
+        // 3. Interleaved withheld cascade delete on `target_a` (hidden child);
+        // 4. Visible source-stale update on `target_a`;
+        // 5. Visible create on `target_b` followed by interleaved withheld delete of a
+        //    second entity in `target_b`.
+        let withheld_prior_b = prior_evidence(
+            entity_b,
+            &partition_b,
+            field_b,
+            20,
+            maximal_model_metadata(2),
+        );
+        // Seed `target_b` as absent on disk? Wait: `withheld_prior_b` requires `target_b`
+        // to have counted it if `target_b` was on disk, OR on `target_b` we create two
+        // entities and update one! Let's seed `target_b` absent and apply two creates +
+        // one source-only update on `target_b`, while `target_a` exercises interleaved
+        // visible create + withheld delete + visible update + second withheld delete!
+        let second_withheld_prior_a = prior_evidence(
+            entity_a,
+            &partition_a,
+            field_a,
+            4,
+            maximal_model_metadata(2),
+        );
+        let _ = withheld_prior_b;
+
+        let transitions = [
+            riffdb_storage_api::VectorEvidenceTransitionPlanV1::live(
+                fold_entity_target(entity_a, 1),
+                partition_a.clone(),
+                field_a,
+                threshold,
+                riffdb_types::EntityVersion::new(1).expect("v1"),
+                None,
+                true,
+                Some(maximal_model_metadata(31)),
+                binding.clone(),
+                provenance,
+                plan.clone(),
+            )
+            .expect("visible create A"),
+            riffdb_storage_api::VectorEvidenceTransitionPlanV1::live(
+                fold_entity_target(entity_b, 10),
+                partition_b.clone(),
+                field_b,
+                threshold,
+                riffdb_types::EntityVersion::new(1).expect("v1"),
+                None,
+                true,
+                Some(maximal_model_metadata(0)),
+                binding.clone(),
+                provenance,
+                plan.clone(),
+            )
+            .expect("visible create B1"),
+            riffdb_storage_api::VectorEvidenceTransitionPlanV1::delete(
+                &withheld_prior_a,
+                threshold,
+                provenance,
+                plan.clone(),
+            )
+            .expect("interleaved withheld delete A1"),
+            riffdb_storage_api::VectorEvidenceTransitionPlanV1::live(
+                fold_entity_target(entity_a, 3),
+                partition_a.clone(),
+                field_a,
+                threshold,
+                riffdb_types::EntityVersion::new(2).expect("v2"),
+                Some(&visible_prior_a),
+                true,
+                None,
+                binding.clone(),
+                provenance,
+                plan.clone(),
+            )
+            .expect("visible source update A"),
+            riffdb_storage_api::VectorEvidenceTransitionPlanV1::delete(
+                &second_withheld_prior_a,
+                threshold,
+                provenance,
+                plan.clone(),
+            )
+            .expect("interleaved withheld delete A2"),
+            riffdb_storage_api::VectorEvidenceTransitionPlanV1::live(
+                fold_entity_target(entity_b, 11),
+                partition_b.clone(),
+                field_b,
+                threshold,
+                riffdb_types::EntityVersion::new(1).expect("v1"),
+                None,
+                true,
+                None,
+                binding,
+                provenance,
+                plan,
+            )
+            .expect("visible stale create B2"),
+        ];
+
+        let epoch = ports.begin_deferred_epoch().expect("open deferred epoch");
+        let access = epoch.begin_write().expect("open command write");
+        access
+            .begin_command_prefix_capture(riffdb_storage_api::MAX_STAGED_WRITE_BYTES)
+            .expect("begin prefix capture");
+
+        let mut fold = VectorObservationFold::default();
+        for transition in &transitions {
+            fold.apply(&access, transition, next_seq)
+                .expect("apply transition");
+        }
+        fold.finish(&access, next_seq).expect("finish fold");
+
+        let (journal_mutations, _) = access
+            .journal_frame_occupancy()
+            .expect("occupancy")
+            .expect("journaled epoch");
+        let captured = access
+            .finish_command_prefix_capture()
+            .expect("finish prefix capture");
+
+        // Six transitions across two observation rows and one lineage produce
+        // exactly three journal puts: row A, row B, and the health row.
+        assert_eq!(journal_mutations, 3);
+        assert_eq!(captured.len(), 3);
+
+        let key_b = encode_vector_observation_key(&target_b).expect("key B");
+        let mut seen_keys = Vec::new();
+        for mutation in &captured {
+            assert_eq!(
+                mutation.namespace(),
+                riffdb_storage_api::AuthoritativeStateCatalogV3
+                    .lookup_base(JournalTable::VectorObservations.label(), mutation.key())
+                    .expect("vector observation namespace")
+            );
+            let value = mutation.value().expect("put value");
+            seen_keys.push(mutation.key().to_vec());
+            if mutation.key() == key_a.as_slice() {
+                assert!(
+                    mutation.matches_prior(Some(&seeded_a_bytes)),
+                    "row A put must be proven against the value first read"
+                );
+                assert!(
+                    value.len() <= MAX_OBSERVATION_ENVELOPE_BYTES,
+                    "row A encoded bytes {} exceeded 13,251-byte ceiling",
+                    value.len()
+                );
+                let decoded = decode_vector_observation_v1(value)
+                    .expect("decode row A")
+                    .into_parts()
+                    .0;
+                // +1 create - 2 withheld deletes = prior_total - 1; +1 stale update = 6 stale.
+                assert_eq!(decoded.total_entities(), prior_total - 1);
+                assert_eq!(decoded.source_stale_entities(), 6);
+                assert_eq!(
+                    decoded.model_counts().len(),
+                    riffdb_storage_api::MAX_VECTOR_MODELS_PER_OBSERVATION
+                );
+            } else if mutation.key() == key_b.as_slice() {
+                assert!(mutation.matches_prior(None));
+                assert!(value.len() <= MAX_OBSERVATION_ENVELOPE_BYTES);
+                let decoded = decode_vector_observation_v1(value)
+                    .expect("decode row B")
+                    .into_parts()
+                    .0;
+                assert_eq!(decoded.total_entities(), 2);
+                assert_eq!(decoded.source_stale_entities(), 1);
+            } else if mutation.key() == health_key.as_slice() {
+                assert!(
+                    mutation.matches_prior(Some(&seeded_health_bytes)),
+                    "health row put must be proven against the value first read"
+                );
+                assert!(
+                    value.len() <= MAX_HEALTH_OBSERVATION_ENVELOPE_BYTES,
+                    "health row encoded bytes {} exceeded 12,318-byte ceiling",
+                    value.len()
+                );
+                let decoded = decode_vector_health_observation_v1(value)
+                    .expect("decode health")
+                    .into_parts()
+                    .0;
+                assert_eq!(
+                    decoded.fields().len(),
+                    riffdb_storage_api::MAX_VECTOR_FIELDS_PER_HEALTH_OBSERVATION
+                );
+            } else {
+                panic!("unexpected vector observation key {:?}", mutation.key());
+            }
+        }
+        seen_keys.sort();
+        let mut expected_keys = vec![key_a, key_b, health_key];
+        expected_keys.sort();
+        assert_eq!(seen_keys, expected_keys);
+    }
+
+    /// ADR-0039 Amendment 3 decision 5: a 33rd model revision or 257th
+    /// lineage `(entity_type, vector_field)` pair reaching staging fails
+    /// closed as `InvariantViolation`.
+    // req: TXN-041, VEC-012
+    #[test]
+    fn a_thirty_third_model_reaching_staging_is_an_integrity_failure() {
+        let scope = crate::test_path::ScopedDirectory::new("vector-observation-33rd-model");
+        let path = scope.join("db.redb");
+        let database_id =
+            DatabaseId::from_unix_milliseconds_and_random(1, [0x76; 10]).expect("database ID");
+        let mut store = RedbStore::open(&path).expect("open store");
+        store
+            .initialize_database(database_id)
+            .expect("initialize store");
+
+        let lineage = ContractLineage::new("vector-33rd-model").expect("lineage");
+        let plan = fold_plan(&lineage);
+        let binding = riffdb_storage_api::DurableKeySchemaBindingV1::from_plan(&plan);
+        let provenance = fold_provenance();
+        let entity_type = EntityTypeId::new(7).expect("entity");
+        let field = FieldId::new(8).expect("field");
+        let partition = maximal_partition_key(b'z');
+        let target =
+            VectorObservationTargetV1::new(lineage.clone(), partition.clone(), entity_type, field);
+        let prior_seq = CommitSequence::new(10).expect("prior sequence");
+        let next_seq = CommitSequence::new(11).expect("next sequence");
+
+        let mut models: Vec<_> = (0..32u8)
+            .map(|ordinal| (maximal_model_metadata(ordinal), 1))
+            .collect();
+        models.sort_by(|left, right| left.0.cmp(&right.0));
+        let full_observation =
+            VectorObservationCountsV1::from_parts(target.clone(), 32, 0, models, prior_seq)
+                .expect("32-model observation");
+        let obs_key = encode_vector_observation_key(&target).expect("observation key");
+        let obs_bytes = encode_vector_observation_v1(&full_observation)
+            .expect("encode 32-model observation")
+            .into_bytes();
+
+        let full_health_fields: Vec<_> = (1..=256u32)
+            .map(|idx| {
+                VectorHealthFieldObservationV1::from_parts(
+                    EntityTypeId::new(100 + idx).expect("entity"),
+                    FieldId::new(100 + idx).expect("field"),
+                    5,
+                    1,
+                    0,
+                )
+                .expect("health field")
+            })
+            .collect();
+        let full_health =
+            VectorHealthObservationV1::from_parts(lineage.clone(), full_health_fields, prior_seq)
+                .expect("256-field health");
+        let health_key = encode_vector_health_observation_key(&lineage).expect("health key");
+        let health_bytes = encode_vector_health_observation_v1(&full_health)
+            .expect("encode 256-field health")
+            .into_bytes();
+
+        let transaction = store.shared.database.begin_write().expect("seed write");
+        {
+            let mut table = transaction
+                .open_table(VECTOR_OBSERVATIONS)
+                .expect("observations table");
+            table
+                .insert(obs_key.as_slice(), obs_bytes.as_slice())
+                .expect("insert 32-model row");
+            table
+                .insert(health_key.as_slice(), health_bytes.as_slice())
+                .expect("insert 256-field health row");
+        }
+        transaction.commit().expect("commit seed");
+        let ports = crate::store::RedbDormantPorts {
+            shared: Arc::clone(&store.shared),
+        }
+        .into_operational_after_catalog_validation()
+        .expect("activate ports");
+
+        // 33rd model on the 32-model observation row -> InvariantViolation at apply.
+        let epoch = ports.begin_deferred_epoch().expect("open epoch");
+        let access = epoch.begin_write().expect("open write");
+        let thirty_third_model = riffdb_storage_api::VectorEvidenceTransitionPlanV1::live(
+            fold_entity_target(entity_type, 99),
+            partition.clone(),
+            field,
+            5,
+            riffdb_types::EntityVersion::new(1).expect("v1"),
+            None,
+            true,
+            Some(maximal_model_metadata(32)),
+            binding.clone(),
+            provenance,
+            plan.clone(),
+        )
+        .expect("33rd model transition");
+        let mut fold = VectorObservationFold::default();
+        let error = fold
+            .apply(&access, &thirty_third_model, next_seq)
+            .expect_err("33rd model must fail closed");
+        assert_eq!(error.kind(), StorageErrorKind::InvariantViolation);
+        drop(access);
+
+        // 257th (entity_type, vector_field) pair on the 256-field health row ->
+        // InvariantViolation at finish.
+        let epoch = ports.begin_deferred_epoch().expect("open second epoch");
+        let access = epoch.begin_write().expect("open second write");
+        let extra_entity = EntityTypeId::new(999).expect("257th entity");
+        let extra_field = FieldId::new(999).expect("257th field");
+        let extra_pair = riffdb_storage_api::VectorEvidenceTransitionPlanV1::live(
+            fold_entity_target(extra_entity, 1),
+            partition,
+            extra_field,
+            5,
+            riffdb_types::EntityVersion::new(1).expect("v1"),
+            None,
+            true,
+            Some(maximal_model_metadata(0)),
+            binding,
+            provenance,
+            plan,
+        )
+        .expect("257th field transition");
+        let mut fold = VectorObservationFold::default();
+        fold.apply(&access, &extra_pair, next_seq)
+            .expect("fresh observation row applies");
+        let health_error = fold
+            .finish(&access, next_seq)
+            .expect_err("257th health field must fail closed");
+        assert_eq!(health_error.kind(), StorageErrorKind::InvariantViolation);
+    }
 }

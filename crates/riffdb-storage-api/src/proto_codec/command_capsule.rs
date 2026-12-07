@@ -201,6 +201,26 @@ fn command_audit_bytes_for_seal(
     Ok(audit_bytes)
 }
 
+#[cfg(test)]
+pub(crate) fn command_capsule_audit_encoded_len(
+    started: &StoredServiceAuditRecordV1,
+    terminal: &StoredServiceAuditRecordV1,
+) -> Result<usize, DurableCodecError> {
+    let mut encoded = Vec::new();
+    let audit = command_audit_bytes_for_seal(started, terminal)?;
+    append_length_delimited_field(&mut encoded, 20, &audit)?;
+    for target in started.targets().as_slice() {
+        if let riffdb_types::ServiceAuditTargetV1::SagaCompensation(compensation) = target {
+            append_message_field(
+                &mut encoded,
+                2,
+                &super::audit_v5::saga_compensation_to_proto(compensation),
+            )?;
+        }
+    }
+    Ok(encoded.len())
+}
+
 /// Streams one canonical V1 capsule without constructing the complete
 /// generated-Protobuf object graph. The caller owns a structurally checked
 /// capsule; the independent full-Prost encoder remains the validation oracle.
