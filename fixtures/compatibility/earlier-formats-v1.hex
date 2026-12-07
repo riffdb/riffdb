@@ -22,3 +22,5 @@ catalog-v2-archive archive/CURRENT 52444241524d303100010000000004d27101810101010
 main-writer-4 .riffdb-format-v2 524442464d54303200020000000200010000000400000004955416d58392a6511abc29253017307dd11216a61bade4ceb28af7ee51007b8f
 # Appended by ADR-0420 decision 10: main-writer-5 .riffdb-format-v2, epoch 2, layout 1, min reader 5, writer 5 (the identity before the COMMAND_LOCATORS table).
 main-writer-5 .riffdb-format-v2 524442464d54303200020000000200010000000500000005e0360ccc99df97176b0d45b585774685dffb2c2c953ac2a9e3c9744e743a0218
+# Appended by ADR-0039 Amendment 2 decision 7: main-writer-6 .riffdb-format-v2, epoch 2, layout 1, min reader 6, writer 6 (the identity before per-command 4 MiB write-set and frame admission).
+main-writer-6 .riffdb-format-v2 524442464d54303200020000000200010000000600000006d02e39c38d95d75d189fc46bd3c5b8cd8941a86a0ce080570714a1a719b5f4ba

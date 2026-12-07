@@ -15,11 +15,13 @@ Every release binds each database file to a SemVer-decoupled marker pair: the
 `.riffdb-format-v2` marker recording `(storage_epoch, physical_layout_version,
 min_reader_version, active_writer_version)`, and the `.riffdb-format-v1` fence
 marker written first beside it. 0.3.0 writes epoch 2, layout 1, minimum reader
-6, writer 6. Writer 6 (`ADR-0420`) stores command locators as durable rows
+7, writer 7. Writer 7 (`ADR-0039` Amendments 2 and 3) enforces the 4 MiB
+per-command write cap, pre-sequence journal-frame admission, and bounded vector
+observation rows, writer 6 (`ADR-0420`) stores command locators as durable rows
 written with their command, and writer 5 (`ADR-0418`) journals outbox and
-event-consumer transitions in a new journal frame version, so a store written
-by a writer-4 or writer-5 build, including a development build of this release
-line, is refused like
+event-consumer transitions in journal frame version 7, so a store written by a
+writer-6 or earlier build, including a development build of this release line,
+is refused like
 any earlier store: create a new database. A daemon opens a store only when both markers equal its own
 exactly and the store's catalog is V3 with a `FreshV3` origin; no marker is
 advanced at open.

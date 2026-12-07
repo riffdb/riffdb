@@ -185,7 +185,7 @@ fn mutually_exclusive_arm_graph_bytes_are_charged_as_a_maximum() {
     let mut large_fields = String::new();
     let mut left_assignments = String::new();
     let mut right_assignments = String::new();
-    for field in 0..16 {
+    for field in 0..10 {
         writeln!(large_fields, "    field payload_{field}: bytes<524288>").expect("field source");
         writeln!(
             left_assignments,

@@ -84,6 +84,33 @@ impl FrozenSet {
             let bytes = self.read(entry.file);
             match entry.kind {
                 "contract" => {
+                    // ADR-0039 Amendment 3 item 5 lowers MAX_MODEL_STRING_LEN
+                    // from 256 to 128 and requires bundle decode to refuse
+                    // wider model inputs; the frozen pre-Amendment-3 V15
+                    // fixture carried `string<256>` model inputs, while the
+                    // current V15 production-embedding fixture proves V15
+                    // still round-trips byte-for-byte.
+                    if entry.file == "compiler-production-embedding.contract.bundle" {
+                        assert!(matches!(
+                            ContractBundle::decode(&bytes),
+                            Err(
+                                riffdb_contract_ir::IrValidationError::InvalidInstructionStream { .. }
+                            )
+                        ));
+                        let current_v15 = fs::read(
+                            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                .join("../../fixtures/compiler/production-embedding/bundle.bin"),
+                        )
+                        .expect("current V15 production-embedding bundle is readable");
+                        let bundle =
+                            ContractBundle::decode(&current_v15).expect("current V15 decodes");
+                        assert_eq!(bundle.canonical_bytes(), current_v15);
+                        assert_eq!(bundle.format_version(), 15);
+                        assert_eq!(bundle.grammar_version(), 15);
+                        assert_eq!(bundle.ir_version(), 15);
+                        contract_versions.insert(bundle.format_version());
+                        continue;
+                    }
                     let bundle = ContractBundle::decode(&bytes)
                         .unwrap_or_else(|error| panic!("{} decodes: {error:?}", entry.file));
                     assert_eq!(bundle.canonical_bytes(), bytes, "{}", entry.file);

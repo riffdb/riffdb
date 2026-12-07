@@ -455,25 +455,25 @@
         {
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
-          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(6);"
+          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(7);"
         }
       ],
       "readable_identities": [
-        "epoch-2/writer-6"
+        "epoch-2/writer-7"
       ],
       "writable_identities": [
-        "epoch-2/writer-6"
+        "epoch-2/writer-7"
       ],
       "current_identities": [
-        "epoch-2/writer-6"
+        "epoch-2/writer-7"
       ],
       "writer_policy": "single_current",
-      "compatibility_rule": "A store opens only when its v1 fence marker and v2 marker equal this release's exact pair (epoch 2, layout 1, writer 6, minimum reader 6) and its catalog is V3 with a FreshV3 origin; every inventory carrying another release's or build's markers, or no marker, is refused before any engine open as unsupported_format with the action create_new_database; this release's own markers without the full pair, as an interrupted restore leaves them, are refused as an ambiguous inventory whose action is a rerun or operator review (AFC-003); nothing is changed (ADR-0399).",
+      "compatibility_rule": "A store opens only when its v1 fence marker and v2 marker equal this release's exact pair (epoch 2, layout 1, writer 7, minimum reader 7) and its catalog is V3 with a FreshV3 origin; every inventory carrying another release's or build's markers, or no marker, is refused before any engine open as unsupported_format with the action create_new_database; this release's own markers without the full pair, as an interrupted restore leaves them, are refused as an ambiguous inventory whose action is a rerun or operator review (AFC-003); nothing is changed (ADR-0399).",
       "breaking_when": "Any change to the epoch, layout, writer or minimum reader of the marker pair. Before 1.0.0 such a release refuses every earlier store and provides no upgrade (ADR-0399 decision 13).",
-      "supported_release_posture": "Only epoch-2 writer 6 is readable. Stores, backups and archives written by 0.2.5 or any earlier build, including epoch-2 writers 4 and 5, are refused typed and unchanged; no conversion, online advance or offline upgrade exists.",
+      "supported_release_posture": "Only epoch-2 writer 7 is readable. Stores, backups and archives written by 0.2.5 or any earlier build, including epoch-2 writers 4, 5 and 6, are refused typed and unchanged; no conversion, online advance or offline upgrade exists.",
       "lifecycle": {
         "active": [
-          "epoch-2/writer-6"
+          "epoch-2/writer-7"
         ],
         "read_only": [],
         "retirement_candidate": [],
@@ -488,7 +488,8 @@
           "epoch-2/writer-1",
           "epoch-2/writer-2",
           "epoch-2/writer-4",
-          "epoch-2/writer-5"
+          "epoch-2/writer-5",
+          "epoch-2/writer-6"
         ]
       },
       "retirement_evidence": {
@@ -583,12 +584,21 @@
           "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
         },
         "epoch-2/writer-5": {
-          "no_supported_writer": "ADR-0420 decision 10: this release writes only epoch-2 writer 6 and no supported release emits earlier writers; writer 5 was never released.",
+          "no_supported_writer": "ADR-0420 decision 10: writer 6 superseded writer 5 and no supported release emits earlier writers; writer 5 was never released.",
           "prior_release_notice": "ADR-0399 decision 13 and release/RELEASE_NOTES.md announce that no earlier database is upgraded before 1.0.0.",
           "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and tests/replication_follower/refused_start.rs refuse each earlier inventory before open without changing a byte.",
           "frozen_and_refusal_fixtures": "fixtures/compatibility/earlier-formats-v1.hex and fixtures/compatibility/release-format-markers-v1.hex.",
           "release_notes": "Documented in release/RELEASE_NOTES.md and docs/upgrade-removal.md.",
           "identifiers_reserved": "Epoch 2 writers 0..=5 and epoch 1 writers 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        },
+        "epoch-2/writer-6": {
+          "no_supported_writer": "ADR-0039 Amendment 2 decision 7: this release writes only epoch-2 writer 7 and no supported release emits earlier writers; writer 6 was never released.",
+          "prior_release_notice": "ADR-0399 decision 13 and release/RELEASE_NOTES.md announce that no earlier database is upgraded before 1.0.0.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and tests/replication_follower/refused_start.rs refuse each earlier inventory before open without changing a byte.",
+          "frozen_and_refusal_fixtures": "fixtures/compatibility/earlier-formats-v1.hex and fixtures/compatibility/release-format-markers-v1.hex.",
+          "release_notes": "Documented in release/RELEASE_NOTES.md and docs/upgrade-removal.md.",
+          "identifiers_reserved": "Epoch 2 writers 0..=6 and epoch 1 writers 0..=5 remain permanently reserved and never reused.",
           "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
         }
       },
@@ -603,11 +613,11 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "ADR-0420 decision 10 replaces writer 5 with writer 6 and minimum reader 6 for the COMMAND_LOCATORS table and the prune frame's locator deletes; no earlier identity remains readable and no upgrade edge exists."
+        "decision": "ADR-0039 Amendment 2 decision 7 replaces writer 6 with writer 7 and minimum reader 7 for the 4 MiB per-command write cap, pre-sequence frame admission, and bounded vector observation rows; no earlier identity remains readable and no upgrade edge exists."
       },
       "manifest_scalar_assertions": {
         "alpha_epoch": 2,
-        "writer": 6,
+        "writer": 7,
         "minimum_supported_source_release": "0.2.5",
         "maximum_supported_source_release": "0.2.5"
       }

@@ -1171,7 +1171,10 @@ contract AggregateGraphBoundary version 1 {{
             )
         };
 
-        let accepted = 3_354_835;
+        // Each `Mutation` post-image is counted twice in the 4 MiB command
+        // write graph (`2 * (6 + 6*4) * 100 = 6,000` fixed bytes plus
+        // `2 * 4 = 8` copies of `aggregate_bytes`): `(4,194,304 - 6,000) / 8 = 523,538`.
+        let accepted = 523_538;
         let rejected = accepted + 1;
         let bundle =
             compile_contract_source(&source(accepted)).expect("exact graph boundary compiles");
@@ -1182,6 +1185,16 @@ contract AggregateGraphBoundary version 1 {{
                 .maximum_copy_coefficient(),
             Some(5)
         );
+        let error = compile_contract_source(&source(rejected)).expect_err("plus one is refused");
+        let diagnostic = &error.semantic().expect("semantic diagnostic").as_slice()[0];
+        assert_eq!(diagnostic.code(), CompilerDiagnosticCode::BoundExceeded);
+        let bound = diagnostic.bound().expect("write-graph bound observation");
+        assert_eq!(
+            bound.resource(),
+            crate::CompilerBoundResource::CommandWriteGraphBytes
+        );
+        assert_eq!(bound.actual(), 4_194_312);
+        assert_eq!(bound.maximum(), 4_194_304);
         assert_semantic_diagnostic_at(
             &source(rejected),
             CompilerDiagnosticCode::BoundExceeded,
@@ -1224,7 +1237,7 @@ contract UnexpandedBudget version 1 {
             "888",
         );
 
-        for invalid in ["0", "16777217"] {
+        for invalid in ["0", "8388609"] {
             let source = format!(
                 r#"
 contract InvalidBudget version 1 {{
@@ -1268,6 +1281,183 @@ contract NestedAggregateBudget version 1 {
 "#;
 
         assert_semantic_diagnostic_at(source, CompilerDiagnosticCode::InvalidType, "777");
+    }
+
+    /// ADR-0039 Amendment 2 decision 6: every command's declared write graph
+    /// is bounded at 4 MiB, counting entity post-images twice, events once
+    /// plus outbox references, each record at `min(declared_max, 1 MiB)`, and
+    /// cascade declared deletes.
+    // req: TXN-041, BLK-017, BLK-058, DEL-004
+    #[test]
+    fn command_write_graph_refusal_has_source_spanned_snapshot_and_semantic_assertion() {
+        assert_eq!(
+            riffdb_contract_ir::MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1,
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            riffdb_contract_ir::MAX_COMMAND_WRITE_GRAPH_BYTES_V1,
+            4 * 1024 * 1024
+        );
+
+        // Record clamping at 1 MiB: an entity declaring two 1 MiB fields is
+        // capped at 1 MiB per record (`2 * 1 MiB = 2 MiB` per post-image), so
+        // creating two fits 4 MiB (`4,194,304`) and creating three is refused
+        // with an exact source-spanned diagnostic.
+        let wide_ordinary = |creates: usize| {
+            let mut bindings = String::new();
+            let mut effects = String::new();
+            for i in 0..creates {
+                bindings.push_str(&format!(
+                    "    create Wide(org_id, id{i}) as w{i} else Exists{i} {{}}\n"
+                ));
+                effects.push_str(&format!("    set w{i}.a = text\n    set w{i}.b = blob\n"));
+            }
+            let inputs: String = (0..creates)
+                .map(|i| format!("    input id{i}: uuid\n"))
+                .collect();
+            format!(
+                "contract WideOrdinary version 1 {{\n  \
+                   entity Wide {{\n    \
+                     key (org_id: uuid, item_id: uuid)\n    \
+                     field a: string<1048576>\n    \
+                     field b: bytes<1048576>\n  \
+                   }}\n  \
+                   aggregate Wides {{\n    \
+                     root Wide\n    \
+                     partition_by org_id\n    \
+                     conflict_key (org_id)\n  \
+                   }}\n  \
+                   command PutWide {{\n    \
+                     input request_key: string<128>\n    \
+                     input org_id: uuid\n\
+                     {inputs}    \
+                     input text: string<1048576>\n    \
+                     input blob: bytes<1048576>\n    \
+                     idempotency_key request_key\n\
+                     {bindings}\
+                     {effects}    \
+                     return Stored {{}}\n  \
+                   }}\n\
+                 }}\n"
+            )
+        };
+        compile_contract_source(&wide_ordinary(2)).expect("two 1 MiB-capped post-images fit 4 MiB");
+        let three_source = wide_ordinary(3);
+        let error =
+            compile_contract_source(&three_source).expect_err("three post-images exceed 4 MiB");
+        let diagnostic = &error.semantic().expect("semantic diagnostic").as_slice()[0];
+        assert_eq!(diagnostic.code(), CompilerDiagnosticCode::BoundExceeded);
+        let span = diagnostic.primary_span();
+        assert_eq!(
+            &three_source[span.start() as usize..span.end() as usize],
+            "PutWide"
+        );
+        let bound = diagnostic.bound().expect("write-graph bound");
+        assert_eq!(
+            bound.resource(),
+            crate::CompilerBoundResource::CommandWriteGraphBytes
+        );
+        assert_eq!(bound.actual(), 6 * 1024 * 1024);
+        assert_eq!(bound.maximum(), 4 * 1024 * 1024);
+        assert_eq!(
+            format!(
+                "{} span={}..{} resource={} actual={} maximum={}",
+                diagnostic.code().as_str(),
+                span.start(),
+                span.end(),
+                bound.resource().as_str(),
+                bound.actual(),
+                bound.maximum()
+            ),
+            "RDB-C020 span=247..254 resource=command_write_graph_bytes actual=6291456 maximum=4194304"
+        );
+
+        // Events count once plus 44-byte outbox references: four ~1 MB events
+        // fit 4 MiB, five are refused at the command span.
+        let event_source = |emits: usize| {
+            let body: String = (0..emits)
+                .map(|_| "    emit Chunk { org_id: org_id, pad: pad }\n")
+                .collect();
+            format!(
+                "contract EventWriteGraph version 1 {{\n  \
+                   entity Row {{ key (org_id: uuid, row_id: uuid) }}\n  \
+                   aggregate Rows {{ root Row partition_by org_id conflict_key (org_id, row_id) }}\n  \
+                   event Chunk {{ partition_by (org_id) org_id: uuid pad: string<1000000> }}\n  \
+                   command EmitChunks {{\n    \
+                     input request_key: string<128>\n    \
+                     input org_id: uuid\n    \
+                     input row_id: uuid\n    \
+                     input pad: string<1000000>\n    \
+                     idempotency_key request_key\n    \
+                     create Row(org_id, row_id) as row else Exists {{}}\n\
+                     {body}    \
+                     return Done {{}}\n  \
+                   }}\n\
+                 }}\n"
+            )
+        };
+        compile_contract_source(&event_source(4)).expect("four 1 MB events fit 4 MiB");
+        let five_events = event_source(5);
+        let event_err =
+            compile_contract_source(&five_events).expect_err("five 1 MB events refused");
+        let event_diag = &event_err.semantic().expect("semantic").as_slice()[0];
+        assert_eq!(
+            &five_events[event_diag.primary_span().start() as usize
+                ..event_diag.primary_span().end() as usize],
+            "EmitChunks"
+        );
+        assert_eq!(
+            event_diag.bound().expect("bound").resource(),
+            crate::CompilerBoundResource::CommandWriteGraphBytes
+        );
+
+        // Cascade declared deletes count against the 4 MiB write graph.
+        let cascade_source = r#"
+contract CascadeWriteGraph version 1 {
+  entity Folder {
+    key (org_id: uuid, folder_id: uuid)
+    delete_policy cascade {
+      relationship Page.page_folder using Page.by_folder maximum 5
+    }
+  }
+  entity Page {
+    key (org_id: uuid, folder_id: uuid, page_id: uuid)
+    field body: string<900000>
+    index by_folder (org_id, folder_id)
+    reference page_folder (org_id, folder_id) -> Folder(org_id, folder_id)
+    delete_policy no_inbound
+  }
+  aggregate Folders {
+    root Folder
+    child Page
+    partition_by org_id
+    conflict_key (org_id, folder_id)
+  }
+  bulk command DeleteFolder {
+    input request_key: string<128>
+    input org_id: uuid
+    input folder_ids: list<uuid, 1..1>
+    idempotency_key request_key
+    for folder_id in folder_ids {
+      delete Folder(org_id, folder_id) as folder else Missing {}
+        cascade TooManyPages {}
+    }
+    return Deleted {}
+  }
+}
+"#;
+        let cascade_err =
+            compile_contract_source(cascade_source).expect_err("5 x 900 KB cascade exceeds 4 MiB");
+        let cascade_diag = &cascade_err.semantic().expect("semantic").as_slice()[0];
+        assert_eq!(
+            &cascade_source[cascade_diag.primary_span().start() as usize
+                ..cascade_diag.primary_span().end() as usize],
+            "DeleteFolder"
+        );
+        assert_eq!(
+            cascade_diag.bound().expect("bound").resource(),
+            crate::CompilerBoundResource::CommandWriteGraphBytes
+        );
     }
 
     #[test]

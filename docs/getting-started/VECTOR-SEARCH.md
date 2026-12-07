@@ -62,7 +62,12 @@ command SetDocumentEmbedding {
 
 The `embed` effect commits the vector and its model/version/write-sequence
 evidence atomically with the command outcome, provenance, and idempotency
-record. Generated clients provide a field-specific constructor using the
+record. Model identity and model version strings are bounded at 128 bytes each
+(`string<128>`), each contract declares at most 256 `(entity, vector_field)`
+pairs, and each vector field may declare at most 32 distinct model revisions
+over an application's activated lineage (enforced against the predecessor in
+offline `.riffm` checks as `RDB-M109` and across the full activated history at
+deploy). Generated clients provide a field-specific constructor using the
 contract-sealed model identity and version. Generic `set` cannot mutate a
 vector field.
 

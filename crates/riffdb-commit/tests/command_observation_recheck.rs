@@ -97,15 +97,6 @@ contract ObservationRecheck version 1 {
     key (org_id: uuid, doc_id: uuid)
     field published: bool
     field secret: string<64>
-    delete_policy cascade {
-      relationship Note.note_document using Note.by_document maximum 255
-    }
-  }
-  entity Note {
-    key (org_id: uuid, doc_id: uuid, note_id: uuid)
-    field body: string<65700>
-    index by_document (org_id, doc_id)
-    reference note_document (org_id, doc_id) -> Document(org_id, doc_id)
     delete_policy no_inbound
   }
   entity DocumentGrant {
@@ -120,7 +111,6 @@ contract ObservationRecheck version 1 {
   aggregate Documents {
     root Document
     child DocumentGrant
-    child Note
     partition_by org_id
     conflict_key (org_id, doc_id)
   }
@@ -141,7 +131,7 @@ contract ObservationRecheck version 1 {
   }
   entity Big {
     key (org_id: uuid, big_id: uuid)
-    field body: string<1000000>
+    field body: string<1040000>
   }
   aggregate Bigs {
     root Big
@@ -168,7 +158,7 @@ contract ObservationRecheck version 1 {
     input request_key: string<128>
     input org_id: uuid
     input big_id: uuid
-    input body: string<1000000>
+    input body: string<1040000>
     idempotency_key request_key
     create Big(org_id, big_id) as big else BigExists {}
     set big.body = body
@@ -263,32 +253,9 @@ contract ObservationRecheck version 1 {
     set marker.seen = true
     return Marked { secret: doc.secret }
   }
-  command CreateNote {
-    input request_key: string<128>
-    input org_id: uuid
-    input doc_id: uuid
-    input note_id: uuid
-    input body: string<65700>
-    idempotency_key request_key
-    read Document(org_id, doc_id) as doc else Missing {}
-    create Note(org_id, doc_id, note_id) as note else NoteExists {}
-    set note.body = body
-    return NoteCreated {}
-  }
-  bulk command DeleteDocument {
-    input request_key: string<128>
-    input org_id: uuid
-    input doc_ids: list<uuid, 1..1>
-    idempotency_key request_key
-    for doc_id in doc_ids {
-      delete Document(org_id, doc_id) as doc else Missing {}
-        cascade TooManyNotes {}
-    }
-    return Deleted {}
-  }
   entity Folder {
     key (org_id: uuid, folder_id: uuid)
-    field body: string<700000>
+    field body: string<200000>
     delete_policy cascade {
       relationship Page.page_folder using Page.by_folder maximum 16
     }
@@ -296,7 +263,7 @@ contract ObservationRecheck version 1 {
   entity Page {
     key (org_id: uuid, folder_id: uuid, page_id: uuid)
     field open: bool
-    field body: string<1000000>
+    field body: string<200000>
     index by_folder (org_id, folder_id)
     reference page_folder (org_id, folder_id) -> Folder(org_id, folder_id)
     delete_policy no_inbound
@@ -317,7 +284,7 @@ contract ObservationRecheck version 1 {
     input request_key: string<128>
     input org_id: uuid
     input folder_id: uuid
-    input body: string<700000>
+    input body: string<200000>
     idempotency_key request_key
     create Folder(org_id, folder_id) as folder else FolderExists {}
     set folder.body = body
@@ -329,7 +296,7 @@ contract ObservationRecheck version 1 {
     input folder_id: uuid
     input page_id: uuid
     input open: bool
-    input body: string<1000000>
+    input body: string<200000>
     idempotency_key request_key
     read Folder(org_id, folder_id) as folder else FolderMissing {}
     create Page(org_id, folder_id, page_id) as page else PageExists {}
@@ -527,16 +494,16 @@ contract ObservationRecheck version 1 {
   }
   entity Album {
     key (org_id: uuid, album_id: uuid)
-    field body: string<1000000>
+    field body: string<800000>
     delete_policy cascade {
       relationship Photo.photo_album using Photo.by_album maximum 12
       relationship Sticker.sticker_album using Sticker.by_album maximum 12
-      relationship Poster.poster_album using Poster.by_album maximum 6
+      relationship Poster.poster_album using Poster.by_album maximum 2
     }
   }
   entity Poster {
     key (org_id: uuid, album_id: uuid, poster_id: uuid)
-    field body: string<1000000>
+    field body: string<800000>
     index by_album (org_id, album_id)
     reference poster_album (org_id, album_id) -> Album(org_id, album_id)
     delete_policy no_inbound
@@ -544,7 +511,7 @@ contract ObservationRecheck version 1 {
   entity Sticker {
     key (org_id: uuid, album_id: uuid, sticker_id: uuid)
     field open: bool
-    field body: string<300000>
+    field body: string<80000>
     index by_album (org_id, album_id)
     reference sticker_album (org_id, album_id) -> Album(org_id, album_id)
     delete_policy no_inbound
@@ -553,7 +520,7 @@ contract ObservationRecheck version 1 {
     key (org_id: uuid, album_id: uuid, photo_id: uuid)
     field open: bool
     field title: string<64>
-    field body: string<10000>
+    field body: string<5000>
     index by_album (org_id, album_id)
     reference photo_album (org_id, album_id) -> Album(org_id, album_id)
     vector_field embedding(4, cosine, (title), staleness_slo 60,
@@ -736,7 +703,7 @@ contract ObservationRecheck version 1 {
     input request_key: string<128>
     input org_id: uuid
     input album_id: uuid
-    input body: string<1000000>
+    input body: string<800000>
     idempotency_key request_key
     create Album(org_id, album_id) as album else AlbumExists {}
     set album.body = body
@@ -748,7 +715,7 @@ contract ObservationRecheck version 1 {
     input album_id: uuid
     input photo_id: uuid
     input open: bool
-    input body: string<10000>
+    input body: string<5000>
     input embedding: vector<4>
     input model: string<128>
     input model_version: string<128>
@@ -768,7 +735,7 @@ contract ObservationRecheck version 1 {
     input album_id: uuid
     input sticker_id: uuid
     input open: bool
-    input body: string<300000>
+    input body: string<80000>
     idempotency_key request_key
     read Album(org_id, album_id) as album else AlbumMissing {}
     create Sticker(org_id, album_id, sticker_id) as sticker else StickerExists {}
@@ -781,7 +748,7 @@ contract ObservationRecheck version 1 {
     input org_id: uuid
     input album_id: uuid
     input poster_id: uuid
-    input body: string<1000000>
+    input body: string<800000>
     idempotency_key request_key
     read Album(org_id, album_id) as album else AlbumMissing {}
     create Poster(org_id, album_id, poster_id) as poster else PosterExists {}
@@ -894,7 +861,7 @@ contract ObservationRecheck version 1 {
 }
 "#;
 
-const COMMANDS: [&str; 25] = [
+const COMMANDS: [&str; 23] = [
     "CreateVault",
     "CreateBig",
     "ReadAll",
@@ -902,8 +869,6 @@ const COMMANDS: [&str; 25] = [
     "GrantDocument",
     "RevokeDocument",
     "MarkDocumentSeen",
-    "CreateNote",
-    "DeleteDocument",
     "CreateFolder",
     "CreatePage",
     "ShrinkPage",
@@ -965,18 +930,27 @@ impl RecheckDatabase {
         source: Option<&str>,
         extent_profile: riffdb_storage_redb::JournalExtentProfile,
     ) -> Self {
-        let generated = source;
-        let scratch = ScratchDir::new(&format!("observation-recheck-{label}")).expect("scratch");
-        let path = scratch.join("recheck.redb");
-        let source = match generated {
+        let source = match source {
             Some(command) => {
                 let end = SOURCE.rfind('}').expect("contract end");
                 format!("{}{command}\n{}", &SOURCE[..end], &SOURCE[end..])
             }
             None => SOURCE.to_owned(),
         };
+        Self::create_from_source_in(label, capability_seed, names, &source, extent_profile)
+    }
+
+    fn create_from_source_in(
+        label: &str,
+        capability_seed: u8,
+        names: &[&'static str],
+        source: &str,
+        extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    ) -> Self {
+        let scratch = ScratchDir::new(&format!("observation-recheck-{label}")).expect("scratch");
+        let path = scratch.join("recheck.redb");
         let checked_bundle = ValidatedContractBundle::from_compiler_bundle(
-            compile_contract_source(&source).expect("compile ObservationRecheck"),
+            compile_contract_source(source).expect("compile ObservationRecheck"),
         )
         .expect("validate bundle");
 
@@ -2050,15 +2024,61 @@ fn outcome_or_failure(harness: &Harness, command: &str, result: &CommandExecutio
     }
 }
 
+fn hidden_delete_cascade_source() -> String {
+    let with_cascade = SOURCE
+        .replacen(
+            "  entity Document {\n    key (org_id: uuid, doc_id: uuid)\n    field published: bool\n    field secret: string<64>\n    delete_policy no_inbound\n  }",
+            "  entity Document {\n    key (org_id: uuid, doc_id: uuid)\n    field published: bool\n    field secret: string<64>\n    delete_policy cascade {\n      relationship Note.note_document using Note.by_document maximum 16\n    }\n  }\n  entity Note {\n    key (org_id: uuid, doc_id: uuid, note_id: uuid)\n    field body: string<200000>\n    index by_document (org_id, doc_id)\n    reference note_document (org_id, doc_id) -> Document(org_id, doc_id)\n    delete_policy no_inbound\n  }",
+            1,
+        )
+        .replacen(
+            "  aggregate Documents {\n    root Document\n    child DocumentGrant\n    partition_by org_id\n    conflict_key (org_id, doc_id)\n  }",
+            "  aggregate Documents {\n    root Document\n    child DocumentGrant\n    child Note\n    partition_by org_id\n    conflict_key (org_id, doc_id)\n  }",
+            1,
+        );
+    let end = with_cascade.rfind('}').expect("contract end");
+    let mut delete_doc = String::from(
+        "  bulk command DeleteDocument {\n    input request_key: string<128>\n    \
+         input org_id: uuid\n    input doc_ids: list<uuid, 1..1>\n",
+    );
+    for big in 0..16 {
+        delete_doc.push_str(&format!("    input big{big}: uuid\n"));
+    }
+    delete_doc.push_str("    idempotency_key request_key\n");
+    for big in 0..16 {
+        delete_doc.push_str(&format!(
+            "    read Big(org_id, big{big}) as b{big} else BigMissing {{}}\n"
+        ));
+    }
+    delete_doc.push_str(
+        "    for doc_id in doc_ids {\n      delete Document(org_id, doc_id) as doc \
+         else Missing {}\n        cascade TooManyNotes {}\n    }\n    return Deleted {}\n  }\n",
+    );
+    format!(
+        "{}\n  command CreateNote {{\n    input request_key: string<128>\n    input org_id: uuid\n    input doc_id: uuid\n    input note_id: uuid\n    input body: string<200000>\n    idempotency_key request_key\n    read Document(org_id, doc_id) as doc else Missing {{}}\n    create Note(org_id, doc_id, note_id) as note else NoteExists {{}}\n    set note.body = body\n    return NoteCreated {{}}\n  }}\n{delete_doc}{}",
+        &with_cascade[..end],
+        &with_cascade[end..]
+    )
+}
+
 // req: RAP-007, RAP-011
 #[test]
 fn a_hidden_delete_row_answers_absent_whatever_its_cascade_holds() {
     const DOCUMENT: u8 = 0x31;
     const NEVER_CREATED: u8 = 0x3f;
-    // Enough children that their bytes alone exceed the 16 MiB command
-    // read-state bound: the delete of a visible parent stops at the bound.
-    const NOTES: u8 = 255;
-    let harness = Harness::new("hidden-cascade", 0x52);
+    // Five 200 KB children stay well within the 4 MiB write-graph cap, while
+    // together with the command's sixteen 1 MB visible reads they exceed the
+    // 16 MiB command read-state bound (ADR-0424 Amendment 8).
+    const NOTES: u8 = 5;
+    let harness = Harness::with_database(RecheckDatabase::create_from_source_in(
+        "hidden-cascade",
+        0x52,
+        &["CreateNote", "DeleteDocument"],
+        &hidden_delete_cascade_source(),
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+    ));
+    let megabyte = "b".repeat(MEGABYTE);
+    harness.create_bigs(16, &megabyte);
     harness.create_document(DOCUMENT);
     let granted = harness
         .execute(harness.grant("GrantDocument", DOCUMENT))
@@ -2067,7 +2087,7 @@ fn a_hidden_delete_row_answers_absent_whatever_its_cascade_holds() {
         harness.database.outcome_name("GrantDocument", &granted),
         "Granted"
     );
-    let body = "n".repeat(65_700);
+    let body = "n".repeat(PAGE_MAX_BODY);
     for note in 0..NOTES {
         let created = harness
             .execute(harness.prepare(
@@ -2086,16 +2106,21 @@ fn a_hidden_delete_row_answers_absent_whatever_its_cascade_holds() {
         );
     }
     let delete = |doc: u8| {
-        let result = harness.execute(harness.prepare(
-            "DeleteDocument",
-            vec![
-                ("org_id", CanonicalValue::Uuid(ORG)),
-                (
-                    "doc_ids",
-                    CanonicalValue::list(vec![CanonicalValue::Uuid([doc; 16])]).expect("doc ids"),
-                ),
-            ],
-        ));
+        let mut fields = vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            (
+                "doc_ids",
+                CanonicalValue::list(vec![CanonicalValue::Uuid([doc; 16])]).expect("doc ids"),
+            ),
+        ];
+        let names = [
+            "big0", "big1", "big2", "big3", "big4", "big5", "big6", "big7", "big8", "big9",
+            "big10", "big11", "big12", "big13", "big14", "big15",
+        ];
+        for (big, name) in names.into_iter().enumerate() {
+            fields.push((name, CanonicalValue::Uuid([0x50 | big as u8; 16])));
+        }
+        let result = harness.execute(harness.prepare("DeleteDocument", fields));
         match result {
             Ok(result) => outcome_or_failure(&harness, "DeleteDocument", &result),
             Err(error) => format!("{error:?}"),
@@ -2202,6 +2227,8 @@ fn a_hidden_read_row_answers_absent_whatever_its_size() {
 }
 
 const MEGABYTE: usize = 1_000_000;
+const PAGE_MAX_BODY: usize = 200_000;
+const ALBUM_MAX_BODY: usize = 800_000;
 
 impl Harness {
     fn expect_outcome(
@@ -2317,6 +2344,33 @@ impl Harness {
             Err(error) => format!("{error:?}"),
         }
     }
+
+    fn delete_folders_sixteen_bigs(&self, folders: &[u8]) -> String {
+        let mut fields = vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            (
+                "folder_ids",
+                CanonicalValue::list(
+                    folders
+                        .iter()
+                        .map(|folder| CanonicalValue::Uuid([*folder; 16]))
+                        .collect(),
+                )
+                .expect("folder ids"),
+            ),
+        ];
+        let names = [
+            "big0", "big1", "big2", "big3", "big4", "big5", "big6", "big7", "big8", "big9",
+            "big10", "big11", "big12", "big13", "big14", "big15",
+        ];
+        for (big, name) in names.into_iter().enumerate() {
+            fields.push((name, CanonicalValue::Uuid([0x50 | big as u8; 16])));
+        }
+        match self.execute(self.prepare("DeleteFolderBesideSixteenBigs", fields)) {
+            Ok(result) => outcome_or_failure(self, "DeleteFolderBesideSixteenBigs", &result),
+            Err(error) => format!("{error:?}"),
+        }
+    }
 }
 
 // req: RAP-007
@@ -2372,18 +2426,19 @@ fn a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size(
 fn hidden_cascade_children_never_change_a_visible_delete_answer() {
     let harness = Harness::new("hidden-children", 0x55);
     let megabyte = "p".repeat(MEGABYTE);
-    harness.create_bigs(12, &megabyte);
+    let page_body = "p".repeat(PAGE_MAX_BODY);
+    harness.create_bigs(16, &megabyte);
     // The principal may delete both folders and every page, but reads no
-    // closed page. 0x71's five pages hold 1 MB each, 0x72's are small.
-    harness.create_folder(0x71, "f", 5, false, &megabyte);
+    // closed page. 0x71's five pages hold 200 KB each, 0x72's are small.
+    harness.create_folder(0x71, "f", 5, false, &page_body);
     harness.create_folder(0x72, "f", 5, false, "p");
-    let small = harness.delete_folders(&[0x72]);
+    let small = harness.delete_folders_sixteen_bigs(&[0x72]);
     assert_eq!(small, "FolderDeleted");
-    // The command's twelve visible 1 MB reads and the five hidden 1 MB
+    // The command's sixteen visible 1 MB reads and the five hidden 200 KB
     // children together exceed the 16 MiB read-state bound: hidden children
     // that were still charged as read would stop the delete at the bound.
     assert_eq!(
-        harness.delete_folders(&[0x71]),
+        harness.delete_folders_sixteen_bigs(&[0x71]),
         small,
         "hidden children's size must not change a visible delete's answer"
     );
@@ -2393,18 +2448,18 @@ fn hidden_cascade_children_never_change_a_visible_delete_answer() {
 #[test]
 fn hidden_cascade_children_within_the_maximum_delete_whatever_their_size() {
     let harness = Harness::new("hidden-within-maximum", 0x56);
-    let megabyte = "p".repeat(MEGABYTE);
+    let page_body = "p".repeat(PAGE_MAX_BODY);
     harness.create_bigs(12, "b");
-    // Sixteen hidden 1 MB children, the declared maximum: a hidden child's
+    // Sixteen hidden 200 KB children, the declared maximum: a hidden child's
     // prior image is charged in no write bound, so they delete as small
     // ones do (ADR-0424 Amendment 7).
-    harness.create_folder(0x73, "f", 16, false, &megabyte);
+    harness.create_folder(0x73, "f", 16, false, &page_body);
     harness.create_folder(0x74, "f", 16, false, "p");
     assert_eq!(harness.delete_folders(&[0x74]), "FolderDeleted");
     assert_eq!(harness.delete_folders(&[0x73]), "FolderDeleted");
     // One more than the maximum answers the cascade refusal, whatever the
     // children hold (DEL-007).
-    harness.create_folder(0x75, "f", 17, false, &megabyte);
+    harness.create_folder(0x75, "f", 17, false, &page_body);
     harness.create_folder(0x76, "f", 17, false, "p");
     assert_eq!(harness.delete_folders(&[0x75]), "TooManyPages");
     assert_eq!(harness.delete_folders(&[0x76]), "TooManyPages");
@@ -2414,13 +2469,13 @@ fn hidden_cascade_children_within_the_maximum_delete_whatever_their_size() {
 #[test]
 fn only_visible_writes_past_the_write_bound_answer_resource_limit() {
     let harness = Harness::new("hidden-staging", 0x57);
-    let megabyte = "p".repeat(MEGABYTE);
-    let folder_body = "f".repeat(700_000);
+    let page_body = "p".repeat(PAGE_MAX_BODY);
+    let folder_body = "f".repeat(PAGE_MAX_BODY);
     harness.create_bigs(12, "b");
-    // Fifteen hidden 1 MB children beside the parent's own 700 KB delete
+    // Fifteen hidden 200 KB children beside the parent's own 200 KB delete
     // record: the hidden children are charged in no write bound, so the
     // delete answers as it does with small children.
-    harness.create_folder(0x75, &folder_body, 15, false, &megabyte);
+    harness.create_folder(0x75, &folder_body, 15, false, &page_body);
     harness.create_folder(0x76, &folder_body, 15, false, "p");
     assert_eq!(harness.delete_folders(&[0x76]), "FolderDeleted");
     assert_eq!(
@@ -2430,7 +2485,7 @@ fn only_visible_writes_past_the_write_bound_answer_resource_limit() {
     );
     // Visible children are charged: past the bound they stop the delete
     // with ResourceLimit, never the cascade refusal.
-    harness.create_folder(0x77, &folder_body, 15, true, &megabyte);
+    harness.create_folder(0x77, &folder_body, 15, true, &page_body);
     let visible = harness.delete_folders(&[0x77]);
     assert!(
         visible.contains("ResourceLimit"),
@@ -2442,13 +2497,13 @@ fn only_visible_writes_past_the_write_bound_answer_resource_limit() {
 #[test]
 fn a_write_set_over_the_cap_on_its_own_answers_resource_limit() {
     let harness = Harness::new("write-set-cap", 0x58);
-    let megabyte = "p".repeat(MEGABYTE);
+    let page_body = "p".repeat(PAGE_MAX_BODY);
     harness.create_bigs(12, "b");
-    // Ten visible 1 MB children fit the read-state and evaluated command
+    // Twelve visible 200 KB children fit the read-state and evaluated command
     // bounds, but their delete records, each charged with its complete prior
-    // image twice in the conservative envelope bound, pass the 16 MiB cap on
+    // image twice in the conservative envelope bound, pass the 4 MiB cap on
     // their own. No other command is in flight, so no retry can fit.
-    harness.create_folder(0x78, "f", 10, true, &megabyte);
+    harness.create_folder(0x78, "f", 12, true, &page_body);
     let sequence_before = harness.commit_sequence_now(0x5c);
     let key = "write-set-cap-delete".to_owned();
     for attempt in ["first", "retry"] {
@@ -2599,9 +2654,9 @@ fn a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal() {
 #[test]
 fn hidden_cascade_children_never_tip_the_read_state_bound() {
     let harness = Harness::new("read-state-margin", 0x6e);
-    let megabyte = "p".repeat(MEGABYTE);
-    harness.create_bigs(16, &megabyte);
-    // Visible reads: 16 x 1 MB bigs, the folder, three small open pages and
+    let big_body = "p".repeat(1_040_000);
+    harness.create_bigs(16, &big_body);
+    // Visible reads: 16 x 1.04 MB bigs, the folder, three small open pages and
     // one open padding page. Four visible and 12 hidden children stay within
     // the cascade's declared maximum of 16.
     let mut next_folder: u8 = 0x80;
@@ -2649,7 +2704,7 @@ fn hidden_cascade_children_never_tip_the_read_state_bound() {
         }
     };
     // The largest padding that still deletes with no hidden child.
-    let (mut fits, mut over) = (1usize, MEGABYTE);
+    let (mut fits, mut over) = (1usize, PAGE_MAX_BODY);
     assert_eq!(delete(fits, 0), "FolderDeleted");
     assert_eq!(delete(over, 0), "ResourceLimit");
     while over - fits > 1 {
@@ -3054,7 +3109,7 @@ impl Albums {
             ],
             "AlbumCreated",
         );
-        let poster = "p".repeat(MEGABYTE);
+        let poster = "p".repeat(ALBUM_MAX_BODY);
         for ordinal in 0..posters {
             self.create_child(album, AlbumChild::Poster, ordinal, true, &poster);
         }
@@ -3080,19 +3135,19 @@ impl Albums {
     /// that body's margin. The search keeps the proof at the margin whatever
     /// the cap and the cascade's reserve.
     fn margin_posters(&self) -> (u8, usize) {
-        (0..=8)
+        (0..=2)
             .map(|posters| (posters, self.margin_at(posters)))
             .find(|(_, (_, bounded))| *bounded)
             .map(|(posters, (fits, _))| (posters, fits))
-            .expect("eight posters pass the write cap")
+            .expect("two posters pass the write cap")
     }
 
-    /// The largest album body, at most 1 MB, whose delete beside `posters`
-    /// visible posters and no hidden child still deletes, by bisection, and
-    /// whether a body of 1 MB answers otherwise.
+    /// The largest album body, at most `ALBUM_MAX_BODY`, whose delete beside
+    /// `posters` visible posters and no hidden child still deletes, by
+    /// bisection, and whether a body of `ALBUM_MAX_BODY` answers otherwise.
     fn margin_at(&self, posters: u8) -> (usize, bool) {
         let none = Children::NONE;
-        let (mut fits, mut over) = (1_usize, MEGABYTE);
+        let (mut fits, mut over) = (1_usize, ALBUM_MAX_BODY);
         assert_eq!(self.delete(fits, posters, none, &[]), "AlbumDeleted");
         if self.delete(over, posters, none, &[]) == "AlbumDeleted" {
             return (over, false);
@@ -3158,7 +3213,7 @@ fn assert_write_margin_answers(albums: &Albums, hidden: &[Children<'_>]) {
 #[test]
 fn hidden_cascade_children_never_tip_the_write_bound() {
     let albums = Albums::new("hidden-write-bound", 0x7e);
-    let large = "h".repeat(300_000);
+    let large = "h".repeat(80_000);
     let hidden = [
         (1, "h"),
         (1, large.as_str()),
@@ -3358,7 +3413,7 @@ fn padded_events_source(create: bool) -> String {
              else ShelfMissing {}\n        cascade TooManyCards {}\n    }\n",
         );
     }
-    for _ in 0..6 {
+    for _ in 0..4 {
         source.push_str("    emit Padded { org_id: org_id, pad: pad }\n");
     }
     source.push_str("    return ShelfDeleted {}\n  }\n");
@@ -4044,5 +4099,176 @@ fn typical_commands_fill_an_epoch_to_the_command_ceiling() {
     assert_eq!(
         answer_of(&harness, "CreateDocument", &following_result),
         "Created"
+    );
+}
+
+fn blk_069_four_mutation_source(key_ty: &str) -> String {
+    let end = SOURCE.rfind('}').expect("contract end");
+    format!(
+        "{}\n  entity BlkSummary {{\n    key (run_id: {key_ty})\n    field revision: u64\n  }}\n  entity BlkCandidate {{ key (run_id: {key_ty}, item_id: u64) }}\n  entity BlkItemA {{ key (run_id: {key_ty}, item_id: u64) }}\n  entity BlkItemB {{ key (run_id: {key_ty}, item_id: u64) }}\n  entity BlkItemC {{ key (run_id: {key_ty}, item_id: u64) }}\n  entity BlkItemD {{ key (run_id: {key_ty}, item_id: u64) }}\n  aggregate BlkItems {{\n    root BlkSummary\n    child BlkCandidate\n    child BlkItemA\n    child BlkItemB\n    child BlkItemC\n    child BlkItemD\n    partition_by run_id\n    conflict_key (run_id)\n  }}\n  bulk command ApplyBlkCandidates {{\n    input request_key: string<128>\n    input run_id: {key_ty}\n    input candidates: list<BlkCandidate, 1..1024> aggregate_bytes <= 1048576\n    idempotency_key request_key\n    for candidate in candidates {{\n      create BlkItemA(run_id, candidate.item_id) as a else ExistsA {{}}\n      create BlkItemB(run_id, candidate.item_id) as b else ExistsB {{}}\n      create BlkItemC(run_id, candidate.item_id) as c else ExistsC {{}}\n      create BlkItemD(run_id, candidate.item_id) as d else ExistsD {{}}\n    }}\n    return Applied {{}}\n  }}\n{}",
+        &SOURCE[..end],
+        &SOURCE[end..]
+    )
+}
+
+/// ADR-0039 Amendment 2 (`BLK-069`): the small-key (`u64`) 4,096-mutation
+/// collection shape compiles under V23, fits the 4 MiB write-set and frame
+/// bounds, commits all 4,096 authoritative mutations atomically, and replays
+/// its stored outcome.
+// req: BLK-069, TXN-041
+#[test]
+fn four_thousand_ninety_six_small_key_mutations_commit() {
+    let harness = Harness::with_database(RecheckDatabase::create_from_source_in(
+        "blk-069-small-key",
+        0x5e,
+        &["ApplyBlkCandidates"],
+        &blk_069_four_mutation_source("u64"),
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+    ));
+    let plan = harness.database.plans["ApplyBlkCandidates"].plan();
+    assert_eq!(plan.maximum_mutation_instances(), 4_096);
+    assert!(plan.requires_ir_v23());
+
+    let run_id = CanonicalValue::U64(7);
+    let candidate_schema = harness
+        .database
+        .checked_bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "BlkCandidate")
+        .expect("BlkCandidate")
+        .record()
+        .clone();
+    let entries: Vec<_> = (0..1_024u64)
+        .map(|item| {
+            CanonicalValue::Record(input_record(
+                &candidate_schema,
+                vec![
+                    ("run_id", run_id.clone()),
+                    ("item_id", CanonicalValue::U64(item)),
+                ],
+            ))
+        })
+        .collect();
+    let first = harness
+        .execute(harness.prepare_with_key(
+            "ApplyBlkCandidates",
+            "blk-069-commit".to_owned(),
+            vec![
+                ("run_id", run_id.clone()),
+                (
+                    "candidates",
+                    CanonicalValue::list(entries.clone()).expect("list"),
+                ),
+            ],
+        ))
+        .expect("4,096 small-key mutations commit");
+    assert_eq!(answer_of(&harness, "ApplyBlkCandidates", &first), "Applied");
+
+    let replay = harness
+        .execute(harness.prepare_with_key(
+            "ApplyBlkCandidates",
+            "blk-069-commit".to_owned(),
+            vec![
+                ("run_id", run_id.clone()),
+                ("candidates", CanonicalValue::list(entries).expect("list")),
+            ],
+        ))
+        .expect("replay completes");
+    let CommandExecutionResult::Committed(replayed) = &replay else {
+        panic!("expected committed replay: {replay:?}");
+    };
+    assert_eq!(replayed.disposition(), CommittedOutcomeDisposition::Replay);
+    assert_eq!(committed_sequence(&first), committed_sequence(&replay));
+
+    // Prove the 4,096th row (item 1,023) was durably persisted.
+    let probe = CanonicalValue::Record(input_record(
+        &candidate_schema,
+        vec![
+            ("run_id", run_id.clone()),
+            ("item_id", CanonicalValue::U64(1_023)),
+        ],
+    ));
+    harness.expect_outcome(
+        "ApplyBlkCandidates",
+        vec![
+            ("run_id", run_id),
+            (
+                "candidates",
+                CanonicalValue::list(vec![probe]).expect("list"),
+            ),
+        ],
+        "ExistsA",
+    );
+}
+
+/// ADR-0039 Amendment 2 (`BLK-069`): the 32-byte-key 4,096-mutation runtime
+/// counterpart compiles (canonical write graph ~507 KB <= 4 MiB), exceeds the
+/// 4 MiB encoded write-set cap at runtime, and answers `ResourceLimit` with
+/// nothing written while keeping the coordinator serving.
+// req: BLK-069, TXN-041
+#[test]
+fn maximum_key_four_thousand_ninety_six_runtime_counterpart_answers_resource_limit() {
+    let harness = Harness::with_database(RecheckDatabase::create_from_source_in(
+        "blk-069-wide-key",
+        0x5f,
+        &["ApplyBlkCandidates"],
+        &blk_069_four_mutation_source("string<32>"),
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+    ));
+    let run_id = CanonicalValue::string("r".repeat(32)).expect("32-byte key");
+    let candidate_schema = harness
+        .database
+        .checked_bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "BlkCandidate")
+        .expect("BlkCandidate")
+        .record()
+        .clone();
+    let entries_for = |count: u64| -> Vec<CanonicalValue> {
+        (0..count)
+            .map(|item| {
+                CanonicalValue::Record(input_record(
+                    &candidate_schema,
+                    vec![
+                        ("run_id", run_id.clone()),
+                        ("item_id", CanonicalValue::U64(item)),
+                    ],
+                ))
+            })
+            .collect()
+    };
+    let error = harness
+        .execute(harness.prepare_with_key(
+            "ApplyBlkCandidates",
+            "blk-069-32b-over".to_owned(),
+            vec![
+                ("run_id", run_id.clone()),
+                (
+                    "candidates",
+                    CanonicalValue::list(entries_for(1_024)).expect("list"),
+                ),
+            ],
+        ))
+        .expect_err("32-byte-key 4,096 mutations exceed 4 MiB encoded write set");
+    assert_eq!(error.kind(), CommandExecutionErrorKind::ResourceLimit);
+
+    // Nothing was written and the coordinator keeps serving: 512 elements on
+    // the same item keys commit cleanly.
+    harness.expect_outcome(
+        "ApplyBlkCandidates",
+        vec![
+            ("run_id", run_id.clone()),
+            (
+                "candidates",
+                CanonicalValue::list(entries_for(512)).expect("list"),
+            ),
+        ],
+        "Applied",
     );
 }

@@ -77,7 +77,7 @@ compiler proves the complete partition, aggregate, conflict, read, write, index,
 sets before deployment. The baseline tier admits at most 256 list elements and 256 statically
 possible authoritative mutation instances. The high-cardinality tier admits at most 1,024 list
 elements and 4,096 statically possible authoritative mutation instances. In both tiers, the
-complete input and mutation graph remains subject to the 16 MiB command bound.
+complete canonical input-and-write graph is bounded at 8 MiB and the declared write graph at 4 MiB.
 
 Mutation-instance accounting is conservative and closed: every non-read binding outside the loop
 is charged once, every non-read binding inside the loop is charged once per declared maximum
@@ -202,7 +202,7 @@ bulk command DeleteUsers {
 The compiler requires every direct inbound relationship exactly once, an exact canonical reverse
 index prefix, a positive maximum, at most 32 entries, and at most one cascade delete template per
 command. It proves `root maximum * (1 + sum(relationship maxima)) <= 256` and charges the complete
-possible predecessor graph against 16 MiB. Callers provide only root keys and ordinary inputs;
+possible predecessor graph against the 4 MiB command write graph. Callers provide only root keys and ordinary inputs;
 they cannot choose relationships, indexes, maxima, child keys, or traversal depth.
 
 Cascade contracts emit the least-sufficient bundle, grammar, and executable IR identity V13.
@@ -231,7 +231,10 @@ counts each cascade relationship at its declared maximum plus one children again
 read-target, read-dependency, entity-mutation, index-delta, index-work and index validation-position
 limits, and against its affected index-epoch targets and their state bytes, whether or not the
 parent has children, so a delete with many other reads or writes can answer `ResourceLimit`
-with no children at all. A command whose own
+with no children at all. At compilation, any command whose declared maximum write graph can exceed 4 MiB—counting entity
+post-images twice, durable events once plus their 44-byte outbox references, each record at
+`min(declared_max, 1 MiB)` (or its declared `aggregate_bytes`), and cascade deletes at their
+declared maximum—is refused with `RDB-C020` (`command_write_graph_bytes`). At execution, a command whose own
 write set exceeds the 4 MiB per-command write cap fails with the non-retryable `ResourceLimit` error
 and writes nothing, since no retry can fit. The cap applies separately to the command's semantic
 write set and to a conservative encoded bound computed before any sequence is assigned, in which
@@ -246,7 +249,11 @@ alone but not beside the epoch's other commands waits for a fresh epoch; callers
 row policy hides is not counted there, nor in the evaluated-command or staged-write sizes; instead
 every cascade relationship counts its declared maximum plus one deletes, each at the child entity's
 largest key, index entries and vector evidence, against the write-set and staged-write sizes and
-the vector-evidence target limit, whether or not the parent has children. Group or storage capacity
+the vector-evidence target limit, whether or not the parent has children (maintained vector
+observation and health rows are put and charged once per distinct row at their bounded type
+maxima—model identity and version strings are bounded at 128 bytes at compilation, and activation
+refuses a 33rd model revision per field or a 257th `(entity, vector_field)` pair across the
+lineage). Group or storage capacity
 pressure from other commands still answers the retryable `StorageUnavailable`. All expanded
 effects, the typed outcome, events, provenance, idempotency record, and commit record are one atomic
 command result. A crash or retry can expose only the complete persisted result or complete absence;
@@ -284,9 +291,10 @@ it is not JSON, Protobuf, compressed, or in-memory size. Every element still obe
 type and byte bounds, and the list still obeys its count bound.
 
 The compiler derives how many times element-variable bytes can appear in the canonical command
-input, entity mutations, and events. It proves both the command's least-sufficient root request
-envelope and `fixed bytes + aggregate bytes * derived copy coefficient <= 16 MiB`. Unsupported flows,
-arithmetic overflow, or either excessive result fails at the source clause. The coefficient is
+input, entity mutations, and events. It proves the command's least-sufficient root request
+envelope, `fixed bytes + aggregate bytes * derived copy coefficient <= 8 MiB` for the complete
+input-and-write graph, and the 4 MiB declared write-graph ceiling. Unsupported flows,
+arithmetic overflow, or an excessive result fails at the source clause. The coefficient is
 stored in executable IR V16 and cannot be selected by an application or caller.
 
 Generated Rust, Go, TypeScript, and Python methods compute the exact canonical sum before opening
@@ -313,7 +321,8 @@ source flag or caller option for this behavior.
 
 Only the complete root command-input record receives this headroom. Every string, bytes value,
 list, nested record, entity, event, and outcome retains the ordinary 1 MiB canonical document
-ceiling, and the complete input-and-write graph retains its independent 16 MiB ceiling. The
+ceiling, the complete input-and-write graph is bounded at 8 MiB, and the declared write graph is
+bounded at 4 MiB. The
 service materializes the exact canonical input and enforces the plan maximum before evaluation or
 effects. Small command inputs keep byte-identical canonical encoding and idempotency hashes.
 
@@ -337,7 +346,7 @@ declared element, using checked arithmetic. The independent 256-row cascade ceil
 
 This is count capacity, not a larger transaction escape hatch. The compiler still proves one
 partition and one mutation aggregate, and the existing conflict, observation, dependency, index,
-event, 4 MiB input, 8 MiB frame, 16 MiB graph, cancellation, and deadline bounds all apply
+event, 4 MiB input, 4 MiB write-graph, 8 MiB input-and-write graph, 8 MiB frame, cancellation, and deadline bounds all apply
 independently. A command may therefore fit the 1,024-element tier and still be rejected by another
 closed resource. V1 through V22 retain their exact 256/256 interpretation and bytes.
 

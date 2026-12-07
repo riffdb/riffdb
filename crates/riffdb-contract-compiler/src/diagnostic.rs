@@ -27,6 +27,8 @@ pub enum CompilerBoundResource {
     CommandAffectedEpochStateBytes,
     /// Complete collection-command canonical graph bytes.
     CommandGraphBytes,
+    /// Declared maximum write graph bytes of one command (ADR-0039 Amendment 2).
+    CommandWriteGraphBytes,
     /// Canonical bytes across one aggregate-bounded collection input.
     AggregateCollectionBytes,
     /// Canonical key bytes.
@@ -61,6 +63,7 @@ impl CompilerBoundResource {
             Self::CommandCorrelatedIndexWork => "command_correlated_index_work",
             Self::CommandAffectedEpochStateBytes => "command_affected_epoch_state_bytes",
             Self::CommandGraphBytes => "command_graph_bytes",
+            Self::CommandWriteGraphBytes => "command_write_graph_bytes",
             Self::AggregateCollectionBytes => "aggregate_collection_bytes",
             Self::KeyBytes => "key_bytes",
             Self::ValueBytes => "value_bytes",
@@ -88,6 +91,7 @@ impl CompilerBoundResource {
             "command worst-case correlated index work units" => Self::CommandCorrelatedIndexWork,
             "command worst-case affected epoch state bytes" => Self::CommandAffectedEpochStateBytes,
             "expression nesting" => Self::ExpressionNesting,
+            "command write graph bytes" => Self::CommandWriteGraphBytes,
             value if value.contains("collection command") && value.contains("graph") => {
                 Self::CommandGraphBytes
             }

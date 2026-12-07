@@ -47,7 +47,11 @@ pub const MAX_COLLECTION_COMMAND_MUTATION_INSTANCES_V1: usize = 256;
 /// Maximum possible authoritative mutations under the high-cardinality tier.
 pub const MAX_COLLECTION_COMMAND_MUTATION_INSTANCES_V2: usize = 4_096;
 /// Maximum canonical input plus authoritative mutation/event graph for one collection command.
-pub const MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1: usize = 16 * 1024 * 1024;
+pub const MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1: usize = 8 * 1024 * 1024;
+/// Maximum declared write graph for one command (ADR-0039 Amendment 2 decision 6).
+pub const MAX_COMMAND_WRITE_GRAPH_BYTES_V1: usize = 4 * 1024 * 1024;
+/// Payload-free outbox reference size (`EventId` 12 bytes + `EventHash` 32 bytes).
+const OUTBOX_EVENT_REFERENCE_BYTES: usize = 44;
 /// Maximum ordered predicate arms in one compiler-sealed command decision.
 pub const MAX_COMMAND_DECISION_ARMS_V1: usize = 8;
 
@@ -3414,6 +3418,371 @@ fn validate_collection_expansion(
     Ok(complete_instances)
 }
 
+fn capped_record_value_bytes(
+    record: &RecordSchema,
+    schema: &SchemaIr,
+) -> Result<usize, IrValidationError> {
+    Ok(maximum_record_value_bytes(record, schema, 0)?
+        .min(riffdb_types::MAX_CANONICAL_DOCUMENT_BYTES))
+}
+
+fn cascade_delete_graph_bytes(
+    binding: &BindingPlan,
+    copies: usize,
+    schema: &SchemaIr,
+) -> Result<usize, IrValidationError> {
+    let root = schema
+        .entity(binding.entity_type())
+        .ok_or(IrValidationError::InvalidReference {
+            kind: "cascade graph root entity",
+        })?;
+    let mut total =
+        checked_index_derivation_mul(capped_record_value_bytes(root.record(), schema)?, copies)?;
+    let policy = schema.delete_policy(binding.entity_type()).ok_or(
+        IrValidationError::InvalidDependency {
+            reason: "cascade delete lacks structural policy",
+        },
+    )?;
+    let crate::DeletePolicyModeV1::Cascade { relationships } = policy.mode() else {
+        return Err(IrValidationError::InvalidDependency {
+            reason: "cascade failure does not match structural policy",
+        });
+    };
+    for relationship in relationships {
+        let child = schema.entity(relationship.source_entity()).ok_or(
+            IrValidationError::InvalidReference {
+                kind: "cascade graph child entity",
+            },
+        )?;
+        let child_copies =
+            checked_index_derivation_mul(copies, usize::from(relationship.maximum()))?;
+        total = checked_index_derivation_add(
+            total,
+            checked_index_derivation_mul(
+                capped_record_value_bytes(child.record(), schema)?,
+                child_copies,
+            )?,
+        )?;
+    }
+    Ok(total)
+}
+
+fn command_binding_write_graph_bytes(
+    expansion: Option<&CollectionExpansionPlanV1>,
+    expressions: &ExpressionArena,
+    binding: &BindingPlan,
+    active_instructions: &[Instruction],
+    schema: &SchemaIr,
+) -> Result<usize, IrValidationError> {
+    let repeated = expansion.is_some_and(|exp| {
+        let first = exp.first_binding().get() as usize;
+        (first..first + exp.binding_count()).contains(&(binding.id().get() as usize))
+    });
+    let copies = match (expansion, repeated) {
+        (Some(exp), true) => exp.maximum_elements(),
+        _ => 1,
+    };
+    if binding.mode() == BindingMode::Delete && binding.cascade_failure().is_some() {
+        return cascade_delete_graph_bytes(binding, copies, schema);
+    }
+    if !matches!(
+        binding.mode(),
+        BindingMode::Create
+            | BindingMode::Mutate
+            | BindingMode::InitOrMutate
+            | BindingMode::ObserveOrInitialize
+    ) {
+        return Ok(0);
+    }
+    let entity =
+        schema
+            .entity(binding.entity_type())
+            .ok_or(IrValidationError::InvalidReference {
+                kind: "command write graph entity",
+            })?;
+    let unaggregated_single = capped_record_value_bytes(entity.record(), schema)?;
+    let unaggregated = checked_index_derivation_mul(
+        2,
+        checked_index_derivation_mul(unaggregated_single, copies)?,
+    )?;
+    let Some((exp, aggregate_bytes)) = expansion.and_then(|exp| {
+        repeated
+            .then(|| {
+                exp.maximum_aggregate_element_bytes()
+                    .map(|bytes| (exp, bytes))
+            })
+            .flatten()
+    }) else {
+        return Ok(unaggregated);
+    };
+    let mut expressions_by_field = entity
+        .primary_key_fields()
+        .iter()
+        .copied()
+        .zip(binding.key_expressions().iter().copied())
+        .collect::<BTreeMap<_, _>>();
+    expressions_by_field.extend(
+        binding
+            .initializer()
+            .iter()
+            .map(|field| (field.field_id(), field.expression())),
+    );
+    for instruction in active_instructions {
+        match instruction {
+            Instruction::SetField {
+                binding: target,
+                field,
+                value,
+                ..
+            }
+            | Instruction::SetEmbedding {
+                binding: target,
+                field,
+                value,
+                ..
+            } if *target == binding.id() => {
+                expressions_by_field.insert(*field, *value);
+            }
+            _ => {}
+        }
+    }
+    let mut sources = Vec::new();
+    let mut per_record_fixed = 6usize;
+    for field in entity.record().fields() {
+        per_record_fixed = checked_index_derivation_add(per_record_fixed, 4)?;
+        if let Some(source) = expressions_by_field
+            .get(&field.id())
+            .and_then(|expression| direct_aggregate_source(expressions, *expression))
+        {
+            sources.push(source);
+        } else {
+            per_record_fixed = checked_index_derivation_add(
+                per_record_fixed,
+                maximum_typed_value_bytes(field.value_type(), schema, 1)?,
+            )?;
+        }
+    }
+    let fixed_single = per_record_fixed.min(riffdb_types::MAX_CANONICAL_DOCUMENT_BYTES);
+    let fixed_total = checked_index_derivation_mul(
+        2,
+        checked_index_derivation_mul(fixed_single, exp.maximum_elements())?,
+    )?;
+    let coeff = checked_index_derivation_mul(2, aggregate_copy_charge(sources)?)?;
+    let aggregated = checked_index_derivation_add(
+        fixed_total,
+        checked_index_derivation_mul(coeff, aggregate_bytes)?,
+    )?;
+    Ok(unaggregated.min(aggregated))
+}
+
+fn command_event_write_graph_bytes(
+    expansion: Option<&CollectionExpansionPlanV1>,
+    expressions: &ExpressionArena,
+    event: &EventConstruction,
+    repeated: bool,
+    schema: &SchemaIr,
+) -> Result<usize, IrValidationError> {
+    let declared = schema
+        .event(event.event_type())
+        .ok_or(IrValidationError::InvalidReference {
+            kind: "command write graph event",
+        })?;
+    let copies = match (expansion, repeated) {
+        (Some(exp), true) => exp.maximum_elements(),
+        _ => 1,
+    };
+    let unaggregated_payload = checked_index_derivation_mul(
+        capped_record_value_bytes(declared.payload(), schema)?,
+        copies,
+    )?;
+    let outbox_refs = checked_index_derivation_mul(OUTBOX_EVENT_REFERENCE_BYTES, copies)?;
+    let Some((_, aggregate_bytes)) = expansion.and_then(|exp| {
+        repeated
+            .then(|| {
+                exp.maximum_aggregate_element_bytes()
+                    .map(|bytes| (exp, bytes))
+            })
+            .flatten()
+    }) else {
+        return checked_index_derivation_add(unaggregated_payload, outbox_refs);
+    };
+    let mappings = event
+        .payload()
+        .fields()
+        .iter()
+        .map(|mapping| (mapping.field_id(), mapping.expression()))
+        .collect::<BTreeMap<_, _>>();
+    let mut sources = Vec::new();
+    let mut per_event_fixed = 6usize;
+    for field in declared.payload().fields() {
+        per_event_fixed = checked_index_derivation_add(per_event_fixed, 4)?;
+        if let Some(source) = mappings
+            .get(&field.id())
+            .and_then(|expression| direct_aggregate_source(expressions, *expression))
+        {
+            sources.push(source);
+        } else {
+            per_event_fixed = checked_index_derivation_add(
+                per_event_fixed,
+                maximum_typed_value_bytes(field.value_type(), schema, 1)?,
+            )?;
+        }
+    }
+    let fixed_single = per_event_fixed.min(riffdb_types::MAX_CANONICAL_DOCUMENT_BYTES);
+    let fixed_payload = checked_index_derivation_mul(fixed_single, copies)?;
+    let coeff = aggregate_copy_charge(sources)?;
+    let aggregated_payload = checked_index_derivation_add(
+        fixed_payload,
+        checked_index_derivation_mul(coeff, aggregate_bytes)?,
+    )?;
+    checked_index_derivation_add(unaggregated_payload.min(aggregated_payload), outbox_refs)
+}
+
+/// Validates ADR-0039 Amendment 2 decision 6: every command's declared maximum
+/// write graph fits [`MAX_COMMAND_WRITE_GRAPH_BYTES_V1`] (4 MiB).
+pub(super) fn validate_command_write_graph_bytes(
+    expansion: Option<&CollectionExpansionPlanV1>,
+    expressions: &ExpressionArena,
+    bindings: &[BindingPlan],
+    instructions: &[Instruction],
+    decisions: &[CommandDecisionPlanV1],
+    schema: &SchemaIr,
+) -> Result<usize, IrValidationError> {
+    let repeated_instructions = match expansion {
+        Some(exp) => {
+            let start = exp.first_instruction() as usize;
+            let end = start
+                .checked_add(exp.instruction_count())
+                .filter(|end| *end <= instructions.len())
+                .ok_or(IrValidationError::SizeOverflow {
+                    kind: "command write graph bytes",
+                })?;
+            &instructions[start..end]
+        }
+        None => instructions,
+    };
+    let branch_bindings = decisions
+        .iter()
+        .flat_map(|decision| {
+            decision
+                .when_arms()
+                .iter()
+                .map(CommandDecisionArmV1::action)
+                .chain(std::iter::once(decision.else_action()))
+                .flat_map(CommandDecisionActionV1::bindings)
+                .copied()
+        })
+        .collect::<BTreeSet<_>>();
+    let deferred = decisions
+        .iter()
+        .map(CommandDecisionPlanV1::binding)
+        .collect::<BTreeSet<_>>();
+
+    let mut total = 0usize;
+    for binding in bindings.iter().filter(|binding| {
+        !branch_bindings.contains(&binding.id()) && !deferred.contains(&binding.id())
+    }) {
+        let charge = command_binding_write_graph_bytes(
+            expansion,
+            expressions,
+            binding,
+            repeated_instructions,
+            schema,
+        )?;
+        total = total
+            .checked_add(charge)
+            .ok_or(IrValidationError::SizeOverflow {
+                kind: "command write graph bytes",
+            })?;
+    }
+    for (position, instruction) in instructions.iter().enumerate() {
+        if let Instruction::EmitEvent(event) = instruction {
+            let repeated = expansion.is_some_and(|exp| {
+                let start = exp.first_instruction() as usize;
+                (start..start + exp.instruction_count()).contains(&position)
+            });
+            let charge =
+                command_event_write_graph_bytes(expansion, expressions, event, repeated, schema)?;
+            total = total
+                .checked_add(charge)
+                .ok_or(IrValidationError::SizeOverflow {
+                    kind: "command write graph bytes",
+                })?;
+        }
+    }
+    for decision in decisions {
+        let mut maximum = 0usize;
+        for action in decision
+            .when_arms()
+            .iter()
+            .map(CommandDecisionArmV1::action)
+            .chain(std::iter::once(decision.else_action()))
+        {
+            let CommandDecisionActionV1::Apply {
+                bindings: owned,
+                instructions: arm_instructions,
+            } = action
+            else {
+                continue;
+            };
+            let mut selected = std::iter::once(decision.binding())
+                .chain(owned.iter().copied())
+                .collect::<Vec<_>>();
+            selected.sort_unstable();
+            let mut candidate = 0usize;
+            for binding_id in selected {
+                let binding = bindings.get(binding_id.get() as usize).ok_or(
+                    IrValidationError::InvalidReference {
+                        kind: "decision write graph binding",
+                    },
+                )?;
+                let charge = command_binding_write_graph_bytes(
+                    expansion,
+                    expressions,
+                    binding,
+                    arm_instructions,
+                    schema,
+                )?;
+                candidate =
+                    candidate
+                        .checked_add(charge)
+                        .ok_or(IrValidationError::SizeOverflow {
+                            kind: "command write graph bytes",
+                        })?;
+            }
+            for instruction in arm_instructions {
+                if let Instruction::EmitEvent(event) = instruction {
+                    let charge = command_event_write_graph_bytes(
+                        expansion,
+                        expressions,
+                        event,
+                        decision.collection_local(),
+                        schema,
+                    )?;
+                    candidate =
+                        candidate
+                            .checked_add(charge)
+                            .ok_or(IrValidationError::SizeOverflow {
+                                kind: "command write graph bytes",
+                            })?;
+                }
+            }
+            maximum = maximum.max(candidate);
+        }
+        total = total
+            .checked_add(maximum)
+            .ok_or(IrValidationError::SizeOverflow {
+                kind: "command write graph bytes",
+            })?;
+    }
+    checked_len(
+        "command write graph bytes",
+        total,
+        MAX_COMMAND_WRITE_GRAPH_BYTES_V1,
+    )?;
+    Ok(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_collection_graph_bytes(
     expansion: &CollectionExpansionPlanV1,
@@ -3425,6 +3794,14 @@ fn validate_collection_graph_bytes(
     decisions: &[CommandDecisionPlanV1],
     schema: &SchemaIr,
 ) -> Result<CollectionGraphProof, IrValidationError> {
+    let write_bytes = validate_command_write_graph_bytes(
+        Some(expansion),
+        expressions,
+        bindings,
+        instructions,
+        decisions,
+        schema,
+    )?;
     if expansion.maximum_aggregate_element_bytes().is_some() {
         if !decisions.is_empty() {
             return validate_decision_aggregate_collection_graph_bytes(
@@ -3448,142 +3825,13 @@ fn validate_collection_graph_bytes(
             schema,
         );
     }
-    if !decisions.is_empty() {
-        validate_decision_collection_graph_bytes(
-            expansion,
-            input,
-            bindings,
-            instructions,
-            decisions,
-            schema,
-        )?;
-        return Ok(CollectionGraphProof {
-            maximum_copy_coefficient: None,
-            maximum_request_bytes: maximum_command_request_bytes(command_name, input, schema)?,
-        });
-    }
-    let mut total = maximum_record_value_bytes(input.record(), schema, 0)?;
-    let first_binding = expansion.first_binding().get() as usize;
-    let binding_end = first_binding + expansion.binding_count();
-    for (position, binding) in bindings.iter().enumerate() {
-        if binding.mode() == BindingMode::Delete && binding.cascade_failure().is_some() {
-            let root = schema.entity(binding.entity_type()).ok_or(
-                IrValidationError::InvalidReference {
-                    kind: "cascade graph root entity",
-                },
-            )?;
-            let copies = if (first_binding..binding_end).contains(&position) {
-                expansion.maximum_elements()
-            } else {
-                1
-            };
-            total = total
-                .checked_add(
-                    maximum_record_value_bytes(root.record(), schema, 0)?
-                        .checked_mul(copies)
-                        .ok_or(IrValidationError::SizeOverflow {
-                            kind: "cascade root graph",
-                        })?,
-                )
-                .ok_or(IrValidationError::SizeOverflow {
-                    kind: "cascade root graph",
-                })?;
-            let policy = schema.delete_policy(binding.entity_type()).ok_or(
-                IrValidationError::InvalidDependency {
-                    reason: "cascade delete lacks structural policy",
-                },
-            )?;
-            let crate::DeletePolicyModeV1::Cascade { relationships } = policy.mode() else {
-                return Err(IrValidationError::InvalidDependency {
-                    reason: "cascade failure does not match structural policy",
-                });
-            };
-            for relationship in relationships {
-                let child = schema.entity(relationship.source_entity()).ok_or(
-                    IrValidationError::InvalidReference {
-                        kind: "cascade graph child entity",
-                    },
-                )?;
-                let child_copies = copies
-                    .checked_mul(usize::from(relationship.maximum()))
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "cascade child graph",
-                    })?;
-                total = total
-                    .checked_add(
-                        maximum_record_value_bytes(child.record(), schema, 0)?
-                            .checked_mul(child_copies)
-                            .ok_or(IrValidationError::SizeOverflow {
-                                kind: "cascade child graph",
-                            })?,
-                    )
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "cascade child graph",
-                    })?;
-            }
-            continue;
-        }
-        if !matches!(
-            binding.mode(),
-            BindingMode::Create
-                | BindingMode::Mutate
-                | BindingMode::InitOrMutate
-                | BindingMode::ObserveOrInitialize
-        ) {
-            continue;
-        }
-        let entity =
-            schema
-                .entity(binding.entity_type())
-                .ok_or(IrValidationError::InvalidReference {
-                    kind: "collection graph entity",
-                })?;
-        let copies = if (first_binding..binding_end).contains(&position) {
-            expansion.maximum_elements()
-        } else {
-            1
-        };
-        total = total
-            .checked_add(
-                maximum_record_value_bytes(entity.record(), schema, 0)?
-                    .checked_mul(copies)
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "collection command graph",
-                    })?,
-            )
-            .ok_or(IrValidationError::SizeOverflow {
-                kind: "collection command graph",
-            })?;
-    }
-    let first_instruction = expansion.first_instruction() as usize;
-    let instruction_end = first_instruction + expansion.instruction_count();
-    for (position, instruction) in instructions.iter().enumerate() {
-        let Instruction::EmitEvent(event) = instruction else {
-            continue;
-        };
-        let declared =
-            schema
-                .event(event.event_type())
-                .ok_or(IrValidationError::InvalidReference {
-                    kind: "collection graph event",
-                })?;
-        let copies = if (first_instruction..instruction_end).contains(&position) {
-            expansion.maximum_elements()
-        } else {
-            1
-        };
-        total = total
-            .checked_add(
-                maximum_record_value_bytes(declared.payload(), schema, 0)?
-                    .checked_mul(copies)
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "collection command graph",
-                    })?,
-            )
-            .ok_or(IrValidationError::SizeOverflow {
-                kind: "collection command graph",
-            })?;
-    }
+    let input_bytes = maximum_record_value_bytes(input.record(), schema, 0)?
+        .min(MAX_ATOMIC_COMMAND_REQUEST_BYTES_V2);
+    let total = input_bytes
+        .checked_add(write_bytes)
+        .ok_or(IrValidationError::SizeOverflow {
+            kind: "collection command graph",
+        })?;
     checked_len(
         "collection command canonical input and write graph bytes",
         total,
@@ -3626,208 +3874,6 @@ fn maximum_command_request_bytes(
     }
     let canonical_bytes = maximum_record_value_bytes(input.record(), schema, 0)?;
     Ok(request_bytes.max(canonical_bytes))
-}
-
-fn validate_decision_collection_graph_bytes(
-    expansion: &CollectionExpansionPlanV1,
-    input: &CommandInputSchema,
-    bindings: &[BindingPlan],
-    instructions: &[Instruction],
-    decisions: &[CommandDecisionPlanV1],
-    schema: &SchemaIr,
-) -> Result<(), IrValidationError> {
-    let mut total = maximum_record_value_bytes(input.record(), schema, 0)?;
-    let branch_bindings = decisions
-        .iter()
-        .flat_map(|decision| {
-            decision
-                .when_arms()
-                .iter()
-                .map(CommandDecisionArmV1::action)
-                .chain(std::iter::once(decision.else_action()))
-                .flat_map(CommandDecisionActionV1::bindings)
-                .copied()
-        })
-        .collect::<BTreeSet<_>>();
-    let deferred = decisions
-        .iter()
-        .map(CommandDecisionPlanV1::binding)
-        .collect::<BTreeSet<_>>();
-    for binding in bindings.iter().filter(|binding| {
-        !branch_bindings.contains(&binding.id()) && !deferred.contains(&binding.id())
-    }) {
-        total = total
-            .checked_add(collection_binding_graph_bytes(expansion, binding, schema)?)
-            .ok_or(IrValidationError::SizeOverflow {
-                kind: "collection command graph",
-            })?;
-    }
-    let first_instruction = expansion.first_instruction() as usize;
-    let instruction_end = first_instruction + expansion.instruction_count();
-    for (position, instruction) in instructions.iter().enumerate() {
-        if let Instruction::EmitEvent(event) = instruction {
-            let copies = if (first_instruction..instruction_end).contains(&position) {
-                expansion.maximum_elements()
-            } else {
-                1
-            };
-            total = total
-                .checked_add(collection_event_graph_bytes(event, copies, schema)?)
-                .ok_or(IrValidationError::SizeOverflow {
-                    kind: "collection command graph",
-                })?;
-        }
-    }
-    for decision in decisions {
-        let mut maximum = 0usize;
-        for action in decision
-            .when_arms()
-            .iter()
-            .map(CommandDecisionArmV1::action)
-            .chain(std::iter::once(decision.else_action()))
-        {
-            let CommandDecisionActionV1::Apply {
-                bindings: owned,
-                instructions,
-            } = action
-            else {
-                continue;
-            };
-            let mut selected = std::iter::once(decision.binding())
-                .chain(owned.iter().copied())
-                .collect::<Vec<_>>();
-            selected.sort_unstable();
-            let mut candidate = 0usize;
-            for binding in selected {
-                candidate = candidate
-                    .checked_add(collection_binding_graph_bytes(
-                        expansion,
-                        bindings.get(binding.get() as usize).ok_or(
-                            IrValidationError::InvalidReference {
-                                kind: "decision graph binding",
-                            },
-                        )?,
-                        schema,
-                    )?)
-                    .ok_or(IrValidationError::SizeOverflow {
-                        kind: "decision collection graph",
-                    })?;
-            }
-            let copies = if decision.collection_local() {
-                expansion.maximum_elements()
-            } else {
-                1
-            };
-            for instruction in instructions {
-                if let Instruction::EmitEvent(event) = instruction {
-                    candidate = candidate
-                        .checked_add(collection_event_graph_bytes(event, copies, schema)?)
-                        .ok_or(IrValidationError::SizeOverflow {
-                            kind: "decision collection graph",
-                        })?;
-                }
-            }
-            maximum = maximum.max(candidate);
-        }
-        total = total
-            .checked_add(maximum)
-            .ok_or(IrValidationError::SizeOverflow {
-                kind: "decision collection graph",
-            })?;
-    }
-    checked_len(
-        "collection command canonical input and write graph bytes",
-        total,
-        MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1,
-    )
-}
-
-fn collection_binding_graph_bytes(
-    expansion: &CollectionExpansionPlanV1,
-    binding: &BindingPlan,
-    schema: &SchemaIr,
-) -> Result<usize, IrValidationError> {
-    let copies = {
-        let first = expansion.first_binding().get() as usize;
-        let end = first + expansion.binding_count();
-        if (first..end).contains(&(binding.id().get() as usize)) {
-            expansion.maximum_elements()
-        } else {
-            1
-        }
-    };
-    if binding.mode() == BindingMode::Delete && binding.cascade_failure().is_some() {
-        let root =
-            schema
-                .entity(binding.entity_type())
-                .ok_or(IrValidationError::InvalidReference {
-                    kind: "cascade graph root entity",
-                })?;
-        let mut total = checked_index_derivation_mul(
-            maximum_record_value_bytes(root.record(), schema, 0)?,
-            copies,
-        )?;
-        let policy = schema.delete_policy(binding.entity_type()).ok_or(
-            IrValidationError::InvalidDependency {
-                reason: "cascade delete lacks structural policy",
-            },
-        )?;
-        let crate::DeletePolicyModeV1::Cascade { relationships } = policy.mode() else {
-            return Err(IrValidationError::InvalidDependency {
-                reason: "cascade failure does not match structural policy",
-            });
-        };
-        for relationship in relationships {
-            let child = schema.entity(relationship.source_entity()).ok_or(
-                IrValidationError::InvalidReference {
-                    kind: "cascade graph child entity",
-                },
-            )?;
-            total = checked_index_derivation_add(
-                total,
-                checked_index_derivation_mul(
-                    maximum_record_value_bytes(child.record(), schema, 0)?,
-                    checked_index_derivation_mul(copies, usize::from(relationship.maximum()))?,
-                )?,
-            )?;
-        }
-        return Ok(total);
-    }
-    if matches!(
-        binding.mode(),
-        BindingMode::Create
-            | BindingMode::Mutate
-            | BindingMode::InitOrMutate
-            | BindingMode::ObserveOrInitialize
-    ) {
-        let entity =
-            schema
-                .entity(binding.entity_type())
-                .ok_or(IrValidationError::InvalidReference {
-                    kind: "collection graph entity",
-                })?;
-        return checked_index_derivation_mul(
-            maximum_record_value_bytes(entity.record(), schema, 0)?,
-            copies,
-        );
-    }
-    Ok(0)
-}
-
-fn collection_event_graph_bytes(
-    event: &EventConstruction,
-    copies: usize,
-    schema: &SchemaIr,
-) -> Result<usize, IrValidationError> {
-    let declared = schema
-        .event(event.event_type())
-        .ok_or(IrValidationError::InvalidReference {
-            kind: "collection graph event",
-        })?;
-    checked_index_derivation_mul(
-        maximum_record_value_bytes(declared.payload(), schema, 0)?,
-        copies,
-    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -4096,40 +4142,32 @@ fn aggregate_binding_graph_charge(
     let first_binding = expansion.first_binding().get() as usize;
     let repeated = (first_binding..first_binding + expansion.binding_count())
         .contains(&(binding.id().get() as usize));
+    if binding.mode() == BindingMode::Delete && binding.cascade_failure().is_some() {
+        let copies = if repeated {
+            expansion.maximum_elements()
+        } else {
+            1
+        };
+        return Ok(AggregateGraphCharge {
+            fixed_bytes: cascade_delete_graph_bytes(binding, copies, schema)?,
+            copy_coefficient: 0,
+        });
+    }
     if !matches!(
         binding.mode(),
         BindingMode::Create
             | BindingMode::Mutate
             | BindingMode::InitOrMutate
             | BindingMode::ObserveOrInitialize
-    ) || binding.cascade_failure().is_some()
-    {
-        let contributes = matches!(
-            binding.mode(),
-            BindingMode::Create
-                | BindingMode::Mutate
-                | BindingMode::InitOrMutate
-                | BindingMode::ObserveOrInitialize
-        ) || binding.cascade_failure().is_some();
+    ) {
         return Ok(AggregateGraphCharge {
-            fixed_bytes: if contributes {
-                checked_index_derivation_mul(
-                    maximum_record_value_bytes(entity.record(), schema, 0)?,
-                    if repeated {
-                        expansion.maximum_elements()
-                    } else {
-                        1
-                    },
-                )?
-            } else {
-                0
-            },
+            fixed_bytes: 0,
             copy_coefficient: 0,
         });
     }
     if !repeated {
         return Ok(AggregateGraphCharge {
-            fixed_bytes: maximum_record_value_bytes(entity.record(), schema, 0)?,
+            fixed_bytes: capped_record_value_bytes(entity.record(), schema)?,
             copy_coefficient: 0,
         });
     }
@@ -4349,6 +4387,19 @@ fn validate_aggregate_collection_graph_bytes(
                 .ok_or(IrValidationError::InvalidReference {
                     kind: "collection aggregate graph entity",
                 })?;
+        if binding.mode() == BindingMode::Delete && binding.cascade_failure().is_some() {
+            let copies = if (first_binding..binding_end).contains(&position) {
+                expansion.maximum_elements()
+            } else {
+                1
+            };
+            fixed_bytes = fixed_bytes
+                .checked_add(cascade_delete_graph_bytes(binding, copies, schema)?)
+                .ok_or(IrValidationError::SizeOverflow {
+                    kind: "collection aggregate fixed graph bytes",
+                })?;
+            continue;
+        }
         if !(first_binding..binding_end).contains(&position)
             || !matches!(
                 binding.mode(),
@@ -4357,7 +4408,6 @@ fn validate_aggregate_collection_graph_bytes(
                     | BindingMode::InitOrMutate
                     | BindingMode::ObserveOrInitialize
             )
-            || binding.cascade_failure().is_some()
         {
             if matches!(
                 binding.mode(),
@@ -4365,21 +4415,9 @@ fn validate_aggregate_collection_graph_bytes(
                     | BindingMode::Mutate
                     | BindingMode::InitOrMutate
                     | BindingMode::ObserveOrInitialize
-            ) || binding.cascade_failure().is_some()
-            {
-                let copies = if (first_binding..binding_end).contains(&position) {
-                    expansion.maximum_elements()
-                } else {
-                    1
-                };
+            ) {
                 fixed_bytes = fixed_bytes
-                    .checked_add(
-                        maximum_record_value_bytes(entity.record(), schema, 0)?
-                            .checked_mul(copies)
-                            .ok_or(IrValidationError::SizeOverflow {
-                                kind: "collection aggregate fixed graph bytes",
-                            })?,
-                    )
+                    .checked_add(capped_record_value_bytes(entity.record(), schema)?)
                     .ok_or(IrValidationError::SizeOverflow {
                         kind: "collection aggregate fixed graph bytes",
                     })?;

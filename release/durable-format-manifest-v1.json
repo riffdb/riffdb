@@ -2,7 +2,7 @@
   "schema": "riffdb.durable-format-manifest/v1",
   "release": "0.2.5",
   "alpha_epoch": 2,
-  "writer": 6,
+  "writer": 7,
   "minimum_supported_source_release": "0.2.5",
   "maximum_supported_source_release": "0.2.5",
   "readable_storage_versions": [1, 2],

@@ -660,6 +660,7 @@ mod tests {
             (2, 2, 3),
             (2, 5, 4),
             (2, 5, 5),
+            (2, 6, 6),
             (3, 4, 4),
         ] {
             let other = DurableFormatMarker::new(

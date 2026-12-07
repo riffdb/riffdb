@@ -798,8 +798,6 @@ const NOTE_CONTRACT: &str = r#"contract LegalSpend version 1 {
     input shelf: string<64>
     input first: i64
     input second: i64
-    input third: i64
-    input fourth: i64
     input text: string<1048576>
     input tag: bytes<1048576>
     idempotency_key req_key
@@ -807,18 +805,10 @@ const NOTE_CONTRACT: &str = r#"contract LegalSpend version 1 {
       else NoteExists {}
     create Note(shelf, second) as two
       else NoteExists {}
-    create Note(shelf, third) as three
-      else NoteExists {}
-    create Note(shelf, fourth) as four
-      else NoteExists {}
     set one.text = text
     set two.text = text
-    set three.text = text
-    set four.text = text
     set one.blob = tag
     set two.blob = tag
-    set three.blob = tag
-    set four.blob = tag
     return NoteStored {}
   }
 }
@@ -828,10 +818,10 @@ const COMPACT_DATA_BYTES: usize = 8 * 1024 * 1024;
 /// The compact profile's largest padded frame: 4 MiB of frame bytes plus its
 /// physical header and footer, aligned.
 const COMPACT_MAX_PADDED_FRAME: usize = 4 * 1024 * 1024 + FRAME_ALIGNMENT;
-/// One request is bounded to 1 MiB, so the large frame is one command that
-/// writes its text into four notes: the text once as input and four times
-/// as after-images. Two probe sizes fit the text size to the target frame.
-const WIDE_PROBE_BYTES: [usize; 2] = [100_000, 200_000];
+/// Each post-image is written twice in the frame, so one command creating two
+/// notes writes its text four times in the frame while fitting the 4 MiB
+/// command write graph. Two probe sizes fit the text size to the target frame.
+const WIDE_PROBE_BYTES: [usize; 2] = [200_000, 400_000];
 const WIDE_TEXT_LIMIT: usize = 1_000_000;
 /// The large frame aimed for: two pages under the compact maximum.
 const WIDE_FRAME_TARGET: usize = COMPACT_MAX_PADDED_FRAME - 2 * FRAME_ALIGNMENT;
@@ -880,7 +870,7 @@ impl Notes {
         ]);
         inputs.insert("shelf".to_owned(), ApplicationValue::String(key));
         if wide {
-            for (slot, name) in (0_i64..).zip(["first", "second", "third", "fourth"]) {
+            for (slot, name) in (0_i64..).zip(["first", "second"]) {
                 inputs.insert(name.to_owned(), ApplicationValue::I64(slot));
             }
             inputs.insert(
@@ -1146,6 +1136,64 @@ async fn small_commands_then_a_large_one_fill_seal_retire_and_back_up() -> TestR
         eprintln!("footer-reserve: reopened replay failed: {}", daemon.tail());
         return Err(error);
     }
+    daemon.shutdown()?;
+    Ok(())
+}
+
+// req: STO-032, REC-001, REC-002, TXN-041
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn near_limit_journal_frame_recovers_after_kill_and_restart() -> TestResult<()> {
+    // ADR-0039 Amendment 2: one command near the 4 MiB per-command write cap
+    // writes an uncheckpointed ~4 MiB journal frame into the active extent;
+    // killing riffdbd with SIGKILL and restarting replays that frame through
+    // admit_native_layout and recovers the committed command intact.
+    let mut database = Database::with_outbox("near-limit-frame-crash", Profile::Standard)?;
+    let mut daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, NOTE_CONTRACT)
+        .await?;
+    let mut notes = Notes::connect(&database, address).await?;
+    let active = database.active_extent();
+    let mut probes = [0; 2];
+    for (probe, size) in probes.iter_mut().zip(WIDE_PROBE_BYTES) {
+        notes.put_wide(size).await?;
+        *probe = extent_frames(&active)?.2;
+    }
+    let slope = probes[1]
+        .checked_sub(probes[0])
+        .filter(|slope| *slope != 0)
+        .ok_or_else(|| failure("a larger wide command did not make a larger frame"))?;
+    let wide_size = (WIDE_PROBE_BYTES[1]
+        + (WIDE_FRAME_TARGET - probes[1]) * (WIDE_PROBE_BYTES[1] - WIDE_PROBE_BYTES[0]) / slope)
+        .min(1_030_000);
+    notes.put_wide(wide_size).await?;
+    let (_, _, largest_frame) = extent_frames(&active)?;
+    if largest_frame < 4_000_000 {
+        return Err(failure(format!(
+            "expected a journal frame near the 4 MiB cap, got {largest_frame} bytes"
+        )));
+    }
+    if database.sealed_extents()? != 0 {
+        return Err(failure(
+            "the near-limit frame rotated or sealed before kill",
+        ));
+    }
+
+    let _ = daemon.commands.send(ReaperCommand::Kill);
+    let status = daemon.wait_for_exit(PROCESS_KILL_TIMEOUT)?;
+    if status.success() {
+        return Err(failure("SIGKILL must not exit cleanly"));
+    }
+
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    let mut recovered = Notes::connect(&database, address).await?;
+    recovered.written = notes.written.clone();
+    recovered.verify(&notes.written).await?;
+    recovered.put(32).await?;
+    let all_written = recovered.written.clone();
+    recovered.verify(&all_written).await?;
     daemon.shutdown()?;
     Ok(())
 }

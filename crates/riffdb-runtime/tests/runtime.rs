@@ -1904,36 +1904,38 @@ contract BoundedEffects version 1 {
     key (id: i64)
     field value: i64
   }
-  event Chunk { payload: bytes<1000000> }
+  entity WideCreate {
+    key (id: i64, slot: i64, pad_key: string<3900>)
+  }
+  entity WideA {
+    key (id: i64, slot: i64, pad_key: string<3900>)
+  }
+  entity WideB {
+    key (id: i64, slot: i64, pad_key: string<3900>)
+  }
   aggregate Counters {
     root Counter
+    child WideCreate
+    child WideA
+    child WideB
     partition_by id
     conflict_key (id)
   }
-  command EmitMany {
+  bulk command EmitMany {
     input idempotency_key: string<128>
     input id: i64
-    input payload: bytes<1000000>
+    input pad_key: string<3900>
+    input slots: list<i64, 1..520>
+    input payload: bytes<800000>
     idempotency_key idempotency_key
     mutate Counter(id) as counter else Missing { id: id }
+    for slot in slots {
+      create WideCreate(id, slot, pad_key) as wide_create else Exists {}
+      read WideA(id, slot, pad_key) as wide_a else MissingA {}
+      read WideB(id, slot, pad_key) as wide_b else MissingB {}
+    }
     set counter.value = counter.value + 1
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    emit Chunk { payload: payload }
-    return Emitted { value: counter.value }
+    return Emitted { value: counter.value, echoed: payload }
   }
 }
 "#;
@@ -3140,6 +3142,8 @@ fn aggregate_output_budget_is_charged_before_retention() {
     let bundle =
         compile_contract_source(RESOURCE_LIMIT_SOURCE).expect("resource contract compiles");
     let plan = command(&bundle, "EmitMany");
+    let pad_key = "k".repeat(3_900);
+    let slots: Vec<_> = (0..520_i64).map(CanonicalValue::I64).collect();
     let input = input_record(
         plan.input().record(),
         [
@@ -3149,30 +3153,99 @@ fn aggregate_output_budget_is_charged_before_retention() {
             ),
             ("id", CanonicalValue::I64(1)),
             (
+                "pad_key",
+                CanonicalValue::string(&pad_key).expect("pad key"),
+            ),
+            ("slots", CanonicalValue::list(slots).expect("slots")),
+            (
                 "payload",
                 CanonicalValue::Bytes(
-                    CanonicalBytes::new(vec![0x5a; 1_000_000]).expect("bounded bytes"),
+                    CanonicalBytes::new(vec![0x5a; 800_000]).expect("bounded bytes"),
                 ),
             ),
         ],
     );
-    let target = derive_binding_target(plan, &input, 0);
-    let stored = stored_record(
-        &bundle,
-        plan,
-        target,
-        input_record(
-            bundle.schema().entities()[0].record(),
-            [
-                ("id", CanonicalValue::I64(1)),
-                ("value", CanonicalValue::I64(0)),
-            ],
-        ),
-    );
-    let snapshot = snapshot(
-        plan_ref(&bundle, plan),
-        vec![EntityObservation::Present(stored)],
-    );
+    let find_entity = |name: &str| {
+        bundle
+            .schema()
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == name)
+            .unwrap_or_else(|| panic!("entity {name}"))
+    };
+    let counter_schema = find_entity("Counter");
+    let wide_create_schema = find_entity("WideCreate");
+    let wide_a_schema = find_entity("WideA");
+    let wide_b_schema = find_entity("WideB");
+    let facts = derive_input_command_facts(plan, input.clone()).expect("facts");
+    let mut observations = Vec::with_capacity(facts.binding_plan_indices().len());
+    let mut wide_a_slot = 0_i64;
+    let mut wide_b_slot = 0_i64;
+    for (index, key) in facts
+        .binding_plan_indices()
+        .iter()
+        .zip(facts.binding_entity_keys())
+    {
+        let entity_type = plan.bindings()[*index as usize].entity_type();
+        let target = EntityTarget::new(entity_type, key.clone()).expect("binding target");
+        if entity_type == counter_schema.id() {
+            observations.push(EntityObservation::Present(stored_record(
+                &bundle,
+                plan,
+                target,
+                input_record(
+                    counter_schema.record(),
+                    [
+                        ("id", CanonicalValue::I64(1)),
+                        ("value", CanonicalValue::I64(0)),
+                    ],
+                ),
+            )));
+        } else if entity_type == wide_create_schema.id() {
+            observations.push(EntityObservation::Absent(target));
+        } else if entity_type == wide_a_schema.id() {
+            let slot = wide_a_slot;
+            wide_a_slot += 1;
+            observations.push(EntityObservation::Present(stored_record(
+                &bundle,
+                plan,
+                target,
+                input_record(
+                    wide_a_schema.record(),
+                    [
+                        ("id", CanonicalValue::I64(1)),
+                        ("slot", CanonicalValue::I64(slot)),
+                        (
+                            "pad_key",
+                            CanonicalValue::string(&pad_key).expect("pad_key"),
+                        ),
+                    ],
+                ),
+            )));
+        } else if entity_type == wide_b_schema.id() {
+            let slot = wide_b_slot;
+            wide_b_slot += 1;
+            observations.push(EntityObservation::Present(stored_record(
+                &bundle,
+                plan,
+                target,
+                input_record(
+                    wide_b_schema.record(),
+                    [
+                        ("id", CanonicalValue::I64(1)),
+                        ("slot", CanonicalValue::I64(slot)),
+                        (
+                            "pad_key",
+                            CanonicalValue::string(&pad_key).expect("pad_key"),
+                        ),
+                    ],
+                ),
+            )));
+        } else {
+            panic!("unexpected entity type {entity_type:?}");
+        }
+    }
+    let snapshot = snapshot(plan_ref(&bundle, plan), observations);
     let context = context(
         &bundle,
         plan,

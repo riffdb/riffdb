@@ -102,18 +102,21 @@ table, fixture digest, export posture, downgrade posture, or known limitations
 are absent or stale.
 
 The current durable format identity is the v2 marker at epoch `2`, layout `1`,
-minimum reader `6`, writer `6`, beside the v1 fence marker at epoch `2`,
-writer `6`. Writer 6 (`ADR-0420`) adds the `command_locators` table, whose
-rows locate each retained command's idempotency, provenance, audit and event
-members and commit with their command, the `outbox_pending` table, which
-lists each undelivered event by delivery state, and the journal table tags
-that let a retention prune frame delete both with before-images. A prune frame
-carries at most six locator deletes per command and two per event its
-tombstone covers, and at most 1,536 when it removes more than one segment. Writer 5 (`ADR-0418`)
-added journal frame version 7, whose closed kinds `OutboxTransition` and
-`EventConsumerTransition` carry outbox status and event-consumer transitions
-through the group-commit journal. Every writer-4 or writer-5 store, backup and
-archive, including those development builds wrote, is refused with
+minimum reader `7`, writer `7`, beside the v1 fence marker at epoch `2`,
+writer `7`. Writer 7 (`ADR-0039` Amendments 2 and 3) enforces the 4 MiB
+per-command write cap, pre-sequence journal-frame admission, and 128-byte /
+32-revision vector observation bounds. Writer 6 (`ADR-0420`) added the
+`command_locators` table, whose rows locate each retained command's
+idempotency, provenance, audit and event members and commit with their command,
+the `outbox_pending` table, which lists each undelivered event by delivery
+state, and the journal table tags that let a retention prune frame delete both
+with before-images. A prune frame carries at most six locator deletes per
+command and two per event its tombstone covers, and at most 1,536 when it
+removes more than one segment. Writer 5 (`ADR-0418`) added journal frame
+version 7, whose closed kinds `OutboxTransition` and `EventConsumerTransition`
+carry outbox status and event-consumer transitions through the group-commit
+journal. Every writer-6 or earlier store, backup and archive, including those
+development builds wrote, is refused with
 `RDB-FORMAT-0101 unsupported_format` and the action `create_new_database`. Downgrade is unsupported. A format marker from another epoch or
 writer is not evidence that its bytes are readable merely because a decoder
 accepts some records.
@@ -571,8 +574,11 @@ variants. See [follower administration](operations/FOLLOWER-ADMINISTRATION.md)
 for the experimental path and remaining recovery limits.
 
 Writer 2 introduced logical journal frame version 4 for bounded retention
-pruning, writer 4 added frame version 5 (`SourceReclamation`), and current
-writer 5 adds frame version 7 (`OutboxTransition`, `EventConsumerTransition`). Frozen version 2, 3, and 4 frames remain readable; the physical extent
+pruning, writer 4 added frame version 5 (`SourceReclamation`), writer 5 added
+frame version 7 (`OutboxTransition`, `EventConsumerTransition`), writer 6 added
+durable command locators and pending-outbox rows (`ADR-0420`), and current
+writer 7 enforces the 4 MiB per-command write cap, pre-sequence journal-frame
+admission, and 128-byte / 32-revision vector bounds (`ADR-0039`). Frozen version 2, 3, and 4 frames remain readable; the physical extent
 format and existing record encodings are unchanged. A binary for an earlier
 writer identity refuses a newer unit instead of attempting a downgrade.
 

@@ -15,10 +15,14 @@ const METRICS: &str =
     include_str!("../../../fixtures/contracts/bulk/high-cardinality-metrics.riff");
 
 fn four_mutation_templates(maximum: usize, fixed_root: bool) -> String {
+    four_mutation_templates_with_key(maximum, fixed_root, "u64")
+}
+
+fn four_mutation_templates_with_key(maximum: usize, fixed_root: bool, key_ty: &str) -> String {
     let root_binding = if fixed_root {
         "mutate Summary(run_id) as summary else RunMissing {}"
     } else {
-        "read Summary(run_id) as summary else RunMissing {}"
+        ""
     };
     let root_effect = if fixed_root {
         "set summary.revision = summary.revision + 1"
@@ -29,14 +33,14 @@ fn four_mutation_templates(maximum: usize, fixed_root: bool) -> String {
         r#"
 contract MutationBoundary version 1 {{
   entity Summary {{
-    key (run_id: string<32>)
+    key (run_id: {key_ty})
     field revision: u64
   }}
-  entity Candidate {{ key (run_id: string<32>, item_id: u64) }}
-  entity ItemA {{ key (run_id: string<32>, item_id: u64) }}
-  entity ItemB {{ key (run_id: string<32>, item_id: u64) }}
-  entity ItemC {{ key (run_id: string<32>, item_id: u64) }}
-  entity ItemD {{ key (run_id: string<32>, item_id: u64) }}
+  entity Candidate {{ key (run_id: {key_ty}, item_id: u64) }}
+  entity ItemA {{ key (run_id: {key_ty}, item_id: u64) }}
+  entity ItemB {{ key (run_id: {key_ty}, item_id: u64) }}
+  entity ItemC {{ key (run_id: {key_ty}, item_id: u64) }}
+  entity ItemD {{ key (run_id: {key_ty}, item_id: u64) }}
   aggregate Items {{
     root Summary
     child Candidate
@@ -49,7 +53,7 @@ contract MutationBoundary version 1 {{
   }}
   bulk command ApplyCandidates {{
     input request_id: string<128>
-    input run_id: string<32>
+    input run_id: {key_ty}
     input candidates: list<Candidate, 1..{maximum}> aggregate_bytes <= 1048576
     idempotency_key request_id
     {root_binding}
@@ -213,10 +217,32 @@ fn element_ceiling_has_exact_source_spanned_diagnostic() {
 #[test]
 fn four_thousand_ninety_six_mutations_are_admitted() {
     let source = four_mutation_templates(1_024, false);
-    let bundle = compile_contract_source(&source).expect("4,096 mutations compile");
+    let bundle = compile_contract_source(&source).expect("small-key 4,096 mutations compile");
     let plan = &bundle.commands()[0];
     assert_eq!(plan.maximum_mutation_instances(), 4_096);
     assert!(plan.requires_ir_v23());
+}
+
+#[test]
+fn maximum_key_four_thousand_ninety_six_mutations_are_refused_at_compilation() {
+    let source = four_mutation_templates_with_key(1_024, false, "string<4000>");
+    let error =
+        compile_contract_source(&source).expect_err("maximum-key 4,096 mutations exceed 4 MiB");
+    let diagnostic = error
+        .semantic()
+        .expect("semantic failure")
+        .as_slice()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.bound().is_some_and(|bound| {
+                bound.resource() == CompilerBoundResource::CommandWriteGraphBytes
+            })
+        })
+        .expect("write-graph bound observation");
+    assert_eq!(diagnostic.code(), CompilerDiagnosticCode::BoundExceeded);
+    let bound = diagnostic.bound().expect("bound");
+    assert!(bound.actual() > 4 * 1024 * 1024);
+    assert_eq!(bound.maximum(), 4 * 1024 * 1024);
 }
 
 #[test]

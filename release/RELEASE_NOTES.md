@@ -176,7 +176,17 @@ are not part of the `v0.2.5` artifacts.
   non-retryable `ResourceLimit` with nothing written, on every retry under its
   key; that is a new refusal for commands between 4 MiB and the former
   16 MiB staged-write cap. Entity post-images count twice in the write set,
-  so the cap is about 2 MiB of persisted entity data per command.
+  so the cap is about 2 MiB of persisted entity data per command. Compilation
+  refuses, with a source-spanned `RDB-C020` (`command_write_graph_bytes`)
+  diagnostic, any command whose declared maximum write graph can pass 4 MiB
+  (counting entity post-images twice, durable events once plus their 44-byte
+  outbox references, each record at `min(declared_max, 1 MiB)` or its declared
+  `aggregate_bytes`, and cascade deletes at their declared maximum), and lowers
+  the collection input-and-write graph ceiling from 16 MiB to 8 MiB across
+  compilation and bundle validation. Breaking: the durable-format identity
+  advances to epoch 2, layout 1, minimum reader 7, writer 7, refusing writer-6
+  and earlier stores before engine open with `RDB-FORMAT-0101
+  unsupported_format`; create a new database.
 - **Breaking: vector model names are bounded at 128 bytes and 32 revisions
   per field (`ADR-0039` Amendment 3, `WP-1030`).** A vector production's
   model identity and model version are each at most 128 bytes, down from 256:
@@ -579,13 +589,15 @@ are not part of the `v0.2.5` artifacts.
   binary to read old data, and create a new database for 0.3.0. Until 1.0.0,
   any release that changes the durable format does the same. Every new store
   is catalog V3 and carries the marker pair (the `.riffdb-format-v1` fence at
-  epoch 2, writer 6, written first, and the `.riffdb-format-v2` marker at
-  epoch 2, layout 1, minimum reader 6, writer 6); no marker is advanced at
-  open. Writer 6 (ADR-0420) stores command locators as durable rows written
-  with their command, and writer 5 (ADR-0418) journals outbox status and
-  event-consumer transitions in journal frame version 7, so a store written
-  by a writer-4 or writer-5 development build of this line is refused the
-  same way: create a new database. `StreamChangelog` no longer negotiates a catalog version: the
+  epoch 2, writer 7, written first, and the `.riffdb-format-v2` marker at
+  epoch 2, layout 1, minimum reader 7, writer 7); no marker is advanced at
+  open. Writer 7 (ADR-0039 Amendments 2 and 3) caps each command's write set at
+  4 MiB, admits its journal frame before assigning a sequence, and bounds
+  vector observation rows; writer 6 (ADR-0420) stores command locators as
+  durable rows written with their command; and writer 5 (ADR-0418) journals
+  outbox status and event-consumer transitions in journal frame version 7, so a
+  store written by a writer-6 or earlier development build of this line is
+  refused the same way: create a new database. `StreamChangelog` no longer negotiates a catalog version: the
   `max_catalog_version` (14) and `negotiated_catalog_version` (7) fields are
   reserved, and a peer offering any catalog other than V3 receives
   `UNSUPPORTED_CATALOG`. `riffdb storage upgrade` (with and without

@@ -133,6 +133,14 @@ impl CommandPlan {
                     &decisions,
                     contract_schema,
                 )?;
+                super::validate_command_write_graph_bytes(
+                    Some(expansion),
+                    &expressions,
+                    &bindings,
+                    &instructions,
+                    &decisions,
+                    contract_schema,
+                )?;
                 if let Some(coefficient) = proof.maximum_copy_coefficient {
                     collection_expansion
                         .as_mut()
@@ -169,6 +177,14 @@ impl CommandPlan {
                         .into());
                     }
                 }
+                super::validate_command_write_graph_bytes(
+                    None,
+                    &expressions,
+                    &bindings,
+                    &instructions,
+                    &decisions,
+                    contract_schema,
+                )?;
                 (
                     maximum_command_request_bytes(&name, &input, contract_schema)?,
                     0,

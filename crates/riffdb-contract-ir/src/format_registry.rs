@@ -1335,7 +1335,7 @@ layout!(COLLECTION_EXPANSION_LAYOUT, "CollectionExpansionPlanV1", {
     "first_instruction" => "dense zero-based u32 instruction position",
     "instruction_count" => "u32 consecutive template instructions; zero is valid for delete-only expansion",
     "duplicate_policy" => "u8 = 0x01 (reject)",
-    "maximum_aggregate_element_bytes" => "IR v16+: Boolean presence followed by u32 in 1..=16 MiB when present; omitted in IR v5-v15",
+    "maximum_aggregate_element_bytes" => "IR v16+: Boolean presence followed by u32 in 1..=8 MiB when present; omitted in IR v5-v15",
     "maximum_copy_coefficient" => "IR v16+: u32 in 1..=4096 exactly when maximum_aggregate_element_bytes is present; compiler-derived and revalidated on decode; omitted in IR v5-v15",
 });
 layout!(COMMAND_DECISION_LAYOUT, "CommandDecisionPlanV1", {
