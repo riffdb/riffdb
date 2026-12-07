@@ -44998,9 +44998,11 @@ work_packages:
     scale: Locator memory is the 16 MiB cache plus overlay entries under the existing ceiling; a prune step deletes at most 1,536 rows; startup does no history-proportional locator work.
   human_review_triggers: *id001
   closure:
-    status: awaiting_performance_gate
+    status: complete
+    completed_at: '2026-12-06'
     requirements_satisfied: [TXN-042, STO-031, STO-032, REC-001, REC-005]
-    evidence: Proofs at the public boundary, RED on main 83debc5ad first - OBL-0420-8
+    evidence: >-
+      Proofs at the public boundary, RED on main 83debc5ad first - OBL-0420-8
       a_store_without_the_locator_table_is_refused_before_open and OBL-0420-4
       online_retention_removes_every_locator_row_of_a_pruned_command RED as
       TableDoesNotExist("command_locators"); OBL-0420-3
@@ -45060,27 +45062,66 @@ work_packages:
       a rotation replaces at once. Then 10 of 10 loaded runs passed (74 to 106 s), beside 10 of 10
       of main's copy. The rebase onto WP-1016 (main 8bb2c6a47) keeps its typed capacity
       refusals on every surviving path; storage-redb lib passes 1,608 with 2 ignored at
-      --test-threads 3 and storage_capacity_refusals passes 7 of 7. ./scripts/acceptance --wp WP-1015
-      --range ead40dde4..HEAD at ae9556a61 passed 23 of 23 checks in one run (nextest 6,989 of 6,989,
-      28 skipped), and check-container-startup and check-generated pass directly. The C3D
-      performance gate and the 2,000,000-command run are recorded in
-      docs/performance/wp-1015-command-locators.md (main 99946e24d against 5d1d79ff4, five
-      interleaved pairs, every run kept) and the gate does not hold. Standard c32 throughput
-      4664 against main 5239 docs/s, -11.0% outside main's 8.9% spread (FAIL; every pair -7.2 to
-      -11.9%); c32 p50 +0.3% (spread 9.3%) and p99 +3.6% (10.5%) pass; c1 throughput -2.3% (6.1%),
-      p50 +1.9% (5.7%) and p99 -1.6% (12.8%) pass. Writer busy c32 151.9 to 179.4 us/doc (+18.1%),
-      c1 +7.8%; frame bytes unchanged (5952.6 and 6750.3 B/doc); final apply c32 28.4 to 57.4
-      us/doc. Checkpoint materialization (bpftrace, 300,000 documents) 22 checkpoints totalling
-      36.7 s, mean 1.67 s, max 2.01 s against main's 16 totalling 11.5 s, mean 0.72 s, max 0.97 s.
-      Hardened, reported only - c32 -21.2% throughput, p99 +46.6%; c1 -8.2%. The 2,100,000-document
-      sustained run exited 0 with no refusal; RSS 522.0 MiB at 511,806 commands and 517.7 MiB at
-      1,990,050, ratio 0.9918 (5-sample means 1.0042) - pass. Reopen readiness 48 ms for the
-      20,000-command store against 392 ms for the 2,089,026-command store, with no locator
-      construction; the growth is wholly in the startup census's unnamed graph_rest remainder
-      (9.7 to 347 ms) - FAIL as measured, and main was not reopened on an equal store. The
-      throughput loss tracks the doubled final apply and the longer checkpoint materialization,
-      consistent with COMMAND_LOCATORS writes on the single writer but not yet attributed by
-      counters. Status stays awaiting_performance_gate; the gate is unchanged.
+      --test-threads 3 and storage_capacity_refusals passes 7 of 7. Across ADR-0420 Amendments 3
+      through 7 (Runs 1 to 7 in docs/performance/wp-1015-command-locators.md), same-process
+      checkpoints reuse writer-derived rows (OBL-0420-10
+      a_checkpoint_writes_exactly_the_rows_its_writer_derived, tightened in 368ae70ba so the
+      checkpoint fold writes rows directly into redb before an ungraceful daemon kill), Hardened
+      commits and Standard checkpoints defer derived rows into the immutable deferred-rows map
+      published atomically with each redb root and folded in sorted batches behind
+      META_COMMAND_ROW_FOLD_WATERMARK (OBL-0420-12
+      a_hardened_reopen_derives_the_rows_past_the_fold_watermark and OBL-0420-13
+      a_standard_reopen_derives_the_rows_past_the_fold_watermark, with OBL-0420-11 withdrawn by
+      Amendment 5), and Standard barrier drains fold deferred rows before suffix replay (37ecb029a).
+      Adversarial review fixes on Standard deferred rows (368ae70ba and 5ec457b13), each RED at the
+      public/recovery boundary first - online_retention_over_unfolded_checkpoint_recovers_after_crash
+      (RED CorruptData on reopen after crash post-RetentionPrune, GREEN folding up to
+      checkpoint_head under mutation_gate and rebasing composite_publication before RetentionPrune),
+      online_retention_prunes_into_uncheckpointed_suffix_above_folded_checkpoint_and_recovers (RED
+      Held(RowBoundary) wedge when pruning (checkpoint_head, H] above a folded checkpoint, GREEN
+      bounding fold checks by checkpoint_head across crash recovery and post-prune async checkpoint
+      materialization), online_retention_fold_publishes_pending_prefix_before_polling_checkpoint and
+      online_retention_fold_charges_gate_residence (RED Held(CheckpointInFlight) and drain_us == 0,
+      GREEN publishing pending journal prefixes first and charging writer-gate residence into
+      OnlineRetentionPhases), standard_materializations_advance_the_fold_watermark_to_the_head,
+      standard_direct_commit_writes_derived_rows_to_redb_instead_of_deferring, and
+      standard_deferred_rows_count_toward_overlay_ceiling_and_fold_under_pressure. Internal D-003
+      writer hot-path optimizations (755144f51, 7d4aeb0b3, 5ec457b13) batch derived overlay puts,
+      inline <=16 B OverlayValue payloads, drop duplicate CompositeMutationV1 lineage allocations,
+      share one OverlayByteSlab and join sorted AVL batches in one recursive pass, probe
+      Stage::staged_point directly on Hardened commits with flat Vec<Entry> RunBuilder staging and
+      2:1 Snapshot::with_run compaction, read tail COMMITS rows in reverse, and answer segment stubs
+      from inline summaries in write_transaction_materialized_head. On the Eighth C3D gate run
+      (C3D: c3d-standard-8, 8 vCPU, AMD EPYC 9B14, 2026-12-07 03:38 to 04:23 UTC, wp1015 cb3980879
+      release riffdbd cef38ce76f27c449e378d3f60ac1fc2ca72947aa0062f1b097a8ef5d3280ec29 and profiling
+      f89bc8b33c1c3fa9e0304a1e1f633d2d2094c0c9acc32151d3b82eb7b0abde74 against merge-base main
+      fc357f40f release c75e3aba0da199a18c7a68f48ec10cf6d777a2b07fb7c122951ef463e893edf4 and
+      profiling 5a5af68436dc808843bdd40ec72c90e4d52046fbeef938312943b6b23276c2d6, perf-surface
+      ae17053bb006f580d08e3aaf661bfaddab525a720cf64701b68fe2644c7d98d4, quiet precheck loads 0.37
+      and 0.41, five interleaved pairs), 15 of 15 criteria pass (every ADR-0420 gated criterion and
+      every reported Hardened metric) - Standard c32 6125 vs 6135 docs/s (-0.2%, main spread 14.1%,
+      paired median -1.9%), p50 4.79 vs 4.90 ms (-2.2%), p99 7.46 vs 8.21 ms (-9.1%), writer busy
+      137.1 vs 140.1 us/doc (-2.1%), final apply 38.9 vs 29.1 us/doc, frame bytes 5942.0 vs 5938.8
+      B/doc; Standard c1 770 vs 793 docs/s (-2.9%, spread 10.7%, paired median +0.4%), p50 1.28 vs
+      1.24 ms (+3.2%), p99 1.69 vs 1.63 ms (+3.7%), writer busy 367.6 vs 387.9 us/doc (-5.2%),
+      final apply 87.2 vs 63.5 us/doc; Hardened c32 2442 vs 2535 docs/s (-3.7%, spread 4.9%), p50
+      11.63 vs 11.71 ms (-0.7%), p99 21.65 vs 20.48 ms (+5.7%, spread 8.2%), writer busy 337.3 vs
+      322.7 us/doc; Hardened c1 320 vs 325 docs/s (-1.5%, spread 6.5%), p50 3.06 vs 3.04 ms (+0.7%),
+      p99 4.06 vs 3.92 ms (+3.6%, spread 22.4%), writer busy 2717.1 vs 2652.2 us/doc; 300k
+      checkpoint materialization 17.56 to 17.66 s over 28 checkpoints (max fold checkpoint 1.76 to
+      1.77 s) vs main 11.40 to 11.64 s over 16; 2,100,000-document sustained run exited 0 with zero
+      refusals at 5339 docs/s (p50 4.98 ms, p99 9.41 ms, max 1895.8 ms), RSS 425.8 to 489.9 MiB
+      (473.9 MiB at 516,391 commands vs 489.9 MiB at 1,992,761, ratio 1.0337, 5-sample mean ratio
+      1.0550, while main failed at PublishDocument 662,080 with StorageUnavailable at 3746.5 MiB);
+      clean reopen readiness 33, 32, 32 ms (20,000 commands) against 60, 33, 33 ms (2,097,863
+      commands), and SIGKILL reopen near the 524,288-entry map ceiling (~515,798 entries at 150,000
+      documents) 9,724, 9,872, 9,754 ms (138.1 to 138.7 MiB) vs main 13,891, 13,766, 13,878 ms
+      (845.7 to 846.2 MiB). Post-rebase onto main ee128c868 (at 29c7d50ea), ./scripts/acceptance
+      --wp WP-1015 --base main across all 23 crates passed all 28 checks and 7,302 of 7,302 cargo
+      nextest --profile ci tests (26 of 28 steps and 7,301 of 7,302 tests on the initial clean-target
+      pass, followed by building riffdb-client-python-native and the three release container binaries
+      to pass riffdb-testkit-server::public_guarantees and check-container-startup, and 27 of 27
+      steps on ./scripts/acceptance --wp WP-1015 --base main --no-tests).
     decisions_taken:
     - Prune-frame decode bound counts covered events from the tombstone's events_count, since
       segment-owned events have no EVENTS deletes - proposed as ADR-0420 Amendment 2 and accepted at
@@ -45137,6 +45178,28 @@ work_packages:
       keeps its request-deadline wait; the handbook no longer names the pool under RDB-CAPACITY-0102
       (provisional).
     - No demotion derived-row test is added here (provisional) - see hazards.
+    - ADR-0420 Amendments 3 through 7 (accepted on main) - same-process checkpoints reuse
+      writer-derived rows (OBL-0420-10), Hardened commits and Standard checkpoints stage derived
+      rows in an immutable deferred-rows map published atomically with each redb root and folded in
+      sorted batches behind META_COMMAND_ROW_FOLD_WATERMARK (OBL-0420-12 and OBL-0420-13,
+      withdrawing OBL-0420-11), Standard barrier drains fold deferred rows before suffix replay and
+      advance the watermark to the materialized head, Standard direct commits write derived rows
+      directly to redb, Standard deferred-row bytes count toward the overlay ceiling, and online
+      retention bounds fold checks at checkpoint_head, publishes pending journal prefixes before
+      polling completed checkpoints, and charges fold writer-lease residence into
+      OnlineRetentionPhases.
+    - D-003 internal writer hot-path representations (zero durable or public-interface change) -
+      OverlayValue::Inline stores values <=16 B inline inside OverlayNode, CompositeMutationStage
+      retains only (CompositeTableV1, Box<[u8]>) derived lineage keys, stage_derived_puts shares
+      one OverlayByteSlab per batch with a divide-and-conquer prior scan and single-pass recursive
+      AVL join, Hardened direct locator reads probe Stage::staged_point over the begin root with
+      Arc<[u8]> LocatorRow keys and flat Vec<Entry> RunBuilder staging (8-byte key prefixes and 2:1
+      Snapshot::with_run geometric compaction), last_command_segment reads the newest COMMITS row
+      via read_command_range_reverse(..., 1), and write_transaction_materialized_head answers
+      segment stubs from their validated inline segment_summary.
+    - Rebase onto main ee128c868 - the three approved allowed_paths widening commits landed on main
+      (9ff7e3237, 29c70c66a, ee128c868), and dd1ee46ed's NativeLocatorPool-only test_process
+      wrapper left with NativeLocatorPool.
     hazards:
     - The demotion cutover has no derived-row test of its own. A storage-level fixture needs a
       promoted successor's anchor receipt with its minting fact, which only the daemon switchover
