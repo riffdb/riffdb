@@ -21,14 +21,31 @@ amends:
 supersedes: []
 requirements: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
 packages: [WP-1026]
-obligations: []
-# Each obligation below is declared by WP-1026 when its proof lands, as ADR-0424 and ADR-0425 do; the accepted text is unchanged.
-# OBL-0427-1 (owner WP-1026, proof a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress): Through a real riffdbd, a cursor-paged query, an aggregate, a sort-complete pipeline, a live query and an unprotected caller over populations that place every ceiling-th hidden candidate, counted from each resume point, between the same pair of visible rows give decision 7's answers, identical across both populations, including a mapping that reaches the ceiling inside one commit.
-# OBL-0427-2 (owner WP-1026, proof hidden_candidates_charge_no_visible_bound): Through a real riffdbd, a selection, replay, tail, consumer and contextual pull, export page, text search, vector inspection and a query under a grant's max_scan_rows give the same answer with 0 and with ceiling - 1 hidden candidates.
-# OBL-0427-3 (owner WP-1026, proof bounded_progress_renders_on_every_transport): The bounded_progress query result renders, resumes and ends identically through gRPC, MCP, the CLI and each SDK.
-# OBL-0427-4 (owner WP-1026, proof a_protected_scan_over_an_unaligned_index_warns_with_a_span): Compiler snapshot plus semantic assertion: an unaligned protected range, ordered query or selector warns at the binding's span naming the policy and disjunct, compilation succeeds, the bundle bytes and identity equal those without the warning, and the CLI exits 0.
-# OBL-0427-5 (owner WP-1026, proof a_released_position_names_no_hidden_event): Through a real riffdbd, event positions, causing_event_id, cursors, observed_upper, CommitToken and ProjectionFrontier released to C are equal, up to commit-sequence rank, with and without hidden events in the same and neighbouring commits, and an after position resumes at the same visible event.
-# OBL-0427-6 (owner WP-1026, proof projection_progress_and_backlog_are_withheld_from_a_protected_caller): Through a real riffdbd, a protected caller sees no rebuild or build progress counts and APPLY_LAG_SLO for a maintenance backlog; an unprotected caller sees both unchanged.
+obligations:
+  - id: OBL-0427-1
+    package: WP-1026
+    proof: a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
+    says: 'Through a real riffdbd, a cursor-paged query, an aggregate, a sort-complete pipeline, a live query and an unprotected caller over populations that place every ceiling-th hidden candidate, counted from each resume point, between the same pair of visible rows give decision 7''s answers, identical across both populations, including a mapping that reaches the ceiling inside one commit.'
+  - id: OBL-0427-2
+    package: WP-1026
+    proof: hidden_candidates_charge_no_visible_bound
+    says: 'Through a real riffdbd, a selection, replay, tail, consumer and contextual pull, export page, text search, vector inspection and a query under a grant''s max_scan_rows give the same answer with 0 and with ceiling - 1 hidden candidates.'
+  - id: OBL-0427-3
+    package: WP-1026
+    proof: bounded_progress_renders_on_every_transport
+    says: 'The bounded_progress query result renders, resumes and ends identically through gRPC, MCP, the CLI and each SDK.'
+  - id: OBL-0427-4
+    package: WP-1026
+    proof: a_protected_scan_over_an_unaligned_index_warns_with_a_span
+    says: 'Compiler snapshot plus semantic assertion: an unaligned protected range, ordered query or selector warns at the binding''s span naming the policy and disjunct, compilation succeeds, the bundle bytes and identity equal those without the warning, and the CLI exits 0.'
+  - id: OBL-0427-5
+    package: WP-1026
+    proof: a_released_position_names_no_hidden_event
+    says: 'Through a real riffdbd, event positions, causing_event_id, cursors, observed_upper, CommitToken and ProjectionFrontier released to C are equal, up to commit-sequence rank, with and without hidden events in the same and neighbouring commits, and an after position resumes at the same visible event.'
+  - id: OBL-0427-6
+    package: WP-1026
+    proof: projection_progress_and_backlog_are_withheld_from_a_protected_caller
+    says: 'Through a real riffdbd, a protected caller sees no rebuild or build progress counts and APPLY_LAG_SLO for a maintenance backlog; an unprotected caller sees both unchanged.'
 review_triggers:
   - A channel, hidden class or accepted inference is added, removed or widened, or a hidden-work ceiling answer carries rows past the ceiling, a count, position or key.
   - A hidden candidate is charged to a bound a visible answer depends on, or bounded_progress is answered by a query whose public result carries no resumable cursor.

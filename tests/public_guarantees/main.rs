@@ -9,6 +9,7 @@
 //! MCP Streamable HTTP, `riffdb` CLI JSON, and `StableApplicationClient`
 //! verified-TLS gRPC across composed guarantee boundaries.
 
+mod bounded_progress_transport_parity;
 mod command_row_policy_agreement;
 mod hosted_mcp_session_failures;
 mod idempotency_group_epochs;
@@ -225,6 +226,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         mcp_bound_diagnostics::run().await?;
         eprintln!(
             "[public_guarantees] mcp_bound_diagnostics passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "bounded_progress_transport_parity") {
+        let started = Instant::now();
+        bounded_progress_transport_parity::bounded_progress_renders_on_every_transport().await?;
+        eprintln!(
+            "[public_guarantees] bounded_progress_transport_parity passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;
