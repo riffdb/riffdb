@@ -24,7 +24,7 @@ pub(crate) const LOCATOR_VALUE_VERSION: u8 = 1;
 pub(crate) const LOCATOR_VALUE_BYTES: usize = 15;
 
 /// One derived row: its full table key and exact value.
-pub(crate) type LocatorRow = (Vec<u8>, [u8; LOCATOR_VALUE_BYTES]);
+pub(crate) type LocatorRow = (std::sync::Arc<[u8]>, [u8; LOCATOR_VALUE_BYTES]);
 
 fn corrupt() -> StorageError {
     StorageError::new(StorageErrorKind::CorruptData, None)
@@ -100,6 +100,18 @@ pub(crate) fn encode_key(kind: CommandDerivedIndexKindV1, exact_key: &[u8]) -> V
     key.push(kind_tag(kind));
     key.extend_from_slice(exact_key);
     key
+}
+
+fn encode_arc_key(kind: CommandDerivedIndexKindV1, exact_key: &[u8]) -> std::sync::Arc<[u8]> {
+    if let Some(total) = exact_key.len().checked_add(1)
+        && total <= 256
+    {
+        let mut buf = [0_u8; 256];
+        buf[0] = kind_tag(kind);
+        buf[1..total].copy_from_slice(exact_key);
+        return std::sync::Arc::from(&buf[..total]);
+    }
+    std::sync::Arc::from(encode_key(kind, exact_key))
 }
 
 /// The kind a table key names. An empty exact key or unknown kind is corrupt.
@@ -186,7 +198,7 @@ pub(crate) fn segment_rows(
             member: entry.member(),
         };
         rows.push((
-            encode_key(entry.kind(), entry.exact_key()),
+            encode_arc_key(entry.kind(), entry.exact_key()),
             encode_value(entry.kind(), &locator),
         ));
     }
@@ -210,7 +222,7 @@ pub(crate) fn manifest_rows(segment: &StoredCommandSegmentV1) -> Vec<LocatorRow>
                 member: entry.member(),
             };
             (
-                encode_key(entry.kind(), entry.exact_key()),
+                encode_arc_key(entry.kind(), entry.exact_key()),
                 encode_value(entry.kind(), &locator),
             )
         })
@@ -260,7 +272,7 @@ pub(crate) fn insert_rows(
 ) -> Result<(), StorageError> {
     for (key, value) in rows {
         let prior = table
-            .insert(key.as_slice(), value.as_slice())
+            .insert(key.as_ref(), value.as_slice())
             .map_err(|_| corrupt())?;
         if prior.is_some_and(|prior| prior.value() != value.as_slice()) {
             return Err(corrupt());
@@ -276,7 +288,7 @@ pub(crate) fn delete_rows(
     rows: &[LocatorRow],
 ) -> Result<(), StorageError> {
     for (key, value) in rows {
-        let prior = table.remove(key.as_slice()).map_err(|_| corrupt())?;
+        let prior = table.remove(key.as_ref()).map_err(|_| corrupt())?;
         if prior.is_none_or(|prior| prior.value() != value.as_slice()) {
             return Err(corrupt());
         }

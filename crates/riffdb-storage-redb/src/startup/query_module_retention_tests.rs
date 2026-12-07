@@ -608,7 +608,10 @@ fn eligible_prune_advances_without_waiting_for_locator_construction() {
     let prepared =
         crate::retention::prepared::PreparedPrune::prepare(&ports, NonZeroU64::MIN, 1).unwrap();
     assert!(
-        prepared.is_ok(),
+        matches!(
+            prepared,
+            crate::retention::prepared::PrepareOutcome::Ready(_)
+        ),
         "the genuine first command is eligible for pruning"
     );
     drop(prepared);

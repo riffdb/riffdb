@@ -1,6 +1,6 @@
 //! Borrowed inspection of an immutable overlay for admitted provider reads.
 // req: OQ-040
-use super::{CompositeTableV1, FrozenCompositeOverlay, OverlayNode, OverlayValue};
+use super::{CompositeTableV1, FrozenCompositeOverlay, OverlayNode};
 
 /// Exact overlay decision. Checkpoint fallback is distinct from a tombstone.
 #[doc(hidden)]
@@ -24,8 +24,10 @@ impl FrozenCompositeOverlay {
     ) -> BorrowedOverlayPointV1<'_> {
         match self.tables[table.index()].get(key) {
             None => BorrowedOverlayPointV1::Checkpoint,
-            Some(OverlayValue::Tombstone) => BorrowedOverlayPointV1::Tombstone,
-            Some(OverlayValue::Value(value)) => BorrowedOverlayPointV1::Value(value),
+            Some(value) => value.as_bytes().map_or(
+                BorrowedOverlayPointV1::Tombstone,
+                BorrowedOverlayPointV1::Value,
+            ),
         }
     }
 
@@ -69,16 +71,15 @@ fn borrowed_next<'view>(
     if node.key.as_ref() >= end {
         return None;
     }
-    let value = match &node.value {
-        OverlayValue::Tombstone => None,
-        OverlayValue::Value(value) => Some(value.as_ref()),
-    };
+    let value = node.value.as_bytes();
     Some((node.key.as_ref(), value))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{OVERLAY_FAMILY_CONTROL_BYTES, OverlayBytes, PersistentOverlayMap};
+    use super::super::{
+        OVERLAY_FAMILY_CONTROL_BYTES, OverlayBytes, OverlayValue, PersistentOverlayMap,
+    };
     use super::*;
 
     #[test]
@@ -95,7 +96,7 @@ mod tests {
             map.insert(
                 OverlayBytes::try_new(key, &family).unwrap(),
                 value.map_or(OverlayValue::Tombstone, |value| {
-                    OverlayValue::Value(OverlayBytes::try_new(value, &family).unwrap())
+                    OverlayValue::try_new(value, &family).unwrap()
                 }),
             )
             .unwrap();

@@ -75,7 +75,7 @@ pub(super) fn check_commits_row(
     let mut present = 0_u64;
     for (key, expected) in &rows {
         match locators
-            .get(key.as_slice())
+            .get(key.as_ref())
             .map_err(precommit_storage_error)?
         {
             None if deferred => {}

@@ -292,6 +292,12 @@ impl CompositeMutationV1 {
             Self::Delete { expected_hash, .. } => Some(*expected_hash),
         }
     }
+
+    fn into_table_and_key(self) -> (CompositeTableV1, Box<[u8]>) {
+        match self {
+            Self::Put { table, key, .. } | Self::Delete { table, key, .. } => (table, key),
+        }
+    }
 }
 
 /// Immutable identity of the redb checkpoint beneath an overlay.
@@ -701,9 +707,9 @@ pub struct CompositeMutationStage {
     tables: [PersistentOverlayMap; TABLE_COUNT],
     charged_bytes: usize,
     mutations: Vec<CompositeMutationV1>,
-    /// ADR-0420 derived puts: visible to staged reads and tracked in lineage,
+    /// ADR-0420 derived keys: visible to staged reads and tracked in lineage,
     /// never part of the sealed frame.
-    derived: Vec<CompositeMutationV1>,
+    derived: Vec<(CompositeTableV1, Box<[u8]>)>,
     predecessor_lineage: Option<riffdb_types::OwnedCapacitySharedV1<OverlayLineageNode>>,
     predecessor_lineage_bytes: usize,
     staged_lineage_bytes: usize,
@@ -753,8 +759,7 @@ impl CompositeMutationStage {
         validate_overlay_family(&self.tables)?;
         base.validate_entry(mutation.table(), mutation.key(), mutation.value())?;
         let current = match self.tables[mutation.table().index()].get(mutation.key()) {
-            Some(OverlayValue::Value(value)) => Some(value.as_ref().to_vec()),
-            Some(OverlayValue::Tombstone) => None,
+            Some(value) => value.as_bytes().map(<[u8]>::to_vec),
             None => base.read_base(mutation.table(), mutation.key())?,
         };
         self.apply_after_current_validation(mutation, current.as_deref(), false)
@@ -771,21 +776,21 @@ impl CompositeMutationStage {
         if !is_derived_put(&mutation) {
             return Err(StorageValueError::InvalidShape);
         }
-        if matches!(
-            self.tables[mutation.table().index()].get(mutation.key()),
-            Some(OverlayValue::Value(_))
-        ) {
+        if self.tables[mutation.table().index()]
+            .get(mutation.key())
+            .is_some_and(|value| value.as_bytes().is_some())
+        {
             return Err(StorageValueError::IdentityMismatch);
         }
         self.apply_after_current_validation(mutation, None, true)
     }
 
     /// Stages one segment's derived puts into `table` as one batch (ADR-0420
-    /// decision 3): exactly the puts, charges and lineage of
-    /// [`Self::stage_derived`] row by row, validated and admitted against the
-    /// overlay bound once before the tree changes, then inserted in key
-    /// order. A prior private value for any key, including a key repeated in
-    /// `rows`, refuses the whole batch with nothing staged.
+    /// decision 3): the puts, charges and lineage of [`Self::stage_derived`]
+    /// row by row, validated and admitted against the overlay bound once
+    /// before the tree changes, then inserted in one sorted pass. A prior
+    /// private value for any key, including a key repeated in `rows`, refuses
+    /// the whole batch with nothing staged.
     pub fn stage_derived_puts(
         &mut self,
         table: CompositeTableV1,
@@ -798,34 +803,36 @@ impl CompositeMutationStage {
             return Ok(());
         }
         validate_overlay_family(&self.tables)?;
-        let mut order = (0..rows.len()).collect::<Vec<_>>();
-        order.sort_unstable_by(|left, right| rows[*left].0.cmp(rows[*right].0));
-        let map = &self.tables[table.index()];
-        let mut next_charge = self.charged_bytes;
-        let mut next_staged_lineage_bytes = self.staged_lineage_bytes;
+        let mut sorted = rows.to_vec();
+        sorted.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let mut added_charge = 0_usize;
+        let mut added_lineage = 0_usize;
         let mut previous: Option<&[u8]> = None;
-        for &index in &order {
-            let (key, value) = rows[index];
+        for &(key, value) in &sorted {
             if previous == Some(key) {
                 return Err(StorageValueError::IdentityMismatch);
             }
             previous = Some(key);
-            match map.get(key) {
-                Some(OverlayValue::Value(_)) => return Err(StorageValueError::IdentityMismatch),
-                Some(prior) => {
-                    next_charge = next_charge
-                        .checked_sub(entry_charge(key, prior)?)
-                        .ok_or(StorageValueError::SizeOverflow)?;
-                }
-                None => {}
-            }
-            next_charge = next_charge
+            validate_component(key)?;
+            validate_component(value)?;
+            added_charge = added_charge
                 .checked_add(raw_entry_charge(key, Some(value))?)
                 .ok_or(StorageValueError::SizeOverflow)?;
-            next_staged_lineage_bytes = next_staged_lineage_bytes
+            added_lineage = added_lineage
                 .checked_add(lineage_key_charge(key)?)
                 .ok_or(StorageValueError::SizeOverflow)?;
         }
+        let (released_charge, replaced_tombstones) =
+            scan_sorted_priors(self.tables[table.index()].root.as_deref(), &sorted)?;
+        let next_charge = self
+            .charged_bytes
+            .checked_sub(released_charge)
+            .and_then(|n| n.checked_add(added_charge))
+            .ok_or(StorageValueError::SizeOverflow)?;
+        let next_staged_lineage_bytes = self
+            .staged_lineage_bytes
+            .checked_add(added_lineage)
+            .ok_or(StorageValueError::SizeOverflow)?;
         if next_charge
             .checked_add(self.predecessor_lineage_bytes)
             .and_then(|n| n.checked_add(next_staged_lineage_bytes))
@@ -834,44 +841,21 @@ impl CompositeMutationStage {
         {
             return Err(StorageValueError::LimitExceeded);
         }
-        let mut mutations = rows
-            .iter()
-            .map(|&(key, value)| CompositeMutationV1::put(table, key, value).map(Some))
-            .collect::<Result<Vec<_>, _>>()?;
         let family = ensure_overlay_family(&mut self.tables);
+        let keys = OverlayBytes::try_new_batch(&sorted, |(key, _)| key, &family)?;
+        let mut entries = Vec::with_capacity(sorted.len());
+        for (key, &(_, value)) in keys.into_iter().zip(&sorted) {
+            entries.push(Some((key, OverlayValue::try_new(value, &family)?)));
+        }
         let plan = staged_node_plan(&mut self.node_plan, &family);
         let map = &mut self.tables[table.index()];
-        self.derived.reserve(rows.len());
-        for index in order {
-            let (key, value) = rows[index];
-            // Each row's charge and lineage are taken as it is inserted, so an
-            // allocation refusal part way leaves the stage exactly as the
-            // row-by-row path would after the same rows.
-            let charge = raw_entry_charge(key, Some(value))?;
-            let lineage = lineage_key_charge(key)?;
-            let key = OverlayBytes::try_new(key, &family)?;
-            let value = OverlayValue::Value(OverlayBytes::try_new(value, &family)?);
-            let prior = map.insert_replacing_with(key, value, plan)?;
-            let released = match &prior {
-                Some(prior) => entry_charge(rows[index].0, prior)?,
-                None => 0,
-            };
-            self.charged_bytes = self
-                .charged_bytes
-                .checked_sub(released)
-                .and_then(|n| n.checked_add(charge))
-                .ok_or(StorageValueError::SizeOverflow)?;
-            self.staged_lineage_bytes = self
-                .staged_lineage_bytes
-                .checked_add(lineage)
-                .ok_or(StorageValueError::SizeOverflow)?;
-            let mutation = mutations[index]
-                .take()
-                .ok_or(StorageValueError::InvalidShape)?;
-            self.derived.push(mutation);
+        map.insert_sorted_batch(&mut entries, replaced_tombstones, plan)?;
+        self.derived.reserve(sorted.len());
+        for (key, _) in sorted {
+            self.derived.push((table, Box::from(key)));
         }
-        debug_assert_eq!(self.charged_bytes, next_charge);
-        debug_assert_eq!(self.staged_lineage_bytes, next_staged_lineage_bytes);
+        self.charged_bytes = next_charge;
+        self.staged_lineage_bytes = next_staged_lineage_bytes;
         Ok(())
     }
 
@@ -891,9 +875,8 @@ impl CompositeMutationStage {
         self.apply_after_current_validation(mutation, Some(current), true)
     }
 
-    /// The derived puts staged so far, in order.
-    #[must_use]
-    pub fn staged_derived(&self) -> &[CompositeMutationV1] {
+    #[cfg(test)]
+    fn staged_derived_keys(&self) -> &[(CompositeTableV1, Box<[u8]>)] {
         &self.derived
     }
 
@@ -955,7 +938,7 @@ impl CompositeMutationStage {
         let family = ensure_overlay_family(&mut self.tables);
         let entries = &mut self.tables[mutation.table().index()];
         let prior = match entries.get(mutation.key()) {
-            Some(prior @ OverlayValue::Value(current)) if current.as_ref() == value => prior,
+            Some(prior) if prior.as_bytes() == Some(value) => prior,
             _ => return Ok(false),
         };
         let charge = self
@@ -973,7 +956,7 @@ impl CompositeMutationStage {
             return Err(StorageValueError::LimitExceeded);
         }
         let key = OverlayBytes::try_new(mutation.key(), &family)?;
-        let replacement = OverlayValue::Value(OverlayBytes::try_new(representation, &family)?);
+        let replacement = OverlayValue::try_new(representation, &family)?;
         let plan = staged_node_plan(&mut self.node_plan, &family);
         entries.insert_replacing_with(key, replacement, plan)?;
         self.charged_bytes = charge;
@@ -1012,7 +995,7 @@ impl CompositeMutationStage {
         let family = ensure_overlay_family(&mut self.tables);
         let key = OverlayBytes::try_new(mutation.key(), &family)?;
         let replacement = match mutation.value() {
-            Some(value) => OverlayValue::Value(OverlayBytes::try_new(value, &family)?),
+            Some(value) => OverlayValue::try_new(value, &family)?,
             None => OverlayValue::Tombstone,
         };
         let plan = staged_node_plan(&mut self.node_plan, &family);
@@ -1020,7 +1003,7 @@ impl CompositeMutationStage {
         self.charged_bytes = next_charge;
         self.staged_lineage_bytes = next_staged_lineage_bytes;
         if derived {
-            self.derived.push(mutation);
+            self.derived.push(mutation.into_table_and_key());
         } else {
             self.mutations.push(mutation);
         }
@@ -1055,11 +1038,11 @@ impl CompositeMutationStage {
             .checked_add(frame.encoded_bytes)
             .filter(|bytes| *bytes <= MAX_COMPOSITE_SUFFIX_BYTES)
             .ok_or(StorageValueError::LimitExceeded)?;
-        let (lineage, lineage_bytes) = overlay_lineage_successor(
+        let (lineage, lineage_bytes) = overlay_lineage_successor_owned(
             self.predecessor_lineage,
             self.predecessor_lineage_bytes,
             &self.mutations,
-            &self.derived,
+            self.derived,
             self.tables[0].family.as_ref(),
         )?;
         if lineage_bytes
@@ -1186,11 +1169,11 @@ impl CompositeMutationStage {
             .checked_add(frame.encoded_bytes)
             .filter(|bytes| *bytes <= MAX_COMPOSITE_SUFFIX_BYTES)
             .ok_or(StorageValueError::LimitExceeded)?;
-        let (lineage, lineage_bytes) = overlay_lineage_successor(
+        let (lineage, lineage_bytes) = overlay_lineage_successor_owned(
             predecessor_lineage,
             predecessor_lineage_bytes,
             &frame.mutations,
-            &derived,
+            derived,
             tables[0].family.as_ref(),
         )?;
         if lineage_bytes
@@ -1463,8 +1446,9 @@ impl FrozenCompositeOverlay {
     pub fn lookup(&self, table: CompositeTableV1, key: &[u8]) -> OverlayLookup<'_> {
         match self.tables[table.index()].get(key) {
             None => OverlayLookup::Unchanged,
-            Some(OverlayValue::Tombstone) => OverlayLookup::Tombstone,
-            Some(OverlayValue::Value(value)) => OverlayLookup::Value(value),
+            Some(value) => value
+                .as_bytes()
+                .map_or(OverlayLookup::Tombstone, OverlayLookup::Value),
         }
     }
 
@@ -1604,14 +1588,14 @@ where
                 let (key, _) = base.next().ok_or(StorageValueError::InvalidShape)??;
                 last_base_key = Some(key.clone());
                 let (_, value) = overlay.next().ok_or(StorageValueError::InvalidShape)?;
-                if let OverlayValue::Value(value) = value {
-                    rows.push((key, value.as_ref().into()));
+                if let Some(value) = value.as_bytes() {
+                    rows.push((key, value.into()));
                 }
             }
             (Some(_), Some(_)) | (None, Some(_)) => {
                 let (key, value) = overlay.next().ok_or(StorageValueError::InvalidShape)?;
-                if let OverlayValue::Value(value) = value {
-                    rows.push((key.into(), value.as_ref().into()));
+                if let Some(value) = value.as_bytes() {
+                    rows.push((key.into(), value.into()));
                 }
             }
             (Some(_), None) => {
@@ -1691,14 +1675,14 @@ where
                 let (key, _) = base.next().ok_or(StorageValueError::InvalidShape)??;
                 last_base_key = Some(key.clone());
                 let (_, value) = overlay.next().ok_or(StorageValueError::InvalidShape)?;
-                if let OverlayValue::Value(value) = value {
-                    rows.push((key, value.as_ref().into()));
+                if let Some(value) = value.as_bytes() {
+                    rows.push((key, value.into()));
                 }
             }
             (Some(_), Some(_)) | (None, Some(_)) => {
                 let (key, value) = overlay.next().ok_or(StorageValueError::InvalidShape)?;
-                if let OverlayValue::Value(value) = value {
-                    rows.push((key.into(), value.as_ref().into()));
+                if let Some(value) = value.as_bytes() {
+                    rows.push((key.into(), value.into()));
                 }
             }
             (Some(_), None) => {
@@ -1751,6 +1735,12 @@ impl BoundedCompositePage {
         &self.rows
     }
 
+    /// Consumes the page into its canonical merged rows.
+    #[must_use]
+    pub fn into_rows(self) -> Vec<CompositeRow> {
+        self.rows
+    }
+
     /// Returns the number of merge candidates inspected.
     #[must_use]
     pub const fn inspected(&self) -> usize {
@@ -1758,38 +1748,103 @@ impl BoundedCompositePage {
     }
 }
 
-// Each byte allocation is shared independently of its AVL node. Its numerical
-// owner is destroyed after the payload, including when a path-copy replaces it.
-struct OverlayByteAllocation {
+// Byte allocations are shared independently of their AVL nodes; a derived
+// batch shares one slab across its keys so one registration admits the batch.
+struct OverlayByteSlab {
     bytes: Box<[u8]>,
     _ownership: riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember,
 }
 #[derive(Clone)]
-struct OverlayBytes(riffdb_types::OwnedCapacitySharedV1<OverlayByteAllocation>);
+struct OverlayBytes {
+    slab: riffdb_types::OwnedCapacitySharedV1<OverlayByteSlab>,
+    offset: u32,
+    len: u32,
+}
 impl OverlayBytes {
     fn try_new(
         bytes: &[u8],
         family: &riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily,
     ) -> Result<Self, StorageValueError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| StorageValueError::SizeOverflow)?;
         let charge = bytes
             .len()
-            .checked_add(std::mem::size_of::<OverlayByteAllocation>() + 32)
+            .checked_add(std::mem::size_of::<OverlayByteSlab>() + 32)
             .ok_or(StorageValueError::SizeOverflow)?;
         let ownership = family
             .register_member(u64::try_from(charge).map_err(|_| StorageValueError::SizeOverflow)?)
             .map_err(|_| StorageValueError::LimitExceeded)?;
-        Ok(Self(riffdb_types::OwnedCapacitySharedV1::new(
-            OverlayByteAllocation {
+        Ok(Self {
+            slab: riffdb_types::OwnedCapacitySharedV1::new(OverlayByteSlab {
                 bytes: bytes.into(),
                 _ownership: ownership,
-            },
-        )))
+            }),
+            offset: 0,
+            len,
+        })
+    }
+
+    fn try_new_batch<T>(
+        items: &[T],
+        slice_of: impl Fn(&T) -> &[u8],
+        family: &riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily,
+    ) -> Result<Vec<Self>, StorageValueError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut total_bytes = 0_usize;
+        for item in items {
+            total_bytes = total_bytes
+                .checked_add(slice_of(item).len())
+                .ok_or(StorageValueError::SizeOverflow)?;
+        }
+        let _ = u32::try_from(total_bytes).map_err(|_| StorageValueError::SizeOverflow)?;
+        let charge = total_bytes
+            .checked_add(std::mem::size_of::<OverlayByteSlab>() + 32)
+            .ok_or(StorageValueError::SizeOverflow)?;
+        let ownership = family
+            .register_member(u64::try_from(charge).map_err(|_| StorageValueError::SizeOverflow)?)
+            .map_err(|_| StorageValueError::LimitExceeded)?;
+        let mut concat = Vec::with_capacity(total_bytes);
+        let mut ranges = Vec::with_capacity(items.len());
+        for item in items {
+            let slice = slice_of(item);
+            let offset =
+                u32::try_from(concat.len()).map_err(|_| StorageValueError::SizeOverflow)?;
+            let len = u32::try_from(slice.len()).map_err(|_| StorageValueError::SizeOverflow)?;
+            concat.extend_from_slice(slice);
+            ranges.push((offset, len));
+        }
+        let slab = riffdb_types::OwnedCapacitySharedV1::new(OverlayByteSlab {
+            bytes: concat.into_boxed_slice(),
+            _ownership: ownership,
+        });
+        Ok(ranges
+            .into_iter()
+            .map(|(offset, len)| Self {
+                slab: slab.clone(),
+                offset,
+                len,
+            })
+            .collect())
+    }
+
+    fn family(&self) -> &riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily {
+        self.slab._ownership.family()
+    }
+
+    #[cfg(test)]
+    fn same_allocation(&self, other: &Self) -> bool {
+        self.slab.same_allocation(&other.slab)
+            && self.offset == other.offset
+            && self.len == other.len
     }
 }
 impl std::ops::Deref for OverlayBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.0.bytes
+        let start = self.offset as usize;
+        let end = start + self.len as usize;
+        &self.slab.bytes[start..end]
     }
 }
 impl AsRef<[u8]> for OverlayBytes {
@@ -1853,12 +1908,41 @@ fn validate_overlay_family(
 const OVERLAY_FAMILY_CONTROL_BYTES: usize =
     riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily::control_allocation_bytes();
 const OVERLAY_NODE_CONTROL_BYTES: usize = std::mem::size_of::<OverlayNode>() + 32;
-const OVERLAY_BYTE_CONTROL_BYTES: usize = std::mem::size_of::<OverlayByteAllocation>() + 32;
+const OVERLAY_BYTE_CONTROL_BYTES: usize = std::mem::size_of::<OverlayByteSlab>() + 32;
+const INLINE_OVERLAY_VALUE_BYTES: usize = 16;
 
 #[derive(Clone)]
 enum OverlayValue {
     Tombstone,
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_OVERLAY_VALUE_BYTES],
+    },
     Value(OverlayBytes),
+}
+
+impl OverlayValue {
+    fn try_new(
+        bytes: &[u8],
+        family: &riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily,
+    ) -> Result<Self, StorageValueError> {
+        if bytes.len() <= INLINE_OVERLAY_VALUE_BYTES
+            && let Ok(len) = u8::try_from(bytes.len())
+        {
+            let mut inline = [0_u8; INLINE_OVERLAY_VALUE_BYTES];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            return Ok(Self::Inline { len, bytes: inline });
+        }
+        Ok(Self::Value(OverlayBytes::try_new(bytes, family)?))
+    }
+
+    fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Tombstone => None,
+            Self::Inline { len, bytes } => Some(&bytes[..usize::from(*len)]),
+            Self::Value(value) => Some(value.as_ref()),
+        }
+    }
 }
 
 /// Exact persistent publication ancestry used to identify the bounded set of
@@ -1900,15 +1984,46 @@ fn overlay_lineage_successor(
     ),
     StorageValueError,
 > {
+    let derived_keys = derived
+        .iter()
+        .map(|mutation| (mutation.table(), Box::<[u8]>::from(mutation.key())))
+        .collect::<Vec<_>>();
+    overlay_lineage_successor_owned(
+        predecessor,
+        predecessor_bytes,
+        frame_mutations,
+        derived_keys,
+        family,
+    )
+}
+
+fn overlay_lineage_successor_owned(
+    predecessor: Option<riffdb_types::OwnedCapacitySharedV1<OverlayLineageNode>>,
+    predecessor_bytes: usize,
+    frame_mutations: &[CompositeMutationV1],
+    derived: Vec<(CompositeTableV1, Box<[u8]>)>,
+    family: Option<&riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily>,
+) -> Result<
+    (
+        Option<riffdb_types::OwnedCapacitySharedV1<OverlayLineageNode>>,
+        usize,
+    ),
+    StorageValueError,
+> {
     if frame_mutations.is_empty() && derived.is_empty() {
         return Ok((predecessor, predecessor_bytes));
     }
-    let mutations = || frame_mutations.iter().chain(derived);
+    let key_slices = || {
+        frame_mutations
+            .iter()
+            .map(CompositeMutationV1::key)
+            .chain(derived.iter().map(|(_, key)| key.as_ref()))
+    };
     let mutation_count = frame_mutations.len() + derived.len();
     let mut added_bytes = 0_usize;
-    for mutation in mutations() {
+    for key in key_slices() {
         added_bytes = added_bytes
-            .checked_add(lineage_key_charge(mutation.key())?)
+            .checked_add(lineage_key_charge(key)?)
             .ok_or(StorageValueError::SizeOverflow)?;
     }
     let lineage_bytes = predecessor_bytes
@@ -1929,15 +2044,16 @@ fn overlay_lineage_successor(
                 mutation_count.checked_mul(std::mem::size_of::<(CompositeTableV1, Box<[u8]>)>())?,
             )
         })
-        .and_then(|n| mutations().try_fold(n, |n, m| n.checked_add(m.key().len())))
+        .and_then(|n| key_slices().try_fold(n, |n, key| n.checked_add(key.len())))
         .ok_or(StorageValueError::SizeOverflow)?;
     let ownership = family
         .register_member(u64::try_from(actual_bytes).map_err(|_| StorageValueError::SizeOverflow)?)
         .map_err(|_| StorageValueError::LimitExceeded)?;
     let mut keys = Vec::with_capacity(mutation_count);
-    for mutation in mutations() {
+    for mutation in frame_mutations {
         keys.push((mutation.table(), mutation.key().into()));
     }
+    keys.extend(derived);
     Ok((
         Some(riffdb_types::OwnedCapacitySharedV1::new(
             OverlayLineageNode {
@@ -1971,11 +2087,7 @@ fn same_lineage(
 }
 
 fn overlay_values_equal(left: &OverlayValue, right: &OverlayValue) -> bool {
-    match (left, right) {
-        (OverlayValue::Tombstone, OverlayValue::Tombstone) => true,
-        (OverlayValue::Value(left), OverlayValue::Value(right)) => left == right,
-        _ => false,
-    }
+    left.as_bytes() == right.as_bytes()
 }
 
 fn apply_mutations_atomically(
@@ -1995,8 +2107,7 @@ fn apply_mutations_atomically(
         let table_index = mutation.table().index();
         let pending = pending_tables[table_index].get(mutation.key());
         let current = match pending.or_else(|| tables[table_index].get(mutation.key())) {
-            Some(OverlayValue::Value(value)) => Some(value.as_ref().to_vec()),
-            Some(OverlayValue::Tombstone) => None,
+            Some(value) => value.as_bytes().map(<[u8]>::to_vec),
             None => base.read_base(mutation.table(), mutation.key())?,
         };
         validate_before_image(current.as_deref(), mutation.expected_hash())?;
@@ -2018,7 +2129,7 @@ fn apply_mutations_atomically(
         let family = family.as_ref().ok_or(StorageValueError::IdentityMismatch)?;
         let key = OverlayBytes::try_new(mutation.key(), family)?;
         let replacement = match mutation.value() {
-            Some(value) => OverlayValue::Value(OverlayBytes::try_new(value, family)?),
+            Some(value) => OverlayValue::try_new(value, family)?,
             None => OverlayValue::Tombstone,
         };
         pending_tables[table_index].insert(key, replacement);
@@ -2041,8 +2152,7 @@ fn resolve_overlay_point(
 ) -> Result<Option<Vec<u8>>, StorageValueError> {
     match tables[table.index()].get(key) {
         None => base.read_base(table, key),
-        Some(OverlayValue::Tombstone) => Ok(None),
-        Some(OverlayValue::Value(value)) => Ok(Some(value.to_vec())),
+        Some(value) => Ok(value.as_bytes().map(<[u8]>::to_vec)),
     }
 }
 
@@ -2147,6 +2257,19 @@ impl OverlayNodeAdmission {
         }
         Ok(())
     }
+    fn top_up_planned(&mut self, planned: usize) -> Result<(), StorageValueError> {
+        let planned = planned.min(MAX_OVERLAY_NODE_COPIES);
+        self.members
+            .reserve(planned.saturating_sub(self.members.len()));
+        while self.members.len() < planned {
+            self.members.push(
+                self.family
+                    .register_member(OVERLAY_NODE_CONTROL_BYTES as u64)
+                    .map_err(|_| StorageValueError::LimitExceeded)?,
+            );
+        }
+        Ok(())
+    }
     fn take(
         &mut self,
     ) -> Result<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember, StorageValueError>
@@ -2155,6 +2278,15 @@ impl OverlayNodeAdmission {
             self.family.refuse();
             StorageValueError::LimitExceeded
         })
+    }
+    fn take_for_batch(
+        &mut self,
+    ) -> Result<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember, StorageValueError>
+    {
+        if self.members.is_empty() {
+            self.top_up_planned(16)?;
+        }
+        self.take()
     }
 }
 
@@ -2190,7 +2322,7 @@ impl PersistentOverlayMap {
         value: OverlayValue,
     ) -> Result<Option<OverlayValue>, StorageValueError> {
         let mut admission = OverlayNodeAdmission {
-            family: key.0._ownership.family().clone(),
+            family: key.family().clone(),
             members: Vec::new(),
         };
         self.insert_replacing_with(key, value, &mut admission)
@@ -2204,7 +2336,7 @@ impl PersistentOverlayMap {
         value: OverlayValue,
         admission: &mut OverlayNodeAdmission,
     ) -> Result<Option<OverlayValue>, StorageValueError> {
-        let family = key.0._ownership.family();
+        let family = key.family();
         if !admission.family.same_family(family) {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -2216,7 +2348,7 @@ impl PersistentOverlayMap {
             return Err(StorageValueError::IdentityMismatch);
         }
         if let OverlayValue::Value(bytes) = &value
-            && !family.same_family(bytes.0._ownership.family())
+            && !family.same_family(bytes.family())
         {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -2238,6 +2370,36 @@ impl PersistentOverlayMap {
             self.tombstone_count = self.tombstone_count.saturating_sub(1);
         }
         Ok(prior)
+    }
+    fn insert_sorted_batch(
+        &mut self,
+        entries: &mut [Option<(OverlayBytes, OverlayValue)>],
+        replaced_tombstones: usize,
+        admission: &mut OverlayNodeAdmission,
+    ) -> Result<(), StorageValueError> {
+        let Some((first_key, _)) = entries.first().and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        let family = first_key.family().clone();
+        if !admission.family.same_family(&family) {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        if self
+            .family
+            .as_ref()
+            .is_some_and(|current| !current.same_family(&family))
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let height = usize::from(overlay_height(&self.root));
+        if height > MAX_OVERLAY_HEIGHT {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        admission.top_up_planned((4 * height + 8).saturating_add(entries.len() * 2))?;
+        self.family = Some(family);
+        self.root = insert_sorted_nodes(self.root.take(), entries, admission)?;
+        self.tombstone_count = self.tombstone_count.saturating_sub(replaced_tombstones);
+        Ok(())
     }
     #[expect(
         clippy::mutable_key_type,
@@ -2287,11 +2449,11 @@ fn build_balanced_overlay(
     let (key, value) = entries
         .next()
         .expect("balanced overlay length matches its owned iterator");
-    if !family.same_family(key.0._ownership.family()) {
+    if !family.same_family(key.family()) {
         return Err(StorageValueError::IdentityMismatch);
     }
     if let OverlayValue::Value(bytes) = &value
-        && !family.same_family(bytes.0._ownership.family())
+        && !family.same_family(bytes.family())
     {
         return Err(StorageValueError::IdentityMismatch);
     }
@@ -2300,6 +2462,208 @@ fn build_balanced_overlay(
         .register_member(OVERLAY_NODE_CONTROL_BYTES as u64)
         .map_err(|_| StorageValueError::LimitExceeded)?;
     Ok(Some(overlay_node_owned(key, value, left, right, ownership)))
+}
+fn scan_sorted_priors(
+    node: Option<&OverlayNode>,
+    rows: &[(&[u8], &[u8])],
+) -> Result<(usize, usize), StorageValueError> {
+    let Some(node) = node else {
+        return Ok((0, 0));
+    };
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+    match rows.binary_search_by(|(key, _)| (*key).cmp(node.key.as_ref())) {
+        Ok(mid) => {
+            if node.value.as_bytes().is_some() {
+                return Err(StorageValueError::IdentityMismatch);
+            }
+            let own_released = entry_charge(rows[mid].0, &node.value)?;
+            let (left_released, left_tombstones) =
+                scan_sorted_priors(node.left.as_deref(), &rows[..mid])?;
+            let (right_released, right_tombstones) =
+                scan_sorted_priors(node.right.as_deref(), &rows[mid + 1..])?;
+            let released = left_released
+                .checked_add(own_released)
+                .and_then(|n| n.checked_add(right_released))
+                .ok_or(StorageValueError::SizeOverflow)?;
+            Ok((released, left_tombstones + 1 + right_tombstones))
+        }
+        Err(split) => {
+            let (left_released, left_tombstones) =
+                scan_sorted_priors(node.left.as_deref(), &rows[..split])?;
+            let (right_released, right_tombstones) =
+                scan_sorted_priors(node.right.as_deref(), &rows[split..])?;
+            let released = left_released
+                .checked_add(right_released)
+                .ok_or(StorageValueError::SizeOverflow)?;
+            Ok((released, left_tombstones + right_tombstones))
+        }
+    }
+}
+fn build_balanced_from_slice(
+    entries: &mut [Option<(OverlayBytes, OverlayValue)>],
+    admission: &mut OverlayNodeAdmission,
+) -> Result<Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>, StorageValueError> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mid = entries.len() / 2;
+    let (left_slice, rest) = entries.split_at_mut(mid);
+    let (pivot_slot, right_slice) = rest
+        .split_first_mut()
+        .expect("nonempty slice has middle element");
+    let left = build_balanced_from_slice(left_slice, admission)?;
+    let (key, value) = pivot_slot
+        .take()
+        .expect("sorted batch slot not yet consumed");
+    let right = build_balanced_from_slice(right_slice, admission)?;
+    let ownership = admission.take_for_batch()?;
+    Ok(Some(overlay_node_owned(key, value, left, right, ownership)))
+}
+fn owned_overlay_node_for_batch<'a>(
+    node: &'a mut riffdb_types::OwnedCapacitySharedV1<OverlayNode>,
+    admission: &mut OverlayNodeAdmission,
+) -> Result<&'a mut OverlayNode, StorageValueError> {
+    if node.get_mut().is_none() {
+        let ownership = admission.take_for_batch()?;
+        *node = riffdb_types::OwnedCapacitySharedV1::new(OverlayNode {
+            key: node.key.clone(),
+            value: node.value.clone(),
+            height: node.height,
+            left: node.left.clone(),
+            right: node.right.clone(),
+            _ownership: ownership,
+        });
+    }
+    node.get_mut().ok_or_else(|| {
+        admission.family.refuse();
+        StorageValueError::LimitExceeded
+    })
+}
+fn insert_sorted_nodes(
+    node: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    entries: &mut [Option<(OverlayBytes, OverlayValue)>],
+    admission: &mut OverlayNodeAdmission,
+) -> Result<Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>, StorageValueError> {
+    if entries.is_empty() {
+        return Ok(node);
+    }
+    let Some(mut node) = node else {
+        return build_balanced_from_slice(entries, admission);
+    };
+    let position = entries.binary_search_by(|slot| {
+        slot.as_ref()
+            .expect("sorted batch slot not yet consumed")
+            .0
+            .as_ref()
+            .cmp(node.key.as_ref())
+    });
+    let owned = owned_overlay_node_for_batch(&mut node, admission)?;
+    let left = owned.left.take();
+    let right = owned.right.take();
+    let (new_left, new_right) = match position {
+        Ok(mid) => {
+            let (key, value) = entries[mid]
+                .take()
+                .expect("sorted batch slot not yet consumed");
+            owned.key = key;
+            owned.value = value;
+            let (left_slice, rest) = entries.split_at_mut(mid);
+            let right_slice = &mut rest[1..];
+            let new_left = insert_sorted_nodes(left, left_slice, admission)?;
+            let new_right = insert_sorted_nodes(right, right_slice, admission)?;
+            (new_left, new_right)
+        }
+        Err(split) => {
+            let (left_slice, right_slice) = entries.split_at_mut(split);
+            let new_left = insert_sorted_nodes(left, left_slice, admission)?;
+            let new_right = insert_sorted_nodes(right, right_slice, admission)?;
+            (new_left, new_right)
+        }
+    };
+    join_overlay_avl(new_left, node, new_right, admission).map(Some)
+}
+fn rebalance_for_batch(
+    node: riffdb_types::OwnedCapacitySharedV1<OverlayNode>,
+    admission: &mut OverlayNodeAdmission,
+) -> Result<riffdb_types::OwnedCapacitySharedV1<OverlayNode>, StorageValueError> {
+    if admission.members.len() < 8 {
+        admission.top_up_planned(16)?;
+    }
+    rebalance_overlay_node(node, admission)
+}
+fn join_overlay_avl(
+    left: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    mut pivot: riffdb_types::OwnedCapacitySharedV1<OverlayNode>,
+    right: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    admission: &mut OverlayNodeAdmission,
+) -> Result<riffdb_types::OwnedCapacitySharedV1<OverlayNode>, StorageValueError> {
+    let hl = overlay_height(&left);
+    let hr = overlay_height(&right);
+    if hl > hr.saturating_add(1) {
+        return join_overlay_right(left, pivot, right, admission);
+    }
+    if hr > hl.saturating_add(1) {
+        return join_overlay_left(left, pivot, right, admission);
+    }
+    let owned = owned_overlay_node_for_batch(&mut pivot, admission)?;
+    owned.left = left;
+    owned.right = right;
+    update_overlay_height(owned);
+    Ok(pivot)
+}
+fn join_overlay_right(
+    left: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    mut pivot: riffdb_types::OwnedCapacitySharedV1<OverlayNode>,
+    right: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    admission: &mut OverlayNodeAdmission,
+) -> Result<riffdb_types::OwnedCapacitySharedV1<OverlayNode>, StorageValueError> {
+    let mut l = left.expect("join_overlay_right requires taller left tree");
+    let hr = overlay_height(&right);
+    if overlay_height(&l.right) <= hr.saturating_add(1) {
+        let l_owned = owned_overlay_node_for_batch(&mut l, admission)?;
+        let c = l_owned.right.take();
+        let p_owned = owned_overlay_node_for_batch(&mut pivot, admission)?;
+        p_owned.left = c;
+        p_owned.right = right;
+        update_overlay_height(p_owned);
+        let pivot = rebalance_for_batch(pivot, admission)?;
+        l_owned.right = Some(pivot);
+        update_overlay_height(l_owned);
+        return rebalance_for_batch(l, admission);
+    }
+    let l_owned = owned_overlay_node_for_batch(&mut l, admission)?;
+    let l_right = l_owned.right.take();
+    l_owned.right = Some(join_overlay_right(l_right, pivot, right, admission)?);
+    update_overlay_height(l_owned);
+    rebalance_for_batch(l, admission)
+}
+fn join_overlay_left(
+    left: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    mut pivot: riffdb_types::OwnedCapacitySharedV1<OverlayNode>,
+    right: Option<riffdb_types::OwnedCapacitySharedV1<OverlayNode>>,
+    admission: &mut OverlayNodeAdmission,
+) -> Result<riffdb_types::OwnedCapacitySharedV1<OverlayNode>, StorageValueError> {
+    let mut r = right.expect("join_overlay_left requires taller right tree");
+    let hl = overlay_height(&left);
+    if overlay_height(&r.left) <= hl.saturating_add(1) {
+        let r_owned = owned_overlay_node_for_batch(&mut r, admission)?;
+        let c = r_owned.left.take();
+        let p_owned = owned_overlay_node_for_batch(&mut pivot, admission)?;
+        p_owned.left = left;
+        p_owned.right = c;
+        update_overlay_height(p_owned);
+        let pivot = rebalance_for_batch(pivot, admission)?;
+        r_owned.left = Some(pivot);
+        update_overlay_height(r_owned);
+        return rebalance_for_batch(r, admission);
+    }
+    let r_owned = owned_overlay_node_for_batch(&mut r, admission)?;
+    let r_left = r_owned.left.take();
+    r_owned.left = Some(join_overlay_left(left, pivot, r_left, admission)?);
+    update_overlay_height(r_owned);
+    rebalance_for_batch(r, admission)
 }
 fn owned_overlay_node<'a>(
     node: &'a mut riffdb_types::OwnedCapacitySharedV1<OverlayNode>,
@@ -2640,10 +3004,7 @@ fn raw_entry_charge(key: &[u8], value: Option<&[u8]>) -> Result<usize, StorageVa
 
 fn entry_charge(key: &[u8], value: &OverlayValue) -> Result<usize, StorageValueError> {
     key.len()
-        .checked_add(match value {
-            OverlayValue::Tombstone => 1,
-            OverlayValue::Value(value) => value.len(),
-        })
+        .checked_add(value.as_bytes().map_or(1, <[u8]>::len))
         .and_then(|bytes| bytes.checked_add(OVERLAY_ENTRY_OVERHEAD))
         .ok_or(StorageValueError::SizeOverflow)
 }
@@ -2971,11 +3332,7 @@ mod tests {
                 table
                     .range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
                     .map(move |(key, value)| {
-                        let value = match value {
-                            OverlayValue::Value(value) => Some(value.to_vec()),
-                            OverlayValue::Tombstone => None,
-                        };
-                        (index, key.to_vec(), value)
+                        (index, key.to_vec(), value.as_bytes().map(<[u8]>::to_vec))
                     })
             })
             .collect()
@@ -3099,6 +3456,7 @@ mod tests {
                 .map(|(key, value)| (key.as_slice(), value.as_slice()))
                 .collect::<Vec<_>>();
             batch.stage_derived_puts(table, &borrowed).unwrap();
+            assert_avl_valid(batch.tables[table.index()].root.as_deref(), None, None);
             assert_eq!(overlay_rows(&batch), overlay_rows(&single), "round {round}");
             assert_eq!(batch.charged_bytes, single.charged_bytes, "round {round}");
             assert_eq!(
@@ -3109,9 +3467,9 @@ mod tests {
             assert_eq!(batch.staged_lineage_bytes, single.staged_lineage_bytes);
             let keys = |stage: &CompositeMutationStage| {
                 let mut keys = stage
-                    .staged_derived()
+                    .staged_derived_keys()
                     .iter()
-                    .map(|mutation| (mutation.table(), mutation.key().to_vec()))
+                    .map(|(table, key)| (*table, key.to_vec()))
                     .collect::<Vec<_>>();
                 keys.sort();
                 keys
@@ -3122,14 +3480,14 @@ mod tests {
             overlay_rows(&batch),
             batch.charged_bytes,
             batch.staged_lineage_bytes,
-            batch.staged_derived().len(),
+            batch.staged_derived_keys().len(),
         );
         let unchanged = |stage: &CompositeMutationStage| {
             (
                 overlay_rows(stage),
                 stage.charged_bytes,
                 stage.staged_lineage_bytes,
-                stage.staged_derived().len(),
+                stage.staged_derived_keys().len(),
             )
         };
         // A key the stage already holds, behind a fresh key.
@@ -3766,9 +4124,7 @@ mod tests {
                 .map(|key| {
                     (
                         OverlayBytes::try_new(&key.to_be_bytes(), &family).unwrap(),
-                        OverlayValue::Value(
-                            OverlayBytes::try_new(&key.to_be_bytes(), &family).unwrap(),
-                        ),
+                        OverlayValue::try_new(&key.to_be_bytes(), &family).unwrap(),
                     )
                 })
                 .collect(),
@@ -3796,9 +4152,7 @@ mod tests {
             stage
                 .insert(
                     key.clone(),
-                    OverlayValue::Value(
-                        OverlayBytes::try_new(&value.to_be_bytes(), &family).unwrap(),
-                    ),
+                    OverlayValue::try_new(&value.to_be_bytes(), &family).unwrap(),
                 )
                 .unwrap();
             assert_eq!(
@@ -3806,8 +4160,9 @@ mod tests {
                 private_path,
                 "private updates must not copy tree nodes"
             );
-            assert!(
-                matches!(predecessor.get(&key), Some(OverlayValue::Value(bytes)) if bytes.as_ref() == 1_u64.to_be_bytes())
+            assert_eq!(
+                predecessor.get(&key).and_then(OverlayValue::as_bytes),
+                Some(1_u64.to_be_bytes().as_slice())
             );
         }
         // Unchanged subtrees are still shared with the frozen predecessor.
@@ -3844,7 +4199,7 @@ mod tests {
             let entry = |family: &PhysicalOwnershipFamily| {
                 (
                     OverlayBytes::try_new(&bytes, family).unwrap(),
-                    OverlayValue::Value(OverlayBytes::try_new(&value, family).unwrap()),
+                    OverlayValue::try_new(&value, family).unwrap(),
                 )
             };
             let (key_bytes, value_bytes) = entry(&fresh);
@@ -3868,9 +4223,10 @@ mod tests {
         );
         for key in 0_u16..1_000 {
             let bytes = key.to_be_bytes();
-            let value = |map: &PersistentOverlayMap| match map.get(&bytes) {
-                Some(OverlayValue::Value(value)) => Some(value.as_ref().to_vec()),
-                _ => None,
+            let value = |map: &PersistentOverlayMap| {
+                map.get(&bytes)
+                    .and_then(OverlayValue::as_bytes)
+                    .map(<[u8]>::to_vec)
             };
             assert_eq!(value(&by_plan), value(&by_insertion), "key {key}");
         }
@@ -3950,19 +4306,17 @@ mod tests {
             for key in keys {
                 map.insert(
                     OverlayBytes::try_new(&key.to_be_bytes(), &family).unwrap(),
-                    OverlayValue::Value(
-                        OverlayBytes::try_new(&key.to_be_bytes(), &family).unwrap(),
-                    ),
+                    OverlayValue::try_new(&key.to_be_bytes(), &family).unwrap(),
                 )
                 .unwrap();
             }
             let root = map.root.as_ref().expect("nonempty map");
             assert!(root.height <= 14, "AVL height was {}", root.height);
             for key in [0_u16, 1, 2_047, 4_095] {
-                assert!(matches!(
-                    map.get(&key.to_be_bytes()),
-                    Some(OverlayValue::Value(value)) if value.as_ref() == key.to_be_bytes()
-                ));
+                assert_eq!(
+                    map.get(&key.to_be_bytes()).and_then(OverlayValue::as_bytes),
+                    Some(key.to_be_bytes().as_slice())
+                );
             }
             let rows: Vec<u16> = map
                 .range(
@@ -3973,5 +4327,71 @@ mod tests {
                 .collect();
             assert_eq!(rows, (1_000..1_100).collect::<Vec<_>>());
         }
+    }
+
+    fn assert_avl_valid<'a>(
+        node: Option<&'a OverlayNode>,
+        lower: Option<&'a [u8]>,
+        upper: Option<&'a [u8]>,
+    ) -> u16 {
+        let Some(node) = node else {
+            return 0;
+        };
+        let key = node.key.as_ref();
+        if let Some(lower) = lower {
+            assert!(lower < key, "AVL key order violated on lower bound");
+        }
+        if let Some(upper) = upper {
+            assert!(key < upper, "AVL key order violated on upper bound");
+        }
+        let hl = assert_avl_valid(node.left.as_deref(), lower, Some(key));
+        let hr = assert_avl_valid(node.right.as_deref(), Some(key), upper);
+        assert!(
+            hl.abs_diff(hr) <= 1,
+            "AVL balance violated: left={hl} right={hr}"
+        );
+        let expected_height = hl.max(hr) + 1;
+        assert_eq!(node.height, expected_height, "AVL stored height mismatch");
+        expected_height
+    }
+
+    #[test]
+    fn batch_derived_puts_preserve_avl_invariants_under_skewed_and_interleaved_loads() {
+        let predecessor = CompositeOverlayBuilder::new(checkpoint()).freeze();
+        let mut stage = CompositeMutationStage::new(&predecessor);
+        let table = CompositeTableV1::CommandLocators;
+        // 1. Ascending skewed batches (exercises join_overlay_right).
+        for batch_idx in 0_u16..30 {
+            let owned = (0_u16..16)
+                .map(|i| {
+                    let k = (batch_idx * 100 + i).to_be_bytes();
+                    (k, [7_u8; 15])
+                })
+                .collect::<Vec<_>>();
+            let refs = owned
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect::<Vec<_>>();
+            stage.stage_derived_puts(table, &refs).unwrap();
+            assert_avl_valid(stage.tables[table.index()].root.as_deref(), None, None);
+        }
+        // 2. Descending skewed batches before existing keys (exercises join_overlay_left).
+        let mut desc_stage = CompositeMutationStage::new(&predecessor);
+        for batch_idx in (1_u16..=30).rev() {
+            let owned = (0_u16..16)
+                .map(|i| {
+                    let k = (batch_idx * 100 + i).to_be_bytes();
+                    (k, [9_u8; 15])
+                })
+                .collect::<Vec<_>>();
+            let refs = owned
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect::<Vec<_>>();
+            desc_stage.stage_derived_puts(table, &refs).unwrap();
+            assert_avl_valid(desc_stage.tables[table.index()].root.as_deref(), None, None);
+        }
+        assert_eq!(overlay_rows(&stage).len(), 30 * 16);
+        assert_eq!(overlay_rows(&desc_stage).len(), 30 * 16);
     }
 }

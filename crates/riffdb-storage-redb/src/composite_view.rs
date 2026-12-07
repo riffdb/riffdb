@@ -269,17 +269,32 @@ impl RedbCompositeMutationStage {
         &mut self,
         rows: &[crate::command_locators::LocatorRow],
     ) -> Result<(), StorageError> {
-        // One batch per segment: the same puts, admitted once and inserted in
-        // key order.
+        // One batch per derived table: admitted once and inserted in key order.
         let puts = rows
             .iter()
-            .map(|(key, value)| (key.as_slice(), &value[..]))
+            .map(|(key, value)| (key.as_ref(), &value[..]))
             .collect::<Vec<_>>();
         self.stage
             .stage_derived_puts(CompositeTableV1::CommandLocators, &puts)
             .map_err(corrupt_value)?;
-        for event_key in crate::outbox_pending::segment_event_keys(rows) {
-            self.stage_pending_put(crate::outbox_pending::STATE_PENDING, &event_key)?;
+        let pending_kind = crate::command_locators::kind_tag(
+            riffdb_storage_api::CommandDerivedIndexKindV1::PendingOutbox,
+        );
+        let pending_keys = rows
+            .iter()
+            .filter(|(key, _)| key.first() == Some(&pending_kind))
+            .map(|(key, _)| {
+                crate::outbox_pending::encode_key(crate::outbox_pending::STATE_PENDING, &key[1..])
+            })
+            .collect::<Vec<_>>();
+        if !pending_keys.is_empty() {
+            let pending_puts = pending_keys
+                .iter()
+                .map(|key| (key.as_slice(), crate::outbox_pending::VALUE.as_slice()))
+                .collect::<Vec<_>>();
+            self.stage
+                .stage_derived_puts(CompositeTableV1::OutboxPending, &pending_puts)
+                .map_err(corrupt_value)?;
         }
         Ok(())
     }
@@ -327,13 +342,13 @@ impl RedbCompositeMutationStage {
     }
 
     fn stage_pending_put(&mut self, state: u8, event_key: &[u8]) -> Result<(), StorageError> {
-        let put = riffdb_storage_api::CompositeMutationV1::put(
-            CompositeTableV1::OutboxPending,
-            crate::outbox_pending::encode_key(state, event_key),
-            crate::outbox_pending::VALUE.to_vec(),
-        )
-        .map_err(corrupt_value)?;
-        self.stage.stage_derived(put).map_err(corrupt_value)
+        let key = crate::outbox_pending::encode_key(state, event_key);
+        self.stage
+            .stage_derived_puts(
+                CompositeTableV1::OutboxPending,
+                &[(key.as_slice(), crate::outbox_pending::VALUE.as_slice())],
+            )
+            .map_err(corrupt_value)
     }
 
     /// Validates a prune against the actual pinned view, resolving command
@@ -565,6 +580,60 @@ impl RedbCompositeMutationStage {
         );
         self.stage
             .merge_bounded(
+                table,
+                rows,
+                start_inclusive,
+                end_exclusive,
+                max_rows,
+                max_inspected.saturating_add(
+                    self.stage
+                        .table_tombstone_count(table)
+                        .max(riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS),
+                ),
+            )
+            .map_err(corrupt_value)
+    }
+
+    pub(crate) fn merge_bounded_reverse(
+        &self,
+        table: CompositeTableV1,
+        start_inclusive: &[u8],
+        end_exclusive: Option<&[u8]>,
+        max_rows: usize,
+        max_inspected: usize,
+    ) -> Result<BoundedCompositePage, StorageError> {
+        let base = self
+            .root
+            .journal_byte_table(journal_table(table))
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
+            .map_err(table_error)?;
+        let end = end_exclusive
+            .map(std::ops::Bound::Excluded)
+            .unwrap_or(std::ops::Bound::Unbounded);
+        let rows = base
+            .range::<&[u8]>((std::ops::Bound::Included(start_inclusive), end))
+            .map_err(precommit_storage_error)?
+            .rev()
+            .map(|row| {
+                row.map(|(key, value)| {
+                    (
+                        key.value().to_vec().into_boxed_slice(),
+                        value.value().to_vec().into_boxed_slice(),
+                    )
+                })
+                .map_err(invalid_shape)
+            });
+        let rows = crate::deferred_rows::merge_range(
+            self.root.deferred_rows(),
+            journal_table(table),
+            start_inclusive,
+            end_exclusive,
+            true,
+            rows,
+            || StorageValueError::InvalidShape,
+        );
+        self.stage
+            .merge_bounded_reverse(
                 table,
                 rows,
                 start_inclusive,

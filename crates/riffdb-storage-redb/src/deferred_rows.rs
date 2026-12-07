@@ -20,7 +20,6 @@
 //! `OUTBOX_STATUS` past the watermark (Amendment 5 item 3).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -124,8 +123,23 @@ pub(crate) type Change = Option<Value>;
 
 #[derive(Clone, Debug)]
 struct Entry {
+    prefix: u64,
     key: Arc<[u8]>,
     value: Change,
+}
+
+fn key_prefix(key: &[u8]) -> u64 {
+    let mut bytes = [0_u8; 8];
+    let take = key.len().min(8);
+    bytes[..take].copy_from_slice(&key[..take]);
+    u64::from_be_bytes(bytes)
+}
+
+fn cmp_entry_key(entry: &Entry, target_prefix: u64, key: &[u8]) -> Ordering {
+    entry
+        .prefix
+        .cmp(&target_prefix)
+        .then_with(|| entry.key.as_ref().cmp(key))
 }
 
 fn entry_bytes(key: &[u8]) -> usize {
@@ -149,17 +163,21 @@ impl Run {
 
     fn get(&self, table: DeferredTable, key: &[u8]) -> Option<&Entry> {
         let entries = &self.tables[table.slot()];
+        let target_prefix = key_prefix(key);
         entries
-            .binary_search_by(|entry| entry.key.as_ref().cmp(key))
+            .binary_search_by(|entry| cmp_entry_key(entry, target_prefix, key))
             .ok()
             .map(|index| &entries[index])
     }
 
     fn bounds(&self, table: DeferredTable, start: &[u8], end: Option<&[u8]>) -> (usize, usize) {
         let entries = &self.tables[table.slot()];
-        let lo = entries.partition_point(|entry| entry.key.as_ref() < start);
+        let start_prefix = key_prefix(start);
+        let lo = entries
+            .partition_point(|entry| cmp_entry_key(entry, start_prefix, start) == Ordering::Less);
         let hi = end.map_or(entries.len(), |end| {
-            entries.partition_point(|entry| entry.key.as_ref() < end)
+            let end_prefix = key_prefix(end);
+            entries.partition_point(|entry| cmp_entry_key(entry, end_prefix, end) == Ordering::Less)
         });
         (lo, hi.max(lo))
     }
@@ -175,21 +193,23 @@ impl Run {
             let (mut i, mut j) = (0, 0);
             while i < a.len() || j < b.len() {
                 let next = match (a.get(i), b.get(j)) {
-                    (Some(x), Some(y)) => match x.key.cmp(&y.key) {
-                        Ordering::Less => {
-                            i += 1;
-                            x
+                    (Some(x), Some(y)) => {
+                        match x.prefix.cmp(&y.prefix).then_with(|| x.key.cmp(&y.key)) {
+                            Ordering::Less => {
+                                i += 1;
+                                x
+                            }
+                            Ordering::Greater => {
+                                j += 1;
+                                y
+                            }
+                            Ordering::Equal => {
+                                i += 1;
+                                j += 1;
+                                y
+                            }
                         }
-                        Ordering::Greater => {
-                            j += 1;
-                            y
-                        }
-                        Ordering::Equal => {
-                            i += 1;
-                            j += 1;
-                            y
-                        }
-                    },
+                    }
                     (Some(x), None) => {
                         i += 1;
                         x
@@ -240,28 +260,82 @@ fn pending_event_sequence(key: &[u8]) -> Option<u64> {
 /// One direct transaction's staged changes, newest change of a key winning.
 #[derive(Debug, Default)]
 pub(crate) struct RunBuilder {
-    tables: [BTreeMap<Arc<[u8]>, Change>; 2],
+    tables: [Vec<Entry>; 2],
     last_sequence: u64,
+}
+
+fn compact_entries(mut entries: Vec<Entry>) -> Vec<Entry> {
+    if entries.len() <= 1 {
+        return entries;
+    }
+    entries.sort_by(|left, right| {
+        left.prefix
+            .cmp(&right.prefix)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    let mut write = 0_usize;
+    for read in 1..entries.len() {
+        if entries[write].prefix == entries[read].prefix && entries[write].key == entries[read].key
+        {
+            entries[write].value = entries[read].value;
+        } else {
+            write += 1;
+            if write != read {
+                entries.swap(write, read);
+            }
+        }
+    }
+    entries.truncate(write + 1);
+    entries
 }
 
 impl RunBuilder {
     pub(crate) fn is_empty(&self) -> bool {
-        self.tables.iter().all(BTreeMap::is_empty)
+        self.tables.iter().all(Vec::is_empty)
     }
 
+    pub(crate) fn reserve(&mut self, table: DeferredTable, additional: usize) {
+        self.tables[table.slot()].reserve(additional);
+    }
+
+    pub(crate) fn put_arc(
+        &mut self,
+        table: DeferredTable,
+        key: Arc<[u8]>,
+        value: &[u8],
+    ) -> Result<(), StorageError> {
+        let value = Value::new(value)?;
+        let prefix = key_prefix(&key);
+        self.tables[table.slot()].push(Entry {
+            prefix,
+            key,
+            value: Some(value),
+        });
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn put(
         &mut self,
         table: DeferredTable,
         key: &[u8],
         value: &[u8],
     ) -> Result<(), StorageError> {
-        let value = Value::new(value)?;
-        self.tables[table.slot()].insert(Arc::from(key), Some(value));
-        Ok(())
+        self.put_arc(table, Arc::from(key), value)
     }
 
+    pub(crate) fn tombstone_arc(&mut self, table: DeferredTable, key: Arc<[u8]>) {
+        let prefix = key_prefix(&key);
+        self.tables[table.slot()].push(Entry {
+            prefix,
+            key,
+            value: None,
+        });
+    }
+
+    #[cfg(test)]
     pub(crate) fn tombstone(&mut self, table: DeferredTable, key: &[u8]) {
-        self.tables[table.slot()].insert(Arc::from(key), None);
+        self.tombstone_arc(table, Arc::from(key));
     }
 
     /// Records that this run holds the rows of a segment ending at `sequence`.
@@ -270,30 +344,42 @@ impl RunBuilder {
     }
 
     pub(crate) fn get(&self, table: DeferredTable, key: &[u8]) -> Option<Change> {
-        self.tables[table.slot()].get(key).copied()
+        let entries = &self.tables[table.slot()];
+        if entries.is_empty() {
+            return None;
+        }
+        let target_prefix = key_prefix(key);
+        entries
+            .iter()
+            .rev()
+            .find(|entry| entry.prefix == target_prefix && entry.key.as_ref() == key)
+            .map(|entry| entry.value)
     }
 
     fn range(&self, table: DeferredTable, start: &[u8], end: Option<&[u8]>) -> Vec<Entry> {
-        let upper = end.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-        self.tables[table.slot()]
-            .range::<[u8], _>((std::ops::Bound::Included(start), upper))
-            .map(|(key, value)| Entry {
-                key: Arc::clone(key),
-                value: *value,
+        let entries = &self.tables[table.slot()];
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let matching = entries
+            .iter()
+            .filter(|entry| {
+                let k = entry.key.as_ref();
+                k >= start && end.is_none_or(|end| k < end)
             })
-            .collect()
+            .cloned()
+            .collect::<Vec<_>>();
+        compact_entries(matching)
     }
 
     pub(crate) fn finish(self) -> Run {
         let mut bytes = 0_usize;
         let tables = self.tables.map(|table| {
-            table
-                .into_iter()
-                .map(|(key, value)| {
-                    bytes = bytes.saturating_add(entry_bytes(&key));
-                    Entry { key, value }
-                })
-                .collect::<Vec<_>>()
+            let compacted = compact_entries(table);
+            for entry in &compacted {
+                bytes = bytes.saturating_add(entry_bytes(&entry.key));
+            }
+            compacted
         });
         Run {
             tables,
@@ -404,7 +490,7 @@ impl Snapshot {
         while runs.len() >= 2 {
             let newer = &runs[runs.len() - 1];
             let older = &runs[runs.len() - 2];
-            if older.entries() > newer.entries()
+            if older.entries() > newer.entries().saturating_mul(2)
                 || older.entries().saturating_add(newer.entries()) > max_run
             {
                 break;
@@ -579,7 +665,11 @@ impl MapCursor {
                 }
             }
         }
-        Some(Entry { key, value })
+        Some(Entry {
+            prefix: key_prefix(&key),
+            key,
+            value,
+        })
     }
 
     fn peek(&mut self) -> Option<&Entry> {
@@ -771,11 +861,17 @@ impl Limits {
 
     /// A Standard source handle's limits (Amendment 7 item 2).
     pub(crate) fn use_standard(&self) {
-        let mut start = STANDARD_FOLD_START_ENTRIES;
-        let mut batch = STANDARD_FOLD_BATCH_MAX_ENTRIES;
-        let mut wait_bytes = WRITER_WAIT_BYTES;
+        #[cfg(not(feature = "test-fixtures"))]
+        let (start, batch, wait_bytes) = (
+            STANDARD_FOLD_START_ENTRIES,
+            STANDARD_FOLD_BATCH_MAX_ENTRIES,
+            WRITER_WAIT_BYTES,
+        );
         #[cfg(feature = "test-fixtures")]
-        {
+        let (start, batch, wait_bytes) = {
+            let mut start = STANDARD_FOLD_START_ENTRIES;
+            let mut batch = STANDARD_FOLD_BATCH_MAX_ENTRIES;
+            let mut wait_bytes = WRITER_WAIT_BYTES;
             if let Some(lowered) = crate::capacity_fixture::standard_fold_start_entries() {
                 start = lowered;
                 batch = lowered.saturating_mul(2).max(2);
@@ -783,7 +879,8 @@ impl Limits {
             if let Some(ceiling) = crate::capacity_fixture::standard_overlay_ceiling_bytes() {
                 wait_bytes = ceiling / 2;
             }
-        }
+            (start, batch, wait_bytes)
+        };
         self.fold_start_entries
             .store(start, AtomicOrdering::Release);
         self.fold_batch_entries
@@ -1333,6 +1430,13 @@ impl Stage {
         self.run
             .get(table, key)
             .or_else(|| self.base.point(table, key))
+    }
+
+    /// The newest change this transaction itself staged for `key`, ignoring
+    /// `base` (for a caller that merges over its begin root, which already
+    /// carries `base`).
+    pub(crate) fn staged_point(&self, table: DeferredTable, key: &[u8]) -> Option<Change> {
+        self.run.get(table, key)
     }
 
     pub(crate) fn merge<I, E>(

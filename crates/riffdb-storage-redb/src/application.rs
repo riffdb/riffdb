@@ -288,13 +288,9 @@ pub(crate) fn last_command_segment(
     let start = encode_application_sequence_key(first);
     let mut end = encode_application_sequence_key(last).to_vec();
     end.push(0);
-    let rows = access.read_command_range(
-        JournalTable::Commits,
-        start.as_slice(),
-        &end,
-        riffdb_storage_api::MAX_STAGED_COMMANDS.saturating_add(1),
-    )?;
-    let Some((key, value)) = rows.into_iter().next_back() else {
+    let rows =
+        access.read_command_range_reverse(JournalTable::Commits, start.as_slice(), &end, 1)?;
+    let Some((key, value)) = rows.into_iter().next() else {
         return Ok(None);
     };
     Ok(crate::command_locator_read::segment_from_row(

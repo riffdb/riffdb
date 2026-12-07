@@ -62,8 +62,7 @@ fn overlay_path_copies_share_payload_owners_and_release_after_last_physical_refe
             original.tables[table]
                 .key(key)
                 .unwrap()
-                .0
-                .same_allocation(&successor.tables[table].key(key).unwrap().0)
+                .same_allocation(successor.tables[table].key(key).unwrap())
         );
         let (Some(OverlayValue::Value(old)), Some(OverlayValue::Value(new))) = (
             original.tables[table].get(key),
@@ -71,7 +70,7 @@ fn overlay_path_copies_share_payload_owners_and_release_after_last_physical_refe
         ) else {
             panic!("retained values");
         };
-        assert!(old.0.same_allocation(&new.0));
+        assert!(old.same_allocation(new));
     }
     admit_family(&family, &budget);
     let after = budget.observation().unwrap().owned_bytes;
@@ -146,7 +145,7 @@ fn rebased_overlay_keeps_original_byte_owners_with_distinct_new_node_owners() {
     let table = CompositeTableV1::Entities.index();
     let old = original.tables[table].key(b"b".as_slice()).unwrap();
     let new = rebased.tables[table].key(b"b".as_slice()).unwrap();
-    assert!(old.0.same_allocation(&new.0));
+    assert!(old.same_allocation(new));
     assert!(
         !original.tables[table]
             .root

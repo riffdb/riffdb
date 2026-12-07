@@ -579,9 +579,12 @@ fn prepared_prune_revalidation_abandons_a_stale_watermark_without_writes() {
         seed_command(&ports, CommitSequence::new(sequence).unwrap(), 0);
     }
     let retain = std::num::NonZeroU64::new(1).unwrap();
-    let prepared = crate::retention::prepared::PreparedPrune::prepare(&ports, retain, 1)
-        .expect("prepare against old watermark")
-        .expect("prunable prefix");
+    let crate::retention::prepared::PrepareOutcome::Ready(prepared) =
+        crate::retention::prepared::PreparedPrune::prepare(&ports, retain, 1)
+            .expect("prepare against old watermark")
+    else {
+        panic!("prunable prefix");
+    };
     assert_eq!(
         ports
             .online_retention_step(retain, std::num::NonZeroU64::new(1).unwrap())

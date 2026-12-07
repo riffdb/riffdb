@@ -197,9 +197,9 @@ impl SharedRedb {
             if let Some(state) =
                 crate::outbox_pending::state_for_status(status.as_ref().map(|row| row.value()))?
             {
-                run.put(
+                run.put_arc(
                     DeferredTable::OutboxPending,
-                    &crate::outbox_pending::encode_key(state, event_key),
+                    crate::outbox_pending::encode_arc_key(state, event_key),
                     &crate::outbox_pending::VALUE,
                 )?;
             }
@@ -219,11 +219,15 @@ impl SharedRedb {
                 continue;
             };
             let rows = crate::command_locators::segment_rows(&segment)?;
+            let pending_kind = crate::command_locators::kind_tag(
+                riffdb_storage_api::CommandDerivedIndexKindV1::PendingOutbox,
+            );
+            run.reserve(DeferredTable::CommandLocators, rows.len());
             for (key, value) in &rows {
-                run.put(DeferredTable::CommandLocators, key, value)?;
-            }
-            for event_key in crate::outbox_pending::segment_event_keys(&rows) {
-                pending(&mut run, &event_key)?;
+                run.put_arc(DeferredTable::CommandLocators, Arc::clone(key), value)?;
+                if key.first() == Some(&pending_kind) {
+                    pending(&mut run, &key[1..])?;
+                }
             }
             run.note_segment(segment.last_commit_sequence().get());
             run_rows = run_rows.saturating_add(rows.len().saturating_mul(2));

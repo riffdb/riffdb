@@ -341,8 +341,8 @@ impl CapturedImmediateWrite {
         rows: &[crate::command_locators::LocatorRow],
     ) -> Result<(), StorageError> {
         use crate::deferred_rows::DeferredTable;
-        let event_keys = crate::outbox_pending::segment_event_keys(rows);
         let Some(mut stage) = self.deferral()? else {
+            let event_keys = crate::outbox_pending::segment_event_keys(rows);
             crate::command_locators::insert_segment_rows(&self.transaction, rows)?;
             return crate::outbox_pending::insert_pending(&self.transaction, &event_keys);
         };
@@ -359,16 +359,27 @@ impl CapturedImmediateWrite {
             }
             Some(_) => {}
         }
+        let pending_kind = crate::command_locators::kind_tag(
+            riffdb_storage_api::CommandDerivedIndexKindV1::PendingOutbox,
+        );
         let run = stage.run_mut();
+        run.reserve(DeferredTable::CommandLocators, rows.len());
         for (key, value) in rows {
-            run.put(DeferredTable::CommandLocators, key, value)?;
-        }
-        for event_key in &event_keys {
-            run.put(
-                DeferredTable::OutboxPending,
-                &crate::outbox_pending::encode_key(crate::outbox_pending::STATE_PENDING, event_key),
-                &crate::outbox_pending::VALUE,
+            run.put_arc(
+                DeferredTable::CommandLocators,
+                std::sync::Arc::clone(key),
+                value,
             )?;
+            if key.first() == Some(&pending_kind) {
+                run.put_arc(
+                    DeferredTable::OutboxPending,
+                    crate::outbox_pending::encode_arc_key(
+                        crate::outbox_pending::STATE_PENDING,
+                        &key[1..],
+                    ),
+                    &crate::outbox_pending::VALUE,
+                )?;
+            }
         }
         run.note_segment(last_sequence);
         Ok(())
@@ -394,9 +405,9 @@ impl CapturedImmediateWrite {
                         .watermark()
                         .is_some_and(|watermark| sequence > watermark) =>
                 {
-                    stage.run_mut().put(
+                    stage.run_mut().put_arc(
                         DeferredTable::OutboxPending,
-                        &crate::outbox_pending::encode_key(
+                        crate::outbox_pending::encode_arc_key(
                             crate::outbox_pending::STATE_PENDING,
                             event_key,
                         ),
@@ -439,14 +450,14 @@ impl CapturedImmediateWrite {
         };
         let (delete, put) = crate::outbox_pending::status_change(prior, next)?;
         if let Some(state) = delete {
-            let key = crate::outbox_pending::encode_key(state, event_key);
+            let key = crate::outbox_pending::encode_arc_key(state, event_key);
             let present = match stage.point(DeferredTable::OutboxPending, &key) {
                 Some(change) => change.is_some(),
                 None => self
                     .transaction
                     .open_table(crate::layout::OUTBOX_PENDING)
                     .map_err(table_error)?
-                    .get(key.as_slice())
+                    .get(key.as_ref())
                     .map_err(precommit_storage_error)?
                     .is_some(),
             };
@@ -455,12 +466,12 @@ impl CapturedImmediateWrite {
             }
             stage
                 .run_mut()
-                .tombstone(DeferredTable::OutboxPending, &key);
+                .tombstone_arc(DeferredTable::OutboxPending, key);
         }
         if let Some(state) = put {
-            stage.run_mut().put(
+            stage.run_mut().put_arc(
                 DeferredTable::OutboxPending,
-                &crate::outbox_pending::encode_key(state, event_key),
+                crate::outbox_pending::encode_arc_key(state, event_key),
                 &crate::outbox_pending::VALUE,
             )?;
         }
@@ -475,10 +486,11 @@ impl CapturedImmediateWrite {
         &self.transaction
     }
 
-    /// The change this deferring transaction's own rows or its begin map
-    /// hold for locator `key`, when its locator table is still exactly its
-    /// begin root's: `Some(change)`, to merge over the begin root's row.
-    /// `None` when the caller must read through this transaction instead.
+    /// The change this deferring transaction's own rows hold for locator `key`,
+    /// when its locator table and stage `base` are still exactly its begin
+    /// root's: `Some(change)`, to merge over the begin root's read (which
+    /// already merges `base`). `None` when the caller must read through this
+    /// transaction instead.
     pub(crate) fn locator_change_over_begin_root(
         &self,
         key: &[u8],
@@ -486,9 +498,9 @@ impl CapturedImmediateWrite {
         if self.locators_written.get() {
             return Ok(None);
         }
-        Ok(self
-            .deferral()?
-            .map(|stage| stage.point(crate::deferred_rows::DeferredTable::CommandLocators, key)))
+        Ok(self.deferral()?.map(|stage| {
+            stage.staged_point(crate::deferred_rows::DeferredTable::CommandLocators, key)
+        }))
     }
 
     pub(crate) fn open_table<K: Key + 'static>(

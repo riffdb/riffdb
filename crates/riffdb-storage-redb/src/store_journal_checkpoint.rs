@@ -590,10 +590,14 @@ fn stage_locator_rows(
         Some(_) => {}
     }
     let run = stage.run_mut();
+    run.reserve(
+        crate::deferred_rows::DeferredTable::CommandLocators,
+        rows.len(),
+    );
     for (key, value) in rows {
-        run.put(
+        run.put_arc(
             crate::deferred_rows::DeferredTable::CommandLocators,
-            key,
+            std::sync::Arc::clone(key),
             value,
         )?;
     }

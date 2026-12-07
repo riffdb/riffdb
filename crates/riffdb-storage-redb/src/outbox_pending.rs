@@ -44,6 +44,18 @@ pub(crate) fn encode_key(state: u8, event_key: &[u8]) -> Vec<u8> {
     key
 }
 
+pub(crate) fn encode_arc_key(state: u8, event_key: &[u8]) -> std::sync::Arc<[u8]> {
+    if let Some(total) = event_key.len().checked_add(1)
+        && total <= 64
+    {
+        let mut buf = [0_u8; 64];
+        buf[0] = state;
+        buf[1..total].copy_from_slice(event_key);
+        return std::sync::Arc::from(&buf[..total]);
+    }
+    std::sync::Arc::from(encode_key(state, event_key))
+}
+
 pub(crate) fn encode_event(state: u8, event_id: EventId) -> Vec<u8> {
     encode_key(state, &encode_event_key(event_id))
 }

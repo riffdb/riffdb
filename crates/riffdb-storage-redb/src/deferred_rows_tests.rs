@@ -1,4 +1,6 @@
 // req: TXN-042, REC-005
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::journal::JournalTable;
 use redb::ReadableDatabase;
@@ -240,7 +242,7 @@ fn commit_segment(ports: &crate::RedbOperationalPorts, sequence: u64) -> Vec<u8>
         .unwrap()
         .unwrap()
         .into_iter()
-        .map(|(key, _)| key)
+        .map(|(key, _)| key.to_vec())
         .find(|key| key.first() == Some(&2))
         .unwrap()
 }
@@ -435,7 +437,7 @@ fn provenance_key(value: &[u8]) -> Vec<u8> {
         .unwrap()
         .unwrap()
         .into_iter()
-        .map(|(key, _)| key)
+        .map(|(key, _)| key.to_vec())
         .find(|key| key.first() == Some(&2))
         .unwrap()
 }

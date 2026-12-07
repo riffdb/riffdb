@@ -682,6 +682,19 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["9595c173f2ad345a4003ab5108a969aefcb8a467a4dd1d04e60f5903a0d35844"],
     ),
     (
+        // Admitted for WP-1015 (ADR-0420 Amendments 5 and 7): a Standard
+        // standalone fold through a target sequence (online retention or
+        // overlay-ceiling admission when no async checkpoint is in flight).
+        // Under the mutation lease and write fence it calls only
+        // `stage.fold_through`, writing engine-derived COMMAND_LOCATORS and
+        // OUTBOX_PENDING rows and the `META` fold watermark key in one durable
+        // commit; it opens no Source table.
+        "store/deferred_fold.rs",
+        "fold_standard_deferred_through",
+        1,
+        &["18107bc8e7026f1d23833b1091fdf3e80ae33014215082dd8c21a7323a3930b3"],
+    ),
+    (
         // Renewed for WP-978 (ADR-0399): the legacy-fixture source creation
         // arm is deleted; Fresh V3 initialization is unchanged.
         // Renewed for the WP-1016 review: a write fence names its cause
@@ -821,8 +834,13 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // transaction records whether it has written or handed out its locator
         // table, and answers a locator change over its begin root until then; no
         // table recipe changed.
+        // Renewed for the WP-1015 review fixes and writer hot path: a Standard
+        // direct transaction installs its drained fold separately from
+        // `deferred` and advances the `META` fold watermark to the materialized
+        // head, and deferring locator reads probe only `stage.staged_point`
+        // before merging over the begin root; no source-table recipe changed.
         "changelog_v3_write.rs",
-        "c2c919da7445053ee262119d188896e5f157e83ed3e0b3e0b0b6ca6fc8fefc1b",
+        "a35935c024a540e8f4af41bdd8a22fb4d61b8db33fc2d16761a9c08c9729ee03",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -981,8 +999,14 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // the published suffix folds the deferred map first and installs it
         // with its root, as a Standard direct transaction does; no table
         // recipe changed.
+        // Renewed for the WP-1015 review fixes and reverse range read: a
+        // Standard direct drain uses `install_drained_fold`, a barrier suffix
+        // drain advances the `META` fold watermark to the materialized head,
+        // checkpoint-start checks include Standard deferred-row bytes, and
+        // `RedbWriteAccess::read_command_range_reverse` reads `COMMITS` in
+        // reverse; no source-table recipe changed.
         "store.rs",
-        "11851b46690ddbd3756bb04ffda1af86c3061df57935eefd172d6d2cb4219ee1",
+        "61e2e73ae98fb1a23e38f713ae51acd53f4502caefa50cb5fa1a7223b16221a8",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
@@ -996,8 +1020,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // deferral flag, a fold writes its changes sorted by key, and a stage
         // can advance the watermark over rows its transaction wrote; no table
         // recipe changed.
+        // Renewed for the WP-1015 review fixes and `RunBuilder` compaction:
+        // read-only materialized-head inspection, `test-fixtures` Standard
+        // fold-start/ceiling overrides, `Vec<Entry>` staging and
+        // `Stage::staged_point`; no source-table recipe changed.
         "deferred_rows.rs",
-        "947d526eb53d85cfb3b294302f423e63aca55a7847128ff2e88099642171c8b8",
+        "4979d8c415ccc3fdae5e2d67a4462be770111b05987ac8e2eb3698362562af37",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
