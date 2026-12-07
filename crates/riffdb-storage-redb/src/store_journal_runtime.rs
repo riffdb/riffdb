@@ -38,8 +38,9 @@ const ADMISSION_CANCELLATION_SLICE: Duration = Duration::from_millis(20);
 /// What a write above the overlay admission bound does next, decided under
 /// the writer lease (`ADR-0420` decision 8).
 pub(super) enum OverlayAdmission {
-    /// The overlay has headroom: stage under the held lease.
-    Admitted,
+    /// Proceed under the lease when the overlay has room, or finish the
+    /// headroom check when retirement belongs to the write's own admission.
+    Proceed,
     /// Release the lease and wait for this in-flight checkpoint, then retry.
     AwaitCheckpoint(Arc<CheckpointCompletion>),
 }
@@ -86,6 +87,8 @@ pub(super) enum CheckpointStart {
     /// A checkpoint is in flight: in place, or a rotation onto a published
     /// spare.
     Started,
+    /// The write's own admission must retire the previous extent.
+    RotationNeedsRetirement,
     /// A fullness or reanchor rotation freed the checkpoint and sealing
     /// names, completed its missing spare, or both, before taking the
     /// runtime; it rotates on its next attempt. Carries whether the rotation
@@ -129,6 +132,8 @@ impl FixtureRotation {
 enum RotationRule {
     /// Only at fullness or on a required reanchor (ADR-0417 decision 1).
     WhenRequired,
+    /// Headroom may rotate only when no previous extent needs retirement.
+    NamesAlreadyFree,
     /// Test fixtures that exercise sealing and retirement rotate whenever a
     /// suffix exists.
     #[cfg(test)]
@@ -513,11 +518,12 @@ impl SharedRedb {
     /// that is why it could not start.
     pub(super) fn overlay_stage_admission(
         self: &Arc<Self>,
+        admission: JournalAdmission,
     ) -> Result<OverlayAdmission, StorageError> {
         let bound = overlay_stage_bound();
         for _ in 0..OVERLAY_ADMISSION_PASSES {
             if self.private_overlay_charged_bytes()? <= bound {
-                return Ok(OverlayAdmission::Admitted);
+                return Ok(OverlayAdmission::Proceed);
             }
             let has_unpublished = {
                 let runtime = self.journal_runtime()?;
@@ -539,7 +545,11 @@ impl SharedRedb {
                 continue;
             }
             // A start that fails for exhausted storage refuses as such.
-            self.maybe_start_async_checkpoint()?;
+            if self.start_checkpoint_for_admission(admission)?
+                == CheckpointStart::RotationNeedsRetirement
+            {
+                return Ok(OverlayAdmission::Proceed);
+            }
             if !self.async_checkpoint_in_flight()? {
                 #[cfg(feature = "test-fixtures")]
                 let ceiling_forced_zero = crate::capacity_fixture::overlay_ceiling_armed();
@@ -599,6 +609,17 @@ impl SharedRedb {
     pub(super) fn maybe_start_async_checkpoint(self: &Arc<Self>) -> Result<(), StorageError> {
         self.start_async_checkpoint(false, RotationRule::WhenRequired)
             .map(drop)
+    }
+
+    pub(super) fn start_checkpoint_for_admission(
+        self: &Arc<Self>,
+        admission: JournalAdmission,
+    ) -> Result<CheckpointStart, StorageError> {
+        let rule = match admission {
+            JournalAdmission::Headroom => RotationRule::NamesAlreadyFree,
+            JournalAdmission::Begin => RotationRule::WhenRequired,
+        };
+        self.start_async_checkpoint(false, rule)
     }
 
     /// A checkpoint started now whatever the schedule: in place, unless the
@@ -751,7 +772,7 @@ impl SharedRedb {
             Some(crate::journal::RotationTrigger::Fullness)
         } else {
             match rule {
-                RotationRule::WhenRequired => None,
+                RotationRule::WhenRequired | RotationRule::NamesAlreadyFree => None,
                 #[cfg(test)]
                 RotationRule::Forced => (runtime.suffix_transitions != 0)
                     .then_some(crate::journal::RotationTrigger::Fullness),
@@ -790,6 +811,13 @@ impl SharedRedb {
             // Amendment 1 item 4), and refuses this admission if the fill
             // failed, fencing nothing (Amendment 2 item 3).
             let names_occupied = self.journal_rotation_names_occupied()?;
+            if names_occupied && rule == RotationRule::NamesAlreadyFree {
+                #[cfg(feature = "test-fixtures")]
+                if forced && let Some(controller) = &self.test_controller {
+                    controller.restore_checkpoint_test_request();
+                }
+                return Ok(CheckpointStart::RotationNeedsRetirement);
+            }
             if names_occupied || !self.journal_spare_published()? {
                 let database_id = runtime.database_id;
                 let spare_header = crate::journal::JournalFileHeader::with_frontiers(

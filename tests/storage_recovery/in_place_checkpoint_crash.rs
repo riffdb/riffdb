@@ -443,11 +443,12 @@ async fn write_until(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_seal_refuses_the_next_rotations_typed_and_never_fences() -> TestResult<()> {
     // ADR-0417 Amendment 1 item 3. The `refuse_first_seals` fixture makes a
-    // process's first three seals refuse as a seal past the extent file
-    // does. The first rotation's background seal is refused, leaving its
-    // extent at the sealing name; each of the next two rotations refuses its
-    // admission typed and fences nothing; the fourth seal succeeds and the
-    // rotation after it proceeds.
+    // process's first three independent seals refuse as a seal past the
+    // extent file does. Terminal audit retries see the same refusal without
+    // spending a separate fixture attempt. The first rotation's background
+    // seal is refused and leaves its extent at the sealing name. The next two
+    // command admissions refuse with a typed limit. The fourth independent
+    // seal succeeds and the rotation proceeds.
     let mut database = Database::new("refused-seal", Profile::Compact)?;
     let sealing = database.sibling(".riffjournal.sealing");
     let daemon = database.spawn(Some("refuse_first_seals"))?;

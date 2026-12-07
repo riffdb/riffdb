@@ -1355,7 +1355,7 @@ fn submitted_audit_unit(
                 prepared_indices: vec![0],
                 fence: Some(Box::new(fence)),
             }),
-            completions: vec![completion],
+            completions: vec![Some(completion)],
         },
         receiver,
     )

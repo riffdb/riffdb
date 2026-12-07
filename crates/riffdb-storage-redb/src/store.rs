@@ -488,6 +488,14 @@ fn rotation_preparation_refusal(failure: crate::journal::JournalIoError) -> Stor
     }
 }
 
+/// The coordinator's capacity wait and the write's own admission are two
+/// lease acquisitions. Only admission may retire an extent to prepare a rotation.
+#[derive(Clone, Copy)]
+enum JournalAdmission {
+    Headroom,
+    Begin,
+}
+
 /// The cutover store flag is clear (`ADR-0380` decision 5).
 pub(crate) const CUTOVER_SEAL_OPEN: u8 = 0;
 /// A contract cutover is `Proposed`: every authoritative write site refuses
@@ -3801,10 +3809,10 @@ impl RedbOperationalPorts {
 
     /// Waits, off the writer lease, until a write on `lane` begun now would
     /// find capacity, or until `wait` is over (`ADR-0420` decision 8), as
-    /// that write's own begin would wait. It stages none of the write and
-    /// commits no application data; like the write's own begin under the
-    /// lease, it may install a finished checkpoint, drain the published
-    /// journal prefix a checkpoint needs, or start a checkpoint that is due.
+    /// that write's own begin would wait. It may drain the journal prefix,
+    /// install a checkpoint, or start one with any rotation names already
+    /// free. The write's own admission reports a refused seal when it must
+    /// retire an extent to free those names.
     /// A fenced or sealed store answers at once: the write's begin refuses it
     /// with its cause. While nothing could make the write wait, it answers
     /// without taking the writer lease.
@@ -3823,7 +3831,8 @@ impl RedbOperationalPorts {
                 {
                     return Ok(());
                 }
-                self.admitted_epoch_lease(wait).map(drop)
+                self.admitted_epoch_lease(wait, JournalAdmission::Headroom)
+                    .map(drop)
             }
             riffdb_storage_api::WriteAdmissionLane::Direct => loop {
                 if !self.shared.async_checkpoint_in_flight()? {
@@ -3851,14 +3860,13 @@ impl RedbOperationalPorts {
         }
     }
 
-    /// The writer lease of a durability epoch admitted to stage. While a
-    /// full extent awaits rotation or the overlay is at its admission bound,
-    /// it releases the lease and waits for the in-flight checkpoint until
-    /// `wait` ends, and is then refused before durability as overload
-    /// (`ADR-0420` decision 8).
+    /// Obtains the writer lease after any required wait for an in-flight
+    /// checkpoint. The lease is dropped while waiting (`ADR-0420` decision 8).
+    /// Only an epoch begin may retire an extent to prepare a rotation.
     fn admitted_epoch_lease(
         &self,
         wait: &riffdb_storage_api::WriteAdmissionWait,
+        admission: JournalAdmission,
     ) -> Result<crate::gate::ExclusiveLease, StorageError> {
         let mut checkpoint_waits = 0;
         loop {
@@ -3885,9 +3893,14 @@ impl RedbOperationalPorts {
                 await_checkpoint_for_admission(&completion, wait)?;
                 continue;
             }
-            self.shared.maybe_start_async_checkpoint()?;
-            match self.shared.overlay_stage_admission()? {
-                OverlayAdmission::Admitted => return Ok(lease),
+            if matches!(
+                self.shared.start_checkpoint_for_admission(admission)?,
+                journal_runtime::CheckpointStart::RotationNeedsRetirement
+            ) {
+                return Ok(lease);
+            }
+            match self.shared.overlay_stage_admission(admission)? {
+                OverlayAdmission::Proceed => return Ok(lease),
                 OverlayAdmission::AwaitCheckpoint(completion) => {
                     drop(lease);
                     await_checkpoint_for_admission(&completion, wait)?;
@@ -3904,7 +3917,7 @@ impl RedbOperationalPorts {
         &self,
         wait: &riffdb_storage_api::WriteAdmissionWait,
     ) -> Result<RedbDurabilityEpoch, StorageError> {
-        let lease = self.admitted_epoch_lease(wait)?;
+        let lease = self.admitted_epoch_lease(wait, JournalAdmission::Begin)?;
         let mut frontier = self
             .shared
             .durable_read_frontier
@@ -4027,8 +4040,11 @@ impl RedbOperationalPorts {
             self.shared.maybe_start_async_checkpoint()?;
             // ADR-0420 decision 8: above the overlay bound the write waits off
             // the lease for the in-flight checkpoint, until `wait` ends.
-            match self.shared.overlay_stage_admission()? {
-                OverlayAdmission::Admitted => break (lease, acquired),
+            match self
+                .shared
+                .overlay_stage_admission(JournalAdmission::Begin)?
+            {
+                OverlayAdmission::Proceed => break (lease, acquired),
                 OverlayAdmission::AwaitCheckpoint(completion) => {
                     drop(lease);
                     await_checkpoint_for_admission(&completion, wait)?;

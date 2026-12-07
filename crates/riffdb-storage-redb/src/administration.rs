@@ -3659,6 +3659,8 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
     ) -> Result<ServiceAuditAppendResult, StorageError> {
+        #[cfg(feature = "test-fixtures")]
+        let _seal_fixture = crate::journal::ServiceAuditSealFixture::enter();
         if self.standard_writer_journal_enabled() {
             let intents = [started.clone(), terminal.clone()];
             let wait = riffdb_storage_api::service_audit_admission_wait(&intents);
@@ -3839,6 +3841,8 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         &mut self,
         intents: &[ServiceAuditAppendIntentV1],
     ) -> Result<riffdb_storage_api::ServiceAuditGroupAppend, StorageError> {
+        #[cfg(feature = "test-fixtures")]
+        let _seal_fixture = crate::journal::ServiceAuditSealFixture::enter();
         if !self.standard_writer_journal_enabled() {
             return self
                 .append_service_audit_group(intents)

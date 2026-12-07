@@ -4437,9 +4437,35 @@ fn armed_spare_preparation_point() -> Option<SparePreparationPoint> {
     })
 }
 
-/// Seals the `refuse_first_seals` fixture refuses.
+/// Independent seal attempts the `refuse_first_seals` fixture refuses.
 #[cfg(feature = "test-fixtures")]
 const REFUSED_FIXTURE_SEALS: u64 = 3;
+
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static SERVICE_AUDIT_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keeps the injected seal refusal in force for an audit without consuming
+/// an independent attempt. A refused command can synchronously append a
+/// terminal audit that also needs rotation. In production both attempts
+/// observe the same extent and footer size.
+#[cfg(feature = "test-fixtures")]
+pub(crate) struct ServiceAuditSealFixture(bool);
+
+#[cfg(feature = "test-fixtures")]
+impl ServiceAuditSealFixture {
+    pub(crate) fn enter() -> Self {
+        Self(SERVICE_AUDIT_SEAL.with(|audit| audit.replace(true)))
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl Drop for ServiceAuditSealFixture {
+    fn drop(&mut self) {
+        SERVICE_AUDIT_SEAL.with(|audit| audit.set(self.0));
+    }
+}
 
 /// Whether the `refuse_first_seals` fixture refuses this seal. Without
 /// `test-fixtures` it never does.
@@ -4447,8 +4473,15 @@ fn fixture_refuses_seal() -> bool {
     #[cfg(feature = "test-fixtures")]
     {
         static REFUSED: AtomicU64 = AtomicU64::new(0);
-        armed_spare_preparation_point() == Some(SparePreparationPoint::RefuseFirstSeals)
-            && REFUSED.fetch_add(1, Ordering::AcqRel) < REFUSED_FIXTURE_SEALS
+        if armed_spare_preparation_point() != Some(SparePreparationPoint::RefuseFirstSeals) {
+            return false;
+        }
+        if SERVICE_AUDIT_SEAL.get() {
+            // Only the next independent attempt can clear the fixture.
+            REFUSED.load(Ordering::Acquire) <= REFUSED_FIXTURE_SEALS
+        } else {
+            REFUSED.fetch_add(1, Ordering::AcqRel) < REFUSED_FIXTURE_SEALS
+        }
     }
     #[cfg(not(feature = "test-fixtures"))]
     false

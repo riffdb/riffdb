@@ -168,4 +168,10 @@ impl RedbTestController {
             .as_ref()
             .is_some_and(|schedule| schedule.requested.swap(false, Ordering::AcqRel))
     }
+
+    pub(crate) fn restore_checkpoint_test_request(&self) {
+        if let Some(schedule) = &self.inner.checkpoint_schedule {
+            schedule.requested.store(true, Ordering::Release);
+        }
+    }
 }

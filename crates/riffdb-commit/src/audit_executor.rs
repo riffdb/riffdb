@@ -465,14 +465,16 @@ impl SubmittedAuditGroup {
     fn wait(self) -> Vec<Result<(), AdministrationAuditExecutionError>> {
         let mut group = self;
         let Some(fence) = group.fence.take() else {
-            return group.fail(StorageError::new(
-                riffdb_storage_api::StorageErrorKind::InvariantViolation,
-                None,
+            return group.fail(AdministrationAuditExecutionError::Storage(
+                StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                    None,
+                ),
             ));
         };
         match fence.wait() {
             Ok(results) => group.install(results),
-            Err(error) => group.fail(error),
+            Err(error) => group.fail(AdministrationAuditExecutionError::Storage(error)),
         }
     }
 
@@ -481,9 +483,11 @@ impl SubmittedAuditGroup {
         results: Vec<ServiceAuditAppendResult>,
     ) -> Vec<Result<(), AdministrationAuditExecutionError>> {
         if results.len() != self.prepared_indices.len() {
-            return self.fail(StorageError::new(
-                riffdb_storage_api::StorageErrorKind::InvariantViolation,
-                None,
+            return self.fail(AdministrationAuditExecutionError::Storage(
+                StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                    None,
+                ),
             ));
         }
         for (index, result) in self.prepared_indices.drain(..).zip(results) {
@@ -500,11 +504,12 @@ impl SubmittedAuditGroup {
         self.take_outputs()
     }
 
-    fn fail(&mut self, error: StorageError) -> Vec<Result<(), AdministrationAuditExecutionError>> {
+    fn fail(
+        &mut self,
+        error: AdministrationAuditExecutionError,
+    ) -> Vec<Result<(), AdministrationAuditExecutionError>> {
         for index in self.prepared_indices.drain(..) {
-            self.outputs[index] = Some(Err(AdministrationAuditExecutionError::Storage(
-                error.clone(),
-            )));
+            self.outputs[index] = Some(Err(error.clone()));
         }
         self.take_outputs()
     }
@@ -523,55 +528,81 @@ fn submit_administration_audit_group(
     repository: &mut dyn ServiceAuditAppendRepository,
     clock: &dyn AdministrationClock,
     inputs: &[Box<dyn AdministrationAuditInputView>],
+    refuse_expired: &mut dyn FnMut(usize, &StorageError),
+    lifecycle: &ActorLifecyclePublisher,
 ) -> AuditGroupDriveResult {
-    let mut outputs = (0..inputs.len()).map(|_| None).collect::<Vec<_>>();
-    let mut prepared = Vec::with_capacity(inputs.len());
+    let mut group = SubmittedAuditGroup {
+        outputs: (0..inputs.len()).map(|_| None).collect(),
+        prepared_indices: Vec::with_capacity(inputs.len()),
+        fence: None,
+    };
+    let mut intents = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
         match prepare_administration_audit(clock, input.as_ref()) {
-            Ok(intent) => prepared.push((index, intent)),
-            Err(error) => outputs[index] = Some(Err(error)),
+            Ok(intent) => {
+                group.prepared_indices.push(index);
+                intents.push(intent);
+            }
+            Err(error) => group.outputs[index] = Some(Err(error)),
         }
     }
-    if prepared.is_empty() {
-        return AuditGroupDriveResult::Complete(
-            outputs
-                .into_iter()
-                .map(|output| {
-                    output.unwrap_or(Err(AdministrationAuditExecutionError::CoordinatorStopped))
-                })
-                .collect(),
-        );
+    while !intents.is_empty() {
+        let error = match repository.submit_service_audit_group(&intents) {
+            Ok(riffdb_storage_api::ServiceAuditGroupAppend::Complete(results)) => {
+                return AuditGroupDriveResult::Complete(group.install(results));
+            }
+            Ok(riffdb_storage_api::ServiceAuditGroupAppend::Submitted(fence)) => {
+                group.fence = Some(fence);
+                return AuditGroupDriveResult::Submitted(group);
+            }
+            Err(error) => error,
+        };
+        // An overlay wait can first arise in the write's own admission.
+        // No audit durably began. Answer expired members now and let their
+        // peers keep waiting in their original order with the same intents.
+        if !headroom_wait::is_headroom_refusal(&error) {
+            return AuditGroupDriveResult::Complete(
+                group.fail(AdministrationAuditExecutionError::Storage(error)),
+            );
+        }
+        match lifecycle_state(&lifecycle.lifecycle) {
+            CoordinatorLifecycleState::Fenced => {
+                return AuditGroupDriveResult::Complete(group.fail(audit_fenced_for(
+                    lifecycle_capacity_fence(&lifecycle.lifecycle),
+                )));
+            }
+            CoordinatorLifecycleState::Stopped => {
+                return AuditGroupDriveResult::Complete(
+                    group.fail(AdministrationAuditExecutionError::CoordinatorStopped),
+                );
+            }
+            CoordinatorLifecycleState::Accepting | CoordinatorLifecycleState::Draining => {}
+        }
+        let now = Instant::now();
+        let prior_len = intents.len();
+        let attempted = std::mem::take(&mut group.prepared_indices)
+            .into_iter()
+            .zip(std::mem::take(&mut intents));
+        for (index, intent) in attempted {
+            if intent.admission_deadline().is_some_and(|deadline| {
+                riffdb_storage_api::WriteAdmissionWait::until(deadline).ends_at() <= now
+            }) {
+                refuse_expired(index, &error);
+                group.outputs[index] = Some(Err(AdministrationAuditExecutionError::Storage(
+                    error.clone(),
+                )));
+            } else {
+                group.prepared_indices.push(index);
+                intents.push(intent);
+            }
+        }
+        if intents.len() == prior_len {
+            return AuditGroupDriveResult::Complete(
+                group.fail(AdministrationAuditExecutionError::Storage(error)),
+            );
+        }
     }
-    let prepared_indices = prepared.iter().map(|(index, _)| *index).collect::<Vec<_>>();
-    let intents = prepared
-        .into_iter()
-        .map(|(_, intent)| intent)
-        .collect::<Vec<_>>();
-    match repository.submit_service_audit_group(&intents) {
-        Ok(riffdb_storage_api::ServiceAuditGroupAppend::Complete(results)) => {
-            let mut submitted = SubmittedAuditGroup {
-                outputs,
-                prepared_indices,
-                fence: None,
-            };
-            AuditGroupDriveResult::Complete(submitted.install(results))
-        }
-        Ok(riffdb_storage_api::ServiceAuditGroupAppend::Submitted(fence)) => {
-            AuditGroupDriveResult::Submitted(SubmittedAuditGroup {
-                outputs,
-                prepared_indices,
-                fence: Some(fence),
-            })
-        }
-        Err(error) => {
-            let mut submitted = SubmittedAuditGroup {
-                outputs,
-                prepared_indices,
-                fence: None,
-            };
-            AuditGroupDriveResult::Complete(submitted.fail(error))
-        }
-    }
+    AuditGroupDriveResult::Complete(group.take_outputs())
 }
 
 const LIFECYCLE_ACCEPTING: u8 = 0;
@@ -3179,7 +3210,7 @@ enum SubmittedWriterUnit {
     },
     Audit {
         submitted: Option<SubmittedAuditGroup>,
-        completions: Vec<oneshot::Sender<Result<(), AdministrationAuditExecutionError>>>,
+        completions: Vec<Option<oneshot::Sender<Result<(), AdministrationAuditExecutionError>>>>,
     },
 }
 
@@ -3281,6 +3312,8 @@ trait CoordinatorActorOperations: Send {
     fn drive_audit_group(
         &mut self,
         inputs: &[Box<dyn AdministrationAuditInputView>],
+        _refuse_expired: &mut dyn FnMut(usize, &StorageError),
+        _lifecycle: &ActorLifecyclePublisher,
     ) -> AuditGroupDriveResult {
         AuditGroupDriveResult::Complete(self.append_audit_group(inputs))
     }
@@ -3540,11 +3573,15 @@ where
     fn drive_audit_group(
         &mut self,
         inputs: &[Box<dyn AdministrationAuditInputView>],
+        refuse_expired: &mut dyn FnMut(usize, &StorageError),
+        lifecycle: &ActorLifecyclePublisher,
     ) -> AuditGroupDriveResult {
         submit_administration_audit_group(
             &mut self.repository,
             self.administration_clock.as_ref(),
             inputs,
+            refuse_expired,
+            lifecycle,
         )
     }
 
@@ -3776,6 +3813,24 @@ where
         inputs: &[Box<dyn AdministrationAuditInputView>],
     ) -> Vec<Result<(), AdministrationAuditExecutionError>> {
         append_administration_audit_group(&mut self.repository, &self.clock, inputs)
+    }
+
+    fn drive_audit_group(
+        &mut self,
+        inputs: &[Box<dyn AdministrationAuditInputView>],
+        refuse_expired: &mut dyn FnMut(usize, &StorageError),
+        lifecycle: &ActorLifecyclePublisher,
+    ) -> AuditGroupDriveResult {
+        if inputs.len() <= 1 {
+            return AuditGroupDriveResult::Complete(self.append_audit_group(inputs));
+        }
+        submit_administration_audit_group(
+            &mut self.repository,
+            &self.clock,
+            inputs,
+            refuse_expired,
+            lifecycle,
+        )
     }
 
     fn drive_command(&mut self, _: CommandExecutionPreparation) -> LocalCommandFuture<'_> {
@@ -5266,14 +5321,14 @@ impl CommandWriter {
             match submission {
                 AdministrationAuditSubmission::Single(input) => {
                     inputs.push(input);
-                    completions.push(completion);
+                    completions.push(Some(completion));
                 }
                 AdministrationAuditSubmission::FusedPair { started, terminal } => {
                     // Mixed groups are fail-closed: fused pairs must be alone.
                     self.lifecycle.stop();
                     let _ =
                         completion.send(Err(AdministrationAuditExecutionError::CoordinatorStopped));
-                    for completion in completions {
+                    for completion in completions.into_iter().flatten() {
                         let _ = completion
                             .send(Err(AdministrationAuditExecutionError::CoordinatorStopped));
                     }
@@ -5286,7 +5341,18 @@ impl CommandWriter {
         // guard declared after it so panic unwinding publishes Stopped before
         // any sender drop can wake a caller with stale Accepting state.
         let _panic_guard = ActorMessagePanicGuard::new(self.lifecycle.clone());
-        match self.operations.drive_audit_group(&inputs) {
+        let outcome = self.operations.drive_audit_group(
+            &inputs,
+            &mut |index, error| {
+                if let Some(completion) = completions[index].take() {
+                    let _ = completion.send(Err(AdministrationAuditExecutionError::Storage(
+                        error.clone(),
+                    )));
+                }
+            },
+            &self.lifecycle,
+        );
+        match outcome {
             AuditGroupDriveResult::Complete(results) => {
                 self.finish_audit_group(completions, results);
                 None
@@ -5300,7 +5366,7 @@ impl CommandWriter {
 
     fn finish_audit_group(
         &mut self,
-        completions: Vec<oneshot::Sender<Result<(), AdministrationAuditExecutionError>>>,
+        completions: Vec<Option<oneshot::Sender<Result<(), AdministrationAuditExecutionError>>>>,
         results: Vec<Result<(), AdministrationAuditExecutionError>>,
     ) {
         Self::finish_audit_group_with(&self.lifecycle, completions, results);
@@ -5308,18 +5374,21 @@ impl CommandWriter {
 
     fn finish_audit_group_with(
         lifecycle: &ActorLifecyclePublisher,
-        completions: Vec<oneshot::Sender<Result<(), AdministrationAuditExecutionError>>>,
+        completions: Vec<Option<oneshot::Sender<Result<(), AdministrationAuditExecutionError>>>>,
         results: Vec<Result<(), AdministrationAuditExecutionError>>,
     ) {
         if results.len() != completions.len() {
             lifecycle.stop();
-            for completion in completions {
+            for completion in completions.into_iter().flatten() {
                 let _receiver_may_be_dropped =
                     completion.send(Err(AdministrationAuditExecutionError::CoordinatorStopped));
             }
             return;
         }
         for (completion, result) in completions.into_iter().zip(results) {
+            let Some(completion) = completion else {
+                continue;
+            };
             match &result {
                 Ok(())
                 | Err(
