@@ -19,8 +19,9 @@ use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId};
 
 use super::command_segment::{
     COMMAND_SEGMENT_V3, COMMAND_SEGMENT_V4, COMMAND_SEGMENT_V5, COMMAND_SEGMENT_V6,
-    COMMAND_SEGMENT_V7, SEGMENT_DIGEST_LABEL, capsule_v4_from_proto, capsule_v5_from_proto,
-    capsule_v6_from_proto, capsule_v7_from_proto, capsule_v8_member_from_proto, component_digest,
+    COMMAND_SEGMENT_V7, COMMAND_SEGMENT_V8, SEGMENT_DIGEST_LABEL, capsule_v4_from_proto,
+    capsule_v5_from_proto, capsule_v6_from_proto, capsule_v7_from_proto,
+    capsule_v8_member_from_proto, capsule_v9_member_from_proto, component_digest,
     decode_command_segment_v1,
 };
 use super::{DurableCodecError, readable_record_registry};
@@ -163,10 +164,11 @@ enum Variant {
     V5,
     V6,
     V7,
+    V8,
 }
 
 /// The payload of a compact envelope written with the current schema of a
-/// V3 to V7 segment, after the identity, bound and checksum checks; `None`
+/// V3 to V8 segment, after the identity, bound and checksum checks; `None`
 /// for any other framing, which the full decoder owns.
 fn current_compact_payload(encoded: &[u8]) -> Result<Option<(Variant, &[u8])>, DurableCodecError> {
     if encoded.len() > MAX_STORED_ENVELOPE_BYTES {
@@ -176,6 +178,7 @@ fn current_compact_payload(encoded: &[u8]) -> Result<Option<(Variant, &[u8])>, D
         return Ok(None);
     };
     let (variant, schema) = match record_type {
+        COMMAND_SEGMENT_V8 => (Variant::V8, wire::StoredCommandSegmentV8::record_schema()),
         COMMAND_SEGMENT_V7 => (Variant::V7, wire::StoredCommandSegmentV7::record_schema()),
         COMMAND_SEGMENT_V6 => (Variant::V6, wire::StoredCommandSegmentV6::record_schema()),
         COMMAND_SEGMENT_V5 => (Variant::V5, wire::StoredCommandSegmentV5::record_schema()),
@@ -345,6 +348,7 @@ fn decode_member(
         Variant::V5 => capsule_v6_from_proto(canonical(bytes)?),
         Variant::V6 => capsule_v7_from_proto(canonical(bytes)?),
         Variant::V7 => capsule_v8_member_from_proto(canonical(bytes)?),
+        Variant::V8 => capsule_v9_member_from_proto(canonical(bytes)?),
     }
 }
 

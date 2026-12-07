@@ -1682,6 +1682,7 @@ fn bootstrap_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -1712,6 +1713,7 @@ fn role_capability_request(
         requested_lifetime_seconds: CAPABILITY_LIFETIME_SECONDS,
         audiences: vec![AUDIENCE.to_owned()],
         grant: Some(application_role_grant_to_proto(grant)?),
+        rotates_capability_id: None,
     })
 }
 

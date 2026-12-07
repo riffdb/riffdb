@@ -755,6 +755,9 @@ pub enum CandidateAdmissionResult<P, N> {
     PendingMismatch(AbandonedCandidate<P>),
     /// A different canonical input already consumes the identity.
     InputMismatch(AbandonedCandidate<P>),
+    /// Another capability lineage of the same principal already holds this key
+    /// (`ADR-0429` decision 3). Nothing was staged.
+    KeyHeldByAnotherCapability(AbandonedCandidate<P>),
     /// The transaction-current saga instance no longer carries the fencing
     /// token or the pending invocation this saga step was submitted under
     /// (`ADR-0378`). Nothing was staged and the identity is unchanged.

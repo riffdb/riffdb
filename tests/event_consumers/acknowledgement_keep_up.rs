@@ -262,6 +262,7 @@ async fn viewer_without_consume_authority(
                     reimport: None,
                     vector_inspection: None,
                 }),
+                rotates_capability_id: None,
             },
             &root,
         ),

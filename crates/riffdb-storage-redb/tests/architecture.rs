@@ -3065,14 +3065,11 @@ fn binds_mutably(prefix: &str) -> bool {
 
 #[test]
 // req: SGC-006
-fn no_store_operation_deletes_or_rewrites_a_capability_record() {
-    // `ADR-0381` decision 1. The record codec admits only the active record
-    // and its revoked post-image (`capability_immutability`); this guard
-    // closes the store side. The capability table is opened for writing in
-    // exactly three owners: create and bootstrap insert once and refuse an
-    // existing row, and revoke replaces the row only with the revoked
-    // post-image of the exact record it read. Nothing removes a row, clears
-    // the table or drops it.
+fn capability_table_writes_are_confined_to_creation_rotation_and_revocation() {
+    // ADR-0381 decision 1 and ADR-0429 decision 1 allow exactly three
+    // write owners. Bootstrap and create insert once. Rotation may also
+    // record a successor on the exact predecessor in the create transaction.
+    // Revoke replaces the exact record it read. No owner removes a row.
     let owner_open = "letmuttable=transaction.open_table(CAPABILITIES)";
     let mut owners = Vec::new();
     for (path, source) in production_sources() {
@@ -3084,8 +3081,19 @@ fn no_store_operation_deletes_or_rewrites_a_capability_record() {
         );
         for (index, _) in source.match_indices(owner_open) {
             let block = &source[index..];
-            let block = block.split_once('}').map_or(block, |(block, _)| block);
-            owners.push((path.clone(), block.to_owned()));
+            let mut depth = 1;
+            let end = block
+                .char_indices()
+                .find_map(|(offset, ch)| {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    (depth == 0).then_some(offset)
+                })
+                .expect("capability writer must end its table scope");
+            owners.push((path.clone(), block[..end].to_owned()));
         }
         for name in [
             "open_table(CAPABILITIES)",
@@ -3109,7 +3117,8 @@ fn no_store_operation_deletes_or_rewrites_a_capability_record() {
         3,
         "exactly create, bootstrap and revoke write capability rows: {owners:?}"
     );
-    let mut insert_once = 0;
+    let mut bootstrap = 0;
+    let mut create = 0;
     let mut revoke = 0;
     for (path, block) in &owners {
         assert!(
@@ -3125,24 +3134,32 @@ fn no_store_operation_deletes_or_rewrites_a_capability_record() {
             "{} removes a capability row",
             path.display()
         );
-        assert_eq!(
-            block.matches(".insert(").count(),
-            1,
-            "{} writes one capability row",
-            path.display()
-        );
-        if block.contains(".is_some(){returnErr(invariant());") {
-            insert_once += 1;
+        let inserts = block.matches(".insert(").count();
+        if block.contains("ifletSome((predecessor,encoded_predecessor))=predecessor_rotation{") {
+            assert!(path.ends_with("administration.rs"));
+            assert_eq!(inserts, 2, "rotation writes predecessor and successor");
+            assert!(
+                block.contains("letpred_key=encode_capability_key(predecessor.capability_id());")
+            );
+            assert!(block.contains(".insert(pred_key.as_slice(),encoded_predecessor.as_bytes())"));
+            assert!(block.contains(".ok_or_else(invariant)?;"));
+            assert!(block.contains("ifprior!=predecessor{returnErr(invariant());"));
+            assert!(block.contains(".insert(key.as_slice(),encoded_capability.as_bytes()).map_err(precommit_storage_error)?.is_some(){returnErr(invariant());"));
+            create += 1;
+        } else if block.contains(".is_some(){returnErr(invariant());") {
+            assert_eq!(inserts, 1, "bootstrap inserts once");
+            bootstrap += 1;
         } else if block.contains(".ok_or_else(invariant)?;")
             && block.contains("ifprior!=record{returnErr(invariant());")
         {
+            assert_eq!(inserts, 1, "revoke updates one record");
             revoke += 1;
         } else {
             panic!(
-                "{}: a capability write that is neither insert-once nor the revoke of the record it read: {block}",
+                "{}: unexpected capability table writer: {block}",
                 path.display()
             );
         }
     }
-    assert_eq!((insert_once, revoke), (2, 1));
+    assert_eq!((bootstrap, create, revoke), (1, 1, 1));
 }

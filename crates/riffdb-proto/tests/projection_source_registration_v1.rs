@@ -974,9 +974,10 @@ fn successor_source_roles_are_registered_with_exact_generated_schema_bounds() {
     // ServiceAuditRecordV5, StoredCommandCapsuleV8 and StoredCommandSegmentV7
     // follow the source roles (`ADR-0381` decisions 9 and 10), then
     // StoredPromotionRetirementAdministrationV1 (`ADR-0379`), then
-    // StoredEpochStepAdministrationV1 (`ADR-0403`).
-    assert_eq!(READABLE_RECORD_SCHEMAS.len(), FROZEN_READABLE.len() + 20);
-    assert_eq!(WRITABLE_RECORD_SCHEMAS.len(), FROZEN_WRITABLE.len() + 20);
+    // StoredEpochStepAdministrationV1 (`ADR-0403`), then the six ADR-0429
+    // capability-lineage roles.
+    assert_eq!(READABLE_RECORD_SCHEMAS.len(), FROZEN_READABLE.len() + 26);
+    assert_eq!(WRITABLE_RECORD_SCHEMAS.len(), FROZEN_WRITABLE.len() + 26);
 }
 
 // req: STO-012, STO-020, PRJ-004

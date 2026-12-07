@@ -13,9 +13,12 @@ resolves the exact active contract and command,
 materializes values under that schema, enforces request limits, and authorizes
 the named operation and derived scope.
 
-The idempotency identity is the principal, command identity, caller-owned key,
-and canonical input hash. Replaying the same logical command returns the stored
-outcome. Reusing the key with different input fails closed.
+RiffDB holds each idempotency key under the principal and command identity.
+The capability lineage that first holds the key can replay the stored outcome
+with the same canonical input, subject to current authorization. Reusing the
+key with different input fails closed. A capability of the same principal in
+another lineage receives `IdempotencyKeyReuse` with the diagnostic
+`key_held_by_another_capability` for a held key.
 
 ## 2. Acquire and evaluate
 
@@ -65,6 +68,10 @@ A transport failure after submission does not prove failure. The caller keeps
 the original idempotency key and either retries the same canonical input or
 resolves the stored outcome. Creating a new key would create a new logical
 command.
+
+`riffdb capability rotate` keeps the predecessor's capability lineage. Use the
+rotation successor to resolve outcomes when replacing the credential for a
+command that might have committed.
 
 Derived projection workers consume committed events and advance explicit
 frontiers. Their state is rebuildable; command acknowledgement does not depend

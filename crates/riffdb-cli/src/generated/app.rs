@@ -11990,6 +11990,7 @@ async fn create_compiled_role_binding(
         requested_lifetime_seconds: lifetime_seconds,
         audiences,
         grant: Some(grant),
+        rotates_capability_id: None,
     };
     let template = match NormalCapabilityCreateTemplate::new(request) {
         Ok(template) => template,
@@ -14477,6 +14478,8 @@ async fn capability_command(
                         .iter()
                         .find(|item| item.capability_id == old_id_text)
                         && existing.status != "active"
+                        && !(existing.status == "revoked"
+                            && existing.revocation_reason.as_deref() == Some("replaced"))
                     {
                         return local_error(
                             CommandIdentity::CapabilityRotate,
@@ -14514,7 +14517,10 @@ async fn capability_command(
                         );
                     }
                 };
-                if inspection.summary.status != "active" {
+                if inspection.summary.status != "active"
+                    && !(inspection.summary.status == "revoked"
+                        && inspection.summary.revocation_reason == Some("replaced"))
+                {
                     return local_error(
                         CommandIdentity::CapabilityRotate,
                         "capability_not_active",
@@ -14563,7 +14569,10 @@ async fn capability_command(
                         "source capability was not found in the operator inventory",
                     );
                 };
-                if entry.status != "active" {
+                if entry.status != "active"
+                    && !(entry.status == "revoked"
+                        && entry.revocation_reason.as_deref() == Some("replaced"))
+                {
                     return local_error(
                         CommandIdentity::CapabilityRotate,
                         "capability_not_active",
@@ -14581,6 +14590,7 @@ async fn capability_command(
             if let Some(ttl_seconds) = ttl_override_seconds {
                 create_request.requested_lifetime_seconds = ttl_seconds;
             }
+            create_request.rotates_capability_id = Some(old_capability_id.to_vec());
             let request_for_inventory = create_request.clone();
             let template = match NormalCapabilityCreateTemplate::new(create_request) {
                 Ok(template) => template,
@@ -14760,6 +14770,7 @@ fn stored_inspection_to_create_request(
             .map(|aud| aud.as_str().to_owned())
             .collect(),
         grant: Some(grant),
+        rotates_capability_id: None,
     })
 }
 
@@ -14870,6 +14881,7 @@ fn inventory_entry_to_create_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -14891,6 +14903,7 @@ fn capability_request(
         requested_lifetime_seconds: input.requested_lifetime_seconds,
         audiences: input.audiences,
         grant: Some(capability_grant(input.grant)?),
+        rotates_capability_id: None,
     })
 }
 
@@ -20190,6 +20203,7 @@ mod tests {
                 reimport: None,
                 vector_inspection: None,
             }),
+            rotates_capability_id: None,
         }
     }
 
@@ -22217,6 +22231,7 @@ query GetDocument(
                 reimport: None,
                 vector_inspection: None,
             }),
+            rotates_capability_id: None,
         };
         let transition_1 = v1::CapabilityTransition {
             identity: Some(v1::CapabilityIdentity {
@@ -22447,6 +22462,7 @@ query GetDocument(
                 reimport: None,
                 vector_inspection: None,
             }),
+            rotates_capability_id: None,
         };
         let transition_1 = v1::CapabilityTransition {
             identity: Some(v1::CapabilityIdentity {

@@ -1145,7 +1145,8 @@ fn build_atomic_command_record_set(
         durability_mode,
         pending.causation(),
     )?
-    .with_service_values(pending.service_values().clone())?;
+    .with_service_values(pending.service_values().clone())?
+    .with_lineage_id(pending.lineage_id());
     let affected_entities = entities
         .iter()
         .map(AffectedEntityV1::from_mutation)

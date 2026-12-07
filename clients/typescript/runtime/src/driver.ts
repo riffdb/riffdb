@@ -4,6 +4,9 @@ const MAX_FRAME_BYTES = 8 * 1_024 * 1_024;
 const MAX_ENCODED_BYTES_VALUE = 1_398_104;
 const MAX_PENDING_REQUESTS = 256;
 const DEFAULT_DEADLINE_MILLIS = 30_000;
+const REACTIVE_PROCESSING_ALLOWANCE_MILLIS = 5_000;
+
+export const invokeReactiveNext = Symbol("invokeReactiveNext");
 const CANCELLATION_GRACE_MILLIS = 1_000;
 /** Decimal digits always inside `Number.MAX_SAFE_INTEGER` (9007199254740991). */
 const SAFE_INTEGER_DIGITS = 15;
@@ -209,6 +212,7 @@ export interface DriverErrorDetails {
   readonly operation?: string;
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: string;
+  readonly idempotencyDiagnostic?: string;
   readonly contractLineage?: string;
   readonly contractVersion?: bigint;
   readonly traceId?: string;
@@ -228,8 +232,9 @@ export class DriverApplicationError extends Error {
     if (details.symbolPath.length > 0) {
       text += ` (${details.symbolPath.join(".")})`;
     }
-    if (details.authorizationDiagnostic !== undefined) {
-      text += ` [diagnostic: ${details.authorizationDiagnostic}]`;
+    const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
+    if (diagnostic !== undefined) {
+      text += ` [diagnostic: ${diagnostic}]`;
     }
     super(text);
   }
@@ -337,10 +342,27 @@ export class DriverApplicationTransport {
     input: Readonly<Record<string, DriverValue>>,
     options: DriverInvokeOptions = {},
   ): Promise<DriverResult> {
+    return this.#invoke(operation, input, options, 0);
+  }
+
+  public async [invokeReactiveNext](
+    operation: DriverOperation,
+    input: Readonly<Record<string, DriverValue>>,
+    options: DriverInvokeOptions,
+  ): Promise<DriverResult> {
+    return this.#invoke(operation, input, options, REACTIVE_PROCESSING_ALLOWANCE_MILLIS);
+  }
+
+  async #invoke(
+    operation: DriverOperation,
+    input: Readonly<Record<string, DriverValue>>,
+    options: DriverInvokeOptions,
+    processingAllowanceMillis: number,
+  ): Promise<DriverResult> {
     validateOperation(operation);
     validateDriverRecord(input);
     const lowered = lowerOptions(options);
-    const deadline = AbortSignal.timeout(lowered.deadline_millis);
+    const deadline = AbortSignal.timeout(lowered.deadline_millis + processingAllowanceMillis);
     if (options.signal?.aborted) throw new Error("RiffDB driver request aborted");
     if (this.#closed || this.#disconnected || this.#socket.destroyed || this.#reconnecting !== undefined) {
       await waitForDriver(this.#ensureConnected(), deadline, options.signal);
@@ -1170,6 +1192,10 @@ const AUTHORIZATION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "inactive_or_stale_capability",
 ]);
 
+const IDEMPOTENCY_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
+  "key_held_by_another_capability",
+]);
+
 function decodeError(response: DriverResponse): DriverApplicationError {
   const code = boundedPattern(response.code, /^[A-Z0-9-]{1,64}$/);
   const category = boundedPattern(response.category, /^[a-z_]{1,64}$/);
@@ -1187,6 +1213,13 @@ function decodeError(response: DriverResponse): DriverApplicationError {
   ) {
     throw new Error("RiffDB driver returned invalid error context");
   }
+  const idempotencyDiagnostic = optionalPattern(response.idempotency_diagnostic, SYMBOL);
+  if (
+    idempotencyDiagnostic !== undefined &&
+    (code !== "RDB-COMMAND-0101" || !IDEMPOTENCY_DIAGNOSTIC_CODES.has(idempotencyDiagnostic))
+  ) {
+    throw new Error("RiffDB driver returned invalid error context");
+  }
   const operation = optionalPattern(response.operation, SYMBOL);
   const contractLineage = optionalPattern(response.contract_lineage, SYMBOL);
   const contractVersion = optionalPositiveBigInt(response.contract_version);
@@ -1200,6 +1233,7 @@ function decodeError(response: DriverResponse): DriverApplicationError {
     code, category, symbolPath, message, retryability, recoveryAction,
     outcomeUncertain: response.outcome_uncertain,
     ...(authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic }),
+    ...(idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic }),
     ...(operation === undefined ? {} : { operation }),
     ...(contractLineage === undefined ? {} : { contractLineage }),
     ...(contractVersion === undefined ? {} : { contractVersion }),

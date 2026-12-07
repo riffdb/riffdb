@@ -404,6 +404,8 @@ message CreateCapabilityRequest {
   uint32 requested_lifetime_seconds = 6;
   repeated string audiences = 7;
   CapabilityGrant grant = 8;
+  // Optional predecessor capability ID for rotation (ADR-0429 decision 1).
+  optional bytes rotates_capability_id = 9;
 }
 
 message CapabilityIdentity {

@@ -128,6 +128,7 @@ pub(super) async fn create_fence_capability(
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: next_request_id(),
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: capability_id(3).as_bytes().to_vec(),

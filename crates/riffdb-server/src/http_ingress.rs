@@ -2787,6 +2787,7 @@ extent_profile = "compact"
                 reimport: None,
                 vector_inspection: None,
             }),
+            rotates_capability_id: None,
         };
         admin_client
             .create_bootstrap_capability(bootstrap_req, &bootstrap_meta)
@@ -2922,6 +2923,7 @@ extent_profile = "compact"
                         reimport: None,
                         vector_inspection: None,
                     }),
+                    rotates_capability_id: None,
                 },
                 &admin_auth,
             )
@@ -3156,6 +3158,7 @@ extent_profile = "compact"
                         reimport: None,
                         vector_inspection: None,
                     }),
+                    rotates_capability_id: None,
                 },
                 &admin_auth,
             )

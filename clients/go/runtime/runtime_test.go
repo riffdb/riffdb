@@ -866,6 +866,31 @@ func TestDecodeApplicationErrorEnforcesClosedAuthorizationDiagnostic(t *testing.
 	}
 }
 
+// req: RAP-007, DRV-001
+func TestDecodeApplicationErrorEnforcesClosedIdempotencyDiagnostic(t *testing.T) {
+	validBody := []byte(`{"type":"error","request_id":"018f0f79-7b5e-7c03-9b12-b16f57a4c998","code":"RDB-COMMAND-0101","category":"idempotency","operation":"ExecuteCommand","symbol_path":[],"idempotency_diagnostic":"key_held_by_another_capability","message":"idempotency key was reused with different command input","retryability":"not_retryable","recovery_action":"correct_request","outcome_uncertain":false}`)
+	appErr, err := decodeApplicationError(validBody)
+	if err != nil {
+		t.Fatalf("expected valid RDB-COMMAND-0101 diagnostic to decode, got %v", err)
+	}
+	if appErr.Details.IdempotencyDiagnostic != "key_held_by_another_capability" {
+		t.Fatalf("unexpected decoded details: %#v", appErr.Details)
+	}
+	if !strings.Contains(appErr.Error(), "[diagnostic: key_held_by_another_capability]") {
+		t.Fatalf("expected formatted error to include diagnostic, got %q", appErr.Error())
+	}
+
+	unknownDiagnostic := []byte(`{"type":"error","request_id":"018f0f79-7b5e-7c03-9b12-b16f57a4c998","code":"RDB-COMMAND-0101","category":"idempotency","symbol_path":[],"idempotency_diagnostic":"not_a_real_diagnostic","message":"idempotency key was reused with different command input","retryability":"not_retryable","recovery_action":"correct_request","outcome_uncertain":false}`)
+	if _, err := decodeApplicationError(unknownDiagnostic); err == nil {
+		t.Fatal("expected unknown idempotency_diagnostic to fail closed")
+	}
+
+	wrongCodeDiagnostic := []byte(`{"type":"error","request_id":"018f0f79-7b5e-7c03-9b12-b16f57a4c998","code":"RDB-INPUT-0101","category":"input","symbol_path":[],"idempotency_diagnostic":"key_held_by_another_capability","message":"application input is invalid","retryability":"not_retryable","recovery_action":"correct_request","outcome_uncertain":false}`)
+	if _, err := decodeApplicationError(wrongCodeDiagnostic); err == nil {
+		t.Fatal("expected idempotency_diagnostic on non-RDB-COMMAND-0101 error to fail closed")
+	}
+}
+
 // req: GEN-005, DRV-007
 func TestApplicationUUIDIsAnyCanonicalLowercaseText(t *testing.T) {
 	operation := Operation{Name: "op", InputSchemaHash: testHash}

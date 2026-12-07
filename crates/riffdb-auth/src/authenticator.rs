@@ -388,6 +388,7 @@ impl fmt::Debug for SagaCompensationAuthority {
 #[derive(Clone, Eq, PartialEq)]
 pub struct AuthenticatedPrincipal {
     capability_id: CapabilityId,
+    lineage_id: CapabilityId,
     capability_revision: std::num::NonZeroU64,
     principal_id: ActorId,
     actor_kind: ActorKind,
@@ -401,6 +402,12 @@ impl AuthenticatedPrincipal {
     #[must_use]
     pub const fn capability_id(&self) -> CapabilityId {
         self.capability_id
+    }
+
+    /// Returns the immutable rotation lineage identity (`ADR-0429` decision 1).
+    #[must_use]
+    pub const fn lineage_id(&self) -> CapabilityId {
+        self.lineage_id
     }
 
     /// Returns the capability revision observed during authentication.
@@ -641,6 +648,7 @@ where
 
         Ok(AuthenticatedPrincipal {
             capability_id: record.capability_id(),
+            lineage_id: record.lineage_id(),
             capability_revision: record.revision(),
             principal_id: record.principal_id().clone(),
             actor_kind: record.actor_kind(),

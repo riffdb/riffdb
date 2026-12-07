@@ -3514,6 +3514,7 @@ reactive RowActivity version 1 {
     let cap_resp = admin_client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: next_request_id(),
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: capability_id(39).as_bytes().to_vec(),
@@ -3937,6 +3938,7 @@ reactive RowActivity version 1 {
     let cap_resp = admin_client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: next_request_id(),
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: capability_id(41).as_bytes().to_vec(),
@@ -4574,6 +4576,7 @@ hold_id = "01010101010101010101010101010101"
         let resp = client
             .create_capability(
                 v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
                     request_id: next_request_id(),
                     mode: v1::CapabilityCreateMode::Normal as i32,
                     capability_id: capability_id(2).as_bytes().to_vec(),
@@ -4812,6 +4815,7 @@ async fn create_union_capability_token(
     let resp = client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: next_request_id(),
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: capability_id(seed).as_bytes().to_vec(),

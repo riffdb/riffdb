@@ -979,6 +979,7 @@ type ErrorDetails struct {
 	Operation               string
 	SymbolPath              []string
 	AuthorizationDiagnostic string
+	IdempotencyDiagnostic   string
 	ContractLineage         string
 	ContractVersion         *uint64
 	TraceID                 string
@@ -998,6 +999,8 @@ func (err *ApplicationError) Error() string {
 	}
 	if err.Details.AuthorizationDiagnostic != "" {
 		out += " [diagnostic: " + err.Details.AuthorizationDiagnostic + "]"
+	} else if err.Details.IdempotencyDiagnostic != "" {
+		out += " [diagnostic: " + err.Details.IdempotencyDiagnostic + "]"
 	}
 	return out
 }
@@ -1626,6 +1629,7 @@ type errorResponse struct {
 	Operation               *string  `json:"operation"`
 	SymbolPath              []string `json:"symbol_path"`
 	AuthorizationDiagnostic *string  `json:"authorization_diagnostic"`
+	IdempotencyDiagnostic   *string  `json:"idempotency_diagnostic"`
 	ContractLineage         *string  `json:"contract_lineage"`
 	ContractVersion         *uint64  `json:"contract_version"`
 	TraceID                 *string  `json:"trace_id"`
@@ -1798,6 +1802,15 @@ func isValidAuthorizationDiagnostic(code string) bool {
 	}
 }
 
+func isValidIdempotencyDiagnostic(code string) bool {
+	switch code {
+	case "key_held_by_another_capability":
+		return true
+	default:
+		return false
+	}
+}
+
 func decodeApplicationError(body []byte) (*ApplicationError, error) {
 	var response errorResponse
 	if json.Unmarshal(body, &response) != nil || response.Type != "error" || !regexp.MustCompile(`^[A-Z0-9-]{1,64}$`).MatchString(response.Code) || !regexp.MustCompile(`^[a-z_]{1,64}$`).MatchString(response.Category) || len(response.Message) < 1 || len(response.Message) > 4_096 || len(response.SymbolPath) > 16 || len(response.RecoveryAction) > 64 {
@@ -1811,6 +1824,9 @@ func decodeApplicationError(body []byte) (*ApplicationError, error) {
 	if response.AuthorizationDiagnostic != nil && (response.Code != "RDB-AUTH-0214" || !isValidAuthorizationDiagnostic(*response.AuthorizationDiagnostic)) {
 		return nil, errors.New("RiffDB driver returned an invalid error")
 	}
+	if response.IdempotencyDiagnostic != nil && (response.Code != "RDB-COMMAND-0101" || !isValidIdempotencyDiagnostic(*response.IdempotencyDiagnostic)) {
+		return nil, errors.New("RiffDB driver returned an invalid error")
+	}
 	if (response.ContractLineage == nil) != (response.ContractVersion == nil) {
 		return nil, errors.New("RiffDB driver returned an invalid error")
 	}
@@ -1821,6 +1837,9 @@ func decodeApplicationError(body []byte) (*ApplicationError, error) {
 	details := ErrorDetails{Code: response.Code, Category: response.Category, SymbolPath: append([]string(nil), response.SymbolPath...), ContractVersion: response.ContractVersion, Message: response.Message, Retryability: retryability, RecoveryAction: response.RecoveryAction, OutcomeUncertain: response.OutcomeUncertain}
 	if response.AuthorizationDiagnostic != nil {
 		details.AuthorizationDiagnostic = *response.AuthorizationDiagnostic
+	}
+	if response.IdempotencyDiagnostic != nil {
+		details.IdempotencyDiagnostic = *response.IdempotencyDiagnostic
 	}
 	if response.Operation != nil {
 		details.Operation = *response.Operation

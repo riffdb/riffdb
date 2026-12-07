@@ -3829,6 +3829,7 @@ pub struct AuthoritativeOutcomeFacts {
     command_id: CommandId,
     plan_hash: PlanHash,
     owner_principal_id: ActorId,
+    owner_lineage_id: Option<CapabilityId>,
     owner_tenant_scope: TenantScope,
     partition: PartitionKey,
     locator_digest: OutcomeLocatorDigestEvidence,
@@ -3858,11 +3859,25 @@ impl AuthoritativeOutcomeFacts {
             command_id,
             plan_hash,
             owner_principal_id,
+            owner_lineage_id: None,
             owner_tenant_scope,
             partition,
             locator_digest,
             canonical_input_hash,
         }
+    }
+
+    /// Binds the committing capability rotation lineage (`ADR-0429` decision 2).
+    #[must_use]
+    pub const fn with_owner_lineage_id(mut self, owner_lineage_id: CapabilityId) -> Self {
+        self.owner_lineage_id = Some(owner_lineage_id);
+        self
+    }
+
+    /// Returns the committing capability rotation lineage when recorded.
+    #[must_use]
+    pub const fn owner_lineage_id(&self) -> Option<CapabilityId> {
+        self.owner_lineage_id
     }
 
     /// Borrows the exact stored lineage.
@@ -5707,7 +5722,8 @@ impl OperationalStatisticsSnapshot {
 #[derive(Clone, Eq, PartialEq)]
 pub struct NormalCreateCapabilityRequest {
     capability_id: CapabilityId,
-    requested: NormalizedCapabilityCreateRecord,
+    requested: Box<NormalizedCapabilityCreateRecord>,
+    rotates_capability_id: Option<CapabilityId>,
 }
 
 impl NormalCreateCapabilityRequest {
@@ -5745,10 +5761,28 @@ impl NormalCreateCapabilityRequest {
     ) -> Result<Self, ServiceDtoError> {
         let request = Self {
             capability_id,
-            requested,
+            requested: Box::new(requested),
+            rotates_capability_id: None,
         };
         ensure_service_request_bound(&request)?;
         Ok(request)
+    }
+
+    /// Binds an optional predecessor capability identity for rotation
+    /// (`ADR-0429` decision 1).
+    pub fn with_rotates_capability_id(
+        mut self,
+        rotates_capability_id: Option<CapabilityId>,
+    ) -> Result<Self, ServiceDtoError> {
+        self.rotates_capability_id = rotates_capability_id;
+        ensure_service_request_bound(&self)?;
+        Ok(self)
+    }
+
+    /// Returns the optional predecessor capability identity for rotation.
+    #[must_use]
+    pub const fn rotates_capability_id(&self) -> Option<CapabilityId> {
+        self.rotates_capability_id
     }
     /// Returns the target capability ID.
     #[must_use]
@@ -10768,6 +10802,9 @@ impl ServiceRequestCharge for NormalCreateCapabilityRequest {
     fn structural_charge(&self) -> Result<usize, ServiceDtoError> {
         let mut charge = RequestCharge::default();
         charge.add(self.capability_id.as_bytes().len())?;
+        if let Some(rotates_id) = self.rotates_capability_id {
+            charge.add(rotates_id.as_bytes().len())?;
+        }
         charge.add_capability_create_record(&self.requested)?;
         Ok(charge.finish())
     }

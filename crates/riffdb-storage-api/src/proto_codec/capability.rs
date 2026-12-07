@@ -39,6 +39,7 @@ const RECORD_V5: &str = "riffdb.storage.v1.CapabilityRecordV5";
 const RECORD_V6: &str = "riffdb.storage.v1.CapabilityRecordV6";
 const RECORD_V7: &str = "riffdb.storage.v1.CapabilityRecordV7";
 const RECORD_V8: &str = "riffdb.storage.v1.CapabilityRecordV8";
+const RECORD_V9: &str = "riffdb.storage.v1.CapabilityRecordV9";
 const LOOKUP: &str = "riffdb.storage.v1.CapabilityTokenLookupV1";
 const BOOTSTRAP: &str = "riffdb.storage.v1.CapabilityBootstrapMarkerV1";
 const ADMINISTRATION: &str = "riffdb.storage.v1.CapabilityAdministrationAuditV1";
@@ -1058,6 +1059,42 @@ pub fn encode_capability_record_v1(
         grant: Some(grant),
         lifecycle: Some(lifecycle_to_proto(value.lifecycle())),
     };
+    if value.lineage_id() != value.capability_id()
+        || value.predecessor_capability_id().is_some()
+        || value.successor_capability_id().is_some()
+    {
+        let reimport = value.grant().internal_reimport().map(|reimport| {
+            wire::CapabilityApplicationReimportGrantV1 {
+                contract_lineage: reimport.lineage().as_str().to_owned(),
+                campaign_id: reimport.campaign_id().as_bytes().to_vec(),
+                portability_manifest_hash: reimport.portability_manifest_hash().as_bytes().to_vec(),
+                scope: i32::from(reimport.scope().tag()),
+            }
+        });
+        return encode_message(
+            RECORD_V9,
+            &wire::CapabilityRecordV9 {
+                base: Some(base),
+                migration,
+                installation,
+                row_policy,
+                export,
+                secret: secret_extension_from_grant(value.grant()),
+                reimport,
+                vector_inspection: value
+                    .grant()
+                    .internal_vector_inspection()
+                    .map(vector_inspection_to_proto),
+                lineage_id: value.lineage_id().as_bytes().to_vec(),
+                predecessor_capability_id: value
+                    .predecessor_capability_id()
+                    .map(|id| id.as_bytes().to_vec()),
+                successor_capability_id: value
+                    .successor_capability_id()
+                    .map(|id| id.as_bytes().to_vec()),
+            },
+        );
+    }
     if let Some(vector_inspection) = value.grant().internal_vector_inspection() {
         let reimport = value.grant().internal_reimport().map(|reimport| {
             wire::CapabilityApplicationReimportGrantV1 {
@@ -1319,6 +1356,68 @@ pub fn decode_capability_record_v1(
             }
             grant = grant_result(grant.with_vector_inspection(vector_inspection))?;
             replace_record_grant(record, grant)?
+        }
+        RECORD_V9 => {
+            let value = wire::CapabilityRecordV9::decode(decoded.payload())
+                .map_err(|_| DurableCodecError::corrupt())?;
+            let lineage_id = CapabilityId::from_bytes(fixed(value.lineage_id)?)
+                .map_err(|_| DurableCodecError::corrupt())?;
+            let predecessor_capability_id = value
+                .predecessor_capability_id
+                .map(|bytes| {
+                    CapabilityId::from_bytes(fixed(bytes)?)
+                        .map_err(|_| DurableCodecError::corrupt())
+                })
+                .transpose()?;
+            let successor_capability_id = value
+                .successor_capability_id
+                .map(|bytes| {
+                    CapabilityId::from_bytes(fixed(bytes)?)
+                        .map_err(|_| DurableCodecError::corrupt())
+                })
+                .transpose()?;
+            let record = record_from_proto(
+                require(value.base)?,
+                value.migration,
+                value.installation,
+                value.row_policy,
+                value.export,
+            )?;
+            if lineage_id == record.capability_id()
+                && predecessor_capability_id.is_none()
+                && successor_capability_id.is_none()
+            {
+                return Err(DurableCodecError::corrupt());
+            }
+            let mut grant = apply_secret_extension(record.grant().clone(), value.secret)?;
+            if let Some(reimport) = value.reimport {
+                grant = apply_reimport_extension(grant, reimport)?;
+            }
+            if let Some(vector_inspection) = value.vector_inspection {
+                grant = grant_result(
+                    grant.with_vector_inspection(vector_inspection_from_proto(vector_inspection)?),
+                )?;
+            }
+            StoredCapabilityRecordV1::from_stored_parts_with_lineage(
+                record.capability_id(),
+                record.revision(),
+                record.token_digest(),
+                record.database_id(),
+                record.environment().clone(),
+                record.principal_id().clone(),
+                record.actor_kind(),
+                record.audiences().to_vec(),
+                record.issued_at(),
+                record.expires_at(),
+                record.creation_sequence(),
+                record.creation_request_id(),
+                grant,
+                record.lifecycle().clone(),
+                lineage_id,
+                predecessor_capability_id,
+                successor_capability_id,
+            )
+            .map_err(|_| DurableCodecError::corrupt())?
         }
         _ => {
             return Err(DurableCodecError::new(

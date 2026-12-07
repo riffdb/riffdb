@@ -3,6 +3,8 @@ const MAX_FRAME_BYTES = 8 * 1_024 * 1_024;
 const MAX_ENCODED_BYTES_VALUE = 1_398_104;
 const MAX_PENDING_REQUESTS = 256;
 const DEFAULT_DEADLINE_MILLIS = 30_000;
+const REACTIVE_PROCESSING_ALLOWANCE_MILLIS = 5_000;
+export const invokeReactiveNext = Symbol("invokeReactiveNext");
 const CANCELLATION_GRACE_MILLIS = 1_000;
 /** Decimal digits always inside `Number.MAX_SAFE_INTEGER` (9007199254740991). */
 const SAFE_INTEGER_DIGITS = 15;
@@ -58,8 +60,9 @@ export class DriverApplicationError extends Error {
         if (details.symbolPath.length > 0) {
             text += ` (${details.symbolPath.join(".")})`;
         }
-        if (details.authorizationDiagnostic !== undefined) {
-            text += ` [diagnostic: ${details.authorizationDiagnostic}]`;
+        const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
+        if (diagnostic !== undefined) {
+            text += ` [diagnostic: ${diagnostic}]`;
         }
         super(text);
         this.details = details;
@@ -147,10 +150,16 @@ export class DriverApplicationTransport {
         return DriverApplicationTransport.connect(resolveTransportOptionsFromEnv(options));
     }
     async invoke(operation, input, options = {}) {
+        return this.#invoke(operation, input, options, 0);
+    }
+    async [invokeReactiveNext](operation, input, options) {
+        return this.#invoke(operation, input, options, REACTIVE_PROCESSING_ALLOWANCE_MILLIS);
+    }
+    async #invoke(operation, input, options, processingAllowanceMillis) {
         validateOperation(operation);
         validateDriverRecord(input);
         const lowered = lowerOptions(options);
-        const deadline = AbortSignal.timeout(lowered.deadline_millis);
+        const deadline = AbortSignal.timeout(lowered.deadline_millis + processingAllowanceMillis);
         if (options.signal?.aborted)
             throw new Error("RiffDB driver request aborted");
         if (this.#closed || this.#disconnected || this.#socket.destroyed || this.#reconnecting !== undefined) {
@@ -1026,6 +1035,9 @@ const AUTHORIZATION_DIAGNOSTIC_CODES = new Set([
     "delegation_exceeds_authority",
     "inactive_or_stale_capability",
 ]);
+const IDEMPOTENCY_DIAGNOSTIC_CODES = new Set([
+    "key_held_by_another_capability",
+]);
 function decodeError(response) {
     const code = boundedPattern(response.code, /^[A-Z0-9-]{1,64}$/);
     const category = boundedPattern(response.category, /^[a-z_]{1,64}$/);
@@ -1039,6 +1051,11 @@ function decodeError(response) {
     const authorizationDiagnostic = optionalPattern(response.authorization_diagnostic, SYMBOL);
     if (authorizationDiagnostic !== undefined &&
         (code !== "RDB-AUTH-0214" || !AUTHORIZATION_DIAGNOSTIC_CODES.has(authorizationDiagnostic))) {
+        throw new Error("RiffDB driver returned invalid error context");
+    }
+    const idempotencyDiagnostic = optionalPattern(response.idempotency_diagnostic, SYMBOL);
+    if (idempotencyDiagnostic !== undefined &&
+        (code !== "RDB-COMMAND-0101" || !IDEMPOTENCY_DIAGNOSTIC_CODES.has(idempotencyDiagnostic))) {
         throw new Error("RiffDB driver returned invalid error context");
     }
     const operation = optionalPattern(response.operation, SYMBOL);
@@ -1055,6 +1072,7 @@ function decodeError(response) {
         code, category, symbolPath, message, retryability, recoveryAction,
         outcomeUncertain: response.outcome_uncertain,
         ...(authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic }),
+        ...(idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic }),
         ...(operation === undefined ? {} : { operation }),
         ...(contractLineage === undefined ? {} : { contractLineage }),
         ...(contractVersion === undefined ? {} : { contractVersion }),

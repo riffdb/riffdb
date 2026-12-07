@@ -1420,6 +1420,101 @@ pub struct CapabilityRecordV3 {
     #[prost(message, optional, tag = "3")]
     pub installation: ::core::option::Option<CapabilityInstallationGrantExtensionV1>,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CapabilityRecordV9 {
+    #[prost(message, optional, tag = "1")]
+    pub base: ::core::option::Option<CapabilityRecordV1>,
+    #[prost(message, optional, tag = "2")]
+    pub migration: ::core::option::Option<CapabilityMigrationGrantExtensionV1>,
+    #[prost(message, optional, tag = "3")]
+    pub installation: ::core::option::Option<CapabilityInstallationGrantExtensionV1>,
+    #[prost(message, optional, tag = "4")]
+    pub row_policy: ::core::option::Option<CapabilityRowPolicyGrantExtensionV1>,
+    #[prost(message, optional, tag = "5")]
+    pub export: ::core::option::Option<CapabilityExportGrantExtensionV1>,
+    #[prost(message, optional, tag = "6")]
+    pub secret: ::core::option::Option<CapabilitySecretGrantExtensionV1>,
+    #[prost(message, optional, tag = "7")]
+    pub reimport: ::core::option::Option<CapabilityApplicationReimportGrantV1>,
+    #[prost(message, optional, tag = "8")]
+    pub vector_inspection: ::core::option::Option<CapabilityVectorInspectionGrantV1>,
+    #[prost(bytes = "vec", tag = "9")]
+    pub lineage_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", optional, tag = "10")]
+    pub predecessor_capability_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "11")]
+    pub successor_capability_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StoredPendingAdmissionV4 {
+    #[prost(message, optional, tag = "1")]
+    pub base: ::core::option::Option<StoredPendingAdmissionV3>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub lineage_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StoredExecutionFailedV4 {
+    #[prost(message, optional, tag = "1")]
+    pub pending: ::core::option::Option<StoredPendingAdmissionV4>,
+    #[prost(enumeration = "ExecutionFailureCodeV1", tag = "2")]
+    pub code: i32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StoredOutcomeV4 {
+    #[prost(message, optional, tag = "1")]
+    pub base: ::core::option::Option<StoredOutcomeV3>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub lineage_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoredCommandCapsuleV9 {
+    #[prost(message, optional, tag = "1")]
+    pub base: ::core::option::Option<StoredCommandCapsuleV1>,
+    #[prost(message, repeated, tag = "2")]
+    pub events: ::prost::alloc::vec::Vec<StoredDurableEventVariantV1>,
+    #[prost(message, repeated, tag = "3")]
+    pub index_generation_transitions: ::prost::alloc::vec::Vec<
+        StoredIndexGenerationTransitionV1,
+    >,
+    #[prost(bytes = "vec", tag = "4")]
+    pub canonical_service_values: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, repeated, tag = "5")]
+    pub entity_transitions: ::prost::alloc::vec::Vec<StoredCommittedEntityTransitionV1>,
+    #[prost(bytes = "vec", tag = "6")]
+    pub command_prefix_evidence: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "7")]
+    pub saga_compensation: ::core::option::Option<SagaCompensationAuditTargetV1>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub lineage_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoredCommandSegmentBodyV8 {
+    #[prost(bytes = "vec", tag = "1")]
+    pub database_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub history_incarnation: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub predecessor_segment_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub first_commit_sequence: u64,
+    #[prost(uint64, tag = "5")]
+    pub last_commit_sequence: u64,
+    #[prost(uint64, tag = "6")]
+    pub first_administration_sequence: u64,
+    #[prost(uint64, tag = "7")]
+    pub last_administration_sequence: u64,
+    #[prost(message, repeated, tag = "8")]
+    pub commands: ::prost::alloc::vec::Vec<StoredCommandCapsuleV9>,
+    #[prost(message, optional, tag = "9")]
+    pub manifest: ::core::option::Option<CommandSegmentManifestV1>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StoredCommandSegmentV8 {
+    #[prost(message, optional, tag = "1")]
+    pub body: ::core::option::Option<StoredCommandSegmentBodyV8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub segment_digest: ::prost::alloc::vec::Vec<u8>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CapabilityMigrationGrantExtensionV1 {
     #[prost(string, repeated, tag = "1")]

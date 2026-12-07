@@ -128,10 +128,13 @@ fn required_fields_uuidv7_and_timestamp_fail_closed() {
         &invalid_uuid,
     )));
 
-    const PENDING: &str = "riffdb.storage.v1.StoredPendingAdmissionV3";
+    const PENDING: &str = "riffdb.storage.v1.StoredPendingAdmissionV4";
     let canonical = encode_pending_admission_v1(&sample::pending()).expect("pending encodes");
-    let mut pending = payload_message::<wire::StoredPendingAdmissionV3>(canonical.as_bytes());
+    let mut pending = payload_message::<wire::StoredPendingAdmissionV4>(canonical.as_bytes());
     pending
+        .base
+        .as_mut()
+        .expect("sample pending v3 base")
         .base
         .as_mut()
         .expect("sample pending base")
@@ -149,13 +152,13 @@ fn required_fields_uuidv7_and_timestamp_fail_closed() {
 
 #[test]
 fn unknown_enum_and_multiple_oneof_members_fail_closed() {
-    const FAILED: &str = "riffdb.storage.v1.StoredExecutionFailedV3";
+    const FAILED: &str = "riffdb.storage.v1.StoredExecutionFailedV4";
     let failed = crate::StoredExecutionFailedV1::new(
         sample::pending(),
         ExecutionFailureCode::ArithmeticFault,
     );
     let canonical = encode_execution_failed_v1(&failed).expect("execution failure encodes");
-    let mut message = payload_message::<wire::StoredExecutionFailedV3>(canonical.as_bytes());
+    let mut message = payload_message::<wire::StoredExecutionFailedV4>(canonical.as_bytes());
     message.code = 99;
     assert_corrupt(decode_execution_failed_v1(&checked_envelope(
         FAILED, &message,
@@ -618,12 +621,15 @@ fn audit_target_shape_order_and_cardinality_fail_closed() {
 fn outcome_provenance_and_commit_canonical_lists_fail_closed() {
     let records = sample::atomic_record_set();
 
-    const OUTCOME: &str = "riffdb.storage.v1.StoredOutcomeV3";
+    const OUTCOME: &str = "riffdb.storage.v1.StoredOutcomeV4";
     let outcome = encode_stored_outcome_v1(records.stored_outcome()).expect("outcome encodes");
-    let outcome = payload_message::<wire::StoredOutcomeV3>(outcome.as_bytes());
+    let outcome = payload_message::<wire::StoredOutcomeV4>(outcome.as_bytes());
 
     let mut missing_partition_key = outcome.clone();
     missing_partition_key
+        .base
+        .as_mut()
+        .expect("sample outcome v3 base")
         .base
         .as_mut()
         .expect("sample outcome base")
@@ -641,6 +647,9 @@ fn outcome_provenance_and_commit_canonical_lists_fail_closed() {
     *mismatched_partition_hash
         .base
         .as_mut()
+        .expect("sample outcome v3 base")
+        .base
+        .as_mut()
         .expect("sample outcome base")
         .base
         .as_mut()
@@ -655,6 +664,9 @@ fn outcome_provenance_and_commit_canonical_lists_fail_closed() {
 
     let mut noncanonical_conflicts = outcome;
     noncanonical_conflicts
+        .base
+        .as_mut()
+        .expect("sample outcome v3 base")
         .base
         .as_mut()
         .expect("sample outcome base")

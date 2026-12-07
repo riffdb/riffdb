@@ -2718,6 +2718,15 @@ async fn execute_or_resolve_saga_step(
     };
     if matches!(
         inspection.plan_selection(),
+        CommandIdempotencyPlanSelection::HeldByAnotherCapability
+    ) {
+        return Err(PublicError::idempotency_key_reuse_with_diagnostic(
+            riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+        )
+        .into());
+    }
+    if matches!(
+        inspection.plan_selection(),
         CommandIdempotencyPlanSelection::Historical(reference)
             if reference != resolved.reference()
     ) {
@@ -2946,6 +2955,12 @@ async fn execute_or_resolve_saga_step(
         }
         Ok(CoordinatorCommandResult::InputMismatch) => {
             Err(PublicError::idempotency_key_reuse().into())
+        }
+        Ok(CoordinatorCommandResult::KeyHeldByAnotherCapability) => {
+            Err(PublicError::idempotency_key_reuse_with_diagnostic(
+                riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+            )
+            .into())
         }
         Ok(CoordinatorCommandResult::PreparationChanged) => Ok(
             StepExecutionOutcome::RetryableTransient("command preparation changed".to_owned()),

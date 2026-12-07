@@ -7761,6 +7761,30 @@ fn capability_record_audit_status(
             return Ok(CrossLinkStatus::Mismatch);
         }
     }
+    if let Some(predecessor_id) = capability.predecessor_capability_id() {
+        let predecessor = match capability_record_at(transaction, predecessor_id)? {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(CrossLinkStatus::Missing),
+            Err(_) => return Ok(CrossLinkStatus::Mismatch),
+        };
+        if predecessor.successor_capability_id() != Some(capability.capability_id())
+            || predecessor.lineage_id() != capability.lineage_id()
+        {
+            return Ok(CrossLinkStatus::Mismatch);
+        }
+    }
+    if let Some(successor_id) = capability.successor_capability_id() {
+        let successor = match capability_record_at(transaction, successor_id)? {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(CrossLinkStatus::Missing),
+            Err(_) => return Ok(CrossLinkStatus::Mismatch),
+        };
+        if successor.predecessor_capability_id() != Some(capability.capability_id())
+            || successor.lineage_id() != capability.lineage_id()
+        {
+            return Ok(CrossLinkStatus::Mismatch);
+        }
+    }
     Ok(CrossLinkStatus::Exact)
 }
 

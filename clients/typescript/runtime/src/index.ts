@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import {
   DriverApplicationTransport,
   DriverApplicationError,
+  invokeReactiveNext,
   type DriverApplicationTransportOptions,
   type DriverBatchResult,
   type DriverConnectFromEnvOptions,
@@ -1321,7 +1322,7 @@ export class DriverGeneratedApplicationTransport {
       input.batch_limit = driverU64(BigInt(batchLimit));
       input.in_flight_limit = driverU64(BigInt(inFlightLimit));
       input.lease_seconds = driverU64(BigInt(leaseSeconds));
-      const result = await this.driver.invoke(
+      const result = await this.driver[invokeReactiveNext](
         requireReactiveDriverOperation(request, "next"),
         input,
         { deadlineMillis: Math.max(1, maximumWaitMs), ...(options.signal === undefined ? {} : { signal: options.signal }) },
@@ -1415,7 +1416,7 @@ export class DriverGeneratedApplicationTransport {
     signal?: AbortSignal,
   ): Promise<ContextualBatch<E>> {
     const wait = boundedInteger(maximumWaitMs, 0, 30_000);
-    const result = await this.driver.invoke(
+    const result = await this.driver[invokeReactiveNext](
       requireReactiveDriverOperation(request, "next"),
       reactiveDriverInput(request),
       { deadlineMillis: Math.max(1, wait), ...(signal === undefined ? {} : { signal }) },
@@ -2710,6 +2711,7 @@ function normalizeError(input: Record<string, unknown>): unknown {
   if (input.contract_version !== undefined) output.contractVersion = Number(expectDecimal(input.contract_version));
   if (input.operation_symbol !== undefined) output.operationSymbol = input.operation_symbol;
   if (input.authorization_diagnostic !== undefined) output.authorizationDiagnostic = input.authorization_diagnostic;
+  if (input.idempotency_diagnostic !== undefined) output.idempotencyDiagnostic = input.idempotency_diagnostic;
   if (input.source_span !== undefined) {
     const span = exactObject(input.source_span);
     output.sourceSpan = { start: Number(expectDecimal(span.start)), end: Number(expectDecimal(span.end)) };

@@ -370,6 +370,8 @@ pub(crate) enum CommandAttemptResolution {
     ExecutionFailureReplay(StoredExecutionFailedV1),
     /// A different invocation won the same key before snapshot materialization.
     InputMismatch,
+    /// Another capability lineage of the same principal won the key (`ADR-0429`).
+    KeyHeldByAnotherCapability,
 }
 
 impl fmt::Debug for CommandAttemptResolution {
@@ -382,6 +384,9 @@ impl fmt::Debug for CommandAttemptResolution {
                 "CommandAttemptResolution::ExecutionFailureReplay([REDACTED])"
             }
             Self::InputMismatch => "CommandAttemptResolution::InputMismatch",
+            Self::KeyHeldByAnotherCapability => {
+                "CommandAttemptResolution::KeyHeldByAnotherCapability"
+            }
         })
     }
 }
@@ -1751,6 +1756,15 @@ fn lower_acquired_admission(
     let AcquiredCommandAttempt { state, lease } = acquired;
     match durable {
         AdmissionLookupResultV1::Found(found)
+            if state.lookup_candidates.contains(found.identity())
+                && stored_admission_lineage(&found)
+                    != state.commit_context.pending().lineage_id() =>
+        {
+            return Ok(AcquiredAdmissionDecision::Complete(
+                CommandAttemptResolution::KeyHeldByAnotherCapability,
+            ));
+        }
+        AdmissionLookupResultV1::Found(found)
             if state.terminal_admission && terminal_invocation_mismatch(&state, &found) =>
         {
             return Ok(AcquiredAdmissionDecision::Complete(
@@ -2405,6 +2419,15 @@ fn outcome_matches_context(
         && outcome.conflict_hashes() == context.conflict_hashes()
         && outcome.admitted_claims() == pending.provenance_claims()
         && outcome.causation() == pending.causation()
+        && outcome.lineage_id() == pending.lineage_id()
+}
+
+fn stored_admission_lineage(found: &StoredAdmissionStateV1) -> riffdb_types::CapabilityId {
+    match found {
+        StoredAdmissionStateV1::Pending(pending) => pending.lineage_id(),
+        StoredAdmissionStateV1::StoredOutcome(outcome) => outcome.lineage_id(),
+        StoredAdmissionStateV1::ExecutionFailed(failure) => failure.pending().lineage_id(),
+    }
 }
 
 fn terminal_invocation_mismatch(
@@ -2450,6 +2473,7 @@ fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttemp
         && outcome.partition_hash() == state.commit_context.partition_hash()
         && outcome.conflict_hashes() == state.commit_context.conflict_hashes()
         && outcome.causation() == pending.causation()
+        && outcome.lineage_id() == pending.lineage_id()
 }
 
 fn failure_matches_state(
@@ -2467,6 +2491,7 @@ fn failure_matches_state(
         && failure.pending().canonical_input_hash() == pending.canonical_input_hash()
         && failure.pending().partition_key() == pending.partition_key()
         && failure.pending().causation() == pending.causation()
+        && failure.pending().lineage_id() == pending.lineage_id()
 }
 
 #[cfg(test)]

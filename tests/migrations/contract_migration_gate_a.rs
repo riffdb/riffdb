@@ -508,6 +508,7 @@ fn bootstrap_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 

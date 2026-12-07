@@ -179,6 +179,7 @@ fn exact_value_execute_error_and_envelope_fields_are_frozen() {
                 ("contract_mismatch", 6),
                 ("execution_failure", 8),
                 ("operator_remedy", 9),
+                ("idempotency_key_reuse", 10),
                 ("incident_id", 7),
             ],
         ),
@@ -890,6 +891,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         "ClusterInitialization",
         "ChangeClusterRequest",
         "ChangeClusterResponse",
+        "IdempotencyKeyReuseDetails",
     ];
     assert!(
         completed
@@ -901,7 +903,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        349
+        350
     );
     assert_eq!(
         messages

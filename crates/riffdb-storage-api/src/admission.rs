@@ -129,6 +129,9 @@ pub enum AdmissionResultV1 {
     ExecutionFailed(StoredExecutionFailedV1),
     /// The identity existed with a different canonical command input.
     InputMismatch,
+    /// Another capability of the same principal outside the caller's rotation
+    /// lineage holds the idempotency identity (`ADR-0429` decision 3).
+    KeyHeldByAnotherCapability,
     /// More than one digest candidate resolved to durable state.
     MultipleMatches,
 }
@@ -448,6 +451,9 @@ pub enum ExecutionFailureAdmissionResult<R> {
     Missing,
     /// Durable admission state no longer equals the expected pending value.
     PendingMismatch,
+    /// Another capability lineage of the same principal holds this key
+    /// (`ADR-0429` decision 3). Nothing was written.
+    KeyHeldByAnotherCapability,
     /// A terminal declared outcome already exists.
     StoredOutcome(StoredOutcomeV1),
     /// The exact deterministic failure is already terminal.

@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package riffdb.storage.v1;
+
+import "riffdb/storage/v1/application.proto";
+import "riffdb/storage/v1/capability.proto";
+import "riffdb/storage/v1/capability_export.proto";
+import "riffdb/storage/v1/capability_installation.proto";
+import "riffdb/storage/v1/capability_migration.proto";
+import "riffdb/storage/v1/capability_reimport.proto";
+import "riffdb/storage/v1/capability_row_policy.proto";
+import "riffdb/storage/v1/capability_secret.proto";
+import "riffdb/storage/v1/capability_vector_inspection.proto";
+import "riffdb/storage/v1/command_capsule_v1.proto";
+import "riffdb/storage/v1/command_segment_v1.proto";
+import "riffdb/storage/v1/entity_transitions_v4.proto";
+import "riffdb/storage/v1/event_policy_command_authority_v5.proto";
+import "riffdb/storage/v1/service_audit_v5.proto";
+import "riffdb/storage/v1/workflow_service_values_v3.proto";
+
+// Additive capability rotation-lineage record (ADR-0429 decisions 1 and 5).
+// Capabilities that neither rotate a predecessor nor have a recorded successor
+// continue to use the least-sufficient V1..V8 record byte for byte.
+message CapabilityRecordV9 {
+  CapabilityRecordV1 base = 1;
+  CapabilityMigrationGrantExtensionV1 migration = 2;
+  CapabilityInstallationGrantExtensionV1 installation = 3;
+  CapabilityRowPolicyGrantExtensionV1 row_policy = 4;
+  CapabilityExportGrantExtensionV1 export = 5;
+  CapabilitySecretGrantExtensionV1 secret = 6;
+  CapabilityApplicationReimportGrantV1 reimport = 7;
+  CapabilityVectorInspectionGrantV1 vector_inspection = 8;
+  bytes lineage_id = 9;
+  optional bytes predecessor_capability_id = 10;
+  optional bytes successor_capability_id = 11;
+}
+
+// Pending command admission carrying the committing capability lineage
+// (ADR-0429 decisions 2 and 5).
+message StoredPendingAdmissionV4 {
+  StoredPendingAdmissionV3 base = 1;
+  bytes lineage_id = 2;
+}
+
+// Terminal deterministic execution failure carrying the committing capability
+// lineage (ADR-0429 decisions 2 and 5).
+message StoredExecutionFailedV4 {
+  StoredPendingAdmissionV4 pending = 1;
+  ExecutionFailureCodeV1 code = 2;
+}
+
+// Terminal idempotency outcome row carrying the committing capability lineage
+// (ADR-0429 decisions 2 and 5).
+message StoredOutcomeV4 {
+  StoredOutcomeV3 base = 1;
+  bytes lineage_id = 2;
+}
+
+// Authoritative command capsule carrying an explicit committing capability
+// lineage when it differs from the committing audit principal's capability_id
+// (rotated capabilities and delegated saga steps; ADR-0429 decisions 2 and 5).
+message StoredCommandCapsuleV9 {
+  StoredCommandCapsuleV1 base = 1;
+  repeated StoredDurableEventVariantV1 events = 2;
+  repeated StoredIndexGenerationTransitionV1 index_generation_transitions = 3;
+  bytes canonical_service_values = 4;
+  repeated StoredCommittedEntityTransitionV1 entity_transitions = 5;
+  bytes command_prefix_evidence = 6;
+  SagaCompensationAuditTargetV1 saga_compensation = 7;
+  bytes lineage_id = 8;
+}
+
+message StoredCommandSegmentBodyV8 {
+  bytes database_id = 1;
+  uint64 history_incarnation = 2;
+  bytes predecessor_segment_hash = 3;
+  uint64 first_commit_sequence = 4;
+  uint64 last_commit_sequence = 5;
+  uint64 first_administration_sequence = 6;
+  uint64 last_administration_sequence = 7;
+  repeated StoredCommandCapsuleV9 commands = 8;
+  CommandSegmentManifestV1 manifest = 9;
+}
+
+message StoredCommandSegmentV8 {
+  StoredCommandSegmentBodyV8 body = 1;
+  bytes segment_digest = 2;
+}

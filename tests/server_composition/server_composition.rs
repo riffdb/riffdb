@@ -592,6 +592,7 @@ fn catalog_capability_request(mcp_audience: &str) -> TestResult<v1::CreateCapabi
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -1708,6 +1709,7 @@ fn bootstrap_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -1787,6 +1789,7 @@ fn vector_bootstrap_request(
                 }],
             }),
         }),
+        rotates_capability_id: None,
     })
 }
 

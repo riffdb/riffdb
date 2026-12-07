@@ -1426,6 +1426,7 @@ async fn create_capability(
                 requested_lifetime_seconds: 86_400,
                 audiences: vec![AUDIENCE.into()],
                 grant: Some(grant),
+                rotates_capability_id: None,
             },
             operator,
         )

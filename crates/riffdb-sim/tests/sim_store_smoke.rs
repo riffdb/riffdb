@@ -418,7 +418,8 @@ fn command_fixture_at(ordinal: u64) -> CommandFixture {
         provenance_id,
         DurabilityMode::Sync,
     )
-    .expect("stored outcome");
+    .expect("stored outcome")
+    .with_lineage_id(pending.lineage_id());
     let mutations = vec![mutation];
     let provenance = StoredProvenanceRecordV1::new(
         provenance_id,

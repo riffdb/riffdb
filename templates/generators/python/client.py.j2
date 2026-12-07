@@ -336,7 +336,7 @@ class {{ outcome.name }}:
 {% endfor %}{% endfor %}{% endif %}{% endfor %}{% if features.reactive %}
 from collections.abc import AsyncIterator
 from typing import Any, cast
-from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
+from riffdb_application import ApplicationErrorCode as _ApplicationErrorCode, EventAcknowledgement, InvalidInput as _InvalidAcknowledgement, RiffDbApplicationError as _RiffDbApplicationError
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 {% for reactive in languages.python.reactive_modules %}{{ reactive.constant }}_REACTIVE_MODULE_HASH: Final[str] = "{{ reactive.hash }}"
@@ -486,7 +486,13 @@ class {{ operation.name }}Item:
 {% for reaction in operation.reactions %}    async def react_{{ reaction.method }}(self, parameters: {{ operation.name }}Params, consumer_name: str, item: {{ operation.name }}Item, input: {{ reaction.command_name }}Input) -> TypedCommandResult[{{ reaction.command_name }}Outcome]:
         reaction = next((value for value in item.available_reactions if value.name == {{ reaction.reaction_name }} and value.command_name == {{ reaction.command_wire_name }}), None)
         if reaction is None: raise ValueError("contextual reaction is unavailable")
-        raw = await self._transport._execute_contextual_reaction(reactive_module_hash={{ reactive.constant }}_REACTIVE_MODULE_HASH, operation_name={{ operation.wire_name }}, parameters=encode_reactive_record(parameters, {{ operation.name }}_PARAMETER_SCHEMA), consumer_name=consumer_name, reaction_name=reaction.name, command_id=reaction.command_id, causation_token=reaction.causation_token, contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION, command_name={{ reaction.command_wire_name }}, plan_hash={{ reaction.plan_constant }}_PLAN_HASH, input=encode_record(input))
+        encoded_parameters = encode_reactive_record(parameters, {{ operation.name }}_PARAMETER_SCHEMA)
+        try:
+            raw = await self._transport._execute_contextual_reaction(reactive_module_hash={{ reactive.constant }}_REACTIVE_MODULE_HASH, operation_name={{ operation.wire_name }}, parameters=encoded_parameters, consumer_name=consumer_name, reaction_name=reaction.name, command_id=reaction.command_id, causation_token=reaction.causation_token, contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION, command_name={{ reaction.command_wire_name }}, plan_hash={{ reaction.plan_constant }}_PLAN_HASH, input=encode_record(input))
+        except _RiffDbApplicationError as error:
+            if error.details.code == _ApplicationErrorCode.IDEMPOTENCY_KEY_REUSE and error.details.idempotency_diagnostic == "key_held_by_another_capability":
+                await self._transport._acknowledge_contextual_item(reactive_module_hash={{ reactive.constant }}_REACTIVE_MODULE_HASH, operation_name={{ operation.wire_name }}, parameters=encoded_parameters, consumer_name=consumer_name, item=item)
+            raise
         outcomes: dict[str, type[{{ reaction.command_name }}Outcome]] = {
 {% for outcome in reaction.outcomes %}            {{ outcome.wire_name }}: {{ outcome.class }},
 {% endfor %}        }

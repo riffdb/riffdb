@@ -26,12 +26,17 @@ pub struct StoredCommandCapsuleV1 {
 impl StoredCommandCapsuleV1 {
     /// Proves complete commit/outcome/provenance/audit reciprocity.
     pub fn new(
-        outcome: StoredOutcomeV1,
+        mut outcome: StoredOutcomeV1,
         provenance: StoredProvenanceRecordV1,
         commit: StoredCommitRecordV1,
         started_audit: StoredServiceAuditRecordV1,
         terminal_audit: StoredServiceAuditRecordV1,
     ) -> Result<Self, StorageValueError> {
+        if !outcome.has_explicit_lineage_id()
+            && let Some(principal) = started_audit.principal()
+        {
+            outcome = outcome.with_lineage_id(principal.capability_id());
+        }
         let sequence = commit.commit_sequence();
         let provenance_id = commit.provenance_id();
         // A live post-image reference exists only for a put. Provenance also

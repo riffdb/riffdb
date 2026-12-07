@@ -71,6 +71,12 @@ An invocation that reuses the key with different input or causation receives
 same input and causation preserves the outcome and provenance of the original
 invocation.
 
+A rotation successor can replay its predecessor's reaction outcome. A
+capability of the same principal in another lineage sees `IdempotencyKeyReuse`
+with `key_held_by_another_capability` after re-pulling the item. The SDK worker
+acknowledges the item on that terminal answer because the reaction already
+committed.
+
 ## Worker order
 
 1. Pull one contextual work item.

@@ -164,6 +164,7 @@ pub(crate) async fn consumer_metadata(
                     reimport: None,
                     vector_inspection: None,
                 }),
+                rotates_capability_id: None,
             },
             &root,
         ),

@@ -167,6 +167,13 @@ cargo riffdb bootstrap --user --renew
 riffdb capability rotate <CAPABILITY_UUIDV7> --credential-output <PATH> --revoke-old
 ```
 
+Rotation preserves the capability lineage used to recover command outcomes.
+The server requires the successor to have the same principal, tenant, and
+grant as the predecessor, and records at most one successor per capability.
+When using the administrative `CreateCapability` RPC, set
+`rotates_capability_id` to the predecessor to preserve its lineage. A create
+request that omits the field starts a new lineage.
+
 When using a JSON request with `riffdb capability bootstrap` or
 `riffdb capability create`, the CLI puts permissions into canonical order
 and removes duplicate entries before sending the request.

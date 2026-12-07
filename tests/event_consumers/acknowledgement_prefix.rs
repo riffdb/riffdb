@@ -348,6 +348,7 @@ async fn consumer_capability(
                     reimport: None,
                     vector_inspection: None,
                 }),
+                rotates_capability_id: None,
             },
             root,
         ),

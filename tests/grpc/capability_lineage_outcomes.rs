@@ -866,7 +866,7 @@ fn open_stopped_database(database_path: &Path) -> TestResult<RedbOperationalPort
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let inputs = StartupValidationInputs::new(
         Timestamp::new(i64::try_from(now)?, 0)?,
-        ReadableCapabilityDigestInventory::new(vec![key.clone()])?,
+        ReadableCapabilityDigestInventory::new(vec![key])?,
         ReadableIdempotencyDigestInventory::new(vec![key])?,
     );
     let store = RedbStore::open(database_path)?;
@@ -919,7 +919,8 @@ fn seed_pending_admission(database_path: &Path, outcome: &StoredOutcomeV1) -> Te
         outcome.admitted_claims().clone(),
         outcome.causation(),
     )?
-    .with_service_values(outcome.service_values().clone())?;
+    .with_service_values(outcome.service_values().clone())?
+    .with_lineage_id(outcome.lineage_id());
     let ctx = PreEvaluationCommitContext::new(
         pending.clone(),
         hash_partition_key(pending.partition_key().as_bytes()),
@@ -934,22 +935,6 @@ fn seed_pending_admission(database_path: &Path, outcome: &StoredOutcomeV1) -> Te
         AdmissionResultV1::Created(_)
     ));
     Ok(())
-}
-
-/// Appends `optional bytes rotates_capability_id = 9` (wire tag `(9 << 3) | 2 = 0x4a`)
-/// to an encoded `v1::CreateCapabilityRequest`.
-fn encode_create_capability_with_predecessor(
-    base: &v1::CreateCapabilityRequest,
-    predecessor: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut bytes = base.encode_to_vec();
-    if let Some(pred) = predecessor {
-        bytes.push(0x4a);
-        assert!(pred.len() < 128);
-        bytes.push(u8::try_from(pred.len()).expect("len < 128"));
-        bytes.extend_from_slice(pred);
-    }
-    bytes
 }
 
 fn read_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
@@ -1695,7 +1680,6 @@ async fn a_rotated_capability_recovers_its_predecessors_outcome() -> TestResult<
 
     let mut daemon = harness.start_daemon()?;
     let c3_cred_path = harness.root.join("c3-offline-rotated.credential");
-    let offline_inv = harness.root.join("offline-rotated.inventory.json");
     let (code, offline_json, stderr) = harness.run_cli(
         &harness.root,
         &[
@@ -1708,8 +1692,6 @@ async fn a_rotated_capability_recovers_its_predecessors_outcome() -> TestResult<
             quiescent_db.to_str().ok_or("path")?,
             "--credential-output",
             c3_cred_path.to_str().ok_or("path")?,
-            "--inventory-file",
-            offline_inv.to_str().ok_or("path")?,
             "--revoke-old",
         ],
     )?;
@@ -1772,6 +1754,7 @@ async fn a_sibling_capability_gets_key_reuse_for_a_held_key() -> TestResult<()> 
                     requested_lifetime_seconds: 3600,
                     audiences: vec![AUDIENCE.to_owned()],
                     grant: Some(full_note_grant(&schema, principal)?),
+                    rotates_capability_id: None,
                 },
                 &admin_meta,
             )
@@ -2060,7 +2043,6 @@ async fn a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged() -> T
 
     // Bind C1 and sibling C2 to role `TicketDeskAgent` for the SAME principal `agent:triage`.
     let c1_cred = harness.root.join("agent-c1.credential");
-    let c1_inv = harness.root.join("agent.inventory.json");
     let c1_cap_id = "01900000-0000-7000-8000-000000000701";
     let (code, c1_bind, stderr) = harness.run_cli(
         &app_dir,
@@ -2522,8 +2504,6 @@ async fn a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged() -> T
                 .ok_or("path")?,
             "--credential-output",
             c1_rot_cred.to_str().ok_or("path")?,
-            "--inventory-file",
-            c1_inv.to_str().ok_or("path")?,
             "--revoke-old",
         ],
     )?;
@@ -2658,8 +2638,8 @@ try {
     });
     replayed = res.replayed;
   } catch (err) {
-    code = err?.code ?? null;
-    diagnostic = err?.idempotencyDiagnostic ?? null;
+    code = err?.details?.code ?? err?.code ?? null;
+    diagnostic = err?.details?.idempotencyDiagnostic ?? err?.idempotencyDiagnostic ?? null;
   }
   const after = await reactive.nextTriageTicket(params, consumer, 0);
   const status = await reactive.triageTicketStatus(params, consumer);
@@ -2781,7 +2761,7 @@ async def main():
             )
             replayed = res.replayed
         except RiffDbApplicationError as err:
-            code = str(err.code)
+            code = err.details.code.value
             diagnostic = getattr(err.details, "idempotency_diagnostic", None)
         after = await client.next_triage_ticket(params, consumer, maximum_wait_nanos=0)
         status = await client.triage_ticket_status(params, consumer)
@@ -2929,8 +2909,8 @@ func main() {
 	if err != nil {
 		var appErr *riffdb.ApplicationError
 		if errors.As(err, &appErr) {
-			code = appErr.Code
-			field := reflect.ValueOf(appErr).Elem().FieldByName("IdempotencyDiagnostic")
+			code = appErr.Details.Code
+			field := reflect.ValueOf(appErr.Details).FieldByName("IdempotencyDiagnostic")
 			if field.IsValid() && field.Kind() == reflect.String && field.String() != "" {
 				diagnostic = field.String()
 			}
@@ -3258,6 +3238,7 @@ async fn a_rotation_with_unequal_grants_or_a_second_successor_is_refused() -> Te
                     requested_lifetime_seconds: 3600,
                     audiences: vec![AUDIENCE.to_owned()],
                     grant: Some(grant),
+                    rotates_capability_id: None,
                 },
                 &admin_meta,
             )
@@ -3471,8 +3452,9 @@ async fn a_rotation_with_unequal_grants_or_a_second_successor_is_refused() -> Te
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(grant),
+                rotates_capability_id: Some(predecessor_id),
             };
-            let payload = encode_create_capability_with_predecessor(&base, Some(&predecessor_id));
+            let payload = base.encode_to_vec();
             match harness
                 .raw_unary(
                     "/riffdb.v1.AdminService/CreateCapability",
@@ -3680,7 +3662,8 @@ async fn a_rotation_with_unequal_grants_or_a_second_successor_is_refused() -> Te
     .await?
     .map_err(|status| {
         test_err(format!(
-            "expired predecessor with equal grant must be accepted, got: {status:?}"
+            "expired predecessor with equal grant must be accepted, got: {status:?}, daemon: {}",
+            daemon.collect_failure_stderr()
         ))
     })?;
     assert!(matches!(

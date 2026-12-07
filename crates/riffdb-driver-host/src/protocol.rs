@@ -319,6 +319,9 @@ pub enum DriverResponse {
         /// Closed authorization denial diagnostic when `authorization_diagnostics` is enabled.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authorization_diagnostic: Option<String>,
+        /// Closed idempotency key-reuse diagnostic when a key is held by another capability.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_diagnostic: Option<String>,
         /// Exact contract lineage when safely authorized for the caller.
         contract_lineage: Option<String>,
         /// Exact contract version paired with `contract_lineage`.
@@ -413,6 +416,9 @@ pub enum DriverBatchOutcome {
         /// Closed authorization denial diagnostic when `authorization_diagnostics` is enabled.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authorization_diagnostic: Option<String>,
+        /// Closed idempotency key-reuse diagnostic when a key is held by another capability.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_diagnostic: Option<String>,
         /// Exact contract lineage when safely authorized.
         contract_lineage: Option<String>,
         /// Exact contract version paired with `contract_lineage`.
@@ -864,6 +870,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                         operation,
                         symbol_path,
                         authorization_diagnostic,
+                        idempotency_diagnostic,
                         contract_lineage,
                         contract_version,
                         trace_id,
@@ -884,6 +891,13 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                             || authorization_diagnostic.as_deref().is_some_and(|value| {
                                 code != "RDB-AUTH-0214"
                                     || riffdb_errors::AuthorizationDiagnosticCode::from_str_name(
+                                        value,
+                                    )
+                                    .is_none()
+                            })
+                            || idempotency_diagnostic.as_deref().is_some_and(|value| {
+                                code != "RDB-COMMAND-0101"
+                                    || riffdb_errors::IdempotencyDiagnosticCode::from_str_name(
                                         value,
                                     )
                                     .is_none()
@@ -916,6 +930,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
             operation,
             symbol_path,
             authorization_diagnostic,
+            idempotency_diagnostic,
             contract_lineage,
             contract_version,
             trace_id,
@@ -941,6 +956,10 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                     code != "RDB-AUTH-0214"
                         || riffdb_errors::AuthorizationDiagnosticCode::from_str_name(value)
                             .is_none()
+                })
+                || idempotency_diagnostic.as_deref().is_some_and(|value| {
+                    code != "RDB-COMMAND-0101"
+                        || riffdb_errors::IdempotencyDiagnosticCode::from_str_name(value).is_none()
                 })
                 || contract_lineage
                     .as_ref()

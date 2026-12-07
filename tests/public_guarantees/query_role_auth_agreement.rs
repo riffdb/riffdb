@@ -631,6 +631,7 @@ async fn create_under_budgeted_query_capability(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     };
 
     let op_bearer = load_protected_bearer_credential(&ws.operator_credential_path)?;

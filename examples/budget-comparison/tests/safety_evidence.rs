@@ -443,6 +443,7 @@ fn bootstrap_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -498,6 +499,7 @@ fn normal_capability_request() -> TestResult<v1::CreateCapabilityRequest> {
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 

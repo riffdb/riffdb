@@ -5555,6 +5555,7 @@ impl CommandWriter {
                 | Ok(CommandExecutionResult::ExecutionFailed(_))
                 | Ok(CommandExecutionResult::PreparationChanged)
                 | Ok(CommandExecutionResult::InputMismatch)
+                | Ok(CommandExecutionResult::KeyHeldByAnotherCapability)
                 | Err(_) => None,
             })
             .collect::<Vec<_>>();
@@ -6406,7 +6407,10 @@ fn commit_command_terminal(
         },
         Ok(CommandExecutionResult::ExecutionFailed(_)) => CommitCommandTerminal::ExecutionFailed,
         Ok(CommandExecutionResult::PreparationChanged) => CommitCommandTerminal::PreparationChanged,
-        Ok(CommandExecutionResult::InputMismatch) => CommitCommandTerminal::InputMismatch,
+        Ok(CommandExecutionResult::InputMismatch)
+        | Ok(CommandExecutionResult::KeyHeldByAnotherCapability) => {
+            CommitCommandTerminal::InputMismatch
+        }
         Err(error) => CommitCommandTerminal::Failed(error.kind().into()),
     }
 }

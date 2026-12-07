@@ -4977,6 +4977,7 @@ export type ApplicationErrorCategory = typeof APPLICATION_ERROR_REGISTRY[Applica
 export type ApplicationRecoveryAction = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][2];
 export type ApplicationFixCode = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][3][number];
 export type AuthorizationDiagnosticCode = "missing_permission" | "scan_budget_exceeded" | "tenant_scope_mismatch" | "partition_scope_mismatch" | "field_visibility_denied" | "row_policy_denied" | "approval_required" | "delegation_exceeds_authority" | "inactive_or_stale_capability";
+export type IdempotencyDiagnosticCode = "key_held_by_another_capability";
 
 export interface ApplicationErrorDetails {
   readonly type: "application";
@@ -4990,6 +4991,7 @@ export interface ApplicationErrorDetails {
   readonly operationSymbol?: string;
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: AuthorizationDiagnosticCode;
+  readonly idempotencyDiagnostic?: IdempotencyDiagnosticCode;
   readonly sourceSpan?: { readonly start: number; readonly end: number };
   readonly fixes: ReadonlyArray<ApplicationFixCode>;
   readonly traceId?: string;
@@ -4999,7 +5001,8 @@ export interface ApplicationErrorDetails {
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
   public constructor(public readonly details: ApplicationErrorDetails) {
-    super(`${details.code}: ${details.message}${details.authorizationDiagnostic === undefined ? "" : ` [diagnostic: ${details.authorizationDiagnostic}]`} [${details.operation}]`);
+    const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
+    super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
   }
 }
 
@@ -5012,6 +5015,9 @@ const AUTHORIZATION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "missing_permission", "scan_budget_exceeded", "tenant_scope_mismatch",
   "partition_scope_mismatch", "field_visibility_denied", "row_policy_denied",
   "approval_required", "delegation_exceeds_authority", "inactive_or_stale_capability",
+]);
+const IDEMPOTENCY_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
+  "key_held_by_another_capability",
 ]);
 const SAFE_SYMBOL = /^[A-Za-z0-9_.-]{1,256}$/;
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -5033,6 +5039,9 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
   if (input.authorizationDiagnostic !== undefined
       && (code !== "RDB-AUTH-0214" || typeof input.authorizationDiagnostic !== "string"
           || !AUTHORIZATION_DIAGNOSTIC_CODES.has(input.authorizationDiagnostic))) throw new Error("invalid RiffDB application error");
+  if (input.idempotencyDiagnostic !== undefined
+      && (code !== "RDB-COMMAND-0101" || typeof input.idempotencyDiagnostic !== "string"
+          || !IDEMPOTENCY_DIAGNOSTIC_CODES.has(input.idempotencyDiagnostic))) throw new Error("invalid RiffDB application error");
   for (const key of ["contractLineage", "operationSymbol"] as const) {
     if (input[key] !== undefined && (typeof input[key] !== "string" || !SAFE_SYMBOL.test(input[key]))) throw new Error("invalid RiffDB application error");
   }
@@ -5053,6 +5062,7 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
     symbolPath: symbolPath as ReadonlyArray<string>,
     fixes: rule[3],
     ...(input.authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic: input.authorizationDiagnostic as AuthorizationDiagnosticCode }),
+    ...(input.idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic: input.idempotencyDiagnostic as IdempotencyDiagnosticCode }),
     ...(input.contractLineage === undefined ? {} : { contractLineage: input.contractLineage as string }),
     ...(input.contractVersion === undefined ? {} : { contractVersion: input.contractVersion as number }),
     ...(input.operationSymbol === undefined ? {} : { operationSymbol: input.operationSymbol as string }),

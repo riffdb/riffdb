@@ -1599,3 +1599,184 @@ test("a directly assigned optional<T> command input is omissible and stays off t
         await rm(root, { recursive: true, force: true });
     }
 });
+// req: RAP-007, DRV-001
+test("driver error decoder enforces closed idempotency_diagnostic enum and RDB-COMMAND-0101 code", async () => {
+    let mode = "valid";
+    const fixture = await DriverFixture.start((request) => {
+        if (request.type !== "invoke")
+            return undefined;
+        if (mode === "valid") {
+            return {
+                type: "error",
+                request_id: request.request_id,
+                code: "RDB-COMMAND-0101",
+                category: "idempotency",
+                operation: "ExecuteCommand",
+                symbol_path: [],
+                idempotency_diagnostic: "key_held_by_another_capability",
+                message: "idempotency key was reused with different command input",
+                retryability: "not_retryable",
+                recovery_action: "correct_request",
+                outcome_uncertain: false,
+            };
+        }
+        if (mode === "unknown") {
+            return {
+                type: "error",
+                request_id: request.request_id,
+                code: "RDB-COMMAND-0101",
+                category: "idempotency",
+                symbol_path: [],
+                idempotency_diagnostic: "not_a_real_diagnostic",
+                message: "idempotency key was reused with different command input",
+                retryability: "not_retryable",
+                recovery_action: "correct_request",
+                outcome_uncertain: false,
+            };
+        }
+        return {
+            type: "error",
+            request_id: request.request_id,
+            code: "RDB-INPUT-0101",
+            category: "input",
+            symbol_path: [],
+            idempotency_diagnostic: "key_held_by_another_capability",
+            message: "application input is invalid",
+            retryability: "not_retryable",
+            recovery_action: "correct_request",
+            outcome_uncertain: false,
+        };
+    });
+    const transport = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+    try {
+        const op = { name: "ticketdesk_create_comment", inputSchemaHash: HASH };
+        await assert.rejects(transport.invoke(op, {}), (err) => {
+            assert.ok(err instanceof DriverApplicationError);
+            assert.equal(err.details.code, "RDB-COMMAND-0101");
+            assert.equal(err.details.idempotencyDiagnostic, "key_held_by_another_capability");
+            assert.match(err.message, /\[diagnostic: key_held_by_another_capability\]/u);
+            return true;
+        });
+        mode = "unknown";
+        await assert.rejects(transport.invoke(op, {}), /invalid error context/u);
+        mode = "wrong_code";
+        await assert.rejects(transport.invoke(op, {}), /invalid error context/u);
+    }
+    finally {
+        await transport.shutdown();
+        await fixture.close();
+    }
+});
+// req: RAP-007, DRV-001, CTX-005
+test("a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged", async () => {
+    const root = join(homedir(), "tmp", `riffdb-ts-sibling-reaction-${process.pid}`);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const calls = [];
+    let mode = "sibling";
+    const commentId = "018f0f79-7b5e-7c03-9b12-b16f57a4c991";
+    const fixture = await DriverFixture.start((request) => {
+        if (request.type !== "invoke")
+            return undefined;
+        calls.push(String(request.operation));
+        if (request.operation === "ticket_activity_triage_ticket_react_comment") {
+            if (mode === "sibling") {
+                return {
+                    type: "error",
+                    request_id: request.request_id,
+                    code: "RDB-COMMAND-0101",
+                    category: "idempotency",
+                    operation: "CreateComment",
+                    symbol_path: [],
+                    idempotency_diagnostic: "key_held_by_another_capability",
+                    message: "idempotency key was reused with different command input",
+                    retryability: "not_retryable",
+                    recovery_action: "correct_request",
+                    outcome_uncertain: false,
+                };
+            }
+            return {
+                type: "result",
+                request_id: request.request_id,
+                value: {
+                    type: "record",
+                    value: {
+                        outcome: { type: "enum", value: "CommentExists" },
+                        comment_id: { type: "uuid", value: commentId },
+                    },
+                },
+                application_head: 9,
+                cursor: "riffdb://outcomes/comment/9",
+                replayed: true,
+            };
+        }
+        if (request.operation === "ticket_activity_triage_ticket_ack") {
+            return {
+                type: "result",
+                request_id: request.request_id,
+                value: { type: "enum", value: "applied" },
+                replayed: false,
+            };
+        }
+        return undefined;
+    });
+    try {
+        const { execFile } = await import("node:child_process");
+        const { promisify } = await import("node:util");
+        const { pathToFileURL } = await import("node:url");
+        const tscPath = new URL("../node_modules/typescript/bin/tsc", import.meta.url).pathname;
+        const nodeTypesRoot = new URL("../node_modules/@types", import.meta.url).pathname;
+        const webClientTs = new URL("../../../../examples/ticketdesk/web/src/generated/client.ts", import.meta.url).pathname;
+        await promisify(execFile)(process.execPath, [
+            tscPath, "--ignoreConfig", "--target", "ES2022", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+            "--typeRoots", nodeTypesRoot, "--types", "node", "--strict", "--outDir", root, webClientTs,
+        ]);
+        const generated = await import(pathToFileURL(join(root, "client.js")).href);
+        const driver = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+        const reactive = new generated.TicketDeskReactiveClient(new DriverGeneratedApplicationTransport(driver));
+        const org = "018f0f79-7b5e-7c03-9b12-b16f57a4c998";
+        const item = {
+            delivery: {
+                eventId: "12:0",
+                event: { type: "TicketCreated" },
+                attempt: 2,
+                leaseToken: "bGVhc2U=",
+                expiresAt: "1700000060.000000000",
+                historyIncarnation: 1n,
+            },
+            contextHead: 12n,
+            hydrations: [],
+            availableReactions: [
+                { name: "comment", commandName: "CreateComment", commandId: 1, causationToken: "dG9rZW4=" },
+            ],
+        };
+        const cmdInput = {
+            idempotency_key: "react-1",
+            organization_id: org,
+            comment_id: commentId,
+            ticket_id: "018f0f79-7b5e-7c03-9b12-b16f57a4c992",
+            author_id: "018f0f79-7b5e-7c03-9b12-b16f57a4c993",
+            body: "triage note",
+        };
+        await assert.rejects(reactive.reactComment({ organization_id: org }, "triage-worker", item, cmdInput), (err) => {
+            assert.ok(err instanceof DriverApplicationError);
+            assert.equal(err.details.code, "RDB-COMMAND-0101");
+            assert.equal(err.details.idempotencyDiagnostic, "key_held_by_another_capability");
+            return true;
+        });
+        assert.deepEqual(calls, [
+            "ticket_activity_triage_ticket_react_comment",
+            "ticket_activity_triage_ticket_ack",
+        ]);
+        calls.length = 0;
+        mode = "rotated";
+        const replayed = await reactive.reactComment({ organization_id: org }, "triage-worker", item, cmdInput);
+        assert.equal(replayed.replayed, true);
+        assert.equal(replayed.outcome.outcome, "CommentExists");
+        assert.deepEqual(calls, ["ticket_activity_triage_ticket_react_comment"]);
+        await driver.shutdown();
+    }
+    finally {
+        await fixture.close();
+        await rm(root, { recursive: true, force: true });
+    }
+});

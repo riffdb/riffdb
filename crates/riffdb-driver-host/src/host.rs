@@ -982,6 +982,7 @@ impl DriverHost {
                     operation: Some(operation.clone()),
                     symbol_path: Vec::new(),
                     authorization_diagnostic: None,
+                    idempotency_diagnostic: None,
                     contract_lineage: None,
                     contract_version: None,
                     trace_id: None,
@@ -1022,6 +1023,7 @@ impl DriverHost {
                         operation,
                         symbol_path,
                         authorization_diagnostic,
+                        idempotency_diagnostic,
                         contract_lineage,
                         contract_version,
                         trace_id,
@@ -1036,6 +1038,7 @@ impl DriverHost {
                         operation,
                         symbol_path,
                         authorization_diagnostic,
+                        idempotency_diagnostic,
                         contract_lineage,
                         contract_version,
                         trace_id,
@@ -1050,6 +1053,7 @@ impl DriverHost {
                         operation: Some(operation.clone()),
                         symbol_path: Vec::new(),
                         authorization_diagnostic: None,
+                        idempotency_diagnostic: None,
                         contract_lineage: None,
                         contract_version: None,
                         trace_id: None,
@@ -1966,6 +1970,9 @@ fn application_error(
             authorization_diagnostic: context
                 .authorization_diagnostic()
                 .map(|diagnostic| diagnostic.as_str().to_owned()),
+            idempotency_diagnostic: context
+                .idempotency_diagnostic()
+                .map(|diagnostic| diagnostic.as_str().to_owned()),
             contract_lineage,
             contract_version,
             trace_id: context.trace_id().map(|value| value.to_string()),
@@ -2085,14 +2092,43 @@ fn application_error(
         }
         ApplicationClientError::Client(client) if client.public_error().is_some() => {
             let public = client.public_error().expect("guarded");
-            let code = riffdb_errors::ApplicationErrorCode::from_public_kind(public.kind());
-            (
-                code.as_str(),
-                code.category().as_str(),
-                crate::protocol_core::public_application_message(code, public),
-                command && code == riffdb_errors::ApplicationErrorCode::OutcomeUnknown,
-                code.recovery_action().as_str(),
-            )
+            let code = public.application_code_hint().unwrap_or_else(|| {
+                riffdb_errors::ApplicationErrorCode::from_public_kind(public.kind())
+            });
+            let authorization_diagnostic = (code
+                == riffdb_errors::ApplicationErrorCode::AuthorizationDenied)
+                .then(|| public.authorization_diagnostic())
+                .flatten()
+                .map(|diagnostic| diagnostic.as_str().to_owned());
+            let idempotency_diagnostic = (code
+                == riffdb_errors::ApplicationErrorCode::IdempotencyKeyReuse)
+                .then(|| public.idempotency_diagnostic())
+                .flatten()
+                .map(|diagnostic| diagnostic.as_str().to_owned());
+            let recovery_action = code.recovery_action().as_str();
+            return DriverResponse::Error {
+                request_id: Some(request_id),
+                code: code.as_str().to_owned(),
+                category: code.category().as_str().to_owned(),
+                operation: Some(spec.public_name().to_owned()),
+                symbol_path: Vec::new(),
+                authorization_diagnostic,
+                idempotency_diagnostic,
+                contract_lineage: None,
+                contract_version: None,
+                trace_id: None,
+                incident_id: public.incident_id().map(ToString::to_string),
+                message: crate::protocol_core::public_application_message(code, public).to_owned(),
+                retryability: if recovery_action == "retry" || recovery_action == "retry_later" {
+                    "retryable"
+                } else {
+                    "not_retryable"
+                }
+                .to_owned(),
+                recovery_action: recovery_action.to_owned(),
+                outcome_uncertain: command
+                    && code == riffdb_errors::ApplicationErrorCode::OutcomeUnknown,
+            };
         }
         ApplicationClientError::Client(
             riffdb_client_rust::ClientError::ConnectionFailure
@@ -2363,6 +2399,7 @@ fn local_error(
         operation,
         symbol_path: Vec::new(),
         authorization_diagnostic: None,
+        idempotency_diagnostic: None,
         contract_lineage: None,
         contract_version: None,
         trace_id: None,

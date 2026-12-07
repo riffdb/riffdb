@@ -166,6 +166,7 @@ class ApplicationErrorDetails:
     trace_id: UUID | None
     incident_id: UUID | None
     authorization_diagnostic: str | None = ...
+    idempotency_diagnostic: str | None = ...
 
 class RiffDbApplicationError(Exception):
     details: ApplicationErrorDetails

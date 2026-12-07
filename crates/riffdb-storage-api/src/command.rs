@@ -187,8 +187,29 @@ impl StoredAdmittedProvenanceClaimsV1 {
     }
 }
 
+/// Deterministic default lineage ID synthesized from `principal_id` for
+/// legacy pre-writer-8 fixture decoding and unauthenticated unit-test fixtures.
+/// Production command paths always bind the committing capability's exact
+/// `lineage_id` via `with_lineage_id`.
+#[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "the version and variant masks satisfy CapabilityId's two UUIDv7 checks"
+)]
+pub fn synthetic_principal_lineage_id(
+    principal_id: &riffdb_types::ActorId,
+) -> riffdb_types::CapabilityId {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(principal_id.as_str().as_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    riffdb_types::CapabilityId::from_bytes(bytes).expect("UUIDv7 bit mask is valid")
+}
+
 /// The exact durable pre-evaluation admission state for one mutating command.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq)]
 pub struct StoredPendingAdmissionV1 {
     identity: IdempotencyIdentity,
     canonical_input_hash: CanonicalInputHash,
@@ -200,6 +221,24 @@ pub struct StoredPendingAdmissionV1 {
     provenance_claims: StoredAdmittedProvenanceClaimsV1,
     causation: Option<StoredCommandCausationV1>,
     service_values: CanonicalRecord,
+    lineage_id: riffdb_types::CapabilityId,
+    lineage_explicit: bool,
+}
+
+impl PartialEq for StoredPendingAdmissionV1 {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.canonical_input_hash == other.canonical_input_hash
+            && self.admission_request_id == other.admission_request_id
+            && self.plan == other.plan
+            && self.logical_time == other.logical_time
+            && self.actor == other.actor
+            && self.partition_key == other.partition_key
+            && self.provenance_claims == other.provenance_claims
+            && self.causation == other.causation
+            && self.service_values == other.service_values
+            && self.lineage_id == other.lineage_id
+    }
 }
 
 impl StoredPendingAdmissionV1 {
@@ -248,6 +287,7 @@ impl StoredPendingAdmissionV1 {
         {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let lineage_id = synthetic_principal_lineage_id(actor.principal_id());
         let value = Self {
             identity,
             canonical_input_hash,
@@ -260,6 +300,8 @@ impl StoredPendingAdmissionV1 {
             causation,
             service_values: CanonicalRecord::new(Vec::new())
                 .map_err(|_| StorageValueError::InvalidShape)?,
+            lineage_id,
+            lineage_explicit: false,
         };
         if value
             .semantic_bytes()?
@@ -330,6 +372,26 @@ impl StoredPendingAdmissionV1 {
     #[must_use]
     pub const fn service_values(&self) -> &CanonicalRecord {
         &self.service_values
+    }
+
+    /// Returns the committing capability lineage (`ADR-0429` decision 2).
+    #[must_use]
+    pub const fn lineage_id(&self) -> riffdb_types::CapabilityId {
+        self.lineage_id
+    }
+
+    /// Returns whether an explicit capability lineage was bound on this record.
+    #[must_use]
+    pub const fn has_explicit_lineage_id(&self) -> bool {
+        self.lineage_explicit
+    }
+
+    /// Binds the committing capability lineage (`ADR-0429` decision 2).
+    #[must_use]
+    pub const fn with_lineage_id(mut self, lineage_id: riffdb_types::CapabilityId) -> Self {
+        self.lineage_id = lineage_id;
+        self.lineage_explicit = true;
+        self
     }
 
     /// Upgrades one decoded V1 base into its V2 causal successor.

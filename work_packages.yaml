@@ -46838,6 +46838,25 @@ work_packages:
     interface_safety: No request field, flag or tool argument can join, widen or set a lineage except a same-principal, equal-grant rotation recorded at creation, or release an outcome outside its lineage.
     scale: Lineage adds one fixed-size identifier per outcome and reservation record and one successor link per capability; the sibling check is one comparison on the existing lookup.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-07'
+    requirements_satisfied: [RAP-007, DRV-001, CTX-005]
+    evidence: >-
+      The public regressions committed in c5d277d66 failed before the fix.
+      The real-daemon proofs cover equal-grant rotation and recovery,
+      pending and complete sibling reservations, contextual acknowledgement
+      parity, predecessor writer refusal without file changes, and invalid
+      rotation requests. All 31 steps of the WP-1029 acceptance gate passed against main, including all
+      8,168 nextest cases and the generated and SDK checks.
+    decisions_taken:
+    - Record a capability's lineage and its predecessor's single successor in the same transaction.
+    - Scope durable pending admissions, outcomes and contextual reactions to the committing lineage.
+    - Return the same closed sibling diagnostic on execute, GetOutcome and RecoverOutcome.
+    - Advance the store writer identity from 7 to 8 and retain the frozen predecessor engine evidence.
+    hazards: >-
+      A writer-7 store or backup cannot be opened by this writer. Recreate
+      the database from contract source and application data.
 - id: WP-1027
   name: One row authority and policy-scoped views feed every public read, and defects keep the database ready
   tier: guarantee

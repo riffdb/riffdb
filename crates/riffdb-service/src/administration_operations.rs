@@ -680,7 +680,7 @@ async fn create_capability_normal(
     };
     let authorization = begun.reauthorize(&service, &context).await?;
     let preparation = match CapabilityCreatePreparation::new(*authorization, issued.digest()) {
-        Ok(preparation) => preparation,
+        Ok(preparation) => preparation.with_rotates_capability_id(request.rotates_capability_id()),
         Err(_) => {
             let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
             return Err(finish_mutation_failure(
@@ -724,6 +724,18 @@ async fn create_capability_normal(
         CapabilityCreateOutcome::CapabilityIdConflict => {
             drop(issued);
             NormalCreateCapabilityResult::CapabilityIdConflict
+        }
+        CapabilityCreateOutcome::InvalidPredecessor => {
+            drop(issued);
+            let failure = root_validation(ValidationCode::InvalidValue).into();
+            return Err(finish_mutation_failure(
+                &service,
+                &context,
+                &begun,
+                ServiceAuditPhaseV1::Failed,
+                failure,
+            )
+            .await);
         }
     });
     let pending = PendingTerminalResponse::new(result, terminal, ensure_response_budget);

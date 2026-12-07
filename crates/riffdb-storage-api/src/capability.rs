@@ -162,6 +162,9 @@ pub struct StoredCapabilityRecordV1 {
     creation_request_id: RequestId,
     grant: CapabilityGrantV1,
     lifecycle: CapabilityLifecycleV1,
+    lineage_id: CapabilityId,
+    predecessor_capability_id: Option<CapabilityId>,
+    successor_capability_id: Option<CapabilityId>,
 }
 
 impl StoredCapabilityRecordV1 {
@@ -183,6 +186,57 @@ impl StoredCapabilityRecordV1 {
         grant: CapabilityGrantV1,
         lifecycle: CapabilityLifecycleV1,
     ) -> Result<Self, StorageValueError> {
+        Self::from_stored_parts_with_lineage(
+            capability_id,
+            revision,
+            token_digest,
+            database_id,
+            environment,
+            principal_id,
+            actor_kind,
+            audiences,
+            issued_at,
+            expires_at,
+            creation_sequence,
+            creation_request_id,
+            grant,
+            lifecycle,
+            capability_id,
+            None,
+            None,
+        )
+    }
+
+    /// Reconstructs and validates a durable capability record carrying
+    /// explicit rotation-lineage links (`ADR-0429` decision 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_stored_parts_with_lineage(
+        capability_id: CapabilityId,
+        revision: NonZeroU64,
+        token_digest: CapabilityTokenDigest,
+        database_id: DatabaseId,
+        environment: Environment,
+        principal_id: ActorId,
+        actor_kind: ActorKind,
+        audiences: Vec<Audience>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
+        creation_sequence: AdministrationSequence,
+        creation_request_id: RequestId,
+        grant: CapabilityGrantV1,
+        lifecycle: CapabilityLifecycleV1,
+        lineage_id: CapabilityId,
+        predecessor_capability_id: Option<CapabilityId>,
+        successor_capability_id: Option<CapabilityId>,
+    ) -> Result<Self, StorageValueError> {
+        if predecessor_capability_id == Some(capability_id)
+            || successor_capability_id == Some(capability_id)
+            || (predecessor_capability_id.is_some()
+                && predecessor_capability_id == successor_capability_id)
+            || (predecessor_capability_id.is_none() && lineage_id != capability_id)
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
         validate_capability_audiences(&audiences)?;
         validate_stored_capability_interval(issued_at, expires_at)?;
         let valid_lifecycle = match lifecycle {
@@ -217,6 +271,9 @@ impl StoredCapabilityRecordV1 {
             creation_request_id,
             grant,
             lifecycle,
+            lineage_id,
+            predecessor_capability_id,
+            successor_capability_id,
         })
     }
 
@@ -259,6 +316,88 @@ impl StoredCapabilityRecordV1 {
             grant,
             CapabilityLifecycleV1::Active,
         )
+    }
+
+    /// Constructs a newly active revision-one rotation successor inheriting
+    /// its predecessor's `lineage_id` (`ADR-0429` decision 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn active_rotated(
+        capability_id: CapabilityId,
+        token_digest: CapabilityTokenDigest,
+        requested: CapabilityRequestedRecordV1,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
+        creation_sequence: AdministrationSequence,
+        creation_request_id: RequestId,
+        lineage_id: CapabilityId,
+        predecessor_capability_id: CapabilityId,
+    ) -> Result<Self, StorageValueError> {
+        if !timestamp_interval_matches(issued_at, expires_at, requested.duration_seconds.get()) {
+            return Err(StorageValueError::InvalidShape);
+        }
+        let CapabilityRequestedRecordV1 {
+            database_id,
+            environment,
+            principal_id,
+            actor_kind,
+            duration_seconds: _,
+            audiences,
+            grant,
+        } = requested;
+        Self::from_stored_parts_with_lineage(
+            capability_id,
+            NonZeroU64::MIN,
+            token_digest,
+            database_id,
+            environment,
+            principal_id,
+            actor_kind,
+            audiences,
+            issued_at,
+            expires_at,
+            creation_sequence,
+            creation_request_id,
+            grant,
+            CapabilityLifecycleV1::Active,
+            lineage_id,
+            Some(predecessor_capability_id),
+            None,
+        )
+    }
+
+    /// Returns the rotation lineage identity (`ADR-0429` decision 1).
+    #[must_use]
+    pub const fn lineage_id(&self) -> CapabilityId {
+        self.lineage_id
+    }
+
+    /// Returns the rotated predecessor capability identity, if any.
+    #[must_use]
+    pub const fn predecessor_capability_id(&self) -> Option<CapabilityId> {
+        self.predecessor_capability_id
+    }
+
+    /// Returns the recorded rotation successor capability identity, if any.
+    #[must_use]
+    pub const fn successor_capability_id(&self) -> Option<CapabilityId> {
+        self.successor_capability_id
+    }
+
+    /// Records the one irreversible rotation successor on a predecessor in the
+    /// same transaction that creates the successor (`ADR-0429` decision 1).
+    pub fn with_successor(
+        &self,
+        successor_capability_id: CapabilityId,
+    ) -> Result<Self, StorageValueError> {
+        if self.successor_capability_id.is_some()
+            || successor_capability_id == self.capability_id
+            || self.predecessor_capability_id == Some(successor_capability_id)
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        let mut updated = self.clone();
+        updated.successor_capability_id = Some(successor_capability_id);
+        Ok(updated)
     }
 
     /// Returns the stable capability identity.
@@ -375,7 +514,7 @@ impl StoredCapabilityRecordV1 {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(StorageValueError::SizeOverflow)?;
-        Self::from_stored_parts(
+        Self::from_stored_parts_with_lineage(
             self.capability_id,
             revision,
             self.token_digest,
@@ -394,6 +533,9 @@ impl StoredCapabilityRecordV1 {
                 administration_sequence,
                 reason,
             },
+            self.lineage_id,
+            self.predecessor_capability_id,
+            self.successor_capability_id,
         )
     }
 
@@ -634,6 +776,7 @@ pub struct CapabilityCreateIntentV1 {
     expires_at: Timestamp,
     initiator: AuditPrincipalV1,
     approval_id: Option<ApprovalId>,
+    rotates_capability_id: Option<CapabilityId>,
 }
 
 impl CapabilityCreateIntentV1 {
@@ -661,7 +804,25 @@ impl CapabilityCreateIntentV1 {
             expires_at,
             initiator,
             approval_id,
+            rotates_capability_id: None,
         })
+    }
+
+    /// Binds an optional predecessor capability identity for rotation
+    /// (`ADR-0429` decision 1).
+    #[must_use]
+    pub const fn with_rotates_capability_id(
+        mut self,
+        rotates_capability_id: Option<CapabilityId>,
+    ) -> Self {
+        self.rotates_capability_id = rotates_capability_id;
+        self
+    }
+
+    /// Returns the optional predecessor capability identity for rotation.
+    #[must_use]
+    pub const fn rotates_capability_id(&self) -> Option<CapabilityId> {
+        self.rotates_capability_id
     }
 
     /// Returns the caller-selected stable capability ID.
@@ -721,6 +882,7 @@ impl CapabilityCreateIntentV1 {
             && self.token_digest == candidate.token_digest
             && self.initiator == candidate.initiator
             && self.approval_id == candidate.approval_id
+            && self.rotates_capability_id == candidate.rotates_capability_id
     }
 }
 
@@ -822,6 +984,7 @@ pub struct CapabilityCreateCandidateV1 {
     token_digest: CapabilityTokenDigest,
     initiator: AuditPrincipalV1,
     approval_id: Option<ApprovalId>,
+    rotates_capability_id: Option<CapabilityId>,
 }
 
 impl CapabilityCreateCandidateV1 {
@@ -842,7 +1005,25 @@ impl CapabilityCreateCandidateV1 {
             token_digest,
             initiator,
             approval_id,
+            rotates_capability_id: None,
         }
+    }
+
+    /// Binds an optional predecessor capability identity for rotation
+    /// (`ADR-0429` decision 1).
+    #[must_use]
+    pub const fn with_rotates_capability_id(
+        mut self,
+        rotates_capability_id: Option<CapabilityId>,
+    ) -> Self {
+        self.rotates_capability_id = rotates_capability_id;
+        self
+    }
+
+    /// Returns the optional predecessor capability identity for rotation.
+    #[must_use]
+    pub const fn rotates_capability_id(&self) -> Option<CapabilityId> {
+        self.rotates_capability_id
     }
 
     /// Returns the caller-selected target identity.
@@ -1336,6 +1517,10 @@ pub enum CapabilityCreateResult {
     CapabilityIdConflict,
     /// The proposed token digest already maps to another capability.
     TokenDigestCollision,
+    /// The requested rotation predecessor is missing, belongs to another
+    /// principal or scope, has an unequal grant, already has a successor, or
+    /// was revoked for a reason other than `Replaced` (`ADR-0429` decision 1).
+    InvalidPredecessor,
 }
 
 /// Closed revocation transition result.

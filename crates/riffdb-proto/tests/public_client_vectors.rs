@@ -169,7 +169,7 @@ fn every_client_vector_passes_its_strict_public_boundary() {
         }
         count += 1;
     }
-    assert_eq!(count, 185);
+    assert_eq!(count, 186);
     assert_eq!(rpcs.len(), 31);
     assert_eq!(request_rpcs, rpcs);
     assert_eq!(visible_rpcs, rpcs);
@@ -2182,6 +2182,11 @@ fn expected_optional_registry() -> BTreeSet<String> {
             "QueryService.WatchNamedQuery:request:fresh",
             "QueryService.WatchNamedQuery:request:resume",
         ),
+        (
+            "riffdb.v1.CreateCapabilityRequest.rotates_capability_id",
+            "AdminService.CreateCapability:request:normal",
+            "AdminService.CreateCapability:request:normal-rotate",
+        ),
     ]
     .into_iter()
     .map(|(field, absent, present)| format!("optional {field} {absent} {present}"))
@@ -2377,6 +2382,14 @@ fn optional_field_present(field: &str, vector: &FixtureVector<'_>) -> bool {
             strict_decode::<v1::GetOutcomeRequest>(vector, "riffdb.v1.GetOutcomeRequest")
                 .outcome_uri
                 .is_some()
+        }
+        "riffdb.v1.CreateCapabilityRequest.rotates_capability_id" => {
+            strict_decode::<v1::CreateCapabilityRequest>(
+                vector,
+                "riffdb.v1.CreateCapabilityRequest",
+            )
+            .rotates_capability_id
+            .is_some()
         }
         field if field.starts_with("riffdb.v1.ProvenanceClaims.") => {
             let response = strict_decode::<v1::TraceProvenanceResponse>(
@@ -2608,7 +2621,7 @@ fn assert_unspecified_enum_rejected(enumeration: &str, message_type: &str, bytes
 #[test]
 fn wp137_enum_optional_and_page_registry_is_complete() {
     let (vectors, registry) = fixture_sections();
-    assert_eq!(vectors.len(), 185);
+    assert_eq!(vectors.len(), 186);
 
     let expected_enums = expected_enum_values();
     let expected_optionals = expected_optional_registry();

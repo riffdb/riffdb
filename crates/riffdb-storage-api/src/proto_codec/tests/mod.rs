@@ -360,6 +360,12 @@ fn command_capsule_round_trip_reconstructs_every_existing_view_exactly() {
         },
     )
     .expect("command terminal is valid");
+    let expected_outcome = atomic.stored_outcome().clone().with_lineage_id(
+        audit_basis
+            .principal()
+            .expect("command start principal")
+            .capability_id(),
+    );
     let capsule = crate::StoredCommandCapsuleV1::new(
         atomic.stored_outcome().clone(),
         atomic.provenance().clone(),
@@ -407,7 +413,7 @@ fn command_capsule_round_trip_reconstructs_every_existing_view_exactly() {
     let decoded = decode_command_capsule_v1(encoded.as_bytes(), atomic.events().to_vec())
         .expect("capsule decodes");
     assert_eq!(decoded.value(), &capsule);
-    assert_eq!(decoded.value().outcome(), atomic.stored_outcome());
+    assert_eq!(decoded.value().outcome(), &expected_outcome);
     assert_eq!(decoded.value().provenance(), atomic.provenance());
     assert_eq!(decoded.value().commit(), atomic.commit());
 

@@ -4645,7 +4645,9 @@ fn commit_capability_create(
         return Err(invariant());
     }
     if let Some(record) = capability_from_write(transaction, intent.capability_id())? {
-        let result = if record.matches_requested(intent.requested()) {
+        let result = if record.matches_requested(intent.requested())
+            && record.predecessor_capability_id() == intent.rotates_capability_id()
+        {
             CapabilityCreateResult::AlreadyCreated {
                 capability_id: record.capability_id(),
                 revision: record.revision(),
@@ -4657,6 +4659,42 @@ fn commit_capability_create(
         access.abort()?;
         return Ok(result);
     }
+    let predecessor_rotation = if let Some(predecessor_id) = intent.rotates_capability_id() {
+        if predecessor_id == intent.capability_id() {
+            access.abort()?;
+            return Ok(CapabilityCreateResult::InvalidPredecessor);
+        }
+        let Some(predecessor) = capability_from_write(transaction, predecessor_id)? else {
+            access.abort()?;
+            return Ok(CapabilityCreateResult::InvalidPredecessor);
+        };
+        let lifecycle_rotatable = matches!(
+            predecessor.lifecycle(),
+            CapabilityLifecycleV1::Active
+                | CapabilityLifecycleV1::Revoked {
+                    reason: riffdb_storage_api::RevocationReasonCodeV1::Replaced,
+                    ..
+                }
+        );
+        if !lifecycle_rotatable
+            || predecessor.successor_capability_id().is_some()
+            || predecessor.database_id() != intent.requested().database_id()
+            || predecessor.environment() != intent.requested().environment()
+            || predecessor.principal_id() != intent.requested().principal_id()
+            || predecessor.actor_kind() != intent.requested().actor_kind()
+            || predecessor.grant() != intent.requested().grant()
+        {
+            access.abort()?;
+            return Ok(CapabilityCreateResult::InvalidPredecessor);
+        }
+        let updated_predecessor = predecessor
+            .with_successor(intent.capability_id())
+            .map_err(|_| invariant())?;
+        let encoded_predecessor = encode_capability_record_v1(&updated_predecessor)?;
+        Some((predecessor, encoded_predecessor))
+    } else {
+        None
+    };
     match resolve_capability_digests_write(transaction, &[intent.token_digest()])? {
         CapabilityLookupResult::NotFound => {}
         CapabilityLookupResult::Found(_) => {
@@ -4668,16 +4706,31 @@ fn commit_capability_create(
 
     let (assigned, next) = allocate_sequences(allocator, 1)?;
     let sequence = assigned[0];
-    let capability = StoredCapabilityRecordV1::active(
-        intent.capability_id(),
-        intent.token_digest(),
-        intent.requested().clone(),
-        intent.issued_at(),
-        intent.expires_at(),
-        sequence,
-        intent.request_id(),
-    )
-    .map_err(|_| invariant())?;
+    let capability = if let Some((ref predecessor, _)) = predecessor_rotation {
+        StoredCapabilityRecordV1::active_rotated(
+            intent.capability_id(),
+            intent.token_digest(),
+            intent.requested().clone(),
+            intent.issued_at(),
+            intent.expires_at(),
+            sequence,
+            intent.request_id(),
+            predecessor.lineage_id(),
+            predecessor.capability_id(),
+        )
+        .map_err(|_| invariant())?
+    } else {
+        StoredCapabilityRecordV1::active(
+            intent.capability_id(),
+            intent.token_digest(),
+            intent.requested().clone(),
+            intent.issued_at(),
+            intent.expires_at(),
+            sequence,
+            intent.request_id(),
+        )
+        .map_err(|_| invariant())?
+    };
     let audit = StoredCapabilityAdministrationV1::new(
         sequence,
         intent.request_id(),
@@ -4695,8 +4748,19 @@ fn commit_capability_create(
     let encoded_lookup = encode_capability_token_lookup_v1(lookup)?;
     let audit_record = StoredAdministrationAuditRecordV1::Capability(audit);
     {
-        let key = encode_capability_key(intent.capability_id());
         let mut table = transaction.open_table(CAPABILITIES).map_err(table_error)?;
+        if let Some((predecessor, encoded_predecessor)) = predecessor_rotation {
+            let pred_key = encode_capability_key(predecessor.capability_id());
+            let prior = table
+                .insert(pred_key.as_slice(), encoded_predecessor.as_bytes())
+                .map_err(precommit_storage_error)?
+                .ok_or_else(invariant)?;
+            let prior = decoded_value(decode_capability_record_v1(prior.value())?);
+            if prior != predecessor {
+                return Err(invariant());
+            }
+        }
+        let key = encode_capability_key(intent.capability_id());
         if table
             .insert(key.as_slice(), encoded_capability.as_bytes())
             .map_err(precommit_storage_error)?

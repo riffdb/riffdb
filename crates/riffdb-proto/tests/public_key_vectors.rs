@@ -146,6 +146,7 @@ fn contextual_result(kind: &str, bytes: Vec<u8>, owner: u32) -> bool {
             actor_kind: v1::ActorKind::Human as i32,
             requested_lifetime_seconds: 60,
             audiences: vec!["riffdb-cli".to_owned()],
+            rotates_capability_id: None,
             grant: Some(v1::CapabilityGrant {
                 tenant_scope: Some(v1::TenantScope {
                     scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),

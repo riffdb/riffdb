@@ -666,6 +666,7 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
         let created = operator_client
             .create_capability(
                 v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
                     request_id: generate_request_id()?.as_bytes().to_vec(),
                     mode: v1::CapabilityCreateMode::Normal as i32,
                     capability_id: riffdb_client_rust::generate_capability_id()?

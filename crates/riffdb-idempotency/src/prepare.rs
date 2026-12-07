@@ -6,9 +6,9 @@ use riffdb_storage_api::{
     IdempotencyIdentity, IdempotencyKeyDigest, IdempotencyLookupCandidatesV1, StorageValueError,
 };
 use riffdb_types::{
-    ActorId, CanonicalInputHash, CanonicalRecord, CanonicalValue, CommandId, ContractLineage,
-    DatabaseId, Environment, FieldId, IdempotencyKey, TenantScope, encode_canonical_command_input,
-    hash_command_input,
+    ActorId, CanonicalInputHash, CanonicalRecord, CanonicalValue, CapabilityId, CommandId,
+    ContractLineage, DatabaseId, Environment, FieldId, IdempotencyKey, TenantScope,
+    encode_canonical_command_input, hash_command_input,
 };
 
 use crate::{IdempotencyDigestError, IdempotencyDigestProvider};
@@ -76,9 +76,23 @@ impl fmt::Debug for CommandIdempotencyScopeV1 {
 /// after that selection through [`confirm_command_idempotency`].
 pub struct PreparedIdempotencyLookupV1 {
     lookup_candidates: IdempotencyLookupCandidatesV1,
+    caller_lineage_id: CapabilityId,
 }
 
 impl PreparedIdempotencyLookupV1 {
+    /// Binds the authenticated capability rotation lineage (`ADR-0429`).
+    #[must_use]
+    pub const fn with_caller_lineage_id(mut self, caller_lineage_id: CapabilityId) -> Self {
+        self.caller_lineage_id = caller_lineage_id;
+        self
+    }
+
+    /// Returns the authenticated capability rotation lineage (`ADR-0429`).
+    #[must_use]
+    pub const fn caller_lineage_id(&self) -> CapabilityId {
+        self.caller_lineage_id
+    }
+
     /// Borrows the current write-key identity followed by readable previous identities.
     #[must_use]
     pub const fn lookup_candidates(&self) -> &IdempotencyLookupCandidatesV1 {
@@ -107,6 +121,7 @@ pub struct PreparedCommandIdempotencyV1 {
     input_binding: IdempotencyInputBindingV1,
     canonical_input_hash: CanonicalInputHash,
     lookup_candidates: IdempotencyLookupCandidatesV1,
+    caller_lineage_id: CapabilityId,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,6 +155,12 @@ impl PreparedCommandIdempotencyV1 {
     #[must_use]
     pub fn current_identity(&self) -> &IdempotencyIdentity {
         &self.lookup_candidates.as_slice()[0]
+    }
+
+    /// Returns the authenticated capability rotation lineage (`ADR-0429`).
+    #[must_use]
+    pub const fn caller_lineage_id(&self) -> CapabilityId {
+        self.caller_lineage_id
     }
 }
 
@@ -234,7 +255,10 @@ pub fn prepare_idempotency_lookup(
     let lookup_candidates =
         IdempotencyLookupCandidatesV1::new(identities).map_err(map_lookup_candidate_error)?;
 
-    Ok(PreparedIdempotencyLookupV1 { lookup_candidates })
+    Ok(PreparedIdempotencyLookupV1 {
+        lookup_candidates,
+        caller_lineage_id: riffdb_storage_api::synthetic_principal_lineage_id(&scope.principal_id),
+    })
 }
 
 /// Confirms normalized input against identities prepared before plan selection.
@@ -256,6 +280,7 @@ pub fn confirm_command_idempotency(
         input_binding: IdempotencyInputBindingV1::DeclaredField(idempotency_field),
         canonical_input_hash,
         lookup_candidates: lookup.lookup_candidates,
+        caller_lineage_id: lookup.caller_lineage_id,
     })
 }
 
@@ -338,6 +363,7 @@ pub fn confirm_server_derived_command_idempotency(
         input_binding: IdempotencyInputBindingV1::ServerDerived,
         canonical_input_hash,
         lookup_candidates: lookup.lookup_candidates,
+        caller_lineage_id: lookup.caller_lineage_id,
     })
 }
 

@@ -231,10 +231,12 @@ fn capsulate_command_rows(
     let wire_version = riffdb_storage_api::command_segment_wire_version_v1(&capsules);
     let access = &core.access;
     // `ADR-0381` decisions 1 and 10: only a pinned compensation carries the
-    // discriminator that selects the V8 capsule, and only a catalog V3 store
-    // runs one. A catalog V2 store never writes the identity its predecessor
-    // binaries cannot read.
-    if wire_version == riffdb_storage_api::CommandCapsuleWireVersionV1::V8 {
+    // discriminator that selects the V8 compensation extension, and only a
+    // catalog V3 store runs one.
+    if capsules
+        .iter()
+        .any(|capsule| capsule.base().saga_compensation_audit_target().is_some())
+    {
         access.require_catalog_v3_saga_rows()?;
     }
     let (capsules, prepared_capsules) =
@@ -1751,6 +1753,12 @@ impl ExecutionFailureTransitionPort for RedbOperationalPorts {
                 })
             }
             None => ExecutionFailureAdmissionResult::Missing,
+            Some(ref existing)
+                if stored_admission_lineage(existing)
+                    != request.expected_pending().lineage_id() =>
+            {
+                ExecutionFailureAdmissionResult::KeyHeldByAnotherCapability
+            }
             Some(StoredAdmissionStateV1::Pending(value))
                 if value == *request.expected_pending() =>
             {
@@ -1956,6 +1964,14 @@ macro_rules! impl_candidate_chain {
                         self.prior,
                         self.intent,
                     )),
+                    Some(ref existing)
+                        if stored_admission_lineage(existing)
+                            != self.intent.pending().lineage_id() =>
+                    {
+                        CandidateAdmissionResult::KeyHeldByAnotherCapability(
+                            AbandonedCandidate::new(self.prior, self.intent),
+                        )
+                    }
                     Some(StoredAdmissionStateV1::Pending(pending))
                         if pending == *self.intent.pending() =>
                     {
@@ -3442,10 +3458,21 @@ fn command_outcome_from_operational_indexes(
     command_outcome_from_member(&located, locator, identity).map(Some)
 }
 
+fn stored_admission_lineage(existing: &StoredAdmissionStateV1) -> riffdb_types::CapabilityId {
+    match existing {
+        StoredAdmissionStateV1::Pending(value) => value.lineage_id(),
+        StoredAdmissionStateV1::StoredOutcome(value) => value.lineage_id(),
+        StoredAdmissionStateV1::ExecutionFailed(value) => value.pending().lineage_id(),
+    }
+}
+
 fn admission_result(
     existing: &StoredAdmissionStateV1,
     proposed: &StoredPendingAdmissionV1,
 ) -> AdmissionResultV1 {
+    if stored_admission_lineage(existing) != proposed.lineage_id() {
+        return AdmissionResultV1::KeyHeldByAnotherCapability;
+    }
     let equal_input = match existing {
         StoredAdmissionStateV1::Pending(value) => {
             value.canonical_input_hash() == proposed.canonical_input_hash()

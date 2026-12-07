@@ -879,7 +879,8 @@ fn seed_pending_admission(
         outcome.admitted_claims().clone(),
         outcome.causation(),
     )?
-    .with_service_values(outcome.service_values().clone())?;
+    .with_service_values(outcome.service_values().clone())?
+    .with_lineage_id(outcome.lineage_id());
     let context = PreEvaluationCommitContext::new(
         pending.clone(),
         hash_partition_key(pending.partition_key().as_bytes()),

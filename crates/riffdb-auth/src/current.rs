@@ -29,6 +29,7 @@ pub enum CurrentCapabilityActivity {
 #[derive(Clone, Eq, PartialEq)]
 pub struct CurrentCapability {
     capability_id: CapabilityId,
+    lineage_id: CapabilityId,
     revision: std::num::NonZeroU64,
     activity: CurrentCapabilityActivity,
     database_id: DatabaseId,
@@ -51,6 +52,7 @@ impl CurrentCapability {
         let principal_id = record.principal_id().clone();
         Self {
             capability_id: record.capability_id(),
+            lineage_id: record.lineage_id(),
             revision: record.revision(),
             activity,
             database_id: record.database_id(),
@@ -69,6 +71,12 @@ impl CurrentCapability {
     #[must_use]
     pub const fn capability_id(&self) -> CapabilityId {
         self.capability_id
+    }
+
+    /// Returns the immutable rotation lineage identity (`ADR-0429` decision 1).
+    #[must_use]
+    pub const fn lineage_id(&self) -> CapabilityId {
+        self.lineage_id
     }
 
     /// Returns the transaction-current nonzero lifecycle revision.

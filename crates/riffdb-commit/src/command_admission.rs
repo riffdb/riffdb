@@ -41,6 +41,8 @@ pub(crate) enum CommandAdmissionResult {
     PreparationChanged,
     /// The same plan and idempotency identity retained another canonical input.
     InputMismatch,
+    /// Another capability lineage of the same principal holds this key (`ADR-0429`).
+    KeyHeldByAnotherCapability,
     /// Replay-only admission found a pending admission it must not resume.
     ReplayOnlyPending,
     /// Replay-only admission found no stored admission and admits nothing.
@@ -125,6 +127,7 @@ impl fmt::Debug for CommandAdmissionResult {
             Self::ExecutionFailed(_) => "ExecutionFailed([REDACTED])",
             Self::PreparationChanged => "PreparationChanged",
             Self::InputMismatch => "InputMismatch",
+            Self::KeyHeldByAnotherCapability => "KeyHeldByAnotherCapability",
             Self::ReplayOnlyPending => "ReplayOnlyPending",
             Self::ReplayOnlyVacant => "ReplayOnlyVacant",
         })
@@ -601,6 +604,13 @@ fn prepare_command_admission_with_hash(
                 audit_recheck: None,
             }),
         )),
+        IdempotencyRecheckResultV1::KeyHeldByAnotherCapability => Ok(
+            PreparedCommandAdmission::Complete(Box::new(PreparedCompleteAdmission {
+                result: CommandAdmissionResult::KeyHeldByAnotherCapability,
+                audited_lifecycle: parts.audited_lifecycle,
+                audit_recheck: None,
+            })),
+        ),
     }
 }
 
@@ -624,6 +634,7 @@ fn prepare_vacant(
     let partition_key = parts.input_facts.partition_key().clone();
     let mut lowered = lower_preparation(parts, normalized_input, conflict_hasher)?;
     let canonical_input_hash = prepared_idempotency.canonical_input_hash();
+    let caller_lineage_id = prepared_idempotency.caller_lineage_id();
     let lookup_candidates = prepared_idempotency.lookup_candidates().clone();
     let identity = prepared_idempotency.current_identity().clone();
 
@@ -642,6 +653,7 @@ fn prepare_vacant(
         lowered.causation,
     )
     .and_then(|pending| pending.with_service_values(service_values))
+    .map(|pending| pending.with_lineage_id(caller_lineage_id))
     .map_err(|_| CommandAdmissionError::Integrity)?;
     let context = PreEvaluationCommitContext::new(
         pending.clone(),
@@ -711,6 +723,7 @@ fn admission_request_from_outcome(
         outcome.causation(),
     )
     .and_then(|pending| pending.with_service_values(outcome.service_values().clone()))
+    .map(|pending| pending.with_lineage_id(outcome.lineage_id()))
     .map_err(|_| CommandAdmissionError::Integrity)?;
     let context = PreEvaluationCommitContext::new(
         pending,
@@ -833,6 +846,7 @@ fn outcome_matches_context(
         && outcome.admitted_claims() == pending.provenance_claims()
         && outcome.causation() == pending.causation()
         && outcome.service_values() == pending.service_values()
+        && outcome.lineage_id() == pending.lineage_id()
 }
 
 fn lower_provenance_claims(

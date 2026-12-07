@@ -2910,7 +2910,7 @@ class AsyncTicketDeskClient:
 
 from collections.abc import AsyncIterator
 from typing import Any, cast
-from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
+from riffdb_application import ApplicationErrorCode as _ApplicationErrorCode, EventAcknowledgement, InvalidInput as _InvalidAcknowledgement, RiffDbApplicationError as _RiffDbApplicationError
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 TICKET_ACTIVITY_REACTIVE_MODULE_HASH: Final[str] = "a6ee1e5df59dc2faf3f9f0cd49f156e472ce3b2b242ba6fa48fb068529d887ad"
@@ -3164,7 +3164,13 @@ class AsyncTicketDeskReactiveClient(AsyncTicketDeskClient):
     async def react_comment(self, parameters: TriageTicketParams, consumer_name: str, item: TriageTicketItem, input: CreateCommentInput) -> TypedCommandResult[CreateCommentOutcome]:
         reaction = next((value for value in item.available_reactions if value.name == "comment" and value.command_name == "CreateComment"), None)
         if reaction is None: raise ValueError("contextual reaction is unavailable")
-        raw = await self._transport._execute_contextual_reaction(reactive_module_hash=TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="TriageTicket", parameters=encode_reactive_record(parameters, TriageTicket_PARAMETER_SCHEMA), consumer_name=consumer_name, reaction_name=reaction.name, command_id=reaction.command_id, causation_token=reaction.causation_token, contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION, command_name="CreateComment", plan_hash=CREATE_COMMENT_PLAN_HASH, input=encode_record(input))
+        encoded_parameters = encode_reactive_record(parameters, TriageTicket_PARAMETER_SCHEMA)
+        try:
+            raw = await self._transport._execute_contextual_reaction(reactive_module_hash=TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="TriageTicket", parameters=encoded_parameters, consumer_name=consumer_name, reaction_name=reaction.name, command_id=reaction.command_id, causation_token=reaction.causation_token, contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION, command_name="CreateComment", plan_hash=CREATE_COMMENT_PLAN_HASH, input=encode_record(input))
+        except _RiffDbApplicationError as error:
+            if error.details.code == _ApplicationErrorCode.IDEMPOTENCY_KEY_REUSE and error.details.idempotency_diagnostic == "key_held_by_another_capability":
+                await self._transport._acknowledge_contextual_item(reactive_module_hash=TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="TriageTicket", parameters=encoded_parameters, consumer_name=consumer_name, item=item)
+            raise
         outcomes: dict[str, type[CreateCommentOutcome]] = {
             "Created": CreateCommentCreated,
             "AuthorMissing": CreateCommentAuthorMissing,

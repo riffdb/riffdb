@@ -68,9 +68,17 @@ message PublicError {
     ContractMismatchDetails contract_mismatch = 6;
     CommandExecutionFailureDetails execution_failure = 8;
     OperatorRemedyDetails operator_remedy = 9;
+    IdempotencyKeyReuseDetails idempotency_key_reuse = 10;
   }
 
   optional bytes incident_id = 7;
+}
+
+// The closed diagnostic an IDEMPOTENCY_KEY_REUSE refusal may name when another
+// capability of the same principal outside the caller's rotation lineage holds
+// the key (ADR-0429 decision 3). Carries no key, input, outcome, or identifier.
+message IdempotencyKeyReuseDetails {
+  string diagnostic = 1;
 }
 
 // The closed operator remedy an AUTHORIZATION_DENIED refusal may name: the

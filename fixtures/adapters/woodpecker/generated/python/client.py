@@ -762,7 +762,7 @@ class AsyncWoodpeckerSchedulerClient:
 
 from collections.abc import AsyncIterator
 from typing import Any, cast
-from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
+from riffdb_application import ApplicationErrorCode as _ApplicationErrorCode, EventAcknowledgement, InvalidInput as _InvalidAcknowledgement, RiffDbApplicationError as _RiffDbApplicationError
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH: Final[str] = "bd6af02c5571fd6b49dfdfc736452b1c42d29a5a7082ef2cb8bc839af75071bb"

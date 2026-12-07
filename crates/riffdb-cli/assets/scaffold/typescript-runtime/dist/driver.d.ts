@@ -1,3 +1,4 @@
+export declare const invokeReactiveNext: unique symbol;
 /** Exact alpha driver protocol generation. */
 export declare const DRIVER_PROTOCOL_VERSION: 4;
 /** Exact tagged value registry compiled into `riffdb-driverd`. */
@@ -160,6 +161,7 @@ export interface DriverErrorDetails {
     readonly operation?: string;
     readonly symbolPath: ReadonlyArray<string>;
     readonly authorizationDiagnostic?: string;
+    readonly idempotencyDiagnostic?: string;
     readonly contractLineage?: string;
     readonly contractVersion?: bigint;
     readonly traceId?: string;
@@ -191,6 +193,7 @@ export declare class DriverApplicationTransport {
     static connect(options: DriverApplicationTransportOptions): Promise<DriverApplicationTransport>;
     static connectFromEnv(options?: DriverConnectFromEnvOptions): Promise<DriverApplicationTransport>;
     invoke(operation: DriverOperation, input: Readonly<Record<string, DriverValue>>, options?: DriverInvokeOptions): Promise<DriverResult>;
+    [invokeReactiveNext](operation: DriverOperation, input: Readonly<Record<string, DriverValue>>, options: DriverInvokeOptions): Promise<DriverResult>;
     batch(operation: DriverOperation, items: ReadonlyArray<Readonly<Record<string, DriverValue>>>, concurrency: number, checkpoint: number, options?: DriverInvokeOptions): Promise<DriverBatchResult>;
     /** Stops new work, sends a clean local EOF, and rejects unfinished waits. */
     shutdown(): Promise<void>;

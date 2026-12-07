@@ -199,6 +199,7 @@ pub struct CapabilityCreatePreparation {
     authorization: AuthorizedCapabilityMutationPreparation,
     requested: CapabilityRequestedRecordV1,
     token_digest: CapabilityTokenDigest,
+    rotates_capability_id: Option<CapabilityId>,
 }
 
 impl CapabilityCreatePreparation {
@@ -216,7 +217,18 @@ impl CapabilityCreatePreparation {
             authorization,
             requested,
             token_digest,
+            rotates_capability_id: None,
         })
+    }
+
+    /// Binds an optional predecessor capability identity for rotation
+    /// (`ADR-0429` decision 1).
+    pub const fn with_rotates_capability_id(
+        mut self,
+        rotates_capability_id: Option<CapabilityId>,
+    ) -> Self {
+        self.rotates_capability_id = rotates_capability_id;
+        self
     }
 }
 
@@ -611,6 +623,9 @@ pub enum CapabilityCreateOutcome {
     AlreadyCreatedTokenUnavailable(CapabilityIdentity),
     /// The stable ID names different normalized requested content.
     CapabilityIdConflict,
+    /// `rotates_capability_id` named a nonexistent, mismatched, non-rotatable,
+    /// or already-rotated predecessor (`ADR-0429` decision 1).
+    InvalidPredecessor,
 }
 
 /// Capability-create outcome plus private original-sequence audit evidence.
@@ -1185,6 +1200,7 @@ where
         authorization,
         requested,
         token_digest,
+        rotates_capability_id,
     } = preparation;
     let target = authorization
         .create_target()
@@ -1199,7 +1215,8 @@ where
         token_digest,
         principal.clone(),
         approval.clone(),
-    );
+    )
+    .with_rotates_capability_id(rotates_capability_id);
     let transaction = repository
         .begin_capability_create(candidate)
         .map_err(|error| classify_read_error(error, lifecycle))?;
@@ -1274,7 +1291,7 @@ where
         audit_principal(&authorization),
         authorization.validated_approval().cloned(),
     ) {
-        Ok(intent) => intent,
+        Ok(intent) => intent.with_rotates_capability_id(rotates_capability_id),
         Err(error) => {
             let _candidate = awaiting.abandon();
             lifecycle.stop();
@@ -1314,6 +1331,10 @@ where
         }),
         CapabilityCreateResult::CapabilityIdConflict => Ok(CapabilityCreateExecutionResult {
             outcome: CapabilityCreateOutcome::CapabilityIdConflict,
+            transition_sequence: None,
+        }),
+        CapabilityCreateResult::InvalidPredecessor => Ok(CapabilityCreateExecutionResult {
+            outcome: CapabilityCreateOutcome::InvalidPredecessor,
             transition_sequence: None,
         }),
         CapabilityCreateResult::TokenDigestCollision => Err(internal_defect(

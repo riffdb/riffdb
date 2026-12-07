@@ -2039,6 +2039,7 @@ fn pruned_history_bootstrap_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -2089,6 +2090,7 @@ fn consumer_capability_request(module_hash: &[u8]) -> TestResult<v1::CreateCapab
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -2524,6 +2526,7 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(writer_grant),
+                rotates_capability_id: None,
             },
             &admin,
         )
@@ -2616,6 +2619,7 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(reader_grant),
+                rotates_capability_id: None,
             },
             &admin,
         )
@@ -2660,6 +2664,7 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(unrestricted_grant),
+                rotates_capability_id: None,
             },
             &admin,
         )
@@ -3036,6 +3041,7 @@ async fn row_policy_capability(
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(grant),
+                rotates_capability_id: None,
             },
             admin,
         )
@@ -3200,6 +3206,7 @@ impl CommandPolicyFixture {
             .client
             .create_capability(
                 v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
                     request_id: fresh_request_id_bytes()?,
                     mode: v1::CapabilityCreateMode::Normal as i32,
                     capability_id: generate_capability_id()?.as_bytes().to_vec(),
@@ -3886,6 +3893,7 @@ reactive DocumentActivity version 1 {
                     requested_lifetime_seconds: 3600,
                     audiences: vec![AUDIENCE.to_owned()],
                     grant: Some(writer_grant),
+                    rotates_capability_id: None,
                 },
                 &admin,
             )
@@ -3975,6 +3983,7 @@ reactive DocumentActivity version 1 {
                     requested_lifetime_seconds: 3600,
                     audiences: vec![AUDIENCE.to_owned()],
                     grant: Some(consumer_grant.clone()),
+                    rotates_capability_id: None,
                 },
                 &admin,
             )
@@ -3992,6 +4001,7 @@ reactive DocumentActivity version 1 {
                     requested_lifetime_seconds: 3600,
                     audiences: vec![AUDIENCE.to_owned()],
                     grant: Some(consumer_grant),
+                    rotates_capability_id: None,
                 },
                 &admin,
             )
@@ -4285,6 +4295,7 @@ contract ScopedDelegation version 1 {
             requested_lifetime_seconds: lifetime,
             audiences: vec![AUDIENCE.to_owned()],
             grant: Some(grant),
+            rotates_capability_id: None,
         })
     };
     let mut scoped = base.clone();
@@ -4545,6 +4556,7 @@ async fn vector_policy_principal(
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(grant),
+                rotates_capability_id: None,
             },
             admin,
         )
@@ -4648,6 +4660,7 @@ async fn vector_policy_principal_without_read_binding(
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(grant),
+                rotates_capability_id: None,
             },
             admin,
         )
@@ -5658,6 +5671,7 @@ fn bootstrap_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -5714,6 +5728,7 @@ fn explicit_partition_capability_request() -> TestResult<v1::CreateCapabilityReq
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 

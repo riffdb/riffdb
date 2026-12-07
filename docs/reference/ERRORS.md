@@ -336,3 +336,9 @@ upgrade: `ProtocolFailureKind::OutcomeRecoveryUnsupported` in the Rust client,
 `outcome_recovery_unsupported` in the CLI,
 `RDB-DRIVER-0102` from the driver host, and `OutcomeRecoveryUnsupported` in
 Python.
+
+A capability in another lineage of the same principal receives
+`IdempotencyKeyReuse` (`RDB-COMMAND-0101`) with the diagnostic
+`key_held_by_another_capability` for a held key. The diagnostic applies to
+command retries, outcome lookups, and recovery for both pending and complete
+records. It discloses key occupancy within the principal.

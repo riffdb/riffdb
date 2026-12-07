@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use riffdb_driver_host::{DriverResponse, classify_driver_error_response};
 use riffdb_errors::{
     APPLICATION_ERROR_CODES, ApplicationErrorCode, ApplicationOperation,
-    AuthorizationDiagnosticCode,
+    AuthorizationDiagnosticCode, IdempotencyDiagnosticCode,
 };
 
 fn workspace_root() -> PathBuf {
@@ -230,6 +230,10 @@ fn sdk_error_codes_operations_and_authorization_diagnostics_match_riffdb_errors(
         .iter()
         .map(|diag| diag.as_str().to_owned())
         .collect();
+    let expected_idempotency_diagnostics: BTreeSet<String> = IdempotencyDiagnosticCode::ALL
+        .iter()
+        .map(|diag| diag.as_str().to_owned())
+        .collect();
 
     // 1. Shared Rust driver protocol core classifies every ApplicationErrorCode.
     for code in APPLICATION_ERROR_CODES {
@@ -240,6 +244,7 @@ fn sdk_error_codes_operations_and_authorization_diagnostics_match_riffdb_errors(
             operation: Some("ExecuteCommand".to_owned()),
             symbol_path: Vec::new(),
             authorization_diagnostic: None,
+            idempotency_diagnostic: None,
             contract_lineage: None,
             contract_version: None,
             trace_id: None,
@@ -260,6 +265,54 @@ fn sdk_error_codes_operations_and_authorization_diagnostics_match_riffdb_errors(
                 code.as_str()
             );
         }
+    }
+    for diag in IdempotencyDiagnosticCode::ALL {
+        let valid = DriverResponse::Error {
+            request_id: Some("req-idem".to_owned()),
+            code: ApplicationErrorCode::IdempotencyKeyReuse
+                .as_str()
+                .to_owned(),
+            category: ApplicationErrorCode::IdempotencyKeyReuse
+                .category()
+                .as_str()
+                .to_owned(),
+            operation: Some("ExecuteCommand".to_owned()),
+            symbol_path: Vec::new(),
+            authorization_diagnostic: None,
+            idempotency_diagnostic: Some(diag.as_str().to_owned()),
+            contract_lineage: None,
+            contract_version: None,
+            trace_id: None,
+            incident_id: None,
+            message: ApplicationErrorCode::IdempotencyKeyReuse
+                .safe_message()
+                .to_owned(),
+            retryability: "not_retryable".to_owned(),
+            recovery_action: ApplicationErrorCode::IdempotencyKeyReuse
+                .recovery_action()
+                .as_str()
+                .to_owned(),
+            outcome_uncertain: false,
+        };
+        let classified = classify_driver_error_response(&valid);
+        assert_eq!(classified.kind, "application");
+        assert_eq!(
+            classified
+                .details
+                .as_ref()
+                .and_then(|v| v["idempotency_diagnostic"].as_str()),
+            Some(diag.as_str())
+        );
+
+        let mut wrong_code = valid;
+        let DriverResponse::Error { code, .. } = &mut wrong_code else {
+            unreachable!("constructed a driver error response");
+        };
+        *code = ApplicationErrorCode::InvalidRequest.as_str().to_owned();
+        assert_eq!(
+            classify_driver_error_response(&wrong_code).kind,
+            "protocol_error"
+        );
     }
 
     // 2. Python runtime and public-API stub match APPLICATION_ERROR_CODES and diagnostics.
@@ -290,6 +343,18 @@ fn sdk_error_codes_operations_and_authorization_diagnostics_match_riffdb_errors(
         parse_quoted_tokens(py_diag_section),
         expected_auth_diagnostics,
         "Python _AUTHORIZATION_DIAGNOSTIC_CODES drifted"
+    );
+    let py_idem_diag_section = python_init
+        .split("_IDEMPOTENCY_DIAGNOSTIC_CODES: frozenset[str] = frozenset(")
+        .nth(1)
+        .expect("Python _IDEMPOTENCY_DIAGNOSTIC_CODES")
+        .split(')')
+        .next()
+        .expect("Python _IDEMPOTENCY_DIAGNOSTIC_CODES end");
+    assert_eq!(
+        parse_quoted_tokens(py_idem_diag_section),
+        expected_idempotency_diagnostics,
+        "Python _IDEMPOTENCY_DIAGNOSTIC_CODES drifted"
     );
 
     // 3. TypeScript generator template and checked-in generated client match all 28 codes,
@@ -326,6 +391,18 @@ fn sdk_error_codes_operations_and_authorization_diagnostics_match_riffdb_errors(
             expected_auth_diagnostics,
             "{rel} AUTHORIZATION_DIAGNOSTIC_CODES drifted"
         );
+        let ts_idem_diag_section = ts_source
+            .split("const IDEMPOTENCY_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([")
+            .nth(1)
+            .expect("TS IDEMPOTENCY_DIAGNOSTIC_CODES")
+            .split("]);")
+            .next()
+            .expect("TS IDEMPOTENCY_DIAGNOSTIC_CODES end");
+        assert_eq!(
+            parse_quoted_tokens(ts_idem_diag_section),
+            expected_idempotency_diagnostics,
+            "{rel} IDEMPOTENCY_DIAGNOSTIC_CODES drifted"
+        );
     }
 
     // 4. TypeScript driver runtime and Go driver runtime match AuthorizationDiagnosticCode::ALL.
@@ -343,6 +420,18 @@ fn sdk_error_codes_operations_and_authorization_diagnostics_match_riffdb_errors(
         expected_auth_diagnostics,
         "driver.ts AUTHORIZATION_DIAGNOSTIC_CODES drifted"
     );
+    let ts_driver_idem_diag = ts_driver
+        .split("const IDEMPOTENCY_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([")
+        .nth(1)
+        .expect("driver.ts IDEMPOTENCY_DIAGNOSTIC_CODES")
+        .split("]);")
+        .next()
+        .expect("driver.ts IDEMPOTENCY_DIAGNOSTIC_CODES end");
+    assert_eq!(
+        parse_quoted_tokens(ts_driver_idem_diag),
+        expected_idempotency_diagnostics,
+        "driver.ts IDEMPOTENCY_DIAGNOSTIC_CODES drifted"
+    );
 
     let go_runtime =
         fs::read_to_string(root.join("clients/go/runtime/runtime.go")).expect("read runtime.go");
@@ -357,5 +446,17 @@ fn sdk_error_codes_operations_and_authorization_diagnostics_match_riffdb_errors(
         parse_quoted_tokens(go_diag),
         expected_auth_diagnostics,
         "Go isValidAuthorizationDiagnostic drifted"
+    );
+    let go_idem_diag = go_runtime
+        .split("func isValidIdempotencyDiagnostic(code string) bool {")
+        .nth(1)
+        .expect("Go isValidIdempotencyDiagnostic")
+        .split("return true")
+        .next()
+        .expect("Go isValidIdempotencyDiagnostic cases");
+    assert_eq!(
+        parse_quoted_tokens(go_idem_diag),
+        expected_idempotency_diagnostics,
+        "Go isValidIdempotencyDiagnostic drifted"
     );
 }

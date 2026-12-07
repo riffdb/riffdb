@@ -1075,6 +1075,7 @@ fn bootstrap_request_for(capability_id: Vec<u8>) -> TestResult<v1::CreateCapabil
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 

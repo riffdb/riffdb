@@ -585,6 +585,7 @@ mod consumer {
             "consumer capability",
             client.create_capability(
                 v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
                     request_id: request_id()?,
                     mode: v1::CapabilityCreateMode::Normal as i32,
                     capability_id: generate_capability_id()?.into_bytes().to_vec(),
@@ -804,6 +805,7 @@ async fn create_capability(
 
     let mut client = connect(address).await?;
     let request = v1::CreateCapabilityRequest {
+        rotates_capability_id: None,
         request_id: request_id()?,
         mode: v1::CapabilityCreateMode::Normal as i32,
         capability_id: request_id()?,

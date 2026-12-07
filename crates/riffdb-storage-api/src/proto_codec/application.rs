@@ -45,12 +45,15 @@ const LEGACY_INDEX_EPOCH: &str = "riffdb.storage.v1.StoredIndexEpochV1";
 const PENDING: &str = "riffdb.storage.v1.StoredPendingAdmissionV1";
 const PENDING_V2: &str = "riffdb.storage.v1.StoredPendingAdmissionV2";
 const PENDING_V3: &str = "riffdb.storage.v1.StoredPendingAdmissionV3";
+const PENDING_V4: &str = "riffdb.storage.v1.StoredPendingAdmissionV4";
 const EXECUTION_FAILED: &str = "riffdb.storage.v1.StoredExecutionFailedV1";
 const EXECUTION_FAILED_V2: &str = "riffdb.storage.v1.StoredExecutionFailedV2";
 const EXECUTION_FAILED_V3: &str = "riffdb.storage.v1.StoredExecutionFailedV3";
+const EXECUTION_FAILED_V4: &str = "riffdb.storage.v1.StoredExecutionFailedV4";
 pub(super) const OUTCOME: &str = "riffdb.storage.v1.StoredOutcomeV1";
 pub(super) const OUTCOME_V2: &str = "riffdb.storage.v1.StoredOutcomeV2";
 pub(super) const OUTCOME_V3: &str = "riffdb.storage.v1.StoredOutcomeV3";
+pub(super) const OUTCOME_V4: &str = "riffdb.storage.v1.StoredOutcomeV4";
 pub(super) const EVENT: &str = "riffdb.storage.v1.StoredDurableEventV1";
 pub(super) const EVENT_V2: &str = "riffdb.storage.v1.StoredDurableEventV2";
 pub(super) const EVENT_ROUTE: &str = "riffdb.storage.v1.StoredEventRouteV1";
@@ -310,6 +313,22 @@ fn pending_v3_from_proto(
     storage_result(base.with_service_values(canonical_record_from_bytes(
         &value.canonical_service_values,
     )?))
+}
+
+fn pending_v4_to_proto(value: &StoredPendingAdmissionV1) -> wire::StoredPendingAdmissionV4 {
+    wire::StoredPendingAdmissionV4 {
+        base: Some(pending_v3_to_proto(value)),
+        lineage_id: value.lineage_id().as_bytes().to_vec(),
+    }
+}
+
+fn pending_v4_from_proto(
+    value: wire::StoredPendingAdmissionV4,
+) -> Result<StoredPendingAdmissionV1, DurableCodecError> {
+    let lineage_id = riffdb_types::CapabilityId::from_bytes(fixed(value.lineage_id)?)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let base = pending_v3_from_proto(require(value.base)?)?;
+    Ok(base.with_lineage_id(lineage_id))
 }
 
 pub(super) fn causation_to_proto(
@@ -727,7 +746,7 @@ pub fn encode_legacy_index_epoch_v1_fixture(
 pub fn encode_pending_admission_v1(
     value: &StoredPendingAdmissionV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    encode_message(PENDING_V3, &pending_v3_to_proto(value))
+    encode_message(PENDING_V4, &pending_v4_to_proto(value))
 }
 
 #[cfg(test)]
@@ -741,18 +760,23 @@ pub(super) fn encode_pending_admission_legacy_v1_fixture(
 pub fn decode_pending_admission_v1(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<StoredPendingAdmissionV1>, DurableCodecError> {
-    match decode_record_variant_chain(encoded, &[PENDING_V3, PENDING_V2, PENDING])? {
-        0 => decode_message::<wire::StoredPendingAdmissionV3, _, _>(
+    match decode_record_variant_chain(encoded, &[PENDING_V4, PENDING_V3, PENDING_V2, PENDING])? {
+        0 => decode_message::<wire::StoredPendingAdmissionV4, _, _>(
+            PENDING_V4,
+            encoded,
+            pending_v4_from_proto,
+        ),
+        1 => decode_message::<wire::StoredPendingAdmissionV3, _, _>(
             PENDING_V3,
             encoded,
             pending_v3_from_proto,
         ),
-        1 => decode_message::<wire::StoredPendingAdmissionV2, _, _>(
+        2 => decode_message::<wire::StoredPendingAdmissionV2, _, _>(
             PENDING_V2,
             encoded,
             pending_v2_from_proto,
         ),
-        2 => decode_message::<wire::StoredPendingAdmissionV1, _, _>(
+        3 => decode_message::<wire::StoredPendingAdmissionV1, _, _>(
             PENDING,
             encoded,
             pending_from_proto,
@@ -766,9 +790,9 @@ pub fn encode_execution_failed_v1(
     value: &StoredExecutionFailedV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
     encode_message(
-        EXECUTION_FAILED_V3,
-        &wire::StoredExecutionFailedV3 {
-            pending: Some(pending_v3_to_proto(value.pending())),
+        EXECUTION_FAILED_V4,
+        &wire::StoredExecutionFailedV4 {
+            pending: Some(pending_v4_to_proto(value.pending())),
             code: execution_code_to_proto(value.code()),
         },
     )
@@ -793,9 +817,24 @@ pub fn decode_execution_failed_v1(
 ) -> Result<EncodedPageItem<StoredExecutionFailedV1>, DurableCodecError> {
     match decode_record_variant_chain(
         encoded,
-        &[EXECUTION_FAILED_V3, EXECUTION_FAILED_V2, EXECUTION_FAILED],
+        &[
+            EXECUTION_FAILED_V4,
+            EXECUTION_FAILED_V3,
+            EXECUTION_FAILED_V2,
+            EXECUTION_FAILED,
+        ],
     )? {
-        0 => decode_message::<wire::StoredExecutionFailedV3, _, _>(
+        0 => decode_message::<wire::StoredExecutionFailedV4, _, _>(
+            EXECUTION_FAILED_V4,
+            encoded,
+            |value| {
+                Ok(StoredExecutionFailedV1::new(
+                    pending_v4_from_proto(require(value.pending)?)?,
+                    execution_code_from_proto(value.code)?,
+                ))
+            },
+        ),
+        1 => decode_message::<wire::StoredExecutionFailedV3, _, _>(
             EXECUTION_FAILED_V3,
             encoded,
             |value| {
@@ -805,7 +844,7 @@ pub fn decode_execution_failed_v1(
                 ))
             },
         ),
-        1 => decode_message::<wire::StoredExecutionFailedV2, _, _>(
+        2 => decode_message::<wire::StoredExecutionFailedV2, _, _>(
             EXECUTION_FAILED_V2,
             encoded,
             |value| {
@@ -815,7 +854,7 @@ pub fn decode_execution_failed_v1(
                 ))
             },
         ),
-        2 => decode_message::<wire::StoredExecutionFailedV1, _, _>(
+        3 => decode_message::<wire::StoredExecutionFailedV1, _, _>(
             EXECUTION_FAILED,
             encoded,
             |value| {
@@ -834,14 +873,17 @@ pub fn encode_stored_outcome_v1(
     value: &StoredOutcomeV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
     encode_message(
-        OUTCOME_V3,
-        &wire::StoredOutcomeV3 {
-            base: Some(wire::StoredOutcomeV2 {
-                base: Some(outcome_to_proto(value)),
-                causation: value.causation().map(causation_to_proto),
+        OUTCOME_V4,
+        &wire::StoredOutcomeV4 {
+            base: Some(wire::StoredOutcomeV3 {
+                base: Some(wire::StoredOutcomeV2 {
+                    base: Some(outcome_to_proto(value)),
+                    causation: value.causation().map(causation_to_proto),
+                }),
+                canonical_service_values: encode_canonical_record(value.service_values())
+                    .expect("checked canonical service values must encode"),
             }),
-            canonical_service_values: encode_canonical_record(value.service_values())
-                .expect("checked canonical service values must encode"),
+            lineage_id: value.lineage_id().as_bytes().to_vec(),
         },
     )
 }
@@ -899,20 +941,26 @@ pub(super) fn outcome_from_proto(
 pub fn decode_stored_outcome_v1(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<StoredOutcomeV1>, DurableCodecError> {
-    match decode_record_variant_chain(encoded, &[OUTCOME_V3, OUTCOME_V2, OUTCOME])? {
-        0 => decode_message::<wire::StoredOutcomeV3, _, _>(OUTCOME_V3, encoded, |value| {
-            let service_values = canonical_record_from_bytes(&value.canonical_service_values)?;
-            let contextual = require(value.base)?;
-            let base = outcome_from_proto(require(contextual.base)?)?;
-            let base = match contextual.causation {
-                Some(causation) => {
-                    storage_result(base.with_causation(causation_from_proto(causation)?))?
-                }
-                None => base,
-            };
-            storage_result(base.with_service_values(service_values))
+    let outcome_v3 = |value: wire::StoredOutcomeV3| -> Result<StoredOutcomeV1, DurableCodecError> {
+        let service_values = canonical_record_from_bytes(&value.canonical_service_values)?;
+        let contextual = require(value.base)?;
+        let base = outcome_from_proto(require(contextual.base)?)?;
+        let base = match contextual.causation {
+            Some(causation) => {
+                storage_result(base.with_causation(causation_from_proto(causation)?))?
+            }
+            None => base,
+        };
+        storage_result(base.with_service_values(service_values))
+    };
+    match decode_record_variant_chain(encoded, &[OUTCOME_V4, OUTCOME_V3, OUTCOME_V2, OUTCOME])? {
+        0 => decode_message::<wire::StoredOutcomeV4, _, _>(OUTCOME_V4, encoded, |value| {
+            let lineage_id = riffdb_types::CapabilityId::from_bytes(fixed(value.lineage_id)?)
+                .map_err(|_| DurableCodecError::corrupt())?;
+            Ok(outcome_v3(require(value.base)?)?.with_lineage_id(lineage_id))
         }),
-        1 => decode_message::<wire::StoredOutcomeV2, _, _>(OUTCOME_V2, encoded, |value| {
+        1 => decode_message::<wire::StoredOutcomeV3, _, _>(OUTCOME_V3, encoded, outcome_v3),
+        2 => decode_message::<wire::StoredOutcomeV2, _, _>(OUTCOME_V2, encoded, |value| {
             let base = outcome_from_proto(require(value.base)?)?;
             match value.causation {
                 Some(causation) => {
@@ -921,7 +969,7 @@ pub fn decode_stored_outcome_v1(
                 None => Ok(base),
             }
         }),
-        2 => decode_message::<wire::StoredOutcomeV1, _, _>(OUTCOME, encoded, outcome_from_proto),
+        3 => decode_message::<wire::StoredOutcomeV1, _, _>(OUTCOME, encoded, outcome_from_proto),
         _ => unreachable!("closed durable record variant index"),
     }
 }

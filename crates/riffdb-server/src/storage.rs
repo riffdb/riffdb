@@ -905,7 +905,15 @@ impl CurrentCapabilityViewState {
                 .checked_add(1)
                 .and_then(std::num::NonZeroU64::new)
                 .ok_or_else(poisoned_storage_bridge)?;
-            if record.revision() != expected_revision || existing.token_digest() != digest {
+            // Recording a successor leaves the predecessor's authorization
+            // facts and lifecycle revision intact.
+            let recorded_successor = record.revision() == existing.revision()
+                && record.successor_capability_id().is_some_and(|successor| {
+                    existing.with_successor(successor).as_ref() == Ok(&record)
+                });
+            if !recorded_successor
+                && (record.revision() != expected_revision || existing.token_digest() != digest)
+            {
                 return Err(poisoned_storage_bridge());
             }
         } else if self.records.len() >= MAX_CURRENT_CAPABILITY_VIEW_RECORDS {
@@ -2129,15 +2137,27 @@ impl CapabilityCreateAwaitingDecision for SharedCapabilityCreateAwaiting {
         intent: CapabilityCreateIntentV1,
     ) -> Result<CapabilityCreateResult, StorageError> {
         let Self { inner, storage } = self;
+        let rotated_predecessor = intent.rotates_capability_id();
         let mut view = storage.capabilities.write()?;
         let result = inner.commit_create(intent)?;
         let capability_id = match result {
             CapabilityCreateResult::Created { capability_id, .. }
             | CapabilityCreateResult::AlreadyCreated { capability_id, .. } => Some(capability_id),
             CapabilityCreateResult::CapabilityIdConflict
-            | CapabilityCreateResult::TokenDigestCollision => None,
+            | CapabilityCreateResult::TokenDigestCollision
+            | CapabilityCreateResult::InvalidPredecessor => None,
         };
         if let Some(capability_id) = capability_id {
+            if let Some(predecessor_id) = rotated_predecessor {
+                let predecessor =
+                    CapabilityReader::read_capability(&storage.shared, predecessor_id)
+                        .map_err(|error| storage.current_view_failure(error))?
+                        .ok_or_else(poisoned_storage_bridge)
+                        .map_err(|error| storage.current_view_failure(error))?;
+                if let Err(error) = view.publish(predecessor) {
+                    return Err(storage.current_view_failure(error));
+                }
+            }
             let record = CapabilityReader::read_capability(&storage.shared, capability_id)
                 .map_err(|error| storage.current_view_failure(error))?
                 .ok_or_else(poisoned_storage_bridge)

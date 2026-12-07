@@ -60,6 +60,7 @@ export type ApplicationErrorCategory = typeof APPLICATION_ERROR_REGISTRY[Applica
 export type ApplicationRecoveryAction = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][2];
 export type ApplicationFixCode = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][3][number];
 export type AuthorizationDiagnosticCode = "missing_permission" | "scan_budget_exceeded" | "tenant_scope_mismatch" | "partition_scope_mismatch" | "field_visibility_denied" | "row_policy_denied" | "approval_required" | "delegation_exceeds_authority" | "inactive_or_stale_capability";
+export type IdempotencyDiagnosticCode = "key_held_by_another_capability";
 
 export interface ApplicationErrorDetails {
   readonly type: "application";
@@ -73,6 +74,7 @@ export interface ApplicationErrorDetails {
   readonly operationSymbol?: string;
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: AuthorizationDiagnosticCode;
+  readonly idempotencyDiagnostic?: IdempotencyDiagnosticCode;
   readonly sourceSpan?: { readonly start: number; readonly end: number };
   readonly fixes: ReadonlyArray<ApplicationFixCode>;
   readonly traceId?: string;
@@ -82,7 +84,8 @@ export interface ApplicationErrorDetails {
 export class RiffDbApplicationError extends Error {
   public override readonly name = "RiffDbApplicationError";
   public constructor(public readonly details: ApplicationErrorDetails) {
-    super(`${details.code}: ${details.message}${details.authorizationDiagnostic === undefined ? "" : ` [diagnostic: ${details.authorizationDiagnostic}]`} [${details.operation}]`);
+    const diagnostic = details.authorizationDiagnostic ?? details.idempotencyDiagnostic;
+    super(`${details.code}: ${details.message}${diagnostic === undefined ? "" : ` [diagnostic: ${diagnostic}]`} [${details.operation}]`);
   }
 }
 
@@ -95,6 +98,9 @@ const AUTHORIZATION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "missing_permission", "scan_budget_exceeded", "tenant_scope_mismatch",
   "partition_scope_mismatch", "field_visibility_denied", "row_policy_denied",
   "approval_required", "delegation_exceeds_authority", "inactive_or_stale_capability",
+]);
+const IDEMPOTENCY_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
+  "key_held_by_another_capability",
 ]);
 const SAFE_SYMBOL = /^[A-Za-z0-9_.-]{1,256}$/;
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -116,6 +122,9 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
   if (input.authorizationDiagnostic !== undefined
       && (code !== "RDB-AUTH-0214" || typeof input.authorizationDiagnostic !== "string"
           || !AUTHORIZATION_DIAGNOSTIC_CODES.has(input.authorizationDiagnostic))) throw new Error("invalid RiffDB application error");
+  if (input.idempotencyDiagnostic !== undefined
+      && (code !== "RDB-COMMAND-0101" || typeof input.idempotencyDiagnostic !== "string"
+          || !IDEMPOTENCY_DIAGNOSTIC_CODES.has(input.idempotencyDiagnostic))) throw new Error("invalid RiffDB application error");
   for (const key of ["contractLineage", "operationSymbol"] as const) {
     if (input[key] !== undefined && (typeof input[key] !== "string" || !SAFE_SYMBOL.test(input[key]))) throw new Error("invalid RiffDB application error");
   }
@@ -136,6 +145,7 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
     symbolPath: symbolPath as ReadonlyArray<string>,
     fixes: rule[3],
     ...(input.authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic: input.authorizationDiagnostic as AuthorizationDiagnosticCode }),
+    ...(input.idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic: input.idempotencyDiagnostic as IdempotencyDiagnosticCode }),
     ...(input.contractLineage === undefined ? {} : { contractLineage: input.contractLineage as string }),
     ...(input.contractVersion === undefined ? {} : { contractVersion: input.contractVersion as number }),
     ...(input.operationSymbol === undefined ? {} : { operationSymbol: input.operationSymbol as string }),
@@ -1820,7 +1830,7 @@ export class TicketDeskReactiveClient {
   public ackTriageTicket(parameters: TriageTicketParams, consumerName: string, item: TriageTicketItem): Promise<ReactiveEventMutationResult> { return this.transport.acknowledgeContextualItem({ driverOperations: { "ack": { name: "ticket_activity_triage_ticket_ack", inputSchemaHash: "513716610860fe235637ff75bddce98004b04ea0819cb8a5eca0fac3228f605f" }, "nack": { name: "ticket_activity_triage_ticket_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "ticket_activity_triage_ticket_next", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" }, "react_comment": { name: "ticket_activity_triage_ticket_react_comment", inputSchemaHash: "6c7181a906d560ae97c2351508a3eca67d8df858e747c8faa34e964896125f18" }, "status": { name: "ticket_activity_triage_ticket_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "TriageTicket", parameters, parameterSchema: TriageTicketParameterSchema, consumerName }, item); }
   public nackTriageTicket(parameters: TriageTicketParams, consumerName: string, item: TriageTicketItem, retryDelayMs = 0): Promise<ReactiveEventMutationResult> { return this.transport.negativeAcknowledgeContextualItem({ driverOperations: { "ack": { name: "ticket_activity_triage_ticket_ack", inputSchemaHash: "513716610860fe235637ff75bddce98004b04ea0819cb8a5eca0fac3228f605f" }, "nack": { name: "ticket_activity_triage_ticket_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "ticket_activity_triage_ticket_next", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" }, "react_comment": { name: "ticket_activity_triage_ticket_react_comment", inputSchemaHash: "6c7181a906d560ae97c2351508a3eca67d8df858e747c8faa34e964896125f18" }, "status": { name: "ticket_activity_triage_ticket_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "TriageTicket", parameters, parameterSchema: TriageTicketParameterSchema, consumerName }, item, retryDelayMs); }
   public triageTicketStatus(parameters: TriageTicketParams, consumerName: string): Promise<ReactiveConsumerStatus | undefined> { return this.transport.contextualSubscriptionStatus({ driverOperations: { "ack": { name: "ticket_activity_triage_ticket_ack", inputSchemaHash: "513716610860fe235637ff75bddce98004b04ea0819cb8a5eca0fac3228f605f" }, "nack": { name: "ticket_activity_triage_ticket_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "ticket_activity_triage_ticket_next", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" }, "react_comment": { name: "ticket_activity_triage_ticket_react_comment", inputSchemaHash: "6c7181a906d560ae97c2351508a3eca67d8df858e747c8faa34e964896125f18" }, "status": { name: "ticket_activity_triage_ticket_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "TriageTicket", parameters, parameterSchema: TriageTicketParameterSchema, consumerName }); }
-  public async reactComment(parameters: TriageTicketParams, consumerName: string, item: TriageTicketItem, input: CreateCommentInput): Promise<TypedCommandResult<CreateCommentOutcome>> { const reaction = item.availableReactions.find((value) => value.name === "comment" && value.commandName === "CreateComment"); if (reaction === undefined) throw new Error("contextual reaction is unavailable"); const result = await this.transport.executeContextualReaction({ driverOperations: { "ack": { name: "ticket_activity_triage_ticket_ack", inputSchemaHash: "513716610860fe235637ff75bddce98004b04ea0819cb8a5eca0fac3228f605f" }, "nack": { name: "ticket_activity_triage_ticket_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "ticket_activity_triage_ticket_next", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" }, "react_comment": { name: "ticket_activity_triage_ticket_react_comment", inputSchemaHash: "6c7181a906d560ae97c2351508a3eca67d8df858e747c8faa34e964896125f18" }, "status": { name: "ticket_activity_triage_ticket_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "TriageTicket", parameters, parameterSchema: TriageTicketParameterSchema, consumerName }, reaction, createComment(input));
+  public async reactComment(parameters: TriageTicketParams, consumerName: string, item: TriageTicketItem, input: CreateCommentInput): Promise<TypedCommandResult<CreateCommentOutcome>> { const reaction = item.availableReactions.find((value) => value.name === "comment" && value.commandName === "CreateComment"); if (reaction === undefined) throw new Error("contextual reaction is unavailable"); const request = { driverOperations: { "ack": { name: "ticket_activity_triage_ticket_ack", inputSchemaHash: "513716610860fe235637ff75bddce98004b04ea0819cb8a5eca0fac3228f605f" }, "nack": { name: "ticket_activity_triage_ticket_nack", inputSchemaHash: "c7d8c0340efee49d6b56fef61efdeced9bfb4c6fd694d3a1b44ba3fee3896bba" }, "next": { name: "ticket_activity_triage_ticket_next", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" }, "react_comment": { name: "ticket_activity_triage_ticket_react_comment", inputSchemaHash: "6c7181a906d560ae97c2351508a3eca67d8df858e747c8faa34e964896125f18" }, "status": { name: "ticket_activity_triage_ticket_status", inputSchemaHash: "094a2115ed7b7fd25a26cb0fd2093a109f58382eaa74b225f061281b17e326bf" } }, reactiveModuleHash: TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operationName: "TriageTicket", parameters, parameterSchema: TriageTicketParameterSchema, consumerName }; let result: TypedCommandResult<CreateCommentOutcome>; try { result = await this.transport.executeContextualReaction(request, reaction, createComment(input)); } catch (error) { const details = (error as { readonly details?: { readonly code?: unknown; readonly idempotencyDiagnostic?: unknown } } | null | undefined)?.details; if (details?.code === "RDB-COMMAND-0101" && details?.idempotencyDiagnostic === "key_held_by_another_capability") { await this.transport.acknowledgeContextualItem(request, item); } throw error; }
     return result; }
 }
 

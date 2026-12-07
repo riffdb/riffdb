@@ -24,3 +24,5 @@ main-writer-4 .riffdb-format-v2 524442464d54303200020000000200010000000400000004
 main-writer-5 .riffdb-format-v2 524442464d54303200020000000200010000000500000005e0360ccc99df97176b0d45b585774685dffb2c2c953ac2a9e3c9744e743a0218
 # Appended by ADR-0039 Amendment 2 decision 7: main-writer-6 .riffdb-format-v2, epoch 2, layout 1, min reader 6, writer 6 (the identity before per-command 4 MiB write-set and frame admission).
 main-writer-6 .riffdb-format-v2 524442464d54303200020000000200010000000600000006d02e39c38d95d75d189fc46bd3c5b8cd8941a86a0ce080570714a1a719b5f4ba
+# Appended by ADR-0429 decision 5: main-writer-7 .riffdb-format-v2, epoch 2, layout 1, min reader 7, writer 7 (the identity before capability-lineage outcomes and reservations).
+main-writer-7 .riffdb-format-v2 524442464d54303200020000000200010000000700000007275587b808e09aef0058d4f4f531d795f8d844ba6c57b190dded4b8a6a736b19

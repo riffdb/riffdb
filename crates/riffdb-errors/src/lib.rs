@@ -557,6 +557,7 @@ pub struct ApplicationErrorContext {
     operation_symbol: Option<String>,
     symbol_path: Vec<String>,
     authorization_diagnostic: Option<AuthorizationDiagnosticCode>,
+    idempotency_diagnostic: Option<IdempotencyDiagnosticCode>,
     source_span: Option<ApplicationSourceSpan>,
     trace_id: Option<RequestId>,
 }
@@ -570,6 +571,7 @@ impl ApplicationErrorContext {
             operation_symbol: None,
             symbol_path: Vec::new(),
             authorization_diagnostic: None,
+            idempotency_diagnostic: None,
             source_span: None,
             trace_id: None,
         }
@@ -617,6 +619,16 @@ impl ApplicationErrorContext {
         self
     }
 
+    /// Adds a closed idempotency conflict diagnostic classification.
+    #[must_use]
+    pub const fn with_idempotency_diagnostic(
+        mut self,
+        diagnostic: IdempotencyDiagnosticCode,
+    ) -> Self {
+        self.idempotency_diagnostic = Some(diagnostic);
+        self
+    }
+
     /// Adds a checked source span.
     #[must_use]
     pub const fn with_source_span(mut self, source_span: ApplicationSourceSpan) -> Self {
@@ -653,6 +665,12 @@ impl ApplicationErrorContext {
     #[must_use]
     pub const fn authorization_diagnostic(&self) -> Option<AuthorizationDiagnosticCode> {
         self.authorization_diagnostic
+    }
+
+    /// Closed idempotency conflict diagnostic, when applicable.
+    #[must_use]
+    pub const fn idempotency_diagnostic(&self) -> Option<IdempotencyDiagnosticCode> {
+        self.idempotency_diagnostic
     }
 
     /// Source span, when safely known.
@@ -736,6 +754,11 @@ impl ApplicationError {
         {
             context = context.with_authorization_diagnostic(diagnostic);
         }
+        if code == ApplicationErrorCode::IdempotencyKeyReuse
+            && let Some(diagnostic) = error.idempotency_diagnostic()
+        {
+            context = context.with_idempotency_diagnostic(diagnostic);
+        }
         Self::new(code, operation, context, error.incident_id().copied())
     }
 
@@ -804,6 +827,9 @@ impl fmt::Display for ApplicationError {
             write!(formatter, " ({})", self.context.symbol_path().join("."))?;
         }
         if let Some(diagnostic) = self.context.authorization_diagnostic() {
+            write!(formatter, " [diagnostic: {}]", diagnostic.as_str())?;
+        }
+        if let Some(diagnostic) = self.context.idempotency_diagnostic() {
             write!(formatter, " [diagnostic: {}]", diagnostic.as_str())?;
         }
         if let Some(incident_id) = &self.incident_id {
@@ -1455,6 +1481,36 @@ impl OperatorRemedyCode {
     }
 }
 
+/// Closed, value-free idempotency conflict classification (`ADR-0429`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum IdempotencyDiagnosticCode {
+    /// Another capability of the same principal outside the caller's rotation
+    /// lineage holds the idempotency key (`ADR-0429` decision 3).
+    KeyHeldByAnotherCapability,
+}
+
+impl IdempotencyDiagnosticCode {
+    /// Complete closed inventory of idempotency diagnostic codes.
+    pub const ALL: [Self; 1] = [Self::KeyHeldByAnotherCapability];
+
+    /// Returns the closed machine-safe diagnostic symbol.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeyHeldByAnotherCapability => "key_held_by_another_capability",
+        }
+    }
+
+    /// Parses one closed machine-safe diagnostic symbol.
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "key_held_by_another_capability" => Some(Self::KeyHeldByAnotherCapability),
+            _ => None,
+        }
+    }
+}
+
 /// A failure safe to display, serialize, or map at a public transport boundary.
 ///
 /// This type cannot carry arbitrary messages or an error source. Construction
@@ -1469,6 +1525,7 @@ pub struct PublicError {
     application_code_hint: Option<ApplicationErrorCode>,
     authorization_diagnostic: Option<AuthorizationDiagnosticCode>,
     operator_remedy: Option<OperatorRemedyCode>,
+    idempotency_diagnostic: Option<IdempotencyDiagnosticCode>,
 }
 
 impl PartialEq for PublicError {
@@ -1478,6 +1535,7 @@ impl PartialEq for PublicError {
             && self.incident_id == other.incident_id
             && self.application_code_hint == other.application_code_hint
             && self.operator_remedy == other.operator_remedy
+            && self.idempotency_diagnostic == other.idempotency_diagnostic
     }
 }
 
@@ -1494,6 +1552,7 @@ impl PublicError {
             application_code_hint: None,
             authorization_diagnostic: None,
             operator_remedy: None,
+            idempotency_diagnostic: None,
         }
     }
 
@@ -1507,6 +1566,7 @@ impl PublicError {
             application_code_hint: None,
             authorization_diagnostic: None,
             operator_remedy: None,
+            idempotency_diagnostic: None,
         }
     }
 
@@ -1514,6 +1574,36 @@ impl PublicError {
     #[must_use]
     pub const fn idempotency_key_reuse() -> Self {
         Self::contextless(PublicErrorKind::IdempotencyKeyReuse)
+    }
+
+    /// Creates an idempotency-key-reuse failure naming a closed diagnostic
+    /// (`ADR-0429` decision 3).
+    #[must_use]
+    pub const fn idempotency_key_reuse_with_diagnostic(
+        diagnostic: IdempotencyDiagnosticCode,
+    ) -> Self {
+        let mut error = Self::contextless(PublicErrorKind::IdempotencyKeyReuse);
+        error.idempotency_diagnostic = Some(diagnostic);
+        error
+    }
+
+    /// Returns the closed idempotency diagnostic named by this failure, if any.
+    #[must_use]
+    pub const fn idempotency_diagnostic(&self) -> Option<IdempotencyDiagnosticCode> {
+        self.idempotency_diagnostic
+    }
+
+    /// Attaches a closed idempotency diagnostic to an idempotency-key-reuse
+    /// failure; any other kind is returned unchanged.
+    #[must_use]
+    pub const fn with_idempotency_diagnostic(
+        mut self,
+        diagnostic: IdempotencyDiagnosticCode,
+    ) -> Self {
+        if matches!(self.kind, PublicErrorKind::IdempotencyKeyReuse) {
+            self.idempotency_diagnostic = Some(diagnostic);
+        }
+        self
     }
 
     /// Creates an authorization-denied failure.
@@ -1596,6 +1686,7 @@ impl PublicError {
             application_code_hint: None,
             authorization_diagnostic: None,
             operator_remedy: None,
+            idempotency_diagnostic: None,
         }
     }
 
@@ -1621,6 +1712,7 @@ impl PublicError {
             application_code_hint: None,
             authorization_diagnostic: None,
             operator_remedy: None,
+            idempotency_diagnostic: None,
         }
     }
 
@@ -1634,6 +1726,7 @@ impl PublicError {
             application_code_hint: None,
             authorization_diagnostic: None,
             operator_remedy: None,
+            idempotency_diagnostic: None,
         }
     }
 

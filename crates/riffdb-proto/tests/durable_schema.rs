@@ -674,6 +674,26 @@ fn storage_source_import_and_type_inventory_is_exact() {
                     "riffdb/storage/v1/contextual_causation_v2.proto",
                 ],
             ),
+            (
+                "riffdb/storage/v1/capability_lineage_v9.proto".to_owned(),
+                vec![
+                    "riffdb/storage/v1/application.proto",
+                    "riffdb/storage/v1/capability.proto",
+                    "riffdb/storage/v1/capability_export.proto",
+                    "riffdb/storage/v1/capability_installation.proto",
+                    "riffdb/storage/v1/capability_migration.proto",
+                    "riffdb/storage/v1/capability_reimport.proto",
+                    "riffdb/storage/v1/capability_row_policy.proto",
+                    "riffdb/storage/v1/capability_secret.proto",
+                    "riffdb/storage/v1/capability_vector_inspection.proto",
+                    "riffdb/storage/v1/command_capsule_v1.proto",
+                    "riffdb/storage/v1/command_segment_v1.proto",
+                    "riffdb/storage/v1/entity_transitions_v4.proto",
+                    "riffdb/storage/v1/event_policy_command_authority_v5.proto",
+                    "riffdb/storage/v1/service_audit_v5.proto",
+                    "riffdb/storage/v1/workflow_service_values_v3.proto",
+                ],
+            ),
         ])
     );
     assert!(descriptors.file.iter().all(|file| {
@@ -689,7 +709,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.message_type.len())
             .sum::<usize>(),
-        246,
+        253,
         "exact top-level semantic messages, StoredEnvelope and registry support"
     );
     assert_eq!(
@@ -718,9 +738,9 @@ fn storage_source_import_and_type_inventory_is_exact() {
 
 #[test]
 fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
-    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 113);
-    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 136);
-    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 113);
+    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 119);
+    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 142);
+    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 119);
     assert_eq!(
         CURRENT_RECORD_SCHEMAS
             .iter()
@@ -851,6 +871,12 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     readable_names.push("riffdb.storage.v1.StoredCommandSegmentV7".to_owned());
     readable_names.push("riffdb.storage.v1.StoredPromotionRetirementAdministrationV1".to_owned());
     readable_names.push("riffdb.storage.v1.StoredEpochStepAdministrationV1".to_owned());
+    readable_names.push("riffdb.storage.v1.CapabilityRecordV9".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredPendingAdmissionV4".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredExecutionFailedV4".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredOutcomeV4".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredCommandCapsuleV9".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredCommandSegmentV8".to_owned());
     let mut writable_names = legacy_names.clone();
     writable_names[8] = format!("riffdb.storage.v1.{}", INDEX_V2_RECORD.0);
     writable_names[9] = "riffdb.storage.v1.StoredIndexGenerationV2".to_owned();
@@ -952,6 +978,12 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     writable_names.push("riffdb.storage.v1.StoredCommandSegmentV7".to_owned());
     writable_names.push("riffdb.storage.v1.StoredPromotionRetirementAdministrationV1".to_owned());
     writable_names.push("riffdb.storage.v1.StoredEpochStepAdministrationV1".to_owned());
+    writable_names.push("riffdb.storage.v1.CapabilityRecordV9".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredPendingAdmissionV4".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredExecutionFailedV4".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredOutcomeV4".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredCommandCapsuleV9".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredCommandSegmentV8".to_owned());
 
     assert_eq!(
         READABLE_RECORD_SCHEMAS
@@ -1316,8 +1348,8 @@ fn columnar_control_v1_freezes_numeric_registry_and_bounds() {
 #[test]
 fn generated_registry_fixtures_freeze_exact_membership_and_hashes() {
     let legacy = registry_fixture_entries(LEGACY_REGISTRY_FIXTURE, 26);
-    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 136);
-    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 113);
+    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 142);
+    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 119);
 
     assert_eq!(legacy, readable[..legacy.len()]);
     assert_eq!(
@@ -1553,6 +1585,8 @@ fn tag_67_successor_registry_digest_is_frozen() {
                 && !(matches!(schema.compact_tag(), 54 | 55) && schema.schema_revision() >= 6)
                 && !(schema.compact_tag() == 60 && schema.schema_revision() >= 2)
                 && !(schema.compact_tag() == 30 && schema.schema_revision() >= 2)
+                && !(schema.compact_tag() == 18 && schema.schema_revision() >= 10)
+                && !(matches!(schema.compact_tag(), 11..=13) && schema.schema_revision() >= 4)
         })
         .collect::<Vec<_>>();
     schemas.sort_by_key(|schema| (schema.compact_tag(), schema.schema_revision()));
@@ -1657,6 +1691,8 @@ fn semantic_optional_wire_presence_is_exact() {
         "AdmittedActorContextV1.agent_session_id",
         "CapabilityAdministrationAuditV1.approval_id",
         "CapabilityAdministrationAuditV1.revocation_reason",
+        "CapabilityRecordV9.predecessor_capability_id",
+        "CapabilityRecordV9.successor_capability_id",
         "CapabilityPermissionV1.contract_lineage",
         "CapabilityPermissionV1.query_module_hash",
         "CapabilityPermissionV1.query_name",

@@ -8,8 +8,8 @@ use riffdb_storage_api::{
     StoredPendingAdmissionV1,
 };
 use riffdb_types::{
-    ActorId, CanonicalInputHash, CanonicalRecord, CommandId, ContractLineage, DatabaseId,
-    Environment, FieldId, TenantScope,
+    ActorId, CanonicalInputHash, CanonicalRecord, CapabilityId, CommandId, ContractLineage,
+    DatabaseId, Environment, FieldId, TenantScope,
 };
 
 use crate::PreparedCommandIdempotencyV1;
@@ -208,6 +208,12 @@ impl VacantIdempotencyAdmissionV1 {
         self.prepared_command.lookup_candidates()
     }
 
+    /// Returns the authenticated capability rotation lineage (`ADR-0429`).
+    #[must_use]
+    pub const fn caller_lineage_id(&self) -> CapabilityId {
+        self.prepared_command.caller_lineage_id()
+    }
+
     /// Consumes the one-use authority into its exact non-durable components.
     #[must_use]
     pub fn into_parts(
@@ -289,6 +295,9 @@ pub enum IdempotencyRecheckResultV1 {
     PreparationChanged,
     /// The same exact plan was admitted with different canonical input.
     InputMismatch,
+    /// Another capability lineage of the same principal holds this key
+    /// (`ADR-0429` decision 3).
+    KeyHeldByAnotherCapability,
 }
 
 impl fmt::Debug for IdempotencyRecheckResultV1 {
@@ -300,6 +309,7 @@ impl fmt::Debug for IdempotencyRecheckResultV1 {
             Self::ExecutionFailed(_) => "ExecutionFailed([REDACTED])",
             Self::PreparationChanged => "PreparationChanged",
             Self::InputMismatch => "InputMismatch",
+            Self::KeyHeldByAnotherCapability => "KeyHeldByAnotherCapability",
         })
     }
 }
@@ -449,6 +459,18 @@ impl<'repository> IdempotencyRecheckExecutor<'repository> {
             ));
         }
 
+        if let Some(original) = original_state
+            && !is_valid_transition(original, &current)
+        {
+            return Err(integrity(
+                IdempotencyRecheckIntegrityV1::ImpossibleTransition,
+            ));
+        }
+
+        if state_lineage_id(&current) != prepared_command.caller_lineage_id() {
+            return Ok(IdempotencyRecheckResultV1::KeyHeldByAnotherCapability);
+        }
+
         if state_plan(&current) != &selected_plan {
             return if original_state.is_none() {
                 Ok(IdempotencyRecheckResultV1::PreparationChanged)
@@ -457,14 +479,6 @@ impl<'repository> IdempotencyRecheckExecutor<'repository> {
                     IdempotencyRecheckIntegrityV1::ImpossibleTransition,
                 ))
             };
-        }
-
-        if let Some(original) = original_state
-            && !is_valid_transition(original, &current)
-        {
-            return Err(integrity(
-                IdempotencyRecheckIntegrityV1::ImpossibleTransition,
-            ));
         }
 
         if state_input_hash(&current) != prepared_command.canonical_input_hash() {
@@ -516,6 +530,14 @@ fn state_input_hash(state: &StoredAdmissionStateV1) -> CanonicalInputHash {
     }
 }
 
+fn state_lineage_id(state: &StoredAdmissionStateV1) -> CapabilityId {
+    match state {
+        StoredAdmissionStateV1::Pending(pending) => pending.lineage_id(),
+        StoredAdmissionStateV1::StoredOutcome(outcome) => outcome.lineage_id(),
+        StoredAdmissionStateV1::ExecutionFailed(failure) => failure.pending().lineage_id(),
+    }
+}
+
 fn is_valid_transition(
     original: &StoredAdmissionStateV1,
     current: &StoredAdmissionStateV1,
@@ -556,4 +578,5 @@ fn outcome_preserves_pending(
         && outcome.actor() == pending.actor()
         && outcome.partition_key() == pending.partition_key()
         && outcome.admitted_claims() == pending.provenance_claims()
+        && outcome.lineage_id() == pending.lineage_id()
 }

@@ -286,6 +286,9 @@ pub fn decode_projection_source_command_admitted_v1(
         "riffdb.storage.v1.StoredCommandCapsuleV8" => {
             capsule!(wire::StoredCommandCapsuleV8, capsule_v8_from_proto)
         }
+        "riffdb.storage.v1.StoredCommandCapsuleV9" => {
+            capsule!(wire::StoredCommandCapsuleV9, capsule_v9_from_proto)
+        }
         "riffdb.storage.v1.StoredCommandSegmentV1" => {
             complete = Some(Complete::Segment(
                 command_segment::segment_v1_from_canonical_proto(read::<
@@ -318,6 +321,9 @@ pub fn decode_projection_source_command_admitted_v1(
         }
         "riffdb.storage.v1.StoredCommandSegmentV7" => {
             segment!(wire::StoredCommandSegmentV7, segment_from_body_v7)
+        }
+        "riffdb.storage.v1.StoredCommandSegmentV8" => {
+            segment!(wire::StoredCommandSegmentV8, segment_from_body_v8)
         }
         "riffdb.storage.v1.StoredCommitRecordV1" => {
             let value =

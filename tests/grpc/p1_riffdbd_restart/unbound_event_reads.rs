@@ -271,6 +271,7 @@ async fn issue_capability(
                 requested_lifetime_seconds: 3600,
                 audiences: vec![AUDIENCE.to_owned()],
                 grant: Some(grant),
+                rotates_capability_id: None,
             },
             admin,
         )
@@ -652,6 +653,7 @@ async fn health_reader(
         client
             .create_capability(
                 v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
                     request_id: fresh_request_id_bytes()?,
                     mode: v1::CapabilityCreateMode::Normal as i32,
                     capability_id: generate_capability_id()?.as_bytes().to_vec(),
@@ -2660,6 +2662,7 @@ async fn stats_reader(client: &mut RiffDbClient, admin: &CallMetadata) -> TestRe
         client
             .create_capability(
                 v1::CreateCapabilityRequest {
+                    rotates_capability_id: None,
                     request_id: fresh_request_id_bytes()?,
                     mode: v1::CapabilityCreateMode::Normal as i32,
                     capability_id: generate_capability_id()?.as_bytes().to_vec(),

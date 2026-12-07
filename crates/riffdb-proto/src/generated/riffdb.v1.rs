@@ -412,6 +412,8 @@ pub struct CreateCapabilityRequest {
     pub audiences: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "8")]
     pub grant: ::core::option::Option<CapabilityGrant>,
+    #[prost(bytes = "vec", optional, tag = "9")]
+    pub rotates_capability_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CapabilityIdentity {
@@ -5091,7 +5093,7 @@ pub struct PublicError {
     pub recovery_action: i32,
     #[prost(bytes = "vec", optional, tag = "7")]
     pub incident_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof = "public_error::Details", tags = "5, 6, 8, 9")]
+    #[prost(oneof = "public_error::Details", tags = "5, 6, 8, 9, 10")]
     pub details: ::core::option::Option<public_error::Details>,
 }
 /// Nested message and enum types in `PublicError`.
@@ -5106,7 +5108,14 @@ pub mod public_error {
         ExecutionFailure(super::CommandExecutionFailureDetails),
         #[prost(message, tag = "9")]
         OperatorRemedy(super::OperatorRemedyDetails),
+        #[prost(message, tag = "10")]
+        IdempotencyKeyReuse(super::IdempotencyKeyReuseDetails),
     }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IdempotencyKeyReuseDetails {
+    #[prost(string, tag = "1")]
+    pub diagnostic: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OperatorRemedyDetails {

@@ -183,6 +183,7 @@ async fn migrator(client: &mut RiffDbClient, admin: &CallMetadata) -> CallMetada
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: generate_request_id()
                     .expect("request id")
                     .into_bytes()

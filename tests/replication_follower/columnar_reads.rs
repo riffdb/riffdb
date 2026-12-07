@@ -74,6 +74,7 @@ pub(super) async fn authority(
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: request_id(62),
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: capability_id(62).as_bytes().to_vec(),

@@ -558,17 +558,15 @@ class ApplicationErrorDetails:
     trace_id: UUID | None
     incident_id: UUID | None
     authorization_diagnostic: str | None = None
+    idempotency_diagnostic: str | None = None
 
 
 class RiffDbApplicationError(Exception):
     def __init__(self, details: ApplicationErrorDetails) -> None:
         self.details = details
         suffix = f" ({'.'.join(details.symbol_path)})" if details.symbol_path else ""
-        diag = (
-            f" [diagnostic: {details.authorization_diagnostic}]"
-            if details.authorization_diagnostic
-            else ""
-        )
+        diagnostic = details.authorization_diagnostic or details.idempotency_diagnostic
+        diag = f" [diagnostic: {diagnostic}]" if diagnostic else ""
         super().__init__(
             f"{details.code.value}: {details.message}{suffix}{diag} [{details.operation}]"
         )
@@ -822,6 +820,12 @@ _AUTHORIZATION_DIAGNOSTIC_CODES: frozenset[str] = frozenset(
     }
 )
 
+_IDEMPOTENCY_DIAGNOSTIC_CODES: frozenset[str] = frozenset(
+    {
+        "key_held_by_another_capability",
+    }
+)
+
 
 def _translate_native(error: BaseException, *, mutating: bool = False) -> Exception:
     error_type = type(error)
@@ -868,6 +872,13 @@ def _translate_native(error: BaseException, *, mutating: bool = False) -> Except
                 or auth_diag not in _AUTHORIZATION_DIAGNOSTIC_CODES
             ):
                 raise ValueError("invalid authorization_diagnostic")
+            idem_diag = value.get("idempotency_diagnostic")
+            if idem_diag is not None and (
+                value["code"] != "RDB-COMMAND-0101"
+                or not isinstance(idem_diag, str)
+                or idem_diag not in _IDEMPOTENCY_DIAGNOSTIC_CODES
+            ):
+                raise ValueError("invalid idempotency_diagnostic")
             details = ApplicationErrorDetails(
                 code=ApplicationErrorCode(value["code"]),
                 message=value["message"],
@@ -885,6 +896,7 @@ def _translate_native(error: BaseException, *, mutating: bool = False) -> Except
                     None if value.get("incident_id") is None else UUID(value["incident_id"])
                 ),
                 authorization_diagnostic=auth_diag,
+                idempotency_diagnostic=idem_diag,
             )
             return RiffDbApplicationError(details)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):

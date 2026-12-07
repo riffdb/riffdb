@@ -24,6 +24,8 @@ pub(super) enum ExecutionFailureTransitionStart<R> {
     OutcomeReplay(StoredOutcomeV1),
     /// The exact deterministic failure is already terminal.
     ExecutionFailureReplay(StoredExecutionFailedV1),
+    /// Another capability lineage of the same principal holds this key (`ADR-0429`).
+    KeyHeldByAnotherCapability,
     /// No terminal write was requested and storage could not open or recheck.
     StorageFailure(StorageError),
     /// The saga no longer carries the fence the failed step was submitted
@@ -82,6 +84,9 @@ where
         }
         ExecutionFailureAdmissionResult::SagaFenceSuperseded => {
             ExecutionFailureTransitionStart::SagaStepSuperseded
+        }
+        ExecutionFailureAdmissionResult::KeyHeldByAnotherCapability => {
+            ExecutionFailureTransitionStart::KeyHeldByAnotherCapability
         }
         ExecutionFailureAdmissionResult::Missing
         | ExecutionFailureAdmissionResult::PendingMismatch
@@ -368,6 +373,9 @@ impl<R> fmt::Debug for ExecutionFailureTransitionStart<R> {
                 "ExecutionFailureTransitionStart::StorageFailure([REDACTED])"
             }
             Self::SagaStepSuperseded => "ExecutionFailureTransitionStart::SagaStepSuperseded",
+            Self::KeyHeldByAnotherCapability => {
+                "ExecutionFailureTransitionStart::KeyHeldByAnotherCapability"
+            }
             Self::Integrity => "ExecutionFailureTransitionStart::Integrity",
         })
     }

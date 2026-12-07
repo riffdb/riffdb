@@ -1184,6 +1184,7 @@ pub(crate) fn bootstrap_request(
             reimport: None,
             vector_inspection: None,
         }),
+        rotates_capability_id: None,
     })
 }
 
@@ -2020,6 +2021,7 @@ async fn create_capability(
         "capability creation",
         client.create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: request_id()?,
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: request_id()?,

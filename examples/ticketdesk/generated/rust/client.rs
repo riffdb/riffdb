@@ -4825,6 +4825,15 @@ impl TicketDeskClient {
     pub async fn react_comment(&mut self, consumer: &TriageTicketConsumer, item: &TriageTicketItem, command: &CreateCommentInput) -> Result<TypedCommandResult<CreateCommentOutcome>, ApplicationClientError> {
         let identity = consumer.clone().event_consumer()?;
         let reaction = item.evidence().available_reactions.iter().find(|reaction| reaction.name == "comment" && reaction.command_name == "CreateComment").ok_or(ApplicationClientError::InvalidResponse)?;
-        self.client.execute_generated_contextual_reaction(&identity, reaction, command, &self.metadata).await.map_err(Into::into)
+        match self.client.execute_generated_contextual_reaction(&identity, reaction, command, &self.metadata).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                let app_error: ApplicationClientError = error.into();
+                if app_error.idempotency_diagnostic() == Some(riffdb_client_rust::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability) {
+                    self.client.acknowledge_contextual_item(&identity, item.evidence(), &self.metadata).await?;
+                }
+                Err(app_error)
+            }
+        }
     }
 }

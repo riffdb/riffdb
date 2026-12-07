@@ -217,6 +217,7 @@ async fn deploy(client: &mut RiffDbClient, admin: &CallMetadata) -> (Vec<u8>, Ca
                     reimport: None,
                     vector_inspection: None,
                 }),
+                rotates_capability_id: None,
             },
             admin,
         )

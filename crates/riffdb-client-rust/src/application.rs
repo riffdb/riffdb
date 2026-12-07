@@ -3550,6 +3550,23 @@ impl ApplicationClientError {
             Self::InvalidInput | Self::InvalidResponse | Self::IdentifierUnavailable => None,
         }
     }
+
+    /// Returns the closed idempotency key-reuse diagnostic when supplied by RiffDB.
+    #[must_use]
+    pub fn idempotency_diagnostic(&self) -> Option<riffdb_errors::IdempotencyDiagnosticCode> {
+        match self {
+            Self::Client(error) => {
+                if let Some(semantic) = error.application_error() {
+                    semantic.context().idempotency_diagnostic()
+                } else if let Some(public) = error.public_error() {
+                    public.idempotency_diagnostic()
+                } else {
+                    None
+                }
+            }
+            Self::InvalidInput | Self::InvalidResponse | Self::IdentifierUnavailable => None,
+        }
+    }
 }
 
 impl From<ClientError> for ApplicationClientError {

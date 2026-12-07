@@ -2438,7 +2438,8 @@ fn map_admission_state(
                 outcome.partition_key().clone(),
                 outcome_locator_digest(outcome.identity())?,
                 outcome.canonical_input_hash(),
-            );
+            )
+            .with_owner_lineage_id(outcome.lineage_id());
             let result = AuthoritativeJournaledOutcome::new(
                 outcome.commit_sequence(),
                 outcome.declared_outcome().outcome_id(),
@@ -2471,7 +2472,8 @@ fn outcome_facts(
         pending.partition_key().clone(),
         outcome_locator_digest(pending.identity())?,
         pending.canonical_input_hash(),
-    ))
+    )
+    .with_owner_lineage_id(pending.lineage_id()))
 }
 
 fn outcome_locator_digest(

@@ -761,3 +761,188 @@ class AsyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
             _translate_native(RuntimeError("unexpected"), mutating=True),
             OutcomeUnknown,
         )
+
+    # req: RAP-007, DRV-001, CTX-005
+    def test_a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged(self) -> None:
+        import asyncio
+        import importlib.util
+        import json
+        from pathlib import Path
+        from uuid import UUID
+
+        from riffdb_application import (
+            ApplicationErrorCode,
+            ApplicationErrorDetails,
+            ProtocolError,
+            RiffDbApplicationError,
+            TypedCommandResult,
+            _native,
+            _translate_native,
+        )
+
+        valid_payload = json.dumps(
+            {
+                "code": "RDB-COMMAND-0101",
+                "message": "idempotency key was reused with different command input",
+                "category": "idempotency",
+                "recovery_action": "correct_request",
+                "operation": "ExecuteCommand",
+                "symbol_path": [],
+                "fixes": ["correct_input"],
+                "idempotency_diagnostic": "key_held_by_another_capability",
+            }
+        )
+        translated = _translate_native(_native.NativeError("application", valid_payload))
+        self.assertIsInstance(translated, RiffDbApplicationError)
+        assert isinstance(translated, RiffDbApplicationError)
+        self.assertEqual(translated.details.code, ApplicationErrorCode.IDEMPOTENCY_KEY_REUSE)
+        self.assertEqual(
+            translated.details.idempotency_diagnostic,
+            "key_held_by_another_capability",
+        )
+        self.assertIn("[diagnostic: key_held_by_another_capability]", str(translated))
+
+        unknown_diag = json.dumps(
+            {
+                "code": "RDB-COMMAND-0101",
+                "message": "idempotency key was reused with different command input",
+                "category": "idempotency",
+                "recovery_action": "correct_request",
+                "operation": "ExecuteCommand",
+                "symbol_path": [],
+                "fixes": ["correct_input"],
+                "idempotency_diagnostic": "not_a_real_diagnostic",
+            }
+        )
+        self.assertIsInstance(
+            _translate_native(_native.NativeError("application", unknown_diag)),
+            ProtocolError,
+        )
+
+        wrong_code = json.dumps(
+            {
+                "code": "RDB-INPUT-0101",
+                "message": "application input is invalid",
+                "category": "input",
+                "recovery_action": "correct_request",
+                "operation": "ExecuteCommand",
+                "symbol_path": [],
+                "fixes": ["correct_input"],
+                "idempotency_diagnostic": "key_held_by_another_capability",
+            }
+        )
+        self.assertIsInstance(
+            _translate_native(_native.NativeError("application", wrong_code)),
+            ProtocolError,
+        )
+
+        repo_root = Path(__file__).resolve().parents[4]
+        client_path = repo_root / "examples/ticketdesk/generated/python/client.py"
+        spec = importlib.util.spec_from_file_location("ticketdesk_reactive_test", client_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        import sys
+        sys.modules[spec.name] = module
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(module)
+
+        comment_id = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c991")
+        org_id = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c998")
+        ticket_id = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c992")
+        author_id = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c993")
+
+        class FakeTransport:
+            def __init__(self) -> None:
+                self.mode = "sibling"
+                self.calls: list[str] = []
+
+            async def _execute_contextual_reaction(self, **_kwargs: object) -> object:
+                self.calls.append("react")
+                if self.mode == "sibling":
+                    raise RiffDbApplicationError(
+                        ApplicationErrorDetails(
+                            code=ApplicationErrorCode.IDEMPOTENCY_KEY_REUSE,
+                            message="idempotency key was reused with different command input",
+                            category="idempotency",
+                            recovery_action="correct_request",
+                            operation="ExecuteCommand",
+                            contract_lineage=None,
+                            contract_version=None,
+                            operation_symbol="CreateComment",
+                            symbol_path=(),
+                            source_span=None,
+                            fixes=("correct_input",),
+                            trace_id=None,
+                            incident_id=None,
+                            idempotency_diagnostic="key_held_by_another_capability",
+                        )
+                    )
+                return TypedCommandResult(
+                    {"outcome": "CommentExists", "comment_id": {"$riffdb": "uuid", "value": str(comment_id)}},
+                    9,
+                    module.CONTRACT_VERSION,
+                    module.CREATE_COMMENT_PLAN_HASH,
+                    True,
+                    "riffdb://outcomes/comment/9",
+                )
+
+            async def _acknowledge_contextual_item(self, **_kwargs: object) -> str:
+                self.calls.append("ack")
+                return "applied"
+
+        transport = FakeTransport()
+        client = module.AsyncTicketDeskReactiveClient(transport)
+        params = module.TriageTicketParams(organization_id=org_id)
+        event = module.TicketEventsTicketCreated(
+            assignee_id=author_id,
+            organization_id=org_id,
+            project_id=UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c994"),
+            ticket_id=ticket_id,
+            reporter_id=author_id,
+            status=module.TicketStatus.OPEN,
+            title="Ticket for contextual reaction",
+        )
+        item = module.TriageTicketItem(
+            event=event,
+            event_id="12:0",
+            attempt=2,
+            lease_token="bGVhc2U=",
+            expires_at={"seconds": 1700000060, "nanos": 0},
+            history_incarnation=1,
+            context_head=12,
+            hydrations=(),
+            available_reactions=(
+                module.TriageTicketReaction(
+                    name="comment",
+                    command_name="CreateComment",
+                    command_id=1,
+                    causation_token="dG9rZW4=",
+                ),
+            ),
+        )
+        cmd_input = module.CreateCommentInput(
+            idempotency_key="react-1",
+            organization_id=org_id,
+            comment_id=comment_id,
+            ticket_id=ticket_id,
+            author_id=author_id,
+            body="triage note",
+        )
+
+        async def exercise() -> None:
+            with self.assertRaises(RiffDbApplicationError) as ctx:
+                await client.react_comment(params, "triage-worker", item, cmd_input)
+            self.assertEqual(ctx.exception.details.code, ApplicationErrorCode.IDEMPOTENCY_KEY_REUSE)
+            self.assertEqual(
+                ctx.exception.details.idempotency_diagnostic,
+                "key_held_by_another_capability",
+            )
+            self.assertEqual(transport.calls, ["react", "ack"])
+
+            transport.calls.clear()
+            transport.mode = "rotated"
+            replayed = await client.react_comment(params, "triage-worker", item, cmd_input)
+            self.assertTrue(replayed.replayed)
+            self.assertEqual(transport.calls, ["react"])
+
+        asyncio.run(exercise())

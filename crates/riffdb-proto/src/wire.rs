@@ -582,6 +582,10 @@ pub(crate) fn public_error(input: &[u8]) -> Result<(), PreflightError> {
                 claim_singular(&mut saw_details)?;
                 operator_remedy_details(field.require_wire(2)?.bytes)?;
             }
+            10 => {
+                claim_singular(&mut saw_details)?;
+                idempotency_key_reuse_details(field.require_wire(2)?.bytes)?;
+            }
             _ => {}
         }
     }
@@ -741,6 +745,19 @@ fn operator_remedy_details(input: &[u8]) -> Result<(), PreflightError> {
     while let Some(field) = cursor.next()? {
         if field.number == 1 {
             claim_singular(&mut saw_remedy)?;
+            check_length(field.require_wire(2)?.bytes, 64)?;
+        }
+    }
+    Ok(())
+}
+
+/// One bounded closed idempotency diagnostic symbol (ADR-0429 decision 3).
+fn idempotency_key_reuse_details(input: &[u8]) -> Result<(), PreflightError> {
+    let mut cursor = Cursor::new(input);
+    let mut saw_diagnostic = false;
+    while let Some(field) = cursor.next()? {
+        if field.number == 1 {
+            claim_singular(&mut saw_diagnostic)?;
             check_length(field.require_wire(2)?.bytes, 64)?;
         }
     }

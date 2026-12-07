@@ -24,13 +24,23 @@ pub const MAX_PUBLIC_ERROR_BYTES: usize = 16 * 1024;
 #[must_use]
 pub fn public_error_to_proto(error: &DomainPublicError) -> v1::PublicError {
     let details = match error.details() {
-        // An operator remedy rides in the details of a denial, which has no
-        // other details (ADR-0405 decision 9).
-        DomainDetails::None => error.operator_remedy().map(|remedy| {
-            v1::public_error::Details::OperatorRemedy(v1::OperatorRemedyDetails {
-                remedy: remedy.as_str().to_owned(),
+        // An operator remedy rides in the details of a denial, and an
+        // idempotency diagnostic rides in the details of key reuse
+        // (ADR-0405 decision 9, ADR-0429 decision 3).
+        DomainDetails::None => error
+            .operator_remedy()
+            .map(|remedy| {
+                v1::public_error::Details::OperatorRemedy(v1::OperatorRemedyDetails {
+                    remedy: remedy.as_str().to_owned(),
+                })
             })
-        }),
+            .or_else(|| {
+                error.idempotency_diagnostic().map(|diagnostic| {
+                    v1::public_error::Details::IdempotencyKeyReuse(v1::IdempotencyKeyReuseDetails {
+                        diagnostic: diagnostic.as_str().to_owned(),
+                    })
+                })
+            }),
         DomainDetails::Validation(issues) => Some(v1::public_error::Details::Validation(
             v1::ValidationIssues {
                 issues: issues
@@ -129,6 +139,13 @@ pub fn public_error_from_proto(
             details.code,
         )?),
         (DomainKind::IdempotencyKeyReuse, None) => DomainPublicError::idempotency_key_reuse(),
+        (
+            DomainKind::IdempotencyKeyReuse,
+            Some(v1::public_error::Details::IdempotencyKeyReuse(details)),
+        ) => DomainPublicError::idempotency_key_reuse_with_diagnostic(
+            riffdb_errors::IdempotencyDiagnosticCode::from_str_name(&details.diagnostic)
+                .ok_or(PublicErrorWireError::InconsistentBoundary)?,
+        ),
         (DomainKind::AuthorizationDenied, None) => DomainPublicError::authorization_denied(),
         (
             DomainKind::AuthorizationDenied,
@@ -426,6 +443,9 @@ mod tests {
             DomainPublicError::authorization_denied_with_remedy(
                 riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion,
             ),
+            DomainPublicError::idempotency_key_reuse_with_diagnostic(
+                riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+            ),
         ]
     }
 
@@ -457,6 +477,38 @@ mod tests {
             Err(PublicErrorWireError::InconsistentBoundary)
         );
         let mut other = public_error_to_proto(&DomainPublicError::storage_unavailable());
+        other.details = public_error_to_proto(&error).details;
+        assert_eq!(
+            public_error_from_proto(&other),
+            Err(PublicErrorWireError::InconsistentBoundary)
+        );
+    }
+
+    // req: RAP-007, DRV-001, CTX-005
+    #[test]
+    fn an_idempotency_diagnostic_round_trips_only_on_key_reuse_with_a_closed_symbol() {
+        let error = DomainPublicError::idempotency_key_reuse_with_diagnostic(
+            riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+        );
+        let bytes = public_error_to_proto(&error).encode_to_vec();
+        let decoded = decode_public_error(&bytes).expect("strict decode");
+        assert_eq!(
+            decoded.idempotency_diagnostic(),
+            Some(riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability)
+        );
+        assert_eq!(decoded, error);
+        assert_ne!(decoded, DomainPublicError::idempotency_key_reuse());
+        let mut unknown = public_error_to_proto(&error);
+        unknown.details = Some(v1::public_error::Details::IdempotencyKeyReuse(
+            v1::IdempotencyKeyReuseDetails {
+                diagnostic: "unknown_idempotency_diagnostic".to_owned(),
+            },
+        ));
+        assert_eq!(
+            public_error_from_proto(&unknown),
+            Err(PublicErrorWireError::InconsistentBoundary)
+        );
+        let mut other = public_error_to_proto(&DomainPublicError::authorization_denied());
         other.details = public_error_to_proto(&error).details;
         assert_eq!(
             public_error_from_proto(&other),

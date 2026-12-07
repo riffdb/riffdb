@@ -553,6 +553,7 @@ fn create_request(mode: v1::CapabilityCreateMode) -> v1::CreateCapabilityRequest
         requested_lifetime_seconds: 60,
         audiences: vec!["riffdb-cli".to_owned()],
         grant: Some(grant()),
+        rotates_capability_id: None,
     }
 }
 

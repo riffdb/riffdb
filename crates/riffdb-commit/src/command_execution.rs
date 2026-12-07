@@ -935,6 +935,8 @@ pub enum CommandExecutionResult {
     PreparationChanged,
     /// The same idempotency identity retained different canonical input.
     InputMismatch,
+    /// Another capability lineage of the same principal holds this key (`ADR-0429`).
+    KeyHeldByAnotherCapability,
 }
 
 /// Current-invocation view of one immutable deterministic failure.
@@ -979,6 +981,9 @@ impl fmt::Debug for CommandExecutionResult {
             Self::ExecutionFailed(_) => "CommandExecutionResult::ExecutionFailed([REDACTED])",
             Self::PreparationChanged => "CommandExecutionResult::PreparationChanged",
             Self::InputMismatch => "CommandExecutionResult::InputMismatch",
+            Self::KeyHeldByAnotherCapability => {
+                "CommandExecutionResult::KeyHeldByAnotherCapability"
+            }
         })
     }
 }
@@ -1369,6 +1374,12 @@ where
                 observation: CommitIdempotencyObservation::Mismatch,
             });
             return Ok(CommandExecutionResult::InputMismatch);
+        }
+        Ok(CommandAdmissionResult::KeyHeldByAnotherCapability) => {
+            telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
+                observation: CommitIdempotencyObservation::Mismatch,
+            });
+            return Ok(CommandExecutionResult::KeyHeldByAnotherCapability);
         }
         Ok(CommandAdmissionResult::ReplayOnlyPending) => {
             return Err(CommandExecutionError::without_detail(
@@ -1780,6 +1791,12 @@ where
                 observation: CommitIdempotencyObservation::Mismatch,
             });
             return Err(Ok(CommandExecutionResult::InputMismatch));
+        }
+        Ok(CommandAdmissionResult::KeyHeldByAnotherCapability) => {
+            telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
+                observation: CommitIdempotencyObservation::Mismatch,
+            });
+            return Err(Ok(CommandExecutionResult::KeyHeldByAnotherCapability));
         }
         Ok(CommandAdmissionResult::ReplayOnlyPending) => {
             return Err(Err(CommandExecutionError::without_detail(
@@ -3225,7 +3242,8 @@ where
                 Ok(
                     CommandAttemptResolution::OutcomeReplay(_)
                     | CommandAttemptResolution::ExecutionFailureReplay(_)
-                    | CommandAttemptResolution::InputMismatch,
+                    | CommandAttemptResolution::InputMismatch
+                    | CommandAttemptResolution::KeyHeldByAnotherCapability,
                 ) => {
                     lifecycle.stop();
                     terminal = Some(CommandExecutionErrorKind::CoordinatorStopped);
@@ -3377,7 +3395,8 @@ where
                     Ok(
                         CommandAttemptResolution::OutcomeReplay(_)
                         | CommandAttemptResolution::ExecutionFailureReplay(_)
-                        | CommandAttemptResolution::InputMismatch,
+                        | CommandAttemptResolution::InputMismatch
+                        | CommandAttemptResolution::KeyHeldByAnotherCapability,
                     ) => {
                         lifecycle.stop();
                         terminal = Some(CommandExecutionErrorKind::CoordinatorStopped);
@@ -3829,7 +3848,8 @@ where
                     Ok(
                         CommandAttemptResolution::OutcomeReplay(_)
                         | CommandAttemptResolution::ExecutionFailureReplay(_)
-                        | CommandAttemptResolution::InputMismatch,
+                        | CommandAttemptResolution::InputMismatch
+                        | CommandAttemptResolution::KeyHeldByAnotherCapability,
                     ) => {
                         empty.rollback();
                         lifecycle.stop();
@@ -4077,7 +4097,8 @@ where
                         Ok(
                             CommandAttemptResolution::OutcomeReplay(_)
                             | CommandAttemptResolution::ExecutionFailureReplay(_)
-                            | CommandAttemptResolution::InputMismatch,
+                            | CommandAttemptResolution::InputMismatch
+                            | CommandAttemptResolution::KeyHeldByAnotherCapability,
                         ) => {
                             lifecycle.stop();
                             terminal = Some(CommandExecutionErrorKind::CoordinatorStopped);
@@ -4267,7 +4288,8 @@ where
                 Ok(
                     CommandAttemptResolution::OutcomeReplay(_)
                     | CommandAttemptResolution::ExecutionFailureReplay(_)
-                    | CommandAttemptResolution::InputMismatch,
+                    | CommandAttemptResolution::InputMismatch
+                    | CommandAttemptResolution::KeyHeldByAnotherCapability,
                 ) => {
                     drop(staged.rollback_into_retries());
                     lifecycle.stop();
@@ -5647,6 +5669,12 @@ where
             });
             CommandDriverContinuation::Complete(CommandExecutionResult::InputMismatch)
         }
+        CommandAttemptResolution::KeyHeldByAnotherCapability => {
+            telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
+                observation: CommitIdempotencyObservation::Mismatch,
+            });
+            CommandDriverContinuation::Complete(CommandExecutionResult::KeyHeldByAnotherCapability)
+        }
     }
 }
 
@@ -5867,6 +5895,11 @@ where
         }
         CommandCandidateChainStart::InputMismatch => {
             return CommandDriverContinuation::Complete(CommandExecutionResult::InputMismatch);
+        }
+        CommandCandidateChainStart::KeyHeldByAnotherCapability => {
+            return CommandDriverContinuation::Complete(
+                CommandExecutionResult::KeyHeldByAnotherCapability,
+            );
         }
         CommandCandidateChainStart::SagaStepSuperseded => return saga_step_superseded(),
         CommandCandidateChainStart::StorageFailure(error) => {
@@ -6196,6 +6229,11 @@ where
                 CommandExecutionResult::InputMismatch,
             ));
         }
+        CommandCandidateChainStart::KeyHeldByAnotherCapability => {
+            return Err(CommandDriverContinuation::Complete(
+                CommandExecutionResult::KeyHeldByAnotherCapability,
+            ));
+        }
         CommandCandidateChainStart::SagaStepSuperseded => return Err(saga_step_superseded()),
         CommandCandidateChainStart::StorageFailure(error) => {
             return Err(proven_storage_failure(error, lifecycle));
@@ -6345,6 +6383,11 @@ where
         CommandCandidateChainStart::InputMismatch => {
             return Err(CommandDriverContinuation::Complete(
                 CommandExecutionResult::InputMismatch,
+            ));
+        }
+        CommandCandidateChainStart::KeyHeldByAnotherCapability => {
+            return Err(CommandDriverContinuation::Complete(
+                CommandExecutionResult::KeyHeldByAnotherCapability,
             ));
         }
         CommandCandidateChainStart::SagaStepSuperseded => return Err(saga_step_superseded()),
@@ -6507,6 +6550,11 @@ where
         CommandCandidateChainStart::InputMismatch => {
             return Err(CommandDriverContinuation::Complete(
                 CommandExecutionResult::InputMismatch,
+            ));
+        }
+        CommandCandidateChainStart::KeyHeldByAnotherCapability => {
+            return Err(CommandDriverContinuation::Complete(
+                CommandExecutionResult::KeyHeldByAnotherCapability,
             ));
         }
         CommandCandidateChainStart::SagaStepSuperseded => return Err(saga_step_superseded()),
@@ -6685,6 +6733,11 @@ where
         }
         ExecutionFailureTransitionStart::ExecutionFailureReplay(failure) => {
             return execution_failure_replay(failure.code());
+        }
+        ExecutionFailureTransitionStart::KeyHeldByAnotherCapability => {
+            return CommandDriverContinuation::Complete(
+                CommandExecutionResult::KeyHeldByAnotherCapability,
+            );
         }
         ExecutionFailureTransitionStart::StorageFailure(error) => {
             return proven_storage_failure(error, lifecycle);

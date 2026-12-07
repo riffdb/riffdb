@@ -344,6 +344,15 @@ shape!(OUTCOME_V3 [
     message(1, &OUTCOME_V2),
     bytes(2, MAX_DOCUMENT_BYTES),
 ]);
+shape!(PENDING_ADMISSION_V4 [
+    message(1, &PENDING_ADMISSION_V3),
+    fixed_bytes(2, 16),
+]);
+shape!(EXECUTION_FAILED_V4[message(1, &PENDING_ADMISSION_V4)]);
+shape!(OUTCOME_V4 [
+    message(1, &OUTCOME_V3),
+    fixed_bytes(2, 16),
+]);
 shape!(COMMAND_AUDIT_INVOCATION_V1: StoredCommandAuditInvocationV1 [
     fixed_bytes(1, 16),
     message(3, &AUDIT_PRINCIPAL),
@@ -525,6 +534,26 @@ shape!(COMMAND_SEGMENT_BODY_V7: StoredCommandSegmentBodyV7 [
 ]);
 shape!(COMMAND_SEGMENT_V7: StoredCommandSegmentV7 [
     message(1, &COMMAND_SEGMENT_BODY_V7),
+    fixed_bytes(2, 32),
+]);
+shape!(COMMAND_CAPSULE_V9: StoredCommandCapsuleV9 [
+    message(1, &COMMAND_CAPSULE_V1),
+    repeated_message(2, MAX_COMMAND_ITEMS, &DURABLE_EVENT_VARIANT_V1),
+    repeated_message(3, MAX_COMMAND_INDEX_TRANSITIONS, &INDEX_GENERATION_TRANSITION_V1),
+    bytes(4, MAX_DOCUMENT_BYTES),
+    repeated_message(5, MAX_COMMAND_ITEMS, &COMMITTED_ENTITY_TRANSITION_V1),
+    bytes(6, MAX_COMMAND_PREFIX_BYTES),
+    message(7, &SAGA_COMPENSATION_AUDIT_TARGET),
+    fixed_bytes(8, 16),
+]);
+shape!(COMMAND_SEGMENT_BODY_V8: StoredCommandSegmentBodyV8 [
+    fixed_bytes(1, 16),
+    fixed_bytes(3, 32),
+    repeated_message(8, MAX_COMMAND_SEGMENT_COMMANDS, &COMMAND_CAPSULE_V9),
+    message(9, &COMMAND_SEGMENT_MANIFEST_V1),
+]);
+shape!(COMMAND_SEGMENT_V8: StoredCommandSegmentV8 [
+    message(1, &COMMAND_SEGMENT_BODY_V8),
     fixed_bytes(2, 32),
 ]);
 shape!(VALIDATED_PREFIX_CHECKPOINT_V2 [
@@ -757,6 +786,19 @@ shape!(CAPABILITY_RECORD_V8 [
     message(6, &CAPABILITY_SECRET_GRANT_EXTENSION),
     message(7, &CAPABILITY_APPLICATION_REIMPORT_GRANT),
     message(8, &CAPABILITY_VECTOR_INSPECTION_GRANT),
+]);
+shape!(CAPABILITY_RECORD_V9 [
+    message(1, &CAPABILITY_RECORD),
+    message(2, &CAPABILITY_MIGRATION_GRANT_EXTENSION),
+    message(3, &CAPABILITY_INSTALLATION_GRANT_EXTENSION),
+    message(4, &CAPABILITY_ROW_POLICY_GRANT_EXTENSION),
+    message(5, &CAPABILITY_EXPORT_GRANT_EXTENSION),
+    message(6, &CAPABILITY_SECRET_GRANT_EXTENSION),
+    message(7, &CAPABILITY_APPLICATION_REIMPORT_GRANT),
+    message(8, &CAPABILITY_VECTOR_INSPECTION_GRANT),
+    fixed_bytes(9, 16),
+    fixed_bytes(10, 16),
+    fixed_bytes(11, 16),
 ]);
 shape!(CAPABILITY_LOOKUP[fixed_bytes(1, 16)]);
 shape!(CAPABILITY_BOOTSTRAP [
@@ -1223,7 +1265,7 @@ shape!(EPOCH_STEP_ADMINISTRATION_V1 [
     fixed_bytes(7, 32),
 ]);
 
-const ROOTS: [&Shape; 131] = [
+const ROOTS: [&Shape; 137] = [
     &ROOT_EMPTY,
     &ROOT_DATABASE_ID,
     &ROOT_OPTIONAL_UNIT_FIELD_TWO,
@@ -1366,6 +1408,12 @@ const ROOTS: [&Shape; 131] = [
     &COMMAND_SEGMENT_V7,
     &PROMOTION_RETIREMENT_ADMINISTRATION_V1,
     &EPOCH_STEP_ADMINISTRATION_V1,
+    &CAPABILITY_RECORD_V9,
+    &PENDING_ADMISSION_V4,
+    &EXECUTION_FAILED_V4,
+    &OUTCOME_V4,
+    &COMMAND_CAPSULE_V9,
+    &COMMAND_SEGMENT_V8,
 ];
 
 pub(crate) fn payload(record_index: usize, input: &[u8]) -> Result<(), DurablePreflightError> {
@@ -1539,6 +1587,7 @@ fn allocation_shape_for(
         "riffdb.storage.v1.StoredCommandSegmentV5" => &COMMAND_SEGMENT_V5,
         "riffdb.storage.v1.StoredCommandSegmentV6" => &COMMAND_SEGMENT_V6,
         "riffdb.storage.v1.StoredCommandSegmentV7" => &COMMAND_SEGMENT_V7,
+        "riffdb.storage.v1.StoredCommandSegmentV8" => &COMMAND_SEGMENT_V8,
         "riffdb.storage.v1.StoredCommandCapsuleV1" if include_historical => &COMMAND_CAPSULE_V1,
         "riffdb.storage.v1.StoredCommandCapsuleV2" if include_historical => &COMMAND_CAPSULE_V2,
         "riffdb.storage.v1.StoredCommandCapsuleV3" if include_historical => &COMMAND_CAPSULE_V3,
@@ -1547,6 +1596,7 @@ fn allocation_shape_for(
         "riffdb.storage.v1.StoredCommandCapsuleV6" if include_historical => &COMMAND_CAPSULE_V6,
         "riffdb.storage.v1.StoredCommandCapsuleV7" if include_historical => &COMMAND_CAPSULE_V7,
         "riffdb.storage.v1.StoredCommandCapsuleV8" if include_historical => &COMMAND_CAPSULE_V8,
+        "riffdb.storage.v1.StoredCommandCapsuleV9" if include_historical => &COMMAND_CAPSULE_V9,
         "riffdb.storage.v1.StoredCommitRecordV1" if include_historical => &COMMIT,
         "riffdb.storage.v1.StoredCommitRecordV2" if include_historical => &COMMIT_V2,
         "riffdb.storage.v1.StoredCommitRecordV3" if include_historical => &COMMIT_V3,
@@ -1659,7 +1709,8 @@ fn inspect_locator_allocations(
                     || ((std::ptr::eq(shape, &COMMAND_CAPSULE_V5)
                         || std::ptr::eq(shape, &COMMAND_CAPSULE_V6)
                         || std::ptr::eq(shape, &COMMAND_CAPSULE_V7)
-                        || std::ptr::eq(shape, &COMMAND_CAPSULE_V8))
+                        || std::ptr::eq(shape, &COMMAND_CAPSULE_V8)
+                        || std::ptr::eq(shape, &COMMAND_CAPSULE_V9))
                         && field.number == 4);
                 if canonical {
                     let bound = riffdb_types::inspect_canonical_decode_capacity_v1(field.bytes)
@@ -1667,7 +1718,8 @@ fn inspect_locator_allocations(
                     add(&mut result.canonical_heap_bytes, bound.owned_heap_bytes())?;
                 }
                 if (std::ptr::eq(shape, &COMMAND_CAPSULE_V7)
-                    || std::ptr::eq(shape, &COMMAND_CAPSULE_V8))
+                    || std::ptr::eq(shape, &COMMAND_CAPSULE_V8)
+                    || std::ptr::eq(shape, &COMMAND_CAPSULE_V9))
                     && field.number == 6
                 {
                     add(&mut result.prefix_work_bytes, prefix_work(field.bytes)?)?;

@@ -947,7 +947,8 @@ fn build_command_fixture_for_principal(
         partition.clone(),
         StoredAdmittedProvenanceClaimsV1::default(),
     )
-    .expect("pending admission");
+    .expect("pending admission")
+    .with_lineage_id(catalog_principal().capability_id());
 
     let snapshot_request =
         SnapshotRequest::new(plan.clone(), vec![target.clone()], Vec::new(), Vec::new())
@@ -1168,7 +1169,8 @@ fn build_command_fixture_for_principal(
         provenance_id,
         DurabilityMode::Sync,
     )
-    .expect("stored outcome");
+    .expect("stored outcome")
+    .with_lineage_id(pending.lineage_id());
     let mutations = vec![mutation];
     let provenance = StoredProvenanceRecordV1::new(
         provenance_id,
@@ -8465,7 +8467,8 @@ fn cross_aggregate_fixture() -> CrossAggregateFixture {
         partition.clone(),
         StoredAdmittedProvenanceClaimsV1::default(),
     )
-    .expect("cross-aggregate pending admission");
+    .expect("cross-aggregate pending admission")
+    .with_lineage_id(catalog_principal().capability_id());
 
     let snapshot_request = SnapshotRequest::new(
         plan.clone(),
@@ -8658,7 +8661,8 @@ fn cross_aggregate_fixture() -> CrossAggregateFixture {
         provenance_id,
         DurabilityMode::Sync,
     )
-    .expect("cross-aggregate stored outcome");
+    .expect("cross-aggregate stored outcome")
+    .with_lineage_id(pending.lineage_id());
     let provenance = StoredProvenanceRecordV1::new(
         provenance_id,
         sequence,

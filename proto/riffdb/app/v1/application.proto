@@ -135,6 +135,7 @@ message ApplicationError {
   optional bytes trace_id = 12;
   optional bytes incident_id = 13;
   optional string authorization_diagnostic = 14;
+  optional string idempotency_diagnostic = 15;
 }
 
 // Bounded, redaction-safe symbolic compiler diagnostic.

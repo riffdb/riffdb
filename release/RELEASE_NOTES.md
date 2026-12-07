@@ -1,3 +1,17 @@
+# RiffDB v0.3.0
+
+## Capability lineage and durable compatibility
+
+Capability rotation preserves access to pending and complete command outcomes
+under current authorization. A capability of the same principal in another
+lineage receives `IdempotencyKeyReuse` with `key_held_by_another_capability`
+when it presents an occupied key. Contextual SDK workers acknowledge a
+redelivered item when its reaction receives this terminal answer.
+
+This release writes durable epoch 2, writer 8. Stores, backups, and archives
+from writer 7 or earlier are refused before engine open with
+`RDB-FORMAT-0101 unsupported_format` and action `create_new_database`.
+
 # RiffDB v0.2.5
 
 ## Deferred-Pipeline Idempotency Disjointness, Commit-Check Diagnostics, and 7-Surface Remote Conformance (`0.2.5`)

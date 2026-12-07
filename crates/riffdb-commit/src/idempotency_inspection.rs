@@ -14,8 +14,8 @@ use riffdb_storage_api::{
     AdmissionLookupRepository, ExecutablePlanRef, StorageError, StorageErrorKind,
 };
 use riffdb_types::{
-    ActorId, CanonicalInputHash, CanonicalRecord, CommandId, ContractLineage, DatabaseId,
-    Environment, FieldId, IdempotencyKey, TenantScope,
+    ActorId, CanonicalInputHash, CanonicalRecord, CapabilityId, CommandId, ContractLineage,
+    DatabaseId, Environment, FieldId, IdempotencyKey, TenantScope,
 };
 
 use crate::command_execution::CommandExecutionLifecycle;
@@ -41,6 +41,7 @@ pub struct CommandIdempotencyInspectionRequest {
     environment: Environment,
     tenant_scope: TenantScope,
     principal_id: ActorId,
+    caller_lineage_id: CapabilityId,
     contract_lineage: ContractLineage,
     command_id: CommandId,
     caller_key: IdempotencyKey,
@@ -48,7 +49,7 @@ pub struct CommandIdempotencyInspectionRequest {
 
 impl CommandIdempotencyInspectionRequest {
     /// Constructs one exact version-independent command identity request.
-    pub const fn new(
+    pub fn new(
         database_id: DatabaseId,
         environment: Environment,
         tenant_scope: TenantScope,
@@ -57,18 +58,26 @@ impl CommandIdempotencyInspectionRequest {
         command_id: CommandId,
         caller_key: IdempotencyKey,
     ) -> Self {
+        let caller_lineage_id = riffdb_storage_api::synthetic_principal_lineage_id(&principal_id);
         Self {
             database_id,
             environment,
             tenant_scope,
             principal_id,
+            caller_lineage_id,
             contract_lineage,
             command_id,
             caller_key,
         }
     }
 
-    fn into_parts(self) -> (CommandIdempotencyScopeV1, IdempotencyKey) {
+    /// Binds the authenticated capability rotation lineage (`ADR-0429`).
+    pub const fn with_caller_lineage_id(mut self, caller_lineage_id: CapabilityId) -> Self {
+        self.caller_lineage_id = caller_lineage_id;
+        self
+    }
+
+    fn into_parts(self) -> (CommandIdempotencyScopeV1, IdempotencyKey, CapabilityId) {
         (
             CommandIdempotencyScopeV1::new(
                 self.database_id,
@@ -79,6 +88,7 @@ impl CommandIdempotencyInspectionRequest {
                 self.command_id,
             ),
             self.caller_key,
+            self.caller_lineage_id,
         )
     }
 }
@@ -111,8 +121,12 @@ impl fmt::Debug for PreparedCommandIdempotencyInspection {
 pub enum CommandIdempotencyPlanSelection {
     /// No readable digest identity currently has durable command state.
     Absent,
-    /// One readable identity selected this exact immutable historical plan.
+    /// One readable identity selected this exact immutable historical plan for
+    /// the caller's own capability lineage (`ADR-0429`).
     Historical(ExecutablePlanRef),
+    /// One readable identity holds durable command state for another capability
+    /// lineage of the same principal (`ADR-0429` decision 3).
+    HeldByAnotherCapability,
 }
 
 impl fmt::Debug for CommandIdempotencyPlanSelection {
@@ -120,6 +134,9 @@ impl fmt::Debug for CommandIdempotencyPlanSelection {
         formatter.write_str(match self {
             Self::Absent => "CommandIdempotencyPlanSelection::Absent",
             Self::Historical(_) => "CommandIdempotencyPlanSelection::Historical([REDACTED])",
+            Self::HeldByAnotherCapability => {
+                "CommandIdempotencyPlanSelection::HeldByAnotherCapability"
+            }
         })
     }
 }
@@ -405,9 +422,9 @@ pub(super) fn prepare_command_idempotency_inspection(
     lifecycle: &dyn CommandExecutionLifecycle,
     request: CommandIdempotencyInspectionRequest,
 ) -> Result<PreparedCommandIdempotencyInspection, CommandIdempotencyInspectionError> {
-    let (scope, caller_key) = request.into_parts();
+    let (scope, caller_key, caller_lineage_id) = request.into_parts();
     let prepared_lookup = match prepare_idempotency_lookup(&scope, &caller_key, digest_provider) {
-        Ok(prepared) => prepared,
+        Ok(prepared) => prepared.with_caller_lineage_id(caller_lineage_id),
         Err(error) => {
             let failure = CommandIdempotencyInspectionError::digest(error);
             if failure.kind() == CommandIdempotencyInspectionErrorKind::InternalDefect {
@@ -469,6 +486,9 @@ fn finish_command_idempotency_inspection(
                 IdempotencyPlanSelectionV1::Absent => CommandIdempotencyPlanSelection::Absent,
                 IdempotencyPlanSelectionV1::Historical(plan) => {
                     CommandIdempotencyPlanSelection::Historical(plan.clone())
+                }
+                IdempotencyPlanSelectionV1::HeldByAnotherCapability => {
+                    CommandIdempotencyPlanSelection::HeldByAnotherCapability
                 }
             };
             Ok(InspectedCommandIdempotency {

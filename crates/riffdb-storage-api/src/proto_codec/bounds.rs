@@ -20,7 +20,7 @@ use crate::{
 use super::vector_evidence::{VECTOR_HEALTH_OBSERVATION, VECTOR_OBSERVATION};
 use super::{
     COMMIT, CanonicalStoredEnvelopeV1, DurableCodecError, DurableCodecErrorKind, ENTITY, EVENT,
-    EVENT_ROUTE, EVENT_V2, INDEX_ENTRY, INDEX_EPOCH, OUTCOME_V3, PROVENANCE_V2, binding_to_proto,
+    EVENT_ROUTE, EVENT_V2, INDEX_ENTRY, INDEX_EPOCH, OUTCOME_V4, PROVENANCE_V2, binding_to_proto,
     causation_to_proto, claims_to_proto, dependencies_to_proto, durability_to_proto,
     encode_application_sequence_allocator_v1, encode_commit_record_v1, encode_durable_event_v1,
     encode_entity_record_v1, encode_event_route_v1, encode_index_entry_v2, encode_index_epoch_v1,
@@ -948,6 +948,10 @@ pub fn command_write_set_upper_bound_with_audits_v1(
         message_field_len(1, outcome_len),
         bytes_field_len(2, service_values_len),
     ])?;
+    let outcome_len = sum_proto_fields([
+        message_field_len(1, outcome_len),
+        bytes_field_len(2, pending.lineage_id().as_bytes().len()),
+    ])?;
     let provenance_len = sizing_provenance_len(
         identity_len,
         plan_len,
@@ -1157,7 +1161,7 @@ pub fn command_write_set_upper_bound_with_audits_v1(
                     })
                 })),
         )?,
-        outcome: sizing_charge_len(OUTCOME_V3, outcome_len)?,
+        outcome: sizing_charge_len(OUTCOME_V4, outcome_len)?,
         events: event_charge
             .checked_add(event_route_charge)
             .ok_or_else(DurableCodecError::invariant)?,

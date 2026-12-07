@@ -84,6 +84,8 @@ pub(super) enum CommandCandidateChainStart<S> {
     ExecutionFailureReplay(StoredExecutionFailedV1),
     /// The same identity retained another canonical input.
     InputMismatch,
+    /// Another capability lineage of the same principal holds this key (`ADR-0429`).
+    KeyHeldByAnotherCapability,
     /// The saga instance no longer carries the fence this saga step was
     /// submitted under (`ADR-0378`). Nothing was staged or sequenced.
     SagaStepSuperseded,
@@ -201,6 +203,17 @@ where
             drop(intent);
             if exact_intent {
                 CommandCandidateChainStart::InputMismatch
+            } else {
+                CommandCandidateChainStart::Integrity
+            }
+        }
+        CandidateAdmissionResult::KeyHeldByAnotherCapability(abandoned) => {
+            let (prior, intent) = abandoned.into_parts();
+            let exact_intent = *intent == *attempt.commit_intent();
+            drop(prior);
+            drop(intent);
+            if exact_intent {
+                CommandCandidateChainStart::KeyHeldByAnotherCapability
             } else {
                 CommandCandidateChainStart::Integrity
             }

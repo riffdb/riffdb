@@ -166,6 +166,7 @@ fn capability_request(
     capability_seed: u8,
 ) -> TestResult<v1::CreateCapabilityRequest> {
     Ok(v1::CreateCapabilityRequest {
+        rotates_capability_id: None,
         request_id: RequestId::from_unix_milliseconds_and_random(2_000, [capability_seed; 10])?
             .as_bytes()
             .to_vec(),

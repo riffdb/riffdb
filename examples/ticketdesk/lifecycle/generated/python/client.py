@@ -1798,7 +1798,7 @@ class AsyncTicketDeskLifecycleClient:
 
 from collections.abc import AsyncIterator
 from typing import Any, cast
-from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
+from riffdb_application import ApplicationErrorCode as _ApplicationErrorCode, EventAcknowledgement, InvalidInput as _InvalidAcknowledgement, RiffDbApplicationError as _RiffDbApplicationError
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 TICKET_ACTIVITY_REACTIVE_MODULE_HASH: Final[str] = "791d3214700d3b926eec51fc15f1946ab86c247372ef7184324cdfc228b26227"

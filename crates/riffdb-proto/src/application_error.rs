@@ -10,7 +10,8 @@ use riffdb_errors::{
     ApplicationErrorContext as DomainContext, ApplicationFixCode as DomainFix,
     ApplicationOperation as DomainOperation, ApplicationRecoveryAction as DomainRecovery,
     ApplicationSourceSpan as DomainSpan,
-    AuthorizationDiagnosticCode as DomainAuthorizationDiagnosticCode, MAX_APPLICATION_ERROR_BYTES,
+    AuthorizationDiagnosticCode as DomainAuthorizationDiagnosticCode,
+    IdempotencyDiagnosticCode as DomainIdempotencyDiagnosticCode, MAX_APPLICATION_ERROR_BYTES,
     MAX_APPLICATION_FIXES, MAX_APPLICATION_SYMBOL_PATH_SEGMENTS,
 };
 use riffdb_types::{ContractLineage, ContractVersion, IncidentId, RequestId};
@@ -55,6 +56,10 @@ pub fn application_error_to_proto(error: &DomainApplicationError) -> app_v1::App
         authorization_diagnostic: error
             .context()
             .authorization_diagnostic()
+            .map(|diagnostic| diagnostic.as_str().to_owned()),
+        idempotency_diagnostic: error
+            .context()
+            .idempotency_diagnostic()
             .map(|diagnostic| diagnostic.as_str().to_owned()),
     }
 }
@@ -147,6 +152,14 @@ pub fn application_error_from_proto(
             .ok_or(ApplicationErrorWireError::InvalidContext)?;
         context = context.with_authorization_diagnostic(parsed);
     }
+    if let Some(diagnostic) = &wire.idempotency_diagnostic {
+        if code != DomainCode::IdempotencyKeyReuse {
+            return Err(ApplicationErrorWireError::InvalidContext);
+        }
+        let parsed = DomainIdempotencyDiagnosticCode::from_str_name(diagnostic)
+            .ok_or(ApplicationErrorWireError::InvalidContext)?;
+        context = context.with_idempotency_diagnostic(parsed);
+    }
     let incident_id = wire
         .incident_id
         .as_deref()
@@ -174,7 +187,7 @@ fn preflight(input: &[u8]) -> Result<(), ApplicationErrorWireError> {
         }
     }
     let mut cursor = Cursor::new(input);
-    let mut seen = [false; 15];
+    let mut seen = [false; 16];
     let mut symbol_count = 0usize;
     let mut fix_count = 0usize;
     while let Some(field) = cursor
@@ -183,7 +196,7 @@ fn preflight(input: &[u8]) -> Result<(), ApplicationErrorWireError> {
     {
         let index =
             usize::try_from(field.number).map_err(|_| ApplicationErrorWireError::UnknownField)?;
-        if !(1..=14).contains(&index) {
+        if !(1..=15).contains(&index) {
             return Err(ApplicationErrorWireError::UnknownField);
         }
         if field.number == 9 {
@@ -563,6 +576,55 @@ mod tests {
     fn source_bounds_are_enforced() {
         assert!(DomainSpan::new(4, 3).is_none());
         assert!(DomainSpan::new(0, riffdb_errors::MAX_APPLICATION_SOURCE_OFFSET + 1).is_none());
+    }
+
+    // req: RAP-007, DRV-001, CTX-005
+    #[test]
+    fn idempotency_diagnostic_round_trips_and_rejects_invalid_wire_context() {
+        for diagnostic in DomainIdempotencyDiagnosticCode::ALL {
+            let context = DomainContext::empty()
+                .with_operation_symbol("WriteNote".to_owned())
+                .expect("symbol")
+                .with_idempotency_diagnostic(diagnostic);
+            let error = DomainApplicationError::new(
+                DomainCode::IdempotencyKeyReuse,
+                DomainOperation::ExecuteCommand,
+                context,
+                None,
+            );
+            let encoded = encode_application_error(&error);
+            let decoded = decode_application_error(&encoded).expect("round-trip diagnostic");
+            assert_eq!(decoded, error);
+            assert_eq!(decoded.context().idempotency_diagnostic(), Some(diagnostic));
+        }
+
+        let mut invalid_diagnostic_wire = application_error_to_proto(&DomainApplicationError::new(
+            DomainCode::IdempotencyKeyReuse,
+            DomainOperation::ExecuteCommand,
+            DomainContext::empty(),
+            None,
+        ));
+        invalid_diagnostic_wire.idempotency_diagnostic = Some("not_a_real_diagnostic".to_owned());
+        assert_eq!(
+            application_error_from_proto(&invalid_diagnostic_wire),
+            Err(ApplicationErrorWireError::InvalidContext)
+        );
+
+        let mut wrong_code_wire = application_error_to_proto(&DomainApplicationError::new(
+            DomainCode::InputInvalid,
+            DomainOperation::ExecuteCommand,
+            DomainContext::empty(),
+            None,
+        ));
+        wrong_code_wire.idempotency_diagnostic = Some(
+            DomainIdempotencyDiagnosticCode::KeyHeldByAnotherCapability
+                .as_str()
+                .to_owned(),
+        );
+        assert_eq!(
+            application_error_from_proto(&wrong_code_wire),
+            Err(ApplicationErrorWireError::InvalidContext)
+        );
     }
 
     // req: AAA-004, AAA-005

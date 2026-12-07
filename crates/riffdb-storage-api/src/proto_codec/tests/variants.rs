@@ -1103,3 +1103,160 @@ fn exact_vector_inspection_uses_additive_capability_v8_only() {
     let reencoded = encode_capability_record_v1(decoded.value()).expect("re-encodes");
     assert_eq!(encoded.as_bytes(), reencoded.as_bytes());
 }
+
+#[test]
+fn rotation_lineage_uses_additive_capability_v9_outcome_v4_and_capsule_v9_only() {
+    let (predecessor, _, _, _) = sample::capability_records();
+    let successor_id =
+        riffdb_types::CapabilityId::from_bytes(sample::uuid_v7(0x79)).expect("successor id");
+    let predecessor_with_successor = predecessor
+        .with_successor(successor_id)
+        .expect("predecessor records one successor");
+    let pred_encoded = assert_round_trip(
+        predecessor_with_successor,
+        encode_capability_record_v1,
+        decode_capability_record_v1,
+    );
+    let pred_env = riffdb_proto::durable::readable_record_registry()
+        .decode(pred_encoded.as_bytes())
+        .expect("predecessor V9 envelope");
+    assert_eq!(
+        pred_env.record_type(),
+        "riffdb.storage.v1.CapabilityRecordV9"
+    );
+
+    let requested = crate::CapabilityRequestedRecordV1::new(
+        predecessor.database_id(),
+        predecessor.environment().clone(),
+        predecessor.principal_id().clone(),
+        predecessor.actor_kind(),
+        NonZeroU32::new(60).expect("duration"),
+        predecessor.audiences().to_vec(),
+        predecessor.grant().clone(),
+    )
+    .expect("requested record");
+    let rotated = crate::StoredCapabilityRecordV1::active_rotated(
+        successor_id,
+        riffdb_types::CapabilityTokenDigest::from_hmac_bytes(
+            riffdb_types::DigestKeyId::new(1).expect("key id"),
+            [0x79; 32],
+        ),
+        requested,
+        predecessor.issued_at(),
+        predecessor.expires_at(),
+        predecessor.creation_sequence(),
+        predecessor.creation_request_id(),
+        predecessor.lineage_id(),
+        predecessor.capability_id(),
+    )
+    .expect("rotated capability");
+    let rot_encoded = assert_round_trip(
+        rotated,
+        encode_capability_record_v1,
+        decode_capability_record_v1,
+    );
+    let rot_env = riffdb_proto::durable::readable_record_registry()
+        .decode(rot_encoded.as_bytes())
+        .expect("rotated V9 envelope");
+    assert_eq!(
+        rot_env.record_type(),
+        "riffdb.storage.v1.CapabilityRecordV9"
+    );
+
+    let lineage_id = predecessor.lineage_id();
+    let pending = sample::pending().with_lineage_id(lineage_id);
+    let pending_encoded = assert_round_trip(
+        pending.clone(),
+        encode_pending_admission_v1,
+        decode_pending_admission_v1,
+    );
+    assert_eq!(
+        riffdb_proto::durable::readable_record_registry()
+            .decode(pending_encoded.as_bytes())
+            .expect("pending V4")
+            .record_type(),
+        "riffdb.storage.v1.StoredPendingAdmissionV4"
+    );
+
+    let atomic = sample::atomic_record_set();
+    let rotated_lineage =
+        riffdb_types::CapabilityId::from_bytes(sample::uuid_v7(0x7a)).expect("rotated lineage");
+    let outcome = atomic
+        .stored_outcome()
+        .clone()
+        .with_lineage_id(rotated_lineage);
+    let outcome_encoded = assert_round_trip(
+        outcome.clone(),
+        encode_stored_outcome_v1,
+        decode_stored_outcome_v1,
+    );
+    assert_eq!(
+        riffdb_proto::durable::readable_record_registry()
+            .decode(outcome_encoded.as_bytes())
+            .expect("outcome V4")
+            .record_type(),
+        "riffdb.storage.v1.StoredOutcomeV4"
+    );
+
+    let audit_basis = sample::service_audit_record();
+    let started = crate::StoredServiceAuditRecordV1::from_stored_parts(
+        AdministrationSequence::first(),
+        audit_basis.request_id(),
+        audit_basis.timestamp(),
+        riffdb_types::ServiceOperationV1::ExecuteCommand,
+        riffdb_types::ServiceAuditPhaseV1::Started,
+        audit_basis.principal().cloned(),
+        audit_basis.ingress(),
+        audit_basis.targets().clone(),
+        audit_basis.approval_id().cloned(),
+        riffdb_types::ServiceAuditLinkV1::None,
+    )
+    .expect("started");
+    let terminal = crate::StoredServiceAuditRecordV1::from_stored_parts(
+        AdministrationSequence::new(2).expect("seq 2"),
+        audit_basis.request_id(),
+        audit_basis.timestamp(),
+        riffdb_types::ServiceOperationV1::ExecuteCommand,
+        riffdb_types::ServiceAuditPhaseV1::Succeeded,
+        audit_basis.principal().cloned(),
+        audit_basis.ingress(),
+        audit_basis.targets().clone(),
+        audit_basis.approval_id().cloned(),
+        riffdb_types::ServiceAuditLinkV1::Command {
+            commit_sequence: atomic.commit().commit_sequence(),
+            provenance_id: atomic.commit().provenance_id(),
+        },
+    )
+    .expect("terminal");
+    let base = crate::StoredCommandCapsuleV1::new(
+        outcome,
+        atomic.provenance().clone(),
+        atomic.commit().clone(),
+        started,
+        terminal,
+    )
+    .expect("rotated base capsule");
+    let capsule = crate::StoredCommandCapsuleV2::new(
+        base,
+        atomic.events().to_vec(),
+        atomic.index_epochs().to_vec(),
+    )
+    .expect("rotated capsule");
+    assert_eq!(
+        command_capsule_wire_version_v1(&capsule),
+        CommandCapsuleWireVersionV1::V9
+    );
+    let cap_encoded = encode_command_capsule_v2(&capsule).expect("capsule V9 encodes");
+    assert_eq!(
+        riffdb_proto::durable::readable_record_registry()
+            .decode(cap_encoded.as_bytes())
+            .expect("capsule V9")
+            .record_type(),
+        "riffdb.storage.v1.StoredCommandCapsuleV9"
+    );
+    let cap_decoded = decode_command_capsule_v2(cap_encoded.as_bytes()).expect("decode");
+    assert_eq!(
+        cap_decoded.value().base().outcome().lineage_id(),
+        rotated_lineage
+    );
+}

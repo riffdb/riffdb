@@ -6,7 +6,7 @@ use riffdb_storage_api::{
     AdmissionLookupRepository, AdmissionLookupResultV1, ExecutablePlanRef, StorageError,
     StoredAdmissionStateV1,
 };
-use riffdb_types::{CanonicalRecord, FieldId, IdempotencyKey};
+use riffdb_types::{CanonicalRecord, CapabilityId, FieldId, IdempotencyKey};
 
 use crate::{
     IdempotencyPreparationError, IdempotencyRecheckIntegrityV1, PreparedCommandIdempotencyV1,
@@ -19,8 +19,12 @@ use crate::{
 pub enum IdempotencyPlanSelectionV1 {
     /// No readable digest identity currently has durable state.
     Absent,
-    /// One identity selected this exact immutable historical command plan.
+    /// One identity selected this exact immutable historical command plan for
+    /// the caller's own capability lineage (`ADR-0429`).
     Historical(ExecutablePlanRef),
+    /// One identity holds durable state for another capability lineage of the
+    /// same principal (`ADR-0429` decision 3).
+    HeldByAnotherCapability,
 }
 
 impl fmt::Debug for IdempotencyPlanSelectionV1 {
@@ -28,6 +32,7 @@ impl fmt::Debug for IdempotencyPlanSelectionV1 {
         match self {
             Self::Absent => formatter.write_str("Absent"),
             Self::Historical(_) => formatter.write_str("Historical([REDACTED])"),
+            Self::HeldByAnotherCapability => formatter.write_str("HeldByAnotherCapability"),
         }
     }
 }
@@ -158,6 +163,8 @@ impl ConfirmedIdempotencyInspectionV1 {
     ) -> Result<PreparedIdempotencyRecheckV1, IdempotencyRecheckIntegrityV1> {
         match &self.observation {
             AdmissionLookupResultV1::NotFound => {}
+            AdmissionLookupResultV1::Found(state)
+                if lineage_for_state(state) != self.prepared_command.caller_lineage_id() => {}
             AdmissionLookupResultV1::Found(state) if plan_for_state(state) == &selected_plan => {}
             AdmissionLookupResultV1::Found(_) => {
                 return Err(IdempotencyRecheckIntegrityV1::SelectedPlanMismatch);
@@ -312,7 +319,11 @@ fn inspect_observation(
             {
                 return Err(IdempotencyInspectionError::InvalidObservation);
             }
-            IdempotencyPlanSelectionV1::Historical(plan_for_state(state).clone())
+            if lineage_for_state(state) != prepared_lookup.caller_lineage_id() {
+                IdempotencyPlanSelectionV1::HeldByAnotherCapability
+            } else {
+                IdempotencyPlanSelectionV1::Historical(plan_for_state(state).clone())
+            }
         }
     };
 
@@ -334,5 +345,13 @@ fn plan_for_state(state: &StoredAdmissionStateV1) -> &ExecutablePlanRef {
         StoredAdmissionStateV1::Pending(pending) => pending.plan(),
         StoredAdmissionStateV1::StoredOutcome(outcome) => outcome.plan(),
         StoredAdmissionStateV1::ExecutionFailed(failure) => failure.pending().plan(),
+    }
+}
+
+fn lineage_for_state(state: &StoredAdmissionStateV1) -> CapabilityId {
+    match state {
+        StoredAdmissionStateV1::Pending(pending) => pending.lineage_id(),
+        StoredAdmissionStateV1::StoredOutcome(outcome) => outcome.lineage_id(),
+        StoredAdmissionStateV1::ExecutionFailed(failure) => failure.pending().lineage_id(),
     }
 }

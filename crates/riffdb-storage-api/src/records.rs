@@ -850,7 +850,7 @@ impl CommittedEntityMutationV1 {
 }
 
 /// The immutable stored result used for equal-input replay.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq)]
 pub struct StoredOutcomeV1 {
     identity: IdempotencyIdentity,
     commit_sequence: CommitSequence,
@@ -868,6 +868,30 @@ pub struct StoredOutcomeV1 {
     durability_mode: DurabilityMode,
     causation: Option<crate::StoredCommandCausationV1>,
     service_values: CanonicalRecord,
+    lineage_id: riffdb_types::CapabilityId,
+    lineage_explicit: bool,
+}
+
+impl PartialEq for StoredOutcomeV1 {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.commit_sequence == other.commit_sequence
+            && self.admission_request_id == other.admission_request_id
+            && self.plan == other.plan
+            && self.canonical_input_hash == other.canonical_input_hash
+            && self.actor == other.actor
+            && self.logical_time == other.logical_time
+            && self.partition_key == other.partition_key
+            && self.partition_hash == other.partition_hash
+            && self.conflict_hashes == other.conflict_hashes
+            && self.declared_outcome == other.declared_outcome
+            && self.admitted_claims == other.admitted_claims
+            && self.provenance_id == other.provenance_id
+            && self.durability_mode == other.durability_mode
+            && self.causation == other.causation
+            && self.service_values == other.service_values
+            && self.lineage_id == other.lineage_id
+    }
 }
 
 impl StoredOutcomeV1 {
@@ -938,6 +962,7 @@ impl StoredOutcomeV1 {
             return Err(StorageValueError::IdentityMismatch);
         }
         validate_conflict_hashes(&conflict_hashes)?;
+        let lineage_id = crate::synthetic_principal_lineage_id(actor.principal_id());
         Ok(Self {
             identity,
             commit_sequence,
@@ -956,6 +981,8 @@ impl StoredOutcomeV1 {
             causation,
             service_values: CanonicalRecord::new(Vec::new())
                 .map_err(|_| StorageValueError::InvalidShape)?,
+            lineage_id,
+            lineage_explicit: false,
         })
     }
 
@@ -1055,6 +1082,26 @@ impl StoredOutcomeV1 {
     #[must_use]
     pub const fn service_values(&self) -> &CanonicalRecord {
         &self.service_values
+    }
+
+    /// Returns the committing capability lineage (`ADR-0429` decision 2).
+    #[must_use]
+    pub const fn lineage_id(&self) -> riffdb_types::CapabilityId {
+        self.lineage_id
+    }
+
+    /// Returns whether an explicit capability lineage was bound on this record.
+    #[must_use]
+    pub const fn has_explicit_lineage_id(&self) -> bool {
+        self.lineage_explicit
+    }
+
+    /// Binds the committing capability lineage (`ADR-0429` decision 2).
+    #[must_use]
+    pub const fn with_lineage_id(mut self, lineage_id: riffdb_types::CapabilityId) -> Self {
+        self.lineage_id = lineage_id;
+        self.lineage_explicit = true;
+        self
     }
 
     /// Upgrades one decoded V1 base into its V2 causal successor.

@@ -53,8 +53,8 @@ fn current_manifest_names_every_closed_format_family() {
     let manifest = current_durable_format_manifest();
 
     assert_eq!(manifest.epoch(), StorageFormatEpoch::new(2).unwrap());
-    assert_eq!(manifest.writer(), FormatWriter::new(7));
-    assert_eq!(manifest.min_reader_version().get(), 7);
+    assert_eq!(manifest.writer(), FormatWriter::new(8));
+    assert_eq!(manifest.min_reader_version().get(), 8);
     assert_eq!(manifest.physical_layout_version(), REDB_LAYOUT_VERSION);
     assert_eq!(manifest.release(), env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.readable_storage_versions(), &[1, 2]);

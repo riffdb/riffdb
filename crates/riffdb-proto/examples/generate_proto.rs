@@ -113,6 +113,7 @@ const STORAGE_SOURCES: &[&str] = &[
     "riffdb/storage/v1/capability_secret.proto",
     "riffdb/storage/v1/capability_reimport.proto",
     "riffdb/storage/v1/capability_vector_inspection.proto",
+    "riffdb/storage/v1/capability_lineage_v9.proto",
 ];
 const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/replication_source_hold_v1.proto",
@@ -194,6 +195,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/capability_secret.proto",
     "riffdb/storage/v1/capability_reimport.proto",
     "riffdb/storage/v1/capability_vector_inspection.proto",
+    "riffdb/storage/v1/capability_lineage_v9.proto",
     "riffdb/v1/admin.proto",
     "riffdb/v1/command.proto",
     "riffdb/v1/commit.proto",
@@ -921,6 +923,36 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
         "StoredEpochStepAdministrationV1",
         PayloadBound::EncodedMaximum(512),
     ),
+    durable(
+        "capability_lineage_v9.proto",
+        "CapabilityRecordV9",
+        PayloadBound::Document,
+    ),
+    durable(
+        "capability_lineage_v9.proto",
+        "StoredPendingAdmissionV4",
+        PayloadBound::Admission,
+    ),
+    durable(
+        "capability_lineage_v9.proto",
+        "StoredExecutionFailedV4",
+        PayloadBound::Admission,
+    ),
+    durable(
+        "capability_lineage_v9.proto",
+        "StoredOutcomeV4",
+        PayloadBound::Document,
+    ),
+    durable(
+        "capability_lineage_v9.proto",
+        "StoredCommandCapsuleV9",
+        PayloadBound::EnvelopeMaximum,
+    ),
+    durable(
+        "capability_lineage_v9.proto",
+        "StoredCommandSegmentV8",
+        PayloadBound::EnvelopeMaximum,
+    ),
 ];
 
 const LEGACY_DURABLE_RECORD_COUNT: usize = 26;
@@ -1043,7 +1075,7 @@ const DISCOVERY_PAGE_BOUNDARIES: [(&str, usize, bool, &str); 4] = [
     ("limit-500-exact-end", 500, false, "exact_end"),
 ];
 
-const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 30] = [
+const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 31] = [
     (
         "riffdb.v1.AuthenticatedHealth.storage_scrub",
         "AdminService.Health:response:authenticated",
@@ -1193,6 +1225,11 @@ const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 30] = [
         "riffdb.v1.DeployContractRequest.retire_serving_versions_before",
         "ContractService.DeployContract:request:expect-absent",
         "ContractService.DeployContract:request:retire-serving-floor",
+    ),
+    (
+        "riffdb.v1.CreateCapabilityRequest.rotates_capability_id",
+        "AdminService.CreateCapability:request:normal",
+        "AdminService.CreateCapability:request:normal-rotate",
     ),
 ];
 
@@ -1673,7 +1710,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let transition_records = durable_registry
-        .get(121..131)
+        .get(121..137)
         .ok_or_else(|| io::Error::other("durable catalog transition registry is incomplete"))?;
     let transition_roles = [
         (
@@ -1698,6 +1735,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             "StoredEpochStepAdministrationV1",
             "durable-epoch-step-administration-v1",
         ),
+        ("CapabilityRecordV9", "durable-capability-v9"),
+        ("StoredPendingAdmissionV4", "durable-pending-admission-v4"),
+        ("StoredExecutionFailedV4", "durable-execution-failed-v4"),
+        ("StoredOutcomeV4", "durable-outcome-v4"),
+        ("StoredCommandCapsuleV9", "durable-command-capsule-v9"),
+        ("StoredCommandSegmentV8", "durable-command-segment-v8"),
     ];
     for (record, (expected_name, stem)) in transition_records.iter().zip(transition_roles) {
         if record.name != expected_name {
@@ -2494,9 +2537,9 @@ struct BuiltDurableRecord {
 fn build_durable_registry(
     storage: &FileDescriptorSet,
 ) -> Result<Vec<BuiltDurableRecord>, Box<dyn Error>> {
-    if DURABLE_RECORDS.len() != 131 {
+    if DURABLE_RECORDS.len() != 137 {
         return Err(
-            io::Error::other("readable durable registry must contain exactly 131 records").into(),
+            io::Error::other("readable durable registry must contain exactly 137 records").into(),
         );
     }
     if storage.file.len() != STORAGE_SOURCES.len()
@@ -2520,9 +2563,9 @@ fn build_durable_registry(
         .iter()
         .map(|file| file.enum_type.len())
         .sum::<usize>();
-    if message_count != 246 || enum_count != 32 {
+    if message_count != 253 || enum_count != 32 {
         return Err(io::Error::other(format!(
-            "storage schema must contain exactly 246 messages and 32 enums; found {message_count} messages and {enum_count} enums"
+            "storage schema must contain exactly 253 messages and 32 enums; found {message_count} messages and {enum_count} enums"
         ))
         .into());
     }
@@ -2698,6 +2741,12 @@ fn durable_readable_registry_fixture(
         "StoredCommandSegmentV7",
         "StoredPromotionRetirementAdministrationV1",
         "StoredEpochStepAdministrationV1",
+        "CapabilityRecordV9",
+        "StoredPendingAdmissionV4",
+        "StoredExecutionFailedV4",
+        "StoredOutcomeV4",
+        "StoredCommandCapsuleV9",
+        "StoredCommandSegmentV8",
     ];
     if completion.name != "StoredRecordRegistryV3"
         || source_records.len() != expected_tail.len()
@@ -4790,6 +4839,16 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
             &public_create_capability_request(mode),
         );
     }
+    let mut rotated_create = public_create_capability_request(v1::CapabilityCreateMode::Normal);
+    rotated_create.rotates_capability_id = Some(vec![0x77; 16]);
+    append_client_vector(
+        &mut output,
+        "AdminService.CreateCapability",
+        "request",
+        "normal-rotate",
+        "riffdb.v1.CreateCapabilityRequest",
+        &rotated_create,
+    );
     for (branch, response) in public_create_capability_results() {
         append_client_vector(
             &mut output,
@@ -6901,6 +6960,7 @@ fn public_create_capability_request(mode: v1::CapabilityCreateMode) -> v1::Creat
         requested_lifetime_seconds: 60,
         audiences: vec!["riffdb-cli".to_owned()],
         grant: Some(public_capability_grant()),
+        rotates_capability_id: None,
     }
 }
 

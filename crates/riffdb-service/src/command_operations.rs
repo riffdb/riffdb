@@ -108,7 +108,8 @@ pub(crate) async fn execute_reimport_record(
         resolved.reference().contract_lineage().clone(),
         resolved.reference().command_id(),
         server_key,
-    );
+    )
+    .with_caller_lineage_id(context.principal().lineage_id());
     let inspection = wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -121,6 +122,15 @@ pub(crate) async fn execute_reimport_record(
     .await
     .map_err(map_controlled_wait)?
     .map_err(|error| map_idempotency_inspection(service, error.kind()))?;
+    if matches!(
+        inspection.plan_selection(),
+        CommandIdempotencyPlanSelection::HeldByAnotherCapability
+    ) {
+        return Err(PublicError::idempotency_key_reuse_with_diagnostic(
+            riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+        )
+        .into());
+    }
     if matches!(
         inspection.plan_selection(),
         CommandIdempotencyPlanSelection::Historical(reference)
@@ -184,6 +194,12 @@ pub(crate) async fn execute_reimport_record(
     let result = receipt.completion().await.map_err(|error| {
         map_command_execution(service, ExecutionClass::IdempotentMutation, error.kind()).0
     })?;
+    if matches!(result, CoordinatorCommandResult::KeyHeldByAnotherCapability) {
+        return Err(PublicError::idempotency_key_reuse_with_diagnostic(
+            riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+        )
+        .into());
+    }
     let CoordinatorCommandResult::Committed(outcome) = result else {
         return Err(
             PublicError::validation(ValidationIssues::one(ValidationIssue::new(
@@ -789,7 +805,8 @@ async fn execute_mutation(
             active.catalog_request.lineage().clone(),
             active.catalog_request.command_id(),
             caller_key.clone(),
-        );
+        )
+        .with_caller_lineage_id(context.principal().lineage_id());
         let snapshot_started = crate::command_census::stage_start();
         let inspection = match wait_with_control(
             context.control(),
@@ -836,7 +853,10 @@ async fn execute_mutation(
         };
 
         let selected_request = match inspection.plan_selection() {
-            CommandIdempotencyPlanSelection::Absent => active.catalog_request.clone(),
+            CommandIdempotencyPlanSelection::Absent
+            | CommandIdempotencyPlanSelection::HeldByAnotherCapability => {
+                active.catalog_request.clone()
+            }
             CommandIdempotencyPlanSelection::Historical(reference) => {
                 CatalogExecutablePlanRequest::new(
                     reference.contract_lineage().clone(),
@@ -848,7 +868,8 @@ async fn execute_mutation(
             }
         };
         let selected = match inspection.plan_selection() {
-            CommandIdempotencyPlanSelection::Absent => active.resolved.clone(),
+            CommandIdempotencyPlanSelection::Absent
+            | CommandIdempotencyPlanSelection::HeldByAnotherCapability => active.resolved.clone(),
             CommandIdempotencyPlanSelection::Historical(_) => match load_plan(
                 service,
                 context,
@@ -1296,6 +1317,20 @@ async fn execute_mutation(
                 )
                 .await);
             }
+            Ok(CoordinatorCommandResult::KeyHeldByAnotherCapability) => {
+                let failure = PublicError::idempotency_key_reuse_with_diagnostic(
+                    riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+                )
+                .into();
+                return Err(finish_failure(
+                    service,
+                    context,
+                    invocation,
+                    failure,
+                    TerminalKind::DurableFailure,
+                )
+                .await);
+            }
             Ok(CoordinatorCommandResult::PreparationChanged) => {}
             Err(error) => {
                 let (failure, terminal) = map_command_execution(
@@ -1703,6 +1738,18 @@ async fn resolve_command_outcome(
         if locator.tool_name() != historical_tool_name.as_str())
     {
         return finish_outcome_not_found(service, &context, &begun).await;
+    }
+    if facts
+        .owner_lineage_id()
+        .is_some_and(|owner_lineage_id| owner_lineage_id != context.principal().lineage_id())
+    {
+        let failure = PublicError::idempotency_key_reuse_with_diagnostic(
+            riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+        )
+        .into();
+        return Err(
+            finish_failure(service, &context, &begun, failure, TerminalKind::Ordinary).await,
+        );
     }
     let mut full_request = OperationRequest::resolve_command_outcome(
         facts.lineage().clone(),

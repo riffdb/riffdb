@@ -98,6 +98,7 @@ pub(super) async fn authority_token_with_seed(
                 requested_lifetime_seconds: 3600,
                 audiences: vec!["replication-process-test".into()],
                 grant: Some(grant),
+                rotates_capability_id: None,
             },
             metadata,
         )

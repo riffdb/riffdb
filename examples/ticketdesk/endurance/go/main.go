@@ -366,17 +366,17 @@ func runIteration(ctx context.Context, clientSet *clients, events *ticketdesk.Ti
 			if !ok {
 				return errors.New("Go endurance contextual event has the wrong type")
 			}
-			var reaction *ticketdesk.ContextualReaction
+			hasReaction := false
 			for reactionIndex := range item.AvailableReactions {
 				if item.AvailableReactions[reactionIndex].Name == "comment" {
-					reaction = &item.AvailableReactions[reactionIndex]
+					hasReaction = true
 					break
 				}
 			}
-			if reaction == nil {
+			if !hasReaction {
 				return errors.New("Go endurance contextual reaction is absent")
 			}
-			_, err = triage.ReactComment(ctx, *reaction, ticketdesk.CreateCommentInput{
+			_, err = triage.ReactComment(ctx, item, ticketdesk.CreateCommentInput{
 				Body: "go contextual endurance reaction", AuthorId: event.ReporterId,
 				TicketId: event.TicketId, CommentId: event.TicketId,
 				IdempotencyKey: fmt.Sprintf("endurance-go-reaction-%s", item.Delivery.EventID), OrganizationId: organizationID,

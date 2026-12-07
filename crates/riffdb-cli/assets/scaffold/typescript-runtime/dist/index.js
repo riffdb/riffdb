@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { DriverApplicationTransport, DriverApplicationError, } from "./driver.js";
+import { DriverApplicationTransport, DriverApplicationError, invokeReactiveNext, } from "./driver.js";
 const executeFile = promisify(execFile);
 const MAX_OUTPUT_BYTES = 4_194_304;
 const HASH = /^[0-9a-f]{64}$/;
@@ -845,7 +845,7 @@ export class DriverGeneratedApplicationTransport {
             input.batch_limit = driverU64(BigInt(batchLimit));
             input.in_flight_limit = driverU64(BigInt(inFlightLimit));
             input.lease_seconds = driverU64(BigInt(leaseSeconds));
-            const result = await this.driver.invoke(requireReactiveDriverOperation(request, "next"), input, { deadlineMillis: Math.max(1, maximumWaitMs), ...(options.signal === undefined ? {} : { signal: options.signal }) });
+            const result = await this.driver[invokeReactiveNext](requireReactiveDriverOperation(request, "next"), input, { deadlineMillis: Math.max(1, maximumWaitMs), ...(options.signal === undefined ? {} : { signal: options.signal }) });
             yield decodeDriverEventBatch(requireDriverValue(result));
         }
     }
@@ -904,7 +904,7 @@ export class DriverGeneratedApplicationTransport {
     }
     async consumeContextualSubscription(request, maximumWaitMs = 30_000, signal) {
         const wait = boundedInteger(maximumWaitMs, 0, 30_000);
-        const result = await this.driver.invoke(requireReactiveDriverOperation(request, "next"), reactiveDriverInput(request), { deadlineMillis: Math.max(1, wait), ...(signal === undefined ? {} : { signal }) });
+        const result = await this.driver[invokeReactiveNext](requireReactiveDriverOperation(request, "next"), reactiveDriverInput(request), { deadlineMillis: Math.max(1, wait), ...(signal === undefined ? {} : { signal }) });
         return decodeDriverContextualBatch(requireDriverValue(result));
     }
     async acknowledgeContextualItem(request, item) {
@@ -2174,6 +2174,8 @@ function normalizeError(input) {
         output.operationSymbol = input.operation_symbol;
     if (input.authorization_diagnostic !== undefined)
         output.authorizationDiagnostic = input.authorization_diagnostic;
+    if (input.idempotency_diagnostic !== undefined)
+        output.idempotencyDiagnostic = input.idempotency_diagnostic;
     if (input.source_span !== undefined) {
         const span = exactObject(input.source_span);
         output.sourceSpan = { start: Number(expectDecimal(span.start)), end: Number(expectDecimal(span.end)) };

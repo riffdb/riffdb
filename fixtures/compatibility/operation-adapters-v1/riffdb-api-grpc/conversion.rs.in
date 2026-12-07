@@ -5610,6 +5610,7 @@ pub fn normal_create_capability_request_from_proto(
         parts.audiences,
         parts.grant,
     )
+    .and_then(|req| req.with_rotates_capability_id(parts.rotates_capability_id))
     .map_err(|_| invalid_request())?;
     Ok((parts.request_id, request))
 }
@@ -6457,6 +6458,7 @@ struct CapabilityCreateParts {
     requested_lifetime_seconds: NonZeroU32,
     audiences: Vec<Audience>,
     grant: CapabilityGrantV1,
+    rotates_capability_id: Option<CapabilityId>,
 }
 
 fn capability_create_parts(
@@ -6467,6 +6469,16 @@ fn capability_create_parts(
     if mode != expected_mode || mode == v1::CapabilityCreateMode::Unspecified {
         return Err(invalid_request());
     }
+    if expected_mode == v1::CapabilityCreateMode::Bootstrap
+        && request.rotates_capability_id.is_some()
+    {
+        return Err(invalid_request());
+    }
+    let rotates_capability_id = request
+        .rotates_capability_id
+        .as_deref()
+        .map(capability_id_from_bytes)
+        .transpose()?;
     let audiences = request
         .audiences
         .into_iter()
@@ -6488,6 +6500,7 @@ fn capability_create_parts(
             .ok_or_else(invalid_request)?,
         audiences,
         grant: capability_grant_from_proto(request.grant.ok_or_else(invalid_request)?)?,
+        rotates_capability_id,
     })
 }
 

@@ -259,6 +259,7 @@ async fn consumer_capability(
                     reimport: None,
                     vector_inspection: None,
                 }),
+                rotates_capability_id: None,
             },
             root,
         ),
@@ -1170,6 +1171,7 @@ async fn row_policy_capability(
         "row-policy capability",
         client.create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: request_id()?,
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: generate_capability_id()?.into_bytes().to_vec(),
@@ -2164,6 +2166,7 @@ async fn named_query_capability(
                     reimport: None,
                     vector_inspection: None,
                 }),
+                rotates_capability_id: None,
             },
             root,
         ),

@@ -242,6 +242,12 @@ fn application_error_value(error: &ApplicationError) -> Value {
             Value::String(diagnostic.as_str().to_owned()),
         );
     }
+    if let Some(diagnostic) = error.context().idempotency_diagnostic() {
+        object.insert(
+            "idempotency_diagnostic".to_owned(),
+            Value::String(diagnostic.as_str().to_owned()),
+        );
+    }
     if let Some(span) = error.context().source_span() {
         object.insert(
             "source_span".to_owned(),
@@ -341,6 +347,12 @@ pub(crate) fn public_error_value(error: &PublicError) -> Value {
     if let Some(diagnostic) = error.authorization_diagnostic() {
         object.insert(
             "authorization_diagnostic".to_owned(),
+            Value::String(diagnostic.as_str().to_owned()),
+        );
+    }
+    if let Some(diagnostic) = error.idempotency_diagnostic() {
+        object.insert(
+            "idempotency_diagnostic".to_owned(),
             Value::String(diagnostic.as_str().to_owned()),
         );
     }

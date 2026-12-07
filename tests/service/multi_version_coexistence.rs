@@ -1711,9 +1711,10 @@ async fn run_multi_version_coexistence_in(
     //     First execute under v2 (`CreditAccount` with `delta = 30`, outcome `Credited { balance }`),
     //     then replay the SAME idempotency key under v3 (`AdjustAccount` with `adjustment = 30`)
     //     and assert outcome projects to `Adjusted { updated_balance }` with the exact same commit_sequence!
+    // Use the same capability in every request so only the contract version changes.
     let xver_v2_first = execute_grpc_command(
-        &mut grpc_v2,
-        &meta_v2,
+        &mut grpc_v3,
+        &meta_v3,
         ApplicationCommand::new(
             "CreditAccount".to_owned(),
             Some(2),
@@ -1794,8 +1795,8 @@ async fn run_multi_version_coexistence_in(
         .ok_or("missing Adjusted.updated_balance")?;
 
     let xver_v1_replay = execute_grpc_command(
-        &mut grpc_v1,
-        &meta_v1,
+        &mut grpc_v3,
+        &meta_v3,
         ApplicationCommand::new(
             "CreditAccount".to_owned(),
             Some(1),
@@ -2061,9 +2062,10 @@ async fn run_multi_version_coexistence_in(
                 idempotency_key: "v1-open-a1".to_owned(),
                 outcome_uri: None,
             },
-            &meta_v3,
+            &meta_v1,
         )
-        .await?;
+        .await
+        .map_err(|error| format!("historical outcome under the committing capability: {error}"))?;
     assert!(
         matches!(
             resolved_hist.result,

@@ -251,6 +251,7 @@ async fn deploy_and_authorize(client: &mut RiffDbClient, admin: &CallMetadata) -
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: request_id(),
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: support::capability_id(9).as_bytes().to_vec(),

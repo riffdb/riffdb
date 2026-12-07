@@ -29,6 +29,7 @@ async fn create_other_mcp_capability(ws: &TestWorkspace) -> TestResult<(Capabili
     let created = operator
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: RequestId::from_unix_milliseconds_and_random(3_000, [0x6d; 10])?
                     .as_bytes()
                     .to_vec(),

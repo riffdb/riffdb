@@ -2430,6 +2430,9 @@ impl Serialize for PublicErrorDto<'_> {
         if let Some(diagnostic) = error.authorization_diagnostic() {
             map.serialize_entry("authorization_diagnostic", diagnostic.as_str())?;
         }
+        if let Some(diagnostic) = error.idempotency_diagnostic() {
+            map.serialize_entry("idempotency_diagnostic", diagnostic.as_str())?;
+        }
         if let Some(remedy) = error.operator_remedy() {
             // ADR-0405 decision 9: the closed remedy and the command to run.
             map.serialize_entry("remedy", remedy.as_str())?;
@@ -2466,6 +2469,9 @@ impl Serialize for ApplicationErrorDto<'_> {
         }
         if let Some(diagnostic) = error.context().authorization_diagnostic() {
             map.serialize_entry("authorization_diagnostic", diagnostic.as_str())?;
+        }
+        if let Some(diagnostic) = error.context().idempotency_diagnostic() {
+            map.serialize_entry("idempotency_diagnostic", diagnostic.as_str())?;
         }
         if let Some(span) = error.context().source_span() {
             map.serialize_entry(

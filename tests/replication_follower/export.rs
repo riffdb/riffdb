@@ -49,6 +49,7 @@ async fn compact_export_service_replays_pages_and_retains_terminal_evidence_afte
     let created = client
         .create_capability(
             v1::CreateCapabilityRequest {
+                rotates_capability_id: None,
                 request_id: next_request(),
                 mode: v1::CapabilityCreateMode::Normal as i32,
                 capability_id: capability_id(0x21).as_bytes().to_vec(),
