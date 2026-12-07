@@ -45780,6 +45780,136 @@ work_packages:
     interface_safety: No caller can split an acknowledgement from its audit or skip the audit.
     scale: One frame and one group sync per acknowledgement request.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-06'
+    requirements_satisfied: [CON-002, CON-003, CON-004, CON-005, CON-007, CON-008]
+    evidence: >-
+      All four public-boundary proofs (OBL-0421-6 to OBL-0421-9) were written first, verified
+      RED against unpatched main (f783150fa), and pass GREEN on the fused implementation
+      (07ad16cfd, 3384a6124):
+      (1) tests/event_consumers/acknowledgement_keep_up.rs
+      a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame (OBL-0421-6)
+      preseeds 64 leases on partition 0 and 16 leases on partition 1 in a setup session, then
+      executes 7 acknowledgement RPCs against a Standard daemon with zero pulls: a 64-lease
+      applied batch on partition 0 and an 8-lease applied batch on partition 1 each append 1
+      version-7 EventConsumerTransition journal frame (kind 7, audit_count = 2,
+      transition_count = 1, command_count = 0, covered_admin = predecessor_admin + 2); an
+      8-lease zero-change retry on partition 0 answers AlreadyResolved and appends 1
+      ServiceAudit pair frame (kind 2, audit_count = 2, covered_admin = predecessor_admin + 2);
+      re-submitting the first batch's request_id against partition 1's remaining 8 live leases
+      is refused as Validation and appends 0 journal frames, 0 audit rows or receipts, and 0
+      lane_syncs; a pre-admission validation refusal after begin_compound_acknowledgement (an
+      event_id 999_999:0 above partition 0's checkpoint naming no stream event) is refused as
+      Validation and appends 1 fused Started + Failed ServiceAudit frame (kind 2,
+      audit_count = 2, 0 consumer transition frames); an unauthorized acknowledgement by a
+      health-only viewer is refused as AuthorizationDenied and appends 1 Denied ServiceAudit
+      frame (kind 2, audit_count = 1, 0 consumer transition frames); and acknowledging
+      partition 1's remaining 8 live leases answers Applied and appends 1
+      EventConsumerTransition frame (audit_count = 2), with shutdown census recording
+      lane_syncs == 6 across the 7 RPCs and materialized V3 receipts matching all 6 frames in
+      exact order;
+      (2) tests/storage_recovery/batched_acknowledgement_crash.rs
+      batched_acknowledgement_crash_at_each_step_is_whole_or_absent (OBL-0421-7) aborts a
+      Standard daemon across all 6 steps (after_staging, after_lane_append, after_group_sync,
+      after_return, during_checkpoint_commit, after_checkpoint_commit) while acknowledging an
+      8-lease pulled batch, proving after_staging recovers strictly absent, after_lane_append
+      recovers whole or absent (never split), after_group_sync through after_checkpoint_commit
+      recover whole with 1 EventConsumerTransition V3 receipt (Started + Succeeded audit puts,
+      1 consumer put, 8 delivery deletes) and administration sequence advanced by 2 (with
+      application commit, event, and outcome counts unchanged), two successive reopens match
+      byte-for-byte, and a post-recovery daemon resolves a retry of the 8-lease batch as
+      AlreadyResolved when whole or Applied when absent;
+      (3) tests/replication_follower/fused_acknowledgement_parity.rs
+      follower_applies_fused_acknowledgement_frames_as_ordinary_history (OBL-0421-8) seeds 20
+      initial AllocateBudget events on a Standard TLS primary, pulls 16 leases, acknowledges a
+      12-lease batch and a 4-lease batch, submits 1 zero-change retry of the 4 leases
+      (answering AlreadyResolved), pulls the remaining 4 stream events as live leases, commits
+      4 follow-up allocations, starts and catches up a TLS follower through last_commit, proves
+      via verify_fused_receipts that the two applied batches derive EventConsumerTransition V3
+      receipts carrying Started and Succeeded audit puts beside 1 consumer put and 12 / 4
+      delivery deletes while the retry derives 1 Started + Succeeded service-audit receipt,
+      compares primary and follower histories and authoritative replicated rows via
+      oracle::compare, and verifies RIFFDB_TEST_QUALIFICATION_YIELDS records
+      FusedConsumerFramesObserved >= 2, FusedConsumerEpochMoves == 0, and
+      IndependentOnlyWindows == 0 (ADR-0416);
+      (4) tests/event_consumers/acknowledgement_keep_up.rs
+      a_consumer_acknowledging_each_pull_keeps_up_with_a_partition_under_32_writers (OBL-0421-9)
+      passes on a 16-core / 32-thread AMD Ryzen 9 7950X workstation in both profiles over 60 s
+      of 32 unpaced writers across 32 partitions: in release, 32 writers committed 768,159
+      writes (12,802.2 writes/s; partition 0 live 24,007 events at 400.1 events/s, preseeded
+      50,034) while the serial consumer acknowledged 74,041 events in 5,621 batches (1,234.0
+      events/s sustained wall rate = 3.08x partition rate; pull p50 = 5.54 ms, p99 = 32.40 ms;
+      ack p50 = 2.86 ms, p99 = 25.58 ms, max = 321.26 ms; drained to head Some(818235) in
+      2.24 ms after load stopped); in debug, 32 writers committed 111,165 writes (1,852.3
+      writes/s; partition 0 live 3,480 events at 58.0 events/s, preseeded 6,881) while the
+      serial consumer acknowledged 10,361 events in 482 batches (172.6 events/s sustained wall
+      rate = 2.98x partition rate; pull p50 = 57.14 ms, p99 = 362.28 ms; ack p50 = 29.73 ms,
+      p99 = 323.46 ms, max = 373.27 ms; drained to head Some(118107) in 32.81 ms after load
+      stopped).
+      Service boundary regression tests/service/service_audit_orchestration.rs
+      stopped_consumer_driver_after_fused_acknowledgement_commit_reports_outcome_unknown
+      (3384a6124, RED-then-GREEN) proves post-submit Err(PortDriverStopped) settles begun and
+      returns retryable OutcomeUnknown (ADR-0421 decision 4) while preserving an already-durable
+      Started + Succeeded pair. Storage unit tests prove the frozen fused v7 vector
+      (fixtures/compatibility/journal-frame-v7-fused-event-consumer-transition.hex), 16 frozen
+      encoder/decoder audit-shape refusal vectors
+      (fixtures/compatibility/journal-frame-v7-consumer-audit-refusals.hex), maximal fused frame
+      fit within the 4 MiB compact frame bound, Standard-vs-Hardened byte-identical V3 receipts
+      and rows across applied, zero-change, and RequestConflict calls, and qualification-epoch
+      preservation (on_a_fused_event_consumer_acknowledgement). Full nextest CI battery and all
+      24 governance, clippy, generated-artifact, topology, deny, obligation, and
+      requirement-coverage checks in ./scripts/acceptance --wp WP-1018 --base main pass.
+    decisions_taken:
+    - >-
+      AcknowledgeEventStream uses ADR-0061 terminal admission
+      (begin_compound_acknowledgement_invocation): pre-admission consumer inspection, prefix
+      read, and row-policy anchor validation (preserving prepared.pinned_bundle.bundle()) run
+      before any durable row is written; a fresh authorization check runs immediately before
+      writer admission; pre-admission refusals, denials, and cancellations write one fused
+      Started + terminal ServiceAudit pair (journaled as one ServiceAudit pair frame under
+      Standard via append_service_audit_fused_pair), while post-submit PortDriverStopped or
+      OutcomeUnknown settles begun and surfaces retryable OutcomeUnknown without attempting a
+      colliding fallback audit pair.
+    - >-
+      A version-7 EventConsumerTransition journal frame admits either audit_count == 0
+      (unfused lease/nack/seek/retire/recover transitions) or audit_count == 2 in the closed
+      fused acknowledgement shape: Started (Audit + AuditByRequest puts) preceding one
+      EventConsumers put and 1..=64 EventConsumerDeliveries deletes, followed by Succeeded
+      (Audit + AuditByRequest puts), one +2 META_ADMINISTRATION_SEQUENCE replacement, and
+      NextChangelogTransaction, with matching request_id, AcknowledgeEventStream operation, and
+      unscoped event_consumer_identity_hash target; OutboxTransition and all other shapes are
+      refused on both encode and decode.
+    - >-
+      Request-id vacancy is checked at sequencing under the writer lease in
+      prepare_fused_acknowledgement_audits; collisions abort before staging and return
+      StorageErrorKind::RequestConflict -> Validation (reused_request_id_refusal) with nothing
+      written. Zero-change acknowledgements commit the Started + Succeeded audit pair alone in
+      one ServiceAudit frame under Standard or one DirectApplicationOrServiceAuditGroup
+      Immediate commit under Hardened.
+    - >-
+      read_reactive_acknowledgement_prefix wraps storage in WindowReader (RedbSegmentMemo),
+      matching read_reactive_event_window so 64-lease acknowledgement prefix validation under
+      32 grouped writers decodes each shared 32-command journal segment once per request rather
+      than once per event.
+    - >-
+      Per ADR-0421 decision 6 and WP-1015 (which already advanced main to writer 6 / minimum
+      reader 6 prior to any release tag carrying writer 5 or 6), CURRENT_WRITER and
+      CURRENT_MIN_READER remain 6 / 6 with updated frozen compatibility fixtures and
+      durable-format / distribution manifest digests.
+    - >-
+      Public wire contracts, CLI flags, MCP schemas, and SDK surfaces are unchanged from
+      WP-1017 and SPEC.md CON-005 / section 13.5 already carry ADR-0421 decision 8's normative
+      text on main, so no public handbook pages required edits in WP-1018.
+    hazards:
+    - >-
+      ConsumeEventStream, NegativeAcknowledgeEventStream, SeekEventStreamConsumer, and
+      RetireEventStreamConsumer remain unfused (audit_count == 0 on their consumer transition
+      frame plus separate ServiceAudit frames), as scoped by ADR-0421 decision 5.
+    - >-
+      Standard followers still materialize fused EventConsumerTransition V3 receipts through
+      their single applier transaction until WP-1019 (ADR-0422) lands follower-side journaled
+      receipt acknowledgement.
 - id: WP-1019
   name: Standard followers acknowledge a batch once it is synced in their own journal and materialize lazily
   tier: guarantee
