@@ -683,6 +683,20 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
         self.current_active()?.lifecycle.serving_security_context()
     }
 
+    fn admission_security_context(&self) -> riffdb_api_grpc::GrpcAdmissionSecurityContext {
+        use riffdb_api_grpc::GrpcAdmissionSecurityContext;
+        // Withdrawal clears this slot before stopping the predecessor. Keep
+        // it held until the lifecycle samples its synchronous security context.
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        match active.as_ref() {
+            Some(active) => active.lifecycle.serving_security_context().map_or(
+                GrpcAdmissionSecurityContext::Unavailable,
+                GrpcAdmissionSecurityContext::Serving,
+            ),
+            None => GrpcAdmissionSecurityContext::AwaitingSuccessor,
+        }
+    }
+
     fn try_acquire_cutover_permit(
         &self,
         class: CutoverHoldClassV1,

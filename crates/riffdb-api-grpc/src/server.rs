@@ -212,6 +212,18 @@ pub trait GrpcLifecycleRoute: Send + Sync {
     /// 2). It never admits anything.
     fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext>;
 
+    /// Samples readiness and the checked security context for inbound authentication.
+    /// A swapping route implements this with one read of its active generation.
+    fn admission_security_context(&self) -> GrpcAdmissionSecurityContext {
+        match self.serving_security_context() {
+            Some(security) => GrpcAdmissionSecurityContext::Serving(security),
+            None if self.awaiting_successor_routes() => {
+                GrpcAdmissionSecurityContext::AwaitingSuccessor
+            }
+            None => GrpcAdmissionSecurityContext::Unavailable,
+        }
+    }
+
     /// Returns current-database authentication scoped only to an admitted retry.
     fn restore_retry_security_context(&self) -> Option<CheckedGrpcRestoreRetrySecurityContext>;
 
@@ -287,6 +299,17 @@ pub trait GrpcLifecycleRoute: Send + Sync {
         let _ = until;
         Box::pin(std::future::ready(true))
     }
+}
+
+/// One route observation before authentication or inbound work is admitted.
+#[derive(Debug)]
+pub enum GrpcAdmissionSecurityContext {
+    /// A serving generation can check ordinary credentials.
+    Serving(CheckedGrpcSecurityContext),
+    /// A committed swap withdrew the prior generation while routing to its successor.
+    AwaitingSuccessor,
+    /// This lifecycle stage admits or refuses the request before authenticating.
+    Unavailable,
 }
 
 /// RAII guard tracking an in-flight request across a `CutoverHoldGate` (`MIG-022`).
@@ -1512,13 +1535,20 @@ impl GrpcApplication {
         let Some(security) = lifecycle.serving_security_context() else {
             return Ok(None);
         };
+        Self::authenticate_with_security(&security, metadata).map(Some)
+    }
+
+    fn authenticate_with_security(
+        security: &CheckedGrpcSecurityContext,
+        metadata: &MetadataMap,
+    ) -> Result<(AuthenticatedPrincipal, Duration), Status> {
         let started = Instant::now();
         let principal = authenticate_normal_request(
             metadata,
             security.authenticator.as_ref(),
             &security.authentication,
         )?;
-        Ok(Some((principal, started.elapsed())))
+        Ok((principal, started.elapsed()))
     }
 }
 
@@ -1942,6 +1972,14 @@ where
             .admit_inbound(&req, &metadata, lifecycle.as_deref())
         {
             Err(status) => Box::pin(async move { Ok(status.into_http()) }),
+            Ok(InboundAdmission::AwaitingSuccessor(route)) => {
+                let app = self.application.clone();
+                let clone = self.inner.clone();
+                let inner = std::mem::replace(&mut self.inner, clone);
+                Box::pin(serve_after_successor_routes(
+                    app, inner, req, metadata, route,
+                ))
+            }
             Ok(InboundAdmission::Ready {
                 pre_admitted,
                 permit,
@@ -2026,6 +2064,8 @@ type ParkedCutoverPermit =
 /// 1): it selected its database and authenticated first, then took an
 /// inbound permit, then a gate permit.
 enum InboundAdmission {
+    /// Authentication observed the committed swap after the first route check.
+    AwaitingSuccessor(Arc<dyn GrpcLifecycleRoute>),
     /// Admitted now. `permit` is `None` for handler-authenticated routes
     /// (`RestoreOfflineBackup`, `RestoreArchivedBackup`, bootstrap
     /// `CreateCapability`), which acquire their inbound permit after decoding
@@ -2043,6 +2083,11 @@ enum InboundAdmission {
         deadline: Instant,
         authenticated: Option<(AuthenticatedPrincipal, Duration)>,
     },
+}
+
+enum InboundAuthentication {
+    AwaitingSuccessor(Arc<dyn GrpcLifecycleRoute>),
+    Checked(Option<(AuthenticatedPrincipal, Duration)>),
 }
 
 impl GrpcApplication {
@@ -2094,7 +2139,10 @@ impl GrpcApplication {
             });
         }
         let authenticated = match self.authenticate_inbound(path, metadata) {
-            Ok(authenticated) => authenticated,
+            Ok(InboundAuthentication::AwaitingSuccessor(route)) => {
+                return Ok(InboundAdmission::AwaitingSuccessor(route));
+            }
+            Ok(InboundAuthentication::Checked(authenticated)) => authenticated,
             Err(status) => {
                 return Err(
                     if let Some((_, app_operation)) = application_query_method(path) {
@@ -2194,15 +2242,13 @@ impl GrpcApplication {
     }
 
     /// Authenticates a request whose route the transport authenticates,
-    /// before it takes any permit (`ADR-0380` Amendment 4 item 1). `Ok(None)`
-    /// when the transport does not authenticate this route, or the database
-    /// cannot authenticate yet and admission answers instead; `Err(Status)`
-    /// when the caller is refused.
+    /// before it takes any permit (`ADR-0380` Amendment 4 item 1). A swap
+    /// observed at authentication remains distinct from other unavailable routes.
     fn authenticate_inbound(
         &self,
         path: &str,
         metadata: &MetadataMap,
-    ) -> Result<Option<(AuthenticatedPrincipal, Duration)>, Status> {
+    ) -> Result<InboundAuthentication, Status> {
         let authenticates = normal_v1_method(path).is_some()
             || application_query_method(path).is_some()
             || ready_maintenance_method(path).is_some()
@@ -2213,7 +2259,7 @@ impl GrpcApplication {
             || (path == "/riffdb.v1.AdminService/CreateCapability"
                 && metadata.contains_key(AUTHORIZATION_METADATA_KEY));
         if !authenticates {
-            return Ok(None);
+            return Ok(InboundAuthentication::Checked(None));
         }
         if path == "/riffdb.v1.ReplicationService/StreamChangelog" && !self.replication_confidential
         {
@@ -2225,7 +2271,16 @@ impl GrpcApplication {
             let _ = retain_normal_request_credential(metadata)?;
         }
         let lifecycle = self.select_lifecycle(metadata)?;
-        Self::authenticate_before_admission(lifecycle.as_ref(), metadata)
+        match lifecycle.admission_security_context() {
+            GrpcAdmissionSecurityContext::Serving(security) => {
+                let authenticated = Self::authenticate_with_security(&security, metadata)?;
+                Ok(InboundAuthentication::Checked(Some(authenticated)))
+            }
+            GrpcAdmissionSecurityContext::AwaitingSuccessor => {
+                Ok(InboundAuthentication::AwaitingSuccessor(lifecycle))
+            }
+            GrpcAdmissionSecurityContext::Unavailable => Ok(InboundAuthentication::Checked(None)),
+        }
     }
 
     /// Checks a control-plane request head (`ADR-0393` decision 4 (a)-(c))
@@ -2344,46 +2399,53 @@ where
         .map_or(request_deadline, |connection| {
             connection.min(request_deadline)
         });
-    if !lifecycle.wait_for_successor_routes(until).await {
-        let now = Instant::now();
-        let status = if caller_deadline.is_some_and(|deadline| now >= deadline) {
-            ParkedCutoverEnd::DeadlineExceeded.status(|_| service_not_ready())
-        } else {
-            cutover_rejection_status(req.uri().path(), &PublicError::storage_unavailable())
-        };
-        return Ok(status.into_http());
-    }
-    // The deadline after the wait is the arrival's, not a fresh one from
-    // `grpc-timeout`; capture `post_swap` so a subsequent gate park subtracts
-    // only the gate wait from the restated header.
-    let post_swap = Instant::now();
-    if !restate_grpc_timeout_after_park(req.headers_mut(), arrival, post_swap) {
-        return Ok(ParkedCutoverEnd::DeadlineExceeded
-            .status(|_| service_not_ready())
-            .into_http());
-    }
-    let metadata = MetadataMap::from_headers(req.headers().clone());
-    match app.admit_inbound(&req, &metadata, Some(lifecycle.as_ref())) {
-        Err(status) => Ok(status.into_http()),
-        Ok(InboundAdmission::Ready {
-            pre_admitted,
-            permit,
-            guard,
-        }) => serve_admitted(inner, req, *pre_admitted, permit, guard).await,
-        Ok(InboundAdmission::Parked {
-            permit,
-            parked,
-            deadline,
-            authenticated,
-        }) => {
-            let park = Park {
-                arrival: post_swap,
+    let mut lifecycle = lifecycle;
+    let mut arrival = arrival;
+    loop {
+        if Instant::now() >= until || !lifecycle.wait_for_successor_routes(until).await {
+            let now = Instant::now();
+            let status = if caller_deadline.is_some_and(|deadline| now >= deadline) {
+                ParkedCutoverEnd::DeadlineExceeded.status(|_| service_not_ready())
+            } else {
+                cutover_rejection_status(req.uri().path(), &PublicError::storage_unavailable())
+            };
+            return Ok(status.into_http());
+        }
+        // The first wait consumes the arrival's budget. Any subsequent wait
+        // or gate park consumes only the remaining budget.
+        let post_swap = Instant::now();
+        if !restate_grpc_timeout_after_park(req.headers_mut(), arrival, post_swap) {
+            return Ok(ParkedCutoverEnd::DeadlineExceeded
+                .status(|_| service_not_ready())
+                .into_http());
+        }
+        let metadata = MetadataMap::from_headers(req.headers().clone());
+        match app.admit_inbound(&req, &metadata, Some(lifecycle.as_ref())) {
+            Err(status) => return Ok(status.into_http()),
+            Ok(InboundAdmission::AwaitingSuccessor(route)) => {
+                lifecycle = route;
+                arrival = post_swap;
+            }
+            Ok(InboundAdmission::Ready {
+                pre_admitted,
+                permit,
+                guard,
+            }) => return serve_admitted(inner, req, *pre_admitted, permit, guard).await,
+            Ok(InboundAdmission::Parked {
                 permit,
                 parked,
-                deadline: deadline.min(request_deadline),
+                deadline,
                 authenticated,
-            };
-            serve_after_park(app, inner, req, park).await
+            }) => {
+                let park = Park {
+                    arrival: post_swap,
+                    permit,
+                    parked,
+                    deadline: deadline.min(request_deadline),
+                    authenticated,
+                };
+                return serve_after_park(app, inner, req, park).await;
+            }
         }
     }
 }

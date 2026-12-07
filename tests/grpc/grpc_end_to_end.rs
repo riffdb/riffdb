@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,7 @@ async fn installation_start_retry_and_observe_cross_authenticated_grpc() {
             ),
         ),
         read_stage_telemetry: None,
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,
@@ -1630,6 +1631,19 @@ struct ActiveRoute {
     service: Arc<dyn ApplicationService>,
     security: CheckedGrpcSecurityContext,
     read_stage_telemetry: Option<Arc<dyn riffdb_service::ServiceTelemetry>>,
+    swap_on_admission: Option<SwapOnAdmission>,
+}
+
+#[derive(Default)]
+struct SwapOnAdmission {
+    withdrawn: AtomicBool,
+    installed: AtomicBool,
+}
+
+impl SwapOnAdmission {
+    fn waiting(&self) -> bool {
+        self.withdrawn.load(Ordering::Acquire) && !self.installed.load(Ordering::Acquire)
+    }
 }
 
 struct DeniedContractMigrationService;
@@ -1675,7 +1689,31 @@ impl riffdb_service::ContractMigrationApplication for DeniedContractMigrationSer
 
 impl GrpcLifecycleRoute for ActiveRoute {
     fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
-        Some(self.security.clone())
+        (!self
+            .swap_on_admission
+            .as_ref()
+            .is_some_and(SwapOnAdmission::waiting))
+        .then(|| self.security.clone())
+    }
+
+    fn awaiting_successor_routes(&self) -> bool {
+        self.swap_on_admission.as_ref().is_some_and(|swap| {
+            // Withdraw the routes after this request's first ready sample,
+            // before the transport next tries to obtain its security context.
+            swap.withdrawn.swap(true, Ordering::AcqRel) && swap.waiting()
+        })
+    }
+
+    fn wait_for_successor_routes(
+        &self,
+        _until: Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async {
+            if let Some(swap) = &self.swap_on_admission {
+                swap.installed.store(true, Ordering::Release);
+            }
+            true
+        })
     }
 
     fn admit_authenticated(
@@ -1719,7 +1757,14 @@ impl GrpcLifecycleRoute for ActiveRoute {
         &self,
         _operation: riffdb_api_grpc::GrpcContractMigrationOperation,
     ) -> Option<Arc<dyn riffdb_service::ContractMigrationApplication>> {
-        Some(Arc::new(DeniedContractMigrationService))
+        (!self
+            .swap_on_admission
+            .as_ref()
+            .is_some_and(SwapOnAdmission::waiting))
+        .then(|| {
+            Arc::new(DeniedContractMigrationService)
+                as Arc<dyn riffdb_service::ContractMigrationApplication>
+        })
     }
 
     fn admit_restore_retry(
@@ -2152,6 +2197,7 @@ async fn projection_variants_and_public_error_cross_real_grpc() {
         service: application_service,
         security,
         read_stage_telemetry: None,
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,
@@ -2297,6 +2343,7 @@ async fn grpc_failure_boundaries_remain_fail_closed_and_exact() {
         service: application_service,
         security,
         read_stage_telemetry: None,
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,
@@ -2487,6 +2534,7 @@ async fn wp137_unary_surface_crosses_authenticated_loopback_grpc() {
         service: application_service,
         security,
         read_stage_telemetry: None,
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,
@@ -3215,6 +3263,7 @@ async fn execute_command_raw_vector_preflight_is_exact_before_prost_allocation()
             ),
         ),
         read_stage_telemetry: None,
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,
@@ -3329,6 +3378,7 @@ async fn execute_batch_carries_per_item_results_over_authenticated_loopback() {
         service: application_service,
         security,
         read_stage_telemetry: None,
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,
@@ -3527,6 +3577,7 @@ async fn execute_query_records_five_residual_read_pipeline_stages() {
         service: application_service,
         security,
         read_stage_telemetry: Some(telemetry),
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,
@@ -3624,6 +3675,77 @@ async fn execute_query_records_five_residual_read_pipeline_stages() {
         .expect("server shut down cleanly");
 }
 
+// req: MIG-022
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migration_status_waits_when_cutover_withdraws_routes_during_authentication() {
+    let database_id =
+        DatabaseId::from_unix_milliseconds_and_random(89, [0x89; 10]).expect("database ID");
+    let environment = Environment::new("grpc-migration-status").expect("environment");
+    let audience = Audience::new("grpc-loopback").expect("audience");
+    let principal = authenticated_principal(database_id, environment.clone(), audience.clone());
+    let route = Arc::new(ActiveRoute {
+        service: Arc::new(ProjectionService::new()),
+        security: CheckedGrpcSecurityContext::new(
+            Arc::new(AcceptingAuthenticator { principal }),
+            AuthenticationContext::new(database_id, environment, audience),
+            Arc::new(CapabilityDigestKeyProvider::parse_document(CAPABILITY_KEYS).expect("keys")),
+        ),
+        read_stage_telemetry: None,
+        swap_on_admission: Some(SwapOnAdmission::default()),
+    });
+    let application = GrpcApplication::new(
+        route.clone(),
+        GrpcRequestLimits::new(Duration::from_secs(30)).expect("request limits"),
+    );
+    let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let incoming = TcpIncoming::bind(loopback).expect("bind listener");
+    let address = incoming.local_addr().expect("listener address");
+    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(application.admin_server())
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = shutdown_receiver.await;
+            }),
+    );
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let mut client = RiffDbClient::from_channel(channel);
+    let metadata =
+        CallMetadata::authenticated(BearerCredential::new(CAPABILITY_TOKEN).expect("credential"));
+    let error = client
+        .get_contract_migration_operation(
+            v1::GetContractMigrationOperationRequest {
+                request_id: request_id(0x81).into_bytes().to_vec(),
+                operation_id: request_id(0x82).into_bytes().to_vec(),
+            },
+            &metadata,
+        )
+        .await
+        .expect_err("the successor's migration handler denies the call");
+    assert_eq!(
+        error.public_error().map(PublicError::kind),
+        Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+        "the RPC must reach the successor's authorization check: {error:?}"
+    );
+    assert!(
+        route
+            .swap_on_admission
+            .as_ref()
+            .unwrap()
+            .installed
+            .load(Ordering::Acquire)
+    );
+    shutdown_sender.send(()).expect("server still running");
+    server
+        .await
+        .expect("server task")
+        .expect("server shut down");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transport_authenticates_and_caps_concurrency_before_decoding_command_and_migration_messages()
  {
@@ -3648,6 +3770,7 @@ async fn transport_authenticates_and_caps_concurrency_before_decoding_command_an
             ),
         ),
         read_stage_telemetry: None,
+        swap_on_admission: None,
     });
     let limits = GrpcRequestLimits::new(Duration::from_secs(30))
         .expect("request limits")
@@ -3912,6 +4035,7 @@ async fn concurrent_named_queries_preserve_carrier_response_across_cache_races()
         service: Arc::clone(&service) as Arc<dyn ApplicationService>,
         security,
         read_stage_telemetry: Some(telemetry),
+        swap_on_admission: None,
     });
     let application = GrpcApplication::new(
         route,

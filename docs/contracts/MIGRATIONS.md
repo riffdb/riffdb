@@ -146,7 +146,9 @@ a permit, so anonymous requests cannot fill the gate or the 256 gRPC inbound
 permits. A request that arrives while the swap has the predecessor's routes
 down has nothing to authenticate against yet: it waits for the successor's
 routes holding no server thread, permit or waiter slot, then authenticates
-and is served. If its deadline passes first, or on a connection that has not
+and is served. This also covers a gRPC migration status request whose route
+is withdrawn after its first readiness check. If its deadline passes first,
+or on a connection that has not
 authenticated yet shortly before the connection's 15 s pre-authentication
 limit (gRPC included), it is answered as retryable storage unavailability,
 whatever its credential: HTTP `503` with code `storage_unavailable`, MCP

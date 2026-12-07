@@ -58,6 +58,7 @@ async fn authenticated_unary_responses_preserve_complete_payload_across_http2_fr
                 ),
             ),
             read_stage_telemetry: None,
+            swap_on_admission: None,
         });
         let application = GrpcApplication::new(
             route,
