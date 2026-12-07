@@ -163,7 +163,7 @@ async fn abandon_saga_impl(
         return Err(invalid_saga_request(ValidationCode::TooLong).into());
     }
     let port = saga_port(&service)?;
-    ensure_caller_can_access_any_saga(&service, context).await?;
+    authorize_saga_before_lookup(&service, context, None, true).await?;
     let Some(current) = wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -175,9 +175,11 @@ async fn abandon_saga_impl(
     else {
         return Ok(GetSagaResult::NotFound);
     };
-    // Only an unscoped full-role orchestrator in the saga's tenant.
-    if !authorize_existing_saga(&service, context, &current).await? {
-        return Err(PublicError::authorization_denied().into());
+    if authorize_visible_saga(&service, context, &current, true)
+        .await?
+        .is_none()
+    {
+        return Ok(GetSagaResult::NotFound);
     }
     // A replay returns the recorded abandon. When it retries the request
     // whose transition is durable but whose terminal audit row was never
@@ -509,22 +511,35 @@ fn authorize_saga_role(
     if role.commands().is_empty() {
         return Err(PublicError::authorization_denied().into());
     }
+    current_saga_authority(service, principal, lineage, saga_name)?
+        .ok_or_else(|| PublicError::authorization_denied().into())
+}
+
+/// Live ExecuteSaga authorization and whether its scope is unbounded by partitions or rows.
+fn current_saga_authority(
+    service: &RiffDbServiceInner,
+    principal: &AuthenticatedPrincipal,
+    lineage: &riffdb_types::ContractLineage,
+    saga_name: &str,
+) -> ServiceResult<Option<bool>> {
     let saga_name =
         riffdb_types::SagaName::new(saga_name).map_err(|_| PublicError::authorization_denied())?;
     let op = OperationRequest::execute_saga(lineage.clone(), saga_name);
     match service.providers.policy.authorize(principal, op) {
-        Ok(Decision::Allow(proof)) => Ok(proof.internal_has_all_partition_scope()
-            && proof.internal_row_policy_authority().is_none()),
-        Ok(Decision::Deny(_)) | Ok(Decision::PrepareCapabilityMutation(_)) => {
-            Err(PublicError::authorization_denied().into())
-        }
+        Ok(Decision::Allow(proof)) => Ok(Some(
+            proof.internal_has_all_partition_scope()
+                && proof.internal_row_policy_authority().is_none(),
+        )),
+        Ok(Decision::Deny(_)) | Ok(Decision::PrepareCapabilityMutation(_)) => Ok(None),
         Err(_) => Err(PublicError::storage_unavailable().into()),
     }
 }
 
-async fn ensure_caller_can_access_any_saga(
+async fn authorize_saga_before_lookup(
     service: &RiffDbServiceInner,
     context: &RequestContext,
+    named_saga: Option<&str>,
+    require_unscoped: bool,
 ) -> ServiceResult<()> {
     let active = wait_with_control(
         context.control(),
@@ -537,35 +552,24 @@ async fn ensure_caller_can_access_any_saga(
     .await
     .map_err(map_wait_error)?
     .map_err(|_| PublicError::storage_unavailable())?;
-    let Some(active) = active else {
-        return Ok(());
-    };
-    let mut saw_any_saga = false;
+    let active = active.ok_or_else(PublicError::authorization_denied)?;
     let lineage = active.pointer().lineage();
+    if let Some(name) = named_saga {
+        return current_saga_authority(service, context.principal(), lineage, name)?
+            .filter(|unscoped| !require_unscoped || *unscoped)
+            .map(|_| ())
+            .ok_or_else(|| PublicError::authorization_denied().into());
+    }
     for bundle in active.serving_window_bundles() {
         for saga_plan in bundle.bundle().schema().saga_plans() {
-            saw_any_saga = true;
-            if let Some(role) = bundle
-                .bundle()
-                .schema()
-                .role_spec(saga_plan.execution_role())
-                && authorize_saga_role(
-                    service,
-                    context.principal(),
-                    lineage,
-                    saga_plan.name(),
-                    role,
-                )
-                .is_ok()
+            if current_saga_authority(service, context.principal(), lineage, saga_plan.name())?
+                .is_some_and(|unscoped| !require_unscoped || unscoped)
             {
                 return Ok(());
             }
         }
     }
-    if saw_any_saga {
-        return Err(PublicError::authorization_denied().into());
-    }
-    Ok(())
+    Err(PublicError::authorization_denied().into())
 }
 
 fn sample_logical_now(principal: &AuthenticatedPrincipal) -> Timestamp {
@@ -625,7 +629,7 @@ async fn start_saga_with_version_impl(
         ));
     };
 
-    let _caller_unscoped = authorize_saga_role(
+    authorize_saga_role(
         &service,
         context.principal(),
         request.lineage(),
@@ -680,37 +684,43 @@ async fn start_saga_with_version_impl(
     } else {
         None
     };
-    let mut candidate = StoredSagaInstanceV2::new(
-        request.saga_id(),
-        service.identity.database_id(),
-        service.identity.environment().clone(),
-        context.principal().tenant_scope().clone(),
-        request.lineage().clone(),
-        bundle.contract_version(),
-        bundle.bundle_hash(),
+    let mut candidate = StoredSagaInstancePartsV2 {
+        saga_id: request.saga_id(),
+        database_id: service.identity.database_id(),
+        environment: service.identity.environment().clone(),
+        tenant_scope: context.principal().tenant_scope().clone(),
+        contract_lineage: request.lineage().clone(),
+        contract_version: bundle.contract_version(),
+        contract_bundle_hash: bundle.bundle_hash(),
         saga_plan_hash,
-        saga_plan.name(),
-        saga_plan.execution_role(),
+        saga_name: saga_plan.name().to_owned(),
+        execution_role: saga_plan.execution_role().to_owned(),
         delegated_actor_id,
         partition_hash,
         caller_idempotency_key,
+        starter_principal_id: context.principal().principal_id().clone(),
+        starter_lineage_id: context.principal().lineage_id(),
         retained_authority,
-        SagaRevision::first(),
-        SagaFencingToken::first(),
-        SagaLifecycleStatusV1::RunningForward,
-        0,
-        false,
-        0,
-        now,
-        initial_lease,
+        revision: SagaRevision::first(),
+        fencing_token: SagaFencingToken::first(),
+        lifecycle_status: SagaLifecycleStatusV1::RunningForward,
+        current_step_index: 0,
+        cancel_requested: false,
+        retry_count: 0,
+        next_wakeup_at: now,
+        lease: initial_lease,
         saga_input_bytes,
-        None,
-        Vec::new(),
-        None,
-        None,
-        now,
-        now,
-    )
+        pending_invocation: None,
+        step_ledger: Vec::new(),
+        terminal_outcome: None,
+        diagnostic_reason: None,
+        created_at: now,
+        updated_at: now,
+        row_format: SagaRowFormatV1::V2,
+        stuck_reason: None,
+        abandon: None,
+    }
+    .build()
     .map_err(|_| invalid_saga_request(ValidationCode::TooLong))?;
     if has_inline_await && let Some(first_step) = saga_plan.steps().first() {
         let first_pending = build_pending_step_invocation(
@@ -724,68 +734,46 @@ async fn start_saga_with_version_impl(
             SagaStepDirectionV1::Forward,
             first_step.forward_command(),
         )?;
-        candidate = StoredSagaInstanceV2::new(
-            candidate.saga_id(),
-            candidate.database_id(),
-            candidate.environment().clone(),
-            candidate.tenant_scope().clone(),
-            candidate.contract_lineage().clone(),
-            candidate.contract_version(),
-            candidate.contract_bundle_hash(),
-            candidate.saga_plan_hash(),
-            candidate.saga_name().to_owned(),
-            candidate.execution_role().to_owned(),
-            candidate.delegated_actor_id().clone(),
-            candidate.partition_hash(),
-            candidate.caller_idempotency_key().clone(),
-            candidate.retained_authority().clone(),
-            candidate.revision(),
-            candidate.fencing_token(),
-            candidate.lifecycle_status(),
-            0,
-            false,
-            0,
-            now,
-            initial_lease,
-            candidate.saga_input_bytes().to_vec(),
-            Some(first_pending),
-            Vec::new(),
-            None,
-            None,
-            now,
-            now,
-        )
-        .map_err(|_| invalid_saga_request(ValidationCode::TooLong))?;
+        let mut parts = candidate.to_parts();
+        parts.pending_invocation = Some(first_pending);
+        candidate = parts
+            .build()
+            .map_err(|_| invalid_saga_request(ValidationCode::TooLong))?;
     }
 
     let admission = wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
-        port.admit_or_get_saga(candidate, context.control()),
+        port.admit_or_get_saga(candidate, saga_plan.saga_id_field(), context.control()),
     )
     .await
     .map_err(map_wait_error)?
     .map_err(|error| map_saga_port_error(&service, error))?;
 
+    if !matches!(admission, SagaAdmissionStorageOutcomeV1::Admitted(_)) {
+        authorize_saga_role(
+            &service,
+            context.principal(),
+            request.lineage(),
+            saga_plan.name(),
+            role_schema,
+        )?;
+    }
     let (disposition, mut current) = match admission {
         SagaAdmissionStorageOutcomeV1::Admitted(admitted) => {
             (StartSagaDisposition::Admitted, *admitted)
         }
         SagaAdmissionStorageOutcomeV1::Replayed(existing) => {
-            authorize_existing_saga(&service, context, &existing).await?;
-            if context.principal().principal_id() != existing.retained_authority().principal_id() {
-                return Err(PublicError::authorization_denied().into());
-            }
             (StartSagaDisposition::Replayed, *existing)
         }
-        SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(existing) => {
-            authorize_existing_saga(&service, context, &existing).await?;
-            if context.principal().principal_id() != existing.retained_authority().principal_id() {
-                return Err(PublicError::authorization_denied().into());
-            }
-            return Err(PublicError::idempotency_key_reuse().into());
+        SagaAdmissionStorageOutcomeV1::KeyHeldByAnotherCapability => {
+            return Err(PublicError::idempotency_key_reuse_with_diagnostic(
+                riffdb_errors::IdempotencyDiagnosticCode::KeyHeldByAnotherCapability,
+            )
+            .into());
         }
-        SagaAdmissionStorageOutcomeV1::ConflictingInstanceId => {
+        SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey
+        | SagaAdmissionStorageOutcomeV1::ConflictingInstanceId => {
             return Err(PublicError::idempotency_key_reuse().into());
         }
     };
@@ -806,6 +794,15 @@ async fn start_saga_with_version_impl(
             freshly_prepared,
         )
         .await?;
+        if disposition == StartSagaDisposition::Replayed {
+            authorize_saga_role(
+                &service,
+                context.principal(),
+                request.lineage(),
+                saga_plan.name(),
+                role_schema,
+            )?;
+        }
     }
 
     if !current.lifecycle_status().is_terminal() {
@@ -824,7 +821,13 @@ async fn get_saga_impl(
     by_identity: Option<&mut ByIdentityScope<'_>>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
-    ensure_caller_can_access_any_saga(&service, context).await?;
+    authorize_saga_before_lookup(
+        &service,
+        context,
+        by_identity.as_ref().and_then(|scope| scope.saga_name),
+        false,
+    )
+    .await?;
     let Some(instance) = wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -839,7 +842,9 @@ async fn get_saga_impl(
         return Ok(result);
     };
 
-    let (_, bundle) = authorize_existing_saga_with_bundle(&service, context, &instance).await?;
+    let Some(bundle) = authorize_visible_saga(&service, context, &instance, false).await? else {
+        return Ok(GetSagaResult::NotFound);
+    };
     if let Some(scope) = by_identity {
         scope.admit(&instance, bundle)?;
     }
@@ -855,7 +860,13 @@ async fn await_saga_impl(
     by_identity: Option<&mut ByIdentityScope<'_>>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
-    ensure_caller_can_access_any_saga(&service, context).await?;
+    authorize_saga_before_lookup(
+        &service,
+        context,
+        by_identity.as_ref().and_then(|scope| scope.saga_name),
+        false,
+    )
+    .await?;
     let Some(initial) = wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -870,7 +881,9 @@ async fn await_saga_impl(
         return Ok(result);
     };
 
-    let (_, bundle) = authorize_existing_saga_with_bundle(&service, context, &initial).await?;
+    let Some(bundle) = authorize_visible_saga(&service, context, &initial, false).await? else {
+        return Ok(GetSagaResult::NotFound);
+    };
     if let Some(scope) = by_identity {
         scope.admit(&initial, bundle)?;
     }
@@ -878,7 +891,7 @@ async fn await_saga_impl(
     let current = if initial.lifecycle_status().is_terminal() || request.maximum_wait().is_zero() {
         initial
     } else {
-        drive_or_await_saga(
+        let observed = drive_or_await_saga(
             &service,
             context.control(),
             initial,
@@ -887,7 +900,15 @@ async fn await_saga_impl(
             None,
             false,
         )
-        .await?
+        .await?;
+        current_saga_authority(
+            &service,
+            context.principal(),
+            observed.contract_lineage(),
+            observed.saga_name(),
+        )?
+        .ok_or_else(PublicError::authorization_denied)?;
+        observed
     };
     let result = GetSagaResult::Found(Box::new(SagaInstanceView::from_stored(&current)));
     ensure_response_budget(&result)?;
@@ -901,7 +922,13 @@ async fn cancel_saga_impl(
     mut by_identity: Option<&mut ByIdentityScope<'_>>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
-    ensure_caller_can_access_any_saga(&service, context).await?;
+    authorize_saga_before_lookup(
+        &service,
+        context,
+        by_identity.as_ref().and_then(|scope| scope.saga_name),
+        false,
+    )
+    .await?;
     let mut current = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -923,7 +950,9 @@ async fn cancel_saga_impl(
 
     for _ in 0..8 {
         // Owner isolation is checked against the revision each attempt replaces.
-        let (_, bundle) = authorize_existing_saga_with_bundle(&service, context, &current).await?;
+        let Some(bundle) = authorize_visible_saga(&service, context, &current, false).await? else {
+            return Ok(GetSagaResult::NotFound);
+        };
         // A saga's name never changes, so a mismatch refuses the first attempt
         // before anything is written.
         if let Some(scope) = by_identity.as_deref_mut() {
@@ -1187,7 +1216,13 @@ async fn resume_saga_impl(
     mut by_identity: Option<&mut ByIdentityScope<'_>>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
-    ensure_caller_can_access_any_saga(&service, context).await?;
+    authorize_saga_before_lookup(
+        &service,
+        context,
+        by_identity.as_ref().and_then(|scope| scope.saga_name),
+        false,
+    )
+    .await?;
     let mut current = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
@@ -1211,7 +1246,9 @@ async fn resume_saga_impl(
         // Owner isolation and the authority decision are both taken against the
         // exact revision this compare-and-swap replaces, so a concurrent status
         // or authority change is re-evaluated, never reused.
-        let (_, bundle) = authorize_existing_saga_with_bundle(&service, context, &current).await?;
+        let Some(bundle) = authorize_visible_saga(&service, context, &current, false).await? else {
+            return Ok(GetSagaResult::NotFound);
+        };
         // A saga's name never changes, so a mismatch refuses the first attempt
         // before anything is written.
         if let Some(scope) = by_identity.as_deref_mut() {
@@ -1325,25 +1362,33 @@ async fn resume_saga_impl(
     Ok(result)
 }
 
-async fn authorize_existing_saga(
+/// Checks visibility before loading the pinned contract or comparing the
+/// requested saga name. A visible saga gets a separate live role check.
+async fn authorize_visible_saga(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     instance: &StoredSagaInstanceV2,
-) -> ServiceResult<bool> {
-    authorize_existing_saga_with_bundle(service, context, instance)
-        .await
-        .map(|(caller_is_unscoped, _)| caller_is_unscoped)
-}
-
-/// Authorizes the caller for an existing saga and returns the instance's
-/// pinned contract bundle that the decision was taken against.
-async fn authorize_existing_saga_with_bundle(
-    service: &RiffDbServiceInner,
-    context: &RequestContext,
-    instance: &StoredSagaInstanceV2,
-) -> ServiceResult<(bool, ValidatedContractBundle)> {
-    if context.principal().tenant_scope() != instance.tenant_scope() {
-        return Err(PublicError::authorization_denied().into());
+    require_unscoped: bool,
+) -> ServiceResult<Option<ValidatedContractBundle>> {
+    let principal = context.principal();
+    if service.identity.database_id() != instance.database_id()
+        || service.identity.environment() != instance.environment()
+        || principal.tenant_scope() != instance.tenant_scope()
+    {
+        return Ok(None);
+    }
+    let starter = principal.principal_id() == instance.starter_principal_id()
+        && principal.lineage_id() == instance.starter_lineage_id();
+    let needs_orchestrator = require_unscoped || !starter;
+    if needs_orchestrator
+        && current_saga_authority(
+            service,
+            principal,
+            instance.contract_lineage(),
+            instance.saga_name(),
+        )? != Some(true)
+    {
+        return Ok(None);
     }
     let bundle = load_saga_bundle(service, context.control(), instance).await?;
     let Some(role_schema) = bundle
@@ -1355,21 +1400,15 @@ async fn authorize_existing_saga_with_bundle(
     };
     let caller_is_unscoped = authorize_saga_role(
         service,
-        context.principal(),
+        principal,
         instance.contract_lineage(),
         instance.saga_name(),
         role_schema,
     )?;
-    // Enforce saga owner isolation (F-76): partition-scoped or row-policy-bound
-    // principals may only inspect, await, cancel, or resume their own sagas.
-    // Only unscoped (`PartitionScope::All`, no row policy) full-role
-    // orchestrators may perform cross-principal recovery.
-    if context.principal().principal_id() != instance.retained_authority().principal_id()
-        && !caller_is_unscoped
-    {
+    if needs_orchestrator && !caller_is_unscoped {
         return Err(PublicError::authorization_denied().into());
     }
-    Ok((caller_is_unscoped, bundle))
+    Ok(Some(bundle))
 }
 
 /// Retained authority a `resume_saga` call leaves on the instance (`F-76`).
@@ -3687,7 +3726,7 @@ pub(crate) async fn try_execute_saga_command(
         Ok(Some(active)) => active,
         Ok(None) => {
             if explicit_op.is_some() {
-                return Err(invalid_saga_request(ValidationCode::InvalidValue).into());
+                return Err(PublicError::authorization_denied().into());
             }
             return Ok(None);
         }

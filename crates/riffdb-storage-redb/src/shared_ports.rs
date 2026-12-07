@@ -1502,8 +1502,10 @@ impl SagaCoordinationRepository for RedbSharedPorts {
     fn admit_or_get_saga(
         &self,
         instance: &StoredSagaInstanceV2,
+        saga_id_field: riffdb_types::FieldId,
     ) -> Result<SagaAdmissionStorageOutcomeV1, StorageError> {
-        self.operational().admit_or_get_saga(instance)
+        self.operational()
+            .admit_or_get_saga(instance, saga_id_field)
     }
 
     fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV2>, StorageError> {

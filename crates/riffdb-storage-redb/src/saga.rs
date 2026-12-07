@@ -13,9 +13,9 @@ use riffdb_storage_api::{
     StoredApplicationInstallationCampaignV1, StoredSagaInstanceV2,
 };
 use riffdb_types::{
-    ApplicationInstallationCampaignId, ApplicationInstallationPlanHash, ContractBundleHash,
-    ContractLineage, ContractVersion, DatabaseId, HashDomain, IdempotencyKey, TenantScope,
-    Timestamp, hash,
+    ActorId, ApplicationInstallationCampaignId, ApplicationInstallationPlanHash,
+    ContractBundleHash, ContractLineage, ContractVersion, DatabaseId, Environment, FieldId,
+    HashDomain, IdempotencyKey, TenantScope, Timestamp, hash,
 };
 use riffdb_types::{SagaInstanceErrorV1, SagaRowFormatV1, is_encoded_saga_instance};
 
@@ -32,7 +32,9 @@ const SAGA_TABLE: JournalTable = JournalTable::ApplicationInstallationCampaigns;
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct SagaAdmissionIndexKey {
     database_id: DatabaseId,
+    environment: Environment,
     tenant_scope: TenantScope,
+    starter_principal_id: ActorId,
     contract_lineage: ContractLineage,
     saga_name: String,
     caller_idempotency_key: IdempotencyKey,
@@ -42,7 +44,9 @@ impl SagaAdmissionIndexKey {
     fn from_instance(instance: &StoredSagaInstanceV2) -> Self {
         Self {
             database_id: instance.database_id(),
+            environment: instance.environment().clone(),
             tenant_scope: instance.tenant_scope().clone(),
+            starter_principal_id: instance.starter_principal_id().clone(),
             contract_lineage: instance.contract_lineage().clone(),
             saga_name: instance.saga_name().to_owned(),
             caller_idempotency_key: instance.caller_idempotency_key().clone(),
@@ -499,7 +503,10 @@ pub(crate) fn visit_legacy_saga_log(
 }
 
 enum SagaWriteRequest {
-    Admit(Box<StoredSagaInstanceV2>),
+    Admit {
+        instance: Box<StoredSagaInstanceV2>,
+        saga_id_field: FieldId,
+    },
     Cas {
         expected: SagaCompareExpectedV1,
         next: Box<StoredSagaInstanceV2>,
@@ -775,10 +782,14 @@ impl RedbOperationalPorts {
 
         for item in batch.iter() {
             let outcome = match &item.request {
-                SagaWriteRequest::Admit(instance) => Self::apply_admit_in_tx(
+                SagaWriteRequest::Admit {
+                    instance,
+                    saga_id_field,
+                } => Self::apply_admit_in_tx(
                     &access,
                     &mut mem_state,
                     &in_store_format(instance, format)?,
+                    *saga_id_field,
                     format,
                     &mut mutation_count,
                 )?
@@ -858,7 +869,7 @@ impl RedbOperationalPorts {
         for item in batch {
             let cloned_err = storage_error(err.kind());
             match &item.request {
-                SagaWriteRequest::Admit(_) => {
+                SagaWriteRequest::Admit { .. } => {
                     item.set_response(SagaWriteResponse::Admit(Err(cloned_err)));
                 }
                 SagaWriteRequest::Cas { .. } => {
@@ -878,6 +889,7 @@ impl RedbOperationalPorts {
         access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
         instance: &StoredSagaInstanceV2,
+        saga_id_field: FieldId,
         format: SagaRowFormatV1,
         mutation_count: &mut usize,
     ) -> Result<Option<SagaAdmissionStorageOutcomeV1>, StorageError> {
@@ -893,27 +905,27 @@ impl RedbOperationalPorts {
             None => Self::read_saga_in_write(access, existing_id, format)?,
         };
         if let Some(existing) = existing_instance {
-            if existing.database_id() == instance.database_id()
-                && existing.tenant_scope() == instance.tenant_scope()
-                && existing.contract_lineage() == instance.contract_lineage()
-                && existing.saga_name() == instance.saga_name()
-                && existing.caller_idempotency_key() == instance.caller_idempotency_key()
-            {
-                if existing.saga_plan_hash() == instance.saga_plan_hash()
-                    && saga_inputs_match_for_idempotent_replay(&existing, instance)
-                {
-                    return Ok(Some(SagaAdmissionStorageOutcomeV1::Replayed(Box::new(
-                        existing,
-                    ))));
-                }
-                return Ok(Some(
-                    SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(Box::new(existing)),
-                ));
-            }
             if indexed.is_none() {
                 return Ok(Some(SagaAdmissionStorageOutcomeV1::ConflictingInstanceId));
             }
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
+            if SagaAdmissionIndexKey::from_instance(&existing) != admission_key {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
+            if existing.starter_lineage_id() != instance.starter_lineage_id() {
+                return Ok(Some(
+                    SagaAdmissionStorageOutcomeV1::KeyHeldByAnotherCapability,
+                ));
+            }
+            if existing.saga_plan_hash() == instance.saga_plan_hash()
+                && saga_inputs_match_for_idempotent_replay(&existing, instance, saga_id_field)
+            {
+                return Ok(Some(SagaAdmissionStorageOutcomeV1::Replayed(Box::new(
+                    existing,
+                ))));
+            }
+            return Ok(Some(
+                SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey,
+            ));
         }
         if indexed.is_some() {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -948,7 +960,7 @@ impl RedbOperationalPorts {
         if current.revision() != expected.revision()
             || !fencing_matches
             || next.fencing_token() < current.fencing_token()
-            || current.contract_lineage() != next.contract_lineage()
+            || !current.has_same_admission_identity(next)
             || current.saga_plan_hash() != next.saga_plan_hash()
         {
             return Ok(Some(SagaCasOutcomeV1::Conflict(Some(Box::new(current)))));
@@ -987,7 +999,7 @@ impl RedbOperationalPorts {
             && next.revision() > current.revision()
             && next.fencing_token() > current.fencing_token()
             && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
-            && current.contract_lineage() == next.contract_lineage()
+            && current.has_same_admission_identity(next)
             && current.saga_plan_hash() == next.saga_plan_hash()
             && current.pending_invocation().is_some_and(|pending| {
                 let scope = &candidates.as_slice()[0];
@@ -1283,10 +1295,8 @@ impl RedbOperationalPorts {
 fn saga_inputs_match_for_idempotent_replay(
     existing: &StoredSagaInstanceV2,
     candidate: &StoredSagaInstanceV2,
+    saga_id_field: FieldId,
 ) -> bool {
-    if existing.saga_input_bytes() == candidate.saga_input_bytes() {
-        return true;
-    }
     let (
         Ok(riffdb_types::CanonicalValue::Record(existing_rec)),
         Ok(riffdb_types::CanonicalValue::Record(candidate_rec)),
@@ -1302,13 +1312,25 @@ fn saga_inputs_match_for_idempotent_replay(
     }
     let existing_uuid = riffdb_types::CanonicalValue::Uuid(existing.saga_id().into_bytes());
     let candidate_uuid = riffdb_types::CanonicalValue::Uuid(candidate.saga_id().into_bytes());
-    existing_rec
+    let mut saw_saga_id = false;
+    let matches = existing_rec
         .fields()
         .iter()
         .zip(candidate_rec.fields().iter())
-        .all(|((ef, ev), (cf, cv))| {
-            ef == cf && (ev == cv || (*ev == existing_uuid && *cv == candidate_uuid))
-        })
+        .all(
+            |((existing_field, existing_value), (candidate_field, candidate_value))| {
+                if existing_field != candidate_field {
+                    return false;
+                }
+                if *existing_field == saga_id_field {
+                    saw_saga_id = true;
+                    *existing_value == existing_uuid && *candidate_value == candidate_uuid
+                } else {
+                    existing_value == candidate_value
+                }
+            },
+        );
+    matches && saw_saga_id
 }
 
 impl SagaCoordinationRepository for RedbOperationalPorts {
@@ -1322,13 +1344,17 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
     fn admit_or_get_saga(
         &self,
         instance: &StoredSagaInstanceV2,
+        saga_id_field: FieldId,
     ) -> Result<SagaAdmissionStorageOutcomeV1, StorageError> {
         if instance.revision() != riffdb_types::SagaRevision::first()
             || instance.fencing_token() != riffdb_types::SagaFencingToken::first()
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        match self.submit_saga_write(SagaWriteRequest::Admit(Box::new(instance.clone()))) {
+        match self.submit_saga_write(SagaWriteRequest::Admit {
+            instance: Box::new(instance.clone()),
+            saga_id_field,
+        }) {
             SagaWriteResponse::Admit(res) => res,
             SagaWriteResponse::Cas(_)
             | SagaWriteResponse::ClaimDue(_)
@@ -1458,9 +1484,10 @@ mod tests {
     };
     use riffdb_types::{
         ActorId, ActorKind, ApplicationInstallationCampaignId, ApplicationInstallationPlanHash,
-        Audience, CapabilityId, ContractBundleHash, ContractLineage, ContractVersion, DatabaseId,
-        Environment, IdempotencyKey, PlanHash, SagaFencingToken, SagaId, SagaLifecycleStatusV1,
-        SagaRetainedAuthorityV1, SagaRevision, StoredSagaInstanceV2, TenantScope, Timestamp,
+        Audience, CanonicalRecord, CanonicalValue, CapabilityId, ContractBundleHash,
+        ContractLineage, ContractVersion, DatabaseId, Environment, FieldId, IdempotencyKey,
+        PlanHash, SagaFencingToken, SagaId, SagaLifecycleStatusV1, SagaRetainedAuthorityV1,
+        SagaRevision, StoredSagaInstanceV2, TenantScope, Timestamp, encode_canonical_record,
         format_saga_delegated_actor_id,
     };
 
@@ -1508,8 +1535,20 @@ mod tests {
             TenantScope::Global,
             now,
         );
+        let saga_id = SagaId::from_bytes(uuid(seed)).expect("saga_id");
+        let saga_input = CanonicalRecord::new(vec![
+            (
+                FieldId::new(1).unwrap(),
+                CanonicalValue::Uuid(saga_id.into_bytes()),
+            ),
+            (
+                FieldId::new(2).unwrap(),
+                CanonicalValue::bytes(input_bytes).unwrap(),
+            ),
+        ])
+        .unwrap();
         let row = StoredSagaInstanceV2::new(
-            SagaId::from_bytes(uuid(seed)).expect("saga_id"),
+            saga_id,
             DatabaseId::from_bytes(uuid(1)).expect("db"),
             Environment::new("prod").expect("env"),
             TenantScope::Global,
@@ -1531,7 +1570,7 @@ mod tests {
             0,
             now,
             None,
-            input_bytes,
+            encode_canonical_record(&saga_input).unwrap(),
             None,
             Vec::new(),
             None,
@@ -1615,22 +1654,28 @@ mod tests {
 
         let s1 = sample_saga(2, "order-1", 10, vec![1, 2, 3]);
         assert_eq!(
-            ports.admit_or_get_saga(&s1).expect("admit"),
+            ports
+                .admit_or_get_saga(&s1, FieldId::new(1).unwrap())
+                .expect("admit"),
             SagaAdmissionStorageOutcomeV1::Admitted(Box::new(s1.clone()))
         );
 
         // Idempotent replay with different SagaId but same caller_idempotency_key returns existing s1.
         let s1_retry = sample_saga(3, "order-1", 10, vec![1, 2, 3]);
         assert_eq!(
-            ports.admit_or_get_saga(&s1_retry).expect("replay"),
+            ports
+                .admit_or_get_saga(&s1_retry, FieldId::new(1).unwrap())
+                .expect("replay"),
             SagaAdmissionStorageOutcomeV1::Replayed(Box::new(s1.clone()))
         );
 
         // Conflicting input bytes on the same caller_idempotency_key is detected.
         let s1_conflict = sample_saga(4, "order-1", 10, vec![9, 9, 9]);
         assert_eq!(
-            ports.admit_or_get_saga(&s1_conflict).expect("conflict"),
-            SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey(Box::new(s1.clone()))
+            ports
+                .admit_or_get_saga(&s1_conflict, FieldId::new(1).unwrap())
+                .expect("conflict"),
+            SagaAdmissionStorageOutcomeV1::ConflictingIdempotencyKey
         );
 
         // Domain separation: ApplicationInstallationCampaignRepository does not see saga rows
@@ -1659,7 +1704,9 @@ mod tests {
 
         // Claim due sagas in partition_hash order.
         let s2 = sample_saga(5, "order-2", 20, vec![4, 5, 6]);
-        ports.admit_or_get_saga(&s2).expect("admit s2");
+        ports
+            .admit_or_get_saga(&s2, FieldId::new(1).unwrap())
+            .expect("admit s2");
         let now = Timestamp::new(1_700_000_005, 0).expect("now");
         let expires = Timestamp::new(1_700_000_035, 0).expect("expires");
         let claimed = ports
@@ -1750,7 +1797,7 @@ mod tests {
 
             let base_active = sample_saga(10, "backup-active-1", 101, vec![10, 20, 30]);
             ports
-                .admit_or_get_saga(&base_active)
+                .admit_or_get_saga(&base_active, FieldId::new(1).unwrap())
                 .expect("admit active saga");
             let claimed = ports
                 .claim_due_sagas(
@@ -1823,7 +1870,7 @@ mod tests {
 
             let base_terminal = sample_saga(11, "backup-terminal-1", 202, vec![40, 50, 60]);
             ports
-                .admit_or_get_saga(&base_terminal)
+                .admit_or_get_saga(&base_terminal, FieldId::new(1).unwrap())
                 .expect("admit terminal saga");
             let committed_step = CommittedSagaStepRecordV1::new(
                 0,

@@ -1442,9 +1442,14 @@ impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPor
     fn admit_or_get_saga(
         &self,
         instance: &riffdb_types::StoredSagaInstanceV2,
+        saga_id_field: riffdb_types::FieldId,
     ) -> Result<riffdb_types::SagaAdmissionStorageOutcomeV1, StorageError> {
         self.with_saga(|ports| {
-            riffdb_storage_api::SagaCoordinationRepository::admit_or_get_saga(ports, instance)
+            riffdb_storage_api::SagaCoordinationRepository::admit_or_get_saga(
+                ports,
+                instance,
+                saga_id_field,
+            )
         })
     }
 

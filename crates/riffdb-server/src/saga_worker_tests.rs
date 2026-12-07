@@ -2352,7 +2352,7 @@ async fn by_identity_saga_answers_carry_the_instance_plan_hash_not_the_active_pl
     let admitted = server
         .real
         .storage
-        .admit_or_get_saga(&older_plan)
+        .admit_or_get_saga(&older_plan, riffdb_types::FieldId::new(1).unwrap())
         .expect("admit the instance under an older plan");
     assert!(
         matches!(

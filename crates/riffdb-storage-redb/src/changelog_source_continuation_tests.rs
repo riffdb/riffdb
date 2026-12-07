@@ -651,7 +651,9 @@ mod an_independent_write_keeps_the_qualification_epoch {
         use riffdb_storage_api::{SagaAdmissionStorageOutcomeV1, SagaCoordinationRepository};
         let saga = saga_instance(seed);
         assert!(matches!(
-            ports.admit_or_get_saga(&saga).unwrap(),
+            ports
+                .admit_or_get_saga(&saga, riffdb_types::FieldId::new(1).unwrap())
+                .unwrap(),
             SagaAdmissionStorageOutcomeV1::Admitted(_)
         ));
         let now = riffdb_types::Timestamp::new(1_700_000_005, 0).unwrap();

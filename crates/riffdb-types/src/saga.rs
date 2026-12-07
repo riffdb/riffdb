@@ -1095,6 +1095,8 @@ pub struct StoredSagaInstanceV2 {
     delegated_actor_id: ActorId,
     partition_hash: u64,
     caller_idempotency_key: IdempotencyKey,
+    starter_principal_id: ActorId,
+    starter_lineage_id: CapabilityId,
     retained_authority: SagaRetainedAuthorityV1,
     revision: SagaRevision,
     fencing_token: SagaFencingToken,
@@ -1135,6 +1137,8 @@ pub struct StoredSagaInstancePartsV2 {
     pub delegated_actor_id: ActorId,
     pub partition_hash: u64,
     pub caller_idempotency_key: IdempotencyKey,
+    pub starter_principal_id: ActorId,
+    pub starter_lineage_id: CapabilityId,
     pub retained_authority: SagaRetainedAuthorityV1,
     pub revision: SagaRevision,
     pub fencing_token: SagaFencingToken,
@@ -1192,6 +1196,8 @@ impl StoredSagaInstanceV2 {
             delegated_actor_id: self.delegated_actor_id.clone(),
             partition_hash: self.partition_hash,
             caller_idempotency_key: self.caller_idempotency_key.clone(),
+            starter_principal_id: self.starter_principal_id.clone(),
+            starter_lineage_id: self.starter_lineage_id,
             retained_authority: self.retained_authority.clone(),
             revision: self.revision,
             fencing_token: self.fencing_token,
@@ -1248,6 +1254,8 @@ impl StoredSagaInstanceV2 {
             parts.created_at,
             parts.updated_at,
         )?;
+        row.starter_principal_id = parts.starter_principal_id;
+        row.starter_lineage_id = parts.starter_lineage_id;
         row.row_format = parts.row_format;
         row.stuck_reason = parts.stuck_reason;
         row.abandon = parts.abandon;
@@ -1267,7 +1275,9 @@ impl StoredSagaInstanceV2 {
     fn validate_format_state(&self) -> Result<(), SagaInstanceErrorV1> {
         let valid = match self.row_format {
             SagaRowFormatV1::V1 => {
-                self.stuck_reason.is_none()
+                self.starter_principal_id == self.retained_authority.principal_id
+                    && self.starter_lineage_id == self.retained_authority.capability_id
+                    && self.stuck_reason.is_none()
                     && self.abandon.is_none()
                     && self
                         .step_ledger
@@ -1437,6 +1447,8 @@ impl StoredSagaInstanceV2 {
             delegated_actor_id,
             partition_hash,
             caller_idempotency_key,
+            starter_principal_id: retained_authority.principal_id.clone(),
+            starter_lineage_id: retained_authority.capability_id,
             retained_authority,
             revision,
             fencing_token,
@@ -1481,6 +1493,31 @@ impl StoredSagaInstanceV2 {
     #[must_use]
     pub const fn tenant_scope(&self) -> &TenantScope {
         &self.tenant_scope
+    }
+
+    /// The authenticated principal that originally admitted the saga.
+    #[must_use]
+    pub const fn starter_principal_id(&self) -> &ActorId {
+        &self.starter_principal_id
+    }
+
+    /// The immutable capability lineage that originally admitted the saga.
+    #[must_use]
+    pub const fn starter_lineage_id(&self) -> CapabilityId {
+        self.starter_lineage_id
+    }
+
+    /// Whether a successor preserves the full admission identity and ownership.
+    #[must_use]
+    pub fn has_same_admission_identity(&self, other: &Self) -> bool {
+        self.database_id == other.database_id
+            && self.environment == other.environment
+            && self.tenant_scope == other.tenant_scope
+            && self.starter_principal_id == other.starter_principal_id
+            && self.starter_lineage_id == other.starter_lineage_id
+            && self.contract_lineage == other.contract_lineage
+            && self.saga_name == other.saga_name
+            && self.caller_idempotency_key == other.caller_idempotency_key
     }
 
     /// Pinned contract lineage.
@@ -1694,6 +1731,10 @@ impl StoredSagaInstanceV2 {
             &mut out,
             self.caller_idempotency_key.expose_secret().as_bytes(),
         );
+        if v2 {
+            encode_bytes(&mut out, self.starter_principal_id.as_str().as_bytes());
+            out.extend_from_slice(self.starter_lineage_id.as_bytes());
+        }
         // Retained authority
         out.extend_from_slice(self.retained_authority.capability_id.as_bytes());
         out.extend_from_slice(
@@ -1844,6 +1885,15 @@ impl StoredSagaInstanceV2 {
         let partition_hash = take_u64(&mut cursor)?;
         let caller_idempotency_key = IdempotencyKey::new(take_string(&mut cursor)?)
             .map_err(|_| SagaInstanceErrorV1::CorruptEncoding)?;
+        let starter_identity = if v2 {
+            let principal_id = ActorId::new(take_string(&mut cursor)?)
+                .map_err(|_| SagaInstanceErrorV1::CorruptEncoding)?;
+            let lineage_id = CapabilityId::from_bytes(take_array::<16>(&mut cursor)?)
+                .map_err(|_| SagaInstanceErrorV1::CorruptEncoding)?;
+            Some((principal_id, lineage_id))
+        } else {
+            None
+        };
         // Retained authority
         let capability_id = CapabilityId::from_bytes(take_array::<16>(&mut cursor)?)
             .map_err(|_| SagaInstanceErrorV1::CorruptEncoding)?;
@@ -2031,6 +2081,10 @@ impl StoredSagaInstanceV2 {
             updated_at,
         )?;
         let mut parts = row.to_parts();
+        if let Some((principal_id, lineage_id)) = starter_identity {
+            parts.starter_principal_id = principal_id;
+            parts.starter_lineage_id = lineage_id;
+        }
         parts.row_format = if v2 {
             SagaRowFormatV1::V2
         } else {
@@ -2241,7 +2295,9 @@ pub enum SagaAdmissionStorageOutcomeV1 {
     /// An existing saga instance matched the exact admission idempotency key, plan hash, and input bytes.
     Replayed(Box<StoredSagaInstanceV2>),
     /// An existing saga instance used the same admission idempotency key with different plan or input bytes.
-    ConflictingIdempotencyKey(Box<StoredSagaInstanceV2>),
+    ConflictingIdempotencyKey,
+    /// The caller's admission key belongs to another capability lineage.
+    KeyHeldByAnotherCapability,
     /// This caller-supplied saga identifier is unavailable for a new admission.
     ConflictingInstanceId,
 }

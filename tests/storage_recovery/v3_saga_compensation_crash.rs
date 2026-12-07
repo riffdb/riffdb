@@ -304,7 +304,9 @@ fn an_abandon_converges_to_one_terminal_row_at_every_crash_point() {
         {
             let ports = open_operational_completed_fixture(RedbStore::open(&path.0).unwrap());
             assert!(matches!(
-                ports.admit_or_get_saga(&parked).unwrap(),
+                ports
+                    .admit_or_get_saga(&parked, riffdb_types::FieldId::new(1).unwrap())
+                    .unwrap(),
                 SagaAdmissionStorageOutcomeV1::Admitted(_)
             ));
         }

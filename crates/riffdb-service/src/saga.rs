@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use riffdb_types::{
     ActorId, CommittedSagaStepRecordV1, ContractBundleHash, ContractLineage, ContractVersion,
-    IdempotencyKey, PendingStepInvocationV1, PlanHash, SagaAdmissionStorageOutcomeV1,
+    FieldId, IdempotencyKey, PendingStepInvocationV1, PlanHash, SagaAdmissionStorageOutcomeV1,
     SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaFencingToken, SagaId,
     SagaLifecycleStatusV1, SagaRevision, SagaTerminalOutcomeRecordV1, StoredSagaInstanceV2,
     Timestamp,
@@ -441,6 +441,7 @@ pub trait SagaCoordinationPort: Send + Sync {
     fn admit_or_get_saga<'a>(
         &'a self,
         instance: StoredSagaInstanceV2,
+        saga_id_field: FieldId,
         control: &'a RequestControl,
     ) -> PortFuture<'a, SagaAdmissionStorageOutcomeV1, SagaPortError>;
 

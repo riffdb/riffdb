@@ -93,7 +93,7 @@ fn v1_row() -> StoredSagaInstanceV2 {
 }
 
 /// [`v1_row`] in the V2 layout: step 0 pinned, step 1 underivable, parked
-/// with `AuthorityUnderivable`.
+/// with `AuthorityUnderivable` after an orchestrator replaces retained authority.
 fn v2_stuck_row() -> StoredSagaInstanceV2 {
     let v1 = v1_row();
     let mut parts = v1.to_parts();
@@ -116,6 +116,15 @@ fn v2_stuck_row() -> StoredSagaInstanceV2 {
     parts.row_format = SagaRowFormatV1::V2;
     let converted = parts.build().expect("v2 row");
     let mut parts = converted.to_parts();
+    parts.retained_authority = SagaRetainedAuthorityV1::new(
+        CapabilityId::from_bytes(uuid(0x25)).expect("recovery capability"),
+        NonZeroU64::MIN,
+        ActorId::new("recovery-orchestrator").expect("recovery principal"),
+        ActorKind::Human,
+        Audience::new("riffdb:OrderDesk").expect("audience"),
+        TenantScope::Global,
+        at(1_700_000_010),
+    );
     parts.revision = converted.revision().checked_next().expect("revision");
     parts.lifecycle_status = SagaLifecycleStatusV1::CompensationFailed;
     parts.stuck_reason = Some(SagaCompensationStuckReasonV1::AuthorityUnderivable);

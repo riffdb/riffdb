@@ -328,8 +328,21 @@ operations and sends the request the Rust client sends:
   activated. Each answers with the instance's own identity, never the active
   version's.
 - **Saga name.** A `get`, `await`, `cancel`, or `resume` sent under a compiled
-  saga name must name the instance's saga. Another saga's name is refused as
-  invalid input before anything is written.
+  saga name requires live `ExecuteSaga` permission for that name before the
+  identity lookup. The unnamed CLI form requires permission for at least one
+  serving-window saga. For a visible instance the service rechecks live
+  permission for its pinned saga, then validates the requested name.
+- **Start retries.** The caller key is scoped to the database, environment,
+  tenant, starting principal, contract lineage, and saga name. A retry from the
+  starter's capability lineage replays when the compiled plan and input match.
+  The declared saga identity field may carry a fresh UUID. Each business field
+  must match its original value. A sibling capability that presents the held
+  key receives `IdempotencyKeyReuse` with `KeyHeldByAnotherCapability`.
+- **Visibility.** Within the same database, environment and tenant, the starter's
+  principal and capability lineage can see the saga. An unscoped orchestrator
+  with permission for the instance's saga can also see it. An invisible saga
+  answers as absent. Use `riffdb capability rotate` to carry saga access to a
+  replacement credential.
 - **Waits.** A wait is a Rust `Duration`, a Go `time.Duration`, a Python
   `timedelta`, or TypeScript `bigint` milliseconds. A wait above 30 seconds is
   refused before anything is sent.
@@ -361,16 +374,16 @@ current state, and changes nothing: it does not interrupt the worker executing
 the saga. Which capability the saga runs under afterwards follows one rule:
 
 - The capability the saga already retains may always resume it.
-- A different capability may resume it only if its grant is no wider than the
+- A different capability with access to the saga may resume it only if its grant is no wider than the
   retained one in every dimension (scopes, permissions, field visibility, row
   policy, export, re-import and vector-inspection grants, scan bound, approval
   requirements) and it has the same actor kind and audience. A wider
   capability is denied with `AuthorizationDenied`, whatever the saga's state.
-  Sharing a principal id with the saga's owner grants nothing.
 - A different, no-wider capability becomes the saga's retained authority only
   when the saga is `BlockedAuthority`. Expiry is not compared, so a renewed
   capability can take over from an expired one; every step still checks that
-  the retained capability is currently valid.
+  the retained capability is currently valid. The original starter identity
+  continues to govern admission and visibility after reassignment.
 
 **Cancel.** `cancel_saga` records a durable cancel request and starts reverse
 compensation as soon as no step is pending. A saga with committed effectful
@@ -396,32 +409,10 @@ command commit, cancel checks whether the step has a durable outcome:
 Cancel never drops a compensating step, and never drops the pending step of a
 saga that is not `BlockedAuthority`.
 
-**Whose authority compensation runs under.** Every cancel that is accepted
-also decides the capability the saga runs under afterwards, by the rule
-`resume_saga` uses:
-
-- If the caller's capability is the one the saga retains, or a different one
-  whose grant is no wider in every dimension and that has the same actor kind
-  and audience, it becomes the saga's retained capability. Compensation then
-  runs under the canceller's capability, so a saga whose own capability was
-  revoked or has expired terminates through that one cancel call.
-- If the caller's capability is wider, which is the usual case for an unscoped
-  orchestrator cancelling another principal's saga, the cancel is still
-  recorded and the blocked step is still dropped, but the retained capability
-  is left as it was. Authority never widens. If the retained capability can no
-  longer be authorised, the saga parks `BlockedAuthority` on the compensating
-  step until a no-wider capability resumes or cancels it.
-
-Each compensating command still passes ordinary command authorization under
-the saga's capability. A canceller whose capability is no wider but cannot
-execute a compensating command, for example because it does not cover that
-step's partition, leaves the saga parked `BlockedAuthority` with
-`diagnostic_reason` naming the denial. Because authority only narrows, a
-capability that could execute the command is then wider than the saga's and
-cannot take it over: cancel with a capability that covers every step the saga
-has committed. A saga blocked before any step had an effect needs no
-compensation and ends with the cancel call whoever cancels it. A revoked or
-expired capability never authorises another step.
+**Whose authority compensation runs under.** Each compensation uses the
+authority pinned by its committed forward step and passes the compensation
+checks below. The starter's lineage or an unscoped orchestrator can request
+cancel. The retained capability continues to govern forward execution.
 
 While a saga is not terminal, `riffdb contract retire-before` refuses the
 versions it is pinned to. Cancelling a blocked saga is how an operator
@@ -481,10 +472,10 @@ riffdb saga abandon --saga-id 018f0000-0000-7000-8000-010203040506 \
 
 Abandon is not available over MCP or the application SDKs. The caller must be
 an unscoped orchestrator of the saga's role in the saga's tenant, which means
-partition scope `all` and no row policy. A scoped principal, even the saga's
-owner, is refused with `AuthorizationDenied`. Abandon is refused with a
-validation error for any saga that is not `CompensationFailed`, because its
-compensation can still run. The reason must be 1 to 1,024 bytes.
+partition scope `all` and no row policy. Before looking up the identity, the
+service requires this scope and live `ExecuteSaga` permission for a serving-window
+saga. An invisible identity answers as absent. A visible saga must be in
+`CompensationFailed`. The reason must be 1 to 1,024 bytes.
 
 Abandon, the four reasons above and compensation under the pinned capability
 exist on every store this release opens, because it creates and opens only

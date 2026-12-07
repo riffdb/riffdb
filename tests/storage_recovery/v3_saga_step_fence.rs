@@ -168,7 +168,9 @@ fn gate_held(ports: &RedbOperationalPorts) -> bool {
 fn admit_running(ports: &RedbOperationalPorts) -> StoredSagaInstanceV2 {
     let admitted = running(SagaRevision::first(), SagaFencingToken::first());
     assert_eq!(
-        ports.admit_or_get_saga(&admitted).unwrap(),
+        ports
+            .admit_or_get_saga(&admitted, riffdb_types::FieldId::new(1).unwrap())
+            .unwrap(),
         SagaAdmissionStorageOutcomeV1::Admitted(Box::new(admitted.clone()))
     );
     admitted

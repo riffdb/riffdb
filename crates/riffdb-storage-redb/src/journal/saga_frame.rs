@@ -76,7 +76,7 @@ pub(super) fn apply_saga_put(
                 .ok_or(JournalIoError::Corrupt)?;
             if before.revision() >= after.revision()
                 || before.fencing_token() > after.fencing_token()
-                || before.contract_lineage() != after.contract_lineage()
+                || !before.has_same_admission_identity(&after)
                 || before.saga_plan_hash() != after.saga_plan_hash()
             {
                 return Err(JournalIoError::Corrupt);

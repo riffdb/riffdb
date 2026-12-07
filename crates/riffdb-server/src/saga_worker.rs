@@ -15,7 +15,7 @@ use riffdb_service::{
 };
 use riffdb_storage_api::{SagaCoordinationRepository, StorageError, StorageErrorKind};
 use riffdb_types::{
-    DatabaseId, Environment, PendingStepInvocationV1, SagaAdmissionStorageOutcomeV1,
+    DatabaseId, Environment, FieldId, PendingStepInvocationV1, SagaAdmissionStorageOutcomeV1,
     SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaId, SagaRevision,
     StoredSagaInstanceV2, Timestamp,
 };
@@ -92,7 +92,11 @@ impl fmt::Debug for SagaWorkNotification {
 
 /// Bounded blocking adapter over authoritative saga coordination storage.
 pub(crate) struct ServerSagaCoordinator {
-    admit: BlockingPortExecutor<StoredSagaInstanceV2, SagaAdmissionStorageOutcomeV1, SagaPortError>,
+    admit: BlockingPortExecutor<
+        (StoredSagaInstanceV2, FieldId),
+        SagaAdmissionStorageOutcomeV1,
+        SagaPortError,
+    >,
     read: BlockingPortExecutor<SagaId, Option<StoredSagaInstanceV2>, SagaPortError>,
     commit_capability: BlockingPortExecutor<
         riffdb_types::RequestId,
@@ -163,9 +167,9 @@ impl ServerSagaCoordinator {
                     )
                     .map_err(map_storage_error)
             }),
-            admit: driver.executor(move |candidate| {
+            admit: driver.executor(move |(candidate, saga_id_field)| {
                 admit_storage
-                    .admit_or_get_saga(&candidate)
+                    .admit_or_get_saga(&candidate, saga_id_field)
                     .map_err(map_storage_error)
             }),
             read: driver.executor(move |saga_id| {
@@ -190,13 +194,14 @@ impl SagaCoordinationPort for ServerSagaCoordinator {
     fn admit_or_get_saga(
         &self,
         candidate: StoredSagaInstanceV2,
+        saga_id_field: FieldId,
         control: &RequestControl,
     ) -> PortFuture<'_, SagaAdmissionStorageOutcomeV1, SagaPortError> {
         let permit = self.admit.reserve(control);
         Box::pin(async move {
             let permit = permit.map_err(|_| SagaPortError::Unavailable)?;
             permit
-                .submit(candidate)
+                .submit((candidate, saga_id_field))
                 .map_err(|_| SagaPortError::Unavailable)?
                 .completion()
                 .await

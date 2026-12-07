@@ -1,6 +1,5 @@
 //! Authoritative saga coordination storage contract (`ADR-0334`).
 
-use riffdb_types::Timestamp;
 pub use riffdb_types::{
     CommittedSagaStepRecordV1, MAX_SAGA_INPUT_BYTES_V1, MAX_SAGA_RETAINED_OUTCOME_BYTES_V1,
     MAX_SAGA_RETRY_COUNT_V1, MAX_SAGA_STEP_LEDGER_ENTRIES_V1, MAX_SAGA_STEPS_V1,
@@ -12,16 +11,18 @@ pub use riffdb_types::{
     compute_saga_partition_hash, derive_saga_step_idempotency_key,
     derive_saga_step_idempotency_uuid, format_saga_delegated_actor_id, is_encoded_saga_instance_v1,
 };
+use riffdb_types::{FieldId, Timestamp};
 
 use crate::{IdempotencyLookupCandidatesV1, StorageError};
 
 /// Authoritative storage port for durable multi-step saga coordination (`ADR-0334`).
 pub trait SagaCoordinationRepository {
-    /// Atomically admits a new saga instance or replays/rejects an existing instance
-    /// matching `(database_id, tenant_scope, contract_lineage, saga_name, caller_idempotency_key)`.
+    /// Atomically admits, replays, or rejects a saga under its starter's admission identity.
+    /// The plan's declared `saga_id_field` is the only field exempted on a replay.
     fn admit_or_get_saga(
         &self,
         instance: &StoredSagaInstanceV2,
+        saga_id_field: FieldId,
     ) -> Result<SagaAdmissionStorageOutcomeV1, StorageError>;
 
     /// Reads the current durable state of one saga instance by its UUIDv7 identifier.

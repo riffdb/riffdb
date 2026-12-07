@@ -120,7 +120,9 @@ fn standard_saga_admit_and_cas_publish_through_journal() {
     let next = saga_instance(initial.revision().checked_next().unwrap());
 
     assert_eq!(
-        ports.admit_or_get_saga(&initial).unwrap(),
+        ports
+            .admit_or_get_saga(&initial, riffdb_types::FieldId::new(1).unwrap())
+            .unwrap(),
         SagaAdmissionStorageOutcomeV1::Admitted(Box::new(initial.clone()))
     );
     let admission = receiver.try_recv().ok();
@@ -205,7 +207,9 @@ fn saga_journal_crash_child() {
     let initial = saga_instance(riffdb_types::SagaRevision::first());
     let next = saga_instance(initial.revision().checked_next().unwrap());
     assert!(matches!(
-        ports.admit_or_get_saga(&initial).unwrap(),
+        ports
+            .admit_or_get_saga(&initial, riffdb_types::FieldId::new(1).unwrap())
+            .unwrap(),
         riffdb_storage_api::SagaAdmissionStorageOutcomeV1::Admitted(_)
     ));
     assert!(
@@ -305,7 +309,9 @@ fn saga_journal_crashes_preserve_exact_state_and_v3_receipts() {
             assert_eq!(ports.read_saga(id).unwrap(), expected_state);
             if saga_receipt_count == 2 {
                 assert_eq!(
-                    ports.admit_or_get_saga(&initial).unwrap(),
+                    ports
+                        .admit_or_get_saga(&initial, riffdb_types::FieldId::new(1).unwrap())
+                        .unwrap(),
                     SagaAdmissionStorageOutcomeV1::Replayed(Box::new(next.clone()))
                 );
                 let expected =
@@ -396,8 +402,12 @@ fn saga_journal_state_replicates_and_survives_physical_backup_restore() {
     let active = saga_instance(revision);
     let admitted = saga_with_state(0x23, "order-2", revision, false);
     let terminal = saga_with_state(0x23, "order-2", revision.checked_next().unwrap(), true);
-    ports.admit_or_get_saga(&active).unwrap();
-    ports.admit_or_get_saga(&admitted).unwrap();
+    ports
+        .admit_or_get_saga(&active, riffdb_types::FieldId::new(1).unwrap())
+        .unwrap();
+    ports
+        .admit_or_get_saga(&admitted, riffdb_types::FieldId::new(1).unwrap())
+        .unwrap();
     ports
         .compare_and_swap_saga(
             SagaCompareExpectedV1::fenced(admitted.revision(), admitted.fencing_token()),

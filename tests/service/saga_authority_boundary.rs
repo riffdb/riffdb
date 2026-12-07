@@ -262,6 +262,41 @@ impl Fixture<'_> {
         Ok(metadata)
     }
 
+    async fn rotate_capability(
+        &self,
+        predecessor: &str,
+        stem: &str,
+        revoke_old: bool,
+    ) -> TestResult<CallMetadata> {
+        let output = self.ws.root().join(format!("{stem}-rotated.credential"));
+        let inventory = self
+            .ws
+            .root()
+            .join(format!("{stem}.credential.inventory.json"));
+        let request = self.ws.root().join(format!("{stem}-cap.json"));
+        let mut args = vec![
+            "--config".into(),
+            self.ws.operator_config_path.clone().into_os_string(),
+            "capability".into(),
+            "rotate".into(),
+            predecessor.into(),
+            "--inventory-file".into(),
+            inventory.into_os_string(),
+            "--request".into(),
+            request.into_os_string(),
+            "--ttl-ms".into(),
+            "3600000".into(),
+            "--credential-output".into(),
+            output.clone().into_os_string(),
+        ];
+        if revoke_old {
+            args.push("--revoke-old".into());
+        }
+        require_cli_success(run_cli(args, None)?, "rotate saga starter capability")?;
+        let (_, successor) = self.ws.connect_app_client(&output).await?;
+        Ok(successor)
+    }
+
     fn saga_input(tag: &str, delta_a: i64, delta_b: i64) -> BTreeMap<String, ApplicationValue> {
         BTreeMap::from([
             (
@@ -628,8 +663,18 @@ async fn two_principals_sharing_a_saga_key_admit_independently(
         })
         .await?;
     let parked = uuid_str(14_003);
-    park_on_step_two_with_live_authority(fixture, &parked, "starter-key-rebind", (1, 1), &starter)
+    fixture.barrier.block_forward_step_after_commit(&parked, 0);
+    fixture
+        .admit(&parked, "starter-key-rebind", 1, 1, &starter)
         .await?;
+    fixture
+        .barrier
+        .wait_forward_step_blocked_after_commit(&parked, 0)
+        .await?;
+    assert_eq!(
+        fixture.settled(&parked, &starter).await?.status,
+        ClientSagaStatus::BlockedAuthority
+    );
     fixture
         .sagas
         .resume_saga(&parked, budget(3), &replacement)
@@ -747,36 +792,24 @@ async fn a_rotated_capability_replays_and_controls_its_predecessors_saga(
         .await?;
     let resume = uuid_str(14_021);
     let cancel = uuid_str(14_022);
-    park_on_step_two_with_live_authority(fixture, &resume, "saga-rotation-resume", (1, 1), &owner)
+    for (id, key) in [
+        (&resume, "saga-rotation-resume"),
+        (&cancel, "saga-rotation-cancel"),
+    ] {
+        fixture.barrier.block_forward_step_after_commit(id, 0);
+        fixture.admit(id, key, 1, 1, &owner).await?;
+        fixture
+            .barrier
+            .wait_forward_step_blocked_after_commit(id, 0)
+            .await?;
+        assert_eq!(
+            fixture.settled(id, &owner).await?.status,
+            ClientSagaStatus::BlockedAuthority
+        );
+    }
+    let successor = fixture
+        .rotate_capability(&predecessor, "rotated-saga-owner", false)
         .await?;
-    park_on_step_two_with_live_authority(fixture, &cancel, "saga-rotation-cancel", (1, 1), &owner)
-        .await?;
-    let output = fixture.ws.root().join("rotated-saga-successor.credential");
-    let inventory = fixture
-        .ws
-        .root()
-        .join("rotated-saga-owner.credential.inventory.json");
-    let request = fixture.ws.root().join("rotated-saga-owner-cap.json");
-    require_cli_success(
-        run_cli(
-            [
-                "--config".into(),
-                fixture.ws.operator_config_path.clone().into_os_string(),
-                "capability".into(),
-                "rotate".into(),
-                predecessor.into(),
-                "--inventory-file".into(),
-                inventory.into_os_string(),
-                "--request".into(),
-                request.into_os_string(),
-                "--credential-output".into(),
-                output.clone().into_os_string(),
-            ],
-            None,
-        )?,
-        "rotate saga starter capability",
-    )?;
-    let (_, successor) = fixture.ws.connect_app_client(&output).await?;
     let sibling = fixture
         .capability(SagaCapability {
             principal_id: "rotated-saga-owner",
@@ -1012,9 +1045,9 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
     cancel_rebinds_a_revoked_sagas_authority_to_a_no_wider_canceller_and_terminates(&mut fixture)
         .await?;
     cancel_terminates_a_saga_whose_capability_expired(&mut fixture).await?;
-    cancel_by_a_narrower_capability_compensates_under_it(&mut fixture).await?;
+    a_narrower_sibling_cannot_cancel_even_with_the_compensation_scope(&mut fixture).await?;
     cancel_by_a_wider_capability_leaves_authority_unchanged(&mut fixture).await?;
-    cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(&mut fixture).await?;
+    a_narrower_sibling_cannot_change_pinned_compensation(&mut fixture).await?;
     resume_racing_cancel_never_drops_a_resubmitted_step(&mut fixture).await?;
     {
         cancel_with_no_handler_parks_no_handler_and_abandon_ends_it(&mut fixture).await?;
@@ -1271,13 +1304,17 @@ fn assert_saga_audit_rows(ws: &TestWorkspace) -> TestResult<()> {
 /// and the owner's executor then completes under the owner's authority.
 async fn resume_of_a_running_saga_changes_nothing(fixture: &mut Fixture<'_>) -> TestResult<()> {
     let both = [ORG_A, ORG_B];
+    let owner_id = uuid_str(9_000);
     let owner = fixture
         .capability(SagaCapability {
             principal_id: "running-owner",
             file_stem: "running-owner",
             organizations: Some(&both),
-            capability_id: None,
+            capability_id: Some(&owner_id),
         })
+        .await?;
+    let successor = fixture
+        .rotate_capability(&owner_id, "running-owner", false)
         .await?;
     // Same principal, different capability, strictly narrower: org_a only.
     let narrower_same_principal = fixture
@@ -1317,7 +1354,7 @@ async fn resume_of_a_running_saga_changes_nothing(fixture: &mut Fixture<'_>) -> 
 
     let resumed = fixture
         .sagas
-        .resume_saga(&saga_id, budget(1), &narrower_same_principal)
+        .resume_saga(&saga_id, budget(1), &successor)
         .await?
         .ok_or("running saga not found on no-wider resume")?;
     assert_eq!(
@@ -1355,36 +1392,36 @@ async fn resume_of_a_running_saga_changes_nothing(fixture: &mut Fixture<'_>) -> 
             &format!("resume of a running saga by a {context}"),
         )?;
     }
-    expect_denied(
-        fixture
-            .sagas
-            .resume_saga(&saga_id, budget(1), &foreign_scoped)
-            .await,
-        "resume by a scoped principal that does not own the saga",
-    )?;
-    expect_denied(
-        fixture
-            .sagas
-            .cancel_saga(&saga_id, budget(1), &foreign_scoped)
-            .await,
-        "cancel by a scoped principal that does not own the saga",
-    )?;
-    expect_denied(
-        fixture
-            .sagas
-            .get_saga(&saga_id, budget(1), &foreign_scoped)
-            .await,
-        "get by a scoped principal that does not own the saga",
-    )?;
+    for invisible in [&foreign_scoped, &narrower_same_principal] {
+        assert_eq!(
+            fixture
+                .sagas
+                .resume_saga(&saga_id, budget(1), invisible)
+                .await?,
+            None
+        );
+        assert_eq!(
+            fixture
+                .sagas
+                .cancel_saga(&saga_id, budget(1), invisible)
+                .await?,
+            None
+        );
+        assert_eq!(
+            fixture
+                .sagas
+                .get_saga(&saga_id, budget(1), invisible)
+                .await?,
+            None
+        );
+    }
     assert_eq!(
         fixture.view(&saga_id, &owner).await?,
         before,
         "denied resume and cancel attempts must leave the running saga untouched"
     );
 
-    // The held executor was never fenced out, and the saga still runs under the
-    // owner's authority: step 2 targets org_b, which the narrower capability
-    // that resumed it could not have reached.
+    // The held executor completes both steps under the original capability.
     fixture.barrier.release_forward_step(&saga_id, 0);
     let terminal = fixture.settled(&saga_id, &owner).await?;
     assert_eq!(
@@ -1412,14 +1449,6 @@ async fn no_wider_capability_replaces_authority_of_a_parked_saga(
             capability_id: Some(&revoked_capability_id),
         })
         .await?;
-    let renewed = fixture
-        .capability(SagaCapability {
-            principal_id: "parked-owner",
-            file_stem: "parked-owner-renewed",
-            organizations: Some(&both),
-            capability_id: None,
-        })
-        .await?;
     let wider_same_principal = fixture
         .capability(SagaCapability {
             principal_id: "parked-owner",
@@ -1436,21 +1465,9 @@ async fn no_wider_capability_replaces_authority_of_a_parked_saga(
     fixture.barrier.hold_forward_step(&saga_id, 1);
     fixture.admit(&saga_id, "parked", 3, 4, &owner).await?;
     fixture.barrier.wait_forward_step_held(&saga_id, 1).await?;
-    require_cli_success(
-        run_cli(
-            [
-                "--config".into(),
-                fixture.ws.operator_config_path.clone().into_os_string(),
-                "capability".into(),
-                "revoke".into(),
-                revoked_capability_id.clone().into(),
-                "--reason".into(),
-                "replaced".into(),
-            ],
-            None,
-        )?,
-        "revoke the saga owner's capability",
-    )?;
+    let renewed = fixture
+        .rotate_capability(&revoked_capability_id, "parked-owner", true)
+        .await?;
     fixture.barrier.release_forward_step(&saga_id, 1);
     let parked = fixture.settled(&saga_id, &renewed).await?;
     assert_eq!(
@@ -1898,14 +1915,7 @@ async fn cancel_rebinds_a_revoked_sagas_authority_to_a_no_wider_canceller_and_te
             capability_id: Some(&revoked_capability_id),
         })
         .await?;
-    let renewed = fixture
-        .capability(SagaCapability {
-            principal_id: "revoked-owner",
-            file_stem: "revoked-owner-renewed",
-            organizations: Some(&both),
-            capability_id: None,
-        })
-        .await?;
+    let observer = fixture.reader_meta.clone();
     let balance_a = fixture.balance(ORG_A, 1).await?;
     let balance_b = fixture.balance(ORG_B, 2).await?;
     let saga_id = uuid_str(608);
@@ -1916,9 +1926,12 @@ async fn cancel_rebinds_a_revoked_sagas_authority_to_a_no_wider_canceller_and_te
         (15, 16),
         &owner,
         &revoked_capability_id,
-        &renewed,
+        &observer,
     )
     .await?;
+    let renewed = fixture
+        .rotate_capability(&revoked_capability_id, "revoked-owner", false)
+        .await?;
 
     let cancelled = fixture
         .sagas
@@ -1946,24 +1959,17 @@ async fn cancel_terminates_a_saga_whose_capability_expired(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
     let both = [ORG_A, ORG_B];
+    let owner_id = uuid_str(9_009);
     let short_lived = fixture
         .capability_with_lifetime(
             SagaCapability {
                 principal_id: "expiring-owner",
                 file_stem: "expiring-owner",
                 organizations: Some(&both),
-                capability_id: None,
+                capability_id: Some(&owner_id),
             },
             5,
         )
-        .await?;
-    let renewed = fixture
-        .capability(SagaCapability {
-            principal_id: "expiring-owner",
-            file_stem: "expiring-owner-renewed",
-            organizations: Some(&both),
-            capability_id: None,
-        })
         .await?;
     let balance_a = fixture.balance(ORG_A, 1).await?;
     let balance_b = fixture.balance(ORG_B, 2).await?;
@@ -1987,6 +1993,9 @@ async fn cancel_terminates_a_saga_whose_capability_expired(
         }
         tokio::task::yield_now().await;
     }
+    let renewed = fixture
+        .rotate_capability(&owner_id, "expiring-owner", false)
+        .await?;
     fixture.barrier.release_forward_step(&saga_id, 1);
     let parked = fixture.settled(&saga_id, &renewed).await?;
     assert_eq!(
@@ -2012,9 +2021,8 @@ async fn cancel_terminates_a_saga_whose_capability_expired(
     Ok(())
 }
 
-/// A canceller whose capability is narrower than the retained one, but still
-/// covers the compensation, takes the saga over and finishes it.
-async fn cancel_by_a_narrower_capability_compensates_under_it(
+/// A sibling with the compensation partition cannot cancel the starter's saga.
+async fn a_narrower_sibling_cannot_cancel_even_with_the_compensation_scope(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
     let owner = fixture
@@ -2038,27 +2046,31 @@ async fn cancel_by_a_narrower_capability_compensates_under_it(
     let saga_id = uuid_str(610);
     park_on_step_two_with_live_authority(fixture, &saga_id, "narrowed", (19, 20), &owner).await?;
 
+    assert_eq!(
+        fixture
+            .sagas
+            .cancel_saga(&saga_id, budget(1), &narrower)
+            .await?,
+        None
+    );
     let cancelled = fixture
         .sagas
-        .cancel_saga(&saga_id, budget(1), &narrower)
+        .cancel_saga(&saga_id, budget(1), &owner)
         .await?
         .ok_or("blocked saga not found on cancel")?;
     assert_eq!(cancelled.status, ClientSagaStatus::Compensating);
-    let terminal = fixture.settled(&saga_id, &narrower).await?;
+    let terminal = fixture.settled(&saga_id, &owner).await?;
     assert_eq!(
         (terminal.status, terminal.step_count),
         (ClientSagaStatus::Compensated, 2),
-        "the narrower capability covers step 1's compensation: {terminal:?}"
+        "step 1 must compensate under its pinned authority: {terminal:?}"
     );
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 38);
     assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
     Ok(())
 }
 
-/// An unscoped orchestrator may cancel any saga of its role, but its wider
-/// capability never becomes the saga's authority: the retained, revoked
-/// capability stays, compensation is denied under it, and a no-wider
-/// capability then resumes the saga to its terminal state.
+/// An unscoped orchestrator can cancel, with compensation using the revoked pin.
 async fn cancel_by_a_wider_capability_leaves_authority_unchanged(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
@@ -2069,14 +2081,6 @@ async fn cancel_by_a_wider_capability_leaves_authority_unchanged(
             file_stem: "widened-owner",
             organizations: Some(&[ORG_A]),
             capability_id: Some(&revoked_capability_id),
-        })
-        .await?;
-    let renewed = fixture
-        .capability(SagaCapability {
-            principal_id: "widened-owner",
-            file_stem: "widened-owner-renewed",
-            organizations: Some(&[ORG_A]),
-            capability_id: None,
         })
         .await?;
     let orchestrator = fixture.reader_meta.clone();
@@ -2090,7 +2094,7 @@ async fn cancel_by_a_wider_capability_leaves_authority_unchanged(
         (21, 22),
         &owner,
         &revoked_capability_id,
-        &renewed,
+        &orchestrator,
     )
     .await?;
 
@@ -2107,7 +2111,6 @@ async fn cancel_by_a_wider_capability_leaves_authority_unchanged(
     finish_cancel_by_a_wider_capability_leaves_authority_unchanged(
         &mut *fixture,
         &saga_id,
-        &renewed,
         &orchestrator,
         balance_a,
         balance_b,
@@ -2115,12 +2118,8 @@ async fn cancel_by_a_wider_capability_leaves_authority_unchanged(
     .await
 }
 
-/// A no-wider canceller whose capability cannot execute the compensating
-/// command becomes the saga's authority all the same. Compensation is then
-/// refused by ordinary command authorization and the saga parks with the
-/// reason. Authority never widens afterwards, so the saga's original, wider
-/// capability can no longer resume it.
-async fn cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(
+/// A sibling missing the compensation partition cannot affect its pinned execution.
+async fn a_narrower_sibling_cannot_change_pinned_compensation(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
     let owner = fixture
@@ -2144,19 +2143,30 @@ async fn cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(
     let saga_id = uuid_str(612);
     park_on_step_two_with_live_authority(fixture, &saga_id, "stranded", (23, 24), &owner).await?;
 
+    assert_eq!(
+        fixture
+            .sagas
+            .cancel_saga(&saga_id, budget(1), &cannot_compensate)
+            .await?,
+        None,
+    );
     let cancelled = fixture
         .sagas
-        .cancel_saga(&saga_id, budget(1), &cannot_compensate)
+        .cancel_saga(&saga_id, budget(1), &fixture.reader_meta)
         .await?
         .ok_or("blocked saga not found on cancel")?;
     assert_eq!(cancelled.status, ClientSagaStatus::Compensating);
-    finish_cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(
-        &mut *fixture,
-        &saga_id,
-        &owner,
-        balance_a,
-    )
-    .await
+    let terminal = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (
+            terminal.status,
+            terminal.step_count,
+            terminal.cancel_requested
+        ),
+        (ClientSagaStatus::Compensated, 2, true),
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 46);
+    Ok(())
 }
 
 /// `ADR-0378` obligation `resume-racing-cancel`, and cancel of a running saga.
@@ -2181,14 +2191,6 @@ async fn resume_racing_cancel_never_drops_a_resubmitted_step(
             capability_id: Some(&revoked_capability_id),
         })
         .await?;
-    let renewed = fixture
-        .capability(SagaCapability {
-            principal_id: "racing-owner",
-            file_stem: "racing-owner-renewed",
-            organizations: Some(&both),
-            capability_id: None,
-        })
-        .await?;
     let balance_a = fixture.balance(ORG_A, 1).await?;
     let balance_b = fixture.balance(ORG_B, 2).await?;
 
@@ -2198,21 +2200,9 @@ async fn resume_racing_cancel_never_drops_a_resubmitted_step(
     fixture.barrier.hold_forward_step(&saga_id, 0);
     fixture.admit(&saga_id, "racing", 13, 14, &owner).await?;
     fixture.barrier.wait_forward_step_held(&saga_id, 0).await?;
-    require_cli_success(
-        run_cli(
-            [
-                "--config".into(),
-                fixture.ws.operator_config_path.clone().into_os_string(),
-                "capability".into(),
-                "revoke".into(),
-                revoked_capability_id.clone().into(),
-                "--reason".into(),
-                "replaced".into(),
-            ],
-            None,
-        )?,
-        "revoke the racing saga owner's capability",
-    )?;
+    let renewed = fixture
+        .rotate_capability(&revoked_capability_id, "racing-owner", true)
+        .await?;
     fixture.barrier.release_forward_step(&saga_id, 0);
     let parked = fixture.settled(&saga_id, &renewed).await?;
     assert_eq!(
@@ -2313,7 +2303,6 @@ async fn resume_racing_cancel_never_drops_a_resubmitted_step(
 async fn finish_cancel_by_a_wider_capability_leaves_authority_unchanged(
     fixture: &mut Fixture<'_>,
     saga_id: &str,
-    renewed: &CallMetadata,
     orchestrator: &CallMetadata,
     balance_a: i64,
     balance_b: i64,
@@ -2321,7 +2310,6 @@ async fn finish_cancel_by_a_wider_capability_leaves_authority_unchanged(
     // Cancel changed no authority, and step 1 compensates under the revoked
     // capability pinned on it: the saga terminates without a resume, and
     // nothing runs under the orchestrator's wider capability.
-    let _ = renewed;
     let terminal = fixture.settled(saga_id, orchestrator).await?;
     assert_eq!(
         (terminal.status, terminal.step_count),
@@ -2330,29 +2318,6 @@ async fn finish_cancel_by_a_wider_capability_leaves_authority_unchanged(
     );
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 42);
     assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
-    Ok(())
-}
-
-/// Catalog V3 (`ADR-0381`) continuation of [`cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason`].
-async fn finish_cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(
-    fixture: &mut Fixture<'_>,
-    saga_id: &str,
-    owner: &CallMetadata,
-    balance_a: i64,
-) -> TestResult<()> {
-    // The canceller's capability never becomes the saga's authority: step 1
-    // compensates under the owner's capability pinned on it.
-    let terminal = fixture.settled(saga_id, owner).await?;
-    assert_eq!(
-        (
-            terminal.status,
-            terminal.step_count,
-            terminal.cancel_requested
-        ),
-        (ClientSagaStatus::Compensated, 2, true),
-        "compensation must run under the pinned capability: {terminal:?}"
-    );
-    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 46);
     Ok(())
 }
 
@@ -2417,21 +2382,12 @@ async fn a_recovered_step_is_pinned_to_its_commit_not_the_resumed_authority(
 ) -> TestResult<()> {
     let both = [ORG_A, ORG_B];
     let committing_capability_id = uuid_str(9_627);
-    let resuming_capability_id = uuid_str(9_628);
     let owner = fixture
         .capability(SagaCapability {
             principal_id: "repin-owner",
             file_stem: "repin-owner",
             organizations: Some(&both),
             capability_id: Some(&committing_capability_id),
-        })
-        .await?;
-    let renewed = fixture
-        .capability(SagaCapability {
-            principal_id: "repin-owner",
-            file_stem: "repin-owner-renewed",
-            organizations: Some(&both),
-            capability_id: Some(&resuming_capability_id),
         })
         .await?;
     let balance_a = fixture.balance(ORG_A, 1).await?;
@@ -2465,6 +2421,9 @@ async fn a_recovered_step_is_pinned_to_its_commit_not_the_resumed_authority(
     );
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 51);
 
+    let renewed = fixture
+        .rotate_capability(&committing_capability_id, "repin-owner", false)
+        .await?;
     fixture
         .sagas
         .resume_saga(&saga_id, budget(1), &renewed)

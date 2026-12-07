@@ -126,7 +126,9 @@ fn an_old_format_saga_row_on_a_catalog_v3_store_is_the_typed_format_error() {
         // The row a catalog V2 binary writes.
         assert!(ports.write_legacy_saga_rows_for_test());
         assert!(matches!(
-            ports.admit_or_get_saga(&saga).unwrap(),
+            ports
+                .admit_or_get_saga(&saga, riffdb_types::FieldId::new(1).unwrap())
+                .unwrap(),
             SagaAdmissionStorageOutcomeV1::Admitted(_)
         ));
         ports
@@ -160,7 +162,7 @@ fn saga_old_format_frame_crash_child() {
         .unwrap(),
     );
     assert!(ports.write_legacy_saga_rows_for_test());
-    let _ = ports.admit_or_get_saga(&saga());
+    let _ = ports.admit_or_get_saga(&saga(), riffdb_types::FieldId::new(1).unwrap());
     panic!("the armed crash after the journal commit did not run");
 }
 
@@ -217,7 +219,9 @@ fn saga_old_format_dirty_row_crash_child() {
     let ports = open_operational_completed_fixture(RedbStore::open(Path::new(&path)).unwrap());
     assert!(ports.write_legacy_saga_rows_for_test());
     assert!(matches!(
-        ports.admit_or_get_saga(&saga()).unwrap(),
+        ports
+            .admit_or_get_saga(&saga(), riffdb_types::FieldId::new(1).unwrap())
+            .unwrap(),
         SagaAdmissionStorageOutcomeV1::Admitted(_)
     ));
     ports
