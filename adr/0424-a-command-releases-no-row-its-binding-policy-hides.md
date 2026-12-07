@@ -52,7 +52,7 @@ obligations:
   - id: OBL-0424-10
     package: WP-1022
     proof: a_hidden_delete_row_answers_absent_whatever_its_cascade_holds
-    says: 'Amendment 1: a delete binding of a hidden cascade parent whose children exceed the read-state bound answers the missing-key outcome, while the same delete over the visible parent answers ResourceLimit.'
+    says: 'Amendment 1 (as amended by Amendment 8): a delete binding of a hidden cascade parent whose children, with the command''s visible reads, exceed the read-state bound answers the missing-key outcome, while the same delete over the visible parent answers ResourceLimit.'
   - id: OBL-0424-11
     package: WP-1022
     proof: a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size
@@ -419,6 +419,18 @@ transition to the write-set sizing only when the hidden child has evidence.
      each.
    - `hidden_cascade_vector_evidence_never_tips_a_bound`: at the write margin and at the evidence
      read-target margin, hidden children with and without evidence give the same answer as none.
+
+### Amendment 8: the second Amendment 1 proof under the 4 MiB write-graph bound (proposed 2026-12-06)
+
+Amendment 1 item 5's second proof (`OBL-0424-10`) has a cascade parent's children alone exceed
+the 16 MiB read-state bound. ADR-0039 Amendment 2 decision 6 and SPEC `DEL-004` refuse at
+compilation any command whose declared write graph, cascade deletes included, can pass 4 MiB, so
+a cascade's children alone can no longer exceed the read-state bound.
+
+1. **Proof.** `a_hidden_delete_row_answers_absent_whatever_its_cascade_holds` (`OBL-0424-10`): a
+   delete binding of a hidden cascade parent whose children, with the command's visible reads,
+   exceed the read-state bound answers the missing-key outcome, while the same delete over the
+   visible parent answers `ResourceLimit`. Amendment 1 item 5 otherwise stands.
 
 ## Options considered
 
