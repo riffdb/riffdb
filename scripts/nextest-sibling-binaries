@@ -12,6 +12,7 @@
 #   RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN
 #                                   `riffdbd-online-cutover-fixture`
 #                                   (riffdb-server with test-fixtures)
+#   RIFFDB_PG_PYTHON_NATIVE         Python native extension (cdylib)
 #
 # Cargo gives a test only its own package's binaries (CARGO_BIN_EXE_*). A
 # test that finds no such binary built beside its own builds one itself,
@@ -76,6 +77,7 @@ provide() {
 
 plain=()
 fixture=false
+python_native=false
 for binary in "$@"; do
   case "$binary" in
     riffdb) plain+=(riffdb-cli:riffdb:RIFFDB_TEST_RIFFDB_BIN) ;;
@@ -83,13 +85,14 @@ for binary in "$@"; do
     riffdbd) plain+=(riffdb-server:riffdbd:RIFFDB_TEST_RIFFDBD_BIN) ;;
     riffdb-driverd) plain+=(riffdb-driver-host:riffdb-driverd:RIFFDB_TEST_RIFFDB_DRIVERD_BIN) ;;
     riffdbd-online-cutover-fixture) fixture=true ;;
+    riffdb-client-python-native) python_native=true ;;
     *)
       printf 'nextest-sibling-binaries: unknown binary: %s\n' "$binary" >&2
       exit 2
       ;;
   esac
 done
-if [[ ${#plain[@]} -eq 0 && "$fixture" == false ]]; then
+if [[ ${#plain[@]} -eq 0 && "$fixture" == false && "$python_native" == false ]]; then
   printf '%s\n' 'usage: nextest-sibling-binaries <binary>...' >&2
   exit 2
 fi
@@ -100,6 +103,25 @@ fi
 if [[ "$fixture" == true ]]; then
   provide nextest-siblings-fixtures test-fixtures \
     riffdb-server:riffdbd-online-cutover-fixture:RIFFDB_TEST_RIFFDBD_ONLINE_CUTOVER_FIXTURE_BIN
+fi
+
+if [[ "$python_native" == true && -z "${RIFFDB_PG_PYTHON_NATIVE:-}" ]]; then
+  "$cargo" build --locked --quiet -p riffdb-client-python-native --lib \
+    --target-dir "$target/nextest-siblings"
+  case "$(uname -s)" in
+    Darwin) native_lib=lib_native.dylib ;;
+    *) native_lib=lib_native.so ;;
+  esac
+  native_path="$target/nextest-siblings/debug/$native_lib"
+  if [[ ! -f "$native_path" ]]; then
+    printf 'nextest-sibling-binaries: not built: %s\n' "$native_lib" >&2
+    exit 1
+  fi
+  lines+=("RIFFDB_PG_PYTHON_NATIVE=$native_path")
+fi
+
+if [[ ${#lines[@]} -eq 0 ]]; then
+  exit 0
 fi
 
 if [[ -n "${NEXTEST_ENV:-}" ]]; then
