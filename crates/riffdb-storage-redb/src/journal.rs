@@ -1309,14 +1309,34 @@ impl JournalMutationBuffer {
                 JournalFrameKind::SagaTransition => {
                     changelog.is_none() || !self.saga_shape.valid(database_id, transition_count)
                 }
-                JournalFrameKind::OutboxTransition | JournalFrameKind::EventConsumerTransition => {
+                JournalFrameKind::OutboxTransition => {
                     changelog.is_none()
                         || command_count != 0
-                        || audit_count != 0
                         || (!self.transition_shape_unchecked()
-                            && !self
-                                .transition_shape
-                                .valid(kind, database_id, transition_count))
+                            && (audit_count != 0
+                                || !self.transition_shape.valid(
+                                    kind,
+                                    database_id,
+                                    transition_count,
+                                    predecessor_administration_sequence,
+                                    covered_administration_sequence,
+                                    audit_count,
+                                )))
+                }
+                JournalFrameKind::EventConsumerTransition => {
+                    changelog.is_none()
+                        || command_count != 0
+                        || (!self.transition_shape_unchecked()
+                            && ((audit_count != 0 && audit_count != 2)
+                                || self.audit_put_count != audit_count
+                                || !self.transition_shape.valid(
+                                    kind,
+                                    database_id,
+                                    transition_count,
+                                    predecessor_administration_sequence,
+                                    covered_administration_sequence,
+                                    audit_count,
+                                )))
                 }
                 JournalFrameKind::ServiceAudit => {
                     transition_count != audit_count
@@ -2046,6 +2066,7 @@ impl JournalFrame {
     /// Encodes one ADR-0418 outbox or event-consumer transition frame: both
     /// frontiers unchanged, the closed shape of `kind`, and its changelog
     /// binding.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_buffered_transition(
         kind: JournalFrameKind,
@@ -2053,6 +2074,36 @@ impl JournalFrame {
         application_sequence: Option<CommitSequence>,
         administration_sequence: Option<AdministrationSequence>,
         transition_count: u16,
+        previous_hash: [u8; HASH_BYTES],
+        mutations: JournalMutationBuffer,
+        changelog: FrameChangelogBinding,
+    ) -> Result<EncodedJournalFrame, JournalCodecError> {
+        Self::encode_buffered_transition_with_audits(
+            kind,
+            database_id,
+            application_sequence,
+            administration_sequence,
+            administration_sequence,
+            transition_count,
+            0,
+            previous_hash,
+            mutations,
+            changelog,
+        )
+    }
+
+    /// Encodes one transition frame, carrying an acknowledgement's `Started`
+    /// and `Succeeded` audit pair when `audit_count == 2` (`ADR-0421`
+    /// decision 5).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_buffered_transition_with_audits(
+        kind: JournalFrameKind,
+        database_id: DatabaseId,
+        application_sequence: Option<CommitSequence>,
+        predecessor_administration_sequence: Option<AdministrationSequence>,
+        covered_administration_sequence: Option<AdministrationSequence>,
+        transition_count: u16,
+        audit_count: u16,
         previous_hash: [u8; HASH_BYTES],
         mutations: JournalMutationBuffer,
         changelog: FrameChangelogBinding,
@@ -2065,11 +2116,11 @@ impl JournalFrame {
             kind,
             application_sequence,
             application_sequence,
-            administration_sequence,
-            administration_sequence,
+            predecessor_administration_sequence,
+            covered_administration_sequence,
             transition_count,
             0,
-            0,
+            audit_count,
             previous_hash,
             Some(changelog),
         )
@@ -2251,14 +2302,39 @@ impl JournalFrame {
                     }
                     !shape.valid(database_id, transition_count)
                 }
-                JournalFrameKind::OutboxTransition | JournalFrameKind::EventConsumerTransition => {
+                JournalFrameKind::OutboxTransition => {
                     let mut shape = transition_frame::TransitionFrameShape::default();
                     for mutation in &mutations {
                         shape.observe(mutation);
                     }
                     command_count != 0
                         || audit_count != 0
-                        || !shape.valid(kind, database_id, transition_count)
+                        || !shape.valid(
+                            kind,
+                            database_id,
+                            transition_count,
+                            predecessor_administration_sequence,
+                            covered_administration_sequence,
+                            audit_count,
+                        )
+                }
+                JournalFrameKind::EventConsumerTransition => {
+                    let mut shape = transition_frame::TransitionFrameShape::default();
+                    for mutation in &mutations {
+                        shape.observe(mutation);
+                    }
+                    command_count != 0
+                        || (audit_count != 0 && audit_count != 2)
+                        || (derive_counts
+                            && mutation_put_count(&mutations, JournalTable::Audit)? != audit_count)
+                        || !shape.valid(
+                            kind,
+                            database_id,
+                            transition_count,
+                            predecessor_administration_sequence,
+                            covered_administration_sequence,
+                            audit_count,
+                        )
                 }
                 JournalFrameKind::SourceReclamation => {
                     transition_count != 1

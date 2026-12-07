@@ -101,9 +101,20 @@ impl RedbWriteAccess {
         self,
         transition: JournaledTransition,
     ) -> Result<(), StorageError> {
+        self.submit_journaled_transition_with_audits(Vec::new(), transition)
+    }
+
+    /// Submits one closed journaled transition frame carrying `results`
+    /// service-audit records (`ADR-0421` decision 5) and returns once it is
+    /// durable by the group sync and its successor is published.
+    pub(crate) fn submit_journaled_transition_with_audits(
+        self,
+        results: Vec<riffdb_storage_api::ServiceAuditAppendResult>,
+        transition: JournaledTransition,
+    ) -> Result<(), StorageError> {
         let label = transition.label();
         let outbox_frame = matches!(transition, JournaledTransition::Outbox { .. });
-        let fence = self.submit_maintenance(Vec::new(), None, None, Some(transition))?;
+        let fence = self.submit_maintenance(results, None, None, Some(transition))?;
         let waiting = std::time::Instant::now();
         fence.wait_labelled(label)?;
         if outbox_frame {
@@ -381,13 +392,15 @@ impl RedbWriteAccess {
                 .as_ref()
                 .and_then(JournaledTransition::frame_kind)
             {
-                crate::journal::JournalFrame::encode_buffered_transition(
+                crate::journal::JournalFrame::encode_buffered_transition_with_audits(
                     frame_kind,
                     runtime.database_id,
                     predecessor_sequence,
                     predecessor_administration_sequence,
+                    covered_administration_sequence,
                     u16::try_from(transition_count)
                         .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?,
+                    audit_count,
                     runtime.last_hash,
                     mutations,
                     frame_changelog_binding(changelog_successor.as_ref())
@@ -526,9 +539,25 @@ impl RedbWriteAccess {
                             .map(|(key, value)| (key.into_vec(), value.into_vec())))
                     },
                 )?;
+            #[cfg(feature = "test-fixtures")]
+            let epoch_before = self
+                .shared
+                .source_continuation_epoch
+                .load(Ordering::Acquire);
             if source_cut.is_some() || changelog_successor.is_none() || !footprint.is_append_only()
             {
                 self.shared.invalidate_source_continuation();
+            }
+            #[cfg(feature = "test-fixtures")]
+            if matches!(transition, Some(JournaledTransition::EventConsumer(_))) && audit_count == 2
+            {
+                let epoch_after = self
+                    .shared
+                    .source_continuation_epoch
+                    .load(Ordering::Acquire);
+                crate::store::changelog_source_control::transaction::qualification_evidence::observe_fused_consumer_frame(
+                    epoch_after != epoch_before,
+                );
             }
             crate::source_usage_footprint::SourceUsageFootprint::require_no_source_overlay(
                 &checkpoint_mutations,

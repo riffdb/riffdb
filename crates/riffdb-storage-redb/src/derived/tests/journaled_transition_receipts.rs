@@ -437,4 +437,274 @@ mod an_independent_write_keeps_the_qualification_epoch {
             write.commit(TransitionLabel::Lease).unwrap();
         });
     }
+
+    // req: CON-004, CON-005, REP-002, REP-006, STO-030
+    #[test]
+    fn on_a_fused_event_consumer_acknowledgement() {
+        let (_path, mut ports, events, walk) = qualified("independent-fused-ack-transition");
+        let id = consumer(11).consumer().identity().clone();
+        let token = riffdb_types::EventLeaseToken::from_bytes([0x4e; 32]);
+        let leased = riffdb_storage_api::coordinate_consumer_lease(
+            &mut ports,
+            riffdb_storage_api::CoordinateConsumerLeaseV1 {
+                identity: id.clone(),
+                partition_hash: PartitionKeyHash::from_bytes([11; 32]),
+                history_incarnation: 1,
+                observed_at: timestamp(10),
+                expires_at: timestamp(100),
+                selected_events: vec![events[0].event_id()],
+                scanned_upper: None,
+                tokens: vec![token],
+                batch_limit: 1,
+                in_flight_limit: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(leased.leases.len(), 1);
+        ports.shared.checkpoint_in_place_for_test().unwrap();
+
+        let observer = RedbOperationalPorts {
+            shared: std::sync::Arc::clone(&ports.shared),
+        };
+        keeps_the_epoch(&observer, &walk, || {
+            let answers = ports
+                .coordinate_event_consumer_acknowledgement_batch(super::fused_batch_request(
+                    &id,
+                    0x77,
+                    vec![(events[0].event_id(), token)],
+                    riffdb_storage_api::ConsumerCheckpointV1::BeforeFirst,
+                    vec![events[0].event_id()],
+                    timestamp(20),
+                ))
+                .unwrap();
+            assert_eq!(
+                answers,
+                vec![riffdb_storage_api::EventConsumerTransitionResultV1::Applied]
+            );
+        });
+    }
+}
+
+fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+    let mut bytes = [seed; 16];
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+fn fused_batch_request(
+    identity: &EventConsumerIdentityV1,
+    req_byte: u8,
+    leases: Vec<(riffdb_types::EventId, riffdb_types::EventLeaseToken)>,
+    prefix_after: riffdb_storage_api::ConsumerCheckpointV1,
+    selected_prefix: Vec<riffdb_types::EventId>,
+    observed_at: Timestamp,
+) -> crate::EventConsumerAcknowledgementBatchV1 {
+    let request_id = riffdb_types::RequestId::from_bytes(uuid_v7_bytes(req_byte)).unwrap();
+    let principal = riffdb_storage_api::AuditPrincipalV1::new(
+        riffdb_types::ActorId::new("parity-consumer").unwrap(),
+        riffdb_types::ActorKind::Human,
+        riffdb_types::CapabilityId::from_bytes(uuid_v7_bytes(0x52)).unwrap(),
+        std::num::NonZeroU64::MIN,
+    );
+    let targets = riffdb_types::ServiceAuditTargetsV1::new(vec![
+        riffdb_types::ServiceAuditTargetV1::EventConsumer {
+            lineage: riffdb_types::ContractLineage::new("legal_spend").unwrap(),
+            module_hash: identity.reactive_module_hash(),
+            operation_name: identity.operation_name().clone(),
+            consumer_identity_hash: riffdb_types::event_consumer_identity_hash(
+                identity.database_id(),
+                identity.reactive_module_hash(),
+                identity.operation_name(),
+                identity.parameter_hash(),
+                identity.consumer_name(),
+            ),
+        },
+    ])
+    .unwrap();
+    let started_audit = riffdb_storage_api::ServiceAuditAppendIntentV1::new(
+        request_id,
+        observed_at,
+        riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+        riffdb_types::ServiceAuditPhaseV1::Started,
+        principal.clone(),
+        riffdb_types::ServiceIngressKindV1::Grpc,
+        targets.clone(),
+        None,
+        riffdb_types::ServiceAuditLinkV1::None,
+    )
+    .unwrap();
+    let succeeded_audit = riffdb_storage_api::ServiceAuditAppendIntentV1::new(
+        request_id,
+        observed_at,
+        riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+        riffdb_types::ServiceAuditPhaseV1::Succeeded,
+        principal,
+        riffdb_types::ServiceIngressKindV1::Grpc,
+        targets,
+        None,
+        riffdb_types::ServiceAuditLinkV1::None,
+    )
+    .unwrap();
+    crate::EventConsumerAcknowledgementBatchV1 {
+        acknowledgement: riffdb_storage_api::CoordinateConsumerAcknowledgementBatchV1 {
+            identity: identity.clone(),
+            leases: leases
+                .into_iter()
+                .map(
+                    |(event_id, token)| riffdb_storage_api::ConsumerAcknowledgementLeaseV1 {
+                        event_id,
+                        token,
+                    },
+                )
+                .collect(),
+            history_incarnation: 1,
+            observed_at,
+            prefix_after,
+            selected_prefix,
+        },
+        evaluation: crate::EventConsumerAcknowledgementEvaluationV1::Evaluate { admission: None },
+        started_audit,
+        succeeded_audit,
+    }
+}
+
+// req: CON-002, CON-003, CON-004, CON-005, CON-007, CON-008, REP-002
+#[test]
+fn standard_and_hardened_fused_acknowledgements_derive_identical_rows_and_receipts() {
+    use riffdb_storage_api::{
+        AuthoritativeStateStepV3, ConsumerCheckpointV1, CoordinateConsumerLeaseV1,
+        EventConsumerTransitionResultV1, ReplicationAuthorityClassV1, coordinate_consumer_lease,
+    };
+
+    let (_standard_path, mut standard) = operational("fused-ack-parity-standard");
+    let (_hardened_path, mut hardened) = operational_hardened("fused-ack-parity-hardened");
+
+    let run = |ports: &mut RedbOperationalPorts| {
+        let events = seed_command(ports, CommitSequence::first(), 3);
+        let id = consumer(17).consumer().identity().clone();
+        let tokens = [
+            riffdb_types::EventLeaseToken::from_bytes([0x11; 32]),
+            riffdb_types::EventLeaseToken::from_bytes([0x22; 32]),
+            riffdb_types::EventLeaseToken::from_bytes([0x33; 32]),
+        ];
+        let selected: Vec<_> = events.iter().map(StoredDurableEventV1::event_id).collect();
+        coordinate_consumer_lease(
+            ports,
+            CoordinateConsumerLeaseV1 {
+                identity: id.clone(),
+                partition_hash: PartitionKeyHash::from_bytes([17; 32]),
+                history_incarnation: 1,
+                observed_at: timestamp(10),
+                expires_at: timestamp(100),
+                selected_events: selected.clone(),
+                scanned_upper: None,
+                tokens: tokens.to_vec(),
+                batch_limit: 3,
+                in_flight_limit: 3,
+            },
+        )
+        .unwrap();
+        let before_ack =
+            crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap())
+                .unwrap()
+                .tail();
+
+        // Applied batch acknowledging events 0 and 2 (leaving event 1 leased +
+        // event 2 as sparse resolution).
+        let applied_answers = ports
+            .coordinate_event_consumer_acknowledgement_batch(fused_batch_request(
+                &id,
+                0xe1,
+                vec![(selected[0], tokens[0]), (selected[2], tokens[2])],
+                ConsumerCheckpointV1::BeforeFirst,
+                selected.clone(),
+                timestamp(20),
+            ))
+            .unwrap();
+        assert_eq!(
+            applied_answers,
+            vec![
+                EventConsumerTransitionResultV1::Applied,
+                EventConsumerTransitionResultV1::Applied,
+            ]
+        );
+
+        // Reused request_id is refused as RequestConflict with nothing written.
+        let conflict = ports
+            .coordinate_event_consumer_acknowledgement_batch(fused_batch_request(
+                &id,
+                0xe1,
+                vec![(selected[1], tokens[1])],
+                ConsumerCheckpointV1::After(selected[0]),
+                vec![selected[1]],
+                timestamp(21),
+            ))
+            .unwrap_err();
+        assert_eq!(conflict.kind(), StorageErrorKind::RequestConflict);
+
+        let after_applied_receipts = receipts_after(ports, before_ack);
+
+        // No-op retry of already-resolved leases under a fresh request_id.
+        let before_noop =
+            crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap())
+                .unwrap()
+                .tail();
+        let noop_answers = ports
+            .coordinate_event_consumer_acknowledgement_batch(fused_batch_request(
+                &id,
+                0xe2,
+                vec![(selected[0], tokens[0]), (selected[2], tokens[2])],
+                ConsumerCheckpointV1::After(selected[0]),
+                vec![selected[1], selected[2]],
+                timestamp(22),
+            ))
+            .unwrap();
+        assert_eq!(
+            noop_answers,
+            vec![
+                EventConsumerTransitionResultV1::AlreadyResolved,
+                EventConsumerTransitionResultV1::AlreadyResolved,
+            ]
+        );
+        let noop_receipts = receipts_after(ports, before_noop);
+
+        // Capture every replicated authoritative row across all namespaces.
+        let snap =
+            crate::changelog::RedbPublishedSnapshot::new(ports.begin_composite_read().unwrap());
+        let mut cursor = snap.authoritative_state_v3().unwrap();
+        let mut rows = Vec::new();
+        while let Some(step) = cursor.next_item().unwrap() {
+            if let AuthoritativeStateStepV3::Row(row) = step
+                && row.namespace().class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative
+            {
+                rows.push((row.namespace(), row.key().to_vec(), row.value().to_vec()));
+            }
+        }
+        (after_applied_receipts, noop_receipts, rows)
+    };
+
+    let (standard_applied, standard_noop, standard_rows) = run(&mut standard);
+    let (hardened_applied, hardened_noop, hardened_rows) = run(&mut hardened);
+
+    assert_eq!(standard_applied.len(), 1);
+    assert_eq!(
+        standard_applied[0].attribution(),
+        ChangelogAttributionV3::EventConsumerTransition
+    );
+    assert_eq!(
+        standard_applied, hardened_applied,
+        "Standard and Hardened fused acknowledgement receipts must be byte-for-byte identical"
+    );
+    assert_eq!(standard_noop.len(), 1);
+    assert_eq!(hardened_noop.len(), 1);
+    assert_eq!(
+        standard_noop[0].mutations(),
+        hardened_noop[0].mutations(),
+        "Standard and Hardened no-op acknowledgement audit pairs must write identical mutations"
+    );
+    assert_eq!(
+        standard_rows, hardened_rows,
+        "Standard and Hardened authoritative rows must match completely"
+    );
 }

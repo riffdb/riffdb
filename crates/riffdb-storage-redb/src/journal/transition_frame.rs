@@ -1,23 +1,40 @@
 //! Closed frame shapes for journaled outbox and event-consumer transitions
-//! (ADR-0418 decision 2).
+//! (`ADR-0418` decision 2, `ADR-0421` decisions 5 and 6).
 //!
 //! An outbox frame holds `OutboxStatus` puts on distinct event keys, each
 //! decoding to a status for its key's event, in exactly one of two shapes
 //! (Amendment 2): one to sixty-four puts of any states, or a combined frame
 //! of one to sixty-four puts to `Delivered` followed by one to sixty-four
-//! puts to `Delivering`. A consumer frame holds
-//! the net change of one consumer identity: one put or delete of its
-//! `EventConsumers` row and puts or deletes of only its changed delivery rows.
-//! Both hold exactly one changelog allocator assignment and no other table.
+//! puts to `Delivering`.
+//!
+//! A consumer frame holds the net change of one consumer identity:
+//! - unfused (`audit_count == 0`): one put or delete of its `EventConsumers`
+//!   row and puts or deletes of only its changed delivery rows, advancing no
+//!   administration sequence;
+//! - fused batched acknowledgement (`audit_count == 2`, `ADR-0421` decision 5):
+//!   the `Started` audit and request-index puts before the consumer transition,
+//!   one `EventConsumers` put and 1 to 64 `EventConsumerDeliveries` deletes (no
+//!   delivery puts), the `Succeeded` audit and request-index puts after the
+//!   consumer transition, and the checked `META_ADMINISTRATION_SEQUENCE`
+//!   allocator advance assigning those two consecutive administration sequences.
+//!
+//! Both kinds hold exactly one changelog allocator assignment and no other table.
 
 use std::collections::BTreeSet;
 
 use riffdb_storage_api::{
+    AdministrationSequenceAllocator, EventConsumerIdentityV1, MAX_CONSUMER_BATCH_ITEMS,
     MAX_CONSUMER_DELIVERY_RECORDS, MAX_OUTBOX_CLAIM_GROUP_ENTRIES, OutboxDeliveryStateV1,
+    StoredAdministrationAuditRecordV1, StoredServiceAuditRecordV1,
 };
-use riffdb_types::{DatabaseId, EventConsumerIdentityHash};
+use riffdb_types::{
+    AdministrationSequence, DatabaseId, EventConsumerIdentityHash, RequestId, ServiceAuditLinkV1,
+    ServiceAuditPhaseV1, ServiceAuditTargetV1, ServiceOperationV1, event_consumer_identity_hash,
+};
+use sha2::{Digest, Sha256};
 
 use super::{JournalFrameKind, JournalMutation, JournalTable};
+use crate::layout::META_ADMINISTRATION_SEQUENCE;
 
 /// The most outbox transitions a frame of any states carries: the larger of
 /// the claim and success group bounds.
@@ -44,6 +61,31 @@ enum OutboxPutState {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConsumerMutationPosition {
+    BeforeConsumerRows,
+    AfterConsumerRows,
+}
+
+#[derive(Debug)]
+struct ObservedAuditRow {
+    record: StoredServiceAuditRecordV1,
+    position: ConsumerMutationPosition,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedAuditIndexRow {
+    request_id: RequestId,
+    sequence: AdministrationSequence,
+    position: ConsumerMutationPosition,
+}
+
+#[derive(Debug)]
+struct ObservedAdminAllocator {
+    expected_hash: [u8; 32],
+    next: AdministrationSequenceAllocator,
+}
+
 /// Streaming observation of one transition frame's mutations.
 #[derive(Debug, Default)]
 pub(super) struct TransitionFrameShape {
@@ -51,12 +93,17 @@ pub(super) struct TransitionFrameShape {
     /// Each outbox put's state class, in frame order.
     outbox_states: Vec<OutboxPutState>,
     consumer: Option<EventConsumerIdentityHash>,
+    consumer_put_identity: Option<EventConsumerIdentityV1>,
     consumer_rows: usize,
     delivery_keys: BTreeSet<Box<[u8]>>,
     delivery_puts: usize,
     delivery_deletes: usize,
     database_ids: BTreeSet<DatabaseId>,
     allocators: usize,
+    audit_rows: Vec<ObservedAuditRow>,
+    audit_index_rows: Vec<ObservedAuditIndexRow>,
+    admin_allocators: Vec<ObservedAdminAllocator>,
+    audit_after_consumer_seen: bool,
     /// A mutation outside both closed shapes.
     foreign: bool,
     /// A consumer-table mutation present in the frame: only a consumer
@@ -64,6 +111,7 @@ pub(super) struct TransitionFrameShape {
     consumer_tables: bool,
     outbox_invalid: bool,
     consumer_invalid: bool,
+    audit_invalid: bool,
 }
 
 impl TransitionFrameShape {
@@ -72,11 +120,22 @@ impl TransitionFrameShape {
             JournalTable::OutboxStatus => self.observe_outbox(mutation),
             JournalTable::EventConsumers => {
                 self.consumer_tables = true;
+                if self.audit_after_consumer_seen {
+                    self.audit_invalid = true;
+                }
                 self.observe_consumer(mutation);
             }
             JournalTable::EventConsumerDeliveries => {
                 self.consumer_tables = true;
+                if self.audit_after_consumer_seen {
+                    self.audit_invalid = true;
+                }
                 self.observe_delivery(mutation);
+            }
+            JournalTable::Audit => self.observe_audit(mutation),
+            JournalTable::AuditByRequest => self.observe_audit_by_request(mutation),
+            JournalTable::Meta if mutation.key() == META_ADMINISTRATION_SEQUENCE.as_bytes() => {
+                self.observe_admin_allocator(mutation);
             }
             JournalTable::Meta
                 if crate::changelog_v3::journal_allocator_assignment(mutation).is_ok() =>
@@ -84,6 +143,104 @@ impl TransitionFrameShape {
                 self.allocators += 1;
             }
             _ => self.foreign = true,
+        }
+    }
+
+    fn current_position(&mut self) -> ConsumerMutationPosition {
+        if self.consumer_tables {
+            self.audit_after_consumer_seen = true;
+            ConsumerMutationPosition::AfterConsumerRows
+        } else {
+            ConsumerMutationPosition::BeforeConsumerRows
+        }
+    }
+
+    fn observe_audit(&mut self, mutation: &JournalMutation) {
+        let position = self.current_position();
+        if self.audit_rows.len() >= 3 || mutation.expected_hash().is_some() {
+            self.audit_invalid = true;
+            return;
+        }
+        let Some(value) = mutation.value() else {
+            self.audit_invalid = true;
+            return;
+        };
+        let Ok(sequence) = crate::keys::decode_audit_key(mutation.key()) else {
+            self.audit_invalid = true;
+            return;
+        };
+        match crate::codec::decode_administration_audit_record_v1(value) {
+            Ok(decoded) => match decoded.value() {
+                StoredAdministrationAuditRecordV1::Service(record)
+                    if record.administration_sequence() == sequence =>
+                {
+                    self.audit_rows.push(ObservedAuditRow {
+                        record: record.clone(),
+                        position,
+                    });
+                }
+                _ => self.audit_invalid = true,
+            },
+            Err(_) => self.audit_invalid = true,
+        }
+    }
+
+    fn observe_audit_by_request(&mut self, mutation: &JournalMutation) {
+        let position = self.current_position();
+        if self.audit_index_rows.len() >= 3 || mutation.expected_hash().is_some() {
+            self.audit_invalid = true;
+            return;
+        }
+        let Some(value) = mutation.value() else {
+            self.audit_invalid = true;
+            return;
+        };
+        let Ok((key_request, key_seq)) = crate::keys::decode_audit_by_request_key(mutation.key())
+        else {
+            self.audit_invalid = true;
+            return;
+        };
+        match crate::codec::decode_service_audit_request_index_v1(value) {
+            Ok(decoded)
+                if decoded.value().request_id() == key_request
+                    && decoded.value().administration_sequence() == key_seq =>
+            {
+                self.audit_index_rows.push(ObservedAuditIndexRow {
+                    request_id: key_request,
+                    sequence: key_seq,
+                    position,
+                });
+            }
+            _ => self.audit_invalid = true,
+        }
+    }
+
+    fn observe_admin_allocator(&mut self, mutation: &JournalMutation) {
+        if !self.admin_allocators.is_empty() {
+            self.audit_invalid = true;
+            return;
+        }
+        let (Some(expected_hash), Some(value)) = (mutation.expected_hash(), mutation.value())
+        else {
+            self.audit_invalid = true;
+            return;
+        };
+        match crate::codec::decode_administration_sequence_allocator_v1(value) {
+            Ok(decoded) => {
+                let next = *decoded.value();
+                let canonical_matches =
+                    crate::codec::encode_administration_sequence_allocator_v1(next)
+                        .is_ok_and(|encoded| encoded.as_bytes() == value);
+                if canonical_matches {
+                    self.admin_allocators.push(ObservedAdminAllocator {
+                        expected_hash,
+                        next,
+                    });
+                } else {
+                    self.audit_invalid = true;
+                }
+            }
+            Err(_) => self.audit_invalid = true,
         }
     }
 
@@ -126,6 +283,7 @@ impl TransitionFrameShape {
                 Ok(consumer) if consumer.value().identity().identity_hash() == identity => {
                     self.database_ids
                         .insert(consumer.value().identity().database_id());
+                    self.consumer_put_identity = Some(consumer.value().identity().clone());
                 }
                 _ => self.consumer_invalid = true,
             }
@@ -183,38 +341,183 @@ impl TransitionFrameShape {
                 .all(|state| *state == OutboxPutState::Delivering)
     }
 
+    fn no_audit_mutations(&self) -> bool {
+        !self.audit_invalid
+            && self.audit_rows.is_empty()
+            && self.audit_index_rows.is_empty()
+            && self.admin_allocators.is_empty()
+    }
+
+    fn fused_acknowledgement_audit_valid(
+        &self,
+        predecessor_administration_sequence: Option<AdministrationSequence>,
+        covered_administration_sequence: Option<AdministrationSequence>,
+    ) -> bool {
+        if self.audit_invalid
+            || self.audit_rows.len() != 2
+            || self.audit_index_rows.len() != 2
+            || self.admin_allocators.len() != 1
+        {
+            return false;
+        }
+        let Some(consumer_identity) = self.consumer_put_identity.as_ref() else {
+            return false;
+        };
+        if self.delivery_puts != 0
+            || !(1..=MAX_CONSUMER_BATCH_ITEMS).contains(&self.delivery_deletes)
+        {
+            return false;
+        }
+        let Some(seq_1) = (match predecessor_administration_sequence {
+            None => Some(AdministrationSequence::first()),
+            Some(prior) => prior.checked_next(),
+        }) else {
+            return false;
+        };
+        let Some(seq_2) = seq_1.checked_next() else {
+            return false;
+        };
+        if covered_administration_sequence != Some(seq_2) {
+            return false;
+        }
+
+        let first = &self.audit_rows[0];
+        let second = &self.audit_rows[1];
+        if first.position != ConsumerMutationPosition::BeforeConsumerRows
+            || second.position != ConsumerMutationPosition::AfterConsumerRows
+        {
+            return false;
+        }
+        let started = &first.record;
+        let succeeded = &second.record;
+        if started.administration_sequence() != seq_1
+            || succeeded.administration_sequence() != seq_2
+            || started.operation() != ServiceOperationV1::AcknowledgeEventStream
+            || succeeded.operation() != ServiceOperationV1::AcknowledgeEventStream
+            || started.phase() != ServiceAuditPhaseV1::Started
+            || succeeded.phase() != ServiceAuditPhaseV1::Succeeded
+            || started.principal().is_none()
+            || started.link() != ServiceAuditLinkV1::None
+            || succeeded.link() != ServiceAuditLinkV1::None
+            || started.request_id() != succeeded.request_id()
+            || started.principal() != succeeded.principal()
+            || started.ingress() != succeeded.ingress()
+            || started.targets() != succeeded.targets()
+            || started.approval_id() != succeeded.approval_id()
+            || started.timestamp() > succeeded.timestamp()
+        {
+            return false;
+        }
+
+        let expected_audit_target_hash = event_consumer_identity_hash(
+            consumer_identity.database_id(),
+            consumer_identity.reactive_module_hash(),
+            consumer_identity.operation_name(),
+            consumer_identity.parameter_hash(),
+            consumer_identity.consumer_name(),
+        );
+        let target_matches = match started.targets().as_slice() {
+            [
+                ServiceAuditTargetV1::EventConsumer {
+                    lineage: _,
+                    module_hash,
+                    operation_name,
+                    consumer_identity_hash,
+                },
+            ] => {
+                *module_hash == consumer_identity.reactive_module_hash()
+                    && operation_name == consumer_identity.operation_name()
+                    && *consumer_identity_hash == expected_audit_target_hash
+            }
+            _ => false,
+        };
+        if !target_matches {
+            return false;
+        }
+
+        if self.audit_index_rows[0]
+            != (ObservedAuditIndexRow {
+                request_id: started.request_id(),
+                sequence: seq_1,
+                position: ConsumerMutationPosition::BeforeConsumerRows,
+            })
+            || self.audit_index_rows[1]
+                != (ObservedAuditIndexRow {
+                    request_id: succeeded.request_id(),
+                    sequence: seq_2,
+                    position: ConsumerMutationPosition::AfterConsumerRows,
+                })
+        {
+            return false;
+        }
+
+        let expected_before = AdministrationSequenceAllocator::Next(seq_1);
+        let Ok(encoded_before) =
+            crate::codec::encode_administration_sequence_allocator_v1(expected_before)
+        else {
+            return false;
+        };
+        let expected_before_hash: [u8; 32] = Sha256::digest(encoded_before.as_bytes()).into();
+        let expected_next = match seq_2.checked_next() {
+            Some(after) => AdministrationSequenceAllocator::Next(after),
+            None => AdministrationSequenceAllocator::Exhausted,
+        };
+        let allocator = &self.admin_allocators[0];
+        allocator.expected_hash == expected_before_hash && allocator.next == expected_next
+    }
+
     /// Whether the frame carried a consumer table, which no other kind may.
     pub(super) const fn consumer_tables_present(&self) -> bool {
         self.consumer_tables
     }
 
     /// Whether the observed mutations form the closed shape of `kind`, whose
-    /// header declares `transition_count` transitions for `database_id`.
+    /// header declares `transition_count` transitions and `audit_count`
+    /// audits for `database_id`.
     pub(super) fn valid(
         &self,
         kind: JournalFrameKind,
         database_id: DatabaseId,
         transition_count: u16,
+        predecessor_administration_sequence: Option<AdministrationSequence>,
+        covered_administration_sequence: Option<AdministrationSequence>,
+        audit_count: u16,
     ) -> bool {
         if self.foreign || self.allocators != 1 {
             return false;
         }
         match kind {
             JournalFrameKind::OutboxTransition => {
-                !self.outbox_invalid
+                audit_count == 0
+                    && self.no_audit_mutations()
+                    && !self.outbox_invalid
                     && self.consumer.is_none()
                     && self.outbox_keys.len() == self.outbox_states.len()
                     && self.outbox_keys.len() == usize::from(transition_count)
                     && self.outbox_shape_closed()
             }
             JournalFrameKind::EventConsumerTransition => {
-                !self.consumer_invalid
+                let base_valid = !self.consumer_invalid
                     && self.outbox_keys.is_empty()
                     && transition_count == 1
                     && self.consumer_rows == 1
                     && self.delivery_puts <= MAX_CONSUMER_DELIVERY_RECORDS
                     && self.delivery_deletes <= MAX_CONSUMER_DELIVERY_RECORDS
-                    && self.database_ids.iter().all(|id| *id == database_id)
+                    && self.database_ids.iter().all(|id| *id == database_id);
+                if !base_valid {
+                    return false;
+                }
+                match audit_count {
+                    0 => {
+                        predecessor_administration_sequence == covered_administration_sequence
+                            && self.no_audit_mutations()
+                    }
+                    2 => self.fused_acknowledgement_audit_valid(
+                        predecessor_administration_sequence,
+                        covered_administration_sequence,
+                    ),
+                    _ => false,
+                }
             }
             JournalFrameKind::Command
             | JournalFrameKind::ServiceAudit

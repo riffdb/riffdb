@@ -663,3 +663,751 @@ fn outbox_frames_take_exactly_the_two_amended_shapes() {
     let altered = reseal(bytes, 61, 0x7f);
     assert!(JournalFrame::decode(&altered).is_err());
 }
+
+fn encode_fused_with(
+    kind: JournalFrameKind,
+    predecessor_admin: Option<riffdb_types::AdministrationSequence>,
+    covered_admin: Option<riffdb_types::AdministrationSequence>,
+    transitions: u16,
+    audit_count: u16,
+    mutations: Vec<JournalMutation>,
+    unchecked: bool,
+) -> Result<Vec<u8>, JournalCodecError> {
+    let mut buffer = JournalMutationBuffer::default();
+    if unchecked {
+        buffer.skip_transition_shape_check();
+    }
+    buffer.extend(mutations)?;
+    JournalFrame::encode_buffered_transition_with_audits(
+        kind,
+        database_id(),
+        CommitSequence::new(9),
+        predecessor_admin,
+        covered_admin,
+        transitions,
+        audit_count,
+        [0x11; HASH_BYTES],
+        buffer,
+        binding(),
+    )
+    .map(|frame| frame.as_bytes().to_vec())
+}
+
+fn admin_seq(n: u64) -> riffdb_types::AdministrationSequence {
+    riffdb_types::AdministrationSequence::new(n).unwrap()
+}
+
+fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+    let mut bytes = [seed; 16];
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+fn fused_audit_record(
+    sequence: u64,
+    request_byte: u8,
+    operation: riffdb_types::ServiceOperationV1,
+    phase: riffdb_types::ServiceAuditPhaseV1,
+    consumer_seed: u8,
+) -> riffdb_storage_api::StoredServiceAuditRecordV1 {
+    let id = identity(consumer_seed);
+    let target_hash = riffdb_types::event_consumer_identity_hash(
+        id.database_id(),
+        id.reactive_module_hash(),
+        id.operation_name(),
+        id.parameter_hash(),
+        id.consumer_name(),
+    );
+    let principal = riffdb_storage_api::AuditPrincipalV1::new(
+        riffdb_types::ActorId::new("fused-consumer-actor").unwrap(),
+        riffdb_types::ActorKind::Human,
+        riffdb_types::CapabilityId::from_bytes(uuid_v7_bytes(0x61)).unwrap(),
+        std::num::NonZeroU64::MIN,
+    );
+    let targets = riffdb_types::ServiceAuditTargetsV1::new(vec![
+        riffdb_types::ServiceAuditTargetV1::EventConsumer {
+            lineage: riffdb_types::ContractLineage::new("legal_spend").unwrap(),
+            module_hash: id.reactive_module_hash(),
+            operation_name: id.operation_name().clone(),
+            consumer_identity_hash: target_hash,
+        },
+    ])
+    .unwrap();
+    let intent = riffdb_storage_api::ServiceAuditAppendIntentV1::new(
+        riffdb_types::RequestId::from_bytes(uuid_v7_bytes(request_byte)).unwrap(),
+        at(1_800_000_050),
+        operation,
+        phase,
+        principal,
+        riffdb_types::ServiceIngressKindV1::Grpc,
+        targets,
+        None,
+        riffdb_types::ServiceAuditLinkV1::None,
+    )
+    .unwrap();
+    riffdb_storage_api::StoredServiceAuditRecordV1::from_intent(admin_seq(sequence), &intent)
+}
+
+fn audit_put(record: &riffdb_storage_api::StoredServiceAuditRecordV1) -> JournalMutation {
+    let encoded = crate::codec::encode_administration_audit_record_v1(
+        &riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(record.clone()),
+    )
+    .unwrap();
+    JournalMutation::put(
+        JournalTable::Audit,
+        crate::keys::encode_audit_key(record.administration_sequence()).to_vec(),
+        encoded.into_bytes(),
+    )
+    .unwrap()
+}
+
+fn audit_index_put(request_byte: u8, sequence: u64) -> JournalMutation {
+    let req = riffdb_types::RequestId::from_bytes(uuid_v7_bytes(request_byte)).unwrap();
+    let seq = admin_seq(sequence);
+    let encoded = crate::codec::encode_service_audit_request_index_v1(
+        riffdb_storage_api::StoredServiceAuditRequestIndexV1::new(req, seq),
+    )
+    .unwrap();
+    JournalMutation::put(
+        JournalTable::AuditByRequest,
+        crate::keys::encode_audit_by_request_key(req, seq).to_vec(),
+        encoded.into_bytes(),
+    )
+    .unwrap()
+}
+
+fn admin_allocator_replace(before_next: u64, after_next: u64) -> JournalMutation {
+    let before = riffdb_storage_api::AdministrationSequenceAllocator::Next(admin_seq(before_next));
+    let after = riffdb_storage_api::AdministrationSequenceAllocator::Next(admin_seq(after_next));
+    JournalMutation::replace(
+        JournalTable::Meta,
+        crate::layout::META_ADMINISTRATION_SEQUENCE.as_bytes(),
+        crate::codec::encode_administration_sequence_allocator_v1(before)
+            .unwrap()
+            .as_bytes(),
+        crate::codec::encode_administration_sequence_allocator_v1(after)
+            .unwrap()
+            .into_bytes(),
+    )
+    .unwrap()
+}
+
+fn fused_consumer_mutations(deletes: usize) -> Vec<JournalMutation> {
+    let started = fused_audit_record(
+        11,
+        0x33,
+        riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+        riffdb_types::ServiceAuditPhaseV1::Started,
+        1,
+    );
+    let succeeded = fused_audit_record(
+        12,
+        0x33,
+        riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+        riffdb_types::ServiceAuditPhaseV1::Succeeded,
+        1,
+    );
+    let mut mutations = vec![
+        audit_put(&started),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+    ];
+    for ordinal in 0..deletes {
+        mutations.push(delivery_delete(
+            1,
+            event(4 + u64::try_from(ordinal).unwrap()),
+        ));
+    }
+    mutations.push(audit_put(&succeeded));
+    mutations.push(audit_index_put(0x33, 12));
+    mutations.push(admin_allocator_replace(11, 13));
+    mutations.push(allocator());
+    mutations
+}
+
+// req: CON-002, CON-003, CON-004, CON-005, CON-007, CON-008
+#[test]
+fn fused_consumer_acknowledgement_v7_vector_is_frozen_and_advances_two_admin_sequences() {
+    let mutations = fused_consumer_mutations(2);
+    let bytes = encode_fused_with(
+        JournalFrameKind::EventConsumerTransition,
+        Some(admin_seq(10)),
+        Some(admin_seq(12)),
+        1,
+        2,
+        mutations.clone(),
+        false,
+    )
+    .unwrap();
+    frozen(
+        "journal-frame-v7-fused-event-consumer-transition.hex",
+        &bytes,
+        include_str!(
+            "../../../../fixtures/compatibility/journal-frame-v7-fused-event-consumer-transition.hex"
+        ),
+    );
+    let (frame, _) = JournalFrame::decode(&bytes).unwrap();
+    assert_eq!(frame.kind(), JournalFrameKind::EventConsumerTransition);
+    assert_eq!(frame.mutations(), mutations.as_slice());
+    assert_eq!(frame.encode().unwrap().as_bytes(), bytes);
+    assert_eq!(frame.predecessor_sequence(), CommitSequence::new(9));
+    assert_eq!(frame.covered_sequence(), CommitSequence::new(9));
+    assert_eq!(
+        frame.predecessor_administration_sequence(),
+        Some(admin_seq(10))
+    );
+    assert_eq!(frame.covered_administration_sequence(), Some(admin_seq(12)));
+    assert_eq!(frame.transition_count(), 1);
+    assert_eq!(frame.command_count(), 0);
+    assert_eq!(frame.audit_count(), 2);
+
+    for (offset, replacement) in [
+        (26, JournalFrameKind::OutboxTransition as u8),
+        (26, JournalFrameKind::ServiceAudit as u8),
+    ] {
+        assert!(JournalFrame::decode(&reseal(bytes.clone(), offset, replacement)).is_err());
+    }
+}
+
+// req: CON-004, CON-005
+#[test]
+fn fused_consumer_acknowledgement_refuses_every_audit_shape_outside_the_closed_pair() {
+    use JournalFrameKind::{EventConsumerTransition as Consumer, OutboxTransition as Outbox};
+    use riffdb_types::{ServiceAuditPhaseV1 as Phase, ServiceOperationV1 as Op};
+
+    let started_11 = fused_audit_record(11, 0x33, Op::AcknowledgeEventStream, Phase::Started, 1);
+    let succeeded_12 =
+        fused_audit_record(12, 0x33, Op::AcknowledgeEventStream, Phase::Succeeded, 1);
+    let succeeded_13 =
+        fused_audit_record(13, 0x33, Op::AcknowledgeEventStream, Phase::Succeeded, 1);
+
+    let single_audit = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        admin_allocator_replace(11, 12),
+        allocator(),
+    ];
+    let three_audits = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&succeeded_12),
+        audit_index_put(0x33, 12),
+        audit_put(&succeeded_13),
+        audit_index_put(0x33, 13),
+        admin_allocator_replace(11, 14),
+        allocator(),
+    ];
+    let wrong_operation = vec![
+        audit_put(&fused_audit_record(
+            11,
+            0x33,
+            Op::ConsumeEventStream,
+            Phase::Started,
+            1,
+        )),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&fused_audit_record(
+            12,
+            0x33,
+            Op::ConsumeEventStream,
+            Phase::Succeeded,
+            1,
+        )),
+        audit_index_put(0x33, 12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let failed_terminal = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&fused_audit_record(
+            12,
+            0x33,
+            Op::AcknowledgeEventStream,
+            Phase::Failed,
+            1,
+        )),
+        audit_index_put(0x33, 12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let mismatched_request = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&fused_audit_record(
+            12,
+            0x44,
+            Op::AcknowledgeEventStream,
+            Phase::Succeeded,
+            1,
+        )),
+        audit_index_put(0x44, 12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let mismatched_target = vec![
+        audit_put(&fused_audit_record(
+            11,
+            0x33,
+            Op::AcknowledgeEventStream,
+            Phase::Started,
+            2,
+        )),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&fused_audit_record(
+            12,
+            0x33,
+            Op::AcknowledgeEventStream,
+            Phase::Succeeded,
+            2,
+        )),
+        audit_index_put(0x33, 12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let both_before = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        audit_put(&succeeded_12),
+        audit_index_put(0x33, 12),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let both_after = vec![
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        audit_put(&succeeded_12),
+        audit_index_put(0x33, 12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let missing_index = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&succeeded_12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let missing_admin_allocator = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&succeeded_12),
+        audit_index_put(0x33, 12),
+        allocator(),
+    ];
+    let wrong_admin_allocator = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_delete(1, event(4)),
+        audit_put(&succeeded_12),
+        audit_index_put(0x33, 12),
+        admin_allocator_replace(11, 14),
+        allocator(),
+    ];
+    let zero_deletes = fused_consumer_mutations(0);
+    let sixty_five_deletes = fused_consumer_mutations(65);
+    let delivery_put_in_fused = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        consumer_put(1),
+        delivery_put(1, event(5)),
+        delivery_delete(1, event(4)),
+        audit_put(&succeeded_12),
+        audit_index_put(0x33, 12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+    let consumer_delete = {
+        let prior = consumer_put(1);
+        let del = JournalMutation::delete_matching(
+            JournalTable::EventConsumers,
+            prior.key().to_vec(),
+            prior.value().unwrap(),
+        )
+        .unwrap();
+        vec![
+            audit_put(&started_11),
+            audit_index_put(0x33, 11),
+            del,
+            delivery_delete(1, event(4)),
+            audit_put(&succeeded_12),
+            audit_index_put(0x33, 12),
+            admin_allocator_replace(11, 13),
+            allocator(),
+        ]
+    };
+    let outbox_with_audits = vec![
+        audit_put(&started_11),
+        audit_index_put(0x33, 11),
+        status_put(event(5), None),
+        audit_put(&succeeded_12),
+        audit_index_put(0x33, 12),
+        admin_allocator_replace(11, 13),
+        allocator(),
+    ];
+
+    let refused = vec![
+        ("single-audit-row", Consumer, 10, 11, 1, 1, single_audit),
+        ("three-audit-rows", Consumer, 10, 13, 1, 3, three_audits),
+        (
+            "wrong-audit-operation",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            wrong_operation,
+        ),
+        (
+            "failed-terminal-phase",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            failed_terminal,
+        ),
+        (
+            "mismatched-request-id",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            mismatched_request,
+        ),
+        (
+            "mismatched-consumer-target",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            mismatched_target,
+        ),
+        (
+            "both-audits-before-transition",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            both_before,
+        ),
+        (
+            "both-audits-after-transition",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            both_after,
+        ),
+        (
+            "missing-request-index",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            missing_index,
+        ),
+        (
+            "missing-admin-allocator",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            missing_admin_allocator,
+        ),
+        (
+            "wrong-admin-allocator-next",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            wrong_admin_allocator,
+        ),
+        (
+            "zero-delivery-deletes",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            zero_deletes,
+        ),
+        (
+            "sixty-five-delivery-deletes",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            sixty_five_deletes,
+        ),
+        (
+            "delivery-put-in-fused-frame",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            delivery_put_in_fused,
+        ),
+        (
+            "consumer-delete-in-fused-frame",
+            Consumer,
+            10,
+            12,
+            1,
+            2,
+            consumer_delete,
+        ),
+        (
+            "audit-in-outbox-frame",
+            Outbox,
+            10,
+            12,
+            1,
+            2,
+            outbox_with_audits,
+        ),
+    ];
+
+    let mut vectors = String::new();
+    for (case, kind, before, after, transitions, audits, mutations) in refused {
+        assert_eq!(
+            encode_fused_with(
+                kind,
+                Some(admin_seq(before)),
+                Some(admin_seq(after)),
+                transitions,
+                audits,
+                mutations.clone(),
+                false,
+            )
+            .unwrap_err(),
+            JournalCodecError::InvalidValue,
+            "{case} was accepted by encoder"
+        );
+        let raw = encode_fused_with(
+            kind,
+            Some(admin_seq(before)),
+            Some(admin_seq(after)),
+            transitions,
+            audits,
+            mutations,
+            true,
+        )
+        .unwrap();
+        vectors.push_str(&format!("{case} {}\n", hex(&raw)));
+    }
+    frozen_lines(
+        "journal-frame-v7-consumer-audit-refusals.hex",
+        &vectors,
+        include_str!(
+            "../../../../fixtures/compatibility/journal-frame-v7-consumer-audit-refusals.hex"
+        ),
+    );
+    let golden = include_str!(
+        "../../../../fixtures/compatibility/journal-frame-v7-consumer-audit-refusals.hex"
+    );
+    assert_eq!(golden.lines().count(), 16);
+    for line in golden.lines() {
+        let (case, hex_bytes) = line.split_once(' ').unwrap();
+        let bytes = (0..hex_bytes.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex_bytes[at..at + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            JournalFrame::decode(&bytes).unwrap_err(),
+            JournalCodecError::InvalidValue,
+            "frozen refusal vector {case} was not refused on decode"
+        );
+    }
+}
+
+// req: CON-004, CON-007, EFF-002
+#[test]
+fn the_largest_fused_consumer_acknowledgement_frame_fits_the_compact_frame_bound() {
+    use riffdb_storage_api::{
+        ConsumerCheckpointV1, MAX_CONSUMER_BATCH_ITEMS, MAX_CONSUMER_SPARSE_RESOLUTIONS,
+        SparseConsumerResolutionV1, SparseResolutionKindV1,
+    };
+    let max_op = "A".repeat(ReactiveOperationName::MAX_BYTES);
+    let max_consumer_name = "c".repeat(riffdb_types::MAX_EVENT_CONSUMER_NAME_BYTES);
+    let max_lineage = "l".repeat(riffdb_types::MAX_CONTRACT_LINEAGE_BYTES);
+    let max_actor = "p".repeat(riffdb_types::MAX_ACTOR_ID_BYTES);
+    let max_approval = "a".repeat(riffdb_types::MAX_APPROVAL_ID_BYTES);
+    let scope = riffdb_types::EventConsumerPrincipalScopeV1::new(
+        riffdb_types::ActorId::new(max_actor.clone()).unwrap(),
+        riffdb_types::ActorKind::Agent,
+    );
+    let id = EventConsumerIdentityV1::new_for_principal(
+        database_id(),
+        ReactiveModuleHash::from_bytes([0xee; 32]),
+        ReactiveOperationName::new(max_op).unwrap(),
+        QueryParameterHash::from_bytes([0xdd; 32]),
+        EventConsumerName::new(max_consumer_name).unwrap(),
+        scope,
+    );
+    let sparse = (0..MAX_CONSUMER_SPARSE_RESOLUTIONS)
+        .map(|i| {
+            SparseConsumerResolutionV1::new(
+                event(10_000 + u64::try_from(i).unwrap()),
+                SparseResolutionKindV1::Acknowledged,
+            )
+        })
+        .collect::<Vec<_>>();
+    let consumer = StoredEventConsumerV1::checked(
+        id.clone(),
+        PartitionKeyHash::from_bytes([0xcc; 32]),
+        u64::MAX,
+        riffdb_types::EventConsumerRevision::new(u64::MAX).unwrap(),
+        ConsumerCheckpointV1::After(event(9_999)),
+        sparse,
+    )
+    .unwrap();
+    let consumer_mutation = JournalMutation::put(
+        JournalTable::EventConsumers,
+        encode_event_consumer_key(id.identity_hash()).to_vec(),
+        crate::codec::encode_event_consumer_v1(&consumer)
+            .unwrap()
+            .into_bytes(),
+    )
+    .unwrap();
+
+    let target_hash = riffdb_types::event_consumer_identity_hash(
+        id.database_id(),
+        id.reactive_module_hash(),
+        id.operation_name(),
+        id.parameter_hash(),
+        id.consumer_name(),
+    );
+    let principal = riffdb_storage_api::AuditPrincipalV1::new(
+        riffdb_types::ActorId::new(max_actor).unwrap(),
+        riffdb_types::ActorKind::Agent,
+        riffdb_types::CapabilityId::from_bytes(uuid_v7_bytes(0xff)).unwrap(),
+        std::num::NonZeroU64::MAX,
+    );
+    let targets = riffdb_types::ServiceAuditTargetsV1::new(vec![
+        riffdb_types::ServiceAuditTargetV1::EventConsumer {
+            lineage: riffdb_types::ContractLineage::new(max_lineage).unwrap(),
+            module_hash: id.reactive_module_hash(),
+            operation_name: id.operation_name().clone(),
+            consumer_identity_hash: target_hash,
+        },
+    ])
+    .unwrap();
+    let approval = Some(riffdb_types::ApprovalId::new(max_approval).unwrap());
+    let req = riffdb_types::RequestId::from_bytes(uuid_v7_bytes(0xab)).unwrap();
+    let started_intent = riffdb_storage_api::ServiceAuditAppendIntentV1::new(
+        req,
+        at(1_800_000_100),
+        riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+        riffdb_types::ServiceAuditPhaseV1::Started,
+        principal.clone(),
+        riffdb_types::ServiceIngressKindV1::McpHttp,
+        targets.clone(),
+        approval.clone(),
+        riffdb_types::ServiceAuditLinkV1::None,
+    )
+    .unwrap();
+    let succeeded_intent = riffdb_storage_api::ServiceAuditAppendIntentV1::new(
+        req,
+        at(1_800_000_101),
+        riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+        riffdb_types::ServiceAuditPhaseV1::Succeeded,
+        principal,
+        riffdb_types::ServiceIngressKindV1::McpHttp,
+        targets,
+        approval,
+        riffdb_types::ServiceAuditLinkV1::None,
+    )
+    .unwrap();
+    let started =
+        riffdb_storage_api::StoredServiceAuditRecordV1::from_intent(admin_seq(11), &started_intent);
+    let succeeded = riffdb_storage_api::StoredServiceAuditRecordV1::from_intent(
+        admin_seq(12),
+        &succeeded_intent,
+    );
+
+    let mut mutations = vec![
+        audit_put(&started),
+        audit_index_put(0xab, 11),
+        consumer_mutation,
+    ];
+    for ordinal in 0..MAX_CONSUMER_BATCH_ITEMS {
+        let eid = event(1 + u64::try_from(ordinal).unwrap());
+        let delivery = StoredEventConsumerDeliveryV1::new(
+            id.identity_hash(),
+            eid,
+            u64::MAX,
+            ConsumerDeliveryStateV1::Leased {
+                attempt: EventDeliveryAttempt::first(),
+                token: EventLeaseToken::from_bytes([0x4c; 32]),
+                expires_at: at(1_800_000_600),
+            },
+        )
+        .unwrap();
+        let prior = crate::codec::encode_event_consumer_delivery_v1(&delivery)
+            .unwrap()
+            .into_bytes();
+        mutations.push(
+            JournalMutation::delete_matching(
+                JournalTable::EventConsumerDeliveries,
+                encode_event_consumer_delivery_key(id.identity_hash(), eid).to_vec(),
+                &prior,
+            )
+            .unwrap(),
+        );
+    }
+    mutations.push(audit_put(&succeeded));
+    mutations.push(audit_index_put(0xab, 12));
+    mutations.push(admin_allocator_replace(11, 13));
+    mutations.push(allocator());
+
+    let bytes = encode_fused_with(
+        JournalFrameKind::EventConsumerTransition,
+        Some(admin_seq(10)),
+        Some(admin_seq(12)),
+        1,
+        2,
+        mutations,
+        false,
+    )
+    .unwrap();
+    assert!(
+        bytes.len() <= COMPACT_MAX_JOURNAL_FRAME_BYTES,
+        "maximal fused consumer frame ({} bytes) exceeds COMPACT_MAX_JOURNAL_FRAME_BYTES ({})",
+        bytes.len(),
+        COMPACT_MAX_JOURNAL_FRAME_BYTES
+    );
+    let (decoded, _) = JournalFrame::decode(&bytes).unwrap();
+    assert_eq!(decoded.audit_count(), 2);
+}

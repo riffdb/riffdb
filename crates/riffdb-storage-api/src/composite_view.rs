@@ -462,7 +462,7 @@ impl CompositeFrameV1 {
                 app_delta == 0 && admin_delta == 0
             }
             CompositeFrameKindV1::EventConsumerTransition => {
-                app_delta == 0 && admin_delta == 0 && transitions == 1
+                app_delta == 0 && (admin_delta == 0 || admin_delta == 2) && transitions == 1
             }
             CompositeFrameKindV1::RetentionPrune | CompositeFrameKindV1::SourceReclamation => {
                 app_delta == 0 && admin_delta == 0 && transitions == 1

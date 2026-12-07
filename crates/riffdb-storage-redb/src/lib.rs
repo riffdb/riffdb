@@ -517,11 +517,12 @@ pub use catalog_dispatch::replication_catalog_digest;
 pub use changelog_v3_cursor::progress::FollowerRetireAssessmentV3;
 #[doc(hidden)]
 pub use consumer::{
-    EventConsumerAcknowledgementBatchV1, MAX_PROTECTED_EVENT_REPLAY_CANDIDATES,
-    ProtectedEventConsumerLeaseV1, ProtectedEventConsumerLeaseValidationResultV1,
-    ProtectedEventConsumerLeaseValidationV1, ProtectedEventConsumerResolutionV1,
-    ProtectedEventReplayCandidateLimitV1, ProtectedEventReplayDispositionV1,
-    ProtectedEventReplayPageV1, ProtectedEventReplayResultV1, ProtectedEventReplayV1,
+    EventConsumerAcknowledgementBatchV1, EventConsumerAcknowledgementEvaluationV1,
+    MAX_PROTECTED_EVENT_REPLAY_CANDIDATES, ProtectedEventConsumerLeaseV1,
+    ProtectedEventConsumerLeaseValidationResultV1, ProtectedEventConsumerLeaseValidationV1,
+    ProtectedEventConsumerResolutionV1, ProtectedEventReplayCandidateLimitV1,
+    ProtectedEventReplayDispositionV1, ProtectedEventReplayPageV1, ProtectedEventReplayResultV1,
+    ProtectedEventReplayV1,
 };
 pub use consumer_ports::RedbEventConsumerPorts;
 #[cfg(feature = "test-fixtures")]

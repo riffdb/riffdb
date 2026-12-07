@@ -276,7 +276,7 @@ fn read_administration_record_readonly(
     Ok(record)
 }
 
-fn validate_administration_tail(
+pub(crate) fn validate_administration_tail(
     access: &crate::store::RedbWriteAccess,
 ) -> Result<AdministrationSequenceAllocator, StorageError> {
     let allocator_bytes = access
@@ -514,7 +514,7 @@ fn validate_administration_stream_readonly(
     }
 }
 
-fn allocate_sequences(
+pub(crate) fn allocate_sequences(
     allocator: AdministrationSequenceAllocator,
     count: u16,
 ) -> Result<(Vec<AdministrationSequence>, AdministrationSequenceAllocator), StorageError> {

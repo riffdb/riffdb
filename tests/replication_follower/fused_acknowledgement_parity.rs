@@ -254,7 +254,8 @@ fn verify_fused_receipts(
                     match mutation.namespace().as_v1() {
                         Some(N::Audit) => {
                             let bytes = mutation.value().expect("audit put carries bytes");
-                            let decoded = decode_service_audit_record(bytes).unwrap().value().clone();
+                            let decoded =
+                                decode_service_audit_record(bytes).unwrap().value().clone();
                             audits.push(decoded);
                         }
                         Some(N::AuditByRequest) => {

@@ -66,9 +66,10 @@ use riffdb_storage_api::{
     encode_index_entry_v1_fixture, encode_index_entry_v2, encode_service_audit_record_v2,
 };
 use riffdb_storage_redb::{
-    EventConsumerAcknowledgementBatchV1, ProtectedEventConsumerLeaseV1,
-    ProtectedEventConsumerResolutionV1, RedbCommitProfile, RedbDormantPorts, RedbDurabilityEpoch,
-    RedbOperationalPorts, RedbStore, RedbTestController, RedbTestOperation,
+    EventConsumerAcknowledgementBatchV1, EventConsumerAcknowledgementEvaluationV1,
+    ProtectedEventConsumerLeaseV1, ProtectedEventConsumerResolutionV1, RedbCommitProfile,
+    RedbDormantPorts, RedbDurabilityEpoch, RedbOperationalPorts, RedbStore, RedbTestController,
+    RedbTestOperation,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, AggregateTypeId, Audience, CanonicalInputHash,
@@ -2872,22 +2873,78 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
         })
         .expect("seed one protected lease for the batch path");
     assert_eq!(batch_selected.leases.len(), 1);
-    let batch = |observed_at: Timestamp, admission: Option<EventPolicyAdmissionFenceV1>| {
-        EventConsumerAcknowledgementBatchV1 {
-            acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
-                identity: batch_identity.clone(),
-                leases: vec![ConsumerAcknowledgementLeaseV1 {
-                    event_id,
-                    token: batch_token,
-                }],
-                history_incarnation: 1,
-                observed_at,
-                prefix_after: ConsumerCheckpointV1::BeforeFirst,
-                selected_prefix: vec![event_id],
-            },
-            admission,
-        }
+    let batch_audits = |req_byte: u8, observed_at: Timestamp| {
+        let mut req_bytes = [req_byte; 16];
+        req_bytes[6] = (req_bytes[6] & 0x0f) | 0x70;
+        req_bytes[8] = (req_bytes[8] & 0x3f) | 0x80;
+        let request_id = RequestId::from_bytes(req_bytes).expect("request_id");
+        let principal = AuditPrincipalV1::new(
+            capability.principal_id().clone(),
+            capability.actor_kind(),
+            capability.capability_id(),
+            NonZeroU64::MIN,
+        );
+        let targets = ServiceAuditTargetsV1::new(vec![ServiceAuditTargetV1::EventConsumer {
+            lineage: riffdb_types::ContractLineage::new("legal_spend").expect("lineage"),
+            module_hash: batch_identity.reactive_module_hash(),
+            operation_name: batch_identity.operation_name().clone(),
+            consumer_identity_hash: riffdb_types::event_consumer_identity_hash(
+                batch_identity.database_id(),
+                batch_identity.reactive_module_hash(),
+                batch_identity.operation_name(),
+                batch_identity.parameter_hash(),
+                batch_identity.consumer_name(),
+            ),
+        }])
+        .expect("consumer audit targets");
+        let started = ServiceAuditAppendIntentV1::new(
+            request_id,
+            observed_at,
+            ServiceOperationV1::AcknowledgeEventStream,
+            ServiceAuditPhaseV1::Started,
+            principal.clone(),
+            ServiceIngressKindV1::Grpc,
+            targets.clone(),
+            None,
+            ServiceAuditLinkV1::None,
+        )
+        .expect("started audit");
+        let succeeded = ServiceAuditAppendIntentV1::new(
+            request_id,
+            observed_at,
+            ServiceOperationV1::AcknowledgeEventStream,
+            ServiceAuditPhaseV1::Succeeded,
+            principal,
+            ServiceIngressKindV1::Grpc,
+            targets,
+            None,
+            ServiceAuditLinkV1::None,
+        )
+        .expect("succeeded audit");
+        (started, succeeded)
     };
+    let batch =
+        |req_byte: u8, observed_at: Timestamp, admission: Option<EventPolicyAdmissionFenceV1>| {
+            let (started_audit, succeeded_audit) = batch_audits(req_byte, observed_at);
+            EventConsumerAcknowledgementBatchV1 {
+                acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
+                    identity: batch_identity.clone(),
+                    leases: vec![ConsumerAcknowledgementLeaseV1 {
+                        event_id,
+                        token: batch_token,
+                    }],
+                    history_incarnation: 1,
+                    observed_at,
+                    prefix_after: ConsumerCheckpointV1::BeforeFirst,
+                    selected_prefix: vec![event_id],
+                },
+                evaluation: EventConsumerAcknowledgementEvaluationV1::Evaluate {
+                    admission: admission.map(Box::new),
+                },
+                started_audit,
+                succeeded_audit,
+            }
+        };
     let batch_at = Timestamp::new(1_700_000_015, 0).expect("batch resolution time");
     let stale = protected_event_admission(
         capability.clone(),
@@ -2897,7 +2954,7 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
     );
     assert_eq!(
         ports
-            .coordinate_event_consumer_acknowledgement_batch(batch(batch_at, Some(stale)))
+            .coordinate_event_consumer_acknowledgement_batch(batch(0xd1, batch_at, Some(stale)))
             .expect("run the batched path under a stale admission"),
         vec![EventConsumerTransitionResultV1::StateChanged]
     );
@@ -2905,18 +2962,19 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
         protected_event_admission(capability.clone(), event.clone(), current.clone(), batch_at);
     assert_eq!(
         ports
-            .coordinate_event_consumer_acknowledgement_batch(batch(batch_at, Some(admitted)))
+            .coordinate_event_consumer_acknowledgement_batch(batch(0xd2, batch_at, Some(admitted)))
             .expect("run the protected batched path"),
         vec![EventConsumerTransitionResultV1::Applied]
     );
     let behind_at = Timestamp::new(1_700_000_016, 0).expect("batch retry time");
+    let base_behind = batch(0xd3, behind_at, None);
     let behind = EventConsumerAcknowledgementBatchV1 {
         acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
             prefix_after: ConsumerCheckpointV1::After(event_id),
             selected_prefix: Vec::new(),
-            ..batch(behind_at, None).acknowledgement
+            ..base_behind.acknowledgement
         },
-        admission: None,
+        ..base_behind
     };
     assert_eq!(
         ports

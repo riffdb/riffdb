@@ -603,20 +603,42 @@ pub(crate) fn receipt_from_validated_mutations_for_catalog(
 }
 
 /// A journaled outbox or event-consumer transition writes only its own closed
-/// namespaces (`ADR-0418` decision 2).
+/// namespaces (`ADR-0418` decision 2, `ADR-0421` decisions 5 and 6).
 fn journaled_transition_admits(
     source: ChangelogAttributionV3,
+    binding: AuthoritativeTransactionBindingV3,
     namespace: AuthoritativeNamespaceV1,
 ) -> bool {
     match source {
         ChangelogAttributionV3::OutboxTransition => {
             namespace == AuthoritativeNamespaceV1::OutboxStatus
         }
-        ChangelogAttributionV3::EventConsumerTransition => matches!(
-            namespace,
-            AuthoritativeNamespaceV1::EventConsumers
-                | AuthoritativeNamespaceV1::EventConsumerDeliveries
-        ),
+        ChangelogAttributionV3::EventConsumerTransition => {
+            let before = binding
+                .predecessor_frontier
+                .administration()
+                .map_or(0, |s| s.get());
+            let after = binding
+                .covered_frontier
+                .administration()
+                .map_or(0, |s| s.get());
+            match after.checked_sub(before) {
+                Some(0) => matches!(
+                    namespace,
+                    AuthoritativeNamespaceV1::EventConsumers
+                        | AuthoritativeNamespaceV1::EventConsumerDeliveries
+                ),
+                Some(2) => matches!(
+                    namespace,
+                    AuthoritativeNamespaceV1::EventConsumers
+                        | AuthoritativeNamespaceV1::EventConsumerDeliveries
+                        | AuthoritativeNamespaceV1::Audit
+                        | AuthoritativeNamespaceV1::AuditByRequest
+                        | AuthoritativeNamespaceV1::NextAdministrationSequence
+                ),
+                _ => false,
+            }
+        }
         _ => true,
     }
 }
@@ -687,7 +709,7 @@ fn receipt_from_sources<'a, T>(
         if source == ChangelogAttributionV3::HistoryReclamation
             || (source == ChangelogAttributionV3::ApplicationInstallationCampaign)
                 != (namespace == AuthoritativeNamespaceV1::ApplicationInstallationCampaigns)
-            || !journaled_transition_admits(source, namespace)
+            || !journaled_transition_admits(source, binding, namespace)
         {
             return Err(ChangelogV3Error::InvalidNamespace);
         }
@@ -854,7 +876,7 @@ fn fold_borrowed_sources<'a>(
         if source == ChangelogAttributionV3::HistoryReclamation
             || (source == ChangelogAttributionV3::ApplicationInstallationCampaign)
                 != (namespace == AuthoritativeNamespaceV1::ApplicationInstallationCampaigns)
-            || !journaled_transition_admits(source, namespace)
+            || !journaled_transition_admits(source, binding, namespace)
         {
             return Err(ChangelogV3Error::InvalidNamespace);
         }

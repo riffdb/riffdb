@@ -419,6 +419,18 @@ impl SharedRedb {
             crate::journal::transition_kill::TransitionKillStep::DuringCheckpointCommit,
             batch.frames.iter().map(|frame| frame.frame_hash),
         );
+        #[cfg(feature = "test-fixtures")]
+        let fused_consumer_epoch_before = batch
+            .frames
+            .iter()
+            .any(|frame| {
+                frame.encoded.kind() == crate::journal::JournalFrameKind::EventConsumerTransition
+                    && frame.audit_count == 2
+            })
+            .then(|| {
+                self.source_continuation_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
         // The map this batch changed is installed only with its root
         // (Amendment 6 item 1); none outlives the commit.
         if let Some(snapshot) = deferral.and_then(crate::deferred_rows::Stage::finish) {
@@ -430,6 +442,16 @@ impl SharedRedb {
         if unconsumed?.is_some() {
             self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        #[cfg(feature = "test-fixtures")]
+        if let Some(epoch_before) = fused_consumer_epoch_before
+            && !footprint.carries_hold_advance()
+            && self
+                .source_continuation_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != epoch_before
+        {
+            crate::store::changelog_source_control::transaction::qualification_evidence::observe_fused_consumer_materialization_epoch_move();
         }
         crate::journal::transition_kill::reach_checkpoint(
             crate::journal::transition_kill::TransitionKillStep::AfterCheckpointCommit,

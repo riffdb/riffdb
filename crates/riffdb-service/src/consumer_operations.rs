@@ -931,10 +931,14 @@ pub enum EventConsumerPortRequest {
         /// Catalog-proven selected prefix ending at the acknowledged event.
         selected_prefix: Vec<EventId>,
     },
-    /// Acknowledge 1 to 64 leases as one net transition (`ADR-0421`).
+    /// Acknowledge 1 to 64 leases as one net transition together with its
+    /// `Started` and `Succeeded` service-audit pair (`ADR-0421` decisions 2 to
+    /// 5).
     AcknowledgeBatch {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
+        /// Whether pre-admission inspection observed a durable consumer row.
+        consumer_found: bool,
         /// Leases in strictly ascending event order.
         leases: Vec<EventLeaseEvidence>,
         /// Authoritative history incarnation used for prefix validation.
@@ -949,6 +953,10 @@ pub enum EventConsumerPortRequest {
         /// For a row-policy-protected consumer, move-only current capability
         /// and compiled row-policy authority.
         policy: Option<AuthorizedQueryRowPolicyContextV1>,
+        /// Checked `Started` audit input for this acknowledgement.
+        started_audit: Box<dyn riffdb_commit::AdministrationAuditInputView>,
+        /// Checked `Succeeded` audit input for this acknowledgement.
+        succeeded_audit: Box<dyn riffdb_commit::AdministrationAuditInputView>,
     },
     /// Negative acknowledgement with selected-prefix evidence.
     NegativeAcknowledge {
@@ -1063,6 +1071,9 @@ pub enum EventConsumerPortError {
     /// (`ADR-0420` decision 8): answered with its typed refusal, never as
     /// `StorageUnavailable`.
     StorageCapacity(crate::StorageCapacityRefusal),
+    /// The request's `request_id` already carries a durable audit lifecycle;
+    /// nothing was written (`ADR-0421` decision 5).
+    RequestConflict,
     /// Durable commit status could not be distinguished from rollback.
     OutcomeUnknown,
     /// Exact identity or durable semantic evidence disagreed.
@@ -1574,6 +1585,35 @@ async fn begin_consumer(
         .await
 }
 
+async fn begin_compound_acknowledgement(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    prepared: &PreparedConsumer,
+    request: OperationRequest,
+) -> ServiceResult<BegunInvocation> {
+    let operation = request.operation();
+    let identity_hash = event_consumer_identity_hash(
+        service.identity.database_id(),
+        prepared.selection.module_hash(),
+        prepared.selection.operation_name(),
+        prepared.parameter_hash,
+        prepared.selection.consumer_name(),
+    );
+    service
+        .begin_compound_acknowledgement_invocation(
+            context,
+            request,
+            ServiceAuditTargetMap::event_consumer(
+                prepared.catalog.pointer().lineage().clone(),
+                prepared.selection.module_hash(),
+                prepared.selection.operation_name().clone(),
+                identity_hash,
+            )
+            .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
+        )
+        .await
+}
+
 /// Refreshes the active catalog snapshot and proves `prepared.pinned_bundle`
 /// remains in the active serving window (`[v_floor ..= v_active]`).
 async fn refresh_consumer_catalog(
@@ -1643,10 +1683,13 @@ async fn inspect_consumer(
         .map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(EventConsumerPortResponse::Status(status))) => Ok(status),
-        Ok(Ok(_)) | Ok(Err(EventConsumerPortError::Integrity)) => Err(service.internal_failure(
-            begun.initial_authorization().operation(),
-            InternalDefect::ProofMismatch,
-        )),
+        Ok(Ok(_))
+        | Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
+            Err(service.internal_failure(
+                begun.initial_authorization().operation(),
+                InternalDefect::ProofMismatch,
+            ))
+        }
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
         }
@@ -2037,10 +2080,12 @@ async fn submit_consumer_mutation(
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
-        Ok(Err(EventConsumerPortError::Integrity)) => Err(service.internal_failure(
-            begun.initial_authorization().operation(),
-            InternalDefect::ProofMismatch,
-        )),
+        Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
+            Err(service.internal_failure(
+                begun.initial_authorization().operation(),
+                InternalDefect::ProofMismatch,
+            ))
+        }
     }
 }
 
@@ -2109,7 +2154,7 @@ async fn submit_protected_consumer_lease(
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
-        Ok(Err(EventConsumerPortError::Integrity)) => {
+        Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
             Err(service.internal_failure(operation, InternalDefect::ProofMismatch))
         }
     }
@@ -2185,7 +2230,7 @@ async fn submit_protected_consumer_resolution(
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
-        Ok(Err(EventConsumerPortError::Integrity)) => {
+        Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
             Err(service.internal_failure(operation, InternalDefect::ProofMismatch))
         }
     }
@@ -3702,7 +3747,7 @@ async fn acknowledge_batch(
         history_incarnation,
     } = request;
     let mut prepared = prepare_consumer(&service, &context, selection, operation).await?;
-    let begun = begin_consumer(
+    let begun = begin_compound_acknowledgement(
         &service,
         &context,
         &prepared,
@@ -3719,78 +3764,94 @@ async fn acknowledge_batch(
         )
         .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))
     };
-    let status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            let result = answer(vec![EventConsumerMutationResult::NotFound; leases.len()]);
-            finish_success(&service, &context, &begun).await?;
-            return result;
-        }
-        Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
-    };
-    let prefix_after = status.checkpoint();
-    let checkpoint = prepared.checkpoint_after(Some(&status));
-    let above = leases
-        .iter()
-        .map(EventLeaseEvidence::event_id)
-        .filter(|event_id| checkpoint.is_none_or(|after| *event_id > after))
-        .collect::<Vec<_>>();
-    // Every lease above the checkpoint must name a stream event inside the
-    // one prefix read from the checkpoint through the highest of them.
-    let prefix = match above.last() {
-        None => None,
-        Some(&highest) => {
-            match read_acknowledgement_prefix(
-                &service,
-                &context,
-                &begun,
-                &mut prepared,
-                checkpoint,
-                highest,
-            )
-            .await
-            {
-                Ok(Some(prefix)) if prefix.selected().event_id() == highest => Some(prefix),
-                Ok(_) => {
-                    let failure = invalid_consumer_request();
-                    return Err(finish_failure(&service, &context, &begun, failure).await);
-                }
-                Err(failure) => {
-                    return Err(finish_failure(&service, &context, &begun, failure).await);
-                }
-            }
-        }
-    };
-    let selected_prefix = prefix
-        .as_ref()
-        .map_or_else(Vec::new, ReactiveAcknowledgementPrefix::event_ids);
-    if above
-        .iter()
-        .any(|event_id| selected_prefix.binary_search(event_id).is_err())
-    {
-        let failure = invalid_consumer_request();
-        return Err(finish_failure(&service, &context, &begun, failure).await);
-    }
     let protected = begun
         .initial_authorization()
         .internal_row_policy_authority()
         .is_some();
-    let entities = match prefix.as_ref().filter(|_| protected) {
-        None => Vec::new(),
-        Some(prefix) => {
-            let anchored = prefix
-                .identities()
-                .filter(|identity| above.binary_search(&identity.event_id()).is_ok())
-                .map(|identity| (identity.event_type_id(), identity.policy_anchor()))
-                .collect::<Vec<_>>();
-            match validate_event_policy_anchors(&service, &context, &prepared, &anchored).await {
-                Ok(entities) => entities,
-                Err(failure) => {
+    let (consumer_found, prefix_after, selected_prefix, entities) =
+        match inspect_consumer(&service, &context, &begun, &mut prepared).await {
+            Ok(None) => (
+                false,
+                EventConsumerCheckpoint::BeforeFirst,
+                Vec::new(),
+                Vec::new(),
+            ),
+            Ok(Some(status)) => {
+                let prefix_after = status.checkpoint();
+                let checkpoint = prepared.checkpoint_after(Some(&status));
+                let above = leases
+                    .iter()
+                    .map(EventLeaseEvidence::event_id)
+                    .filter(|event_id| checkpoint.is_none_or(|after| *event_id > after))
+                    .collect::<Vec<_>>();
+                // Every lease above the checkpoint must name a stream event inside
+                // the one prefix read from the checkpoint through the highest of them.
+                let prefix = match above.last() {
+                    None => None,
+                    Some(&highest) => {
+                        match read_acknowledgement_prefix(
+                            &service,
+                            &context,
+                            &begun,
+                            &mut prepared,
+                            checkpoint,
+                            highest,
+                        )
+                        .await
+                        {
+                            Ok(Some(prefix)) if prefix.selected().event_id() == highest => {
+                                Some(prefix)
+                            }
+                            Ok(_) => {
+                                let failure = invalid_consumer_request();
+                                return Err(
+                                    finish_failure(&service, &context, &begun, failure).await
+                                );
+                            }
+                            Err(failure) => {
+                                return Err(
+                                    finish_failure(&service, &context, &begun, failure).await
+                                );
+                            }
+                        }
+                    }
+                };
+                let selected_prefix = prefix
+                    .as_ref()
+                    .map_or_else(Vec::new, ReactiveAcknowledgementPrefix::event_ids);
+                if above
+                    .iter()
+                    .any(|event_id| selected_prefix.binary_search(event_id).is_err())
+                {
+                    let failure = invalid_consumer_request();
                     return Err(finish_failure(&service, &context, &begun, failure).await);
                 }
+                let entities = match prefix.as_ref().filter(|_| protected) {
+                    None => Vec::new(),
+                    Some(prefix) => {
+                        let anchored = prefix
+                            .identities()
+                            .filter(|identity| above.binary_search(&identity.event_id()).is_ok())
+                            .map(|identity| (identity.event_type_id(), identity.policy_anchor()))
+                            .collect::<Vec<_>>();
+                        match validate_event_policy_anchors(
+                            &service, &context, &prepared, &anchored,
+                        )
+                        .await
+                        {
+                            Ok(entities) => entities,
+                            Err(failure) => {
+                                return Err(
+                                    finish_failure(&service, &context, &begun, failure).await
+                                );
+                            }
+                        }
+                    }
+                };
+                (true, prefix_after, selected_prefix, entities)
             }
-        }
-    };
+            Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+        };
     let observed_at = match service
         .providers
         .consumer_clock
@@ -3809,6 +3870,7 @@ async fn acknowledge_batch(
         &context,
         &begun,
         &mut prepared,
+        consumer_found,
         protected.then_some(entities.as_slice()),
         leases.clone(),
         history_incarnation,
@@ -3819,13 +3881,14 @@ async fn acknowledge_batch(
     .await;
     match response {
         Ok(EventConsumerPortResponse::Acknowledged(results)) if results.len() == leases.len() => {
-            let result = answer(results);
-            finish_success(&service, &context, &begun).await?;
-            result
+            begun
+                .confirm_compound_success(ServiceAuditLinkV1::None)
+                .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+            answer(results)
         }
         Ok(_) => {
-            let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
-            Err(finish_failure(&service, &context, &begun, failure).await)
+            begun.settle_pre_admission_rejection();
+            Err(service.internal_failure(operation, InternalDefect::ProofMismatch))
         }
         Err(failure) => Err(finish_failure(&service, &context, &begun, failure).await),
     }
@@ -3840,6 +3903,7 @@ async fn submit_consumer_acknowledgement_batch(
     context: &RequestContext,
     begun: &BegunInvocation,
     prepared: &mut PreparedConsumer,
+    consumer_found: bool,
     protected_entities: Option<&[EntityTypeId]>,
     leases: Vec<EventLeaseEvidence>,
     history_incarnation: u64,
@@ -3853,14 +3917,30 @@ async fn submit_consumer_acknowledgement_batch(
         .event_consumers
         .as_ref()
         .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
-    let permit = wait_with_control(
+    let permit = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
         port.reserve_event_consumer(context.control()),
     )
     .await
-    .map_err(controlled_failure)?
-    .map_err(map_admission)?;
+    .map_err(controlled_failure)
+    .and_then(|res| res.map_err(map_admission))
+    {
+        Ok(permit) => permit,
+        Err(failure) => {
+            if matches!(
+                failure.public_error().map(PublicError::kind),
+                Some(
+                    riffdb_errors::PublicErrorKind::Overloaded
+                        | riffdb_errors::PublicErrorKind::StorageCapacityExhausted
+                )
+            ) && begun.is_deferred_start_pending()
+            {
+                begun.settle_pre_admission_rejection();
+            }
+            return Err(failure);
+        }
+    };
     refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
@@ -3868,7 +3948,7 @@ async fn submit_consumer_acknowledgement_batch(
     if identity.principal.is_some() != protected_entities.is_some() {
         return Err(PublicError::authorization_denied().into());
     }
-    let policy = match protected_entities {
+    let policy = match protected_entities.filter(|_| consumer_found) {
         None => None,
         Some(entities) => Some(
             resolve_authorized_event_row_policy_context(
@@ -3880,23 +3960,42 @@ async fn submit_consumer_acknowledgement_batch(
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
         ),
     };
+    let started_audit = Box::new(
+        begun
+            .compound_started_input(context)
+            .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
+    );
+    let succeeded_audit = Box::new(
+        begun
+            .compound_succeeded_input(context)
+            .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
+    );
     let receipt = permit
         .submit(EventConsumerPortRequest::AcknowledgeBatch {
             identity,
+            consumer_found,
             leases,
             history_incarnation,
             observed_at,
             prefix_after,
             selected_prefix,
             policy,
+            started_audit,
+            succeeded_audit,
         })
         .map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::RequestConflict)) => {
+            begun.settle_pre_admission_rejection();
+            Err(crate::orchestration::reused_request_id_refusal().into())
+        }
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
+            begun.settle_pre_admission_rejection();
             Err(PublicError::outcome_unknown().into())
         }
         Ok(Err(EventConsumerPortError::StorageCapacity(reason))) => {
+            begun.settle_pre_admission_rejection();
             Err(service.storage_capacity_refusal(reason).into())
         }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
@@ -4211,19 +4310,39 @@ async fn finish_failure(
     begun: &BegunInvocation,
     failure: ServiceFailure,
 ) -> ServiceFailure {
+    if begun.is_terminal_settled() {
+        return failure;
+    }
+    let terminal_phase = match &failure {
+        ServiceFailure::Cancelled | ServiceFailure::DeadlineExceeded => {
+            ServiceAuditPhaseV1::Cancelled
+        }
+        ServiceFailure::Public(error)
+            if error.kind() == riffdb_errors::PublicErrorKind::AuthorizationDenied =>
+        {
+            ServiceAuditPhaseV1::Denied
+        }
+        _ => ServiceAuditPhaseV1::Failed,
+    };
     if let Err(audit_failure) = begun
-        .finish(
-            service,
-            context,
-            ServiceAuditPhaseV1::Failed,
-            ServiceAuditLinkV1::None,
-        )
+        .finish(service, context, terminal_phase, ServiceAuditLinkV1::None)
         .await
     {
+        if audit_failure.cause() == crate::orchestration::AuditFailureCause::RequestConflict
+            && begun.is_deferred_start_pending()
+        {
+            begun.settle_pre_admission_rejection();
+            return crate::orchestration::reused_request_id_refusal().into();
+        }
         service.note_audit_failure_with_cause(
             begun.initial_authorization().operation(),
             audit_failure.cause(),
         );
+        if let crate::orchestration::AuditFailureCause::StorageCapacity(reason) =
+            audit_failure.cause()
+        {
+            return service.storage_capacity_refusal(reason).into();
+        }
         return PublicError::storage_unavailable().into();
     }
     failure

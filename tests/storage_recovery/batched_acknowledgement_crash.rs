@@ -40,13 +40,24 @@ const CHECKPOINT_TRANSITIONS: &str = "1";
 const KILL_DEADLINE: Duration = Duration::from_secs(90);
 const BATCH_EVENTS: u64 = 8;
 
-const STEPS: [(&str, bool); 6] = [
-    ("after_staging", false),
-    ("after_lane_append", false),
-    ("after_group_sync", true),
-    ("after_return", true),
-    ("during_checkpoint_commit", true),
-    ("after_checkpoint_commit", true),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpectedRecovery {
+    /// Before submission to the journal lane: nothing may reach disk.
+    Absent,
+    /// Submitted to the journal lane thread before `abort()`: the OS page cache
+    /// holds either the complete frame or none of it, never a split state.
+    WholeOrAbsent,
+    /// At or after the group sync: the complete fused frame must be durable.
+    Whole,
+}
+
+const STEPS: [(&str, ExpectedRecovery); 6] = [
+    ("after_staging", ExpectedRecovery::Absent),
+    ("after_lane_append", ExpectedRecovery::WholeOrAbsent),
+    ("after_group_sync", ExpectedRecovery::Whole),
+    ("after_return", ExpectedRecovery::Whole),
+    ("during_checkpoint_commit", ExpectedRecovery::Whole),
+    ("after_checkpoint_commit", ExpectedRecovery::Whole),
 ];
 
 fn digest_key(id: u32) -> TestResult<ReadableDigestKey> {
@@ -253,7 +264,7 @@ fn started_address(daemon: &Daemon) -> TestResult<SocketAddr> {
     })
 }
 
-async fn run_one_step(step: &str, expected_durable: bool) -> TestResult<()> {
+async fn run_one_step(step: &str, expected_recovery: ExpectedRecovery) -> TestResult<()> {
     let label = format!("batched-ack-crash-{step}");
     let mut database = Database::new(&label, Profile::Standard)?;
     let setup = database.spawn(None)?;
@@ -360,7 +371,7 @@ async fn run_one_step(step: &str, expected_durable: bool) -> TestResult<()> {
         // A kill before or after return may sever the socket while the call is
         // in flight or after it answers; the process exit and marker establish
         // that the exact armed step fired.
-        let _ = armed_client
+        let first_call = armed_client
             .acknowledge_event_stream(
                 v1::AcknowledgeEventStreamRequest {
                     request_id: ack_request_bytes.to_vec(),
@@ -371,6 +382,26 @@ async fn run_one_step(step: &str, expected_durable: bool) -> TestResult<()> {
                 &consumer,
             )
             .await;
+        // Scheduled checkpoints start on the next writer begin once suffix
+        // transitions reach `SCHEDULED_CHECKPOINT_TRANSITIONS`. Re-submitting
+        // the same `request_id` enters writer begin (starting the scheduled
+        // checkpoint of the fused frame) and aborts on `RequestConflict` with
+        // nothing staged or written.
+        if first_call.is_ok()
+            && matches!(step, "during_checkpoint_commit" | "after_checkpoint_commit")
+        {
+            let _ = armed_client
+                .acknowledge_event_stream(
+                    v1::AcknowledgeEventStreamRequest {
+                        request_id: ack_request_bytes.to_vec(),
+                        selection: Some(consumer_selection(&module_hash, 0)),
+                        history_incarnation,
+                        leases: leases.clone(),
+                    },
+                    &consumer,
+                )
+                .await;
+        }
     }
     let exit_status = armed.wait_for_exit(KILL_DEADLINE)?;
     let reached = std::fs::read_to_string(&marker).unwrap_or_default();
@@ -404,58 +435,46 @@ async fn run_one_step(step: &str, expected_durable: bool) -> TestResult<()> {
         )));
     }
 
-    if !expected_durable {
-        if !first.request_audit_phases.is_empty()
-            || !first.new_receipts.is_empty()
-            || first.checkpoint_after_commit.is_some()
-            || u64::try_from(first.active_deliveries)? != BATCH_EVENTS
-            || first.administration_tail != Some(admin_before)
-        {
-            return Err(failure(format!(
-                "{point}: kill before group sync must leave neither audit rows nor transition \
-                 nor receipts, found audits={:?}, new_receipts={:?}, checkpoint={:?}, \
-                 active_deliveries={}, admin_tail={:?} (before={admin_before})",
-                first.request_audit_phases,
-                first.new_receipts,
-                first.checkpoint_after_commit,
-                first.active_deliveries,
-                first.administration_tail,
-            )));
-        }
-    } else {
-        let expected_receipts = vec![(
-            A::EventConsumerTransition,
-            vec![
-                ServiceAuditPhaseV1::Started,
-                ServiceAuditPhaseV1::Succeeded,
-            ],
-            1_usize,
-            usize::try_from(BATCH_EVENTS)?,
-        )];
-        let expected_audits = vec![
-            (admin_before + 1, ServiceAuditPhaseV1::Started),
-            (admin_before + 2, ServiceAuditPhaseV1::Succeeded),
-        ];
-        if first.new_receipts != expected_receipts
-            || first.request_audit_phases != expected_audits
-            || first.checkpoint_after_commit != Some(last_event_commit)
-            || first.active_deliveries != 0
-            || first.administration_tail != Some(admin_before + 2)
-        {
-            return Err(failure(format!(
-                "{point}: kill at/after group sync must leave the whole fused audit pair + \
-                 consumer transition in one EventConsumerTransition receipt; found \
-                 new_receipts={:?}, audits={:?}, checkpoint={:?}, active_deliveries={}, \
-                 admin_tail={:?} (expected admin_tail={})",
-                first.new_receipts,
-                first.request_audit_phases,
-                first.checkpoint_after_commit,
-                first.active_deliveries,
-                first.administration_tail,
-                admin_before + 2,
-            )));
-        }
+    let is_absent = first.request_audit_phases.is_empty()
+        && first.new_receipts.is_empty()
+        && first.checkpoint_after_commit.is_none()
+        && u64::try_from(first.active_deliveries)? == BATCH_EVENTS
+        && first.administration_tail == Some(admin_before);
+
+    let expected_receipts = vec![(
+        A::EventConsumerTransition,
+        vec![ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
+        1_usize,
+        usize::try_from(BATCH_EVENTS)?,
+    )];
+    let expected_audits = vec![
+        (admin_before + 1, ServiceAuditPhaseV1::Started),
+        (admin_before + 2, ServiceAuditPhaseV1::Succeeded),
+    ];
+    let is_whole = first.new_receipts == expected_receipts
+        && first.request_audit_phases == expected_audits
+        && first.checkpoint_after_commit == Some(last_event_commit)
+        && first.active_deliveries == 0
+        && first.administration_tail == Some(admin_before + 2);
+
+    let valid = match expected_recovery {
+        ExpectedRecovery::Absent => is_absent,
+        ExpectedRecovery::WholeOrAbsent => is_absent || is_whole,
+        ExpectedRecovery::Whole => is_whole,
+    };
+    if !valid {
+        return Err(failure(format!(
+            "{point}: expected {expected_recovery:?} (whole-or-absent with 1 receipt), found \
+             new_receipts={:?}, audits={:?}, checkpoint={:?}, active_deliveries={}, \
+             admin_tail={:?} (before={admin_before})",
+            first.new_receipts,
+            first.request_audit_phases,
+            first.checkpoint_after_commit,
+            first.active_deliveries,
+            first.administration_tail,
+        )));
     }
+    let durable = is_whole;
 
     // Verify a live daemon starts cleanly on the recovered store and resolves
     // a retry of the batch deterministically.
@@ -475,7 +494,7 @@ async fn run_one_step(step: &str, expected_durable: bool) -> TestResult<()> {
         ),
     )
     .await?;
-    let expected_result = if expected_durable {
+    let expected_result = if durable {
         v1::EventConsumerMutationResult::AlreadyResolved as i32
     } else {
         v1::EventConsumerMutationResult::Applied as i32

@@ -24,7 +24,7 @@ use riffdb_storage_api::{
 };
 
 #[path = "changelog_source_control_transaction.rs"]
-mod transaction;
+pub(crate) mod transaction;
 use transaction::Barrier;
 pub(crate) use transaction::{AcknowledgementPublication, ControlWrite};
 #[cfg(any(test, feature = "projection-source-driver"))]

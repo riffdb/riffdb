@@ -24,8 +24,8 @@ use riffdb_storage_api::{
     recover_event_consumers,
 };
 use riffdb_storage_redb::{
-    EventConsumerAcknowledgementBatchV1, RedbDormantPorts, RedbOperationalPorts, RedbStore,
-    RedbTestController, RedbTestOperation,
+    EventConsumerAcknowledgementBatchV1, EventConsumerAcknowledgementEvaluationV1,
+    RedbDormantPorts, RedbOperationalPorts, RedbStore, RedbTestController, RedbTestOperation,
 };
 use riffdb_types::{
     ActorId, ActorKind, CapabilityId, CommitSequence, DatabaseId, DigestKeyId, EventConsumerName,
@@ -391,7 +391,60 @@ fn a_batch_answers_expired_and_unleased_leases_beside_live_ones() {
     assert_eq!(leased.leases.len(), 1);
     assert_eq!(leased.leases[0].event_id, event(3));
 
-    let batch = |leases: Vec<(EventId, EventLeaseToken)>, observed_at: i64| {
+    let uuid_v7 = |seed: u8| {
+        let mut bytes = [seed; 16];
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        bytes
+    };
+    let batch = |req_byte: u8, leases: Vec<(EventId, EventLeaseToken)>, observed_at: i64| {
+        let request_id =
+            riffdb_types::RequestId::from_bytes(uuid_v7(req_byte)).expect("request_id");
+        let principal = riffdb_storage_api::AuditPrincipalV1::new(
+            riffdb_types::ActorId::new("consumer-principal").expect("actor"),
+            riffdb_types::ActorKind::Human,
+            riffdb_types::CapabilityId::from_bytes(uuid_v7(0x51)).expect("capability_id"),
+            std::num::NonZeroU64::MIN,
+        );
+        let targets = riffdb_types::ServiceAuditTargetsV1::new(vec![
+            riffdb_types::ServiceAuditTargetV1::EventConsumer {
+                lineage: riffdb_types::ContractLineage::new("legal_spend").expect("lineage"),
+                module_hash: identity.reactive_module_hash(),
+                operation_name: identity.operation_name().clone(),
+                consumer_identity_hash: riffdb_types::event_consumer_identity_hash(
+                    identity.database_id(),
+                    identity.reactive_module_hash(),
+                    identity.operation_name(),
+                    identity.parameter_hash(),
+                    identity.consumer_name(),
+                ),
+            },
+        ])
+        .expect("consumer audit targets");
+        let started_audit = riffdb_storage_api::ServiceAuditAppendIntentV1::new(
+            request_id,
+            time(observed_at),
+            riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+            riffdb_types::ServiceAuditPhaseV1::Started,
+            principal.clone(),
+            riffdb_types::ServiceIngressKindV1::Grpc,
+            targets.clone(),
+            None,
+            riffdb_types::ServiceAuditLinkV1::None,
+        )
+        .expect("started audit");
+        let succeeded_audit = riffdb_storage_api::ServiceAuditAppendIntentV1::new(
+            request_id,
+            time(observed_at),
+            riffdb_types::ServiceOperationV1::AcknowledgeEventStream,
+            riffdb_types::ServiceAuditPhaseV1::Succeeded,
+            principal,
+            riffdb_types::ServiceIngressKindV1::Grpc,
+            targets,
+            None,
+            riffdb_types::ServiceAuditLinkV1::None,
+        )
+        .expect("succeeded audit");
         EventConsumerAcknowledgementBatchV1 {
             acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
                 identity: identity.clone(),
@@ -404,12 +457,15 @@ fn a_batch_answers_expired_and_unleased_leases_beside_live_ones() {
                 prefix_after: ConsumerCheckpointV1::BeforeFirst,
                 selected_prefix: prefix.clone(),
             },
-            admission: None,
+            evaluation: EventConsumerAcknowledgementEvaluationV1::Evaluate { admission: None },
+            started_audit,
+            succeeded_audit,
         }
     };
     // At 5 the first two leases have expired (expiry is inclusive).
     let answers = ports
         .coordinate_event_consumer_acknowledgement_batch(batch(
+            0xa1,
             vec![
                 (event(1), token(1)),
                 (event(3), token(3)),
@@ -457,6 +513,7 @@ fn a_batch_answers_expired_and_unleased_leases_beside_live_ones() {
     // one as expired, changing nothing.
     let answers = ports
         .coordinate_event_consumer_acknowledgement_batch(batch(
+            0xa2,
             vec![(event(2), token(2)), (event(3), token(3))],
             6,
         ))

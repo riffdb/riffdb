@@ -212,16 +212,39 @@ pub struct ProtectedEventConsumerResolutionV1 {
     pub admission: EventPolicyAdmissionFenceV1,
 }
 
-/// One batched acknowledgement (`ADR-0421`), with the current-row policy
-/// admission of a row-policy-protected consumer re-evaluated inside the same
-/// redb mutation fence as the transition.
+/// Closed pre-admission evaluation mode for a batched acknowledgement
+/// (`ADR-0421` decisions 3 to 5).
+pub enum EventConsumerAcknowledgementEvaluationV1 {
+    /// Pre-admission inspection observed no consumer row; commits the fused
+    /// `Started` + `Succeeded` audit pair alone and answers `NotFound` for
+    /// every entry.
+    NotFound,
+    /// Pre-admission row-policy evaluation observed a changed anchor or policy
+    /// state; commits the fused `Started` + `Succeeded` audit pair alone and
+    /// answers `StateChanged` for every entry.
+    PolicyStateChanged,
+    /// Evaluates the batch against the sequenced consumer snapshot under the
+    /// writer lease.
+    Evaluate {
+        /// For a protected consumer, executor-produced observations of exactly
+        /// the leases above the prefix's checkpoint, in ascending order;
+        /// `None` for an unprotected consumer or when no lease lies above it.
+        admission: Option<Box<EventPolicyAdmissionFenceV1>>,
+    },
+}
+
+/// One batched acknowledgement (`ADR-0421`), committing its `Started` and
+/// `Succeeded` service-audit pair in the same transition frame when consumer
+/// rows change, or as one fused audit pair alone when no entry applies.
 pub struct EventConsumerAcknowledgementBatchV1 {
     /// Checked batched acknowledgement intent.
     pub acknowledgement: CoordinateConsumerAcknowledgementBatchV1,
-    /// For a protected consumer, executor-produced observations of exactly
-    /// the leases above the prefix's checkpoint, in ascending order; `None`
-    /// for an unprotected consumer or when no lease lies above it.
-    pub admission: Option<EventPolicyAdmissionFenceV1>,
+    /// Pre-admission evaluation mode and optional row-policy fence.
+    pub evaluation: EventConsumerAcknowledgementEvaluationV1,
+    /// Prepared `Started` service-audit intent for this acknowledgement.
+    pub started_audit: riffdb_storage_api::ServiceAuditAppendIntentV1,
+    /// Prepared `Succeeded` service-audit intent for this acknowledgement.
+    pub succeeded_audit: riffdb_storage_api::ServiceAuditAppendIntentV1,
 }
 
 impl std::fmt::Debug for EventConsumerAcknowledgementBatchV1 {
@@ -745,46 +768,109 @@ impl RedbOperationalPorts {
 
 impl RedbOperationalPorts {
     /// Evaluates a batched acknowledgement under the writer lease against the
-    /// composite view and commits its one net transition (`ADR-0421`
-    /// decisions 2 and 3). Returns one answer per lease in request order.
+    /// composite view and commits its one net transition together with its
+    /// `Started` and `Succeeded` service-audit pair (`ADR-0421` decisions 2 to
+    /// 5). Returns one answer per lease in request order.
     pub fn coordinate_event_consumer_acknowledgement_batch(
         &mut self,
         request: EventConsumerAcknowledgementBatchV1,
     ) -> Result<Vec<EventConsumerTransitionResultV1>, StorageError> {
         let leases = request.acknowledgement.leases.len();
-        let write = ConsumerWrite::begin(self)?;
-        let view = write.view()?;
-        let database_id = read_database_id(view)?;
+        if leases == 0 || leases > riffdb_storage_api::MAX_CONSUMER_BATCH_ITEMS {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let wait = riffdb_storage_api::service_audit_admission_wait(&[
+            request.started_audit.clone(),
+            request.succeeded_audit.clone(),
+        ]);
+        let write = ConsumerWrite::begin_within(self, &wait)?;
+        let database_id = {
+            let view = write.view()?;
+            read_database_id(view)?
+        };
         if request.acknowledgement.identity.database_id() != database_id {
             return Err(corrupt());
         }
-        let identity = request.acknowledgement.identity.identity_hash();
-        let current = read_snapshot(view, database_id, identity)?;
-        let Some(snapshot) = current.as_ref() else {
-            write.abort()?;
-            return Ok(vec![EventConsumerTransitionResultV1::NotFound; leases]);
-        };
-        if let Some(admission) = request.admission.as_ref() {
-            let above = request
-                .acknowledgement
-                .leases
-                .iter()
-                .map(|lease| lease.event_id)
-                .filter(|event_id| request.acknowledgement.prefix_after.precedes(*event_id))
-                .collect::<Vec<_>>();
-            if admission.observed_at() != request.acknowledgement.observed_at
-                || !admission_covers_exact(admission, &above)
-                || !revalidate_event_policy_admission(view, database_id, admission)?
-                || above
-                    .iter()
-                    .any(|event_id| admission_decision(admission, *event_id) != Some(true))
-            {
+        let audits = match write.prepare_fused_acknowledgement_audits(
+            &request.acknowledgement.identity,
+            &request.started_audit,
+            &request.succeeded_audit,
+        ) {
+            Ok(audits) => audits,
+            Err(error) if error.kind() == StorageErrorKind::RequestConflict => {
                 write.abort()?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+
+        let admission = match request.evaluation {
+            EventConsumerAcknowledgementEvaluationV1::NotFound => {
+                write.commit_audit_pair_only(
+                    self,
+                    &request.started_audit,
+                    &request.succeeded_audit,
+                    audits,
+                )?;
+                return Ok(vec![EventConsumerTransitionResultV1::NotFound; leases]);
+            }
+            EventConsumerAcknowledgementEvaluationV1::PolicyStateChanged => {
+                write.commit_audit_pair_only(
+                    self,
+                    &request.started_audit,
+                    &request.succeeded_audit,
+                    audits,
+                )?;
                 return Ok(vec![EventConsumerTransitionResultV1::StateChanged; leases]);
             }
+            EventConsumerAcknowledgementEvaluationV1::Evaluate { admission } => admission,
+        };
+
+        let (current, invalid_policy) = {
+            let view = write.view()?;
+            let identity = request.acknowledgement.identity.identity_hash();
+            let current = read_snapshot(view, database_id, identity)?;
+            let invalid_policy = match (current.as_ref(), admission.as_deref()) {
+                (Some(_), Some(admission)) => {
+                    let above = request
+                        .acknowledgement
+                        .leases
+                        .iter()
+                        .map(|lease| lease.event_id)
+                        .filter(|event_id| request.acknowledgement.prefix_after.precedes(*event_id))
+                        .collect::<Vec<_>>();
+                    admission.observed_at() != request.acknowledgement.observed_at
+                        || !admission_covers_exact(admission, &above)
+                        || !revalidate_event_policy_admission(view, database_id, admission)?
+                        || above
+                            .iter()
+                            .any(|event_id| admission_decision(admission, *event_id) != Some(true))
+                }
+                _ => false,
+            };
+            (current, invalid_policy)
+        };
+
+        let Some(snapshot) = current.as_ref() else {
+            write.commit_audit_pair_only(
+                self,
+                &request.started_audit,
+                &request.succeeded_audit,
+                audits,
+            )?;
+            return Ok(vec![EventConsumerTransitionResultV1::NotFound; leases]);
+        };
+        if invalid_policy {
+            write.commit_audit_pair_only(
+                self,
+                &request.started_audit,
+                &request.succeeded_audit,
+                audits,
+            )?;
+            return Ok(vec![EventConsumerTransitionResultV1::StateChanged; leases]);
         }
         let prepared = prepare_consumer_acknowledgement_batch(snapshot, &request.acknowledgement)?;
-        if request.admission.is_none()
+        if admission.is_none()
             && request.acknowledgement.identity.principal().is_some()
             && prepared.transition.is_some()
         {
@@ -793,7 +879,12 @@ impl RedbOperationalPorts {
             return Err(corrupt());
         }
         let Some(transition) = prepared.transition else {
-            write.abort()?;
+            write.commit_audit_pair_only(
+                self,
+                &request.started_audit,
+                &request.succeeded_audit,
+                audits,
+            )?;
             return Ok(prepared.answers);
         };
         let evaluated =
@@ -801,13 +892,21 @@ impl RedbOperationalPorts {
         let replacement = match evaluated {
             EvaluatedEventConsumerTransitionV1::Replace(replacement) => replacement,
             EvaluatedEventConsumerTransitionV1::NoChange(result) => {
-                write.abort()?;
+                write.commit_audit_pair_only(
+                    self,
+                    &request.started_audit,
+                    &request.succeeded_audit,
+                    audits,
+                )?;
                 return Ok(vec![result; leases]);
             }
             EvaluatedEventConsumerTransitionV1::Retire(_) => return Err(corrupt()),
         };
+
+        write.stage_fused_started_audit(&audits)?;
         write.replace(current.as_ref(), replacement.as_ref())?;
-        write.commit(TransitionLabel::Acknowledge)?;
+        write.stage_fused_succeeded_audit_and_allocator(&audits)?;
+        write.commit_fused_acknowledgement(TransitionLabel::Acknowledge, audits)?;
         Ok(prepared.answers)
     }
 }

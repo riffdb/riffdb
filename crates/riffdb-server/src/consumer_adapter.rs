@@ -1,5 +1,8 @@
 //! Production adapter for the service-owned durable consumer coordinator.
 
+use std::sync::Arc;
+
+use riffdb_commit::{AdministrationClock, prepare_write_ahead_audit_intent};
 use riffdb_service::{
     BoxPortCapacityPermit, EventConsumerCheckpoint, EventConsumerLeaseValidation,
     EventConsumerMutationResult, EventConsumerPort, EventConsumerPortError,
@@ -16,9 +19,9 @@ use riffdb_storage_api::{
     coordinate_consumer_retire, coordinate_consumer_seek, coordinate_consumer_status,
 };
 use riffdb_storage_redb::{
-    EventConsumerAcknowledgementBatchV1, ProtectedEventConsumerLeaseV1,
-    ProtectedEventConsumerLeaseValidationResultV1, ProtectedEventConsumerLeaseValidationV1,
-    ProtectedEventConsumerResolutionV1,
+    EventConsumerAcknowledgementBatchV1, EventConsumerAcknowledgementEvaluationV1,
+    ProtectedEventConsumerLeaseV1, ProtectedEventConsumerLeaseValidationResultV1,
+    ProtectedEventConsumerLeaseValidationV1, ProtectedEventConsumerResolutionV1,
 };
 use riffdb_types::DatabaseId;
 
@@ -38,10 +41,17 @@ impl ServerEventConsumerPort {
     pub(crate) fn new(
         storage: SharedRedbOperationalPorts,
         database_id: DatabaseId,
+        administration_clock: Arc<dyn AdministrationClock>,
         driver: &BlockingPortDriver,
     ) -> Self {
-        let executor = driver
-            .executor(move |request| coordinate_request(storage.clone(), database_id, request));
+        let executor = driver.executor(move |request| {
+            coordinate_request(
+                storage.clone(),
+                database_id,
+                administration_clock.as_ref(),
+                request,
+            )
+        });
         Self { executor }
     }
 }
@@ -72,6 +82,7 @@ impl std::fmt::Debug for ServerEventConsumerPort {
 fn coordinate_request(
     mut storage: SharedRedbOperationalPorts,
     database_id: DatabaseId,
+    administration_clock: &dyn AdministrationClock,
     request: EventConsumerPortRequest,
 ) -> Result<EventConsumerPortResponse, EventConsumerPortError> {
     match request {
@@ -346,42 +357,63 @@ fn coordinate_request(
         .map_err(map_storage),
         EventConsumerPortRequest::AcknowledgeBatch {
             identity,
+            consumer_found,
             leases,
             history_incarnation,
             observed_at,
             prefix_after,
             selected_prefix,
             policy,
+            started_audit,
+            succeeded_audit,
         } => {
+            let started_intent =
+                prepare_write_ahead_audit_intent(administration_clock, started_audit.as_ref())
+                    .map_err(|error| match error {
+                        riffdb_commit::AdministrationAuditExecutionError::Clock(_) => {
+                            EventConsumerPortError::Unavailable
+                        }
+                        _ => EventConsumerPortError::Integrity,
+                    })?;
+            let succeeded_intent =
+                prepare_write_ahead_audit_intent(administration_clock, succeeded_audit.as_ref())
+                    .map_err(|error| match error {
+                        riffdb_commit::AdministrationAuditExecutionError::Clock(_) => {
+                            EventConsumerPortError::Unavailable
+                        }
+                        _ => EventConsumerPortError::Integrity,
+                    })?;
             let prefix_after = storage_checkpoint(prefix_after);
             // A protected consumer's leases above the prefix's checkpoint are
             // authorized under current row policy; storage re-checks the
             // admission inside its writer-lease fence.
-            let admission = match policy {
-                None => None,
-                Some(policy) => {
-                    let above = leases
-                        .iter()
-                        .map(|lease| lease.event_id())
-                        .filter(|event_id| prefix_after.precedes(*event_id))
-                        .collect::<Vec<_>>();
-                    if above.is_empty() {
-                        None
-                    } else {
-                        let admission = storage
-                            .query_executor()
-                            .authorize_event_candidates(&above, observed_at, &policy)
-                            .map_err(map_query_execution)?;
-                        let riffdb_query_executor::EventCandidateAuthorizationV1::Authorized(
-                            admission,
-                        ) = admission
-                        else {
-                            return Ok(EventConsumerPortResponse::Acknowledged(vec![
-                                EventConsumerMutationResult::StateChanged;
-                                leases.len()
-                            ]));
-                        };
-                        Some(*admission)
+            let evaluation = if !consumer_found {
+                EventConsumerAcknowledgementEvaluationV1::NotFound
+            } else {
+                match policy {
+                    None => EventConsumerAcknowledgementEvaluationV1::Evaluate { admission: None },
+                    Some(policy) => {
+                        let above = leases
+                            .iter()
+                            .map(|lease| lease.event_id())
+                            .filter(|event_id| prefix_after.precedes(*event_id))
+                            .collect::<Vec<_>>();
+                        if above.is_empty() {
+                            EventConsumerAcknowledgementEvaluationV1::Evaluate { admission: None }
+                        } else {
+                            let admission = storage
+                                .query_executor()
+                                .authorize_event_candidates(&above, observed_at, &policy)
+                                .map_err(map_query_execution)?;
+                            match admission {
+                                riffdb_query_executor::EventCandidateAuthorizationV1::Authorized(
+                                    admission,
+                                ) => EventConsumerAcknowledgementEvaluationV1::Evaluate {
+                                    admission: Some(admission),
+                                },
+                                _ => EventConsumerAcknowledgementEvaluationV1::PolicyStateChanged,
+                            }
+                        }
                     }
                 }
             };
@@ -402,7 +434,9 @@ fn coordinate_request(
                             prefix_after,
                             selected_prefix,
                         },
-                        admission,
+                        evaluation,
+                        started_audit: started_intent,
+                        succeeded_audit: succeeded_intent,
                     },
                 )
                 .map(|results| {
@@ -533,6 +567,7 @@ fn map_storage(error: riffdb_storage_api::StorageError) -> EventConsumerPortErro
         StorageErrorKind::Unavailable | StorageErrorKind::LimitExceeded => {
             EventConsumerPortError::Unavailable
         }
+        StorageErrorKind::RequestConflict => EventConsumerPortError::RequestConflict,
         StorageErrorKind::CommitStatusUnknown => EventConsumerPortError::OutcomeUnknown,
         _ => EventConsumerPortError::Integrity,
     }

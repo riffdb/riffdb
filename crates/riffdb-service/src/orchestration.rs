@@ -782,7 +782,11 @@ impl BegunInvocation {
         &self,
         context: &RequestContext,
     ) -> Result<ServiceAuditInput, AuditAppendFailure> {
-        if self.operation != ServiceOperationV1::ExecuteCommand || !self.started {
+        if !matches!(
+            self.operation,
+            ServiceOperationV1::ExecuteCommand | ServiceOperationV1::AcknowledgeEventStream
+        ) || !self.started
+        {
             return Err(AuditAppendFailure::subsystem());
         }
         ServiceAuditInput::new(
@@ -796,10 +800,29 @@ impl BegunInvocation {
         .map_err(|_| AuditAppendFailure::subsystem())
     }
 
+    pub(crate) fn compound_succeeded_input(
+        &self,
+        context: &RequestContext,
+    ) -> Result<ServiceAuditInput, AuditAppendFailure> {
+        if self.operation != ServiceOperationV1::AcknowledgeEventStream || !self.started {
+            return Err(AuditAppendFailure::subsystem());
+        }
+        ServiceAuditInput::new(
+            context,
+            self.operation,
+            ServiceAuditPhaseV1::Succeeded,
+            self.targets.clone(),
+            self.approval_id.clone(),
+            ServiceAuditLinkV1::None,
+        )
+        .map_err(|_| AuditAppendFailure::subsystem())
+    }
+
     pub(crate) fn confirm_compound_success(
         &self,
         link: ServiceAuditLinkV1,
     ) -> Result<(), AuditAppendFailure> {
+        self.lifecycle.mark_durable_start();
         self.deferred_start.store(false, Ordering::Release);
         self.lifecycle
             .begin_terminal(ServiceAuditPhaseV1::Succeeded, link)
@@ -815,6 +838,17 @@ impl BegunInvocation {
             .map_err(|_| AuditAppendFailure::subsystem())?;
         self.lifecycle.finish_terminal(true);
         Ok(())
+    }
+
+    /// True once this invocation's terminal audit has already settled.
+    #[must_use]
+    pub(crate) fn is_terminal_settled(&self) -> bool {
+        let state = self
+            .lifecycle
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(*state, OperationAuditState::TerminalDurable)
     }
 
     /// True while a deferred compound Started has not yet been durably written.
@@ -936,21 +970,31 @@ impl BegunInvocation {
             return Err(service.internal_failure(self.operation, InternalDefect::ProofMismatch));
         }
         if context.control().is_cancelled() {
-            if self
+            if let Err(failure) = self
                 .finish_reauthorization_phase(service, context, ServiceAuditPhaseV1::Cancelled)
                 .await
-                .is_err()
             {
+                if failure.cause() == AuditFailureCause::RequestConflict
+                    && self.is_deferred_start_pending()
+                {
+                    self.settle_pre_admission_rejection();
+                    return Err(reused_request_id_refusal().into());
+                }
                 return Err(PublicError::storage_unavailable().into());
             }
             return Err(ServiceFailure::Cancelled);
         }
         if context.control().is_deadline_exceeded() {
-            if self
+            if let Err(failure) = self
                 .finish_reauthorization_phase(service, context, ServiceAuditPhaseV1::Cancelled)
                 .await
-                .is_err()
             {
+                if failure.cause() == AuditFailureCause::RequestConflict
+                    && self.is_deferred_start_pending()
+                {
+                    self.settle_pre_admission_rejection();
+                    return Err(reused_request_id_refusal().into());
+                }
                 return Err(PublicError::storage_unavailable().into());
             }
             return Err(ServiceFailure::DeadlineExceeded);
@@ -997,9 +1041,15 @@ impl BegunInvocation {
                 Ok(authorization)
             }
             Ok(Decision::Deny(code)) => {
-                let _ = self
+                if let Err(failure) = self
                     .finish_reauthorization_phase(service, context, ServiceAuditPhaseV1::Denied)
-                    .await;
+                    .await
+                    && failure.cause() == AuditFailureCause::RequestConflict
+                    && self.is_deferred_start_pending()
+                {
+                    self.settle_pre_admission_rejection();
+                    return Err(reused_request_id_refusal().into());
+                }
                 Err(service
                     .authorization_denied_for_policy_code(context, &self.request, code)
                     .into())
@@ -1779,6 +1829,28 @@ impl RiffDbServiceInner {
         targets: ServiceAuditTargetsV1,
     ) -> ServiceResult<BegunInvocation> {
         if request.operation() != ServiceOperationV1::ExecuteCommand {
+            return Err(self.internal_failure(request.operation(), InternalDefect::ProofMismatch));
+        }
+        self.begin_invocation_with_start(
+            context,
+            request,
+            targets,
+            AuditScope::Intrinsic,
+            InvocationStart {
+                defer_command_start: true,
+                ..InvocationStart::STANDARD
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn begin_compound_acknowledgement_invocation(
+        &self,
+        context: &RequestContext,
+        request: OperationRequest,
+        targets: ServiceAuditTargetsV1,
+    ) -> ServiceResult<BegunInvocation> {
+        if request.operation() != ServiceOperationV1::AcknowledgeEventStream {
             return Err(self.internal_failure(request.operation(), InternalDefect::ProofMismatch));
         }
         self.begin_invocation_with_start(

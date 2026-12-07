@@ -281,7 +281,7 @@
     {"record_type":"riffdb.storage.v1.StoredPromotionRetirementAdministrationV1","tag":87,"revision":1,"schema_hash":"29c7ff8d5e3bda44faaf9eb869e7fe434f4b28f49652b46ae8e4683209a51fa9"},
     {"record_type":"riffdb.storage.v1.StoredEpochStepAdministrationV1","tag":88,"revision":1,"schema_hash":"747c03deddab705666241e73445f910d4006efec6b48fad0d2ba9aa8f6bf0cb9"}
   ],
-  "compatibility_fixture_digest": "25c4b0c0289237b03b27d238987ae5476a41ec25df1b5a6d289e98d5e5e470fb",
+  "compatibility_fixture_digest": "0d57b8af9143dcd347496f785ed1eca3feb718dc46fcfc7de4ed8d4456be4ab2",
   "upgrade_table": "compatibility/release-pairs-v1.json",
   "physical_format_inventory": "compatibility/physical-formats-v1.json",
   "backup_required_before_upgrade": true,

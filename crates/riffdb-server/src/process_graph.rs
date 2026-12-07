@@ -694,9 +694,12 @@ impl ProductionGraphBuilder {
                 notifications.clone(),
                 &blocking,
             ));
+        let administration_clock: Arc<dyn riffdb_commit::AdministrationClock> =
+            Arc::new(administration_clock);
         let event_consumers: Arc<dyn EventConsumerPort> = Arc::new(ServerEventConsumerPort::new(
             storage.clone(),
             database_id,
+            Arc::clone(&administration_clock),
             &blocking,
         ));
 
@@ -726,7 +729,7 @@ impl ProductionGraphBuilder {
             conflicts,
             Arc::new(admission_clock),
             Arc::new(identifiers.service_uuids()),
-            Arc::new(administration_clock),
+            administration_clock,
             Arc::new(authorization_clock),
             Arc::new(identifiers.provenance_ids()),
             Arc::new(commit_notifications),

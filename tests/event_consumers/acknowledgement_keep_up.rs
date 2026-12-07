@@ -131,10 +131,7 @@ fn active_extent_frames(database_path: &Path) -> TestResult<Vec<ObservedJournalF
             return Err(failure("invalid physical journal frame lengths"));
         }
         let mut logical_head = [0_u8; 76];
-        file.read_exact_at(
-            &mut logical_head,
-            position + u64::try_from(header_bytes)?,
-        )?;
+        file.read_exact_at(&mut logical_head, position + u64::try_from(header_bytes)?)?;
         if &logical_head[..8] != LOGICAL_FRAME_MAGIC {
             return Err(failure("unexpected logical journal frame magic"));
         }
@@ -511,7 +508,10 @@ fn preseed_allocation(writer: u64, ordinal: u64) -> AllocateBudget {
     }
 }
 
-async fn preseed_partition_zero(address: SocketAddr, metadata: CallMetadata) -> TestResult<Vec<u64>> {
+async fn preseed_partition_zero(
+    address: SocketAddr,
+    metadata: CallMetadata,
+) -> TestResult<Vec<u64>> {
     let stop = Arc::new(AtomicBool::new(false));
     let mut tasks = Vec::new();
     for writer in 0..CLIENTS {
@@ -753,8 +753,7 @@ async fn a_consumer_acknowledging_each_pull_keeps_up_with_a_partition_under_32_w
         if live_budget.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
             return Err(failure(format!("live budget {client_id} failed")));
         }
-        let seed_budget =
-            execute_raw(&mut setup_client, &preseed_budget(client_id), &root).await?;
+        let seed_budget = execute_raw(&mut setup_client, &preseed_budget(client_id), &root).await?;
         if seed_budget.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
             return Err(failure(format!("preseed budget {client_id} failed")));
         }
@@ -842,8 +841,7 @@ async fn a_consumer_acknowledging_each_pull_keeps_up_with_a_partition_under_32_w
 
     let cluster_write_rate = total_live_writes as f64 / load_elapsed.as_secs_f64();
     let partition_rate = live_partition_zero.len() as f64 / load_elapsed.as_secs_f64();
-    let sustained_wall_rate =
-        measured.acknowledged_during_load as f64 / load_elapsed.as_secs_f64();
+    let sustained_wall_rate = measured.acknowledged_during_load as f64 / load_elapsed.as_secs_f64();
     let active_service_rate = if measured.active_pull_and_ack.is_zero() {
         0.0
     } else {

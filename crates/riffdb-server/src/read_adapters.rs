@@ -1821,11 +1821,15 @@ fn read_reactive_acknowledgement_prefix(
     storage: &SharedRedbOperationalPorts,
     request: AuthoritativeReactiveAcknowledgementPrefixRequest,
 ) -> Result<Option<riffdb_catalog::ReactiveAcknowledgementPrefix>, AuthoritativeReadError> {
+    let reader = WindowReader {
+        storage,
+        segments: riffdb_storage_redb::RedbSegmentMemo::default(),
+    };
     let (stream, after, event_id, history_incarnation) = request.into_parts();
     let limit = std::num::NonZeroU16::new(riffdb_service::MAX_CONSUMER_EVENT_WINDOW_ITEMS)
         .ok_or(AuthoritativeReadError::Integrity)?;
     match stream.read_acknowledgement_prefix(
-        storage,
+        &reader,
         after,
         event_id,
         limit,

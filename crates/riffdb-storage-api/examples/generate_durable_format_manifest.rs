@@ -235,6 +235,9 @@ fn render_fixture_inventory(
         // transition frames.
         "fixtures/compatibility/journal-frame-v7-outbox-transition.hex",
         "fixtures/compatibility/journal-frame-v7-event-consumer-transition.hex",
+        // `ADR-0421` decisions 5 and 6: the frozen fused consumer
+        // acknowledgement frame carrying Started, transition, and Succeeded.
+        "fixtures/compatibility/journal-frame-v7-fused-event-consumer-transition.hex",
         // `ADR-0418` Amendment 2: the 64-put and combined success-and-claim
         // outbox frames.
         "fixtures/compatibility/journal-frame-v7-outbox-transition-64.hex",

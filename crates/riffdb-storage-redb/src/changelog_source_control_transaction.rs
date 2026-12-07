@@ -910,6 +910,14 @@ pub(crate) mod qualification_evidence {
             "WindowsOverflowed\t{}\n",
             WINDOWS_OVERFLOWED.load(Ordering::Relaxed)
         ));
+        lines.push_str(&format!(
+            "FusedConsumerFramesObserved\t{}\n",
+            FUSED_CONSUMER_FRAMES_OBSERVED.load(Ordering::Relaxed)
+        ));
+        lines.push_str(&format!(
+            "FusedConsumerEpochMoves\t{}\n",
+            FUSED_CONSUMER_EPOCH_MOVES.load(Ordering::Relaxed)
+        ));
         if let Ok(windows) = WINDOWS.lock() {
             for ((database, label), (yields, receipts)) in windows.iter() {
                 lines.push_str(&format!(
@@ -943,6 +951,24 @@ pub(crate) mod qualification_evidence {
     /// Yields whose window moved the epoch yet held only `Independent`
     /// writes and continuation's appends (`ADR-0416` Amendment 1).
     static INDEPENDENT_ONLY: AtomicU64 = AtomicU64::new(0);
+    /// Fused consumer acknowledgement frames observed (`ADR-0421` decision 6).
+    static FUSED_CONSUMER_FRAMES_OBSERVED: AtomicU64 = AtomicU64::new(0);
+    /// Epoch moves recorded across fused consumer acknowledgement frames or
+    /// their materialization (`ADR-0421` decision 6, `OBL-0421-8`).
+    static FUSED_CONSUMER_EPOCH_MOVES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn observe_fused_consumer_frame(epoch_moved: bool) {
+        FUSED_CONSUMER_FRAMES_OBSERVED.fetch_add(1, Ordering::Relaxed);
+        if epoch_moved {
+            FUSED_CONSUMER_EPOCH_MOVES.fetch_add(1, Ordering::Relaxed);
+        }
+        publish();
+    }
+
+    pub(crate) fn observe_fused_consumer_materialization_epoch_move() {
+        FUSED_CONSUMER_EPOCH_MOVES.fetch_add(1, Ordering::Relaxed);
+        publish();
+    }
 
     /// One receipt's window label, by attribution and the strongest source
     /// dependence of its mutations, and whether it could have kept the
