@@ -1566,15 +1566,24 @@ pub(crate) fn write_transaction_materialized_head(
             {
                 let physical = crate::keys::decode_application_sequence_key(key.value())
                     .map_err(|_| corrupt())?;
-                let end = match crate::history_stub::decode_segment_value(value.value()) {
-                    Ok(segment) => segment.value().last_commit_sequence().get(),
-                    Err(error)
-                        if error.kind()
-                            == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
-                    {
-                        physical.get()
+                let end = if let Some(summary) =
+                    crate::history_stub::segment_summary(value.value())?
+                {
+                    if summary.first_commit_sequence != Some(physical) {
+                        return Err(corrupt());
                     }
-                    Err(error) => return Err(crate::error::codec_error(error)),
+                    summary.last_commit_sequence.ok_or_else(corrupt)?.get()
+                } else {
+                    match crate::history_stub::decode_segment_value(value.value()) {
+                        Ok(segment) => segment.value().last_commit_sequence().get(),
+                        Err(error)
+                            if error.kind()
+                                == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
+                        {
+                            physical.get()
+                        }
+                        Err(error) => return Err(crate::error::codec_error(error)),
+                    }
                 };
                 head = head.max(end);
             }

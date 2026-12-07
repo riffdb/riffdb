@@ -1267,4 +1267,210 @@ mod fold_and_prune_regressions {
             "checkpoint batch ending in RetentionPrune must advance META_COMMAND_ROW_FOLD_WATERMARK to 6"
         );
     }
+
+    // req: STO-031, STO-032, TXN-042, REC-001
+    #[test]
+    fn online_retention_prunes_into_uncheckpointed_suffix_above_folded_checkpoint_and_recovers() {
+        for checkpoint_after_prune in [false, true] {
+            let path = TestDatabasePath::new("locator-prune-suffix-above-folded-checkpoint");
+            prepare_command_database(&path.0);
+            {
+                let (controller, schedule) = RedbTestController::checkpoint_schedule();
+                let mut ports = open_operational_completed_fixture(
+                    RedbStore::open_with_test_controller(&path.0, controller)
+                        .expect("open controlled store"),
+                );
+                seal_journaled(&ports, 1);
+                seal_journaled(&ports, 2);
+                deliver_all_pending(&mut ports);
+                force_checkpoint_install(&ports, &schedule);
+                riffdb_storage_redb::join_extent_sealing_fixture(&ports);
+
+                // Commit 3 and 4 to the uncheckpointed journal suffix `(2, 4]`.
+                seal_journaled(&ports, 3);
+                seal_journaled(&ports, 4);
+                deliver_all_pending(&mut ports);
+
+                // Fold 1..=2 and prune through `checkpoint_head == 2`, leaving
+                // `META_COMMAND_ROW_FOLD_WATERMARK == Some(2)` and `deferred_rows` empty.
+                assert_eq!(
+                    ports
+                        .online_retention_step(locator_sequences(2), locator_sequences(256))
+                        .expect("fold and prune through checkpoint_head"),
+                    OnlineRetentionStep::Advanced {
+                        through: 2,
+                        sequences: 2,
+                    }
+                );
+
+                // Hydrate the uncheckpointed overlay segments 3..=4 so retention
+                // reaches the fold-watermark guard directly on `(checkpoint_head, H]`.
+                riffdb_storage_redb::hydrate_overlay_commits_fixture(&ports)
+                    .expect("hydrate uncheckpointed overlay segments");
+                assert_eq!(
+                    riffdb_storage_redb::overlay_commits_fixture(&ports)
+                        .expect("overlay census")
+                        .0,
+                    (0, 2),
+                );
+
+                // Prune sequence 3 inside the uncheckpointed suffix `(2, 4]`.
+                assert_eq!(
+                    ports
+                        .online_retention_step(locator_sequences(1), locator_sequences(256))
+                        .expect("prune into uncheckpointed journal suffix"),
+                    OnlineRetentionStep::Advanced {
+                        through: 3,
+                        sequences: 1,
+                    }
+                );
+
+                if checkpoint_after_prune {
+                    force_checkpoint_install(&ports, &schedule);
+                }
+                // Drop without graceful close to exercise journal recovery or
+                // post-checkpoint reopen after `RetentionPrune(through: 3)`.
+            }
+
+            let ports = open_operational_completed_fixture(
+                RedbStore::open(&path.0)
+                    .expect("reopen must recover cleanly after pruning uncheckpointed suffix"),
+            );
+            for pruned in [1_u64, 2, 3] {
+                assert_eq!(
+                    ports
+                        .read_commit(CommitSequence::new(pruned).expect("pruned seq"))
+                        .expect_err("pruned commit is absent")
+                        .kind(),
+                    riffdb_storage_api::StorageErrorKind::HistoryPruned
+                );
+                assert!(matches!(
+                    ports
+                        .lookup_admission(command_fixture_at(pruned).candidates)
+                        .expect("pruned idempotency lookup"),
+                    AdmissionLookupResultV1::Found(_)
+                ));
+            }
+            let f4 = command_fixture_at(4);
+            assert_eq!(
+                ports
+                    .read_commit(CommitSequence::new(4).expect("retained seq"))
+                    .expect("read retained commit"),
+                Some(f4.records.commit().clone())
+            );
+            assert!(matches!(
+                ports
+                    .lookup_admission(f4.candidates)
+                    .expect("retained idempotency lookup"),
+                AdmissionLookupResultV1::Found(_)
+            ));
+            assert_eq!(
+                ports.complete_graceful_close().lifecycle(),
+                riffdb_storage_redb::GracefulLifecycleOutcomeV1::CleanCommitted
+            );
+            drop(ports);
+            let retained_segments: BTreeSet<u64> = locator_rows(&path.0)
+                .into_iter()
+                .filter(|(kind, _)| *kind == PROVENANCE_KIND)
+                .map(|(_, first)| first)
+                .collect();
+            assert_eq!(retained_segments, BTreeSet::from([4]));
+            assert!(
+                collect_structural_findings(RedbStore::open(&path.0).expect("open for validation"))
+                    .is_empty()
+            );
+        }
+    }
+
+    // req: STO-031, STO-032, TXN-042
+    #[test]
+    fn online_retention_fold_charges_gate_residence() {
+        let path = TestDatabasePath::new("locator-fold-gate-phases");
+        prepare_command_database(&path.0);
+        let (controller, schedule) = RedbTestController::checkpoint_schedule();
+        let ports = open_operational_completed_fixture(
+            RedbStore::open_with_test_controller(&path.0, controller)
+                .expect("open controlled store"),
+        );
+        // Fold-only turn (fenced after fold by undelivered outbox) must charge
+        // its writer-gate residence into `phases.drain_us` / `gate_held_us()`.
+        seal_journaled(&ports, 1);
+        seal_journaled(&ports, 2);
+        force_checkpoint_install(&ports, &schedule);
+        riffdb_storage_redb::join_extent_sealing_fixture(&ports);
+        seal_journaled(&ports, 3);
+
+        let lane = ports.online_retention_lane();
+        let (step, fold_phases) = lane
+            .step_timed(locator_sequences(1), locator_sequences(256), false)
+            .expect("fold then fence on undelivered outbox");
+        assert_eq!(
+            step,
+            OnlineRetentionStep::Held(riffdb_storage_redb::OnlineRetentionHold::Fenced(
+                riffdb_storage_api::RetentionFenceBinding::UndeliveredOutboxLowWater
+            ))
+        );
+        assert!(
+            fold_phases.drain_us > 0 && fold_phases.gate_held_us() >= fold_phases.drain_us,
+            "fold under mutation_gate must charge writer residence into gate_held_us: {fold_phases:?}"
+        );
+    }
+
+    // req: STO-031, STO-032, TXN-042
+    #[test]
+    fn online_retention_fold_publishes_pending_prefix_before_polling_checkpoint() {
+        let path = TestDatabasePath::new("locator-fold-publishes-pending-prefix");
+        prepare_command_database(&path.0);
+        let (controller, schedule) = RedbTestController::checkpoint_schedule();
+        let mut ports = open_operational_completed_fixture(
+            RedbStore::open_with_test_controller(&path.0, controller)
+                .expect("open controlled store"),
+        );
+        seal_journaled(&ports, 1);
+        seal_journaled(&ports, 2);
+        deliver_all_pending(&mut ports);
+        force_checkpoint_install(&ports, &schedule);
+        riffdb_storage_redb::join_extent_sealing_fixture(&ports);
+
+        seal_journaled(&ports, 3);
+        deliver_all_pending(&mut ports);
+
+        schedule.arm(Point::BeforeMaterialization);
+        schedule.arm(Point::Materialized);
+        schedule.request_checkpoint();
+        drop(
+            ports
+                .begin_deferred_command_epoch()
+                .expect("start checkpoint on 3"),
+        );
+        schedule.wait(Point::BeforeMaterialization);
+
+        let epoch4 = ports.begin_deferred_command_epoch().expect("epoch 4");
+        let fence4 = DeferredCommandEpoch::seal(apply_unpublished_command_fixture(
+            epoch4,
+            &command_fixture_at(4),
+        ))
+        .expect("seal 4 without publishing yet");
+
+        schedule.release(Point::BeforeMaterialization);
+        schedule.wait(Point::Materialized);
+        schedule.release(Point::Materialized);
+
+        let lane = ports.online_retention_lane();
+        let (step, advance_phases) = lane
+            .step_timed(locator_sequences(2), locator_sequences(256), false)
+            .expect("fold must publish pending prefix and install completed checkpoint");
+        assert_eq!(
+            step,
+            OnlineRetentionStep::Advanced {
+                through: 2,
+                sequences: 2,
+            }
+        );
+        assert!(
+            advance_phases.drain_us > 0 && advance_phases.gate_held_us() > advance_phases.commit_us,
+            "fold + prune step must accumulate both gate holds: {advance_phases:?}"
+        );
+        fence4.wait().expect("fence 4 remains consumable");
+    }
 }

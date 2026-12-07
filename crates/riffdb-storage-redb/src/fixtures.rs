@@ -850,6 +850,15 @@ pub fn overlay_commits_fixture(
     Ok((counts, overlay.charged_bytes()))
 }
 
+/// Replaces segment history stubs in the published composite overlay with their
+/// canonical command segments while leaving redb and journal extents untouched.
+#[doc(hidden)]
+pub fn hydrate_overlay_commits_fixture(
+    ports: &crate::store::RedbOperationalPorts,
+) -> Result<(), StorageError> {
+    ports.shared.hydrate_overlay_commits_for_test()
+}
+
 /// Removes the footer of the sealed extent of `generation` beside a closed
 /// database and moves it to `name`, the journal-suffixed name a crash
 /// window leaves it at (such as `checkpoint` or `sealing`).

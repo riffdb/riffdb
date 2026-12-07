@@ -1021,11 +1021,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // can advance the watermark over rows its transaction wrote; no table
         // recipe changed.
         // Renewed for the WP-1015 review fixes and `RunBuilder` compaction:
-        // read-only materialized-head inspection, `test-fixtures` Standard
-        // fold-start/ceiling overrides, `Vec<Entry>` staging and
-        // `Stage::staged_point`; no source-table recipe changed.
+        // read-only materialized-head inspection (answering segment stubs from
+        // their inline summary), `test-fixtures` Standard fold-start/ceiling
+        // overrides, `Vec<Entry>` staging and `Stage::staged_point`; no
+        // source-table recipe changed.
         "deferred_rows.rs",
-        "4979d8c415ccc3fdae5e2d67a4462be770111b05987ac8e2eb3698362562af37",
+        "6677b74a3360dd1a3ccd3ea4d5af3715a4db1352ce22e6a7f609fb6afd673e98",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

@@ -134,6 +134,7 @@ impl PreparedPrune {
     ) -> Result<PrepareOutcome, StorageError> {
         let read = ports.begin_composite_read()?;
         let derived = ports.begin_derived_read()?;
+        let checkpoint_head = crate::store::read_commit_tail(&read)?.map_or(0, CommitSequence::get);
         let fold_watermark = read
             .read_value(
                 JournalTable::Meta,
@@ -246,16 +247,20 @@ impl PreparedPrune {
             {
                 break;
             }
-            // ADR-0420 Amendment 5 item 4 & Amendment 7 item 3: a prune step
-            // covers only sequences at or below the durable fold watermark so
-            // journal recovery against raw redb always finds the before-images
-            // of its locator deletes.
+            // ADR-0420 Amendment 5 item 4 & Amendment 7 item 3: segments
+            // materialized in redb (`<= checkpoint_head`) must be folded before
+            // `RetentionPrune` so raw-redb journal recovery finds the locator
+            // before-images; segments still in the journal suffix (`> checkpoint_head`)
+            // derive their locator rows before the prune frame replays.
             if let Some(folded) = fold_watermark
-                && end > folded
+                && end.min(checkpoint_head) > folded
             {
                 if last == current {
                     return Ok(PrepareOutcome::FoldThrough(
-                        limit.min(current.saturating_add(allowance)).max(end),
+                        limit
+                            .min(current.saturating_add(allowance))
+                            .max(end)
+                            .min(checkpoint_head),
                     ));
                 }
                 break;

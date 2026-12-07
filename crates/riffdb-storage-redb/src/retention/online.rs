@@ -757,39 +757,47 @@ impl RedbOperationalPorts {
     ) -> Result<OnlineRetentionStep, StorageError> {
         let preparing = std::time::Instant::now();
         let prepared = match super::prepared::PreparedPrune::prepare(self, retain, allowance)? {
-            super::prepared::PrepareOutcome::Ready(prepared) => prepared,
+            super::prepared::PrepareOutcome::Ready(prepared) => {
+                phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
+                prepared
+            }
             super::prepared::PrepareOutcome::Held(hold) => {
                 phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
                 return Ok(OnlineRetentionStep::Held(hold));
             }
             super::prepared::PrepareOutcome::FoldThrough(through) => {
-                match self.fold_standard_deferred_for_retention(through)? {
+                phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
+                match self.fold_standard_deferred_for_retention(through, phases)? {
                     Some(hold) => {
-                        phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
                         return Ok(OnlineRetentionStep::Held(hold));
                     }
-                    None => match super::prepared::PreparedPrune::prepare(self, retain, allowance)?
-                    {
-                        super::prepared::PrepareOutcome::Ready(prepared) => prepared,
-                        super::prepared::PrepareOutcome::Held(hold) => {
-                            phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
-                            return Ok(OnlineRetentionStep::Held(hold));
+                    None => {
+                        let replanning = std::time::Instant::now();
+                        let replanned =
+                            super::prepared::PreparedPrune::prepare(self, retain, allowance)?;
+                        phases.preplan_us = phases
+                            .preplan_us
+                            .saturating_add(elapsed_us(replanning, std::time::Instant::now()));
+                        match replanned {
+                            super::prepared::PrepareOutcome::Ready(prepared) => prepared,
+                            super::prepared::PrepareOutcome::Held(hold) => {
+                                return Ok(OnlineRetentionStep::Held(hold));
+                            }
+                            super::prepared::PrepareOutcome::FoldThrough(_) => {
+                                return Ok(OnlineRetentionStep::Held(
+                                    OnlineRetentionHold::RowBoundary,
+                                ));
+                            }
                         }
-                        super::prepared::PrepareOutcome::FoldThrough(_) => {
-                            phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
-                            return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
-                        }
-                    },
+                    }
                 }
             }
         };
-        let waiting = std::time::Instant::now();
-        phases.preplan_us = elapsed_us(preparing, waiting);
         let mut begin = WriteBeginTiming::default();
         let opened = self.begin_deferred_retention_write(&mut begin);
         let validating = std::time::Instant::now();
-        phases.gate_wait_us = begin.gate_wait_us;
-        phases.drain_us = begin.drain_us;
+        phases.gate_wait_us = phases.gate_wait_us.saturating_add(begin.gate_wait_us);
+        phases.drain_us = phases.drain_us.saturating_add(begin.drain_us);
         let access = opened?;
         let read = self
             .shared
@@ -856,6 +864,7 @@ impl RedbOperationalPorts {
                 binding,
             )));
         }
+        let checkpoint_head = crate::store::read_commit_tail(&read)?.map_or(0, CommitSequence::get);
         if let Some(folded) = read
             .open_table(META)
             .map_err(table_error)?
@@ -863,7 +872,7 @@ impl RedbOperationalPorts {
             .map_err(precommit_storage_error)?
             .map(|row| crate::deferred_rows::decode_watermark(row.value()))
             .transpose()?
-            && prepared.last > folded
+            && prepared.last.min(checkpoint_head) > folded
         {
             phases.plan_us = elapsed_us(validating, std::time::Instant::now());
             access.abort()?;
@@ -902,23 +911,36 @@ impl RedbOperationalPorts {
     fn fold_standard_deferred_for_retention(
         &self,
         through: u64,
+        phases: &mut OnlineRetentionPhases,
     ) -> Result<Option<OnlineRetentionHold>, StorageError> {
-        let _lease = self.shared.mutation_gate.acquire()?;
-        if self
-            .shared
-            .write_fenced
-            .load(std::sync::atomic::Ordering::Acquire)
-            || self.shared.cutover_sealed()
-        {
-            return Err(self.shared.fenced_write_refusal());
-        }
-        self.shared.poll_async_checkpoint_locked(false)?;
-        if self.shared.async_checkpoint_in_flight()? {
-            return Ok(Some(OnlineRetentionHold::CheckpointInFlight));
-        }
-        self.shared.publish_pending_journal_prefix()?;
-        self.shared.fold_standard_deferred_through(through)?;
-        Ok(None)
+        let wait_started = std::time::Instant::now();
+        let lease = self.shared.mutation_gate.acquire()?;
+        let held_started = std::time::Instant::now();
+        phases.gate_wait_us = phases
+            .gate_wait_us
+            .saturating_add(elapsed_us(wait_started, held_started));
+        let result = (|| -> Result<Option<OnlineRetentionHold>, StorageError> {
+            if self
+                .shared
+                .write_fenced
+                .load(std::sync::atomic::Ordering::Acquire)
+                || self.shared.cutover_sealed()
+            {
+                return Err(self.shared.fenced_write_refusal());
+            }
+            self.shared.publish_pending_journal_prefix()?;
+            self.shared.poll_async_checkpoint_locked(false)?;
+            if self.shared.async_checkpoint_in_flight()? {
+                return Ok(Some(OnlineRetentionHold::CheckpointInFlight));
+            }
+            self.shared.fold_standard_deferred_through(through)?;
+            Ok(None)
+        })();
+        drop(lease);
+        phases.drain_us = phases
+            .drain_us
+            .saturating_add(elapsed_us(held_started, std::time::Instant::now()));
+        result
     }
 
     fn online_retention_step_with(

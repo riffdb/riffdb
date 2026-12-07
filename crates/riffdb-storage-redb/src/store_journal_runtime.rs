@@ -1164,6 +1164,107 @@ impl SharedRedb {
         );
         Ok(())
     }
+
+    /// Rebuilds the published composite overlay from its journal frames without
+    /// stubbing command segments, leaving redb and the journal files untouched.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn hydrate_overlay_commits_for_test(self: &Arc<Self>) -> Result<(), StorageError> {
+        use crate::journal::JournalFrameKind;
+        use riffdb_storage_api::CompositeFrameKindV1;
+
+        let _lease = self.mutation_gate.acquire()?;
+        self.publish_pending_journal_prefix()?;
+        let frames = {
+            let runtime = self
+                .journal_runtime
+                .lock()
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            let Some(runtime) = runtime.as_ref() else {
+                return Ok(());
+            };
+            runtime.suffix_frames.clone()
+        };
+        let current = self
+            .composite_publication
+            .read()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .as_ref()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
+            .capture()?;
+        let previous = self.stable_durable_root_version()?;
+        let next_version = previous
+            .checked_add(2)
+            .ok_or_else(|| storage_error(StorageErrorKind::SequenceExhausted))?;
+        self.durable_root_publication
+            .compare_exchange(
+                previous,
+                next_version - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        self.retire_current_read_root();
+        self.durable_root_publication
+            .store(next_version, Ordering::Release);
+        self.durable_root_publication_changed.notify_all();
+        let root = self.capture_checkpoint_root()?;
+        let mut view = OwnedCapacitySharedV1::new(
+            crate::composite_view::RedbCompositeViewBuilder::from_root(
+                root,
+                current.overlay().checkpoint().terminal_frame_hash(),
+            )?
+            .freeze(),
+        );
+        for frame in &frames {
+            let kind = match frame.encoded.kind() {
+                JournalFrameKind::Command => CompositeFrameKindV1::Command,
+                JournalFrameKind::RetentionPrune => CompositeFrameKindV1::RetentionPrune,
+                JournalFrameKind::SourceReclamation => CompositeFrameKindV1::SourceReclamation,
+                JournalFrameKind::ServiceAudit => CompositeFrameKindV1::ServiceAudit,
+                JournalFrameKind::SagaTransition => CompositeFrameKindV1::SagaTransition,
+                JournalFrameKind::OutboxTransition => CompositeFrameKindV1::OutboxTransition,
+                JournalFrameKind::EventConsumerTransition => {
+                    CompositeFrameKindV1::EventConsumerTransition
+                }
+            };
+            let stage = self.rebuild_composite_stage_for_frame(&view, &frame.encoded)?;
+            let (next, _) = stage.seal_encoded_frame_with_mutations(
+                kind,
+                frame.database_id,
+                frame.predecessor_sequence,
+                frame.covered_sequence,
+                frame.predecessor_administration_sequence,
+                frame.covered_administration_sequence,
+                frame.transition_count,
+                frame.encoded.as_bytes().len(),
+                frame.previous_hash,
+                frame.frame_hash,
+            )?;
+            view = OwnedCapacitySharedV1::new(next);
+        }
+        let hydrated = crate::composite_view::PreparedRedbCompositeRebase::from_parts_for_test(
+            current.changelog_suffix().clone(),
+            view.checkpoint_root_shared(),
+            view.overlay().clone(),
+        )
+        .finish();
+        let mut private = self
+            .private_composite_frontier
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        let successor = {
+            let publication = self
+                .composite_publication
+                .read()
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            let publication = publication
+                .as_ref()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            publication.publish_rebased(&current, OwnedCapacitySharedV1::new(hydrated))?
+        };
+        *private = Some(successor);
+        Ok(())
+    }
 }
 
 /// What a checkpoint start prepared before choosing in place or rotation.

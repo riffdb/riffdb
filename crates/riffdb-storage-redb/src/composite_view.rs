@@ -753,6 +753,19 @@ pub(crate) struct PreparedRedbCompositeRebase {
 }
 
 impl PreparedRedbCompositeRebase {
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn from_parts_for_test(
+        changelog: crate::changelog_v3_cursor::ChangelogSuffix,
+        root: crate::checkpoint_root::CheckpointRootOwner,
+        overlay: FrozenCompositeOverlay,
+    ) -> Self {
+        Self {
+            changelog,
+            root,
+            overlay,
+        }
+    }
+
     pub(crate) fn finish(self) -> RedbCompositeReadView {
         RedbCompositeReadView {
             changelog: self.changelog,
