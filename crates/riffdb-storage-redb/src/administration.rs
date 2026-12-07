@@ -3659,6 +3659,64 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
     ) -> Result<ServiceAuditAppendResult, StorageError> {
+        if self.standard_writer_journal_enabled() {
+            let intents = [started.clone(), terminal.clone()];
+            let wait = riffdb_storage_api::service_audit_admission_wait(&intents);
+            let (access, fence_only) = if only_primary_fence_audits(intents.iter()) {
+                let access = self.begin_deferred_primary_fence_audit_write(&wait)?;
+                (access, self.proposal_sealed())
+            } else {
+                (
+                    self.begin_deferred_service_audit_write_within(&wait)?,
+                    false,
+                )
+            };
+            if fence_only
+                && (started.phase() != ServiceAuditPhaseV1::Started
+                    || started.request_id() != terminal.request_id())
+            {
+                return refuse_unperformed_fence_audit(access);
+            }
+            if started.phase() == ServiceAuditPhaseV1::Started
+                && started.request_id() == terminal.request_id()
+            {
+                let distinct = BTreeSet::from([started.request_id()]);
+                let sequences_by_request = access.service_audit_sequences_for(&distinct)?;
+                if sequences_by_request
+                    .get(&started.request_id())
+                    .is_some_and(|sequences| !sequences.is_empty())
+                {
+                    access.abort()?;
+                    return Ok(ServiceAuditAppendResult::PhaseConflict);
+                }
+            }
+            let pair_shape_valid = started.phase() == ServiceAuditPhaseV1::Started
+                && terminal.phase() != ServiceAuditPhaseV1::Started
+                && started.request_id() == terminal.request_id()
+                && started.operation() == terminal.operation()
+                && started.principal() == terminal.principal()
+                && started.ingress() == terminal.ingress()
+                && started.targets() == terminal.targets()
+                && started.approval_id() == terminal.approval_id()
+                && started.timestamp() <= terminal.timestamp()
+                && service_link_is_valid_access(&access, started)?
+                && service_link_is_valid_access(&access, terminal)?;
+            if !pair_shape_valid {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
+            let records = stage_checked_service_audit_records_in_write(&access, &intents)?;
+            let Some(terminal_record) = records.last().cloned() else {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            };
+            let results = records
+                .into_iter()
+                .map(ServiceAuditAppendResult::Appended)
+                .collect();
+            let fence = access.submit_service_audit(results)?;
+            let _ = riffdb_storage_api::DeferredServiceAuditFence::wait(Box::new(fence))?;
+            return Ok(ServiceAuditAppendResult::Appended(terminal_record));
+        }
+
         let (access, fence_only) = self.begin_service_audit_write(&[started, terminal])?;
         if fence_only
             && (started.phase() != ServiceAuditPhaseV1::Started
@@ -3986,6 +4044,13 @@ fn stage_checked_standalone_service_audit_group_in_write(
     {
         return Err(storage_error(StorageErrorKind::LimitExceeded));
     }
+    stage_checked_service_audit_records_in_write(access, intents)
+}
+
+fn stage_checked_service_audit_records_in_write(
+    access: &crate::store::RedbWriteAccess,
+    intents: &[ServiceAuditAppendIntentV1],
+) -> Result<Vec<StoredServiceAuditRecordV1>, StorageError> {
     let allocator = validate_administration_tail(access)?;
     let count =
         u16::try_from(intents.len()).map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;

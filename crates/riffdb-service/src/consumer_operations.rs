@@ -3990,7 +3990,7 @@ async fn submit_consumer_acknowledgement_batch(
             begun.settle_pre_admission_rejection();
             Err(crate::orchestration::reused_request_id_refusal().into())
         }
-        Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
+        Ok(Err(EventConsumerPortError::OutcomeUnknown)) | Err(PortDriverStopped) => {
             begun.settle_pre_admission_rejection();
             Err(PublicError::outcome_unknown().into())
         }
@@ -3998,7 +3998,7 @@ async fn submit_consumer_acknowledgement_batch(
             begun.settle_pre_admission_rejection();
             Err(service.storage_capacity_refusal(reason).into())
         }
-        Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
+        Ok(Err(EventConsumerPortError::Unavailable)) => {
             Err(PublicError::storage_unavailable().into())
         }
         Ok(Err(EventConsumerPortError::Integrity)) => {

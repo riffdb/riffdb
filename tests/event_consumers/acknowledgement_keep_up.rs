@@ -224,12 +224,68 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+async fn viewer_without_consume_authority(
+    database: &Database,
+    address: SocketAddr,
+) -> TestResult<CallMetadata> {
+    use riffdb_client_rust::{BearerCredential, CallMetadata};
+    use v1::capability_permission::Permission;
+
+    let root = database.authenticated()?;
+    let mut client = connect(address).await?;
+    let created = rpc(
+        "health-only viewer capability",
+        client.create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: request_id()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.into_bytes().to_vec(),
+                principal_id: "ack-unauth-viewer".to_owned(),
+                actor_kind: v1::ActorKind::Human as i32,
+                requested_lifetime_seconds: CAPABILITY_LIFETIME_SECONDS,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![v1::CapabilityPermission {
+                        permission: Some(Permission::ReadHealth(v1::Unit {})),
+                    }],
+                    field_visibility: Vec::new(),
+                    max_scan_rows: 100,
+                    approval_required: Vec::new(),
+                    row_policy: None,
+                    export: None,
+                    reimport: None,
+                    vector_inspection: None,
+                }),
+            },
+            &root,
+        ),
+    )
+    .await?;
+    let Some(v1::create_capability_response::Result::Normal(result)) = created.result else {
+        return Err(failure("viewer capability used wrong result family"));
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = result.result else {
+        return Err(failure("viewer capability was not created"));
+    };
+    Ok(CallMetadata::authenticated(BearerCredential::new(
+        &created.token,
+    )?))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame() -> TestResult<()>
 {
-    // Session 1: seed 16 events, wait for the outbox spool to go idle, pull all
-    // 16 leases durably, and shut down cleanly so session 2 performs ONLY the
-    // measured acknowledgement requests.
+    // Session 1: seed 64 events on partition 0 and 16 events on partition 1,
+    // wait for the outbox spool to go idle, pull 64 leases on partition 0 and
+    // 16 leases on partition 1 durably, mint a health-only viewer lacking
+    // ConsumeEventStream authority, and shut down cleanly so session 2 performs
+    // ONLY the measured acknowledgement requests.
     let mut database = Database::with_outbox("ack-one-frame-census", Profile::Standard)?;
     let setup = database.spawn(None)?;
     let setup_addr = setup.address()?;
@@ -238,26 +294,31 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
         .await?;
     let root = database.authenticated()?;
     let mut client = connect(setup_addr).await?;
-    let budget = execute_raw(&mut client, &budget_for(0), &root).await?;
-    if budget.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
-        return Err(failure("budget creation did not commit"));
-    }
-    for ordinal in 0..16 {
-        let response = execute_raw(&mut client, &allocation_for(0, ordinal), &root).await?;
-        if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
-            return Err(failure("allocation did not commit"));
+    for (partition, count) in [(0_u64, 64_u64), (1_u64, 16_u64)] {
+        let budget = execute_raw(&mut client, &budget_for(partition), &root).await?;
+        if budget.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+            return Err(failure("budget creation did not commit"));
+        }
+        for ordinal in 0..count {
+            let response =
+                execute_raw(&mut client, &allocation_for(partition, ordinal), &root).await?;
+            if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+                return Err(failure("allocation did not commit"));
+            }
         }
     }
     database.wait_for_outbox_idle(setup_addr).await?;
     let (module_hash, consumer) = consumer_metadata(&database, setup_addr).await?;
-    let pulled = rpc(
-        "pull 16 leases",
+    let unauth_viewer = viewer_without_consume_authority(&database, setup_addr).await?;
+
+    let pulled_p0 = rpc(
+        "pull 64 leases on partition 0",
         client.consume_event_stream(
             v1::ConsumeEventStreamRequest {
                 request_id: request_id()?,
                 selection: Some(consumer_selection(&module_hash, 0)),
-                batch_limit: 16,
-                in_flight_limit: 16,
+                batch_limit: 64,
+                in_flight_limit: 64,
                 lease_seconds: 600,
                 maximum_wait_nanos: 0,
                 progress_cursor: Vec::new(),
@@ -266,17 +327,17 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
         ),
     )
     .await?;
-    if pulled.events.len() != 16 {
+    if pulled_p0.events.len() != 64 {
         return Err(failure(format!(
-            "expected 16 pulled events, found {}",
-            pulled.events.len()
+            "expected 64 pulled events on partition 0, found {}",
+            pulled_p0.events.len()
         )));
     }
-    let history_incarnation = pulled
+    let history_incarnation = pulled_p0
         .status
         .as_ref()
         .map_or(0, |status| status.history_incarnation);
-    let leases: Vec<v1::EventLeaseEvidence> = pulled
+    let leases_p0: Vec<v1::EventLeaseEvidence> = pulled_p0
         .events
         .into_iter()
         .map(|consumed| {
@@ -289,6 +350,43 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
             })
         })
         .collect::<TestResult<Vec<_>>>()?;
+
+    let pulled_p1 = rpc(
+        "pull 16 leases on partition 1",
+        client.consume_event_stream(
+            v1::ConsumeEventStreamRequest {
+                request_id: request_id()?,
+                selection: Some(consumer_selection(&module_hash, 1)),
+                batch_limit: 16,
+                in_flight_limit: 16,
+                lease_seconds: 600,
+                maximum_wait_nanos: 0,
+                progress_cursor: Vec::new(),
+            },
+            &consumer,
+        ),
+    )
+    .await?;
+    if pulled_p1.events.len() != 16 {
+        return Err(failure(format!(
+            "expected 16 pulled events on partition 1, found {}",
+            pulled_p1.events.len()
+        )));
+    }
+    let leases_p1: Vec<v1::EventLeaseEvidence> = pulled_p1
+        .events
+        .into_iter()
+        .map(|consumed| {
+            let event = consumed
+                .event
+                .ok_or_else(|| failure("consumed event body"))?;
+            Ok(v1::EventLeaseEvidence {
+                event_id: event.event_id,
+                lease_token: consumed.lease_token,
+            })
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+
     drop(client);
     setup.shutdown()?;
 
@@ -299,36 +397,41 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
         (state.history().lineage(), state.history().tail())
     };
 
-    // Session 2: execute two applied batch acknowledgements (8 leases each)
-    // and one no-op acknowledgement (retrying the first 8 under a fresh
-    // request id). Inspect the active journal extent immediately after each
-    // call, then verify the shutdown census records exactly 3 group syncs (1
-    // per acknowledgement).
+    // Session 2: execute 7 acknowledgement RPCs:
+    //  1. 64-lease applied batch on partition 0 -> 1 EventConsumerTransition frame (+1 sync)
+    //  2. 8-lease applied batch on partition 1 -> 1 EventConsumerTransition frame (+1 sync)
+    //  3. 8-lease zero-change retry on partition 0 -> 1 ServiceAudit pair frame (+1 sync)
+    //  4. Reused request_id (`req_1`) against live leases on partition 1 -> Validation, 0 frames (+0 syncs)
+    //  5. Pre-admission validation refusal (non-stream event above checkpoint) -> 1 Started+Failed ServiceAudit frame (+1 sync)
+    //  6. Unauthorized acknowledgement (`unauth_viewer`) -> 1 Denied ServiceAudit frame (+1 sync)
+    //  7. Remaining 8 live leases on partition 1 still intact and applied -> 1 EventConsumerTransition frame (+1 sync)
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     let mut ack_client = connect(address).await?;
 
+    // 1. Applied 64-lease batch on partition 0.
     let before_1 = active_extent_frames(&database.database)?.len();
     let req_1 = *generate_capability_id()?.as_bytes();
     let ans_1 = rpc(
-        "acknowledge batch 1",
+        "acknowledge 64-lease batch 1",
         ack_client.acknowledge_event_stream(
             v1::AcknowledgeEventStreamRequest {
                 request_id: req_1.to_vec(),
                 selection: Some(consumer_selection(&module_hash, 0)),
                 history_incarnation,
-                leases: leases[..8].to_vec(),
+                leases: leases_p0.clone(),
             },
             &consumer,
         ),
     )
     .await?;
-    if !ans_1
-        .acknowledgements
-        .iter()
-        .all(|a| a.result == v1::EventConsumerMutationResult::Applied as i32)
+    if ans_1.acknowledgements.len() != 64
+        || !ans_1
+            .acknowledgements
+            .iter()
+            .all(|a| a.result == v1::EventConsumerMutationResult::Applied as i32)
     {
-        return Err(failure("batch 1 did not apply every lease"));
+        return Err(failure("64-lease batch 1 did not apply every lease"));
     }
     let frames_after_1 = active_extent_frames(&database.database)?;
     let delta_1 = &frames_after_1[before_1..];
@@ -340,22 +443,23 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
         || delta_1[0].covered_admin != delta_1[0].predecessor_admin + 2
     {
         return Err(failure(format!(
-            "applied batch 1 must write exactly 1 EventConsumerTransition frame carrying 2 \
-             audit rows (Started and Succeeded) and 0 separate audit frames; observed frames: \
+            "applied 64-lease batch 1 must write exactly 1 EventConsumerTransition frame carrying \
+             2 audit rows (Started and Succeeded) and 0 separate audit frames; observed frames: \
              {delta_1:?}"
         )));
     }
 
+    // 2. Applied 8-lease batch on partition 1 (leaving 8 live leases).
     let before_2 = frames_after_1.len();
     let req_2 = *generate_capability_id()?.as_bytes();
     let ans_2 = rpc(
-        "acknowledge batch 2",
+        "acknowledge 8-lease batch 2",
         ack_client.acknowledge_event_stream(
             v1::AcknowledgeEventStreamRequest {
                 request_id: req_2.to_vec(),
-                selection: Some(consumer_selection(&module_hash, 0)),
+                selection: Some(consumer_selection(&module_hash, 1)),
                 history_incarnation,
-                leases: leases[8..].to_vec(),
+                leases: leases_p1[..8].to_vec(),
             },
             &consumer,
         ),
@@ -383,6 +487,7 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
         )));
     }
 
+    // 3. Zero-change retry on partition 0.
     let before_3 = frames_after_2.len();
     let req_noop = *generate_capability_id()?.as_bytes();
     let ans_noop = rpc(
@@ -392,7 +497,7 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
                 request_id: req_noop.to_vec(),
                 selection: Some(consumer_selection(&module_hash, 0)),
                 history_incarnation,
-                leases: leases[..8].to_vec(),
+                leases: leases_p0[..8].to_vec(),
             },
             &consumer,
         ),
@@ -419,19 +524,181 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
         )));
     }
 
+    // 4. Reused `request_id` (`req_1`) against live leases on partition 1:
+    // checked under the writer lease, refused as Validation, writes ZERO frames.
+    let before_4 = frames_after_3.len();
+    let conflict_err = ack_client
+        .acknowledge_event_stream(
+            v1::AcknowledgeEventStreamRequest {
+                request_id: req_1.to_vec(),
+                selection: Some(consumer_selection(&module_hash, 1)),
+                history_incarnation,
+                leases: leases_p1[8..].to_vec(),
+            },
+            &consumer,
+        )
+        .await
+        .err()
+        .ok_or_else(|| failure("reused request_id was unexpectedly accepted"))?;
+    if !matches!(
+        &conflict_err,
+        riffdb_client_rust::ClientError::Public(error)
+            if error.kind() == riffdb_errors::PublicErrorKind::Validation
+    ) {
+        return Err(failure(format!(
+            "reused request_id must fail as Validation, got {conflict_err:?}"
+        )));
+    }
+    let frames_after_4 = active_extent_frames(&database.database)?;
+    if frames_after_4.len() != before_4 {
+        return Err(failure(format!(
+            "reused request_id must append 0 journal frames, observed: {:?}",
+            &frames_after_4[before_4..]
+        )));
+    }
+
+    // 5. Pre-admission validation refusal after `begin_compound_acknowledgement`
+    // (an event_id strictly above partition 0's checkpoint naming no stream event):
+    // commits 1 fused `Started + Failed` ServiceAudit frame and 0 consumer frames.
+    let before_5 = frames_after_4.len();
+    let req_invalid = *generate_capability_id()?.as_bytes();
+    let invalid_err = ack_client
+        .acknowledge_event_stream(
+            v1::AcknowledgeEventStreamRequest {
+                request_id: req_invalid.to_vec(),
+                selection: Some(consumer_selection(&module_hash, 0)),
+                history_incarnation,
+                leases: vec![v1::EventLeaseEvidence {
+                    event_id: Some(v1::EventId {
+                        commit_sequence: 999_999,
+                        event_ordinal: 0,
+                    }),
+                    lease_token: vec![0x7f; 32],
+                }],
+            },
+            &consumer,
+        )
+        .await
+        .err()
+        .ok_or_else(|| failure("non-stream event above checkpoint was unexpectedly accepted"))?;
+    if !matches!(
+        &invalid_err,
+        riffdb_client_rust::ClientError::Public(error)
+            if error.kind() == riffdb_errors::PublicErrorKind::Validation
+    ) {
+        return Err(failure(format!(
+            "non-stream event above checkpoint must fail as Validation, got {invalid_err:?}"
+        )));
+    }
+    let frames_after_5 = active_extent_frames(&database.database)?;
+    let delta_5 = &frames_after_5[before_5..];
+    if delta_5.len() != 1
+        || delta_5[0].kind != KIND_SERVICE_AUDIT
+        || delta_5[0].audit_count != 2
+        || delta_5[0].command_count != 0
+        || delta_5[0].covered_admin != delta_5[0].predecessor_admin + 2
+    {
+        return Err(failure(format!(
+            "pre-admission validation refusal must write 1 fused Started+Failed ServiceAudit \
+             frame (audit_count=2) and 0 consumer transition frames; observed: {delta_5:?}"
+        )));
+    }
+
+    // 6. Unauthorized acknowledgement (`unauth_viewer` lacks ConsumeEventStream):
+    // commits 1 Denied ServiceAudit frame (audit_count=1) and 0 consumer frames.
+    let before_6 = frames_after_5.len();
+    let req_denied = *generate_capability_id()?.as_bytes();
+    let denied_err = ack_client
+        .acknowledge_event_stream(
+            v1::AcknowledgeEventStreamRequest {
+                request_id: req_denied.to_vec(),
+                selection: Some(consumer_selection(&module_hash, 1)),
+                history_incarnation,
+                leases: leases_p1[8..].to_vec(),
+            },
+            &unauth_viewer,
+        )
+        .await
+        .err()
+        .ok_or_else(|| failure("unauthorized acknowledgement was unexpectedly accepted"))?;
+    if !matches!(
+        &denied_err,
+        riffdb_client_rust::ClientError::Public(error)
+            if error.kind() == riffdb_errors::PublicErrorKind::AuthorizationDenied
+    ) {
+        return Err(failure(format!(
+            "unauthorized acknowledgement must fail as AuthorizationDenied, got {denied_err:?}"
+        )));
+    }
+    let frames_after_6 = active_extent_frames(&database.database)?;
+    let delta_6 = &frames_after_6[before_6..];
+    if delta_6.len() != 1
+        || delta_6[0].kind != KIND_SERVICE_AUDIT
+        || delta_6[0].audit_count != 1
+        || delta_6[0].command_count != 0
+        || delta_6[0].covered_admin != delta_6[0].predecessor_admin + 1
+    {
+        return Err(failure(format!(
+            "unauthorized acknowledgement must write 1 Denied ServiceAudit frame (audit_count=1) \
+             and 0 consumer transition frames; observed: {delta_6:?}"
+        )));
+    }
+
+    // 7. Acknowledge the remaining 8 live leases on partition 1, proving
+    // neither the reused request_id nor the unauthorized attempt mutated them.
+    let before_7 = frames_after_6.len();
+    let req_3 = *generate_capability_id()?.as_bytes();
+    let ans_3 = rpc(
+        "acknowledge remaining 8 leases on partition 1",
+        ack_client.acknowledge_event_stream(
+            v1::AcknowledgeEventStreamRequest {
+                request_id: req_3.to_vec(),
+                selection: Some(consumer_selection(&module_hash, 1)),
+                history_incarnation,
+                leases: leases_p1[8..].to_vec(),
+            },
+            &consumer,
+        ),
+    )
+    .await?;
+    if !ans_3
+        .acknowledgements
+        .iter()
+        .all(|a| a.result == v1::EventConsumerMutationResult::Applied as i32)
+    {
+        return Err(failure(
+            "remaining 8 leases on partition 1 did not apply cleanly after refused attempts",
+        ));
+    }
+    let frames_after_7 = active_extent_frames(&database.database)?;
+    let delta_7 = &frames_after_7[before_7..];
+    if delta_7.len() != 1
+        || delta_7[0].kind != KIND_EVENT_CONSUMER_TRANSITION
+        || delta_7[0].audit_count != 2
+        || delta_7[0].transition_count != 1
+        || delta_7[0].command_count != 0
+        || delta_7[0].covered_admin != delta_7[0].predecessor_admin + 2
+    {
+        return Err(failure(format!(
+            "applied batch 3 must write 1 EventConsumerTransition frame (audit_count=2); \
+             observed: {delta_7:?}"
+        )));
+    }
+
     drop(ack_client);
     let (stdout, stderr) = daemon.shutdown()?;
     let all_lines: Vec<String> = stdout.into_iter().chain(stderr).collect();
     let census = frame_census(&all_lines)?;
     let lane_syncs = census.get("lane_syncs").copied().unwrap_or(u64::MAX);
-    if lane_syncs != 3 {
+    if lane_syncs != 6 {
         return Err(failure(format!(
-            "expected 1 group sync per acknowledgement (3 acknowledgements -> 3 lane_syncs), \
-             observed lane_syncs={lane_syncs} in census {census:?}"
+            "expected 6 group syncs across 7 acknowledgement RPCs (0 for reused request_id, \
+             1 each for the other 6), observed lane_syncs={lane_syncs} in census {census:?}"
         )));
     }
 
-    // Verify materialized receipts match the three single-frame commits.
+    // Verify materialized receipts match the six single-frame commits and carry
+    // zero extra rows or receipts for the reused-request_id conflict attempt.
     let ports = open_operational(&database)?;
     let snap = ports.published_changelog_snapshot_v3()?;
     let mut receipts = snap.changelog_receipts_v3(baseline_tail.0, baseline_tail.1)?;
@@ -472,6 +739,24 @@ async fn a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame(
             vec![
                 (req_noop, ServiceAuditPhaseV1::Started),
                 (req_noop, ServiceAuditPhaseV1::Succeeded),
+            ],
+        ),
+        (
+            A::JournaledServiceAudit,
+            vec![
+                (req_invalid, ServiceAuditPhaseV1::Started),
+                (req_invalid, ServiceAuditPhaseV1::Failed),
+            ],
+        ),
+        (
+            A::JournaledServiceAudit,
+            vec![(req_denied, ServiceAuditPhaseV1::Denied)],
+        ),
+        (
+            A::EventConsumerTransition,
+            vec![
+                (req_3, ServiceAuditPhaseV1::Started),
+                (req_3, ServiceAuditPhaseV1::Succeeded),
             ],
         ),
     ];

@@ -3420,3 +3420,307 @@ fn request_scoped_command_terminal_audit_failure_preserves_threshold() {
         );
     });
 }
+
+// req: CON-004, CON-005
+#[test]
+fn stopped_consumer_driver_after_fused_acknowledgement_commit_reports_outcome_unknown() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use riffdb_catalog::ValidatedReactiveModule;
+    use riffdb_contract_compiler::compile_contract_source;
+    use riffdb_service::{
+        AcknowledgeEventStreamRequest, BoxPortCapacityPermit, EventConsumerClock,
+        EventConsumerClockError, EventConsumerPort, EventConsumerPortError,
+        EventConsumerPortRequest, EventConsumerPortResponse, EventConsumerSelection,
+        EventConsumerServiceApplication, EventLeaseEvidence, EventLeaseTokenSource,
+        EventLeaseTokenSourceError, PortAdmissionError, PortCapacityPermit, PortCompletionSender,
+        PortFuture, PortReceipt, QueryParameters, ReactiveModuleReadPort, RequestControl,
+        port_completion_channel,
+    };
+    use riffdb_types::{
+        CanonicalValue, CapabilityPermissionV1, CommitSequence, EventConsumerName, EventId,
+        EventLeaseToken, ReactiveOperationName, Timestamp,
+    };
+    use support::{
+        BASE_SECONDS, EmptyQueryExecutor, FixedLiveQueryClock, FixedReactiveModulePort,
+        ServiceHarness,
+    };
+    use tokio::sync::mpsc;
+
+    type Sender = PortCompletionSender<EventConsumerPortResponse, EventConsumerPortError>;
+    type Accepted = (EventConsumerPortRequest, Sender);
+
+    struct ConsumerOwner {
+        accepted: mpsc::UnboundedSender<Accepted>,
+    }
+
+    struct ConsumerPermit {
+        accepted: mpsc::UnboundedSender<Accepted>,
+    }
+
+    impl
+        PortCapacityPermit<
+            EventConsumerPortRequest,
+            EventConsumerPortResponse,
+            EventConsumerPortError,
+        > for ConsumerPermit
+    {
+        fn submit(
+            self: Box<Self>,
+            request: EventConsumerPortRequest,
+        ) -> Result<
+            PortReceipt<EventConsumerPortResponse, EventConsumerPortError>,
+            PortAdmissionError,
+        > {
+            let (sender, receipt) = port_completion_channel();
+            self.accepted
+                .send((request, sender))
+                .map_err(|_| PortAdmissionError::Stopped)?;
+            Ok(receipt)
+        }
+    }
+
+    impl EventConsumerPort for ConsumerOwner {
+        fn reserve_event_consumer<'a>(
+            &'a self,
+            _control: &'a RequestControl,
+        ) -> PortFuture<
+            'a,
+            BoxPortCapacityPermit<
+                EventConsumerPortRequest,
+                EventConsumerPortResponse,
+                EventConsumerPortError,
+            >,
+            PortAdmissionError,
+        > {
+            let permit: BoxPortCapacityPermit<
+                EventConsumerPortRequest,
+                EventConsumerPortResponse,
+                EventConsumerPortError,
+            > = Box::new(ConsumerPermit {
+                accepted: self.accepted.clone(),
+            });
+            Box::pin(async move { Ok(permit) })
+        }
+    }
+
+    struct FixedConsumerClock;
+    impl EventConsumerClock for FixedConsumerClock {
+        fn now(&self) -> Result<Timestamp, EventConsumerClockError> {
+            Ok(Timestamp::new(BASE_SECONDS + 25, 0).expect("timestamp"))
+        }
+    }
+
+    struct FixedLeaseTokens;
+    impl EventLeaseTokenSource for FixedLeaseTokens {
+        fn generate(&self) -> Result<EventLeaseToken, EventLeaseTokenSourceError> {
+            Ok(EventLeaseToken::from_bytes([0x5a; 32]))
+        }
+    }
+
+    run_async(async move {
+        let streamable_bundle = riffdb_catalog::ValidatedContractBundle::from_compiler_bundle(
+            compile_contract_source(include_str!("../grpc/fixtures/budget_streamable.riff"))
+                .expect("compile streamable contract"),
+        )
+        .expect("validate streamable contract");
+        let reactive_module = ValidatedReactiveModule::compile(
+            include_str!("../grpc/fixtures/budget_allocations.riffr"),
+            &streamable_bundle,
+            &[],
+        )
+        .expect("compile reactive module");
+        let reactive_hash = reactive_module.identity();
+        let operation_name = ReactiveOperationName::new("BudgetAllocations").expect("operation");
+        let permission = CapabilityPermissionV1::ConsumeEventStream(
+            streamable_bundle.lineage().clone(),
+            reactive_hash,
+            operation_name.clone(),
+        );
+        let reactive_port = Arc::new(FixedReactiveModulePort::new(reactive_module))
+            as Arc<dyn ReactiveModuleReadPort>;
+
+        let mut harness = ServiceHarness::live_named_queries(
+            Arc::new(EmptyQueryExecutor),
+            Arc::clone(&harness_empty_query_modules(&streamable_bundle)),
+            Arc::clone(&reactive_port),
+            Arc::new(FixedLiveQueryClock),
+            vec![permission],
+        );
+        harness.install_streamable_event_catalog();
+
+        let (tx, mut accepted) = mpsc::unbounded_channel::<Accepted>();
+        let owner = Arc::new(ConsumerOwner { accepted: tx });
+        let (service, audit) = harness.event_consumer_owner(
+            reactive_port,
+            owner,
+            Arc::new(FixedConsumerClock),
+            Arc::new(FixedLeaseTokens),
+        );
+
+        let selection = EventConsumerSelection::new(
+            reactive_hash,
+            operation_name,
+            QueryParameters::checked(BTreeMap::from([(
+                "organization_id".to_owned(),
+                CanonicalValue::Uuid([0x31; 16]),
+            )]))
+            .expect("parameters"),
+            EventConsumerName::new("stopped-driver-consumer").expect("consumer name"),
+        );
+        let ack_request = || {
+            AcknowledgeEventStreamRequest::new(
+                selection.clone(),
+                vec![EventLeaseEvidence::new(
+                    EventId::new(CommitSequence::first(), 0),
+                    EventLeaseToken::from_bytes([0x44; 32]),
+                )],
+                1,
+            )
+            .expect("ack request")
+        };
+
+        // Case 1 (F1): The port worker accepted AcknowledgeBatch, committed the
+        // fused Started + Succeeded audit pair under request_id, and then
+        // stopped before delivering completion (Err(PortDriverStopped)). The
+        // service MUST surface retryable OutcomeUnknown and leave the durable
+        // [Started, Succeeded] pair intact — never attempt a fallback Failed
+        // pair that collides on request_id and rewrites the error into
+        // non-retryable Validation (reused_request_id_refusal).
+        let (ctx_committed, _cancel_1) = harness.context(0xd1);
+        let call_committed = service.acknowledge_event_stream(ctx_committed, ack_request());
+        let (res_committed, ()) = tokio::join!(call_committed, async {
+            let (first_req, first_sender) = accepted.recv().await.expect("inspect request");
+            assert!(matches!(
+                first_req,
+                EventConsumerPortRequest::Inspect { .. }
+            ));
+            first_sender.complete(Ok(EventConsumerPortResponse::Status(None)));
+
+            let (second_req, second_sender) = accepted.recv().await.expect("ack batch request");
+            let EventConsumerPortRequest::AcknowledgeBatch {
+                started_audit,
+                succeeded_audit,
+                ..
+            } = second_req
+            else {
+                panic!("expected AcknowledgeBatch after Inspect");
+            };
+            let permit = audit.reserve_capacity().await.expect("audit capacity");
+            permit
+                .submit_fused_pair(started_audit, succeeded_audit)
+                .expect("submit fused audit pair")
+                .completion()
+                .await
+                .expect("commit fused audit pair before driver drop");
+            drop(second_sender);
+        });
+        let err_committed = res_committed.expect_err("stopped driver must fail");
+        assert_eq!(
+            err_committed
+                .public_error()
+                .expect("typed public error")
+                .kind(),
+            PublicErrorKind::OutcomeUnknown,
+            "PortDriverStopped after fused acknowledgement commit must report OutcomeUnknown, got {err_committed:?}"
+        );
+
+        // Case 2: The port worker accepted AcknowledgeBatch and stopped before
+        // committing anything; commit status is still uncertain from the
+        // service's perspective and MUST also report OutcomeUnknown.
+        let (ctx_uncommitted, _cancel_2) = harness.context(0xd2);
+        let call_uncommitted = service.acknowledge_event_stream(ctx_uncommitted, ack_request());
+        let (res_uncommitted, ()) = tokio::join!(call_uncommitted, async {
+            let (first_req, first_sender) = accepted.recv().await.expect("inspect request");
+            assert!(matches!(
+                first_req,
+                EventConsumerPortRequest::Inspect { .. }
+            ));
+            first_sender.complete(Ok(EventConsumerPortResponse::Status(None)));
+
+            let (second_req, second_sender) = accepted.recv().await.expect("ack batch request");
+            assert!(matches!(
+                second_req,
+                EventConsumerPortRequest::AcknowledgeBatch { .. }
+            ));
+            drop(second_sender);
+        });
+        assert_eq!(
+            res_uncommitted
+                .expect_err("stopped driver before commit must fail")
+                .public_error()
+                .expect("typed public error")
+                .kind(),
+            PublicErrorKind::OutcomeUnknown,
+        );
+
+        // Case 3: An explicit pre-commit EventConsumerPortError::Unavailable
+        // (before any fused commit) still reports StorageUnavailable and
+        // records Started + Failed.
+        let (ctx_unavailable, _cancel_3) = harness.context(0xd3);
+        let call_unavailable = service.acknowledge_event_stream(ctx_unavailable, ack_request());
+        let (res_unavailable, ()) = tokio::join!(call_unavailable, async {
+            let (_, first_sender) = accepted.recv().await.expect("inspect request");
+            first_sender.complete(Ok(EventConsumerPortResponse::Status(None)));
+
+            let (_, second_sender) = accepted.recv().await.expect("ack batch request");
+            second_sender.complete(Err(EventConsumerPortError::Unavailable));
+        });
+        assert_eq!(
+            res_unavailable
+                .expect_err("explicit unavailable must fail")
+                .public_error()
+                .expect("typed public error")
+                .kind(),
+            PublicErrorKind::StorageUnavailable,
+        );
+
+        drop(service);
+        harness.stop_coordinator();
+        assert_eq!(
+            harness.audit_phases(0xd1),
+            [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
+        );
+        assert!(harness.audit_phases(0xd2).is_empty());
+        assert_eq!(
+            harness.audit_phases(0xd3),
+            [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Failed],
+        );
+    });
+}
+
+fn harness_empty_query_modules(
+    _contract: &riffdb_catalog::ValidatedContractBundle,
+) -> std::sync::Arc<dyn riffdb_service::QueryModuleReadPort> {
+    struct EmptyQueryModulePort;
+
+    impl riffdb_service::QueryModuleReadPort for EmptyQueryModulePort {
+        fn prepare_active_query_module<'a>(
+            &'a self,
+            _control: &'a riffdb_service::RequestControl,
+            _contract: riffdb_catalog::ValidatedContractBundle,
+        ) -> riffdb_service::PortFuture<
+            'a,
+            Option<riffdb_catalog::ValidatedQueryModule>,
+            riffdb_service::QueryModuleReadError,
+        > {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn prepare_query_module<'a>(
+            &'a self,
+            _control: &'a riffdb_service::RequestControl,
+            _contract: riffdb_catalog::ValidatedContractBundle,
+            _module_hash: riffdb_types::QueryModuleHash,
+        ) -> riffdb_service::PortFuture<
+            'a,
+            Option<riffdb_catalog::ValidatedQueryModule>,
+            riffdb_service::QueryModuleReadError,
+        > {
+            Box::pin(async move { Ok(None) })
+        }
+    }
+
+    std::sync::Arc::new(EmptyQueryModulePort)
+}

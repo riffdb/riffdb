@@ -242,6 +242,37 @@ impl ServiceHarness {
         )
     }
 
+    /// The operations service with a custom `EventConsumerPort` owner and a
+    /// compiled reactive module installed, plus the underlying audit executor
+    /// so tests can simulate post-commit driver drop (`PortDriverStopped`).
+    pub(crate) fn event_consumer_owner(
+        &self,
+        reactive_modules: Arc<dyn ReactiveModuleReadPort>,
+        port: Arc<dyn riffdb_service::EventConsumerPort>,
+        clock: Arc<dyn riffdb_service::EventConsumerClock>,
+        tokens: Arc<dyn riffdb_service::EventLeaseTokenSource>,
+    ) -> (RiffDbService, riffdb_commit::AdministrationAuditExecutor) {
+        let coordinator = self.coordinator.as_ref().expect("running coordinator");
+        let audit = coordinator.administration_audit_executor();
+        let service = self.service_with_providers(
+            database_id(),
+            environment(),
+            self.policy.clone(),
+            ServiceExecutors::new(
+                audit.clone(),
+                coordinator.control_plane_executor(),
+                coordinator.command_executor(),
+                coordinator.command_idempotency_inspector(Arc::new(FixedDigestProvider)),
+            ),
+            |providers| {
+                providers
+                    .with_reactive_modules(reactive_modules)
+                    .with_event_consumers(port, clock, tokens)
+            },
+        );
+        (service, audit)
+    }
+
     fn service_with_policy(
         &self,
         database: DatabaseId,
