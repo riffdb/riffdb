@@ -46131,3 +46131,86 @@ work_packages:
     interface_safety: No field, flag or configuration is added and no caller chooses the order; the inbound permits and the waiter bound limit authenticated callers only.
     scale: Waiting requests are bounded by the pre-authentication connection pools (256 per listener, 16 per remote peer by default, times max_streams_per_connection) and hold no permit or slot; the 4,096 waiters and 256 inbound permits are unchanged.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-06'
+    requirements_satisfied: [MIG-022, NET-008]
+    evidence: >-
+      RED first on main plus the acceptance commit (107fcd077) through real daemons under
+      production durability:
+      an_anonymous_caller_neither_parks_nor_holds_a_waiter_slot_during_a_cutover (OBL-0380-5)
+      held a cutover at the deterministic ProposalDurable barrier with the waiter bound lowered
+      to 4 and failed because an anonymous write parked in CutoverHoldGate instead of being
+      answered while the cutover was held;
+      a_request_in_the_committed_swap_authenticates_after_the_successor_installs (OBL-0380-6)
+      held the swap at CutoverCommittedBeforeRename for 6 s while 300 unissued gRPC calls over
+      five connections, an authenticated write and anonymous StreamChangelog, PromoteFollower
+      and DemotePrimaryToFollower arrived, and failed with Overloaded because the parked
+      anonymous calls held the 256 inbound permits. Also RED before wiring BoundedIncoming's
+      pre_auth_deadline into ConnectionAuthState: a fresh-connection gRPC write in
+      a_request_outwaited_by_a_committed_swap_is_answered_retryably was severed at 15.0 s as
+      DetailsFree(TransportUnavailable) (public_error() == None) instead of receiving retryable
+      StorageUnavailable before the connection's pre-authentication cutoff. GREEN: both
+      OBL-0380-5 (including a RestoreOfflineBackup carrying an unissued bearer refused with zero
+      parked waiters across gRPC, riffdb.app.v1, REST and hosted MCP) and OBL-0380-6 pass; the
+      fresh-connection gRPC write during a 32 s held swap receives retryable StorageUnavailable
+      before 15 s and succeeds on retry;
+      control_rpc_parks_behind_cutover_only_after_member_certificate_check proves a non-member
+      control-plane certificate is refused Unauthenticated with zero parked waiters while a
+      recorded member's Append parks on a Write permit and succeeds on release;
+      stream_event_consumer_cutover proves four concurrent stream opens across a cleared-route
+      swap wait without taking a CutoverHoldGate waiter slot (gate.waiter_count() == 0), proves
+      unauthenticated liveness Health skips swap wait and permits while credentialed Health skips
+      CutoverHoldGate and half-open unauthenticated streams hold zero inbound permits, proves swap
+      wait followed by gate park subtracts swap elapsed once from grpc-timeout and answers
+      StorageUnavailable when the server request-duration cap ends a swap wait before caller
+      grpc-timeout, and proves ongoing ApplicationSession operations and StreamEventConsumer pulls
+      wait out committed swaps without permits or slots and refuse revoked callers before parking;
+      http_ingress::health_route_acquires_inflight_permit_only_after_authentication_and_liveness_serves_when_saturated
+      proves unauthenticated GET /v1/health serves 200 when inflight_permits are full while
+      unissued-bearer GET /v1/health holds zero inflight_permits across a committed swap; and
+      a_request_outwaited_by_a_committed_swap_is_answered_retryably also proves anonymous and
+      malformed-auth hosted MCP calls outwaited by a swap answer 503 storage_unavailable without
+      charging pre-authentication rate-limit slots while gRPC liveness Health answers Ok
+      immediately. All 71 online_migration_cutover_matrix tests (including promotion,
+      proposal_driver, maintenance_status_reads and rebuilt_projection), riffdb-api-grpc and
+      riffdb-server lib suites, grpc_end_to_end, anonymous_lifecycle_probes, remote_ingress,
+      cutover_hold_gate_cancellation, cutover_hold_gate_schedules, server_configuration and the
+      15-crate acceptance plan pass.
+    decisions_taken:
+    - Order on every surface is select database and authenticate, then inbound permit, then
+      cutover gate permit, then readiness admission; pre_admit_http_request reuses the principal
+      authenticated before parking so a released caller is admitted on the successor's routes as
+      that principal without re-authenticating, while capability policy is reloaded at execution.
+      Ongoing ApplicationSession operations and StreamEventConsumer pulls enforce the same order.
+    - Unauthenticated liveness probes (GET /v1/health without Authorization and gRPC Health
+      without authorization, bootstrap token or database metadata) and unimplemented gRPC paths
+      bypass the committed swap wait, inbound/in-flight permits and CutoverHoldGate (NET-008).
+    - Maintainer ruling 1 (2026-12-06) - control-plane RPCs check their confidential
+      VerifiedPeerCertificate head before taking an inbound permit, and acquire their Write
+      cutover gate permit in ControlPlaneEndpoint::handle_control_rpc (via
+      GrpcDatabaseRoutes::route) after binds_to_member verifies the peer certificate against
+      recorded membership; non-member certificates never park.
+    - Maintainer ruling 2 (2026-12-06) - OBL-0380-5 holds the cutover deterministically at the
+      ProposalDurable barrier with zero sleeps.
+    - Maintainer ruling (a) (2026-12-06) - RestoreOfflineBackup and RestoreArchivedBackup take
+      their inbound permit and Write gate permit in their handler (admitted_after_cutover_permit)
+      after decoding, admitting by exact operation and input, and authenticating (ADR-0394),
+      admitting again if they parked; recovery-mode restores take their inbound permit after
+      recovery_restore_context and no gate permit; bootstrap CreateCapability takes its inbound
+      permit in the handler after bootstrap_context and no gate permit; credentialed Health
+      authenticates in authenticate_inbound, takes an inbound permit, and skips CutoverHoldGate;
+      all four share the slot-free swap wait.
+    - BoundedIncoming records its connection pre-authentication deadline via
+      ConnectionAuthState::unauthenticated_until so PreAuthenticationAnswerDeadline is populated
+      on primary, follower and cluster gRPC listeners alike, matching HTTP and hosted MCP
+      ingress; hosted MCP returns 503 storage_unavailable directly when wait_for_successor_routes
+      ends without routes so pre-authentication admission slots are not charged; gRPC swap waits
+      ended by maximum_request_duration before caller grpc-timeout answer StorageUnavailable, and
+      swap-then-park passes post_swap as Park::arrival so swap elapsed time is subtracted once.
+    - Post-clear_active_for_swap error paths in daemon_online_migration call
+      cutover_route.stop() so slot-free swap waiters wake immediately alongside gate waiters.
+    hazards:
+    - None identified; the 4,096 waiter ceiling and 256 inbound-permit pool remain unchanged and
+      now bound authenticated callers only, while slot-free swap waits remain bounded by the
+      listener and per-peer pre-authentication connection pools and stream limits.
