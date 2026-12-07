@@ -45,6 +45,9 @@ name = "redb4_engine_store"
 required-features = ["benchmark-support"]
 
 [[test]]
+name = "redb5_perf_gate"
+
+[[test]]
 name = "storage_recovery_matrix"
 path = "../../tests/storage_recovery/storage_recovery_matrix.rs"
 
