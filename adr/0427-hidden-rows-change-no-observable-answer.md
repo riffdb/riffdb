@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-05
 accepted: "2026-12-05"
-acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendment 1 accepted in session, 2026-12-07 ("Approve exact amendment")'
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment")'
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.
@@ -15,6 +15,7 @@ amends:
   - ADR-0116 "Hidden-event checkpoint and replay semantics", by reading "never receives a hidden event ID, sequence, or gap" as no hidden event position and no gap beyond commit volume (decisions 5(d) and 6), by charging its candidate ceiling with hidden candidates only, and by letting a bounded-progress result carry the visible items found before the ceiling in place of "with no visible item" (decision 7).
   - ADR-0174 decision 1, decision 5 and "Security", by charging a protected caller's hidden candidates and their provider work to the hidden-work ceiling, answered by decision 7, and by excepting decision 7's answer from "Unauthorized rows affect no count, overflow detail".
   - ADR-0425 decisions 3 and 8, by counting only hidden candidates toward the 256 inspection ceiling and charging them as hidden work, not to the 4,096 read targets or other command budgets (decision 7).
+  - ADR-0425 decisions 4 and 5 and ADR-0427 decision 7, as stated in Amendment 2 for protected indexed selection.
   - ADR-0086 decision 7, by withholding ProjectionBuilding and ProjectionRebuilding progress from a protected caller and answering its ProjectionDegraded reason MAINTENANCE_BACKLOG as APPLY_LAG_SLO (decision 5(d)).
   - ADR-0217, as stated in Amendment 1 for principal-filtered exports governed by row policy.
 supersedes: []
@@ -182,6 +183,15 @@ event locators, verifying each locator against the same snapshot’s authoritati
 continuation may retain the last verified event key. ADR-0217’s per-source-call bounds, provenance
 order, and opaque public cursor continue to apply. Whole-application export continues to use
 ADR-0217.
+
+## Amendment 2 — Protected indexed selection
+
+An indexed selection may reuse a complete empty-window decision under its input-derived lease when
+it proves the same authoritative application view and index epoch. The writer still rechecks the
+hidden versions and current policy evidence under ADR-0425 decision 4. A changed view requires a
+fresh walk. Hidden work is cumulative across discovery and verification in one evaluation. A
+writer-rejected evaluation with a changed read or policy dependency receives a fresh ceiling on
+reevaluation within the existing three-evaluation budget.
 
 ## Options considered
 
