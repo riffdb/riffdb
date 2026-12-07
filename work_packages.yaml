@@ -46386,6 +46386,120 @@ work_packages:
     interface_safety: No request field, flag, tool argument, option or contract construct can skip the selection filter, set its ceiling, or learn a hidden candidate's key, count or position.
     scale: At most 256 inspected entries and their bounded probes per evaluation, three evaluations, and one writer recheck of the same set; nothing scales with hidden population.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-07'
+    requirements_satisfied: [RAP-006, RAP-007, RAP-011]
+    evidence: >-
+      All seven public-boundary proofs (OBL-0425-1 to OBL-0425-7) were declared in ADR-0425's
+      front matter, run RED first against the unpatched WP-1022 base (f1d332374, failing with
+      AuthorizationDenied on hidden candidates, 0 recheck rollbacks on visibility transitions,
+      and missing explain policy-filtering metadata), and pass GREEN on 833d3a6ff under
+      production group durability (CoordinatorDurability::Group) with zero sleeps:
+      (1) tests/grpc/indexed_selection_policy.rs
+      mutate_first_passes_over_a_hidden_candidate_as_if_it_were_absent (OBL-0425-1) proves an
+      outsider allocating past an owner-hidden first slot selects the second slot, with outcome,
+      idempotent replay, GetOutcome, ScanCommits, and TraceProvenance matching an unoccupied-first
+      control pool and releasing zero hidden key or field values, while a successor mutation that
+      violates Update policy still refuses as AuthorizationDenied with nothing persisted
+      (ADR-0425 decision 7).
+      (2) a_prefix_of_only_hidden_candidates_answers_as_an_empty_prefix (OBL-0425-2) proves both
+      mutate first and mutate any over a hidden-only prefix return, persist, and replay the
+      selector's else outcome matching an empty prefix, with zero AuthorizationDenied or
+      contention errors.
+      (3) the_selection_inspection_ceiling_refuses_without_a_count (OBL-0425-3) proves 255 hidden
+      candidates ahead of slot 256 select slot 256, mutate any with 1 admitted and 255 hidden
+      within the 256 ceiling succeeds without reporting the ceiling, and 256 vs 1,000 hidden
+      candidates with 0 admitted both end in a byte-identical persisted ResourceLimit execution
+      failure replayed only to its owner with zero count, position, key, or field.
+      (4) mutate_any_never_acquires_or_reports_a_hidden_candidate (OBL-0425-4) proves mutate any
+      filters 16 hidden candidates before conflict acquisition, selects slot 17 while all 16
+      hidden slots are actively mutated by the owner, and withholds hidden candidate conflict
+      keys from acquire_selection_candidate_for_test.
+      (5) crates/riffdb-commit/tests/command_observation_recheck.rs
+      a_selection_visibility_change_before_commit_reevaluates_the_command (OBL-0425-5) holds a
+      deterministic test-fixtures probe between evaluation and commit and proves a concurrent
+      relationship write making a passed-over candidate visible causes exactly one rollback and
+      reevaluation for mutate first, empty (else), and 256-ceiling outcomes; making the selected
+      candidate hidden (both when evaluation succeeded and when a post-selection execution fault
+      occurred) causes one rollback and reevaluation; and for a non-empty mutate any, a
+      passed-over candidate becoming visible causes zero rollback.
+      (6) tests/grpc/indexed_selection_policy.rs
+      a_readable_candidate_the_principal_may_not_update_is_passed_over (OBL-0425-6) proves Read
+      visibility never turns an Update-denied candidate into a refusal: GetSlot sees the readable
+      slot, while AllocateFirst and AllocateAny pass over it as absent and explain_command names
+      policy-filtered=update and policy-inspection-ceiling=256 with no data or count.
+      (7) tests/public_guarantees/selection_row_policy_agreement.rs
+      selection_row_policy_agrees_across_grpc_mcp_cli_and_driver (OBL-0425-7) proves OBL-0425-1
+      to OBL-0425-3 agree across verified-TLS gRPC, hosted MCP, the riffdb CLI, and the
+      riffdb-driverd SDK driver.
+      SPEC.md RAP-006 and RAP-007 carry exact decision 9 normative text, and
+      docs/contracts/ATOMIC-INDEXED-SELECTION.md documents Update policy filtering, the 256
+      inspection ceiling, policy-aligned index prefixes, and the explain output.
+      ./scripts/acceptance --wp WP-1023 --base main passes all 25 governance, clippy, formatting,
+      handbook, workspace-policy, deny, machete, obligation, and requirement-coverage checks plus
+      ./scripts/check-generated (33 generators); across the 33-crate nextest battery every suite
+      passes except one unrelated pre-existing test in riffdb-server::in_place_checkpoint_crash
+      (a_refused_seal_refuses_the_next_rotations_typed_and_never_fences, where WP-1016's
+      await_unit_headroom calls admitted_epoch_lease ahead of begin_deferred_command_epoch_within
+      and consumes two of REFUSED_FIXTURE_SEALS = 3 in one 1-command WorkUnit).
+    decisions_taken:
+    - >-
+      Selection candidate admission runs inside both published (reads.rs) and transaction-local
+      (application.rs) redb range readers through SnapshotObservationDecider, evaluating Update
+      with the candidate row as both current and successor (DenialAnswer::Absent) in canonical
+      ascending index-key order while sharing identical relationship probes within one read view
+      via probe_memo and propagating RowPolicyVerdictV1::Integrity fail-closed as Integrity ahead
+      of denials. The deterministic command runtime stays policy-free and receives only the
+      admitted candidate(s) or an empty range.
+    - >-
+      Inspecting MAX_SELECTION_POLICY_INSPECTIONS_V1 = 256 index entries with zero admitted
+      candidates marks selection_ceiling_reached on the snapshot and short-circuits before
+      runtime evaluation into a persisted ExecutionFailureCode::ResourceLimit command fault
+      replayed only to its owner, carrying zero count, position, key, or field; if at least one
+      candidate is admitted within 256 entries, mutate any proceeds without reporting a ceiling.
+    - >-
+      Passed-over hidden candidates withhold their field values from the snapshot, charge zero
+      read-state or evaluated-command dependency bytes while still counting against the 4,096
+      read-target bound, and record uncharged entity-version ReadDependency::EntityObservation
+      entries (wrapped in Option<Box<PassedOverSelections>> on TransactionCurrentState to keep
+      validation enum variant sizes bounded) for mutate first, empty outcomes, and ceiling
+      failures, and never for non-empty mutate any (ADR-0333 decision 5). Catalog materialization
+      and off-thread index preparation reconstruct those passed-over dependencies so durable
+      read-dependency validation stays exact.
+    - >-
+      observation_authority retains ObservationRead whenever selection inspection recorded
+      decisions even if no non-selection binding is protected; recheck_observations deduplicates
+      repeated (EntityTarget, RowPolicyOperation::Update) entries when a pinned mutate any walk
+      re-evaluates an already-inspected candidate; and check_fault re-evaluates the selected
+      candidate's Update policy on post-selection execution faults, returning
+      ObservationRecheck::Changed for rollback and reevaluation when concurrent visibility hides
+      the selected row and ObservationRecheck::Denied when capability authority is missing.
+    - >-
+      mutate any discovery filters the published prefix up to 16 admitted candidates within the
+      256 ceiling before any conflict acquisition, bypasses cross-attempt selection_resume_keys
+      on policy-filtered selectors so a cursor never skips newly visible lower keys or distorts
+      the 256-entry prefix ceiling, re-evaluates the pinned candidate under its lease in the
+      pinned view (releasing and passing over if now hidden), and re-proves ProvenEmpty under the
+      input-derived lease by a fresh filtered walk within the ceiling.
+    - >-
+      IndexedSelectionPlanV1 derives a transient policy_filtered flag at bundle validation from
+      ContractBundleV1::row_policies without changing serialized plan bytes or contract hashes,
+      and CommandExplain::render_text appends policy-filtered=update
+      policy-inspection-ceiling=256 on protected selectors.
+    hazards:
+    - >-
+      ObservationRead retains the policy-operand field subset of up to 256 inspected candidates
+      per selection in memory for the commit-time recheck, outside the 16 MiB snapshot charge;
+      that memory is bounded by 256 times the declared sizes of the policy's operand fields per
+      selector.
+    - >-
+      Passed-over candidate entity observations and the conservative (partition, index)
+      generation epoch validate visibility stability for mutate first, empty outcomes, and
+      ceiling failures; prefixes where many principals share one hot partition/index prefix pay
+      up to 256 policy evaluations and rechecks unless the contract author places the
+      policy-discriminating field in the selector's index prefix, as recommended in
+      docs/contracts/ATOMIC-INDEXED-SELECTION.md.
 - id: WP-1024
   name: Language front ends refuse malformed or over-deep source with located diagnostics
   tier: surface
