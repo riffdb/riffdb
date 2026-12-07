@@ -1,11 +1,11 @@
 ---
 adr: "0430"
 title: Sagas Belong To The Starting Capability Lineage
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-06
-accepted: null
-acceptance: null
+accepted: "2026-12-07"
+acceptance: 'maintainer, in session, 2026-12-07: exact text accepted as it stands at 4f1b0aaa8'
 requires: [ADR-0334, ADR-0374, ADR-0377, ADR-0378, ADR-0381, ADR-0409, ADR-0427, ADR-0429, ADR-0005, ADR-0026, ADR-0399]
 amends:
   - ADR-0334, by scoping saga admission to the starting principal and environment, comparing input equality with only the declared saga_id field exempted, and binding saga visibility and replay to the starting capability lineage (decisions 1 to 4).
