@@ -270,6 +270,7 @@ fn main() -> ExitCode {
         "a_prefix_of_only_hidden_candidates_answers_as_an_empty_prefix",
         "the_selection_inspection_ceiling_refuses_without_a_count",
         "mutate_any_never_acquires_or_reports_a_hidden_candidate",
+        "mutate_any_refuses_the_ceiling_even_after_a_visible_candidate",
         "a_readable_candidate_the_principal_may_not_update_is_passed_over",
     ];
 
@@ -331,6 +332,9 @@ fn main() -> ExitCode {
                 }
                 "mutate_any_never_acquires_or_reports_a_hidden_candidate" => {
                     mutate_any_never_acquires_or_reports_a_hidden_candidate().await
+                }
+                "mutate_any_refuses_the_ceiling_even_after_a_visible_candidate" => {
+                    mutate_any_refuses_the_ceiling_even_after_a_visible_candidate().await
                 }
                 "a_readable_candidate_the_principal_may_not_update_is_passed_over" => {
                     a_readable_candidate_the_principal_may_not_update_is_passed_over().await
@@ -1626,6 +1630,44 @@ async fn mutate_any_never_acquires_or_reports_a_hidden_candidate() -> TestResult
         tried_keys[0].contains(&hex_encode(&slot_uuid_bytes(17))),
         "the sole acquired candidate must be slot 17: {tried_keys:?}"
     );
+    Ok(())
+}
+
+// req: RAP-006, RAP-007, RAP-011
+async fn mutate_any_refuses_the_ceiling_even_after_a_visible_candidate() -> TestResult<()> {
+    let mut fixture = SelectionFixture::boot("mutate-any-mixed-hidden-ceiling", false).await?;
+    let owner = fixture.owner.clone();
+    let caller = fixture.outsider.clone();
+    fixture.seed_slots(
+        &caller,
+        OUTSIDER_PRINCIPAL,
+        "SeedAnySlots",
+        "seed-visible",
+        &[(1, false, "admitted-before-ceiling")],
+    ).await?;
+    let hidden: Vec<_> = (2..=257).map(|id| (id, false, "hidden")).collect();
+    fixture.seed_slots(
+        &owner,
+        OWNER_PRINCIPAL,
+        "SeedAnySlots",
+        "seed-hidden-work",
+        &hidden,
+    ).await?;
+    let caller = issue_principal_capability(
+        &mut fixture.client, &fixture.admin, &fixture.bundle, OUTSIDER_PRINCIPAL,
+    ).await?;
+    let before = fixture.commit_count().await?;
+    let result = fixture.allocate(
+        &caller, OUTSIDER_PRINCIPAL, "AllocateAny", "no-partial-candidate-window",
+    ).await?;
+    let after = fixture.commit_count().await?;
+    fixture.shutdown().await?;
+
+    let Err(ApplicationClientError::Client(ClientError::Application(error))) = result else {
+        return Err(format!("the hidden ceiling must refuse even with an admitted candidate: {result:?}").into());
+    };
+    assert_eq!(error.execution_resource(), Some(ExecutionLimitResource::HiddenWorkCeiling));
+    assert_eq!(before, after, "the ceiling leaves the visible candidate untouched");
     Ok(())
 }
 
