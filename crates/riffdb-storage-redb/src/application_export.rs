@@ -1,5 +1,6 @@
 //! Durable exact application-export operation repository and immutable source.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
@@ -8,10 +9,10 @@ use riffdb_storage_api::{
     ApplicationExportEventRecordV1, ApplicationExportOperationRepository,
     ApplicationExportOperationWriteResultV1, ApplicationExportSnapshotPort,
     ApplicationExportSnapshotReader, ApplicationExportSourcePageV1,
-    ApplicationExportSourceRecordV1, DurableCodecErrorKind, MAX_ACTIVE_APPLICATION_EXPORTS,
-    MAX_APPLICATION_EXPORT_CONTINUATION_BYTES, MAX_APPLICATION_EXPORT_SOURCE_PAGE_BYTES,
-    MAX_RETAINED_REACTIVE_MODULES, StorageError, StorageErrorKind, StorageScanLimit,
-    StoredApplicationExportOperationV1,
+    ApplicationExportSourceRecordV1, CommandDerivedIndexKindV1, DurableCodecErrorKind,
+    MAX_ACTIVE_APPLICATION_EXPORTS, MAX_APPLICATION_EXPORT_CONTINUATION_BYTES,
+    MAX_APPLICATION_EXPORT_SOURCE_PAGE_BYTES, MAX_RETAINED_REACTIVE_MODULES, StorageError,
+    StorageErrorKind, StorageScanLimit, StoredApplicationExportOperationV1,
 };
 use riffdb_types::{
     ApplicationExportClassV1, ApplicationExportOperationId, ApplicationExportSnapshotBindingV1,
@@ -30,7 +31,7 @@ use crate::journal::JournalTable;
 use crate::keys::{
     decode_audit_key, decode_entity_key, decode_event_key, decode_index_entry_key,
     decode_provenance_key, encode_active_query_module_key, encode_application_sequence_key,
-    encode_contract_bundle_key, encode_entity_key, encode_provenance_key,
+    encode_contract_bundle_key, encode_entity_key, encode_event_key, encode_provenance_key,
 };
 use crate::layout::{
     APPLICATION_EXPORT_OPERATIONS, CATALOG_ACTIVE, CATALOG_ACTIVE_KEY, CONTRACT_BUNDLES,
@@ -44,6 +45,7 @@ const CONTINUATION_PHASE_TABLE: u8 = 1;
 const CONTINUATION_PHASE_COMMAND_EVENTS: u8 = 2;
 const CONTINUATION_PHASE_LEGACY_PROVENANCE: u8 = 3;
 const CONTINUATION_PHASE_COMMAND_PROVENANCE: u8 = 4;
+const CONTINUATION_PHASE_EVENT_INDEX: u8 = 5;
 
 #[derive(Clone, Eq, PartialEq)]
 struct ExportSourceContinuationV1 {
@@ -142,7 +144,13 @@ impl ExportSourceContinuationV1 {
             ApplicationExportClassV1::Entity | ApplicationExportClassV1::PublicAudit => {
                 phase == CONTINUATION_PHASE_TABLE && command_ordinal == 0 && member_ordinal == 0
             }
-            ApplicationExportClassV1::Event => phase == CONTINUATION_PHASE_COMMAND_EVENTS,
+            ApplicationExportClassV1::Event => {
+                phase == CONTINUATION_PHASE_COMMAND_EVENTS
+                    || (phase == CONTINUATION_PHASE_EVENT_INDEX
+                        && key_len == 12
+                        && command_ordinal == 0
+                        && member_ordinal == 0)
+            }
             ApplicationExportClassV1::Provenance => {
                 (phase == CONTINUATION_PHASE_LEGACY_PROVENANCE
                     && command_ordinal == 0
@@ -306,6 +314,12 @@ impl RedbApplicationExportSnapshot {
         continuation: Option<ExportSourceContinuationV1>,
         limit: StorageScanLimit,
     ) -> Result<ApplicationExportSourcePageV1, StorageError> {
+        if continuation
+            .as_ref()
+            .is_some_and(|cursor| cursor.phase != CONTINUATION_PHASE_COMMAND_EVENTS)
+        {
+            return Err(corrupt());
+        }
         let requested = usize::from(limit.get());
         let start = continuation
             .as_ref()
@@ -973,6 +987,120 @@ impl ApplicationExportSnapshotReader for RedbApplicationExportSnapshot {
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         read_entity_type_page_at(&access, &self.lineage, entity_type, after, limit)
+    }
+
+    fn read_application_export_policy_event_page(
+        &self,
+        after: Option<&[u8]>,
+    ) -> Result<ApplicationExportSourcePageV1, StorageError> {
+        let class = ApplicationExportClassV1::Event;
+        let lower = match after {
+            None => Vec::new(),
+            Some(encoded) => {
+                let mut cursor = ExportSourceContinuationV1::decode(class, encoded)?;
+                if cursor.phase != CONTINUATION_PHASE_EVENT_INDEX {
+                    return Err(corrupt());
+                }
+                decode_event_key(&cursor.key).map_err(|_| corrupt())?;
+                cursor.key.push(0);
+                cursor.key
+            }
+        };
+        let upper = [u8::MAX; 13];
+        let wanted = 2;
+        let access = self
+            .access
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        if crate::retention::watermark_at_access(&access)? != 0 {
+            return Err(storage_error(StorageErrorKind::HistoryPruned));
+        }
+
+        // The intent locator is retained for every capsule event. Delivery
+        // status changes only the separate pending-work index.
+        let kind = CommandDerivedIndexKindV1::PendingOutbox;
+        let legacy = access.read_range(JournalTable::Events, &lower, &upper, wanted)?;
+        let located = access.read_range(
+            JournalTable::CommandLocators,
+            &crate::command_locators::encode_key(kind, &lower),
+            &crate::command_locators::encode_key(kind, &upper),
+            wanted,
+        )?;
+        let metadata_rows = legacy.len() + located.len();
+        let mut candidates = BTreeMap::new();
+        for (key, bytes) in &legacy {
+            let id = decode_event_key(key).map_err(|_| corrupt())?;
+            candidates.entry(id).or_insert((None, None)).0 = Some(bytes.as_ref());
+        }
+        for (key, bytes) in &located {
+            let id = decode_event_key(key.get(1..).ok_or_else(corrupt)?).map_err(|_| corrupt())?;
+            candidates.entry(id).or_insert((None, None)).1 = Some(bytes.as_ref());
+        }
+        let Some((id, (legacy, located))) = candidates.pop_first() else {
+            return source_page(class, Vec::new(), None, true, 0, 0);
+        };
+        let inspected_work = metadata_rows + 2 * usize::from(located.is_some()) + 1;
+        let key = encode_event_key(id);
+        let legacy = legacy
+            .map(|bytes| {
+                self.decode_source_record(&access, class, &key, bytes)
+                    .map(|record| (record, bytes.len()))
+            })
+            .transpose()?;
+        let (record, charge) = if let Some(bytes) = located {
+            let locator = crate::command_locators::decode_value(kind, bytes)?;
+            let command = crate::command_locator_read::named_command(
+                &*access,
+                Some(self.ports.shared.locator_cache_scope),
+                kind,
+                &key,
+                locator,
+            )?;
+            let command = command.command();
+            if command.base().commit().plan().contract_lineage() != &self.lineage {
+                return Err(corrupt());
+            }
+            let event = command
+                .events()
+                .get(usize::from(locator.member_ordinal))
+                .filter(|event| {
+                    event.event_id() == id
+                        && event
+                            .policy_anchor()
+                            .is_none_or(|anchor| anchor.contract().lineage() == &self.lineage)
+                })
+                .ok_or_else(corrupt)?;
+            let (event, charge) = application_export_event(event)?;
+            let record = ApplicationExportSourceRecordV1::Event(Box::new(event));
+            if legacy.is_some_and(|(legacy, _)| legacy != record) {
+                return Err(corrupt());
+            }
+            (record, charge)
+        } else {
+            legacy.ok_or_else(corrupt)?
+        };
+        let exact_end = candidates.is_empty();
+        let continuation = if exact_end {
+            None
+        } else {
+            Some(
+                ExportSourceContinuationV1 {
+                    phase: CONTINUATION_PHASE_EVENT_INDEX,
+                    key: key.to_vec(),
+                    command_ordinal: 0,
+                    member_ordinal: 0,
+                }
+                .encode(class)?,
+            )
+        };
+        source_page(
+            class,
+            vec![record],
+            continuation,
+            exact_end,
+            charge,
+            inspected_work,
+        )
     }
 
     fn application_export_indexed_relationship_exists(

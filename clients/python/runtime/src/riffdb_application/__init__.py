@@ -436,6 +436,7 @@ class TypedQueryResult(Generic[T]):
     value: T
     application_head: int
     next_cursor: str | None = None
+    disposition: Literal["page", "bounded_progress"] = "page"
 
     @property
     def outcome(self) -> str:
@@ -453,7 +454,7 @@ class TypedQueryResult(Generic[T]):
 
     def _map_value(self, transform: Callable[[T], U]) -> TypedQueryResult[U]:
         return TypedQueryResult(
-            self.identity, transform(self.value), self.application_head, self.next_cursor
+            self.identity, transform(self.value), self.application_head, self.next_cursor, self.disposition
         )
 
 
@@ -542,6 +543,12 @@ class SourceSpan:
     end: int
 
 
+class ExecutionLimitResource(StrEnum):
+    """Closed resource named by a deterministic execution refusal."""
+
+    HIDDEN_WORK_CEILING = "hidden work ceiling"
+
+
 @dataclass(frozen=True, slots=True)
 class ApplicationErrorDetails:
     code: ApplicationErrorCode
@@ -559,6 +566,7 @@ class ApplicationErrorDetails:
     incident_id: UUID | None
     authorization_diagnostic: str | None = None
     idempotency_diagnostic: str | None = None
+    resource: ExecutionLimitResource | None = None
 
 
 class RiffDbApplicationError(Exception):
@@ -879,8 +887,13 @@ def _translate_native(error: BaseException, *, mutating: bool = False) -> Except
                 or idem_diag not in _IDEMPOTENCY_DIAGNOSTIC_CODES
             ):
                 raise ValueError("invalid idempotency_diagnostic")
+            code = ApplicationErrorCode(value["code"])
+            raw_resource = value.get("resource")
+            resource = None if raw_resource is None else ExecutionLimitResource(raw_resource)
+            if resource is not None and code is not ApplicationErrorCode.COMMAND_EXECUTION_FAILED:
+                raise ValueError("invalid execution resource")
             details = ApplicationErrorDetails(
-                code=ApplicationErrorCode(value["code"]),
+                code=code,
                 message=value["message"],
                 category=value["category"],
                 recovery_action=value["recovery_action"],
@@ -897,6 +910,7 @@ def _translate_native(error: BaseException, *, mutating: bool = False) -> Except
                 ),
                 authorization_diagnostic=auth_diag,
                 idempotency_diagnostic=idem_diag,
+                resource=resource,
             )
             return RiffDbApplicationError(details)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
@@ -1647,8 +1661,14 @@ def _query_result(value: object) -> TypedQueryResult[dict[str, object]]:
     result = value.get("value")
     if not isinstance(result, dict):
         raise ProtocolError("invalid RiffDB query response")
+    cursor = value.get("next_cursor")
+    disposition = value.get("disposition", "page")
+    if disposition not in ("page", "bounded_progress") or (
+        disposition == "bounded_progress" and (not isinstance(cursor, str) or not cursor)
+    ):
+        raise ProtocolError("invalid RiffDB query page disposition")
     return TypedQueryResult(
-        identity, result, int(value["application_head"]), value.get("next_cursor")
+        identity, result, int(value["application_head"]), cursor, disposition
     )
 
 
@@ -1848,6 +1868,7 @@ __all__ = [
     "ConnectionFailure",
     "DatabaseAlias",
     "EventAcknowledgement",
+    "ExecutionLimitResource",
     "InvalidInput",
     "MAX_ACKNOWLEDGEMENT_LEASES",
     "Money",

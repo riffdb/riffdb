@@ -1591,6 +1591,7 @@ impl StableApplicationClient {
         let query = query.named_query(options)?;
         let response = self.execute_named_query_wire(query, metadata).await?;
         let application_head = response.application_head;
+        let disposition = query_page_disposition(&response)?;
         let next_cursor = response.next_cursor.clone();
         let identity = query_response_identity(&response)?;
         let value = match app_v1::NamedResultEncoding::try_from(response.selected_result_encoding) {
@@ -1627,6 +1628,7 @@ impl StableApplicationClient {
             identity,
             application_head,
             next_cursor,
+            disposition,
         })
     }
 
@@ -3052,6 +3054,8 @@ pub struct TypedQueryResult<T> {
     pub application_head: u64,
     /// Opaque continuation cursor, when another bounded page exists.
     pub next_cursor: Option<String>,
+    /// Whether the page stopped at the hidden-work ceiling.
+    pub disposition: riffdb_types::QueryPageDisposition,
 }
 
 /// Typed generated command result without kernel protocol exposure.
@@ -3197,6 +3201,8 @@ pub struct NamedQueryResult {
     pub fields: BTreeMap<String, ApplicationResultField>,
     /// Opaque continuation cursor.
     pub next_cursor: Option<String>,
+    /// Whether the page stopped at the hidden-work ceiling.
+    pub disposition: riffdb_types::QueryPageDisposition,
     /// Exact symbolic identity used by named execution.
     pub identity: QueryResponseIdentity,
 }
@@ -4364,6 +4370,7 @@ pub fn raise_query_result(
     response: app_v1::ExecuteQueryResponse,
 ) -> Result<NamedQueryResult, ApplicationClientError> {
     let identity = query_response_identity(&response)?;
+    let disposition = query_page_disposition(&response)?;
     let selected_encoding =
         app_v1::NamedResultEncoding::try_from(response.selected_result_encoding)
             .map_err(|_| ApplicationClientError::InvalidResponse)?;
@@ -4393,8 +4400,30 @@ pub fn raise_query_result(
         application_head: response.application_head,
         fields,
         next_cursor: response.next_cursor,
+        disposition,
         identity,
     })
+}
+
+/// Validates the page disposition and its required continuation evidence.
+#[doc(hidden)]
+pub fn query_page_disposition(
+    response: &app_v1::ExecuteQueryResponse,
+) -> Result<riffdb_types::QueryPageDisposition, ApplicationClientError> {
+    match app_v1::QueryPageDisposition::try_from(response.disposition) {
+        Ok(app_v1::QueryPageDisposition::Page | app_v1::QueryPageDisposition::Unspecified) => {
+            Ok(riffdb_types::QueryPageDisposition::Page)
+        }
+        Ok(app_v1::QueryPageDisposition::BoundedProgress)
+            if response
+                .next_cursor
+                .as_ref()
+                .is_some_and(|cursor| !cursor.is_empty()) =>
+        {
+            Ok(riffdb_types::QueryPageDisposition::BoundedProgress)
+        }
+        _ => Err(ApplicationClientError::InvalidResponse),
+    }
 }
 
 fn query_response_identity(
@@ -4825,6 +4854,7 @@ mod tests {
     #[test]
     fn query_response_raises_only_names_and_typed_values() {
         let response = app_v1::ExecuteQueryResponse {
+            disposition: 0,
             identity: Some(app_v1::QueryIdentity {
                 contract_lineage: "TicketDesk".to_owned(),
                 contract_version: 1,
@@ -5803,6 +5833,7 @@ mod tests {
                 StableApplicationClient::scripted_for_test(active_contract([9; 32]))
                     .push_scripted_command(Ok(stub_response("WrongStandby")));
             let query_response = |head: u64, outcome: &str| app_v1::ExecuteQueryResponse {
+                disposition: 0,
                 identity: Some(app_v1::QueryIdentity {
                     contract_lineage: "TicketDesk".to_owned(),
                     contract_version: 1,
@@ -6055,6 +6086,7 @@ mod tests {
                 ))))
             };
             let query_response = |head: u64, outcome: &str| app_v1::ExecuteQueryResponse {
+                disposition: 0,
                 identity: Some(app_v1::QueryIdentity {
                     contract_lineage: "TicketDesk".to_owned(),
                     contract_version: 1,
@@ -6152,6 +6184,7 @@ mod tests {
 
     fn freshness_retry_found() -> Result<app_v1::ExecuteQueryResponse, ClientError> {
         Ok(app_v1::ExecuteQueryResponse {
+            disposition: 0,
             identity: Some(app_v1::QueryIdentity {
                 contract_lineage: "TicketDesk".to_owned(),
                 contract_version: 1,
@@ -6295,6 +6328,7 @@ mod tests {
             };
             let page_response =
                 |head: u64, next_cursor: Option<&str>| app_v1::ExecuteQueryResponse {
+                    disposition: 0,
                     identity: Some(app_v1::QueryIdentity {
                         contract_lineage: "TicketDesk".to_owned(),
                         contract_version: 1,
@@ -6419,6 +6453,7 @@ mod tests {
             };
             let query_response =
                 |outcome: &str, cursor: Option<&str>| app_v1::ExecuteQueryResponse {
+                    disposition: 0,
                     identity: Some(app_v1::QueryIdentity {
                         contract_lineage: "TicketDesk".to_owned(),
                         contract_version: 1,

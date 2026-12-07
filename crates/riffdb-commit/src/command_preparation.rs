@@ -516,17 +516,31 @@ impl CommandExecutionPreparation {
 
     /// Attaches server-validated contextual causation before coordinator admission.
     pub fn with_causation(
+        self,
+        causing_event_id: riffdb_types::EventId,
+        root_request_id: RequestId,
+    ) -> Result<Self, CommandExecutionPreparationError> {
+        self.with_causation_rank(causing_event_id, root_request_id, None)
+    }
+
+    /// Attaches the durable cause and the rank proven under current event authority.
+    pub fn with_causation_rank(
         mut self,
         causing_event_id: riffdb_types::EventId,
         root_request_id: RequestId,
+        released_rank: Option<u32>,
     ) -> Result<Self, CommandExecutionPreparationError> {
         if self.causation.is_some() {
             return Err(CommandExecutionPreparationError::proof_mismatch());
         }
-        self.causation = Some(riffdb_storage_api::StoredCommandCausationV1::new(
-            causing_event_id,
-            root_request_id,
-        ));
+        let cause =
+            riffdb_storage_api::StoredCommandCausationV1::new(causing_event_id, root_request_id);
+        self.causation = Some(match released_rank {
+            Some(rank) => cause
+                .with_released_event_rank(rank)
+                .map_err(|_| CommandExecutionPreparationError::proof_mismatch())?,
+            None => cause,
+        });
         Ok(self)
     }
 

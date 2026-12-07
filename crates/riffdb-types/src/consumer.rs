@@ -5,7 +5,7 @@ use std::fmt;
 use std::num::{NonZeroU8, NonZeroU64};
 
 use crate::{
-    ActorId, ActorKind, DatabaseId, EventConsumerIdentityHash, QueryParameterHash,
+    ActorId, ActorKind, DatabaseId, EventConsumerIdentityHash, EventId, QueryParameterHash,
     ReactiveModuleHash, ReactiveOperationName, hash_event_consumer_identity,
 };
 
@@ -15,6 +15,56 @@ pub const MAX_EVENT_CONSUMER_NAME_BYTES: usize = 64;
 pub const EVENT_LEASE_TOKEN_BYTES: usize = 32;
 /// Terminal failed-attempt count for one event delivery.
 pub const MAX_EVENT_DELIVERY_ATTEMPTS: u8 = 10;
+
+/// Fixed hidden event work for each protected event request (ADR-0427).
+pub const EVENT_HIDDEN_WORK_CEILING: u16 = 1_024;
+
+/// Opaque registry payload for resuming a protected scan within a commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventRankPrefixV1 {
+    after: EventId,
+    next_rank: u32,
+}
+
+impl EventRankPrefixV1 {
+    /// Retains the last observed ordinal and rank expected for the next visible event.
+    #[must_use]
+    pub const fn new(after: EventId, next_rank: u32) -> Option<Self> {
+        if next_rank > after.event_ordinal().saturating_add(1) {
+            return None;
+        }
+        Some(Self { after, next_rank })
+    }
+
+    /// Exclusive physical position in the retained prefix.
+    #[must_use]
+    pub const fn after(self) -> EventId {
+        self.after
+    }
+
+    /// Visible rank to assign to the next visible event in this commit.
+    #[must_use]
+    pub const fn next_rank(self) -> u32 {
+        self.next_rank
+    }
+}
+
+/// Opaque cursor state for a protected delivery scan.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProtectedEventDeliveryProgressV1 {
+    /// Exact prefix of the selected event stream already checked.
+    pub delivery: Option<EventRankPrefixV1>,
+    /// Exact prefix checked before the ceiling interrupted a causal mapping.
+    pub cause: Option<EventRankPrefixV1>,
+}
+
+impl ProtectedEventDeliveryProgressV1 {
+    /// Whether this cursor continues a scan independently of the durable checkpoint.
+    #[must_use]
+    pub const fn is_resuming(self) -> bool {
+        self.delivery.is_some() || self.cause.is_some()
+    }
+}
 
 /// Authenticated principal identity that owns a row-policy-protected consumer.
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]

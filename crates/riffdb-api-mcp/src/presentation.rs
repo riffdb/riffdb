@@ -185,6 +185,12 @@ pub(crate) fn render_application_error(
 
 fn application_error_value(error: &ApplicationError) -> Value {
     let mut object = Map::new();
+    if let Some(resource) = error.execution_resource() {
+        object.insert(
+            "resource".to_owned(),
+            Value::String(resource.as_str().to_owned()),
+        );
+    }
     object.insert("type".to_owned(), Value::String("application".to_owned()));
     object.insert(
         "code".to_owned(),
@@ -341,6 +347,20 @@ pub(crate) fn public_error_value(error: &PublicError) -> Value {
             object.insert(
                 "execution_failure".to_owned(),
                 Value::Number(code.code().into()),
+            );
+        }
+        PublicErrorDetails::ResourceLimit(resource) => {
+            object.insert(
+                "execution_failure".to_owned(),
+                Value::Number(
+                    riffdb_types::ExecutionFailureCode::ResourceLimit
+                        .code()
+                        .into(),
+                ),
+            );
+            object.insert(
+                "resource".to_owned(),
+                Value::String(resource.as_str().to_owned()),
             );
         }
     }

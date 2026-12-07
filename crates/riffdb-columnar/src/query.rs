@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use riffdb_contract_ir::{ValueType, ValueTypeTag};
-use riffdb_policy::{AuthorizedProjectedRowAdmissionV1, MAX_PROJECTED_POLICY_CANDIDATES_V1};
+use riffdb_policy::{AuthorizedProjectedRowAdmissionV1, MAX_PROJECTED_POLICY_OBSERVATIONS_V1};
 use riffdb_types::{
     AggregateInputClassV1, AggregateSemanticIdentityV1, CanonicalValue, EntityKey, EntityTypeId,
     EntityVersion, FieldId, MAX_AGGREGATE_ARITHMETIC_OPERATIONS_V1, MAX_AGGREGATE_STATE_BYTES_V1,
@@ -1289,9 +1289,9 @@ fn execute_query_page(
 
     let merged = match admission {
         Some(_) => snapshot
-            .merged_org_ref_bounded(&org, MAX_PROJECTED_POLICY_CANDIDATES_V1)
+            .merged_org_ref_bounded(&org, MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
             .ok_or(QueryError::ScanBudgetExceeded {
-                max: MAX_PROJECTED_POLICY_CANDIDATES_V1,
+                max: MAX_PROJECTED_POLICY_OBSERVATIONS_V1,
             })?,
         None => snapshot
             .merged_org_ref_bounded_with_segment_filter(

@@ -12,6 +12,9 @@ use crate::{StorageError, StorageErrorKind};
 
 /// Maximum sparse terminal resolutions retained beyond the contiguous checkpoint.
 pub const MAX_CONSUMER_SPARSE_RESOLUTIONS: usize = 64;
+/// Maximum ordered policy observations in a protected selected-event window.
+pub const MAX_PROTECTED_CONSUMER_WINDOW_ITEMS: usize =
+    riffdb_types::EVENT_HIDDEN_WORK_CEILING as usize + MAX_CONSUMER_SPARSE_RESOLUTIONS + 1;
 /// Maximum durable delivery rows retained by one consumer, including dead letters.
 pub const MAX_CONSUMER_DELIVERY_RECORDS: usize = 4_096;
 /// Maximum durable consumers admitted to one database inventory.
@@ -515,6 +518,40 @@ impl EventConsumerSnapshotV1 {
     #[must_use]
     pub fn deliveries(&self) -> &[StoredEventConsumerDeliveryV1] {
         &self.deliveries
+    }
+
+    /// Returns the exact delivery precondition for an eligible first or retry lease.
+    #[must_use]
+    pub fn eligible_lease(
+        &self,
+        event_id: EventId,
+        observed_at: Timestamp,
+    ) -> Option<ExpectedConsumerDeliveryV1> {
+        if !self.consumer.checkpoint().precedes(event_id)
+            || self
+                .consumer
+                .sparse_resolutions()
+                .iter()
+                .any(|row| row.event_id() == event_id)
+        {
+            return None;
+        }
+        match self
+            .deliveries
+            .binary_search_by_key(&event_id, |row| row.event_id())
+        {
+            Err(_) => Some(ExpectedConsumerDeliveryV1::Absent),
+            Ok(index) => match self.deliveries[index].state() {
+                ConsumerDeliveryStateV1::Retry {
+                    failed_attempts,
+                    eligible_at,
+                } if eligible_at <= observed_at => Some(ExpectedConsumerDeliveryV1::Retry {
+                    failed_attempts,
+                    eligible_at,
+                }),
+                _ => None,
+            },
+        }
     }
 }
 
@@ -1599,6 +1636,8 @@ pub struct CoordinateConsumerLeaseV1 {
 pub struct CoordinatedConsumerLeaseV1 {
     /// Authoritative selected event.
     pub event_id: EventId,
+    /// Caller-visible identity of the same event in the pinned policy view.
+    pub released_id: EventId,
     /// Durable delivery attempt.
     pub attempt: EventDeliveryAttempt,
     /// Attempt-specific opaque token.
@@ -1958,6 +1997,7 @@ pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
         );
         leases.push(CoordinatedConsumerLeaseV1 {
             event_id,
+            released_id: event_id,
             attempt,
             token,
             expires_at: request.expires_at,
@@ -2430,16 +2470,17 @@ fn ordered_subset(complete: &[EventId], subset: &[EventId]) -> bool {
     expected.is_none()
 }
 
-/// Computes the exact terminal state after resolving every examined event
-/// absent from the policy-visible subset. Hidden events use the existing
-/// terminal disposition internally; no disposition is exposed publicly.
+/// Advances through the observed hidden or already-resolved prefix. Hidden
+/// rows beyond an unresolved visible event are evaluated again on later reads;
+/// only actual sparse resolutions consume the durable sparse table bound.
 #[doc(hidden)]
 pub fn resolve_policy_hidden_state(
     consumer: &StoredEventConsumerV1,
     examined_events: &[EventId],
     visible_events: &[EventId],
 ) -> Result<(ConsumerCheckpointV1, Vec<SparseConsumerResolutionV1>), ConsumerStateError> {
-    if examined_events.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS + 1
+    if examined_events.len() > MAX_PROTECTED_CONSUMER_WINDOW_ITEMS
+        || visible_events.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS + 1
         || !strict_event_order(examined_events)
         || !strict_event_order(visible_events)
         || !ordered_subset(examined_events, visible_events)
@@ -2447,34 +2488,19 @@ pub fn resolve_policy_hidden_state(
         return Err(ConsumerStateError::InvalidShape);
     }
     let mut terminal = consumer.sparse_resolutions().to_vec();
-    for event_id in examined_events {
-        if visible_events.binary_search(event_id).is_ok()
-            || !consumer.checkpoint().precedes(*event_id)
-        {
-            continue;
-        }
-        match terminal.binary_search_by_key(event_id, |resolution| resolution.event_id()) {
-            Ok(_) => {}
-            Err(index) => terminal.insert(
-                index,
-                SparseConsumerResolutionV1::new(*event_id, SparseResolutionKindV1::Acknowledged),
-            ),
-        }
-    }
     let mut checkpoint = consumer.checkpoint();
     for event_id in examined_events {
         if !checkpoint.precedes(*event_id) {
             continue;
         }
-        let Ok(index) = terminal.binary_search_by_key(event_id, |resolution| resolution.event_id())
-        else {
-            break;
-        };
+        match terminal.binary_search_by_key(event_id, |resolution| resolution.event_id()) {
+            Ok(index) => {
+                terminal.remove(index);
+            }
+            Err(_) if visible_events.binary_search(event_id).is_err() => {}
+            Err(_) => break,
+        }
         checkpoint = ConsumerCheckpointV1::After(*event_id);
-        terminal.remove(index);
-    }
-    if terminal.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS {
-        return Err(ConsumerStateError::LimitExceeded);
     }
     Ok((checkpoint, terminal))
 }

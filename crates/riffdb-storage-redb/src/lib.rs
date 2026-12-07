@@ -518,9 +518,8 @@ pub use changelog_v3_cursor::progress::FollowerRetireAssessmentV3;
 #[doc(hidden)]
 pub use consumer::{
     EventConsumerAcknowledgementBatchV1, EventConsumerAcknowledgementEvaluationV1,
-    MAX_PROTECTED_EVENT_REPLAY_CANDIDATES, ProtectedEventConsumerLeaseV1,
-    ProtectedEventConsumerLeaseValidationResultV1, ProtectedEventConsumerLeaseValidationV1,
-    ProtectedEventConsumerResolutionV1, ProtectedEventReplayCandidateLimitV1,
+    ProtectedEventConsumerLeaseV1, ProtectedEventConsumerLeaseValidationResultV1,
+    ProtectedEventConsumerLeaseValidationV1, ProtectedEventConsumerResolutionV1,
     ProtectedEventReplayDispositionV1, ProtectedEventReplayPageV1, ProtectedEventReplayResultV1,
     ProtectedEventReplayV1,
 };

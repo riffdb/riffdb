@@ -28,6 +28,7 @@
 - [Consistency and Recovery](concepts/CONSISTENCY.md)
 - [Safety by Construction](safety-by-construction.md)
 - [Compiled Row Policies](security/ROW-POLICIES.md)
+- [Row Security Threat Model](security/ROW-SECURITY.md)
 - [Secret Field Classification](security/SECRET-FIELDS.md)
 
 # Build Applications

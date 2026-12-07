@@ -326,6 +326,7 @@ fn structured_application_error_context_is_frozen() {
         symbol_path: vec!["Ticket".to_owned(), "description".to_owned()],
         authorization_diagnostic: None,
         idempotency_diagnostic: None,
+        resource: None,
         contract_lineage: Some("TicketDesk".to_owned()),
         contract_version: Some(5),
         trace_id: Some("018f0f79-7b5e-7c03-9b12-b16f57a4c998".to_owned()),
@@ -354,6 +355,7 @@ fn maximum_u64_result_is_frozen_as_an_exact_json_number() {
         value: DriverValue::U64(u64::MAX.to_string()),
         application_head: Some(u64::MAX),
         cursor: None,
+        disposition: None,
         replayed: false,
     };
     let encoded = FrameCodec::encode_response(&response).expect("encode");
@@ -567,6 +569,7 @@ fn response_rows_above_input_collection_bound_succeed_while_request_inputs_stay_
         value: DriverValue::List(vec![DriverValue::Null; row_count]),
         application_head: Some(17),
         cursor: None,
+        disposition: None,
         replayed: false,
     };
     let encoded_list = FrameCodec::encode_response(&list_result).expect("encode 5000 list items");

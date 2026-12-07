@@ -487,7 +487,7 @@ pub enum ApplicationEventPullDisposition {
     Ready,
     /// Long polling elapsed without visible work.
     WaitTimedOut,
-    /// Candidate work was exhausted before a visible item was found.
+    /// Hidden work reached its ceiling. The response may carry visible items and a cursor.
     BoundedProgress,
 }
 
@@ -1520,7 +1520,7 @@ fn raise_event_batch(
         .collect::<Result<Vec<_>, _>>()?;
     let status = raise_consumer_public_status(response.status, response.protected_status)?;
     let disposition = raise_consumer_disposition(response.disposition, response.wait_timed_out)?;
-    if disposition != ApplicationEventPullDisposition::Ready && !events.is_empty() {
+    if disposition == ApplicationEventPullDisposition::WaitTimedOut && !events.is_empty() {
         return Err(ApplicationClientError::InvalidResponse);
     }
     Ok(ApplicationEventBatch {
@@ -1541,7 +1541,7 @@ fn raise_contextual_batch(
         .collect::<Result<Vec<_>, _>>()?;
     let status = raise_consumer_public_status(response.status, response.protected_status)?;
     let disposition = raise_consumer_disposition(response.disposition, response.wait_timed_out)?;
-    if disposition != ApplicationEventPullDisposition::Ready && !items.is_empty() {
+    if disposition == ApplicationEventPullDisposition::WaitTimedOut && !items.is_empty() {
         return Err(ApplicationClientError::InvalidResponse);
     }
     Ok(ApplicationContextualBatch {
@@ -1955,6 +1955,7 @@ fn raise_live_result(
         application_head: 0,
         fields,
         next_cursor: None,
+        disposition: riffdb_types::QueryPageDisposition::Page,
         identity: QueryResponseIdentity {
             contract_lineage: identity.contract_lineage,
             contract_version: identity.contract_version,

@@ -184,6 +184,7 @@ export interface DriverResult {
   readonly packed?: DriverPackedQueryResult;
   readonly applicationHead?: bigint;
   readonly cursor?: string;
+  readonly disposition?: "page" | "bounded_progress";
   readonly replayed: boolean;
 }
 
@@ -206,6 +207,8 @@ export interface DriverBatchResult {
   readonly total: number;
 }
 
+export type ExecutionLimitResource = "hidden work ceiling";
+
 export interface DriverErrorDetails {
   readonly code: string;
   readonly category: string;
@@ -213,6 +216,7 @@ export interface DriverErrorDetails {
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: string;
   readonly idempotencyDiagnostic?: string;
+  readonly resource?: ExecutionLimitResource;
   readonly contractLineage?: string;
   readonly contractVersion?: bigint;
   readonly traceId?: string;
@@ -1118,10 +1122,16 @@ function decodeResult(response: DriverResponse): DriverResult {
   const value = validateDriverValue(response.value, 0, MAX_RESPONSE_ROWS);
   const head = optionalNonnegativeBigInt(response.application_head);
   const cursor = optionalBoundedString(response.cursor, 16_384);
+  const disposition = response.disposition;
+  if (disposition !== undefined && disposition !== "page"
+      && (disposition !== "bounded_progress" || !cursor)) {
+    throw new Error("RiffDB driver returned an invalid query page disposition");
+  }
   if (typeof response.replayed !== "boolean") throw new Error("RiffDB driver returned an invalid result");
   return {
     value,
     replayed: response.replayed,
+    ...(disposition === undefined ? {} : { disposition }),
     ...(head === undefined ? {} : { applicationHead: head }),
     ...(cursor === undefined ? {} : { cursor }),
   };
@@ -1220,6 +1230,10 @@ function decodeError(response: DriverResponse): DriverApplicationError {
   ) {
     throw new Error("RiffDB driver returned invalid error context");
   }
+  const resource = response.resource ?? undefined;
+  if (resource !== undefined && (code !== "RDB-COMMAND-0102" || resource !== "hidden work ceiling")) {
+    throw new Error("RiffDB driver returned invalid error context");
+  }
   const operation = optionalPattern(response.operation, SYMBOL);
   const contractLineage = optionalPattern(response.contract_lineage, SYMBOL);
   const contractVersion = optionalPositiveBigInt(response.contract_version);
@@ -1234,6 +1248,7 @@ function decodeError(response: DriverResponse): DriverApplicationError {
     outcomeUncertain: response.outcome_uncertain,
     ...(authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic }),
     ...(idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic }),
+    ...(resource === undefined ? {} : { resource }),
     ...(operation === undefined ? {} : { operation }),
     ...(contractLineage === undefined ? {} : { contractLineage }),
     ...(contractVersion === undefined ? {} : { contractVersion }),

@@ -15,21 +15,23 @@ use riffdb_catalog::{
     ValidatedContractBundle,
 };
 use riffdb_contract_ir::ExecutionClass;
-use riffdb_errors::PublicError;
 use riffdb_errors::{ApplicationErrorCode, ValidationCode};
+use riffdb_errors::{ExecutionLimitResource, PublicError};
 use riffdb_policy::{
     AuditClass, AuthorizedOperation, AuthorizedQueryRowPolicyContextV1, CommandExecutionClass,
     Decision, EventConsumerOperationTarget, OperationRequest, OperationTenantScope,
     OutputClassification, PartitionConstraint, resolve_authorized_contextual_row_policy_context,
     resolve_authorized_event_row_policy_context,
 };
-use riffdb_query_executor::{QueryExecutionRequest, QueryOwnedSnapshot};
+use riffdb_query_executor::{
+    EventRankHiddenObservations, QueryExecutionRequest, QueryOwnedSnapshot,
+};
 use riffdb_types::{
     CommitSequence, ContractVersion, EntityTypeId, EventConsumerName,
     EventConsumerPrincipalScopeV1, EventConsumerRevision, EventDeliveryAttempt, EventId,
-    EventLeaseToken, PartitionKey, PartitionKeyHash, QueryParameterHash, ReactiveModuleHash,
-    ReactiveOperationName, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceOperationV1,
-    TenantScope, Timestamp, event_consumer_identity_hash,
+    EventLeaseToken, PartitionKey, PartitionKeyHash, ProtectedEventDeliveryProgressV1,
+    QueryParameterHash, ReactiveModuleHash, ReactiveOperationName, ServiceAuditLinkV1,
+    ServiceAuditPhaseV1, ServiceOperationV1, TenantScope, Timestamp, event_consumer_identity_hash,
     event_consumer_identity_hash_with_principal,
 };
 
@@ -72,8 +74,10 @@ pub const DEFAULT_CONSUMER_LEASE: Duration = Duration::from_secs(60);
 pub const MAX_CONSUMER_WAIT: Duration = Duration::from_secs(30);
 /// Maximum caller-selected retry delay.
 pub const MAX_CONSUMER_RETRY_DELAY: Duration = Duration::from_secs(3_600);
-/// Maximum selected candidates examined by one protected pull.
-pub const MAX_PROTECTED_CONSUMER_CANDIDATES: u16 = 1_024;
+/// Maximum denied candidates examined by one protected pull.
+pub const MAX_PROTECTED_CONSUMER_CANDIDATES: u16 = riffdb_types::EVENT_HIDDEN_WORK_CEILING;
+const MAX_PROTECTED_CONSUMER_WINDOW_ITEMS: u16 =
+    MAX_PROTECTED_CONSUMER_CANDIDATES + MAX_CONSUMER_EVENT_WINDOW_ITEMS;
 
 /// Opaque process-bound continuation for a protected durable consumer.
 ///
@@ -241,6 +245,7 @@ impl ConsumeEventStreamRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConsumedEvent {
     event: crate::SymbolicEvent,
+    stored_id: EventId,
     attempt: EventDeliveryAttempt,
     token: EventLeaseToken,
     expires_at: Timestamp,
@@ -254,12 +259,18 @@ impl ConsumedEvent {
         expires_at: Timestamp,
     ) -> Self {
         Self {
+            stored_id: event.event_id(),
             event,
             attempt,
             token,
             expires_at,
         }
     }
+    fn with_released_positions(mut self, id: EventId, cause: Option<EventId>) -> Self {
+        self.event = self.event.with_released_positions(id, cause);
+        self
+    }
+
     /// Selected symbolic event payload.
     #[must_use]
     pub const fn event(&self) -> &crate::SymbolicEvent {
@@ -353,7 +364,7 @@ pub enum EventConsumerPullDisposition {
     Ready,
     /// The caller's long-poll bound elapsed without a visible item.
     WaitTimedOut,
-    /// The protected candidate ceiling was consumed without a visible item.
+    /// The protected hidden work ceiling was consumed. The page may contain visible items.
     BoundedProgress,
 }
 
@@ -794,6 +805,19 @@ pub enum EventConsumerPortRequest {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
     },
+    /// Maps application-supplied ranks in the consumer's policy view.
+    MapVisiblePositions {
+        /// Exact immutable consumer identity.
+        identity: EventConsumerPortIdentity,
+        /// Catalog-resolved stream partition.
+        partition_hash: PartitionKeyHash,
+        /// Strictly ordered caller-visible ranks.
+        positions: Vec<EventId>,
+        /// Canonical invocation instant.
+        observed_at: Timestamp,
+        /// Current capability and compiled row-policy authority.
+        policy: AuthorizedQueryRowPolicyContextV1,
+    },
     /// Validate one exact live lease without mutating durable consumer state.
     ValidateLease {
         /// Exact immutable consumer identity.
@@ -867,10 +891,16 @@ pub enum EventConsumerPortRequest {
         observed_at: Timestamp,
         /// Exclusive lease expiration.
         expires_at: Timestamp,
-        /// Complete catalog-selected event window in exact order.
-        selected_events: Vec<EventId>,
+        /// Complete catalog-selected event window and each event's stored cause.
+        selected_events: Vec<(EventId, Option<EventId>)>,
+        /// Actual exclusive scan position, including an opaque continuation.
+        scan_after: Option<EventId>,
+        /// Previously checked delivery and causal rank prefixes.
+        progress: ProtectedEventDeliveryProgressV1,
         /// Verified upper bound of an empty scanned prefix for bounded progress (F-123).
         scanned_upper: Option<EventId>,
+        /// Request-local hidden work remaining before bounded progress.
+        remaining_hidden: u16,
         /// Fresh opaque tokens for every possible visible lease.
         tokens: Vec<EventLeaseToken>,
         /// Maximum visible events returned by this operation.
@@ -895,6 +925,8 @@ pub enum EventConsumerPortRequest {
         observed_at: Timestamp,
         /// Catalog-proven selected prefix ending at the acknowledged event.
         selected_prefix: Vec<EventId>,
+        /// Policy observations already spent resolving the public rank.
+        rank_observations: EventRankHiddenObservations,
         /// Move-only current capability and compiled row-policy authority.
         policy: AuthorizedQueryRowPolicyContextV1,
     },
@@ -913,6 +945,8 @@ pub enum EventConsumerPortRequest {
         eligible_at: Timestamp,
         /// Catalog-proven selected prefix ending at the rejected event.
         selected_prefix: Vec<EventId>,
+        /// Policy observations already spent resolving the public rank.
+        rank_observations: EventRankHiddenObservations,
         /// Move-only current capability and compiled row-policy authority.
         policy: AuthorizedQueryRowPolicyContextV1,
     },
@@ -950,6 +984,8 @@ pub enum EventConsumerPortRequest {
         /// Catalog-proven selected prefix after `prefix_after` through the
         /// highest lease above it.
         selected_prefix: Vec<EventId>,
+        /// For protected leases, hidden observations from their rank lookups.
+        rank_observations: Option<EventRankHiddenObservations>,
         /// For a row-policy-protected consumer, move-only current capability
         /// and compiled row-policy authority.
         policy: Option<AuthorizedQueryRowPolicyContextV1>,
@@ -991,6 +1027,7 @@ impl EventConsumerPortRequest {
     const fn identity(&self) -> &EventConsumerPortIdentity {
         match self {
             Self::Inspect { identity }
+            | Self::MapVisiblePositions { identity, .. }
             | Self::ValidateLease { identity, .. }
             | Self::ProtectedValidateLease { identity, .. }
             | Self::Lease { identity, .. }
@@ -1015,8 +1052,12 @@ impl std::fmt::Debug for EventConsumerPortRequest {
 /// One payload-free lower-port lease.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EventConsumerPortLease {
-    /// Selected event.
+    /// Durable identity of the selected event.
     pub event_id: EventId,
+    /// Identity released to this caller.
+    pub released_id: EventId,
+    /// Caller-visible cause of a protected delivery, absent when hidden.
+    pub causing_event_id: Option<EventId>,
     /// Durable attempt.
     pub attempt: EventDeliveryAttempt,
     /// Opaque token.
@@ -1030,6 +1071,15 @@ pub struct EventConsumerPortLease {
 pub enum EventConsumerPortResponse {
     /// Optional consumer status.
     Status(Option<EventConsumerStatus>),
+    /// Ordinals corresponding to the caller's positions at this safe point.
+    MappedPositions {
+        /// One stored ordinal per mapped input rank. An absent position had no match.
+        positions: Vec<Option<EventId>>,
+        /// Hidden observations from the same rank lookup.
+        hidden_observations: EventRankHiddenObservations,
+    },
+    /// Rank lookup was refused by the current capability.
+    PositionAuthorizationChanged,
     /// Exact read-only lease validation result.
     LeaseValidation(EventConsumerLeaseValidation),
     /// Lease result and required post-operation status.
@@ -1038,6 +1088,10 @@ pub enum EventConsumerPortResponse {
         result: EventConsumerMutationResult,
         /// Newly durable leases, without event payloads.
         leases: Vec<EventConsumerPortLease>,
+        /// Hidden candidates checked by an applied protected selection.
+        hidden_candidates: u16,
+        /// Last checked protected delivery and causal rank prefixes.
+        progress: ProtectedEventDeliveryProgressV1,
         /// Post-operation consumer status when the consumer exists.
         status: Option<EventConsumerStatus>,
     },
@@ -1052,6 +1106,8 @@ pub enum EventConsumerPortResponse {
 pub enum EventConsumerLeaseValidation {
     /// Every requested fence matches a currently live attempt.
     Live,
+    /// Live protected attempt and the cause rank proven at this safe point.
+    ProtectedLive(u32),
     /// The consumer does not exist.
     NotFound,
     /// The attempt identity is stale or no longer leased.
@@ -1067,6 +1123,8 @@ pub enum EventConsumerLeaseValidation {
 pub enum EventConsumerPortError {
     /// Bounded durable operation was unavailable.
     Unavailable,
+    /// The protected acknowledgement reached its fixed work ceiling.
+    HiddenWorkCeiling,
     /// Storage refused the transition before durability for capacity
     /// (`ADR-0420` decision 8): answered with its typed refusal, never as
     /// `StorageUnavailable`.
@@ -1690,6 +1748,9 @@ async fn inspect_consumer(
                 InternalDefect::ProofMismatch,
             ))
         }
+        Ok(Err(EventConsumerPortError::HiddenWorkCeiling)) => Err(
+            PublicError::execution_resource_limit(ExecutionLimitResource::HiddenWorkCeiling).into(),
+        ),
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
         }
@@ -1741,7 +1802,13 @@ async fn read_window(
         .ok_or_else(invalid_consumer_request)?;
         let receipt = permit.submit(request).map_err(map_admission)?;
         match receipt.completion().await {
-            Ok(Ok(window)) => return Ok(window),
+            Ok(Ok(window)) if window.events().len() <= usize::from(limit) => return Ok(window),
+            Ok(Ok(_)) => {
+                return Err(service.internal_failure(
+                    begun.initial_authorization().operation(),
+                    InternalDefect::ProofMismatch,
+                ));
+            }
             Ok(Err(crate::AuthoritativeReadError::Cancelled)) => {
                 return Err(ServiceFailure::Cancelled);
             }
@@ -1825,7 +1892,8 @@ async fn read_acknowledgement_prefix(
             event_id,
             service.identity.history_incarnation(),
         )
-        .ok_or_else(invalid_consumer_request)?;
+        .ok_or_else(invalid_consumer_request)?
+        .with_protection(authorization.internal_row_policy_authority().is_some());
         let receipt = permit.submit(request).map_err(map_admission)?;
         match receipt.completion().await {
             Ok(Ok(prefix)) => return Ok(prefix),
@@ -2071,6 +2139,9 @@ async fn submit_consumer_mutation(
     let receipt = permit.submit(request).map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::HiddenWorkCeiling)) => Err(
+            PublicError::execution_resource_limit(ExecutionLimitResource::HiddenWorkCeiling).into(),
+        ),
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
         }
@@ -2098,8 +2169,11 @@ async fn submit_protected_consumer_lease(
     entities: &[EntityTypeId],
     observed_at: Timestamp,
     expires_at: Timestamp,
-    selected_events: Vec<EventId>,
+    selected_events: Vec<(EventId, Option<EventId>)>,
+    scan_after: Option<EventId>,
+    progress: ProtectedEventDeliveryProgressV1,
     scanned_upper: Option<EventId>,
+    remaining_hidden: u16,
     tokens: Vec<EventLeaseToken>,
     batch_limit: u8,
     in_flight_limit: u8,
@@ -2136,7 +2210,10 @@ async fn submit_protected_consumer_lease(
             observed_at,
             expires_at,
             selected_events,
+            scan_after,
+            progress,
             scanned_upper,
+            remaining_hidden,
             tokens,
             batch_limit,
             in_flight_limit,
@@ -2145,6 +2222,9 @@ async fn submit_protected_consumer_lease(
         .map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::HiddenWorkCeiling)) => Err(
+            PublicError::execution_resource_limit(ExecutionLimitResource::HiddenWorkCeiling).into(),
+        ),
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
         }
@@ -2172,6 +2252,7 @@ async fn submit_protected_consumer_resolution(
     history_incarnation: u64,
     observed_at: Timestamp,
     selected_prefix: Vec<EventId>,
+    rank_observations: EventRankHiddenObservations,
     eligible_at: Option<Timestamp>,
 ) -> ServiceResult<EventConsumerPortResponse> {
     let operation = begun.initial_authorization().operation();
@@ -2206,6 +2287,7 @@ async fn submit_protected_consumer_resolution(
             history_incarnation,
             observed_at,
             selected_prefix,
+            rank_observations,
             policy,
         },
         Some(eligible_at) => EventConsumerPortRequest::ProtectedNegativeAcknowledge {
@@ -2215,12 +2297,16 @@ async fn submit_protected_consumer_resolution(
             observed_at,
             eligible_at,
             selected_prefix,
+            rank_observations,
             policy,
         },
     };
     let receipt = permit.submit(request).map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::HiddenWorkCeiling)) => Err(
+            PublicError::execution_resource_limit(ExecutionLimitResource::HiddenWorkCeiling).into(),
+        ),
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
         }
@@ -2266,7 +2352,8 @@ async fn consume_dispatch(
     let mut prepared = prepare_consumer(&service, &context, request.selection, operation).await?;
     let (batch_limit, in_flight_limit, lease) = match prepared.operation.plan() {
         riffdb_query_module::ReactiveOperationPlanV1::Subscription { limits, .. } => (
-            limits.batch(),
+            // A contextual request carries one work item on every transport.
+            request.batch_limit.min(limits.batch()),
             limits.in_flight(),
             Duration::from_secs(u64::from(limits.lease_seconds())),
         ),
@@ -2292,6 +2379,7 @@ async fn consume_dispatch(
         Ok(status) => status,
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
+    let mut resume_progress = ProtectedEventDeliveryProgressV1::default();
     let protected_cursor_lookup = if protected_delivery {
         let lookup = prepared
             .progress_cursor_lookup(&service, &context, begun.initial_authorization())
@@ -2324,13 +2412,18 @@ async fn consume_dispatch(
             };
             let current = initial_status.as_ref();
             if current.is_none_or(|status| {
-                resolved.revision() != status.revision()
-                    || resolved.checkpoint() != prepared.checkpoint_after(Some(status))
+                let checkpoint = prepared.checkpoint_after(Some(status));
+                if resolved.scan().is_resuming() {
+                    checkpoint < resolved.checkpoint()
+                } else {
+                    resolved.revision() != status.revision() || resolved.checkpoint() != checkpoint
+                }
             }) {
                 return Err(
                     finish_failure(&service, &context, &begun, invalid_consumer_cursor()).await,
                 );
             }
+            resume_progress = resolved.scan();
         }
         Some(lookup)
     } else {
@@ -2392,7 +2485,7 @@ async fn consume_dispatch(
     };
     let mut state_changes = 0_u8;
     let mut notifications = 0_u16;
-    let mut examined_candidates = 0_u16;
+    let mut examined_hidden = 0_u16;
     loop {
         let status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
             Ok(status) => status,
@@ -2400,12 +2493,8 @@ async fn consume_dispatch(
                 return Err(finish_failure(&service, &context, &begun, failure).await);
             }
         };
-        let remaining_candidates = if protected_delivery {
-            MAX_PROTECTED_CONSUMER_CANDIDATES.saturating_sub(examined_candidates)
-        } else {
-            MAX_CONSUMER_EVENT_WINDOW_ITEMS
-        };
-        if remaining_candidates == 0 {
+        let remaining_hidden = MAX_PROTECTED_CONSUMER_CANDIDATES.saturating_sub(examined_hidden);
+        if protected_delivery && remaining_hidden == 0 {
             let status = status.ok_or_else(|| {
                 service.internal_failure(operation, InternalDefect::ProofMismatch)
             })?;
@@ -2418,18 +2507,31 @@ async fn consume_dispatch(
                 status,
                 EventConsumerPullDisposition::BoundedProgress,
                 protected_cursor_lookup.as_ref(),
+                resume_progress,
                 operation,
             )
             .await;
         }
-        let window_limit = remaining_candidates.min(MAX_CONSUMER_EVENT_WINDOW_ITEMS);
+        let window_limit = if protected_delivery {
+            remaining_hidden + MAX_CONSUMER_EVENT_WINDOW_ITEMS
+        } else {
+            MAX_CONSUMER_EVENT_WINDOW_ITEMS
+        };
         let checkpoint_before = prepared.checkpoint_after(status.as_ref());
+        let scan_after =
+            checkpoint_before.max(resume_progress.delivery.map(|prefix| prefix.after()));
+        let progress = ProtectedEventDeliveryProgressV1 {
+            delivery: resume_progress
+                .delivery
+                .filter(|prefix| Some(prefix.after()) == scan_after),
+            cause: resume_progress.cause,
+        };
         let window = match read_window(
             &service,
             &context,
             &begun,
             &mut prepared,
-            checkpoint_before,
+            scan_after,
             window_limit,
         )
         .await
@@ -2440,10 +2542,6 @@ async fn consume_dispatch(
             }
         };
         let window_had_events = !window.events().is_empty();
-        if protected_delivery {
-            examined_candidates = examined_candidates
-                .saturating_add(u16::try_from(window.events().len()).unwrap_or(window_limit));
-        }
         let observed_at = service
             .providers
             .consumer_clock
@@ -2495,8 +2593,15 @@ async fn consume_dispatch(
                 &entities,
                 observed_at,
                 expires_at,
-                event_ids,
+                window
+                    .events()
+                    .iter()
+                    .map(|event| (event.event_id(), event.causing_event_id()))
+                    .collect(),
+                scan_after,
+                progress,
                 scanned_upper,
+                remaining_hidden,
                 tokens,
                 batch_limit,
                 in_flight_limit,
@@ -2537,6 +2642,8 @@ async fn consume_dispatch(
         let EventConsumerPortResponse::Leased {
             result,
             leases,
+            hidden_candidates,
+            progress,
             status,
         } = response
         else {
@@ -2556,10 +2663,14 @@ async fn consume_dispatch(
             )
             .await);
         }
-        if result != EventConsumerMutationResult::Applied {
+        if result != EventConsumerMutationResult::Applied
+            || hidden_candidates > remaining_hidden
+            || (!protected_delivery && hidden_candidates != 0)
+        {
             let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
+        examined_hidden += hidden_candidates;
         let status = status
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
         let mut events = window.into_events();
@@ -2572,14 +2683,27 @@ async fn consume_dispatch(
                     service.internal_failure(operation, InternalDefect::ProofMismatch)
                 })?;
             let event = events.remove(index);
-            consumed.push(ConsumedEvent::new(
+            let delivery = ConsumedEvent::new(
                 crate::SymbolicEvent::from_catalog(&event),
                 lease.attempt,
                 lease.token,
                 lease.expires_at,
-            ));
+            );
+            consumed.push(if protected_delivery {
+                delivery.with_released_positions(lease.released_id, lease.causing_event_id)
+            } else {
+                delivery
+            });
         }
-        if !consumed.is_empty() {
+        if !consumed.is_empty()
+            || (protected_delivery && examined_hidden == MAX_PROTECTED_CONSUMER_CANDIDATES)
+        {
+            let bounded = examined_hidden == MAX_PROTECTED_CONSUMER_CANDIDATES;
+            let disposition = if bounded {
+                EventConsumerPullDisposition::BoundedProgress
+            } else {
+                EventConsumerPullDisposition::Ready
+            };
             return finalize_consumer_delivery(
                 &service,
                 &context,
@@ -2587,8 +2711,9 @@ async fn consume_dispatch(
                 &mut prepared,
                 consumed,
                 status,
-                EventConsumerPullDisposition::Ready,
+                disposition,
                 protected_cursor_lookup.as_ref(),
+                if bounded { progress } else { resume_progress },
                 operation,
             )
             .await;
@@ -2597,19 +2722,11 @@ async fn consume_dispatch(
             && (status.live_leases() > 0 || status.retries() > 0)
             && prepared.checkpoint_after(Some(&status)) == checkpoint_before;
         if protected_delivery && window_had_events && !awaiting_delivery {
-            if examined_candidates >= MAX_PROTECTED_CONSUMER_CANDIDATES {
-                return finalize_consumer_delivery(
-                    &service,
-                    &context,
-                    &begun,
-                    &mut prepared,
-                    Vec::new(),
-                    status,
-                    EventConsumerPullDisposition::BoundedProgress,
-                    protected_cursor_lookup.as_ref(),
-                    operation,
-                )
-                .await;
+            if progress
+                .delivery
+                .is_some_and(|prefix| Some(prefix.after()) > scan_after)
+            {
+                resume_progress = progress;
             }
             continue;
         }
@@ -2623,6 +2740,7 @@ async fn consume_dispatch(
                 status,
                 EventConsumerPullDisposition::Ready,
                 protected_cursor_lookup.as_ref(),
+                resume_progress,
                 operation,
             )
             .await;
@@ -2664,6 +2782,7 @@ async fn consume_dispatch(
                         status,
                         notification_bound_disposition(protected_delivery),
                         protected_cursor_lookup.as_ref(),
+                        resume_progress,
                         operation,
                     )
                     .await;
@@ -2686,6 +2805,7 @@ async fn consume_dispatch(
                     status,
                     EventConsumerPullDisposition::WaitTimedOut,
                     protected_cursor_lookup.as_ref(),
+                    resume_progress,
                     operation,
                 )
                 .await?;
@@ -2719,6 +2839,7 @@ async fn consume_dispatch(
                     status,
                     EventConsumerPullDisposition::WaitTimedOut,
                     protected_cursor_lookup.as_ref(),
+                    resume_progress,
                     operation,
                 )
                 .await;
@@ -2777,6 +2898,7 @@ async fn finalize_consumer_delivery(
     status: EventConsumerStatus,
     disposition: EventConsumerPullDisposition,
     protected_cursor_lookup: Option<&EventConsumerProgressCursorLookup>,
+    progress: ProtectedEventDeliveryProgressV1,
     operation: ServiceOperationV1,
 ) -> ServiceResult<ConsumerDispatchResult> {
     if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
@@ -2807,7 +2929,8 @@ async fn finalize_consumer_delivery(
                     EventConsumerProgressCursorState::new(
                         status.revision(),
                         prepared.checkpoint_after(Some(&status)),
-                    ),
+                    )
+                    .with_scan(progress),
                 )
                 .map_err(|_| PublicError::storage_unavailable())?;
             let public = EventConsumerPublicStatus::Protected(ProtectedEventConsumerStatus::new(
@@ -3106,8 +3229,14 @@ async fn hydrate_contextual_delivery(
                 ))
             })
             .collect::<ServiceResult<Vec<_>>>()?;
-        let available_reactions =
-            filter_contextual_reactions(service, context, prepared, &delivery, reactions)?;
+        let available_reactions = filter_contextual_reactions(
+            service,
+            context,
+            prepared,
+            &delivery,
+            reactions,
+            matches!(&status, EventConsumerPublicStatus::Protected(_)),
+        )?;
         items.push(ContextualWorkItem::new(
             delivery,
             context_head,
@@ -3142,6 +3271,7 @@ fn filter_contextual_reactions(
     prepared: &PreparedConsumer,
     delivery: &ConsumedEvent,
     reactions: &[riffdb_query_ir::ReactiveCommandDependencyV1],
+    protected: bool,
 ) -> ServiceResult<Vec<AvailableContextualReaction>> {
     let codec = service
         .providers
@@ -3202,7 +3332,7 @@ fn filter_contextual_reactions(
             prepared.selection.operation_name().clone(),
             prepared.parameter_hash,
             prepared.selection.consumer_name().clone(),
-            delivery.event().event_id(),
+            delivery.stored_id,
             delivery.attempt(),
             delivery.token(),
             context.principal().principal_id().clone(),
@@ -3212,6 +3342,13 @@ fn filter_contextual_reactions(
             delivery.expires_at(),
             delivery.event().root_request_id(),
         )
+        .and_then(|claims| {
+            if protected {
+                claims.with_released_event_id(delivery.event().event_id())
+            } else {
+                Ok(claims)
+            }
+        })
         .map_err(|_| {
             service.internal_failure(
                 ServiceOperationV1::ConsumeContextualSubscription,
@@ -3503,8 +3640,14 @@ pub(crate) async fn execute_contextual_reaction_operation(
     // and a reaction with no stored outcome is refused as unauthorized. A
     // reaction whose reply was lost and whose lease then expired or was
     // redelivered therefore resolves to its committed outcome.
-    let admit_new = matches!(validation, EventConsumerLeaseValidation::Live)
-        && observed_at < claims.expires_at();
+    let admit_new = matches!(
+        validation,
+        EventConsumerLeaseValidation::Live | EventConsumerLeaseValidation::ProtectedLive(_)
+    ) && observed_at < claims.expires_at();
+    let released_rank = match validation {
+        EventConsumerLeaseValidation::ProtectedLive(rank) if admit_new => Some(rank),
+        _ => None,
+    };
     if let Err(failure) = refresh_consumer_catalog(&service, &context, &mut prepared).await {
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }
@@ -3518,6 +3661,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
     let mode = crate::command_operations::CommandInvocationMode::Contextual {
         causation: crate::command_operations::TrustedCommandCausation {
             causing_event_id: claims.event_id(),
+            released_rank,
             root_request_id: claims.root_request_id(),
         },
         admit_new,
@@ -3608,6 +3752,55 @@ pub(crate) fn bind_reaction_idempotency(
     .map_err(|_| invalid_consumer_request())
 }
 
+async fn map_visible_consumer_positions(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    begun: &BegunInvocation,
+    prepared: &mut PreparedConsumer,
+    positions: Vec<EventId>,
+) -> ServiceResult<(Vec<EventId>, EventRankHiddenObservations)> {
+    let operation = begun.initial_authorization().operation();
+    let authorization = begun.reauthorize(service, context).await?;
+    let policy = resolve_authorized_event_row_policy_context(
+        &authorization,
+        prepared.pinned_bundle.bundle(),
+        &[],
+    )
+    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
+    .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+    let count = positions.len();
+    let observed_at = service
+        .providers
+        .consumer_clock
+        .as_ref()
+        .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?
+        .now()
+        .map_err(|_| PublicError::storage_unavailable())?;
+    let request = EventConsumerPortRequest::MapVisiblePositions {
+        identity: prepared.port_identity_for(context, &authorization),
+        partition_hash: prepared.partition_hash,
+        positions,
+        observed_at,
+        policy,
+    };
+    match submit_consumer_mutation(service, context, begun, prepared, request).await? {
+        EventConsumerPortResponse::MappedPositions {
+            positions,
+            hidden_observations,
+        } if positions.len() == count => {
+            let mapped = positions
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(invalid_consumer_request)?;
+            Ok((mapped, hidden_observations))
+        }
+        EventConsumerPortResponse::PositionAuthorizationChanged => {
+            Err(PublicError::authorization_denied().into())
+        }
+        _ => Err(service.internal_failure(operation, InternalDefect::ProofMismatch)),
+    }
+}
+
 async fn acknowledge(
     service: Arc<RiffDbServiceInner>,
     context: RequestContext,
@@ -3636,6 +3829,29 @@ async fn acknowledge(
             return Ok(EventConsumerMutationResult::NotFound);
         }
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+    };
+    let protected = begun
+        .initial_authorization()
+        .internal_row_policy_authority()
+        .is_some();
+    let (event_id, rank_observations) = if protected {
+        match map_visible_consumer_positions(
+            &service,
+            &context,
+            &begun,
+            &mut prepared,
+            vec![event_id],
+        )
+        .await
+        {
+            Ok((mut mapped, hidden_observations)) => (
+                mapped.pop().ok_or_else(invalid_consumer_request)?,
+                Some(hidden_observations),
+            ),
+            Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+        }
+    } else {
+        (event_id, None)
     };
     let checkpoint_after = prepared.checkpoint_after(Some(&status));
     let prefix = match read_acknowledgement_prefix(
@@ -3669,28 +3885,18 @@ async fn acknowledge(
                 .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))
         })
         .transpose()?;
-    let response = if begun
-        .initial_authorization()
-        .internal_row_policy_authority()
-        .is_some()
-    {
-        let selected_event = prefix.selected();
-        let entities = match validate_event_policy_anchors(
-            &service,
-            &context,
-            &prepared,
-            &[(
-                selected_event.event_type_id(),
-                selected_event.policy_anchor(),
-            )],
-        )
-        .await
-        {
-            Ok(entities) => entities,
-            Err(failure) => {
-                return Err(finish_failure(&service, &context, &begun, failure).await);
-            }
-        };
+    let response = if let Some(rank_observations) = rank_observations {
+        let anchored = prefix
+            .identities()
+            .map(|identity| (identity.event_type_id(), identity.policy_anchor()))
+            .collect::<Vec<_>>();
+        let entities =
+            match validate_event_policy_anchors(&service, &context, &prepared, &anchored).await {
+                Ok(entities) => entities,
+                Err(failure) => {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            };
         submit_protected_consumer_resolution(
             &service,
             &context,
@@ -3702,6 +3908,7 @@ async fn acknowledge(
             history_incarnation,
             observed_at,
             selected_prefix,
+            rank_observations,
             eligible_at,
         )
         .await
@@ -3768,18 +3975,46 @@ async fn acknowledge_batch(
         .initial_authorization()
         .internal_row_policy_authority()
         .is_some();
-    let (consumer_found, prefix_after, selected_prefix, entities) =
+    let (consumer_found, prefix_after, selected_prefix, entities, stored_leases, rank_observations) =
         match inspect_consumer(&service, &context, &begun, &mut prepared).await {
             Ok(None) => (
                 false,
                 EventConsumerCheckpoint::BeforeFirst,
                 Vec::new(),
                 Vec::new(),
+                leases.clone(),
+                None,
             ),
             Ok(Some(status)) => {
+                let (stored_leases, rank_observations) = if protected {
+                    let ids = leases.iter().map(EventLeaseEvidence::event_id).collect();
+                    match map_visible_consumer_positions(
+                        &service,
+                        &context,
+                        &begun,
+                        &mut prepared,
+                        ids,
+                    )
+                    .await
+                    {
+                        Ok((mapped, hidden_observations)) => (
+                            mapped
+                                .into_iter()
+                                .zip(&leases)
+                                .map(|(id, lease)| EventLeaseEvidence::new(id, lease.token()))
+                                .collect::<Vec<_>>(),
+                            Some(hidden_observations),
+                        ),
+                        Err(failure) => {
+                            return Err(finish_failure(&service, &context, &begun, failure).await);
+                        }
+                    }
+                } else {
+                    (leases.clone(), None)
+                };
                 let prefix_after = status.checkpoint();
                 let checkpoint = prepared.checkpoint_after(Some(&status));
-                let above = leases
+                let above = stored_leases
                     .iter()
                     .map(EventLeaseEvidence::event_id)
                     .filter(|event_id| checkpoint.is_none_or(|after| *event_id > after))
@@ -3831,7 +4066,6 @@ async fn acknowledge_batch(
                     Some(prefix) => {
                         let anchored = prefix
                             .identities()
-                            .filter(|identity| above.binary_search(&identity.event_id()).is_ok())
                             .map(|identity| (identity.event_type_id(), identity.policy_anchor()))
                             .collect::<Vec<_>>();
                         match validate_event_policy_anchors(
@@ -3848,7 +4082,14 @@ async fn acknowledge_batch(
                         }
                     }
                 };
-                (true, prefix_after, selected_prefix, entities)
+                (
+                    true,
+                    prefix_after,
+                    selected_prefix,
+                    entities,
+                    stored_leases,
+                    rank_observations,
+                )
             }
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
         };
@@ -3872,11 +4113,12 @@ async fn acknowledge_batch(
         &mut prepared,
         consumer_found,
         protected.then_some(entities.as_slice()),
-        leases.clone(),
+        stored_leases,
         history_incarnation,
         observed_at,
         prefix_after,
         selected_prefix,
+        rank_observations,
     )
     .await;
     match response {
@@ -3910,6 +4152,7 @@ async fn submit_consumer_acknowledgement_batch(
     observed_at: Timestamp,
     prefix_after: EventConsumerCheckpoint,
     selected_prefix: Vec<EventId>,
+    rank_observations: Option<EventRankHiddenObservations>,
 ) -> ServiceResult<EventConsumerPortResponse> {
     let operation = begun.initial_authorization().operation();
     let port = service
@@ -3979,6 +4222,7 @@ async fn submit_consumer_acknowledgement_batch(
             observed_at,
             prefix_after,
             selected_prefix,
+            rank_observations,
             policy,
             started_audit,
             succeeded_audit,
@@ -3989,6 +4233,13 @@ async fn submit_consumer_acknowledgement_batch(
         Ok(Err(EventConsumerPortError::RequestConflict)) => {
             begun.settle_pre_admission_rejection();
             Err(crate::orchestration::reused_request_id_refusal().into())
+        }
+        Ok(Err(EventConsumerPortError::HiddenWorkCeiling)) => {
+            begun.settle_pre_admission_rejection();
+            Err(
+                PublicError::execution_resource_limit(ExecutionLimitResource::HiddenWorkCeiling)
+                    .into(),
+            )
         }
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) | Err(PortDriverStopped) => {
             begun.settle_pre_admission_rejection();
@@ -4028,7 +4279,30 @@ async fn seek(
         .internal_row_policy_authority()
         .is_some();
     let checkpoint = match (protected, target) {
-        (false, EventConsumerSeekTarget::Exact(checkpoint)) => checkpoint,
+        (true, EventConsumerSeekTarget::Exact(EventConsumerCheckpoint::After(position))) => {
+            match map_visible_consumer_positions(
+                &service,
+                &context,
+                &begun,
+                &mut prepared,
+                vec![position],
+            )
+            .await
+            {
+                Ok((mapped, _)) => match mapped.as_slice() {
+                    [event_id] => EventConsumerCheckpoint::After(*event_id),
+                    _ => {
+                        let failure =
+                            service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
+                        return Err(finish_failure(&service, &context, &begun, failure).await);
+                    }
+                },
+                Err(failure) => {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            }
+        }
+        (_, EventConsumerSeekTarget::Exact(checkpoint)) => checkpoint,
         (true, EventConsumerSeekTarget::Protected(cursor)) => {
             let lookup = prepared
                 .progress_cursor_lookup(&service, &context, begun.initial_authorization())
@@ -4462,7 +4736,7 @@ impl AuthoritativeReactiveEventWindowRequest {
         limit: u16,
         history_incarnation: u64,
     ) -> Option<Self> {
-        (limit > 0 && limit <= MAX_CONSUMER_EVENT_WINDOW_ITEMS && history_incarnation > 0)
+        (limit > 0 && limit <= MAX_PROTECTED_CONSUMER_WINDOW_ITEMS && history_incarnation > 0)
             .then_some(Self {
                 stream,
                 after,
@@ -4497,6 +4771,7 @@ pub struct AuthoritativeReactiveAcknowledgementPrefixRequest {
     after: Option<EventId>,
     event_id: EventId,
     history_incarnation: u64,
+    protected: bool,
 }
 
 impl AuthoritativeReactiveAcknowledgementPrefixRequest {
@@ -4512,19 +4787,36 @@ impl AuthoritativeReactiveAcknowledgementPrefixRequest {
             after,
             event_id,
             history_incarnation,
+            protected: false,
         })
+    }
+
+    /// Records that the service will apply separate visible and hidden work limits.
+    #[must_use]
+    pub const fn with_protection(mut self, protected: bool) -> Self {
+        self.protected = protected;
+        self
     }
 
     /// Decomposes this move-only request for a blocking authoritative
     /// adapter: the stream, the checkpoint, the acknowledged event, and the
     /// history incarnation.
     #[must_use]
-    pub fn into_parts(self) -> (ResolvedReactiveEventStream, Option<EventId>, EventId, u64) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        ResolvedReactiveEventStream,
+        Option<EventId>,
+        EventId,
+        u64,
+        bool,
+    ) {
         (
             self.stream,
             self.after,
             self.event_id,
             self.history_incarnation,
+            self.protected,
         )
     }
 }
@@ -4547,7 +4839,7 @@ impl AuthoritativeReactiveEventWindow {
         events: Vec<SymbolicEventEnvelope>,
         observed_upper: Option<EventId>,
     ) -> Option<Self> {
-        (events.len() <= usize::from(MAX_CONSUMER_EVENT_WINDOW_ITEMS)
+        (events.len() <= usize::from(MAX_PROTECTED_CONSUMER_WINDOW_ITEMS)
             && events
                 .windows(2)
                 .all(|pair| pair[0].event_id() < pair[1].event_id()))

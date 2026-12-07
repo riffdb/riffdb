@@ -40,6 +40,10 @@ itself to receive its own token. Revoking the pulling capability makes every
 token it holds unusable; the item is redelivered when its lease expires.
 Tokens issued before this binding are refused: pull the item again.
 
+A protected subscription's token carries the trigger's caller-visible rank.
+The server authenticates the durable event identity for lease validation and
+uses that identity for reaction retries.
+
 For a protected role, lease truth alone is insufficient. Immediately before a
 reaction command begins, the storage safe point also reloads the exact current
 capability revision, the trigger event's compiler-owned policy anchor, its
@@ -93,8 +97,9 @@ lease evidence and the durable consumer resumes from its restored checkpoint.
 ## Public surfaces
 
 The five API-neutral operations are consume, acknowledge, negative
-acknowledge, status, and execute reaction. gRPC exposes them as bounded unary
-methods. Generated Rust, Go, TypeScript, Python, and MCP artifacts bind the exact
+acknowledge, status, and execute reaction. A consume call leases at most one
+work item, even when the subscription declares a larger batch bound. gRPC
+exposes these operations as bounded unary methods. Generated Rust, Go, TypeScript, Python, and MCP artifacts bind the exact
 reactive identity. MCP fixed tools use underscore-only names:
 
 - `riffdb_contextual_next`

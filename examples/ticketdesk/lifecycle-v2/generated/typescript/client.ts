@@ -61,6 +61,7 @@ export type ApplicationRecoveryAction = typeof APPLICATION_ERROR_REGISTRY[Applic
 export type ApplicationFixCode = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][3][number];
 export type AuthorizationDiagnosticCode = "missing_permission" | "scan_budget_exceeded" | "tenant_scope_mismatch" | "partition_scope_mismatch" | "field_visibility_denied" | "row_policy_denied" | "approval_required" | "delegation_exceeds_authority" | "inactive_or_stale_capability";
 export type IdempotencyDiagnosticCode = "key_held_by_another_capability";
+export type ExecutionLimitResource = "hidden work ceiling";
 
 export interface ApplicationErrorDetails {
   readonly type: "application";
@@ -75,6 +76,7 @@ export interface ApplicationErrorDetails {
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: AuthorizationDiagnosticCode;
   readonly idempotencyDiagnostic?: IdempotencyDiagnosticCode;
+  readonly resource?: ExecutionLimitResource;
   readonly sourceSpan?: { readonly start: number; readonly end: number };
   readonly fixes: ReadonlyArray<ApplicationFixCode>;
   readonly traceId?: string;
@@ -111,7 +113,10 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
   const code = input.code;
   if (typeof code !== "string" || !(code in APPLICATION_ERROR_REGISTRY)) throw new Error("invalid RiffDB application error");
   const rule = APPLICATION_ERROR_REGISTRY[code as ApplicationErrorCode];
-  if (input.type !== "application" || input.message !== rule[0] || input.category !== rule[1]
+  const resource = input.resource;
+  if (resource !== undefined && (code !== "RDB-COMMAND-0102" || resource !== "hidden work ceiling")) throw new Error("invalid RiffDB application error");
+  const message = resource === undefined ? rule[0] : "hidden work ceiling reached";
+  if (input.type !== "application" || input.message !== message || input.category !== rule[1]
       || input.recoveryAction !== rule[2] || typeof input.operation !== "string"
       || !APPLICATION_OPERATIONS.has(input.operation)) throw new Error("invalid RiffDB application error");
   if (!Array.isArray(input.fixes) || input.fixes.length !== rule[3].length
@@ -140,10 +145,11 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
     if (input[key] !== undefined && (typeof input[key] !== "string" || !UUID_V7.test(input[key]))) throw new Error("invalid RiffDB application error");
   }
   return new RiffDbApplicationError({
-    type: "application", code: code as ApplicationErrorCode, message: rule[0],
+    type: "application", code: code as ApplicationErrorCode, message,
     category: rule[1], recoveryAction: rule[2], operation: input.operation as ApplicationOperation,
     symbolPath: symbolPath as ReadonlyArray<string>,
     fixes: rule[3],
+    ...(resource === undefined ? {} : { resource }),
     ...(input.authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic: input.authorizationDiagnostic as AuthorizationDiagnosticCode }),
     ...(input.idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic: input.idempotencyDiagnostic as IdempotencyDiagnosticCode }),
     ...(input.contractLineage === undefined ? {} : { contractLineage: input.contractLineage as string }),

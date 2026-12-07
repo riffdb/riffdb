@@ -113,4 +113,10 @@ message ContractMismatchDetails {
 
 message CommandExecutionFailureDetails {
   ExecutionFailureCode code = 1;
+  ExecutionLimitResource resource = 2;
+}
+
+enum ExecutionLimitResource {
+  EXECUTION_LIMIT_RESOURCE_UNSPECIFIED = 0;
+  EXECUTION_LIMIT_RESOURCE_HIDDEN_WORK_CEILING = 1;
 }

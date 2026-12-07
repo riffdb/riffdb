@@ -239,6 +239,12 @@ pub trait OwnedSnapshotReader {
 
     /// Pins one view for one complete executor page or bounded group.
     fn open_owned_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError>;
+
+    /// Pins an ordinary read view for an ordered batch of event observations.
+    /// The backend may reuse decoded command data inside that captured view.
+    fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        self.open_owned_snapshot()
+    }
 }
 
 impl<T> OwnedSnapshotReader for &T
@@ -252,6 +258,10 @@ where
 
     fn open_owned_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
         T::open_owned_snapshot(*self)
+    }
+
+    fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        T::open_event_admission_snapshot(*self)
     }
 }
 

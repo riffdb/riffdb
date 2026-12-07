@@ -23,9 +23,9 @@ use riffdb_storage_api::{
     DeferredCommandEpoch, DeferredCommandEpochPort, DeferredNonEmptyCommandBatch,
     DetachedCommandGroupBatch, DurabilityMode, EmptyCommandBatch, EntityTarget,
     ExecutionFailureTransitionPort, NonEmptyCommandBatch, ReadSnapshot, SnapshotReader,
-    StorageError, StorageErrorKind, TransactionLocalCommandBatch,
+    StorageError, StorageErrorKind, StoredExecutionFailedV1, TransactionLocalCommandBatch,
 };
-use riffdb_types::{ContractVersion, ExecutionFailureCode};
+use riffdb_types::{ContractVersion, ExecutionFailureCode, ExecutionLimitResource};
 
 use crate::{
     AdmissionClock, AdmissionClockError, CommandExecutionPreparation, CommandPipelineStage,
@@ -943,20 +943,23 @@ pub enum CommandExecutionResult {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ExecutionFailedOutcome {
     code: ExecutionFailureCode,
+    resource: Option<ExecutionLimitResource>,
     disposition: CommittedOutcomeDisposition,
 }
 
 impl ExecutionFailedOutcome {
-    const fn first_terminal(code: ExecutionFailureCode) -> Self {
+    const fn first_terminal(failure: &StoredExecutionFailedV1) -> Self {
         Self {
-            code,
+            code: failure.code(),
+            resource: failure.execution_resource(),
             disposition: CommittedOutcomeDisposition::FirstCommit,
         }
     }
 
-    const fn replay(code: ExecutionFailureCode) -> Self {
+    const fn replay(failure: &StoredExecutionFailedV1) -> Self {
         Self {
-            code,
+            code: failure.code(),
+            resource: failure.execution_resource(),
             disposition: CommittedOutcomeDisposition::Replay,
         }
     }
@@ -965,6 +968,12 @@ impl ExecutionFailedOutcome {
     #[must_use]
     pub const fn code(self) -> ExecutionFailureCode {
         self.code
+    }
+
+    /// Named execution resource originally refused by this outcome.
+    #[must_use]
+    pub const fn execution_resource(self) -> Option<ExecutionLimitResource> {
+        self.resource
     }
 
     /// Returns whether this invocation persisted or replayed the failure.
@@ -1361,7 +1370,7 @@ where
             telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
                 observation: CommitIdempotencyObservation::Hit,
             });
-            return terminal_continuation(execution_failure_replay(failure.code()), lifecycle);
+            return terminal_continuation(execution_failure_replay(&failure), lifecycle);
         }
         Ok(CommandAdmissionResult::PreparationChanged) => {
             telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
@@ -1411,7 +1420,7 @@ where
                     terminal_continuation(committed_replay(outcome), lifecycle)
                 }
                 UncertainCommandAdmissionResolution::ExecutionFailed(failure) => {
-                    terminal_continuation(execution_failure_replay(failure.code()), lifecycle)
+                    terminal_continuation(execution_failure_replay(&failure), lifecycle)
                 }
                 UncertainCommandAdmissionResolution::OutcomeUnknown(failure) => {
                     Err(CommandExecutionError::uncertain(
@@ -1776,7 +1785,7 @@ where
                 observation: CommitIdempotencyObservation::Hit,
             });
             return Err(terminal_continuation(
-                execution_failure_replay(failure.code()),
+                execution_failure_replay(&failure),
                 lifecycle,
             ));
         }
@@ -1828,7 +1837,7 @@ where
                     terminal_continuation(committed_replay(outcome), lifecycle)
                 }
                 UncertainCommandAdmissionResolution::ExecutionFailed(failure) => {
-                    terminal_continuation(execution_failure_replay(failure.code()), lifecycle)
+                    terminal_continuation(execution_failure_replay(&failure), lifecycle)
                 }
                 UncertainCommandAdmissionResolution::OutcomeUnknown(failure) => {
                     Err(CommandExecutionError::uncertain(
@@ -5661,7 +5670,7 @@ where
             telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
                 observation: CommitIdempotencyObservation::Hit,
             });
-            execution_failure_replay(failure.code())
+            execution_failure_replay(&failure)
         }
         CommandAttemptResolution::InputMismatch => {
             telemetry.record(CommitTelemetryEvent::IdempotencyObserved {
@@ -5891,7 +5900,7 @@ where
             return committed_replay(outcome);
         }
         CommandCandidateChainStart::ExecutionFailureReplay(failure) => {
-            return execution_failure_replay(failure.code());
+            return execution_failure_replay(&failure);
         }
         CommandCandidateChainStart::InputMismatch => {
             return CommandDriverContinuation::Complete(CommandExecutionResult::InputMismatch);
@@ -6041,7 +6050,7 @@ where
                     CommandDriverContinuation::Complete(CommandExecutionResult::Committed(outcome))
                 }
                 UncertainCommandCommitResolution::ExecutionFailureReplay(failure) => {
-                    execution_failure_replay(failure.code())
+                    execution_failure_replay(&failure)
                 }
                 UncertainCommandCommitResolution::ProvenNotCommitted(proven) => {
                     let retry = proven.into_retry_state();
@@ -6222,7 +6231,7 @@ where
             return Err(committed_replay(outcome));
         }
         CommandCandidateChainStart::ExecutionFailureReplay(failure) => {
-            return Err(execution_failure_replay(failure.code()));
+            return Err(execution_failure_replay(&failure));
         }
         CommandCandidateChainStart::InputMismatch => {
             return Err(CommandDriverContinuation::Complete(
@@ -6378,7 +6387,7 @@ where
             return Err(committed_replay(outcome));
         }
         CommandCandidateChainStart::ExecutionFailureReplay(failure) => {
-            return Err(execution_failure_replay(failure.code()));
+            return Err(execution_failure_replay(&failure));
         }
         CommandCandidateChainStart::InputMismatch => {
             return Err(CommandDriverContinuation::Complete(
@@ -6545,7 +6554,7 @@ where
             return Err(committed_replay(outcome));
         }
         CommandCandidateChainStart::ExecutionFailureReplay(failure) => {
-            return Err(execution_failure_replay(failure.code()));
+            return Err(execution_failure_replay(&failure));
         }
         CommandCandidateChainStart::InputMismatch => {
             return Err(CommandDriverContinuation::Complete(
@@ -6732,7 +6741,7 @@ where
             return committed_replay(outcome);
         }
         ExecutionFailureTransitionStart::ExecutionFailureReplay(failure) => {
-            return execution_failure_replay(failure.code());
+            return execution_failure_replay(&failure);
         }
         ExecutionFailureTransitionStart::KeyHeldByAnotherCapability => {
             return CommandDriverContinuation::Complete(
@@ -6763,7 +6772,7 @@ where
     };
     match terminal.terminalize_with_audit(audit) {
         ExecutionFailureTerminalizeResult::Terminalized(failure) => {
-            execution_failure_first(failure.code())
+            execution_failure_first(&failure)
         }
         ExecutionFailureTerminalizeResult::ProvenAbort(error) => {
             proven_storage_failure(error, lifecycle)
@@ -6778,7 +6787,7 @@ where
             });
             match resolution {
                 UncertainExecutionFailureResolution::ExecutionFailureReplay(failure) => {
-                    execution_failure_first(failure.code())
+                    execution_failure_first(&failure)
                 }
                 UncertainExecutionFailureResolution::OutcomeReplay(outcome) => {
                     committed_replay(outcome)
@@ -6838,15 +6847,15 @@ fn committed_replay(outcome: riffdb_storage_api::StoredOutcomeV1) -> CommandDriv
     ))
 }
 
-fn execution_failure_first(code: ExecutionFailureCode) -> CommandDriverContinuation {
+fn execution_failure_first(failure: &StoredExecutionFailedV1) -> CommandDriverContinuation {
     CommandDriverContinuation::Complete(CommandExecutionResult::ExecutionFailed(
-        ExecutionFailedOutcome::first_terminal(code),
+        ExecutionFailedOutcome::first_terminal(failure),
     ))
 }
 
-fn execution_failure_replay(code: ExecutionFailureCode) -> CommandDriverContinuation {
+fn execution_failure_replay(failure: &StoredExecutionFailedV1) -> CommandDriverContinuation {
     CommandDriverContinuation::Complete(CommandExecutionResult::ExecutionFailed(
-        ExecutionFailedOutcome::replay(code),
+        ExecutionFailedOutcome::replay(failure),
     ))
 }
 

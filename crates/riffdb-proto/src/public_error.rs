@@ -5,7 +5,7 @@ use std::fmt;
 
 use prost::Message;
 use riffdb_errors::{
-    PublicError as DomainPublicError, PublicErrorDetails as DomainDetails,
+    ExecutionLimitResource, PublicError as DomainPublicError, PublicErrorDetails as DomainDetails,
     PublicErrorKind as DomainKind, RecoveryAction as DomainRecoveryAction,
     ValidationCode as DomainValidationCode, ValidationIssue as DomainValidationIssue,
     ValidationIssues as DomainValidationIssues, ValidationPath as DomainValidationPath,
@@ -60,6 +60,13 @@ pub fn public_error_to_proto(error: &DomainPublicError) -> v1::PublicError {
         DomainDetails::CommandExecutionFailed { code } => Some(
             v1::public_error::Details::ExecutionFailure(v1::CommandExecutionFailureDetails {
                 code: proto_execution_failure_code(*code) as i32,
+                resource: 0,
+            }),
+        ),
+        DomainDetails::ResourceLimit(ExecutionLimitResource::HiddenWorkCeiling) => Some(
+            v1::public_error::Details::ExecutionFailure(v1::CommandExecutionFailureDetails {
+                code: v1::ExecutionFailureCode::ResourceLimit as i32,
+                resource: v1::ExecutionLimitResource::HiddenWorkCeiling as i32,
             }),
         ),
     };
@@ -135,9 +142,21 @@ pub fn public_error_from_proto(
         (
             DomainKind::CommandExecutionFailed,
             Some(v1::public_error::Details::ExecutionFailure(details)),
-        ) => DomainPublicError::command_execution_failed(domain_execution_failure_code(
-            details.code,
-        )?),
+        ) => {
+            let code = domain_execution_failure_code(details.code)?;
+            match (code, v1::ExecutionLimitResource::try_from(details.resource)) {
+                (_, Ok(v1::ExecutionLimitResource::Unspecified)) => {
+                    DomainPublicError::command_execution_failed(code)
+                }
+                (
+                    DomainExecutionFailureCode::ResourceLimit,
+                    Ok(v1::ExecutionLimitResource::HiddenWorkCeiling),
+                ) => DomainPublicError::execution_resource_limit(
+                    ExecutionLimitResource::HiddenWorkCeiling,
+                ),
+                _ => return Err(PublicErrorWireError::InvalidExecutionFailureDetails),
+            }
+        }
         (DomainKind::IdempotencyKeyReuse, None) => DomainPublicError::idempotency_key_reuse(),
         (
             DomainKind::IdempotencyKeyReuse,
@@ -573,7 +592,10 @@ mod tests {
 
         let mut zero = wire.clone();
         zero.details = Some(v1::public_error::Details::ExecutionFailure(
-            v1::CommandExecutionFailureDetails { code: 0 },
+            v1::CommandExecutionFailureDetails {
+                code: 0,
+                resource: 0,
+            },
         ));
         assert_eq!(
             public_error_from_proto(&zero),
@@ -586,7 +608,10 @@ mod tests {
 
         let mut unknown = wire.clone();
         unknown.details = Some(v1::public_error::Details::ExecutionFailure(
-            v1::CommandExecutionFailureDetails { code: 4 },
+            v1::CommandExecutionFailureDetails {
+                code: 4,
+                resource: 0,
+            },
         ));
         assert_eq!(
             public_error_from_proto(&unknown),

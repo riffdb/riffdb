@@ -521,7 +521,8 @@ fn prepare_command_admission_with_hash(
         if partition != parts.input_facts.partition_key() {
             return Err(CommandAdmissionError::Integrity);
         }
-        if causation != parts.causation {
+        let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
+        if causation.map(durable_identity) != parts.causation.map(durable_identity) {
             return Ok(PreparedCommandAdmission::Complete(Box::new(
                 PreparedCompleteAdmission {
                     result: CommandAdmissionResult::InputMismatch,

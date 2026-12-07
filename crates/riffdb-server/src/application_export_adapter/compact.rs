@@ -51,6 +51,7 @@ fn immutable_binding(state: &ExportState) -> Result<Vec<u8>, ApplicationExportMu
     wire.failure = None;
     wire.current_class = first_selected_class(&state.selection).map(ApplicationExportClassV1::tag);
     wire.continuation = None;
+    wire.event_rank = None;
     wire.pages_released = 0;
     wire.rows_released = 0;
     wire.bytes_released = 0;

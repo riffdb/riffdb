@@ -1219,7 +1219,8 @@ impl RiffDbServiceInner {
                 .into(),
             Error::StaleOrInconsistentAuthority
             | Error::InvalidRelationshipPlan
-            | Error::InvalidProjectedCandidateSet => {
+            | Error::InvalidProjectedCandidateSet
+            | Error::ProjectedAdmissionLimit => {
                 self.internal_failure(operation, crate::InternalDefect::ProofMismatch)
             }
         }

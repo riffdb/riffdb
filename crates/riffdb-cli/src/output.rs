@@ -2426,6 +2426,15 @@ impl Serialize for PublicErrorDto<'_> {
                 };
                 map.serialize_entry("details", &ExecutionFailureDetails(code))?;
             }
+            PublicErrorDetails::ResourceLimit(resource) => {
+                map.serialize_entry(
+                    "details",
+                    &std::collections::BTreeMap::from([
+                        ("code", "resource_limit"),
+                        ("resource", resource.as_str()),
+                    ]),
+                )?;
+            }
         }
         if let Some(diagnostic) = error.authorization_diagnostic() {
             map.serialize_entry("authorization_diagnostic", diagnostic.as_str())?;
@@ -2454,6 +2463,9 @@ impl Serialize for ApplicationErrorDto<'_> {
         map.serialize_entry("type", "application")?;
         map.serialize_entry("code", error.code().as_str())?;
         map.serialize_entry("message", error.safe_message())?;
+        if let Some(resource) = error.execution_resource() {
+            map.serialize_entry("resource", resource.as_str())?;
+        }
         map.serialize_entry("category", error.category().as_str())?;
         map.serialize_entry("recovery_action", error.recovery_action().as_str())?;
         map.serialize_entry("operation", error.operation().as_str())?;

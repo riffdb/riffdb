@@ -4772,7 +4772,10 @@ fn render_dynamic_named_query(
         });
         serde_json::json!({
             "result": business,
-            "page": {"next_cursor": next_cursor},
+            "page": {
+                "next_cursor": next_cursor,
+                "disposition": if result.is_bounded_progress() {"bounded_progress"} else {"page"},
+            },
         })
     } else {
         business

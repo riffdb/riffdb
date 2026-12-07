@@ -25,7 +25,7 @@ pub const MAX_INDEX_DELTAS: usize = riffdb_types::MAX_COMMAND_INDEX_DELTAS_V1;
 pub const MAX_AFFECTED_INDEX_EPOCH_TARGETS: usize =
     riffdb_types::MAX_COMMAND_AFFECTED_INDEX_PREFIXES_V1;
 /// Maximum event or outbox intents in one command.
-pub const MAX_EVENT_INTENTS: usize = 4_096;
+pub const MAX_EVENT_INTENTS: usize = riffdb_types::MAX_COMMAND_EVENT_INTENTS_V1;
 /// Maximum bytes in one owned command snapshot.
 pub const MAX_READ_SNAPSHOT_BYTES: usize = riffdb_types::MAX_COMMAND_READ_STATE_SEMANTIC_BYTES_V1;
 /// Maximum bytes in one scan page.

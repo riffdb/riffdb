@@ -4016,6 +4016,7 @@ const fn make_wire_cache_carrier(wire_cache_id: u64) -> app_v1::ExecuteQueryResp
         selected_result_encoding: i32::MIN,
         compact_result: None,
         packed_result: None,
+        disposition: 0,
     }
 }
 

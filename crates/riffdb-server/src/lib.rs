@@ -25,6 +25,8 @@ mod auth_adapters;
 mod clocks;
 mod cluster_administration;
 mod columnar_adapter;
+#[cfg(feature = "test-fixtures")]
+mod columnar_lifecycle_probe;
 mod columnar_worker;
 mod config;
 mod connection_auth;
@@ -129,6 +131,9 @@ pub mod test_fixtures {
     }
 
     pub use crate::archive_worker::install_archive_progress_probe;
+    pub use crate::columnar_lifecycle_probe::{
+        install_columnar_lifecycle_probe, install_projection_status_probe,
+    };
     pub use crate::exact_text_probe::{ExactProviderTestPoint, install_exact_provider_probe};
     pub use crate::follower_online_migration::{
         FollowerBackfillTestPoint, install_follower_backfill_probe,

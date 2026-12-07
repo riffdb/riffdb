@@ -98,7 +98,7 @@ pub(super) fn columnar_projection_page(
     let admission = match row_policy {
         Some(policy) => {
             let merged_keys = snapshot_arc
-                .merged_org_keys_bounded(&org, riffdb_policy::MAX_PROJECTED_POLICY_CANDIDATES_V1)
+                .merged_org_keys_bounded(&org, riffdb_policy::MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
                 .ok_or_else(|| {
                     application_validation_failure(
                         ValidationCode::InvalidValue,
@@ -118,7 +118,9 @@ pub(super) fn columnar_projection_page(
             })?;
             let admission = executor
                 .authorize_projected_candidates(definition.entity_type_id(), &candidates, policy)
-                .map_err(|error| execution_failure(service, OPERATION, error))?;
+                .map_err(|error| {
+                    crate::projected_query::projected_admission_failure(service, OPERATION, error)
+                })?;
             let bitmap = crate::cursor::ProjectedAdmissionBitmapV1::new(
                 definition.entity_type_id(),
                 candidates.iter().map(|key| admission.admits(key)),

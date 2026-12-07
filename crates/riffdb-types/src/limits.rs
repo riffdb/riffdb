@@ -58,6 +58,9 @@ pub const MAX_COMMAND_AFFECTED_INDEX_PREFIXES_V1: usize = 65_535;
 /// Maximum binding/root validation positions represented by one v1 plan mask.
 pub const MAX_COMMAND_VALIDATION_TARGETS_V1: usize = 4_096;
 
+/// Maximum durable event or outbox intents in one command.
+pub const MAX_COMMAND_EVENT_INTENTS_V1: usize = 4_096;
+
 /// Maximum complete transaction-current validation positions for one command.
 pub const MAX_COMMAND_INDEX_VALIDATION_POSITIONS_V1: usize = 65_535;
 

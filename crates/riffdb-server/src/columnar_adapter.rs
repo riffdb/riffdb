@@ -2063,28 +2063,33 @@ impl ColumnarProjectionPort for ServerColumnarProjectionPort {
             .map_err(|_| ColumnarPortError::Unavailable)?
             .ok_or(ColumnarPortError::Integrity)?;
         let must_return_building = self.runtime.request_activation(&slot)?;
-        if must_return_building {
+        let result = if must_return_building {
             let head_position = self.runtime.read_application_head()?;
             let head = ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
-            return self.runtime.cold_observation(projection_name, &slot, head);
-        }
-        let observation = slot.capture_active_with_post_head(|| {
-            let head_position = self.runtime.read_application_head()?;
-            Ok(ProjectionFrontier::new(
-                self.runtime.history_incarnation(),
-                head_position,
-            ))
-        })?;
-        // Engine lock dropped before return; callers query the Arc snapshot freely.
-        match observation {
-            Some(captured) => Ok(captured.observation),
-            None => {
+            self.runtime.cold_observation(projection_name, &slot, head)
+        } else {
+            let observation = slot.capture_active_with_post_head(|| {
                 let head_position = self.runtime.read_application_head()?;
-                let head =
-                    ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
-                self.runtime.cold_observation(projection_name, &slot, head)
+                Ok(ProjectionFrontier::new(
+                    self.runtime.history_incarnation(),
+                    head_position,
+                ))
+            })?;
+            // Engine lock dropped before return; callers query the Arc snapshot freely.
+            match observation {
+                Some(captured) => Ok(captured.observation),
+                None => {
+                    let head_position = self.runtime.read_application_head()?;
+                    let head =
+                        ProjectionFrontier::new(self.runtime.history_incarnation(), head_position);
+                    self.runtime.cold_observation(projection_name, &slot, head)
+                }
             }
-        }
+        };
+        #[cfg(feature = "test-fixtures")]
+        let result =
+            result.map(|obs| crate::columnar_lifecycle_probe::apply_columnar(projection_name, obs));
+        result
     }
 
     fn definition(&self, projection_name: &str) -> Option<RegisteredDefinition> {

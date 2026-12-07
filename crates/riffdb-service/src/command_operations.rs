@@ -420,6 +420,7 @@ impl CheckedOutcomeCatalog {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TrustedCommandCausation {
     pub(crate) causing_event_id: riffdb_types::EventId,
+    pub(crate) released_rank: Option<u32>,
     pub(crate) root_request_id: riffdb_types::RequestId,
 }
 
@@ -1141,7 +1142,11 @@ async fn execute_mutation(
                 causation,
                 admit_new,
             } => preparation
-                .with_causation(causation.causing_event_id, causation.root_request_id)
+                .with_causation_rank(
+                    causation.causing_event_id,
+                    causation.root_request_id,
+                    causation.released_rank,
+                )
                 .map(|preparation| {
                     // A reaction without a live lease replays only: the
                     // coordinator never resumes or starts its command.
@@ -1287,7 +1292,8 @@ async fn execute_mutation(
                 return response;
             }
             Ok(CoordinatorCommandResult::ExecutionFailed(outcome)) => {
-                let failure = PublicError::command_execution_failed(outcome.code()).into();
+                let failure =
+                    journaled_execution_failure(outcome.code(), outcome.execution_resource());
                 if outcome.disposition() == CommittedOutcomeDisposition::FirstCommit {
                     invocation.confirm_compound_failure().map_err(|_| {
                         service.internal_failure(
@@ -1907,8 +1913,12 @@ async fn resolve_command_outcome(
             finish_success(service, &context, &begun, pending.terminal(), true).await?;
             pending.into_response()
         }
-        AuthoritativeOutcomeSnapshot::ExecutionFailed { code, .. } => {
-            let failure = PublicError::command_execution_failed(code).into();
+        AuthoritativeOutcomeSnapshot::ExecutionFailed {
+            code,
+            execution_resource,
+            ..
+        } => {
+            let failure = journaled_execution_failure(code, execution_resource);
             Err(finish_failure(
                 service,
                 &context,
@@ -1919,6 +1929,18 @@ async fn resolve_command_outcome(
             .await)
         }
     }
+}
+
+fn journaled_execution_failure(
+    code: riffdb_types::ExecutionFailureCode,
+    resource: Option<riffdb_types::ExecutionLimitResource>,
+) -> ServiceFailure {
+    resource
+        .map_or_else(
+            || PublicError::command_execution_failed(code),
+            PublicError::execution_resource_limit,
+        )
+        .into()
 }
 
 async fn finish_outcome_not_found(

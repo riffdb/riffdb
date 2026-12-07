@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use riffdb_policy::{
     AuthorizedIndexedRelationshipLookupV1, AuthorizedProjectedRowAdmissionV1,
-    AuthorizedQueryRowPolicyContextV1, EventPolicyCandidateV1, MAX_PROJECTED_POLICY_CANDIDATES_V1,
-    ProjectedPolicyCandidateObservationV1, RowPolicyVerdictV1,
+    AuthorizedQueryRowPolicyContextV1, EventPolicyCandidateV1,
+    MAX_PROJECTED_POLICY_OBSERVATIONS_V1, ProjectedPolicyCandidateObservationV1,
+    RowPolicyVerdictV1,
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, OperationalAggregateV1, QueryAccessKind,
@@ -15,15 +16,17 @@ use riffdb_query_ir::{
 };
 use riffdb_storage_api::{
     AuthoritativePointReader, CapabilityLifecycleV1, CapabilityReader, DurableIndexSchemaBindingV1,
-    EntityTarget, EventPolicyAdmissionFenceV1, EventPolicyAdmissionObservationV1,
-    EventPolicyRelationshipObservationV1, IndexLayoutEpoch, OwnedSnapshotHandle,
-    OwnedSnapshotReader, PartitionIndexTarget, SnapshotIndexDirectionV1,
-    SnapshotIndexRangeRequestV1, StorageError, StorageErrorKind, StorageScanLimit,
-    VectorEvidenceIndexScanRequestV1, VectorObservationTargetV1,
+    EntityTarget, EventConsumerSnapshotV1, EventPolicyAdmissionFenceV1,
+    EventPolicyAdmissionObservationV1, EventPolicyRelationshipObservationV1, IndexLayoutEpoch,
+    OwnedSnapshotHandle, OwnedSnapshotReader, PartitionIndexTarget, ProtectedEventReplayCutoffV1,
+    ProtectedEventReplayWork, SnapshotIndexDirectionV1, SnapshotIndexRangeRequestV1, StorageError,
+    StorageErrorKind, StorageScanLimit, StoredCapabilityRecordV1, StoredDurableEventV1,
+    VectorEvidenceIndexEntryV1, VectorEvidenceIndexScanRequestV1, VectorObservationTargetV1,
 };
 use riffdb_types::{
     ApplicationRoleHash, CanonicalRecord, CanonicalValue, ContractBundleHash, ContractLineage,
-    EntityKey, EntityTypeId, EventId, FieldId, Timestamp,
+    EVENT_HIDDEN_WORK_CEILING, EntityKey, EntityTypeId, EventId, EventRankPrefixV1, FieldId,
+    PartitionKeyHash, ProtectedEventDeliveryProgressV1, Timestamp,
 };
 
 use crate::{
@@ -46,11 +49,65 @@ pub struct StorageQueryExecutor<S> {
 
 /// Closed result of current capability validation before event-row admission.
 pub enum EventCandidateAuthorizationV1 {
-    /// Current capability matched and every event observation was evaluated.
+    /// The checked observations for the candidate window.
     Authorized(Box<EventPolicyAdmissionFenceV1>),
     /// Capability identity, revision, lifecycle, grant, or validity changed.
     AuthorizationChanged,
+    /// The shared rank and selected-prefix budget was consumed.
+    HiddenWorkCeiling,
 }
+
+/// Checked prefix for a durable consumer's selection and public ranks.
+pub struct RankedEventConsumerAdmissionV1 {
+    /// Complete policy observations, including the ordinal prefixes used for ranks.
+    pub fence: EventPolicyAdmissionFenceV1,
+    /// Length of the selected stream prefix that was actually inspected.
+    pub selected: usize,
+    /// Hidden candidates charged by this pass.
+    pub hidden_work: u16,
+    /// Exact protected continuation for delivery and causal rank mapping.
+    pub progress: ProtectedEventDeliveryProgressV1,
+    /// Caller-visible cause for each new lease, keyed by stored delivery identity.
+    pub released_causes: BTreeMap<EventId, Option<EventId>>,
+}
+
+/// Protected replay release evidence and per-request rank projection.
+pub struct RankedEventReplayAdmissionV1 {
+    /// Complete neutral observations, including causal rank evidence.
+    pub fence: Box<EventPolicyAdmissionFenceV1>,
+    /// Last raw route and any causal progress retained for the next page.
+    pub cutoff: ProtectedEventReplayCutoffV1,
+    /// Caller-visible causes keyed by the raw event selected for release.
+    pub released_causes: BTreeMap<EventId, Option<EventId>>,
+}
+
+/// Selects the input coordinate used for one protected event rank mapping.
+#[derive(Clone, Copy)]
+pub enum EventPositionInputV1 {
+    /// A durable event ordinal to be released as a caller-visible rank.
+    StoredOrdinal,
+    /// An application-supplied visible rank to be mapped to its durable ordinal.
+    VisibleRank,
+}
+
+/// Result of mapping protected event positions under one pinned policy view.
+pub enum EventPositionMappingV1 {
+    /// One optional position per requested event. An absent position had no match.
+    Mapped {
+        /// Positions in the target coordinate system.
+        positions: Vec<Option<EventId>>,
+        /// Hidden observations already charged by the rank lookup.
+        hidden_observations: EventRankHiddenObservations,
+    },
+    /// The capability no longer matched the invocation proof.
+    AuthorizationChanged,
+    /// The caller's remaining hidden-work allowance was consumed.
+    HiddenWorkCeiling,
+}
+
+/// Opaque hidden-work evidence from resolving caller-visible event ranks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventRankHiddenObservations(Box<EventPolicyAdmissionFenceV1>);
 
 impl<S> StorageQueryExecutor<S> {
     /// Assembles execution without granting the backend any query vocabulary.
@@ -78,35 +135,485 @@ where
         observed_at: Timestamp,
         policy: &AuthorizedQueryRowPolicyContextV1,
     ) -> Result<EventCandidateAuthorizationV1, QueryExecutionError> {
-        self.authorize_event_candidate_prefix(event_ids, observed_at, policy, None)
+        let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
+            return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
+        };
+        let snapshot = self
+            .storage
+            .open_event_admission_snapshot()
+            .map_err(map_storage_error)?;
+        let mut relationship_cache = BTreeMap::new();
+        let observations = crate::event_candidate_prefix::collect_candidate_prefix(
+            event_ids,
+            |_, _| false,
+            |event_id| {
+                let event = snapshot
+                    .read_durable_event(*event_id)
+                    .map_err(map_storage_error)?
+                    .ok_or(QueryExecutionError::BackendIntegrity)?;
+                observe_event_release(&snapshot, &mut relationship_cache, policy, event, false)
+            },
+        )?;
+        EventPolicyAdmissionFenceV1::new(capability, observed_at, observations)
+            .map(Box::new)
+            .map(EventCandidateAuthorizationV1::Authorized)
+            .map_err(|_| QueryExecutionError::BackendIntegrity)
     }
 
-    /// Evaluates the exact candidate prefix through the requested visible row.
-    /// Denied candidates retain their neutral observations and consume scan
-    /// work, while the final backend still rechecks the complete selected prefix.
+    /// Authorizes one reaction trigger and its exact commit-local rank prefix.
     #[doc(hidden)]
-    pub fn authorize_event_candidates_through_limit(
+    pub fn authorize_contextual_trigger(
         &self,
-        event_ids: &[EventId],
+        event_id: EventId,
+        partition: PartitionKeyHash,
         observed_at: Timestamp,
         policy: &AuthorizedQueryRowPolicyContextV1,
-        admitted_limit: std::num::NonZeroU16,
     ) -> Result<EventCandidateAuthorizationV1, QueryExecutionError> {
+        let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
+            return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
+        };
+        let snapshot = self
+            .storage
+            .open_event_admission_snapshot()
+            .map_err(map_storage_error)?;
+        let commit = snapshot
+            .read_commit(event_id.commit_sequence())
+            .map_err(map_storage_error)?
+            .filter(|commit| commit.partition_hash() == partition)
+            .ok_or(QueryExecutionError::BackendIntegrity)?;
+        let ordinal = usize::try_from(event_id.event_ordinal())
+            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+        let prefix = commit
+            .events()
+            .get(..=ordinal)
+            .filter(|events| {
+                events
+                    .last()
+                    .is_some_and(|event| event.event_id() == event_id)
+            })
+            .ok_or(QueryExecutionError::BackendIntegrity)?;
+        let mut relationships = BTreeMap::new();
+        let observations = prefix
+            .iter()
+            .map(|event| {
+                observe_event_release(&snapshot, &mut relationships, policy, event.clone(), true)
+                    .map(|(observation, _)| observation)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        EventPolicyAdmissionFenceV1::new(capability, observed_at, observations)
+            .map(Box::new)
+            .map(EventCandidateAuthorizationV1::Authorized)
+            .map_err(|_| QueryExecutionError::BackendIntegrity)
+    }
+
+    /// Evaluates a protected replay prefix and its causal ranks in one pinned view.
+    #[doc(hidden)]
+    pub fn authorize_event_replay(
+        &self,
+        event_ids: &[EventId],
+        partition: PartitionKeyHash,
+        observed_at: Timestamp,
+        policy: &AuthorizedQueryRowPolicyContextV1,
+        mut work: ProtectedEventReplayWork,
+        mut prior_cause: Option<EventRankPrefixV1>,
+    ) -> Result<Option<RankedEventReplayAdmissionV1>, QueryExecutionError> {
         if event_ids.len() > riffdb_storage_api::MAX_EVENT_POLICY_ADMISSION_OBSERVATIONS_V1
             || event_ids.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(QueryExecutionError::BackendIntegrity);
         }
-        self.authorize_event_candidate_prefix(event_ids, observed_at, policy, Some(admitted_limit))
+        let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
+            return Ok(None);
+        };
+        let snapshot = self
+            .storage
+            .open_event_admission_snapshot()
+            .map_err(map_storage_error)?;
+        let mut scan = EventRankPolicyScan {
+            snapshot: &snapshot,
+            policy,
+            observations: BTreeMap::new(),
+            relationships: BTreeMap::new(),
+            mapped_causes: BTreeMap::new(),
+            hidden: 0,
+            hidden_limit: work.hidden_limit(),
+        };
+        let mut scanned_through = None;
+        let mut paused = None;
+        let mut released_causes = BTreeMap::new();
+        let mut commit_cause = None;
+        for &id in event_ids {
+            let event = scan
+                .snapshot
+                .read_durable_event(id)
+                .map_err(map_storage_error)?
+                .ok_or(QueryExecutionError::BackendIntegrity)?;
+            if scan.observe(&event)?.is_none() {
+                break;
+            }
+            let observation = scan
+                .observations
+                .get(&id)
+                .ok_or(QueryExecutionError::BackendIntegrity)?;
+            let (complete, released) = work.charge(observation);
+            if released.is_some() {
+                let sequence = id.commit_sequence();
+                let cause = if let Some((cached_sequence, cause)) = commit_cause
+                    && cached_sequence == sequence
+                {
+                    cause
+                } else {
+                    let commit = scan
+                        .snapshot
+                        .read_commit(sequence)
+                        .map_err(map_storage_error)?
+                        .filter(|commit| commit.partition_hash() == partition)
+                        .ok_or(QueryExecutionError::BackendIntegrity)?;
+                    let cause = scan
+                        .snapshot
+                        .read_provenance(commit.provenance_id())
+                        .map_err(map_storage_error)?
+                        .filter(|provenance| provenance.commit_sequence() == sequence)
+                        .ok_or(QueryExecutionError::BackendIntegrity)?
+                        .causation()
+                        .map(|causation| causation.causing_event_id());
+                    commit_cause = Some((sequence, cause));
+                    cause
+                };
+                let released_cause = if let Some(cause) = cause {
+                    if cause.commit_sequence() >= sequence {
+                        return Err(QueryExecutionError::BackendIntegrity);
+                    }
+                    match scan.release_cause(cause, partition, prior_cause.take())? {
+                        EventCauseRelease::Mapped(position) => position,
+                        EventCauseRelease::Paused(prefix) => {
+                            paused = Some((id, prefix));
+                            break;
+                        }
+                        EventCauseRelease::VisibleLimit => break,
+                    }
+                } else {
+                    None
+                };
+                released_causes.insert(id, released_cause);
+            }
+            scanned_through = Some(id);
+            if complete || scan.hidden == scan.hidden_limit {
+                break;
+            }
+        }
+        let cutoff = ProtectedEventReplayCutoffV1 {
+            scanned_through,
+            pending_cause: paused.map(|(_, prefix)| prefix),
+            paused_before: paused.map(|(id, _)| id),
+            hidden_work: scan.hidden,
+            bounded: scan.hidden == scan.hidden_limit,
+        };
+        let fence = EventPolicyAdmissionFenceV1::new(
+            capability,
+            observed_at,
+            scan.observations.into_values().collect(),
+        )
+        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+        Ok(Some(RankedEventReplayAdmissionV1 {
+            fence: Box::new(fence),
+            cutoff,
+            released_causes,
+        }))
     }
 
-    fn authorize_event_candidate_prefix(
+    /// Evaluates a selected consumer window until either work ceiling is reached.
+    #[doc(hidden)]
+    pub fn authorize_event_consumer_candidates(
         &self,
         event_ids: &[EventId],
         observed_at: Timestamp,
         policy: &AuthorizedQueryRowPolicyContextV1,
-        admitted_limit: Option<std::num::NonZeroU16>,
+        rank_observations: EventRankHiddenObservations,
     ) -> Result<EventCandidateAuthorizationV1, QueryExecutionError> {
+        let EventRankHiddenObservations(rank_observations) = rank_observations;
+        let hidden_ceiling = usize::from(EVENT_HIDDEN_WORK_CEILING);
+        if rank_observations.observations().len() >= hidden_ceiling
+            || rank_observations
+                .observations()
+                .iter()
+                .any(EventPolicyAdmissionObservationV1::admitted)
+            || event_ids.len() > riffdb_storage_api::MAX_PROTECTED_CONSUMER_WINDOW_ITEMS
+            || event_ids.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(QueryExecutionError::BackendIntegrity);
+        }
+        let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
+            return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
+        };
+        if &capability != rank_observations.capability() {
+            return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
+        }
+        let snapshot = self
+            .storage
+            .open_event_admission_snapshot()
+            .map_err(map_storage_error)?;
+        let mut relationship_cache = BTreeMap::new();
+        let mut observations = (*rank_observations)
+            .into_observations()
+            .into_iter()
+            .map(|entry| (entry.event().event_id(), entry))
+            .collect::<BTreeMap<_, _>>();
+        let mut hidden = observations.len();
+        let mut visible = 0;
+        for &id in event_ids {
+            let std::collections::btree_map::Entry::Vacant(slot) = observations.entry(id) else {
+                continue;
+            };
+            let event = snapshot
+                .read_durable_event(id)
+                .map_err(map_storage_error)?
+                .ok_or(QueryExecutionError::BackendIntegrity)?;
+            let (observation, admitted) =
+                observe_event_release(&snapshot, &mut relationship_cache, policy, event, false)?;
+            hidden += usize::from(!admitted);
+            visible += usize::from(admitted);
+            if hidden == hidden_ceiling {
+                return Ok(EventCandidateAuthorizationV1::HiddenWorkCeiling);
+            }
+            slot.insert(observation);
+            if visible == riffdb_storage_api::MAX_CONSUMER_SPARSE_RESOLUTIONS + 1 {
+                break;
+            }
+        }
+        EventPolicyAdmissionFenceV1::new(
+            capability,
+            observed_at,
+            observations.into_values().collect(),
+        )
+        .map(Box::new)
+        .map(EventCandidateAuthorizationV1::Authorized)
+        .map_err(|_| QueryExecutionError::BackendIntegrity)
+    }
+
+    /// Authorizes selected consumer events and the exact preceding ordinal
+    /// prefixes needed for their release IDs, in one pinned view and work budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_ranked_event_consumer_candidates(
+        &self,
+        selected: &[(EventId, Option<EventId>)],
+        partition: PartitionKeyHash,
+        prior_progress: ProtectedEventDeliveryProgressV1,
+        observed_at: Timestamp,
+        policy: &AuthorizedQueryRowPolicyContextV1,
+        remaining_hidden: u16,
+        consumer: Option<&EventConsumerSnapshotV1>,
+        available_leases: usize,
+    ) -> Result<Option<RankedEventConsumerAdmissionV1>, QueryExecutionError> {
+        if remaining_hidden == 0
+            || remaining_hidden > EVENT_HIDDEN_WORK_CEILING
+            || available_leases > riffdb_storage_api::MAX_CONSUMER_BATCH_ITEMS
+            || selected.len() > riffdb_storage_api::MAX_PROTECTED_CONSUMER_WINDOW_ITEMS
+            || selected.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(QueryExecutionError::BackendIntegrity);
+        }
+        let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
+            return Ok(None);
+        };
+        let snapshot = self
+            .storage
+            .open_event_admission_snapshot()
+            .map_err(map_storage_error)?;
+        let mut scan = EventRankPolicyScan {
+            snapshot: &snapshot,
+            policy,
+            observations: BTreeMap::new(),
+            relationships: BTreeMap::new(),
+            mapped_causes: BTreeMap::new(),
+            hidden: 0,
+            hidden_limit: remaining_hidden,
+        };
+        let mut visible = 0;
+        let mut eligible = 0;
+        let mut selected_count = 0;
+        let mut progress = prior_progress;
+        let mut released_causes = BTreeMap::new();
+        'scan: for group in selected.chunk_by(|a, b| a.0.commit_sequence() == b.0.commit_sequence())
+        {
+            let sequence = group[0].0.commit_sequence();
+            let commit = snapshot
+                .read_commit(sequence)
+                .map_err(map_storage_error)?
+                .filter(|commit| commit.partition_hash() == partition)
+                .ok_or(QueryExecutionError::BackendIntegrity)?;
+            let mut targets = group.iter().peekable();
+            let prior = prior_progress
+                .delivery
+                .filter(|prefix| prefix.after().commit_sequence() == sequence);
+            let mut next_rank = prior.map_or(0, EventRankPrefixV1::next_rank);
+            for event in commit.events() {
+                let Some(&(target, cause)) = targets.peek().copied() else {
+                    break;
+                };
+                let id = event.event_id();
+                if prior.is_some_and(|prefix| id <= prefix.after()) {
+                    continue;
+                }
+                if id > target {
+                    return Err(QueryExecutionError::BackendIntegrity);
+                }
+                let Some(admitted) = scan.observe(event)? else {
+                    break 'scan;
+                };
+                let selected = id == target;
+                if selected && admitted && available_leases == 0 {
+                    break 'scan;
+                }
+                if selected
+                    && admitted
+                    && consumer.is_none_or(|state| state.eligible_lease(id, observed_at).is_some())
+                {
+                    let released_cause = if let Some(cause) = cause {
+                        if cause.commit_sequence() >= id.commit_sequence() {
+                            return Err(QueryExecutionError::BackendIntegrity);
+                        }
+                        match scan.release_cause(cause, partition, progress.cause)? {
+                            EventCauseRelease::Mapped(position) => position,
+                            EventCauseRelease::Paused(prefix) => {
+                                progress.cause = Some(prefix);
+                                break 'scan;
+                            }
+                            EventCauseRelease::VisibleLimit => break 'scan,
+                        }
+                    } else {
+                        None
+                    };
+                    progress.cause = None;
+                    released_causes.insert(id, released_cause);
+                    eligible += 1;
+                }
+                next_rank += u32::from(admitted);
+                progress.delivery = Some(
+                    EventRankPrefixV1::new(id, next_rank)
+                        .ok_or(QueryExecutionError::BackendIntegrity)?,
+                );
+                if selected {
+                    selected_count += 1;
+                    visible += usize::from(admitted);
+                    targets.next();
+                }
+                if (available_leases != 0 && eligible == available_leases)
+                    || scan.hidden == remaining_hidden
+                    || visible == riffdb_storage_api::MAX_CONSUMER_SPARSE_RESOLUTIONS + 1
+                {
+                    break 'scan;
+                }
+            }
+            if targets.next().is_some() {
+                return Err(QueryExecutionError::BackendIntegrity);
+            }
+        }
+        let hidden_work = scan.hidden;
+        let fence = EventPolicyAdmissionFenceV1::new(
+            capability,
+            observed_at,
+            scan.observations.into_values().collect(),
+        )
+        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+        Ok(Some(RankedEventConsumerAdmissionV1 {
+            fence,
+            selected: selected_count,
+            hidden_work,
+            progress,
+            released_causes,
+        }))
+    }
+
+    /// Maps positions in the named partition using one current snapshot and
+    /// one evaluation of each inspected event in the requested commits.
+    pub fn map_event_positions(
+        &self,
+        requested: &[EventId],
+        input: EventPositionInputV1,
+        partition: PartitionKeyHash,
+        observed_at: Timestamp,
+        policy: &AuthorizedQueryRowPolicyContextV1,
+        remaining_hidden: u16,
+    ) -> Result<EventPositionMappingV1, QueryExecutionError> {
+        if requested.len() > riffdb_storage_api::MAX_SCAN_PAGE_ENTRIES
+            || requested.windows(2).any(|pair| pair[0] >= pair[1])
+            || remaining_hidden == 0
+            || remaining_hidden > EVENT_HIDDEN_WORK_CEILING
+        {
+            return Err(QueryExecutionError::BackendIntegrity);
+        }
+        let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
+            return Ok(EventPositionMappingV1::AuthorizationChanged);
+        };
+        let snapshot = self
+            .storage
+            .open_event_admission_snapshot()
+            .map_err(map_storage_error)?;
+        let mut mapped = Vec::with_capacity(requested.len());
+        let mut relationship_cache = BTreeMap::new();
+        let mut hidden_observations = Vec::new();
+        for group in requested.chunk_by(|a, b| a.commit_sequence() == b.commit_sequence()) {
+            let sequence = group[0].commit_sequence();
+            let commit = snapshot.read_commit(sequence).map_err(map_storage_error)?;
+            let Some(commit) = commit.filter(|commit| commit.partition_hash() == partition) else {
+                mapped.extend(group.iter().map(|_| None));
+                continue;
+            };
+            let mut targets = group.iter().peekable();
+            let mut rank = 0;
+            for event in commit.events() {
+                let Some(target) = targets.peek() else { break };
+                let ordinal = event.event_id().event_ordinal();
+                if matches!(input, EventPositionInputV1::StoredOrdinal)
+                    && ordinal > target.event_ordinal()
+                {
+                    return Err(QueryExecutionError::BackendIntegrity);
+                }
+                let (observation, admitted) = observe_event_release(
+                    &snapshot,
+                    &mut relationship_cache,
+                    policy,
+                    event.clone(),
+                    true,
+                )?;
+                if !admitted {
+                    hidden_observations.push(observation);
+                    if hidden_observations.len() == usize::from(remaining_hidden) {
+                        return Ok(EventPositionMappingV1::HiddenWorkCeiling);
+                    }
+                }
+                match input {
+                    EventPositionInputV1::StoredOrdinal if ordinal == target.event_ordinal() => {
+                        mapped.push(admitted.then(|| EventId::new(sequence, rank)));
+                        targets.next();
+                    }
+                    EventPositionInputV1::VisibleRank
+                        if admitted && rank == target.event_ordinal() =>
+                    {
+                        mapped.push(Some(event.event_id()));
+                        targets.next();
+                    }
+                    _ => {}
+                }
+                rank += u32::from(admitted);
+            }
+            mapped.extend(targets.map(|_| None));
+        }
+        Ok(EventPositionMappingV1::Mapped {
+            positions: mapped,
+            hidden_observations: EventRankHiddenObservations(Box::new(
+                EventPolicyAdmissionFenceV1::new(capability, observed_at, hidden_observations)
+                    .map_err(|_| QueryExecutionError::BackendIntegrity)?,
+            )),
+        })
+    }
+
+    fn checked_event_capability(
+        &self,
+        observed_at: Timestamp,
+        policy: &AuthorizedQueryRowPolicyContextV1,
+    ) -> Result<Option<StoredCapabilityRecordV1>, QueryExecutionError> {
         let Some((capability_id, revision)) = policy.internal_capability_identity() else {
             return Err(QueryExecutionError::BackendIntegrity);
         };
@@ -118,7 +625,7 @@ where
             .read_capability(capability_id)
             .map_err(map_storage_error)?
         else {
-            return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
+            return Ok(None);
         };
         if capability.revision() != revision
             || !matches!(capability.lifecycle(), CapabilityLifecycleV1::Active)
@@ -126,78 +633,167 @@ where
             || observed_at >= capability.expires_at()
             || capability.grant().internal_row_policy() != Some(expected_grant)
         {
-            return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
+            return Ok(None);
         }
-        let snapshot = self
-            .storage
-            .open_owned_snapshot()
-            .map_err(map_storage_error)?;
-        let mut relationship_cache = BTreeMap::new();
-        let observations = crate::event_candidate_prefix::collect_admitted_prefix(
-            event_ids,
-            admitted_limit,
-            |event_id| {
-                let event = snapshot
-                    .read_durable_event(*event_id)
-                    .map_err(map_storage_error)?
-                    .ok_or(QueryExecutionError::BackendIntegrity)?;
-                let Some(anchor) = event.policy_anchor() else {
-                    return EventPolicyAdmissionObservationV1::new(event, None, Vec::new(), false)
-                        .map(|observation| (observation, false))
-                        .map_err(|_| QueryExecutionError::BackendIntegrity);
-                };
-                let current = snapshot
-                    .read_entity(anchor.source())
-                    .map_err(map_storage_error)?;
-                let Some(record) = current else {
-                    return EventPolicyAdmissionObservationV1::new(event, None, Vec::new(), false)
-                        .map(|observation| (observation, false))
-                        .map_err(|_| QueryExecutionError::BackendIntegrity);
-                };
-                if !policy.protects(anchor.source().entity_type_id()) {
-                    return Err(QueryExecutionError::BackendIntegrity);
-                }
-                let lookups = policy
-                    .relationship_lookups(anchor.source().entity_type_id(), record.fields())
-                    .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-                let mut relationships = Vec::with_capacity(lookups.len());
-                let mut evidence = Vec::with_capacity(lookups.len());
-                for lookup in lookups {
-                    let partition = lookup.partition().clone();
-                    let index_prefix = lookup.index_prefix().to_vec();
-                    let exists = cached_indexed_relationship_exists(
-                        &snapshot,
-                        &mut relationship_cache,
-                        lookup,
-                    )
-                    .map_err(map_storage_error)?;
-                    relationships.push(
-                        EventPolicyRelationshipObservationV1::new(partition, index_prefix, exists)
-                            .map_err(|_| QueryExecutionError::BackendIntegrity)?,
-                    );
-                    evidence.push(exists);
-                }
-                let candidate = EventPolicyCandidateV1::new(
-                    *event_id,
-                    anchor.source().key().clone(),
-                    anchor.read_policy().clone(),
-                );
-                let decision =
-                    policy.authorize_event_release(&candidate, record.fields(), &evidence);
-                if decision.is_integrity_fault() {
-                    return Err(QueryExecutionError::BackendIntegrity);
-                }
-                let admitted = decision.is_allowed();
-                EventPolicyAdmissionObservationV1::new(event, Some(record), relationships, admitted)
-                    .map(|observation| (observation, admitted))
-                    .map_err(|_| QueryExecutionError::BackendIntegrity)
-            },
-        )?;
-        EventPolicyAdmissionFenceV1::new(capability, observed_at, observations)
-            .map(Box::new)
-            .map(EventCandidateAuthorizationV1::Authorized)
-            .map_err(|_| QueryExecutionError::BackendIntegrity)
+        Ok(Some(capability))
     }
+}
+
+enum EventCauseRelease {
+    Mapped(Option<EventId>),
+    Paused(EventRankPrefixV1),
+    VisibleLimit,
+}
+
+struct EventRankPolicyScan<'a, H> {
+    snapshot: &'a H,
+    policy: &'a AuthorizedQueryRowPolicyContextV1,
+    observations: BTreeMap<EventId, EventPolicyAdmissionObservationV1>,
+    relationships: BTreeMap<RelationshipLookupCacheKey, bool>,
+    mapped_causes: BTreeMap<EventId, Option<EventId>>,
+    hidden: u16,
+    hidden_limit: u16,
+}
+
+impl<H: OwnedSnapshotHandle> EventRankPolicyScan<'_, H> {
+    fn observe(
+        &mut self,
+        event: &StoredDurableEventV1,
+    ) -> Result<Option<bool>, QueryExecutionError> {
+        if let Some(observed) = self.observations.get(&event.event_id()) {
+            return Ok(Some(observed.admitted()));
+        }
+        let visible_limit = riffdb_storage_api::MAX_EVENT_POLICY_ADMISSION_OBSERVATIONS_V1
+            - usize::from(EVENT_HIDDEN_WORK_CEILING);
+        if self.observations.len() - usize::from(self.hidden) == visible_limit {
+            return Ok(None);
+        }
+        let (observation, admitted) = observe_event_release(
+            self.snapshot,
+            &mut self.relationships,
+            self.policy,
+            event.clone(),
+            true,
+        )?;
+        self.observations.insert(event.event_id(), observation);
+        self.hidden += u16::from(!admitted);
+        Ok(Some(admitted))
+    }
+
+    fn release_cause(
+        &mut self,
+        cause: EventId,
+        partition: PartitionKeyHash,
+        prior: Option<EventRankPrefixV1>,
+    ) -> Result<EventCauseRelease, QueryExecutionError> {
+        if let Some(position) = self.mapped_causes.get(&cause) {
+            return Ok(EventCauseRelease::Mapped(*position));
+        }
+        let sequence = cause.commit_sequence();
+        let prior = prior.filter(|prefix| {
+            prefix.after().commit_sequence() == sequence && prefix.after() <= cause
+        });
+        if prior.is_some_and(|prefix| prefix.after() == cause) {
+            // The prior page stopped on this denied causal event.
+            self.mapped_causes.insert(cause, None);
+            return Ok(EventCauseRelease::Mapped(None));
+        }
+        let Some(commit) = self
+            .snapshot
+            .read_commit(sequence)
+            .map_err(map_storage_error)?
+            .filter(|commit| commit.partition_hash() == partition)
+        else {
+            self.mapped_causes.insert(cause, None);
+            return Ok(EventCauseRelease::Mapped(None));
+        };
+        let mut rank = prior.map_or(0, EventRankPrefixV1::next_rank);
+        for event in commit.events() {
+            let id = event.event_id();
+            if prior.is_some_and(|prefix| id <= prefix.after()) {
+                continue;
+            }
+            let Some(admitted) = self.observe(event)? else {
+                return Ok(EventCauseRelease::VisibleLimit);
+            };
+            let released = admitted.then(|| EventId::new(sequence, rank));
+            rank += u32::from(admitted);
+            if self.hidden == self.hidden_limit {
+                let prefix = EventRankPrefixV1::new(id, rank)
+                    .ok_or(QueryExecutionError::BackendIntegrity)?;
+                return Ok(EventCauseRelease::Paused(prefix));
+            }
+            if id == cause {
+                self.mapped_causes.insert(cause, released);
+                return Ok(EventCauseRelease::Mapped(released));
+            }
+            if id > cause {
+                break;
+            }
+        }
+        Err(QueryExecutionError::BackendIntegrity)
+    }
+}
+
+fn observe_event_release<H: OwnedSnapshotHandle>(
+    snapshot: &H,
+    relationship_cache: &mut BTreeMap<RelationshipLookupCacheKey, bool>,
+    policy: &AuthorizedQueryRowPolicyContextV1,
+    event: StoredDurableEventV1,
+    allow_hidden_unbound: bool,
+) -> Result<(EventPolicyAdmissionObservationV1, bool), QueryExecutionError> {
+    let event_id = event.event_id();
+    let Some(anchor) = event.policy_anchor() else {
+        return EventPolicyAdmissionObservationV1::new(event, None, Vec::new(), false)
+            .map(|observation| (observation, false))
+            .map_err(|_| QueryExecutionError::BackendIntegrity);
+    };
+    let current = snapshot
+        .read_entity(anchor.source())
+        .map_err(map_storage_error)?;
+    let Some(record) = current else {
+        return EventPolicyAdmissionObservationV1::new(event, None, Vec::new(), false)
+            .map(|observation| (observation, false))
+            .map_err(|_| QueryExecutionError::BackendIntegrity);
+    };
+    if !policy.protects(anchor.source().entity_type_id()) {
+        return if allow_hidden_unbound {
+            EventPolicyAdmissionObservationV1::new(event, Some(record), Vec::new(), false)
+                .map(|observation| (observation, false))
+                .map_err(|_| QueryExecutionError::BackendIntegrity)
+        } else {
+            Err(QueryExecutionError::BackendIntegrity)
+        };
+    }
+    let lookups = policy
+        .relationship_lookups(anchor.source().entity_type_id(), record.fields())
+        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+    let mut relationships = Vec::with_capacity(lookups.len());
+    let mut evidence = Vec::with_capacity(lookups.len());
+    for lookup in lookups {
+        let partition = lookup.partition().clone();
+        let index_prefix = lookup.index_prefix().to_vec();
+        let exists = cached_indexed_relationship_exists(snapshot, relationship_cache, lookup)
+            .map_err(map_storage_error)?;
+        relationships.push(
+            EventPolicyRelationshipObservationV1::new(partition, index_prefix, exists)
+                .map_err(|_| QueryExecutionError::BackendIntegrity)?,
+        );
+        evidence.push(exists);
+    }
+    let candidate = EventPolicyCandidateV1::new(
+        event_id,
+        anchor.source().key().clone(),
+        anchor.read_policy().clone(),
+    );
+    let decision = policy.authorize_event_release(&candidate, record.fields(), &evidence);
+    if decision.is_integrity_fault() {
+        return Err(QueryExecutionError::BackendIntegrity);
+    }
+    let admitted = decision.is_allowed();
+    EventPolicyAdmissionObservationV1::new(event, Some(record), relationships, admitted)
+        .map(|observation| (observation, admitted))
+        .map_err(|_| QueryExecutionError::BackendIntegrity)
 }
 
 impl<S> QueryExecutionPort for StorageQueryExecutor<S>
@@ -369,7 +965,7 @@ where
         candidates: &[EntityKey],
         policy: &AuthorizedQueryRowPolicyContextV1,
     ) -> Result<AuthorizedProjectedRowAdmissionV1, QueryExecutionError> {
-        if candidates.len() > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+        if candidates.len() > MAX_PROJECTED_POLICY_OBSERVATIONS_V1 {
             return Err(QueryExecutionError::BoundExceeded);
         }
         let snapshot = self
@@ -550,6 +1146,7 @@ struct StorageQueryView<'a, H> {
     snapshot: &'a H,
     program: &'a QueryAccessProgramV1,
     head: u64,
+    hidden_candidates: usize,
     relationship_cache: BTreeMap<RelationshipLookupCacheKey, bool>,
     prepared: Arc<PreparedStorageProgramPlans>,
     materialize_plans: BTreeMap<String, Arc<RowMaterializePlan>>,
@@ -579,6 +1176,7 @@ where
             snapshot,
             program,
             head,
+            hidden_candidates: 0,
             relationship_cache: BTreeMap::new(),
             prepared: prepared_storage_program_plans(program),
             materialize_plans: BTreeMap::new(),
@@ -848,6 +1446,7 @@ where
         let mut page_bytes = 0usize;
         let mut effective_page_limit = page_limit;
         let scan_ceiling = usize::try_from(MAX_QUERY_SCANNED_ROWS).map_err(|_| limit_exceeded())?;
+        let protected = policy.is_some_and(|policy| policy.protects(step.internal_entity_id()));
         let can_cache_single_page = policy.is_none()
             && !crate::has_materialized_sibling_mcp_bytes_v1()
             && schedule.ranges().len() == 1
@@ -862,6 +1461,7 @@ where
         )> = None;
         let mut rows = Vec::<QueryRow>::new();
         let mut last_page_key: Option<Vec<u8>> = None;
+        let mut hidden_progress = None;
         let mut physical = 0usize;
         let mut eligible = 0usize;
 
@@ -875,7 +1475,13 @@ where
             // only lower pages minted below become `after` values.
             let mut lower_after = None;
             loop {
-                let remaining = scan_ceiling.saturating_sub(physical);
+                let remaining = if protected {
+                    scan_ceiling
+                        .saturating_sub(eligible)
+                        .min(scan_ceiling.saturating_sub(self.hidden_candidates))
+                } else {
+                    scan_ceiling.saturating_sub(physical)
+                };
                 if remaining == 0 {
                     return Err(limit_exceeded());
                 }
@@ -968,7 +1574,6 @@ where
                     if entry.partition_key() != target.partition_key() {
                         continue;
                     }
-                    eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
                     let _ = validate_index_entry_binding_v1(
                         entry,
                         self.program.contract().lineage(),
@@ -996,8 +1601,14 @@ where
                         step.internal_entity_id(),
                         &policy_row,
                     )? {
+                        self.hidden_candidates += 1;
+                        if self.hidden_candidates == scan_ceiling {
+                            hidden_progress = Some(entry.key().as_bytes().to_vec());
+                            break 'ranges;
+                        }
                         continue;
                     }
+                    eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
                     let row = plan.materialize_with_null_fill(&fetched, null_fill)?;
                     let row_verified = !plan.has_lossy_index_predicate
                         && row.entity() == step.entity()
@@ -1042,6 +1653,12 @@ where
         }
         let continuation = if has_more { last_page_key } else { None };
         let scanned_rows = u64::try_from(eligible).map_err(|_| limit_exceeded())?;
+        if let Some(continuation) = hidden_progress {
+            let mut page = QueryScanPage::bounded_progress(rows, epoch, scanned_rows, continuation)
+                .ok_or_else(invariant)?;
+            page.predicates_verified = all_predicates_verified;
+            return Ok(page);
+        }
         if all_predicates_verified
             && let Some((request, page_pin, entries_ptr, entries_len)) = single_page_pin
         {
@@ -1856,31 +2473,49 @@ fn authorize_candidates<H: OwnedSnapshotHandle>(
     policy: &AuthorizedQueryRowPolicyContextV1,
 ) -> Result<AuthorizedProjectedRowAdmissionV1, StorageError> {
     let mut relationship_cache = BTreeMap::new();
-    let mut observations = Vec::with_capacity(candidates.len());
+    let mut admission = policy.begin_projected_candidate_admission(entity);
     for key in candidates {
-        let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
-        let Some(record) = snapshot.read_entity(&target)? else {
-            observations.push(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
-            continue;
-        };
-        let lookups = policy
-            .relationship_lookups(entity, record.fields())
-            .map_err(|_| invariant())?;
-        let evidence = lookups
-            .into_iter()
-            .map(|lookup| {
-                cached_indexed_relationship_exists(snapshot, &mut relationship_cache, lookup)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        observations.push(ProjectedPolicyCandidateObservationV1::current(
-            key.clone(),
-            record.fields().clone(),
-            evidence,
-        ));
+        let observation =
+            observe_projected_candidate(snapshot, &mut relationship_cache, policy, entity, key)?;
+        admission
+            .observe(observation)
+            .map_err(map_projected_admission_error)?;
     }
-    policy
-        .authorize_projected_candidates(entity, observations)
-        .map_err(|_| invariant())
+    Ok(admission.finish())
+}
+
+fn map_projected_admission_error(
+    error: riffdb_policy::QueryRowPolicyContextErrorV1,
+) -> StorageError {
+    match error {
+        riffdb_policy::QueryRowPolicyContextErrorV1::ProjectedAdmissionLimit => limit_exceeded(),
+        _ => invariant(),
+    }
+}
+
+fn observe_projected_candidate<H: OwnedSnapshotHandle>(
+    snapshot: &H,
+    relationship_cache: &mut BTreeMap<RelationshipLookupCacheKey, bool>,
+    policy: &AuthorizedQueryRowPolicyContextV1,
+    entity: EntityTypeId,
+    key: &EntityKey,
+) -> Result<ProjectedPolicyCandidateObservationV1, StorageError> {
+    let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
+    let Some(record) = snapshot.read_entity(&target)? else {
+        return Ok(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
+    };
+    let lookups = policy
+        .relationship_lookups(entity, record.fields())
+        .map_err(|_| invariant())?;
+    let evidence = lookups
+        .into_iter()
+        .map(|lookup| cached_indexed_relationship_exists(snapshot, relationship_cache, lookup))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ProjectedPolicyCandidateObservationV1::current(
+        key.clone(),
+        record.fields().clone(),
+        evidence,
+    ))
 }
 
 fn inspect_vector<H: OwnedSnapshotHandle>(
@@ -1905,34 +2540,52 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
         .map_err(map_storage_error)?;
     let limit = StorageScanLimit::new(target.limit().get())
         .ok_or(QueryExecutionError::BackendLimitExceeded)?;
-    let request = VectorEvidenceIndexScanRequestV1::new(lower, target.after().cloned(), limit)
-        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-    let page = snapshot
-        .scan_vector_evidence_index(&request)
-        .map_err(map_storage_error)?;
-    let candidates = page
-        .entries()
-        .iter()
-        .map(|entry| {
-            VectorInspectionCandidateV1::new(
-                entry.entity_key().clone(),
-                entry.newest_source_write(),
-                entry
-                    .embedding_write()
-                    .map(|write| (write.sequence(), write.metadata().clone())),
-            )
-        })
-        .collect::<Vec<_>>();
-    let admission = policy
-        .map(|policy| {
-            let keys = candidates
-                .iter()
-                .map(|candidate| candidate.entity_key().clone())
-                .collect::<Vec<_>>();
-            authorize_candidates(snapshot, target.entity(), &keys, policy)
-        })
-        .transpose()
-        .map_err(map_storage_error)?;
+    let mut after = target.after().cloned();
+    let mut candidates = Vec::new();
+    let mut admission =
+        policy.map(|policy| policy.begin_projected_candidate_admission(target.entity()));
+    let mut relationship_cache = BTreeMap::new();
+    let mut visible = 0usize;
+    let mut hidden = 0usize;
+    let visible_limit = usize::from(target.limit().get());
+    let continuation = 'scan: loop {
+        let request = VectorEvidenceIndexScanRequestV1::new(lower.clone(), after, limit)
+            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+        let page = snapshot
+            .scan_vector_evidence_index(&request)
+            .map_err(map_storage_error)?;
+        for (index, entry) in page.entries().iter().enumerate() {
+            if let Some((policy, admission)) = policy.zip(admission.as_mut()) {
+                let observation = observe_projected_candidate(
+                    snapshot,
+                    &mut relationship_cache,
+                    policy,
+                    target.entity(),
+                    entry.entity_key(),
+                )
+                .map_err(map_storage_error)?;
+                let allowed = admission
+                    .observe(observation)
+                    .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+                visible += usize::from(allowed);
+                hidden += usize::from(!allowed);
+                if hidden == MAX_VECTOR_INSPECTION_HIDDEN_CANDIDATES_V1 {
+                    return Err(QueryExecutionError::HiddenWorkCeiling);
+                }
+            }
+            candidates.push(vector_candidate(entry));
+            if visible == visible_limit {
+                let has_more = index + 1 < page.entries().len() || !page.exact_end();
+                break 'scan has_more.then(|| entry.entity_key().clone());
+            }
+        }
+        after = page.continuation().cloned();
+        if policy.is_none() || after.is_none() {
+            break after;
+        }
+    };
+    let exact_end = continuation.is_none();
+    let admission = admission.map(|admission| admission.finish());
     let frontier = snapshot.application_frontier().map_err(map_storage_error)?;
     let (total, stale, models, revision) = observation.map_or_else(
         || (0, 0, BTreeMap::new(), None),
@@ -1955,10 +2608,23 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
         revision,
         frontier,
         candidates,
-        page.continuation().cloned(),
-        page.exact_end(),
+        continuation,
+        exact_end,
         admission,
     ))
+}
+
+/// Fixed denied-candidate ceiling for a protected vector inspection (ADR-0427).
+const MAX_VECTOR_INSPECTION_HIDDEN_CANDIDATES_V1: usize = 1_024;
+
+fn vector_candidate(entry: &VectorEvidenceIndexEntryV1) -> VectorInspectionCandidateV1 {
+    VectorInspectionCandidateV1::new(
+        entry.entity_key().clone(),
+        entry.newest_source_write(),
+        entry
+            .embedding_write()
+            .map(|write| (write.sequence(), write.metadata().clone())),
+    )
 }
 
 fn allows_policy_record<H: OwnedSnapshotHandle>(
@@ -3188,7 +3854,7 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
     >,
     StorageError,
 > {
-    if candidates.len() > riffdb_policy::MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+    if candidates.len() > MAX_PROJECTED_POLICY_OBSERVATIONS_V1 {
         return Err(limit_exceeded());
     }
     let unavailable = || StorageError::new(riffdb_storage_api::StorageErrorKind::Unavailable, None);
@@ -3250,7 +3916,7 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
     }
     let proof = policy
         .authorize_projected_candidates(entity, observations)
-        .map_err(|_| invariant())?;
+        .map_err(map_projected_admission_error)?;
     // Release query-local lookup scratch while its construction reservation
     // still covers it. Settlement retains only the returned admission proof.
     drop(relationship_cache);

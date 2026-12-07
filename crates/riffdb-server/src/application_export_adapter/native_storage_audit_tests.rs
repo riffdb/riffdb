@@ -19,7 +19,7 @@ fn assert_symbolic_audit(record: Audit, kind: &str) -> Vec<u8> {
     let sequence = record.administration_sequence().get();
     let source = ApplicationExportSourceRecordV1::PublicAudit(Box::new(record));
     assert_eq!(source.class(), ApplicationExportClassV1::PublicAudit);
-    let line = serialize_record(&source, &bundle(), None).unwrap();
+    let line = serialize_record(&source, &bundle(), None, None).unwrap();
     let expected = format!(
         "{{\"administration_sequence\":\"{sequence}\",\"class\":\"public_audit\",\"kind\":\"{kind}\"}}"
     );

@@ -4226,7 +4226,8 @@ fn read_complete_tokenized_partition(
         .map_err(|_| RebuildFailure::Integrity)?;
     let limit = StorageScanLimit::new(REBUILD_PAGE_ROWS).ok_or(RebuildFailure::Integrity)?;
     let mut after = None;
-    let mut candidates = CandidatePopulation::new(&runtime.ownership_graph.budget)?;
+    let mut hidden_candidates = 0_usize;
+    let mut visible_candidates = 0_usize;
     let mut rows =
         BTreeMap::<riffdb_types::EntityKey, (Vec<(FieldId, String)>, CanonicalRecord)>::new();
     loop {
@@ -4242,8 +4243,46 @@ fn read_complete_tokenized_partition(
         let page = snapshot
             .read_provider_entity_partition_records_v1(&request, &runtime.ownership_graph.budget)
             .map_err(|_| RebuildFailure::Transient)?;
+        let admission = if let Some(policy) = registration.row_policy.as_deref() {
+            // Settle each page's proof against the same pinned frontier before
+            // retaining any text or output fields for the derived provider.
+            let mut page_work = SourceRowsWork::new(&runtime.ownership_graph.budget)?;
+            let keys = page
+                .records()
+                .iter()
+                .map(|source| source.value().target().key());
+            page_work.reserve_keys(keys.clone())?;
+            let keys = keys.cloned().collect::<Vec<_>>();
+            let admission = authorize_provider_projected_candidates(
+                &snapshot,
+                work,
+                &runtime.ownership_graph.budget,
+                step.internal_entity_id(),
+                &keys,
+                policy,
+            )
+            .map_err(|error| map_provider_policy_admission_error(error, generation))?;
+            Some(admission)
+        } else {
+            None
+        };
         for source in page.records() {
             let record = source.value();
+            let key = record.target().key();
+            if admission
+                .as_ref()
+                .is_some_and(|admission| !admission.admits(key))
+            {
+                hidden_candidates += 1;
+                if hidden_candidates == MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+                    return Err(RebuildFailure::BoundExceeded(generation));
+                }
+                continue;
+            }
+            visible_candidates += 1;
+            if visible_candidates > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+                return Err(RebuildFailure::BoundExceeded(generation));
+            }
             let values = record.fields().fields();
             if values
                 .iter()
@@ -4259,13 +4298,6 @@ fn read_complete_tokenized_partition(
                 output_fields.len(),
                 record.target().key().as_bytes().len(),
             )?;
-            let key = record.target().key().clone();
-            if !candidates.insert(&key)? {
-                return Err(RebuildFailure::Integrity);
-            }
-            if candidates.len() > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
-                return Err(RebuildFailure::BoundExceeded(generation));
-            }
             let fields = values
                 .iter()
                 .filter(|(field, _)| text_fields.contains(field))
@@ -4283,7 +4315,9 @@ fn read_complete_tokenized_partition(
                     .collect(),
             )
             .map_err(|_| RebuildFailure::Integrity)?;
-            if output.len() != output_fields.len() || rows.insert(key, (fields, output)).is_some() {
+            if output.len() != output_fields.len()
+                || rows.insert(key.clone(), (fields, output)).is_some()
+            {
                 return Err(RebuildFailure::Integrity);
             }
         }
@@ -4291,23 +4325,6 @@ fn read_complete_tokenized_partition(
             break;
         };
         after = Some(next);
-    }
-    if let Some(policy) = registration.row_policy.as_deref() {
-        row_work.reserve_keys(candidates.iter())?;
-        let ordered_candidates = candidates.iter().cloned().collect::<Vec<_>>();
-        let admission = authorize_provider_projected_candidates(
-            &snapshot,
-            work,
-            &runtime.ownership_graph.budget,
-            step.internal_entity_id(),
-            &ordered_candidates,
-            policy,
-        )
-        .map_err(|error| map_provider_policy_admission_error(error, generation))?;
-        if !admission.covers(step.internal_entity_id(), &candidates) {
-            return Err(RebuildFailure::Integrity);
-        }
-        rows.retain(|key, _| admission.admits(key));
     }
     let mutations = rows
         .into_iter()

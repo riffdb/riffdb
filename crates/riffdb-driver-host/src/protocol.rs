@@ -250,6 +250,9 @@ pub enum DriverResponse {
         application_head: Option<u64>,
         /// Optional opaque continuation cursor.
         cursor: Option<String>,
+        /// Completion class for a named query page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disposition: Option<String>,
         /// True when a command returned a durable prior outcome.
         replayed: bool,
     },
@@ -322,6 +325,9 @@ pub enum DriverResponse {
         /// Closed idempotency key-reuse diagnostic when a key is held by another capability.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_diagnostic: Option<String>,
+        /// Closed resource named by a deterministic execution refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
         /// Exact contract lineage when safely authorized for the caller.
         contract_lineage: Option<String>,
         /// Exact contract version paired with `contract_lineage`.
@@ -419,6 +425,9 @@ pub enum DriverBatchOutcome {
         /// Closed idempotency key-reuse diagnostic when a key is held by another capability.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_diagnostic: Option<String>,
+        /// Closed resource named by a deterministic execution refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
         /// Exact contract lineage when safely authorized.
         contract_lineage: Option<String>,
         /// Exact contract version paired with `contract_lineage`.
@@ -708,6 +717,13 @@ fn validate_request(request: &DriverRequest) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+pub(crate) fn valid_execution_resource(code: &str, resource: Option<&str>) -> bool {
+    resource.is_none_or(|name| {
+        code == riffdb_errors::ApplicationErrorCode::CommandExecutionFailed.as_str()
+            && name == riffdb_errors::ExecutionLimitResource::HiddenWorkCeiling.as_str()
+    })
+}
+
 fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
     match response {
         DriverResponse::Handshake {
@@ -753,11 +769,17 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
             request_id,
             value,
             cursor,
+            disposition,
             ..
         } => {
             valid_id(request_id)?;
             validate_values_with_list_bound(std::iter::once(value), 0, MAX_RESPONSE_ROWS)?;
-            if cursor.as_ref().is_some_and(|value| value.len() > 16_384) {
+            let valid_disposition = match disposition.as_deref() {
+                None | Some("page") => true,
+                Some("bounded_progress") => cursor.as_ref().is_some_and(|value| !value.is_empty()),
+                Some(_) => false,
+            };
+            if !valid_disposition || cursor.as_ref().is_some_and(|value| value.len() > 16_384) {
                 return Err(ProtocolError::InvalidBounds);
             }
         }
@@ -871,6 +893,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                         symbol_path,
                         authorization_diagnostic,
                         idempotency_diagnostic,
+                        resource,
                         contract_lineage,
                         contract_version,
                         trace_id,
@@ -902,6 +925,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                                     )
                                     .is_none()
                             })
+                            || !valid_execution_resource(code, resource.as_deref())
                             || contract_lineage
                                 .as_ref()
                                 .is_some_and(|value| !is_public_symbol(value))
@@ -931,6 +955,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
             symbol_path,
             authorization_diagnostic,
             idempotency_diagnostic,
+            resource,
             contract_lineage,
             contract_version,
             trace_id,
@@ -961,6 +986,7 @@ fn validate_response(response: &DriverResponse) -> Result<(), ProtocolError> {
                     code != "RDB-COMMAND-0101"
                         || riffdb_errors::IdempotencyDiagnosticCode::from_str_name(value).is_none()
                 })
+                || !valid_execution_resource(code, resource.as_deref())
                 || contract_lineage
                     .as_ref()
                     .is_some_and(|value| !is_public_symbol(value))

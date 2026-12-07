@@ -1,19 +1,16 @@
 //! Candidate evaluation and visible-prefix selection share one bounded walk.
 
-use std::num::NonZeroU16;
-
-pub(super) fn collect_admitted_prefix<C, T, E>(
+pub(super) fn collect_candidate_prefix<C, T, E>(
     candidates: &[C],
-    admitted_limit: Option<NonZeroU16>,
+    mut stop_after: impl FnMut(&T, bool) -> bool,
     mut evaluate: impl FnMut(&C) -> Result<(T, bool), E>,
 ) -> Result<Vec<T>, E> {
     let mut observations = Vec::with_capacity(candidates.len());
-    let mut admitted = 0usize;
     for candidate in candidates {
         let (observation, allowed) = evaluate(candidate)?;
+        let complete = stop_after(&observation, allowed);
         observations.push(observation);
-        admitted += usize::from(allowed);
-        if admitted_limit.is_some_and(|limit| admitted == usize::from(limit.get())) {
+        if complete {
             break;
         }
     }
@@ -22,7 +19,25 @@ pub(super) fn collect_admitted_prefix<C, T, E>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
+
     use super::*;
+
+    fn collect_admitted_prefix<C, T, E>(
+        candidates: &[C],
+        admitted_limit: Option<NonZeroU16>,
+        evaluate: impl FnMut(&C) -> Result<(T, bool), E>,
+    ) -> Result<Vec<T>, E> {
+        let mut admitted = 0usize;
+        collect_candidate_prefix(
+            candidates,
+            |_, allowed| {
+                admitted += usize::from(allowed);
+                admitted_limit.is_some_and(|limit| admitted == usize::from(limit.get()))
+            },
+            evaluate,
+        )
+    }
 
     // req: END-003, END-007
     #[test]

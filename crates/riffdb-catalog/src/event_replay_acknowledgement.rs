@@ -308,13 +308,31 @@ impl ResolvedReactiveEventStream {
     where
         R: PartitionEventRouteReader + AuthoritativePointReader,
     {
+        self.read_acknowledgement_prefix_with_bounds(reader, after, target, limit, limit, max_pages)
+    }
+
+    /// Reads the same exact prefix with independent route-page and selected-item
+    /// bounds. A protected consumer applies the visible and hidden work limits
+    /// to the resulting observations before the acknowledgement can commit.
+    pub fn read_acknowledgement_prefix_with_bounds<R>(
+        &self,
+        reader: &R,
+        after: Option<EventId>,
+        target: EventId,
+        item_limit: NonZeroU16,
+        route_limit: NonZeroU16,
+        max_pages: u16,
+    ) -> Result<Option<ReactiveAcknowledgementPrefix>, AcknowledgementPrefixError>
+    where
+        R: PartitionEventRouteReader + AuthoritativePointReader,
+    {
         let page_limit =
-            EventRoutePageLimit::new(limit).map_err(|_| AcknowledgementPrefixError {
+            EventRoutePageLimit::new(route_limit).map_err(|_| AcknowledgementPrefixError {
                 error: EventReplayError::integrity(),
                 selected_any: false,
             })?;
         drive_acknowledgement_scan(
-            AcknowledgementPrefixScan::new(target, limit),
+            AcknowledgementPrefixScan::new(target, item_limit),
             EventReplayPosition::Initial { after },
             max_pages,
             |position, scan| self.scan_acknowledgement_page(reader, position, page_limit, scan),

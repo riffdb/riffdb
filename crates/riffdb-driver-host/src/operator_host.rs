@@ -165,6 +165,7 @@ impl OperatorDriverHost {
                     class_complete,
                     operation_complete,
                     page_hash: page_hash.to_vec(),
+                    bounded_progress: false,
                 };
                 let budget = AttemptBudget::new(maximum_attempts).expect("protocol bound");
                 let result = self

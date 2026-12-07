@@ -410,11 +410,15 @@ fn read_projection_status<S: CatalogRepository + ProjectionQueryReader + Clone>(
         return Ok(None);
     }
     let source = ProjectionReadSource::new(storage.clone(), registry, notifier.clone());
-    source
+    let result = source
         .status(identity)
         .map_err(map_projection_error)
         .and_then(map_status)
-        .map(Some)
+        .map(Some);
+    #[cfg(feature = "test-fixtures")]
+    let result =
+        result.map(|opt| opt.map(crate::columnar_lifecycle_probe::apply_projection_status));
+    result
 }
 
 pub(crate) fn active_projection_registry(

@@ -4,6 +4,7 @@ files
   riffdb/app/v1/application.proto
     import riffdb/v1/value.proto
     import riffdb/v1/common.proto
+    import riffdb/v1/error.proto
   riffdb/control/v1/control_plane_v1.proto
   riffdb/control/v1/control_rpc_v1.proto
     import riffdb/control/v1/control_plane_v1.proto
@@ -304,7 +305,7 @@ messages
     2 path repeated string
     3 public_type optional string proto3-optional oneof=_public_type
     4 source_span optional .riffdb.app.v1.ApplicationCatalogSourceSpan proto3-optional oneof=_source_span
-  riffdb.app.v1.ApplicationError fields=15
+  riffdb.app.v1.ApplicationError fields=16
     1 envelope_version optional uint32
     2 code optional .riffdb.app.v1.ApplicationErrorCode
     3 category optional .riffdb.app.v1.ApplicationErrorCategory
@@ -320,6 +321,7 @@ messages
     13 incident_id optional bytes proto3-optional oneof=_incident_id
     14 authorization_diagnostic optional string proto3-optional oneof=_authorization_diagnostic
     15 idempotency_diagnostic optional string proto3-optional oneof=_idempotency_diagnostic
+    16 execution_limit_resource optional .riffdb.v1.ExecutionLimitResource
   riffdb.app.v1.CheckQueryRequest fields=3
     1 contract optional .riffdb.app.v1.ContractSelector proto3-optional oneof=_contract
     2 source optional string
@@ -403,7 +405,7 @@ messages
     8 accepted_result_encodings repeated .riffdb.app.v1.NamedResultEncoding
     9 consistency optional .riffdb.app.v1.QueryConsistency
     100 request_id optional bytes
-  riffdb.app.v1.ExecuteQueryResponse fields=8
+  riffdb.app.v1.ExecuteQueryResponse fields=9
     1 identity optional .riffdb.app.v1.QueryIdentity
     2 outcome optional string
     3 application_head optional uint64
@@ -412,6 +414,7 @@ messages
     6 selected_result_encoding optional .riffdb.app.v1.NamedResultEncoding
     7 compact_result optional .riffdb.app.v1.CompactResultField proto3-optional oneof=_compact_result
     8 packed_result optional .riffdb.app.v1.PackedResultField proto3-optional oneof=_packed_result
+    9 disposition optional .riffdb.app.v1.QueryPageDisposition
   riffdb.app.v1.ExplainQueryRequest fields=5
     1 contract optional .riffdb.app.v1.ContractSelector proto3-optional oneof=_contract
     2 source optional string oneof=query
@@ -1525,7 +1528,7 @@ messages
     5 entity_transitions repeated .riffdb.storage.v1.StoredCommittedEntityTransitionV1
     6 command_prefix_evidence optional bytes
     7 saga_compensation optional .riffdb.storage.v1.SagaCompensationAuditTargetV1
-  riffdb.storage.v1.StoredCommandCapsuleV9 fields=8
+  riffdb.storage.v1.StoredCommandCapsuleV9 fields=9
     1 base optional .riffdb.storage.v1.StoredCommandCapsuleV1
     2 events repeated .riffdb.storage.v1.StoredDurableEventVariantV1
     3 index_generation_transitions repeated .riffdb.storage.v1.StoredIndexGenerationTransitionV1
@@ -1534,6 +1537,7 @@ messages
     6 command_prefix_evidence optional bytes
     7 saga_compensation optional .riffdb.storage.v1.SagaCompensationAuditTargetV1
     8 lineage_id optional bytes
+    9 released_causing_event_rank optional uint32 proto3-optional oneof=_released_causing_event_rank
   riffdb.storage.v1.StoredCommandCausationV1 fields=2
     1 causing_event_id optional .riffdb.storage.v1.EventIdV1
     2 root_request_id optional bytes
@@ -1831,9 +1835,10 @@ messages
   riffdb.storage.v1.StoredExecutionFailedV3 fields=2
     1 pending optional .riffdb.storage.v1.StoredPendingAdmissionV3
     2 code optional .riffdb.storage.v1.ExecutionFailureCodeV1
-  riffdb.storage.v1.StoredExecutionFailedV4 fields=2
+  riffdb.storage.v1.StoredExecutionFailedV4 fields=3
     1 pending optional .riffdb.storage.v1.StoredPendingAdmissionV4
     2 code optional .riffdb.storage.v1.ExecutionFailureCodeV1
+    3 resource optional .riffdb.storage.v1.StoredExecutionResourceV1 proto3-optional oneof=_resource
   riffdb.storage.v1.StoredGenerationSourceBaseV1 fields=3
     1 source optional .riffdb.storage.v1.ProjectionSourceReferenceV1
     2 generation optional uint64
@@ -1906,9 +1911,10 @@ messages
   riffdb.storage.v1.StoredOutcomeV3 fields=2
     1 base optional .riffdb.storage.v1.StoredOutcomeV2
     2 canonical_service_values optional bytes
-  riffdb.storage.v1.StoredOutcomeV4 fields=2
+  riffdb.storage.v1.StoredOutcomeV4 fields=3
     1 base optional .riffdb.storage.v1.StoredOutcomeV3
     2 lineage_id optional bytes
+    3 released_causing_event_rank optional uint32 proto3-optional oneof=_released_causing_event_rank
   riffdb.storage.v1.StoredPendingAdmissionV1 fields=8
     1 identity optional .riffdb.storage.v1.IdempotencyIdentityV1
     2 canonical_input_hash optional bytes
@@ -1924,9 +1930,10 @@ messages
   riffdb.storage.v1.StoredPendingAdmissionV3 fields=2
     1 base optional .riffdb.storage.v1.StoredPendingAdmissionV2
     2 canonical_service_values optional bytes
-  riffdb.storage.v1.StoredPendingAdmissionV4 fields=2
+  riffdb.storage.v1.StoredPendingAdmissionV4 fields=3
     1 base optional .riffdb.storage.v1.StoredPendingAdmissionV3
     2 lineage_id optional bytes
+    3 released_causing_event_rank optional uint32 proto3-optional oneof=_released_causing_event_rank
   riffdb.storage.v1.StoredPrimaryFenceAdministrationV1 fields=9
     1 administration_sequence optional uint64
     2 timestamp optional .riffdb.storage.v1.TimestampV1
@@ -2400,7 +2407,7 @@ messages
     11 canonical_receipt_json optional bytes
     12 manifest_hash optional bytes
     13 receipt_hash optional bytes
-  riffdb.v1.ApplicationExportPage fields=8
+  riffdb.v1.ApplicationExportPage fields=9
     1 operation_id optional bytes
     2 page_number optional uint64
     3 record_class optional .riffdb.v1.ApplicationExportRecordClass
@@ -2409,6 +2416,7 @@ messages
     6 class_complete optional bool
     7 operation_complete optional bool
     8 page_hash optional bytes
+    9 bounded_progress optional bool
   riffdb.v1.ApplicationExportSelection fields=6
     1 contract_lineage optional string
     2 scope optional .riffdb.v1.CapabilityApplicationExportScope
@@ -2708,8 +2716,9 @@ messages
   riffdb.v1.ClusterVoterReplacement fields=2
     1 voter_node_id optional uint64
     2 learner_node_id optional uint64
-  riffdb.v1.CommandExecutionFailureDetails fields=1
+  riffdb.v1.CommandExecutionFailureDetails fields=2
     1 code optional .riffdb.v1.ExecutionFailureCode
+    2 resource optional .riffdb.v1.ExecutionLimitResource
   riffdb.v1.CommandExplain fields=11
     1 command_id optional uint32
     2 execution_class optional .riffdb.v1.ExecutionClass
@@ -4130,6 +4139,10 @@ enums
     3 QUERY_MODULE_DEPLOYMENT_OUTCOME_EXPECTED_ACTIVE_MISMATCH
     4 QUERY_MODULE_DEPLOYMENT_OUTCOME_VERSION_CONFLICT
     5 QUERY_MODULE_DEPLOYMENT_OUTCOME_CONTRACT_UNAVAILABLE
+  riffdb.app.v1.QueryPageDisposition values=3
+    0 QUERY_PAGE_DISPOSITION_UNSPECIFIED
+    1 QUERY_PAGE_DISPOSITION_PAGE
+    2 QUERY_PAGE_DISPOSITION_BOUNDED_PROGRESS
   riffdb.app.v1.ReactiveModuleDeploymentOutcome values=6
     0 REACTIVE_MODULE_DEPLOYMENT_OUTCOME_UNSPECIFIED
     1 REACTIVE_MODULE_DEPLOYMENT_OUTCOME_PUBLISHED
@@ -4390,6 +4403,9 @@ enums
     0 STORED_COMMAND_AUDIT_MEMBER_UNSPECIFIED
     1 STORED_COMMAND_AUDIT_MEMBER_STARTED
     2 STORED_COMMAND_AUDIT_MEMBER_TERMINAL
+  riffdb.storage.v1.StoredExecutionResourceV1 values=2
+    0 STORED_EXECUTION_RESOURCE_V1_UNSPECIFIED
+    1 STORED_EXECUTION_RESOURCE_V1_HIDDEN_WORK_CEILING
   riffdb.storage.v1.StoredPromotionRetirementAdministrationV1.ReceiptEvidence values=3
     0 RECEIPT_EVIDENCE_UNSPECIFIED
     1 RECEIPT_EVIDENCE_JOINED
@@ -4720,6 +4736,9 @@ enums
     1 EXECUTION_FAILURE_CODE_ARITHMETIC_FAULT
     2 EXECUTION_FAILURE_CODE_RESOURCE_LIMIT
     3 EXECUTION_FAILURE_CODE_UNIQUE_CONFLICT
+  riffdb.v1.ExecutionLimitResource values=2
+    0 EXECUTION_LIMIT_RESOURCE_UNSPECIFIED
+    1 EXECUTION_LIMIT_RESOURCE_HIDDEN_WORK_CEILING
   riffdb.v1.FixedToolKind values=32
     0 FIXED_TOOL_KIND_UNSPECIFIED
     1 FIXED_TOOL_KIND_VALIDATE_CONTRACT

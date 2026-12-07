@@ -407,11 +407,7 @@ async fn check_grpc_and_rust(
                 Ok((*id, label.clone()))
             })
             .collect::<TestResult<Vec<_>>>()?;
-        let disposition = if format!("{result:?}").contains("disposition: BoundedProgress") {
-            "bounded_progress"
-        } else {
-            "page"
-        };
+        let disposition = result.disposition.as_str();
         if let Some(ref next) = result.next_cursor {
             check_cursor_opacity("grpc+rust-client", next)?;
         }

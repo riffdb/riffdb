@@ -134,6 +134,11 @@ fn locate_riffdb_cli() -> PathBuf {
 fn a_protected_scan_over_an_unaligned_index_warns_with_a_span() {
     let bundle = compile_contract_source(UNALIGNED_CONTRACT)
         .expect("unaligned protected selector must warn without failing compilation");
+    let warnings = riffdb_contract_compiler::policy_index_alignment::selector_warnings(
+        UNALIGNED_CONTRACT,
+        &bundle,
+    );
+    assert_eq!(warnings.len(), 1, "only the unaligned selector warns");
     let recompiled =
         compile_contract_source(UNALIGNED_CONTRACT).expect("compile without collecting advisories");
     assert_eq!(recompiled.canonical_bytes(), bundle.canonical_bytes());

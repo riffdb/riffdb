@@ -5,6 +5,7 @@
 mod event_candidate_prefix;
 mod exact_result_set;
 mod page_budget;
+mod query_scan_page;
 mod stddev_u256;
 mod storage_executor;
 #[doc(hidden)]
@@ -17,6 +18,7 @@ use stddev_u256::{
 
 pub use exact_result_set::*;
 pub use page_budget::*;
+pub use query_scan_page::QueryScanPage;
 pub use storage_executor::*;
 pub use tokenized_text::*;
 
@@ -1192,30 +1194,6 @@ impl QueryStepRows {
     }
 }
 
-/// Owned result of one bounded index access inside the current read view.
-#[derive(Clone, Debug)]
-pub struct QueryScanPage {
-    rows: Vec<QueryRow>,
-    pub(crate) shared_rows: Option<Arc<[QueryRow]>>,
-    epoch: u64,
-    scanned_rows: u64,
-    point_reads: u64,
-    continuation: Option<Vec<u8>>,
-    pub(crate) predicates_verified: bool,
-}
-
-impl PartialEq for QueryScanPage {
-    fn eq(&self, other: &Self) -> bool {
-        self.rows_slice() == other.rows_slice()
-            && self.epoch == other.epoch
-            && self.scanned_rows == other.scanned_rows
-            && self.point_reads == other.point_reads
-            && self.continuation == other.continuation
-    }
-}
-
-impl Eq for QueryScanPage {}
-
 /// One complete, policy-filtered long-pattern candidate population observed at an exact epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LongPatternCandidateBatch {
@@ -1361,147 +1339,6 @@ impl LongPatternCandidateBatch {
             && merged.scanned_rows <= maximum_scanned_rows
             && merged.verification_bytes <= maximum_verification_bytes)
             .then_some(merged)
-    }
-}
-
-impl QueryScanPage {
-    #[inline]
-    pub(crate) fn rows_slice(&self) -> &[QueryRow] {
-        match &self.shared_rows {
-            Some(shared) => shared,
-            None => &self.rows,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn rows_len(&self) -> usize {
-        self.rows_slice().len()
-    }
-
-    #[inline]
-    pub(crate) fn into_step_rows(self) -> QueryStepRows {
-        match self.shared_rows {
-            Some(shared) => QueryStepRows::Shared(shared),
-            None => QueryStepRows::Owned(self.rows),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn into_rows_vec(self) -> Vec<QueryRow> {
-        match self.shared_rows {
-            Some(shared) => shared.as_ref().to_vec(),
-            None => self.rows,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn shared_verified(
-        shared_rows: Arc<[QueryRow]>,
-        epoch: u64,
-        scanned_rows: u64,
-        point_reads: u64,
-        continuation: Option<Vec<u8>>,
-    ) -> Option<Self> {
-        (continuation
-            .as_ref()
-            .is_none_or(|value| !value.is_empty() && value.len() <= MAX_QUERY_CONTINUATION_BYTES)
-            && (continuation.is_none() || scanned_rows > 0))
-            .then_some(Self {
-                rows: Vec::new(),
-                shared_rows: Some(shared_rows),
-                epoch,
-                scanned_rows,
-                point_reads,
-                continuation,
-                predicates_verified: true,
-            })
-    }
-
-    /// Constructs an exact-end page.
-    #[must_use]
-    pub fn exact_end(rows: Vec<QueryRow>, epoch: u64) -> Self {
-        let work = rows.len() as u64;
-        Self {
-            scanned_rows: work,
-            point_reads: work,
-            rows,
-            shared_rows: None,
-            epoch,
-            continuation: None,
-            predicates_verified: false,
-        }
-    }
-
-    /// Constructs an exact-end policy-filtered page while retaining physical
-    /// candidate work. Denied rows never enter `rows`, but they remain charged
-    /// to the compiler-bounded scan ceiling.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn policy_exact_end(rows: Vec<QueryRow>, epoch: u64, scanned_rows: u64) -> Option<Self> {
-        let point_reads = rows.len() as u64;
-        (scanned_rows >= point_reads).then_some(Self {
-            rows,
-            shared_rows: None,
-            epoch,
-            scanned_rows,
-            point_reads,
-            continuation: None,
-            predicates_verified: false,
-        })
-    }
-
-    /// Constructs a non-final page with explicit physical progress.
-    ///
-    /// Construction does not enforce `MAX_QUERY_SCANNED_ROWS`; the closed
-    /// executor classifies an over-scan as [`QueryExecutionError::BoundExceeded`]
-    /// so adapters never map a knowable page bound into an integrity fault.
-    pub fn continued(
-        rows: Vec<QueryRow>,
-        epoch: u64,
-        scanned_rows: u64,
-        continuation: Vec<u8>,
-    ) -> Option<Self> {
-        let point_reads = rows.len() as u64;
-        (!continuation.is_empty()
-            && continuation.len() <= MAX_QUERY_CONTINUATION_BYTES
-            && scanned_rows > 0)
-            .then_some(Self {
-                rows,
-                shared_rows: None,
-                epoch,
-                scanned_rows,
-                point_reads,
-                continuation: Some(continuation),
-                predicates_verified: false,
-            })
-    }
-
-    /// Constructs one backend-reported page for conformance and fault tests.
-    ///
-    /// The executor independently reconciles these counts with the returned
-    /// rows and the plan fuel; this constructor intentionally performs only
-    /// structural bounds checks (not the scan ceiling).
-    #[doc(hidden)]
-    pub fn reported(
-        rows: Vec<QueryRow>,
-        epoch: u64,
-        scanned_rows: u64,
-        point_reads: u64,
-        continuation: Option<Vec<u8>>,
-    ) -> Option<Self> {
-        (continuation
-            .as_ref()
-            .is_none_or(|value| !value.is_empty() && value.len() <= MAX_QUERY_CONTINUATION_BYTES)
-            && (continuation.is_none() || scanned_rows > 0))
-            .then_some(Self {
-                rows,
-                shared_rows: None,
-                epoch,
-                scanned_rows,
-                point_reads,
-                continuation,
-                predicates_verified: false,
-            })
     }
 }
 
@@ -2115,6 +1952,7 @@ pub struct QueryOwnedSnapshot {
     covered_result: Option<CoveredQueryResultV1>,
     continuation_binding: Option<String>,
     continuation: Option<Vec<u8>>,
+    bounded_progress: bool,
     cache_pinned: bool,
 }
 
@@ -2127,6 +1965,7 @@ impl PartialEq for QueryOwnedSnapshot {
             && self.covered_result == other.covered_result
             && self.continuation_binding == other.continuation_binding
             && self.continuation == other.continuation
+            && self.bounded_progress == other.bounded_progress
     }
 }
 
@@ -2183,6 +2022,12 @@ impl QueryOwnedSnapshot {
         self.continuation.as_deref()
     }
 
+    /// Whether the snapshot stopped at the protected scan's hidden-work ceiling.
+    #[must_use]
+    pub const fn is_bounded_progress(&self) -> bool {
+        self.bounded_progress
+    }
+
     /// Binding whose ordered access produced the continuation.
     #[must_use]
     pub fn continuation_binding(&self) -> Option<&str> {
@@ -2228,6 +2073,8 @@ impl QueryOwnedSnapshot {
 /// Closed, safe executor failure classification.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryExecutionError {
+    /// A protected scan reached its hidden-work ceiling without a resumable answer.
+    HiddenWorkCeiling,
     /// Required submitted parameter is absent.
     MissingParameter {
         /// Safe parameter name.
@@ -2517,6 +2364,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
         let mut index_epochs = BTreeMap::new();
         let mut continuation_binding = None;
         let mut continuation = None;
+        let mut bounded_progress = false;
         let mut paged_bindings = BTreeSet::<String>::new();
         let mut provider_history_incarnation = None;
         let mut paged_rows_produced = 0usize;
@@ -2738,6 +2586,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                                     covered_result: None,
                                     continuation_binding: None,
                                     continuation: None,
+                                    bounded_progress: false,
                                     cache_pinned: false,
                                 },
                             )
@@ -2797,6 +2646,9 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                         let page = view
                             .scan(step, &local, limit, None, false, policy)
                             .map_err(|error| map_view_error(view, &error))?;
+                        if page.bounded_progress {
+                            return Err(QueryExecutionError::HiddenWorkCeiling);
+                        }
                         if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
                             || page.rows_len() as u64 > limit
                             || page.point_reads != page.rows_len() as u64
@@ -2905,6 +2757,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                                         point_reads: batch.point_reads,
                                         continuation: batch.continuation,
                                         predicates_verified: true,
+                                        bounded_progress: false,
                                     },
                                     true,
                                 )
@@ -2934,6 +2787,15 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                             .is_some_and(|value| value.len() > MAX_QUERY_CONTINUATION_BYTES)
                     {
                         return Err(QueryExecutionError::BoundExceeded);
+                    }
+                    if page.bounded_progress {
+                        if step.cursor_parameter().is_none()
+                            || Some(step_index) != paged_step_idx
+                            || !program.surface().aggregates().is_empty()
+                        {
+                            return Err(QueryExecutionError::HiddenWorkCeiling);
+                        }
+                        bounded_progress = true;
                     }
                     if complete_candidate_source && page.continuation.is_some() {
                         return Err(QueryExecutionError::BoundExceeded);
@@ -3444,6 +3306,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                         covered_result: None,
                         continuation_binding: None,
                         continuation: None,
+                        bounded_progress: false,
                         cache_pinned: false,
                     },
                 )
@@ -3616,6 +3479,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                 covered_result: None,
                 continuation_binding,
                 continuation,
+                bounded_progress,
                 cache_pinned: false,
             },
         )?;
@@ -3759,6 +3623,7 @@ fn execute_covered_page_in_snapshot<V: QueryReadView>(
             }),
             continuation_binding,
             continuation,
+            bounded_progress: false,
             cache_pinned: false,
         },
     )

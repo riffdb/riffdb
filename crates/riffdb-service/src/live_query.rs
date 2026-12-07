@@ -66,6 +66,8 @@ pub const LIVE_QUERY_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
 /// keepalive `Checkpoint` update so client drivers with bounded poll deadlines
 /// (such as the 30 s default) never expire idle live-query streams.
 const LIVE_QUERY_IDLE_HEARTBEAT_TICKS: u32 = 10;
+const LIVE_QUERY_HEARTBEAT_INTERVAL: Duration =
+    LIVE_QUERY_REVALIDATION_INTERVAL.saturating_mul(LIVE_QUERY_IDLE_HEARTBEAT_TICKS);
 
 /// Why a complete bounded result replaced retained client state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,6 +355,18 @@ fn row_policy_partition_might_be_affected(
             .any(|partition| partition == commit_partition)
 }
 
+#[derive(Clone, Copy)]
+enum LiveQueryClosure {
+    Terminal(LiveQueryTerminalReason),
+    HiddenWorkCeiling,
+}
+
+impl From<LiveQueryTerminalReason> for LiveQueryClosure {
+    fn from(reason: LiveQueryTerminalReason) -> Self {
+        Self::Terminal(reason)
+    }
+}
+
 struct ServiceLiveQuerySubscription {
     service: Arc<RiffDbServiceInner>,
     context: RequestContext,
@@ -366,8 +380,9 @@ struct ServiceLiveQuerySubscription {
     last_acknowledged: Option<CommitSequence>,
     pending_upper: Option<CommitSequence>,
     initial: Option<LiveQueryUpdate>,
-    terminal: Option<LiveQueryTerminal>,
+    terminal: Option<LiveQueryClosure>,
     idle_revalidations: u32,
+    last_delivery_at: Instant,
 }
 
 impl LiveQuerySubscription for ServiceLiveQuerySubscription {
@@ -375,20 +390,21 @@ impl LiveQuerySubscription for ServiceLiveQuerySubscription {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = ServiceResult<LiveQueryUpdate>> + Send + '_>> {
         Box::pin(async move {
-            let update = self.next_update().await;
+            let update = self.next_update().await?;
             if let Err(failure) = ensure_response_budget(&update) {
                 self.release();
                 return Err(failure);
             }
+            self.last_delivery_at = Instant::now();
             Ok(update)
         })
     }
 }
 
 impl ServiceLiveQuerySubscription {
-    async fn next_update(&mut self) -> LiveQueryUpdate {
-        if let Some(terminal) = self.terminal {
-            return LiveQueryUpdate::Terminal(terminal);
+    async fn next_update(&mut self) -> ServiceResult<LiveQueryUpdate> {
+        if let Some(closure) = self.terminal {
+            return self.closed_update(closure);
         }
         if self.initial.is_some() {
             match self.current_definition_matches().await {
@@ -399,13 +415,40 @@ impl ServiceLiveQuerySubscription {
             if let Err(reason) = self.authorized_now() {
                 return self.end(reason);
             }
-            return self
+            return Ok(self
                 .initial
                 .take()
-                .expect("initial update was checked as present");
+                .expect("initial update was checked as present"));
         }
         loop {
-            match self.next_sequence().await {
+            // Raw notifications are private to a protected watch. They cannot
+            // postpone a keepalive or change the frontier it carries.
+            let protected_heartbeat_at = if self.prepared.row_policy_protected {
+                let Some(deadline) = self
+                    .last_delivery_at
+                    .checked_add(LIVE_QUERY_HEARTBEAT_INTERVAL)
+                else {
+                    return self.end(LiveQueryTerminalReason::IntegrityFailure);
+                };
+                if Instant::now() >= deadline {
+                    let next = match self.execute_current().await {
+                        Ok(next) => next,
+                        Err(reason) => return self.end(reason),
+                    };
+                    if next.application_head() < self.last_frontier.application_head() {
+                        return self.end(LiveQueryTerminalReason::IntegrityFailure);
+                    }
+                    return if self.visible_value_changed(&next) {
+                        self.publish_result(next)
+                    } else {
+                        self.checkpoint()
+                    };
+                }
+                Some(deadline)
+            } else {
+                None
+            };
+            match self.next_sequence(protected_heartbeat_at).await {
                 Ok(Some(sequence)) => {
                     let commit = match self.read_commit(sequence).await {
                         Ok(commit) => commit,
@@ -420,6 +463,9 @@ impl ServiceLiveQuerySubscription {
                     if !self.prepared.commit_is_relevant(&commit) {
                         if !self.acknowledge(sequence) {
                             return self.end(LiveQueryTerminalReason::IntegrityFailure);
+                        }
+                        if self.prepared.row_policy_protected {
+                            continue;
                         }
                         let frontier = match LiveQueryFrontier::new(
                             self.service.identity.history_incarnation(),
@@ -437,10 +483,10 @@ impl ServiceLiveQuerySubscription {
                             None => return self.end(LiveQueryTerminalReason::IntegrityFailure),
                         };
                         self.last_frontier = frontier;
-                        return LiveQueryUpdate::Checkpoint(LiveQueryCheckpoint {
+                        return Ok(LiveQueryUpdate::Checkpoint(LiveQueryCheckpoint {
                             frontier,
                             cursor,
-                        });
+                        }));
                     }
                     let next = match self.execute_current().await {
                         Ok(next) => next,
@@ -452,51 +498,17 @@ impl ServiceLiveQuerySubscription {
                     if next.application_head() < sequence.get() {
                         return self.end(LiveQueryTerminalReason::IntegrityFailure);
                     }
-                    let frontier = match LiveQueryFrontier::new(
-                        self.service.identity.history_incarnation(),
-                        next.application_head(),
-                    ) {
-                        Some(frontier) => frontier,
-                        None => return self.end(LiveQueryTerminalReason::IntegrityFailure),
-                    };
-                    let cursor = match encode_live_cursor(
-                        &self.prepared.cursor_binding(),
-                        frontier,
-                        self.cursor_expires_at,
-                    ) {
-                        Some(cursor) => cursor,
-                        None => return self.end(LiveQueryTerminalReason::IntegrityFailure),
-                    };
-                    let update = diff_or_reset(
-                        self.last_result
-                            .as_ref()
-                            .expect("nonterminal live query retains its last result"),
-                        next.clone(),
-                        self.prepared.live_plan.update_strategy(),
-                        frontier,
-                        cursor,
-                    );
-                    self.last_result = Some(next);
-                    self.last_frontier = frontier;
-                    self.idle_revalidations = 0;
-                    return update;
+                    if self.prepared.row_policy_protected && !self.visible_value_changed(&next) {
+                        continue;
+                    }
+                    return self.publish_result(next);
                 }
                 Ok(None) => {
-                    if self.idle_revalidations >= LIVE_QUERY_IDLE_HEARTBEAT_TICKS {
+                    if !self.prepared.row_policy_protected
+                        && self.idle_revalidations >= LIVE_QUERY_IDLE_HEARTBEAT_TICKS
+                    {
                         self.idle_revalidations = 0;
-                        let frontier = self.last_frontier;
-                        let cursor = match encode_live_cursor(
-                            &self.prepared.cursor_binding(),
-                            frontier,
-                            self.cursor_expires_at,
-                        ) {
-                            Some(cursor) => cursor,
-                            None => return self.end(LiveQueryTerminalReason::IntegrityFailure),
-                        };
-                        return LiveQueryUpdate::Checkpoint(LiveQueryCheckpoint {
-                            frontier,
-                            cursor,
-                        });
+                        return self.checkpoint();
                     }
                     continue;
                 }
@@ -505,7 +517,65 @@ impl ServiceLiveQuerySubscription {
         }
     }
 
-    async fn next_sequence(&mut self) -> Result<Option<CommitSequence>, LiveQueryTerminalReason> {
+    fn visible_value_changed(&self, next: &ExecuteSymbolicQueryResult) -> bool {
+        let previous = self
+            .last_result
+            .as_ref()
+            .expect("nonterminal live query retains its last result");
+        previous.outcome() != next.outcome() || previous.fields() != next.fields()
+    }
+
+    fn publish_result(
+        &mut self,
+        next: ExecuteSymbolicQueryResult,
+    ) -> ServiceResult<LiveQueryUpdate> {
+        let Some(frontier) = LiveQueryFrontier::new(
+            self.service.identity.history_incarnation(),
+            next.application_head(),
+        ) else {
+            return self.end(LiveQueryTerminalReason::IntegrityFailure);
+        };
+        let Some(cursor) = encode_live_cursor(
+            &self.prepared.cursor_binding(),
+            frontier,
+            self.cursor_expires_at,
+        ) else {
+            return self.end(LiveQueryTerminalReason::IntegrityFailure);
+        };
+        let update = diff_or_reset(
+            self.last_result
+                .as_ref()
+                .expect("nonterminal live query retains its last result"),
+            next.clone(),
+            self.prepared.live_plan.update_strategy(),
+            frontier,
+            cursor,
+        );
+        self.last_result = Some(next);
+        self.last_frontier = frontier;
+        self.idle_revalidations = 0;
+        Ok(update)
+    }
+
+    fn checkpoint(&mut self) -> ServiceResult<LiveQueryUpdate> {
+        let frontier = self.last_frontier;
+        let Some(cursor) = encode_live_cursor(
+            &self.prepared.cursor_binding(),
+            frontier,
+            self.cursor_expires_at,
+        ) else {
+            return self.end(LiveQueryTerminalReason::IntegrityFailure);
+        };
+        Ok(LiveQueryUpdate::Checkpoint(LiveQueryCheckpoint {
+            frontier,
+            cursor,
+        }))
+    }
+
+    async fn next_sequence(
+        &mut self,
+        protected_heartbeat_at: Option<Instant>,
+    ) -> Result<Option<CommitSequence>, LiveQueryTerminalReason> {
         if let Some(upper) = self.pending_upper {
             let next = self
                 .last_acknowledged
@@ -525,6 +595,7 @@ impl ServiceLiveQuerySubscription {
             self.context.control(),
             scheduler.as_ref(),
             self.lifetime_deadline,
+            protected_heartbeat_at,
             source.next(),
         )
         .await
@@ -620,13 +691,11 @@ impl ServiceLiveQuerySubscription {
         Ok(snapshot)
     }
 
-    async fn execute_current(
-        &mut self,
-    ) -> Result<ExecuteSymbolicQueryResult, LiveQueryTerminalReason> {
+    async fn execute_current(&mut self) -> Result<ExecuteSymbolicQueryResult, LiveQueryClosure> {
         const MAX_CATALOG_REBIND_RETRIES: u8 = 4;
         for attempt in 0..=MAX_CATALOG_REBIND_RETRIES {
             if !self.current_definition_matches().await? {
-                return Err(LiveQueryTerminalReason::DefinitionChanged);
+                return Err(LiveQueryTerminalReason::DefinitionChanged.into());
             }
             let authorization = self
                 .authorize_application_query()
@@ -651,7 +720,7 @@ impl ServiceLiveQuerySubscription {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     if !self.current_definition_matches().await? {
-                        return Err(LiveQueryTerminalReason::DefinitionChanged);
+                        return Err(LiveQueryTerminalReason::DefinitionChanged.into());
                     }
                     if matches!(error, QueryExecutionError::BackendIntegrity)
                         && self.prepared.catalog.pointer() != &prior_pointer
@@ -659,7 +728,12 @@ impl ServiceLiveQuerySubscription {
                     {
                         continue;
                     }
-                    return Err(map_live_execution(error));
+                    return Err(match error {
+                        QueryExecutionError::HiddenWorkCeiling => {
+                            LiveQueryClosure::HiddenWorkCeiling
+                        }
+                        other => map_live_execution(other).into(),
+                    });
                 }
             };
             // A static top-N query is one complete watched value even when the
@@ -668,7 +742,7 @@ impl ServiceLiveQuerySubscription {
             // re-executes this same first bounded page rather than following or
             // exposing the engine continuation.
             if !self.current_definition_matches().await? {
-                return Err(LiveQueryTerminalReason::DefinitionChanged);
+                return Err(LiveQueryTerminalReason::DefinitionChanged.into());
             }
             self.authorized_now()?;
             let result = ExecuteSymbolicQueryResult::from_named_snapshot(
@@ -678,11 +752,11 @@ impl ServiceLiveQuerySubscription {
                 (self.prepared.pinned_bundle.enum_variant_names()).clone(),
             );
             if !result.all_enum_variants_present() {
-                return Err(LiveQueryTerminalReason::DefinitionChanged);
+                return Err(LiveQueryTerminalReason::DefinitionChanged.into());
             }
             return Ok(result);
         }
-        Err(LiveQueryTerminalReason::ServiceUnavailable)
+        Err(LiveQueryTerminalReason::ServiceUnavailable.into())
     }
 
     async fn current_definition_matches(&mut self) -> Result<bool, LiveQueryTerminalReason> {
@@ -788,16 +862,28 @@ impl ServiceLiveQuerySubscription {
         )
     }
 
-    fn end(&mut self, reason: LiveQueryTerminalReason) -> LiveQueryUpdate {
-        let terminal = LiveQueryTerminal {
-            reason,
-            last_frontier: self.last_frontier,
-        };
-        self.terminal = Some(terminal);
+    fn end(&mut self, closure: impl Into<LiveQueryClosure>) -> ServiceResult<LiveQueryUpdate> {
+        let closure = closure.into();
+        self.terminal = Some(closure);
         self.initial = None;
         self.last_result = None;
         self.release();
-        LiveQueryUpdate::Terminal(terminal)
+        self.closed_update(closure)
+    }
+
+    fn closed_update(&self, closure: LiveQueryClosure) -> ServiceResult<LiveQueryUpdate> {
+        match closure {
+            LiveQueryClosure::Terminal(reason) => {
+                Ok(LiveQueryUpdate::Terminal(LiveQueryTerminal {
+                    reason,
+                    last_frontier: self.last_frontier,
+                }))
+            }
+            LiveQueryClosure::HiddenWorkCeiling => Err(PublicError::execution_resource_limit(
+                riffdb_errors::ExecutionLimitResource::HiddenWorkCeiling,
+            )
+            .into()),
+        }
     }
 
     fn release(&mut self) {
@@ -1129,6 +1215,7 @@ async fn establish_live_query(
         initial: Some(initial),
         terminal: None,
         idle_revalidations: 0,
+        last_delivery_at: Instant::now(),
     };
     Ok(WatchLiveNamedQueryResult::new(Box::new(subscription)))
 }
@@ -1409,6 +1496,7 @@ fn map_live_execution(error: QueryExecutionError) -> LiveQueryTerminalReason {
         | QueryExecutionError::InvalidParameter { .. }
         | QueryExecutionError::StaleCursor
         | QueryExecutionError::InvalidContinuation
+        | QueryExecutionError::HiddenWorkCeiling
         | QueryExecutionError::BackendLimitExceeded
         | QueryExecutionError::BoundExceeded
         | QueryExecutionError::AggregateOverflow
@@ -1476,6 +1564,7 @@ async fn wait_live_notification<F>(
     control: &crate::RequestControl,
     deadline_scheduler: &dyn crate::RequestDeadlineScheduler,
     lifetime_deadline: Instant,
+    protected_heartbeat_at: Option<Instant>,
     future: F,
 ) -> Result<LiveNotificationWait<F::Output>, LiveStreamWaitError>
 where
@@ -1488,6 +1577,8 @@ where
     let revalidate_at = Instant::now()
         .checked_add(LIVE_QUERY_REVALIDATION_INTERVAL)
         .ok_or(LiveStreamWaitError::Lifetime)?;
+    let revalidate_at =
+        protected_heartbeat_at.map_or(revalidate_at, |heartbeat| heartbeat.min(revalidate_at));
     let mut revalidate = deadline_scheduler.wait_until(revalidate_at);
     poll_fn(|context| {
         if control.is_cancelled() || Pin::as_mut(&mut cancelled).poll(context).is_ready() {
@@ -2192,7 +2283,8 @@ const fn row_policy_resolution_failure(
             LiveQueryTerminalReason::AuthorizationChanged
         }
         QueryRowPolicyContextErrorV1::InvalidRelationshipPlan
-        | QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet => {
+        | QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet
+        | QueryRowPolicyContextErrorV1::ProjectedAdmissionLimit => {
             LiveQueryTerminalReason::IntegrityFailure
         }
     }

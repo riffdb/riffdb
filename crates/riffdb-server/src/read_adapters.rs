@@ -36,8 +36,8 @@ use riffdb_service::{
     DeclaredOutcomeView, DurableEventView, ExactNamedQueryRequest, OutcomeLocatorDigestEvidence,
     PortAdmissionError, PortCapacityPermit, PortDriverStopped, PortFuture, PortReceipt,
     PresentCapabilityRevokeTargetSnapshot, ProvenanceClaimsView, QueryModuleReadError,
-    QueryModuleReadPort, ReactiveModuleReadError, ReactiveModuleReadPort, RequestControl,
-    ResolvedNamedQuery, SnapshotHeadProbe,
+    QueryModuleReadPort, ReactiveModuleReadError, ReactiveModuleReadPort,
+    ReleasedReplayEventPositions, RequestControl, ResolvedNamedQuery, SnapshotHeadProbe,
 };
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AdmissionLookupResultV1, AdmissionRepository, AuthoritativePointReader,
@@ -47,11 +47,12 @@ use riffdb_storage_api::{
     FilteredAuthoritativeIndexScanRequest, FilteredAuthoritativeScanReader, IdempotencyIdentity,
     IdempotencyKeyDigest, IdempotencyLookupCandidatesV1, IndexPartitionFilter,
     IndexPartitionFilterScope, IndexRangePrefixBuilder, IndexRangeTarget,
-    PartitionEventRouteReader, QueryModuleRepository, ReactiveModuleRepository, ReadableDigestKey,
-    ReadableIdempotencyDigestInventory, StorageError, StorageErrorKind, StorageScanLimit,
-    StoredAdmissionStateV1, StoredCommitRecordV1, StoredEntityRecordV1, StoredPendingAdmissionV1,
-    StoredProvenanceRecordV1, VectorEvidenceIndexRepository, VectorEvidenceIndexScanRequestV1,
-    VectorObservationRepository, VectorObservationTargetV1,
+    PartitionEventRouteReader, ProtectedEventReplayWork, QueryModuleRepository,
+    ReactiveModuleRepository, ReadableDigestKey, ReadableIdempotencyDigestInventory, StorageError,
+    StorageErrorKind, StorageScanLimit, StoredAdmissionStateV1, StoredCommitRecordV1,
+    StoredEntityRecordV1, StoredPendingAdmissionV1, StoredProvenanceRecordV1,
+    VectorEvidenceIndexRepository, VectorEvidenceIndexScanRequestV1, VectorObservationRepository,
+    VectorObservationTargetV1,
 };
 use riffdb_types::{
     CanonicalValue, CapabilityId, CommitSequence, ContractBundleHash, ContractLineage,
@@ -1240,11 +1241,17 @@ impl ServerAuthoritativeReadPort {
             // range is a programming defect, never damaged authoritative state.
             let limit = EventRoutePageLimit::new(limit.get())
                 .map_err(|_| AuthoritativeReadError::RequestDefect)?;
-            if let Some((observed_at, policy)) = protected {
+            if let Some(authority) = protected {
+                let (observed_at, policy, remaining_hidden, seek) = authority.into_parts();
                 let one = EventRoutePageLimit::new(std::num::NonZeroU16::MIN)
                     .map_err(|_| AuthoritativeReadError::RequestDefect)?;
                 let scan_request = match position {
                     EventReplayPosition::Initial { after } => {
+                        let after = match seek {
+                            Some(seek) => CommitSequence::new(seek.commit_sequence().get() - 1)
+                                .map(|sequence| riffdb_types::EventId::new(sequence, u32::MAX)),
+                            None => after,
+                        };
                         EventRouteScanRequestV1::initial(replay.partition_hash(), after, one)
                     }
                     EventReplayPosition::Continue(continuation) => {
@@ -1254,39 +1261,51 @@ impl ServerAuthoritativeReadPort {
                         EventRouteScanRequestV1::continuing(continuation, one)
                     }
                 };
-                // The fixed candidate work ceiling. Candidates are read in
-                // single-route pages, within the storage scan page bound.
-                let candidate_limit =
-                    riffdb_storage_redb::ProtectedEventReplayCandidateLimitV1::maximum();
+                let work = ProtectedEventReplayWork::new(
+                    replay.event_type_id(), limit, remaining_hidden, scan_request, seek,
+                ).map_err(|_| AuthoritativeReadError::RequestDefect)?;
+                // Bound the candidate prefix independently of storage's page size.
                 let mut candidate_request = scan_request;
                 let mut candidate_events = Vec::new();
                 let mut candidate_upper_fence = None;
-                for _ in 0..usize::from(candidate_limit.get().get()) {
+                let mut remaining = riffdb_storage_api::MAX_EVENT_POLICY_ADMISSION_OBSERVATIONS_V1;
+                while remaining != 0 {
+                    let batch = u16::try_from(remaining.min(riffdb_storage_api::MAX_SCAN_PAGE_ENTRIES))
+                        .ok()
+                        .and_then(std::num::NonZeroU16::new)
+                        .ok_or(AuthoritativeReadError::RequestDefect)?;
+                    let batch = EventRoutePageLimit::new(batch)
+                        .map_err(|_| AuthoritativeReadError::RequestDefect)?;
                     let page = event_storage
-                        .scan_partition_event_routes(candidate_request)
+                        .scan_partition_event_routes(candidate_request.with_limit(batch))
                         .map_err(map_storage_error)?;
+                    remaining -= page.items().len();
                     if candidate_upper_fence.is_none() {
                         candidate_upper_fence = Some(page.inclusive_upper());
                     }
                     candidate_events.extend(
                         page.items()
                             .iter()
-                            .map(|item| item.value())
-                            .filter(|route| route.event_type_id() == replay.event_type_id())
-                            .map(|route| route.event_id()),
+                            .map(|item| item.value().event_id()),
                     );
                     let Some(continuation) = page.continuation() else {
                         break;
                     };
                     candidate_request = EventRouteScanRequestV1::continuing(continuation, one);
                 }
+                let pending_cause = match scan_request {
+                    EventRouteScanRequestV1::Continue { continuation, .. } => continuation.pending_cause(),
+                    EventRouteScanRequestV1::Initial { .. } => None,
+                };
                 let admission = event_storage
                     .query_executor()
-                    .authorize_event_candidates_through_limit(
+                    .authorize_event_replay(
                         &candidate_events,
+                        replay.partition_hash(),
                         observed_at,
                         &policy,
-                        limit.get(),
+                        work.clone(),
+                        pending_cause,
                     )
                     .map_err(|error| match error {
                         riffdb_query_executor::QueryExecutionError::BackendUnavailable => {
@@ -1294,22 +1313,18 @@ impl ServerAuthoritativeReadPort {
                         }
                         _ => AuthoritativeReadError::Integrity,
                     })?;
-                let riffdb_query_executor::EventCandidateAuthorizationV1::Authorized(admission) =
-                    admission
-                else {
+                let Some(admission) = admission else {
                     return Ok(AuthoritativeEventReplayPage::AuthorizationChanged);
                 };
-                let admission =
-                    (*admission).through_admitted_limit(usize::from(limit.get().get()));
                 return match event_storage
                     .replay_protected_events(riffdb_storage_redb::ProtectedEventReplayV1 {
                         scan_request,
-                        event_type_id: replay.event_type_id(),
+                        work,
+                        cutoff: admission.cutoff,
                         return_limit: limit,
-                        candidate_limit,
                         history_incarnation,
                         observed_at,
-                        admission,
+                        admission: Arc::from(admission.fence),
                         candidate_upper_fence,
                     })
                     .map_err(map_storage_error)?
@@ -1318,7 +1333,7 @@ impl ServerAuthoritativeReadPort {
                         Ok(AuthoritativeEventReplayPage::AuthorizationChanged)
                     }
                     riffdb_storage_redb::ProtectedEventReplayResultV1::Page(page) => {
-                        let (items, continuation, inclusive_upper, disposition) =
+                        let (items, released_ids, continuation, inclusive_upper, disposition, hidden_work) =
                             page.into_parts();
                         let items = items
                             .into_iter()
@@ -1330,6 +1345,12 @@ impl ServerAuthoritativeReadPort {
                             })
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|error| map_event_replay_error(error.kind()))?;
+                        let released_ids = items.iter().zip(released_ids).map(|(item, event_id)| {
+                            let causing_event_id = admission.released_causes.get(&item.event_id())
+                                .copied()
+                                .ok_or(AuthoritativeReadError::Integrity)?;
+                            Ok(ReleasedReplayEventPositions { event_id, causing_event_id })
+                        }).collect::<Result<Vec<_>, AuthoritativeReadError>>()?;
                         let page = SymbolicEventReplayPage::from_policy_filtered_parts(
                             items,
                             continuation,
@@ -1343,7 +1364,7 @@ impl ServerAuthoritativeReadPort {
                                 AuthoritativeEventReplayDisposition::BoundedProgress
                             }
                         };
-                        Ok(AuthoritativeEventReplayPage::protected(page, disposition))
+                        Ok(AuthoritativeEventReplayPage::protected(page, disposition, released_ids, hidden_work))
                     }
                 };
             }
@@ -1749,10 +1770,13 @@ fn read_reactive_event_window(
         segments: riffdb_storage_redb::RedbSegmentMemo::default(),
     };
     let (stream, after, limit, history_incarnation) = request.into_parts();
-    let route_limit = EventRoutePageLimit::new(
-        std::num::NonZeroU16::new(limit).ok_or(AuthoritativeReadError::Integrity)?,
-    )
-    .map_err(|_| AuthoritativeReadError::Integrity)?;
+    let page_limit =
+        u16::try_from(usize::from(limit).min(riffdb_storage_api::MAX_SCAN_PAGE_ENTRIES))
+            .ok()
+            .and_then(std::num::NonZeroU16::new)
+            .ok_or(AuthoritativeReadError::Integrity)?;
+    let route_limit =
+        EventRoutePageLimit::new(page_limit).map_err(|_| AuthoritativeReadError::Integrity)?;
     let mut position = riffdb_catalog::EventReplayPosition::Initial { after };
     let mut selected = Vec::with_capacity(usize::from(limit));
     let mut last_scanned_upper = None;
@@ -1825,14 +1849,26 @@ fn read_reactive_acknowledgement_prefix(
         storage,
         segments: riffdb_storage_redb::RedbSegmentMemo::default(),
     };
-    let (stream, after, event_id, history_incarnation) = request.into_parts();
-    let limit = std::num::NonZeroU16::new(riffdb_service::MAX_CONSUMER_EVENT_WINDOW_ITEMS)
+    let (stream, after, event_id, history_incarnation, protected) = request.into_parts();
+    let limit = if protected {
+        riffdb_storage_api::MAX_PROTECTED_CONSUMER_WINDOW_ITEMS
+    } else {
+        usize::from(riffdb_service::MAX_CONSUMER_EVENT_WINDOW_ITEMS)
+    };
+    let item_limit = u16::try_from(limit)
+        .ok()
+        .and_then(std::num::NonZeroU16::new)
         .ok_or(AuthoritativeReadError::Integrity)?;
-    match stream.read_acknowledgement_prefix(
+    let route_limit = u16::try_from(limit.min(riffdb_storage_api::MAX_SCAN_PAGE_ENTRIES))
+        .ok()
+        .and_then(std::num::NonZeroU16::new)
+        .ok_or(AuthoritativeReadError::Integrity)?;
+    match stream.read_acknowledgement_prefix_with_bounds(
         &reader,
         after,
         event_id,
-        limit,
+        item_limit,
+        route_limit,
         MAX_REACTIVE_EVENT_WINDOW_ROUTE_PAGES,
     ) {
         Ok(prefix) => Ok(prefix),
@@ -2453,6 +2489,7 @@ fn map_admission_state(
             Ok(AuthoritativeOutcomeSnapshot::ExecutionFailed {
                 facts: outcome_facts(failure.pending())?,
                 code: failure.code(),
+                execution_resource: failure.execution_resource(),
             })
         }
     }

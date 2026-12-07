@@ -18,9 +18,9 @@ use riffdb_policy::{
     OutputClassification, PartitionConstraint, resolve_authorized_event_replay_row_policy_context,
 };
 use riffdb_types::{
-    ActorKind, CanonicalValue, ContractBundleHash, ContractLineage, ContractVersion, EventId,
-    PartitionScopeV1, PlanHash, ProvenanceId, RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1,
-    ServiceOperationV1, TenantScope, Timestamp,
+    ActorKind, CanonicalValue, ContractBundleHash, ContractLineage, ContractVersion,
+    EVENT_HIDDEN_WORK_CEILING, EventId, PartitionScopeV1, PlanHash, ProvenanceId, RequestId,
+    ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceOperationV1, TenantScope, Timestamp,
 };
 
 use crate::orchestration::{AuditScope, BegunInvocation};
@@ -432,6 +432,16 @@ impl SymbolicEvent {
             enum_variant_names: value.enum_variant_names().clone(),
         }
     }
+    pub(crate) const fn with_released_positions(
+        mut self,
+        event_id: EventId,
+        causing_event_id: Option<EventId>,
+    ) -> Self {
+        self.event_id = event_id;
+        self.causing_event_id = causing_event_id;
+        self
+    }
+
     /// Returns authoritative event identity.
     #[must_use]
     pub const fn event_id(&self) -> EventId {
@@ -597,6 +607,28 @@ pub struct AuthoritativeEventReplayRequest {
 pub struct ProtectedEventReplayAuthority {
     observed_at: Timestamp,
     policy: AuthorizedQueryRowPolicyContextV1,
+    remaining_hidden: u16,
+    seek: Option<EventId>,
+}
+
+impl ProtectedEventReplayAuthority {
+    /// Decomposes the fresh policy proof and this request's remaining work.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Timestamp,
+        AuthorizedQueryRowPolicyContextV1,
+        u16,
+        Option<EventId>,
+    ) {
+        (
+            self.observed_at,
+            self.policy,
+            self.remaining_hidden,
+            self.seek,
+        )
+    }
 }
 
 /// Closed lower replay work disposition.
@@ -608,6 +640,14 @@ pub enum AuthoritativeEventReplayDisposition {
     BoundedProgress,
 }
 
+/// Positions safe to report to the protected replay caller.
+pub struct ReleasedReplayEventPositions {
+    /// Rank of this event in its commit.
+    pub event_id: EventId,
+    /// Rank of the causal event when current policy permits it.
+    pub causing_event_id: Option<EventId>,
+}
+
 /// One lower symbolic page or a transaction-current authority change.
 pub enum AuthoritativeEventReplayPage {
     /// Checked page plus its inference-safe work class.
@@ -616,6 +656,10 @@ pub enum AuthoritativeEventReplayPage {
         page: riffdb_catalog::SymbolicEventReplayPage,
         /// Whether the fixed candidate-work ceiling stopped the scan.
         disposition: AuthoritativeEventReplayDisposition,
+        /// Checked release IDs in the same order as the protected page's items.
+        released_ids: Option<Vec<ReleasedReplayEventPositions>>,
+        /// Actual work consumed in this server-side request.
+        hidden_work: u16,
     },
     /// The storage safe point found stale or revoked authority.
     AuthorizationChanged,
@@ -628,6 +672,8 @@ impl AuthoritativeEventReplayPage {
         Self::Page {
             page,
             disposition: AuthoritativeEventReplayDisposition::Page,
+            released_ids: None,
+            hidden_work: 0,
         }
     }
 
@@ -636,8 +682,15 @@ impl AuthoritativeEventReplayPage {
     pub const fn protected(
         page: riffdb_catalog::SymbolicEventReplayPage,
         disposition: AuthoritativeEventReplayDisposition,
+        released_ids: Vec<ReleasedReplayEventPositions>,
+        hidden_work: u16,
     ) -> Self {
-        Self::Page { page, disposition }
+        Self::Page {
+            page,
+            disposition,
+            released_ids: Some(released_ids),
+            hidden_work,
+        }
     }
 
     /// Consumes the lower response.
@@ -647,9 +700,16 @@ impl AuthoritativeEventReplayPage {
     ) -> Option<(
         riffdb_catalog::SymbolicEventReplayPage,
         AuthoritativeEventReplayDisposition,
+        Option<Vec<ReleasedReplayEventPositions>>,
+        u16,
     )> {
         match self {
-            Self::Page { page, disposition } => Some((page, disposition)),
+            Self::Page {
+                page,
+                disposition,
+                released_ids,
+                hidden_work,
+            } => Some((page, disposition, released_ids, hidden_work)),
             Self::AuthorizationChanged => None,
         }
     }
@@ -674,6 +734,7 @@ impl AuthoritativeEventReplayRequest {
     }
 
     /// Creates one replay whose events require current-row authorization.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub const fn protected(
         replay: ResolvedEventReplay,
@@ -682,6 +743,8 @@ impl AuthoritativeEventReplayRequest {
         history_incarnation: u64,
         observed_at: Timestamp,
         policy: AuthorizedQueryRowPolicyContextV1,
+        remaining_hidden: u16,
+        seek: Option<EventId>,
     ) -> Self {
         Self {
             replay,
@@ -691,6 +754,8 @@ impl AuthoritativeEventReplayRequest {
             protected: Some(ProtectedEventReplayAuthority {
                 observed_at,
                 policy,
+                remaining_hidden,
+                seek,
             }),
         }
     }
@@ -704,15 +769,14 @@ impl AuthoritativeEventReplayRequest {
         EventReplayPosition,
         PageLimit,
         u64,
-        Option<(Timestamp, AuthorizedQueryRowPolicyContextV1)>,
+        Option<ProtectedEventReplayAuthority>,
     ) {
         (
             self.replay,
             self.position,
             self.limit,
             self.history_incarnation,
-            self.protected
-                .map(|authority| (authority.observed_at, authority.policy)),
+            self.protected,
         )
     }
 }
@@ -1083,10 +1147,16 @@ async fn execute_event_read(
             None => None,
         };
     let mut route_pages = 0_u16;
+    let mut remaining_hidden = EVENT_HIDDEN_WORK_CEILING;
+    let mut pending_seek = if protected && cursor_state.is_none() {
+        request.after()
+    } else {
+        None
+    };
 
     loop {
         route_pages += 1;
-        let (lower_page, return_limit, disposition) = read_event_page(
+        let (lower_page, return_limit, disposition, released_ids, hidden_work) = read_event_page(
             &service,
             &context,
             &begun,
@@ -1097,14 +1167,39 @@ async fn execute_event_read(
             request.selection(),
             position,
             initial_limit,
+            remaining_hidden,
+            pending_seek,
             operation,
         )
         .await?;
-        let items = lower_page
+        remaining_hidden = remaining_hidden
+            .checked_sub(hidden_work)
+            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+        let mut items = lower_page
             .items()
             .iter()
             .map(SymbolicEvent::from_catalog)
             .collect::<Vec<_>>();
+        if let Some(released_ids) = released_ids {
+            if !protected || released_ids.len() != items.len() {
+                let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+                return Err(finish_failure(&service, &context, &begun, failure).await);
+            }
+            for (item, released) in items.iter_mut().zip(released_ids) {
+                if released.event_id.commit_sequence() != item.event_id.commit_sequence()
+                    || released.event_id.event_ordinal() > item.event_id.event_ordinal()
+                {
+                    let failure =
+                        service.internal_failure(operation, InternalDefect::ProofMismatch);
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+                item.event_id = released.event_id;
+                item.causing_event_id = released.causing_event_id;
+            }
+        } else if protected {
+            let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        }
         if items.len() > usize::from(return_limit.get().get()) {
             let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
             return Err(finish_failure(&service, &context, &begun, failure).await);
@@ -1152,10 +1247,16 @@ async fn execute_event_read(
 
         if let Some(continuation) = lower_page.continuation() {
             position = EventReplayPosition::Continue(continuation);
+            pending_seek = None;
             continue;
         }
 
         let observed_upper = lower_page.observed_upper();
+        if pending_seek.is_some_and(|seek| {
+            observed_upper.is_some_and(|upper| upper.commit_sequence() >= seek.commit_sequence())
+        }) {
+            pending_seek = None;
+        }
         let deadline = tail_deadline
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
         let source = tail_source
@@ -1354,11 +1455,15 @@ async fn read_event_page(
     selection: &EventSelection,
     position: EventReplayPosition,
     maximum_limit: PageLimit,
+    remaining_hidden: u16,
+    seek: Option<EventId>,
     operation: ServiceOperationV1,
 ) -> ServiceResult<(
     riffdb_catalog::SymbolicEventReplayPage,
     PageLimit,
     AuthoritativeEventReplayDisposition,
+    Option<Vec<ReleasedReplayEventPositions>>,
+    u16,
 )> {
     const MAX_CATALOG_REBIND_RETRIES: u8 = 4;
     for attempt in 0..=MAX_CATALOG_REBIND_RETRIES {
@@ -1459,6 +1564,8 @@ async fn read_event_page(
                 service.identity.history_incarnation(),
                 observed_at,
                 policy,
+                remaining_hidden,
+                seek,
             )
         } else {
             AuthoritativeEventReplayRequest::unrestricted(
@@ -1522,10 +1629,16 @@ async fn read_event_page(
         }
         let return_limit = effective_limit(current_limit, &return_authorization)
             .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
-        let Some((lower_page, disposition)) = lower.into_parts() else {
+        let Some((lower_page, disposition, released_ids, hidden_work)) = lower.into_parts() else {
             return Err(begun.finish_authorization_denial(service, context).await);
         };
-        return Ok((lower_page, return_limit, disposition));
+        return Ok((
+            lower_page,
+            return_limit,
+            disposition,
+            released_ids,
+            hidden_work,
+        ));
     }
     let failure = PublicError::storage_unavailable().into();
     Err(finish_failure(service, context, begun, failure).await)

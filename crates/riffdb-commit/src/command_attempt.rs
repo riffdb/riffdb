@@ -28,7 +28,8 @@ use riffdb_storage_api::{
     StoredAdmissionStateV1, StoredExecutionFailedV1, StoredOutcomeV1, TransactionCurrentState,
 };
 use riffdb_types::{
-    CanonicalRecord, ConflictKey, ContractVersion, ExecutionFailureCode, ProvenanceId, RequestId,
+    CanonicalRecord, ConflictKey, ContractVersion, ExecutionFailureCode, ExecutionLimitResource,
+    ProvenanceId, RequestId,
 };
 
 use crate::command_admission::{CommandExecutionCandidate, CommandExecutionCandidateParts};
@@ -1074,7 +1075,7 @@ impl ExecutionFaultAttempt {
         };
         let state = self.state();
         let pending = state.commit_context.pending().clone();
-        if state.terminal_admission {
+        let request = if state.terminal_admission {
             ExecutionFailureTransitionRequestV1::new_for_vacant_terminal_admission(
                 pending,
                 state.lookup_candidates.clone(),
@@ -1085,7 +1086,21 @@ impl ExecutionFaultAttempt {
             ExecutionFailureTransitionRequestV1::new(pending, snapshot, code)
         }
         .map(|request| request.with_saga_step_fence(state.commit_context.saga_step_fence()))
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+        if state.selection_ceiling_reached
+            && matches!(
+                self,
+                Self::ResourceLimit {
+                    evidence: ResourceLimitFaultEvidence::Runtime(_),
+                    ..
+                }
+            )
+        {
+            return request
+                .with_execution_resource(ExecutionLimitResource::HiddenWorkCeiling)
+                .map_err(|_| ());
+        }
+        Ok(request)
     }
 
     /// Borrows the exact lookup identities retained by the admitted attempt.
@@ -2435,6 +2450,7 @@ fn terminal_invocation_mismatch(
     found: &StoredAdmissionStateV1,
 ) -> bool {
     let pending = state.commit_context.pending();
+    let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
     let (plan, input_hash, causation, matches_input_facts) = match found {
         StoredAdmissionStateV1::StoredOutcome(outcome) => (
             outcome.plan(),
@@ -2458,7 +2474,8 @@ fn terminal_invocation_mismatch(
     state.lookup_candidates.contains(found.identity())
         && plan == pending.plan()
         && (input_hash != pending.canonical_input_hash()
-            || (matches_input_facts && causation != pending.causation()))
+            || (matches_input_facts
+                && causation.map(durable_identity) != pending.causation().map(durable_identity)))
 }
 
 fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttempts) -> bool {
@@ -2466,13 +2483,14 @@ fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttemp
         return outcome_matches_context(outcome, &state.commit_context);
     }
     let pending = state.commit_context.pending();
+    let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
     state.lookup_candidates.contains(outcome.identity())
         && outcome.plan() == pending.plan()
         && outcome.canonical_input_hash() == pending.canonical_input_hash()
         && outcome.partition_key() == pending.partition_key()
         && outcome.partition_hash() == state.commit_context.partition_hash()
         && outcome.conflict_hashes() == state.commit_context.conflict_hashes()
-        && outcome.causation() == pending.causation()
+        && outcome.causation().map(durable_identity) == pending.causation().map(durable_identity)
         && outcome.lineage_id() == pending.lineage_id()
 }
 
@@ -2484,13 +2502,15 @@ fn failure_matches_state(
         return failure.pending() == state.commit_context.pending();
     }
     let pending = state.commit_context.pending();
+    let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
     state
         .lookup_candidates
         .contains(failure.pending().identity())
         && failure.pending().plan() == pending.plan()
         && failure.pending().canonical_input_hash() == pending.canonical_input_hash()
         && failure.pending().partition_key() == pending.partition_key()
-        && failure.pending().causation() == pending.causation()
+        && failure.pending().causation().map(durable_identity)
+            == pending.causation().map(durable_identity)
         && failure.pending().lineage_id() == pending.lineage_id()
 }
 

@@ -39,8 +39,9 @@ use riffdb_types::{
     ApplicationExportSelectionV1, ApplicationExportSnapshotBindingV1,
     ApplicationPortabilityManifestHash, ApplicationRoleHash, CanonicalValue,
     CapabilityApplicationExportScopeV1, CapabilityId, CommitSequence, ContractBundleHash,
-    ContractLineage, ContractVersion, DatabaseId, EntityTypeId, HashDomain, PartitionScopeV1,
-    QueryModuleHash, ReactiveModuleHash, ScopedPartitionV1, Timestamp, hash,
+    ContractLineage, ContractVersion, DatabaseId, EntityTypeId, EventId, EventRankPrefixV1,
+    HashDomain, PartitionScopeV1, QueryModuleHash, ReactiveModuleHash, ScopedPartitionV1,
+    Timestamp, hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -64,6 +65,10 @@ const CURSOR_VERSION: u8 = 1;
 const MAX_RETAINED_PAGE_HASHES: usize = riffdb_types::MAX_APPLICATION_EXPORT_PAGES;
 const MAX_EXPORT_LINES_PER_STORAGE_CHUNK: u16 = 64;
 const MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE: usize = 100_000;
+const EXPORT_HIDDEN_WORK_CEILING: usize = riffdb_query_executor::MAX_QUERY_SCANNED_ROWS as usize;
+// Storage continuations have a versioned position or an entity key. This
+// private marker replays the exact end after a full hidden-work page.
+const EXHAUSTED_CLASS_RESUME: &[u8] = &[0];
 const MAX_APPLICATION_EXPORT_REPLAY_BYTES: usize = 64 * 1024 * 1024;
 const APPLICATION_EXPORT_REPLAY_FIXED_CHARGE: usize = 512;
 
@@ -263,6 +268,8 @@ struct ExportStateWireV1 {
     failure: Option<u8>,
     current_class: Option<u8>,
     continuation: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_rank: Option<ExportEventRankWire>,
     pages_released: u64,
     rows_released: u64,
     bytes_released: u64,
@@ -280,6 +287,14 @@ struct ExportStateWireV1 {
     portability_entity_schedule: Vec<u32>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     portability_entity_schedule_index: u16,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ExportEventRankWire {
+    commit_sequence: u64,
+    event_ordinal: u32,
+    next_rank: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -309,6 +324,7 @@ struct ExportState {
     failure: Option<ApplicationExportFailureV1>,
     current_class: Option<ApplicationExportClassV1>,
     continuation: Option<Vec<u8>>,
+    event_rank: Option<EventRankPrefixV1>,
     pages_released: u64,
     rows_released: u64,
     bytes_released: u64,
@@ -438,6 +454,7 @@ fn start_or_replay(
         failure: None,
         current_class: first_selected_class(request.selection()),
         continuation: None,
+        event_rank: None,
         pages_released: 0,
         rows_released: 0,
         bytes_released: 0,
@@ -579,7 +596,8 @@ fn release_page(
             }
             riffdb_policy::QueryRowPolicyContextErrorV1::StaleOrInconsistentAuthority
             | riffdb_policy::QueryRowPolicyContextErrorV1::InvalidRelationshipPlan
-            | riffdb_policy::QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet => {
+            | riffdb_policy::QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet
+            | riffdb_policy::QueryRowPolicyContextErrorV1::ProjectedAdmissionLimit => {
                 ApplicationExportMutationPortErrorV1::RowPolicyDefect
             }
         })?;
@@ -598,15 +616,22 @@ fn release_page(
         .then_some(authorization.internal_field_visibility());
     let mut lines = Vec::with_capacity(usize::from(target_rows));
     let mut continuation = state.continuation.clone();
-    let mut class_complete = false;
+    let mut event_rank = state.event_rank;
+    let protected = row_policy.is_some();
+    let protected_event_page = protected && class == ApplicationExportClassV1::Event;
+    let meter_physical_source = !protected || class == ApplicationExportClassV1::PublicAudit;
+    let mut class_complete = continuation.as_deref() == Some(EXHAUSTED_CLASS_RESUME);
     let mut inspected_work = 0usize;
+    let mut hidden_work = 0usize;
     while lines.len() < usize::from(target_rows)
         && inspected_work < MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE
+        && hidden_work < EXPORT_HIDDEN_WORK_CEILING
         && !class_complete
     {
         let remaining_rows = usize::from(target_rows) - lines.len();
-        let remaining_budget =
-            MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE.saturating_sub(inspected_work);
+        let physical_remaining = MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE - inspected_work;
+        let hidden_remaining = EXPORT_HIDDEN_WORK_CEILING - hidden_work;
+        let remaining_budget = physical_remaining.min(hidden_remaining);
         if remaining_budget == 0 {
             break;
         }
@@ -630,11 +655,18 @@ fn release_page(
                         limit,
                     )
                     .map_err(map_mutation_storage)?
+            } else if protected_event_page {
+                snapshot
+                    .read_application_export_policy_event_page(continuation.as_deref())
+                    .map_err(map_mutation_storage)?
             } else {
                 snapshot
                     .read_application_export_source_page(class, continuation.as_deref(), limit)
                     .map_err(map_mutation_storage)?
             };
+            if !meter_physical_source {
+                break Some((candidate, inspected_work));
+            }
             match charge_application_export_source_work(inspected_work, candidate.inspected_work())
             {
                 Ok(next_work) => break Some((candidate, next_work)),
@@ -666,13 +698,20 @@ fn release_page(
         }
         inspected_work = next_work;
         for record in source.records() {
-            if record_visible(
+            let visible = record_visible(
                 record,
                 &bundle,
                 partition_scope,
                 row_policy.as_ref(),
                 snapshot.as_ref(),
-            )? {
+            )?;
+            let released_event_id = match record {
+                ApplicationExportSourceRecordV1::Event(event) if protected => {
+                    Some(advance_export_event_rank(&mut event_rank, event, visible)?)
+                }
+                _ => None,
+            };
+            if visible {
                 if !record_workflow_quiescence(record, &mut state.workflow_quiescence)? {
                     terminalize(
                         &mut storage,
@@ -684,11 +723,23 @@ fn release_page(
                     remove_replay(replays, state.operation_id)?;
                     return Err(ApplicationExportMutationPortErrorV1::WorkflowNotQuiescent);
                 }
-                lines.push(serialize_record(record, &bundle, field_visibility)?);
+                lines.push(serialize_record(
+                    record,
+                    &bundle,
+                    field_visibility,
+                    released_event_id,
+                )?);
+            } else if protected {
+                hidden_work += 1;
             }
         }
         class_complete = source.exact_end();
         continuation = source.continuation().map(<[u8]>::to_vec);
+    }
+    let bounded_progress = protected && hidden_work == EXPORT_HIDDEN_WORK_CEILING;
+    if bounded_progress && class_complete {
+        class_complete = false;
+        continuation = Some(EXHAUSTED_CLASS_RESUME.to_vec());
     }
     let released_bytes = lines
         .iter()
@@ -714,6 +765,7 @@ fn release_page(
     };
     state.current_class = next_class;
     state.continuation = if class_complete { None } else { continuation };
+    state.event_rank = if class_complete { None } else { event_rank };
     state.phase = ApplicationExportPhaseV1::Exporting;
     state.pages_released = state
         .pages_released
@@ -818,6 +870,12 @@ fn release_page(
         operation_complete,
     )
     .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
+    let page = if bounded_progress {
+        page.with_bounded_progress()
+            .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?
+    } else {
+        page
+    };
     if page.page_hash() != provisional.page_hash() {
         return Err(ApplicationExportMutationPortErrorV1::Integrity);
     }
@@ -1162,6 +1220,7 @@ fn fail_state(
     state.failure = Some(failure);
     state.current_class = None;
     state.continuation = None;
+    state.event_rank = None;
     install_terminal_documents(state)
 }
 
@@ -1170,6 +1229,7 @@ fn complete_state(state: &mut ExportState) -> Result<(), ApplicationExportMutati
     state.failure = None;
     state.current_class = None;
     state.continuation = None;
+    state.event_rank = None;
     install_terminal_documents(state)
 }
 
@@ -1478,6 +1538,11 @@ fn state_to_wire(state: &ExportState) -> ExportStateWireV1 {
         failure: state.failure.map(failure_tag),
         current_class: state.current_class.map(ApplicationExportClassV1::tag),
         continuation: state.continuation.clone(),
+        event_rank: state.event_rank.map(|prefix| ExportEventRankWire {
+            commit_sequence: prefix.after().commit_sequence().get(),
+            event_ordinal: prefix.after().event_ordinal(),
+            next_rank: prefix.next_rank(),
+        }),
         pages_released: state.pages_released,
         rows_released: state.rows_released,
         bytes_released: state.bytes_released,
@@ -1620,6 +1685,20 @@ fn wire_to_state(
     {
         return Err(());
     }
+    let event_rank = wire
+        .event_rank
+        .map(|rank| {
+            if !principal_scope
+                || wire.current_class != Some(ApplicationExportClassV1::Event.tag())
+                || wire.continuation.is_none()
+            {
+                return Err(());
+            }
+            let sequence = CommitSequence::new(rank.commit_sequence).ok_or(())?;
+            EventRankPrefixV1::new(EventId::new(sequence, rank.event_ordinal), rank.next_rank)
+                .ok_or(())
+        })
+        .transpose()?;
     let state = ExportState {
         operation_id,
         selection,
@@ -1642,6 +1721,7 @@ fn wire_to_state(
             None => None,
         },
         continuation: wire.continuation,
+        event_rank,
         pages_released: wire.pages_released,
         rows_released: wire.rows_released,
         bytes_released: wire.bytes_released,
@@ -1909,10 +1989,37 @@ fn remove_replay_observation(
     Ok(())
 }
 
+fn advance_export_event_rank(
+    prefix: &mut Option<EventRankPrefixV1>,
+    event: &ApplicationExportEventRecordV1,
+    visible: bool,
+) -> Result<EventId, ApplicationExportMutationPortErrorV1> {
+    let stored = match event {
+        ApplicationExportEventRecordV1::V1(record) => record.event_id(),
+        ApplicationExportEventRecordV1::V2(record) => record.event_id(),
+    };
+    let rank =
+        match prefix.filter(|seen| seen.after().commit_sequence() == stored.commit_sequence()) {
+            Some(seen)
+                if seen.after().event_ordinal().checked_add(1) == Some(stored.event_ordinal()) =>
+            {
+                seen.next_rank()
+            }
+            None if stored.event_ordinal() == 0 => 0,
+            _ => return Err(ApplicationExportMutationPortErrorV1::Integrity),
+        };
+    *prefix = Some(
+        EventRankPrefixV1::new(stored, rank + u32::from(visible))
+            .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?,
+    );
+    Ok(EventId::new(stored.commit_sequence(), rank))
+}
+
 fn serialize_record(
     record: &ApplicationExportSourceRecordV1,
     bundle: &ValidatedContractBundle,
     field_visibility: Option<&[riffdb_types::EntityFieldVisibilityV1]>,
+    released_event_id: Option<EventId>,
 ) -> Result<CanonicalApplicationExportJsonLine, ApplicationExportMutationPortErrorV1> {
     let value = match record {
         ApplicationExportSourceRecordV1::Entity(record) => {
@@ -1962,6 +2069,11 @@ fn serialize_record(
                 ApplicationExportEventRecordV1::V2(record) => {
                     (record.event_id(), record.event_type_id(), record.payload())
                 }
+            };
+            let event_id = if field_visibility.is_some() {
+                released_event_id.ok_or(ApplicationExportMutationPortErrorV1::Integrity)?
+            } else {
+                event_id
             };
             let event_schema = bundle
                 .bundle()
@@ -2472,6 +2584,7 @@ mod tests {
             failure: None,
             current_class: Some(ApplicationExportClassV1::Entity),
             continuation: None,
+            event_rank: None,
             pages_released: 0,
             rows_released: 0,
             bytes_released: 0,

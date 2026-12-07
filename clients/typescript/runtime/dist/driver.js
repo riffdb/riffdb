@@ -966,11 +966,17 @@ function decodeResult(response) {
     const value = validateDriverValue(response.value, 0, MAX_RESPONSE_ROWS);
     const head = optionalNonnegativeBigInt(response.application_head);
     const cursor = optionalBoundedString(response.cursor, 16_384);
+    const disposition = response.disposition;
+    if (disposition !== undefined && disposition !== "page"
+        && (disposition !== "bounded_progress" || !cursor)) {
+        throw new Error("RiffDB driver returned an invalid query page disposition");
+    }
     if (typeof response.replayed !== "boolean")
         throw new Error("RiffDB driver returned an invalid result");
     return {
         value,
         replayed: response.replayed,
+        ...(disposition === undefined ? {} : { disposition }),
         ...(head === undefined ? {} : { applicationHead: head }),
         ...(cursor === undefined ? {} : { cursor }),
     };
@@ -1058,6 +1064,10 @@ function decodeError(response) {
         (code !== "RDB-COMMAND-0101" || !IDEMPOTENCY_DIAGNOSTIC_CODES.has(idempotencyDiagnostic))) {
         throw new Error("RiffDB driver returned invalid error context");
     }
+    const resource = response.resource ?? undefined;
+    if (resource !== undefined && (code !== "RDB-COMMAND-0102" || resource !== "hidden work ceiling")) {
+        throw new Error("RiffDB driver returned invalid error context");
+    }
     const operation = optionalPattern(response.operation, SYMBOL);
     const contractLineage = optionalPattern(response.contract_lineage, SYMBOL);
     const contractVersion = optionalPositiveBigInt(response.contract_version);
@@ -1073,6 +1083,7 @@ function decodeError(response) {
         outcomeUncertain: response.outcome_uncertain,
         ...(authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic }),
         ...(idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic }),
+        ...(resource === undefined ? {} : { resource }),
         ...(operation === undefined ? {} : { operation }),
         ...(contractLineage === undefined ? {} : { contractLineage }),
         ...(contractVersion === undefined ? {} : { contractVersion }),

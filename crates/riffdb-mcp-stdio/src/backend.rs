@@ -1500,11 +1500,12 @@ impl PublicGrpcMcpBackend {
                     .map_err(|_| McpBackendError::InvalidResponse)
             })
             .transpose()?;
+        let disposition = result.disposition.as_str();
         let business = named_query_result_payload(result)?;
         let payload = if pagination_parameter.is_some() {
             serde_json::json!({
                 "result": business,
-                "page": {"next_cursor": next_cursor},
+                "page": {"next_cursor": next_cursor, "disposition": disposition},
             })
         } else {
             business

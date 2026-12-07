@@ -186,6 +186,18 @@ pub trait ApplicationExportSnapshotReader: Send + Sync {
         limit: StorageScanLimit,
     ) -> Result<ApplicationExportSourcePageV1, StorageError>;
 
+    /// Reads the next event candidate of a protected export in durable event order.
+    /// One source call can resolve at most one command authority row.
+    fn read_application_export_policy_event_page(
+        &self,
+        _after: Option<&[u8]>,
+    ) -> Result<ApplicationExportSourcePageV1, StorageError> {
+        Err(StorageError::new(
+            crate::StorageErrorKind::Unavailable,
+            None,
+        ))
+    }
+
     /// Reads one bounded entity page constrained to a compiler-selected type.
     ///
     /// This is the portability scheduling primitive. The type is derived from

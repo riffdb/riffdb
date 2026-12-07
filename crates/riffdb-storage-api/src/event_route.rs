@@ -171,9 +171,66 @@ pub struct EventRouteContinuationV1 {
     partition_hash: PartitionKeyHash,
     after: EventId,
     inclusive_upper: EventId,
+    next_visible_rank: Option<u32>,
+    pending_seek: Option<EventId>,
+    pending_cause: Option<riffdb_types::EventRankPrefixV1>,
 }
 
 impl EventRouteContinuationV1 {
+    /// Retains the checked scan bound while a causal read paused before its next route.
+    #[doc(hidden)]
+    pub fn paused(
+        request: EventRouteScanRequestV1,
+        before: EventId,
+    ) -> Result<Self, StorageValueError> {
+        let upper = request
+            .inclusive_upper()
+            .ok_or(StorageValueError::InvalidShape)?;
+        let after = request
+            .after()
+            .or_else(|| {
+                if before.event_ordinal() != 0 {
+                    Some(EventId::new(
+                        before.commit_sequence(),
+                        before.event_ordinal() - 1,
+                    ))
+                } else {
+                    riffdb_types::CommitSequence::new(before.commit_sequence().get() - 1)
+                        .map(|sequence| EventId::new(sequence, u32::MAX))
+                }
+            })
+            .ok_or(StorageValueError::InvalidShape)?;
+        if after >= before || before > upper {
+            return Err(StorageValueError::InvalidShape);
+        }
+        Ok(Self {
+            partition_hash: request.partition_hash(),
+            after,
+            inclusive_upper: upper,
+            next_visible_rank: None,
+            pending_seek: None,
+            pending_cause: None,
+        })
+    }
+
+    /// Retains the last checked prefix of an interrupted causal rank mapping.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_pending_cause(
+        mut self,
+        pending_cause: Option<riffdb_types::EventRankPrefixV1>,
+    ) -> Self {
+        self.pending_cause = pending_cause;
+        self
+    }
+
+    /// Prefix of the causal commit retained behind the opaque route cursor.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn pending_cause(self) -> Option<riffdb_types::EventRankPrefixV1> {
+        self.pending_cause
+    }
+
     /// Returns the exact logical partition retained by the continuation.
     #[must_use]
     pub const fn partition_hash(self) -> PartitionKeyHash {
@@ -191,6 +248,39 @@ impl EventRouteContinuationV1 {
     pub const fn inclusive_upper(self) -> EventId {
         self.inclusive_upper
     }
+
+    /// Protected replay can resume this commit with its previously observed
+    /// count of visible events through the stored lower bound.
+    #[doc(hidden)]
+    pub fn with_visible_prefix(
+        mut self,
+        count: u32,
+        pending_seek: Option<EventId>,
+    ) -> Result<Self, StorageValueError> {
+        if count > self.after.event_ordinal().saturating_add(1)
+            || pending_seek
+                .is_some_and(|seek| seek.commit_sequence() < self.after.commit_sequence())
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.next_visible_rank = Some(count);
+        self.pending_seek = pending_seek;
+        Ok(self)
+    }
+
+    /// Count of visible events examined in the lower bound's commit.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn next_visible_rank(self) -> Option<u32> {
+        self.next_visible_rank
+    }
+
+    /// The caller's seek rank if the previous page stopped during its mapping.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn pending_seek(self) -> Option<EventId> {
+        self.pending_seek
+    }
 }
 
 /// Checked request for one page of a frozen partition event-route scan.
@@ -202,6 +292,8 @@ pub enum EventRouteScanRequestV1 {
         partition_hash: PartitionKeyHash,
         /// Optional exclusive lower event bound for replay.
         after: Option<EventId>,
+        /// Fence already captured by the candidate scan, when supplied.
+        upper: Option<EventId>,
         /// Bounded page limit.
         limit: EventRoutePageLimit,
     },
@@ -225,6 +317,7 @@ impl EventRouteScanRequestV1 {
         Self::Initial {
             partition_hash,
             after,
+            upper: None,
             limit,
         }
     }
@@ -263,8 +356,44 @@ impl EventRouteScanRequestV1 {
     #[must_use]
     pub const fn inclusive_upper(self) -> Option<EventId> {
         match self {
-            Self::Initial { .. } => None,
+            Self::Initial { upper, .. } => upper,
             Self::Continue { continuation, .. } => Some(continuation.inclusive_upper),
+        }
+    }
+
+    /// Retains an already observed fence when reopening a candidate scan.
+    pub fn freeze_upper(self, observed_upper: EventId) -> Result<Self, StorageValueError> {
+        if let Some(upper) = self.inclusive_upper() {
+            return if upper == observed_upper {
+                Ok(self)
+            } else {
+                Err(StorageValueError::IdentityMismatch)
+            };
+        }
+        Ok(Self::Initial {
+            partition_hash: self.partition_hash(),
+            after: self.after(),
+            upper: Some(observed_upper),
+            limit: self.limit(),
+        })
+    }
+
+    /// Uses a new bounded page size without changing the position or fence.
+    #[must_use]
+    pub const fn with_limit(self, limit: EventRoutePageLimit) -> Self {
+        match self {
+            Self::Initial {
+                partition_hash,
+                after,
+                upper,
+                ..
+            } => Self::Initial {
+                partition_hash,
+                after,
+                upper,
+                limit,
+            },
+            Self::Continue { continuation, .. } => Self::continuing(continuation, limit),
         }
     }
 
@@ -318,6 +447,9 @@ impl EventRouteScanV1 {
                 partition_hash: request.partition_hash(),
                 after,
                 inclusive_upper,
+                next_visible_rank: None,
+                pending_seek: None,
+                pending_cause: None,
             },
         })
     }
@@ -330,8 +462,7 @@ impl EventRouteScanV1 {
     ) -> Result<Self, StorageValueError> {
         match inclusive_upper {
             EventRouteUpperFenceV1::BeforeFirst => {
-                if !matches!(request, EventRouteScanRequestV1::Initial { .. }) || !items.is_empty()
-                {
+                if request.inclusive_upper().is_some() || !items.is_empty() {
                     return Err(StorageValueError::InvalidShape);
                 }
             }
@@ -360,6 +491,34 @@ impl EventRouteScanV1 {
             Self::Page { continuation, .. } => Some(*continuation),
             Self::ExactEnd { .. } => None,
         }
+    }
+
+    /// Resumes after an examined route in this page, including the last route
+    /// of the frozen scan when a request exhausted its hidden budget there.
+    pub fn resume_after(
+        &self,
+        request: EventRouteScanRequestV1,
+        after: EventId,
+    ) -> Result<EventRouteContinuationV1, StorageValueError> {
+        let EventRouteUpperFenceV1::Inclusive(inclusive_upper) = self.inclusive_upper() else {
+            return Err(StorageValueError::InvalidShape);
+        };
+        validate_event_route_scan_items(request, inclusive_upper, self.items())?;
+        if self
+            .items()
+            .binary_search_by_key(&after, |item| item.value().event_id())
+            .is_err()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        Ok(EventRouteContinuationV1 {
+            partition_hash: request.partition_hash(),
+            after,
+            inclusive_upper,
+            next_visible_rank: None,
+            pending_seek: None,
+            pending_cause: None,
+        })
     }
 
     /// Returns the frozen upper fence.

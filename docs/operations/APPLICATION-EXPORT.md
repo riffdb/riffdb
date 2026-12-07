@@ -102,6 +102,18 @@ Pages are bounded to 500 rows, four MiB of canonical JSON, and the operation's
 server time budget. The client never accumulates the complete export in
 memory.
 
+For a principal-filtered export governed by row policy, hidden records count
+toward the server's fixed hidden-work ceiling. Released records count toward
+the page's row and byte limits. A page that reaches the hidden-work ceiling
+reports `bounded_progress` with the visible rows already found. Keep that page
+and use its next cursor to continue on the same snapshot.
+
+Whole-application exports have a 100,000-unit total work limit per page.
+
+In a principal-filtered event export, `event_id` and `event_ordinal` use the
+event's zero-based rank among the caller's visible events in its commit.
+This rank continues across page boundaries within the same commit.
+
 An operation retains at most 4,096 pages within a shared 256 KiB durable-state
 budget. New operations retain a compact checkpoint and one append-only commitment
 per page, committed atomically. Space for the final manifest and receipt is

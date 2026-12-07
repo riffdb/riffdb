@@ -5,7 +5,7 @@
 //! to 3 fixtures (passing over a hidden first candidate, a hidden-only prefix
 //! answering `else` for `mutate first` and `mutate any`, 255 hidden candidates
 //! ahead of an admitted one, and 256 vs 1,000 hidden candidates ending in the
-//! `ResourceLimit` execution failure with no count) run through verified-TLS
+//! `ResourceLimit` execution failure naming the hidden work ceiling) run through verified-TLS
 //! gRPC (`StableApplicationClient`), the hosted MCP command tool, the `riffdb`
 //! CLI and the `riffdb-driverd` SDK driver against one real `riffdbd` under
 //! group durability.
@@ -19,7 +19,7 @@ use riffdb_client_rust::{
 };
 use riffdb_driver_host::{DriverResponse, DriverValue};
 use riffdb_errors::{PublicErrorDetails, PublicErrorKind};
-use riffdb_types::ExecutionFailureCode;
+use riffdb_types::{ExecutionFailureCode, ExecutionLimitResource};
 use serde_json::Value;
 
 use crate::support::{
@@ -379,7 +379,9 @@ impl Principal {
                     }
                 }
                 Err(ApplicationClientError::Client(ClientError::Application(err)))
-                    if err.code() == ApplicationErrorCode::CommandExecutionFailed =>
+                    if err.code() == ApplicationErrorCode::CommandExecutionFailed
+                        && err.execution_resource()
+                            == Some(ExecutionLimitResource::HiddenWorkCeiling) =>
                 {
                     SurfaceAnswer {
                         disposition: SurfaceDisposition::ExecutionFailedResourceLimit,
@@ -425,6 +427,8 @@ impl Principal {
                     if err_json["code"].as_str() == Some("command_execution_failed")
                         && err_json["execution_failure"].as_u64()
                             == Some(u64::from(ExecutionFailureCode::ResourceLimit.code()))
+                        && err_json["resource"].as_str()
+                            == Some(ExecutionLimitResource::HiddenWorkCeiling.as_str())
                     {
                         SurfaceAnswer {
                             disposition: SurfaceDisposition::ExecutionFailedResourceLimit,
@@ -479,9 +483,17 @@ impl Principal {
                 }
             } else {
                 let combined = format!("{stdout}{stderr}");
-                if combined.contains("command_execution_failed")
-                    || combined.contains("RDB-COMMAND-0102")
-                {
+                let envelope = combined
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .find(|value| value["ok"].as_bool() == Some(false));
+                if envelope.is_some_and(|value| {
+                    let error = &value["error"];
+                    error["type"].as_str() == Some("application")
+                        && error["code"].as_str() == Some("RDB-COMMAND-0102")
+                        && error["resource"].as_str()
+                            == Some(ExecutionLimitResource::HiddenWorkCeiling.as_str())
+                }) {
                     SurfaceAnswer {
                         disposition: SurfaceDisposition::ExecutionFailedResourceLimit,
                         rendered: combined,
@@ -530,12 +542,11 @@ impl Principal {
                 }
                 Err(error)
                     if error.kind == "application"
-                        && error
-                            .details
-                            .as_ref()
-                            .and_then(|d| d.get("code"))
-                            .and_then(Value::as_str)
-                            == Some("RDB-COMMAND-0102") =>
+                        && error.details.as_ref().is_some_and(|details| {
+                            details["code"].as_str() == Some("RDB-COMMAND-0102")
+                                && details["resource"].as_str()
+                                    == Some(ExecutionLimitResource::HiddenWorkCeiling.as_str())
+                        }) =>
                 {
                     SurfaceAnswer {
                         disposition: SurfaceDisposition::ExecutionFailedResourceLimit,
@@ -979,9 +990,7 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
     assert_eq!(pub_err.kind(), PublicErrorKind::CommandExecutionFailed);
     assert_eq!(
         pub_err.details(),
-        &PublicErrorDetails::CommandExecutionFailed {
-            code: ExecutionFailureCode::ResourceLimit
-        }
+        &PublicErrorDetails::ResourceLimit(ExecutionLimitResource::HiddenWorkCeiling)
     );
 
     // Verify explain output on both selectors states policy filtering and the

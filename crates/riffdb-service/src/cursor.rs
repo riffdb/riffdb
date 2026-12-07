@@ -21,7 +21,8 @@ use riffdb_types::{
     ContractLineage, ContractVersion, EmbeddingMetadata, EntityKey, EntityTypeId,
     EventConsumerIdentityHash, EventConsumerRevision, EventId, FieldId, IndexEntryKey,
     IndexEpochPosition, IndexId, MAX_CAPABILITY_FIELD_VISIBILITY, PartitionKey,
-    ProjectionGeneration, ProjectionIdentity, QueryParameterHash, QueryPlanHash, TenantScope,
+    ProjectionGeneration, ProjectionIdentity, ProtectedEventDeliveryProgressV1, QueryParameterHash,
+    QueryPlanHash, TenantScope,
 };
 
 use crate::EventSelection;
@@ -2295,6 +2296,7 @@ impl EventConsumerProgressCursorLookup {
 pub(crate) struct EventConsumerProgressCursorState {
     revision: EventConsumerRevision,
     checkpoint: Option<EventId>,
+    scan: ProtectedEventDeliveryProgressV1,
 }
 
 impl EventConsumerProgressCursorState {
@@ -2303,7 +2305,22 @@ impl EventConsumerProgressCursorState {
         Self {
             revision,
             checkpoint,
+            scan: ProtectedEventDeliveryProgressV1 {
+                delivery: None,
+                cause: None,
+            },
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_scan(mut self, scan: ProtectedEventDeliveryProgressV1) -> Self {
+        self.scan = scan;
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn scan(&self) -> ProtectedEventDeliveryProgressV1 {
+        self.scan
     }
 
     #[must_use]

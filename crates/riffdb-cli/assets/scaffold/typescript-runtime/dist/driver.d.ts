@@ -137,6 +137,7 @@ export interface DriverResult {
     readonly packed?: DriverPackedQueryResult;
     readonly applicationHead?: bigint;
     readonly cursor?: string;
+    readonly disposition?: "page" | "bounded_progress";
     readonly replayed: boolean;
 }
 export interface DriverBatchSuccess {
@@ -155,6 +156,7 @@ export interface DriverBatchResult {
     readonly checkpoint: number;
     readonly total: number;
 }
+export type ExecutionLimitResource = "hidden work ceiling";
 export interface DriverErrorDetails {
     readonly code: string;
     readonly category: string;
@@ -162,6 +164,7 @@ export interface DriverErrorDetails {
     readonly symbolPath: ReadonlyArray<string>;
     readonly authorizationDiagnostic?: string;
     readonly idempotencyDiagnostic?: string;
+    readonly resource?: ExecutionLimitResource;
     readonly contractLineage?: string;
     readonly contractVersion?: bigint;
     readonly traceId?: string;

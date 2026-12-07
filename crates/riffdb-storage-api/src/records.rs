@@ -1104,6 +1104,15 @@ impl StoredOutcomeV1 {
         self
     }
 
+    pub(crate) fn with_causal_rank(mut self, rank: u32) -> Result<Self, StorageValueError> {
+        self.causation = Some(
+            self.causation
+                .ok_or(StorageValueError::InvalidShape)?
+                .with_released_event_rank(rank)?,
+        );
+        Ok(self)
+    }
+
     /// Upgrades one decoded V1 base into its V2 causal successor.
     pub fn with_causation(
         mut self,
@@ -1138,7 +1147,12 @@ impl StoredOutcomeV1 {
             &self.conflict_hashes,
             &self.declared_outcome,
             &self.admitted_claims,
-        )?;
+        )?
+        .checked_add(self.causation.map_or(
+            0,
+            crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+        ))
+        .ok_or(StorageValueError::SizeOverflow)?;
         if self.service_values.is_empty() {
             return Ok(base);
         }
@@ -3246,7 +3260,10 @@ impl AtomicCommandRecordSet {
             || provenance.conflict_hashes() != commit.conflict_hashes()
             || provenance.outcome_id() != commit.declared_outcome().outcome_id()
             || provenance.admitted_claims() != stored_outcome.admitted_claims()
-            || provenance.causation() != stored_outcome.causation()
+            || provenance.causation()
+                != stored_outcome
+                    .causation()
+                    .map(crate::StoredCommandCausationV1::durable_identity)
             || stored_outcome.provenance_id() != write_plan.intent().provenance_id()
             || stored_outcome.partition_hash() != write_plan.intent().partition_hash()
             || stored_outcome.conflict_hashes() != write_plan.intent().conflict_hashes()
@@ -4071,7 +4088,12 @@ fn projected_atomic_semantic_breakdown(
         intent.conflict_hashes(),
         evaluated.outcome(),
         pending.provenance_claims(),
-    )?;
+    )?
+    .checked_add(pending.causation().map_or(
+        0,
+        crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+    ))
+    .ok_or(StorageValueError::SizeOverflow)?;
     if !pending.service_values().is_empty() {
         outcome_bytes = outcome_bytes
             .checked_add(framed_bytes(

@@ -28,6 +28,7 @@ type QueryResult[T any] struct {
 	Identity        QueryIdentity
 	ApplicationHead uint64
 	NextCursor      string
+	Disposition     riffdb.QueryPageDisposition
 }
 type WorkflowSuccessorRevision struct {
 	Binding  string
@@ -2001,7 +2002,7 @@ func (client *Client) BoardPage200(ctx context.Context, parameters BoardPage200P
 		return QueryResult[BoardPage200Result]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "BoardPage200", PlanHash: BoardPage200QueryPlanHash}
-	return QueryResult[BoardPage200Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[BoardPage200Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) BoardPage200AfterCommit(ctx context.Context, parameters BoardPage200Params, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[BoardPage200Result], error) {
 	var options QueryOptions
@@ -2210,7 +2211,7 @@ func (client *Client) BoardPage450(ctx context.Context, parameters BoardPage450P
 		return QueryResult[BoardPage450Result]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "BoardPage450", PlanHash: BoardPage450QueryPlanHash}
-	return QueryResult[BoardPage450Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[BoardPage450Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) BoardPage450AfterCommit(ctx context.Context, parameters BoardPage450Params, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[BoardPage450Result], error) {
 	var options QueryOptions
@@ -2419,7 +2420,7 @@ func (client *Client) BoardPage50(ctx context.Context, parameters BoardPage50Par
 		return QueryResult[BoardPage50Result]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "BoardPage50", PlanHash: BoardPage50QueryPlanHash}
-	return QueryResult[BoardPage50Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[BoardPage50Result]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) BoardPage50AfterCommit(ctx context.Context, parameters BoardPage50Params, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[BoardPage50Result], error) {
 	var options QueryOptions
@@ -2541,7 +2542,7 @@ func (client *Client) GetTicket(ctx context.Context, parameters GetTicketParams,
 		return QueryResult[GetTicketResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetTicket", PlanHash: GetTicketQueryPlanHash}
-	return QueryResult[GetTicketResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[GetTicketResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) GetTicketAfterCommit(ctx context.Context, parameters GetTicketParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetTicketResult], error) {
 	var options QueryOptions
@@ -2642,7 +2643,7 @@ func (client *Client) GetUser(ctx context.Context, parameters GetUserParams, opt
 		return QueryResult[GetUserResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "GetUser", PlanHash: GetUserQueryPlanHash}
-	return QueryResult[GetUserResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[GetUserResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) GetUserAfterCommit(ctx context.Context, parameters GetUserParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[GetUserResult], error) {
 	var options QueryOptions
@@ -2764,7 +2765,7 @@ func (client *Client) ListComments(ctx context.Context, parameters ListCommentsP
 		return QueryResult[ListCommentsResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ListComments", PlanHash: ListCommentsQueryPlanHash}
-	return QueryResult[ListCommentsResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[ListCommentsResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) ListCommentsAfterCommit(ctx context.Context, parameters ListCommentsParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ListCommentsResult], error) {
 	var options QueryOptions
@@ -2945,7 +2946,7 @@ func (client *Client) ListTickets(ctx context.Context, parameters ListTicketsPar
 		return QueryResult[ListTicketsResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ListTickets", PlanHash: ListTicketsQueryPlanHash}
-	return QueryResult[ListTicketsResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[ListTicketsResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) ListTicketsAfterCommit(ctx context.Context, parameters ListTicketsParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ListTicketsResult], error) {
 	var options QueryOptions
@@ -3126,7 +3127,7 @@ func (client *Client) ListTicketsByAssignee(ctx context.Context, parameters List
 		return QueryResult[ListTicketsByAssigneeResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ListTicketsByAssignee", PlanHash: ListTicketsByAssigneeQueryPlanHash}
-	return QueryResult[ListTicketsByAssigneeResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[ListTicketsByAssigneeResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) ListTicketsByAssigneeAfterCommit(ctx context.Context, parameters ListTicketsByAssigneeParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ListTicketsByAssigneeResult], error) {
 	var options QueryOptions
@@ -3260,7 +3261,7 @@ func (client *Client) ProjectMembers(ctx context.Context, parameters ProjectMemb
 		return QueryResult[ProjectMembersResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ProjectMembers", PlanHash: ProjectMembersQueryPlanHash}
-	return QueryResult[ProjectMembersResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[ProjectMembersResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) ProjectMembersAfterCommit(ctx context.Context, parameters ProjectMembersParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ProjectMembersResult], error) {
 	var options QueryOptions
@@ -3435,7 +3436,7 @@ func (client *Client) ProjectSummary(ctx context.Context, parameters ProjectSumm
 		return QueryResult[ProjectSummaryResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "ProjectSummary", PlanHash: ProjectSummaryQueryPlanHash}
-	return QueryResult[ProjectSummaryResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[ProjectSummaryResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) ProjectSummaryAfterCommit(ctx context.Context, parameters ProjectSummaryParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[ProjectSummaryResult], error) {
 	var options QueryOptions
@@ -3747,7 +3748,7 @@ func (client *Client) TicketPage(ctx context.Context, parameters TicketPageParam
 		return QueryResult[TicketPageResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "TicketPage", PlanHash: TicketPageQueryPlanHash}
-	return QueryResult[TicketPageResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[TicketPageResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) TicketPageAfterCommit(ctx context.Context, parameters TicketPageParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[TicketPageResult], error) {
 	var options QueryOptions
@@ -4065,7 +4066,7 @@ func (client *Client) TicketPagePaged(ctx context.Context, parameters TicketPage
 		return QueryResult[TicketPagePagedResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "TicketPagePaged", PlanHash: TicketPagePagedQueryPlanHash}
-	return QueryResult[TicketPagePagedResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[TicketPagePagedResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) TicketPagePagedAfterCommit(ctx context.Context, parameters TicketPagePagedParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[TicketPagePagedResult], error) {
 	var options QueryOptions
@@ -4241,7 +4242,7 @@ func (client *Client) TicketQueue(ctx context.Context, parameters TicketQueuePar
 		return QueryResult[TicketQueueResult]{}, err
 	}
 	identity := QueryIdentity{ContractLineage: ContractLineage, ContractVersion: ContractVersion, ContractBundleHash: ContractBundleHash, ModuleHash: QueryModuleHash, QueryName: "TicketQueue", PlanHash: TicketQueueQueryPlanHash}
-	return QueryResult[TicketQueueResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor}, nil
+	return QueryResult[TicketQueueResult]{Value: value, Identity: identity, ApplicationHead: *response.ApplicationHead, NextCursor: response.Cursor, Disposition: response.Disposition}, nil
 }
 func (client *Client) TicketQueueAfterCommit(ctx context.Context, parameters TicketQueueParams, commitSequence uint64, optionsList ...QueryOptions) (QueryResult[TicketQueueResult], error) {
 	var options QueryOptions

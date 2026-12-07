@@ -28,7 +28,7 @@ use riffdb_client_rust::{
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_errors::{PublicError, PublicErrorDetails, PublicErrorKind};
 use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
-use riffdb_types::{CanonicalValue, ExecutionFailureCode};
+use riffdb_types::{CanonicalValue, ExecutionLimitResource};
 use tonic::transport::Endpoint;
 
 const CHILD_MODE: &str = "RIFFDB_INDEXED_SELECTION_POLICY_CHILD";
@@ -1481,6 +1481,10 @@ async fn the_selection_inspection_ceiling_refuses_without_a_count() -> TestResul
                     return Err(format!("expected Application error, got {err:?}").into());
                 };
                 assert_eq!(app.code(), ApplicationErrorCode::CommandExecutionFailed);
+                assert_eq!(
+                    app.execution_resource(),
+                    Some(ExecutionLimitResource::HiddenWorkCeiling)
+                );
                 let rendered = format!("{} {:?}", app.safe_message(), app.context().symbol_path());
                 assert!(!rendered.contains(HIDDEN_SECRET));
                 assert!(!rendered.contains("256"));
@@ -1499,14 +1503,12 @@ async fn the_selection_inspection_ceiling_refuses_without_a_count() -> TestResul
             };
             assert_eq!(
                 public_err,
-                PublicError::command_execution_failed(ExecutionFailureCode::ResourceLimit)
+                PublicError::execution_resource_limit(ExecutionLimitResource::HiddenWorkCeiling)
             );
             assert_eq!(public_err.kind(), PublicErrorKind::CommandExecutionFailed);
             assert_eq!(
                 public_err.details(),
-                &PublicErrorDetails::CommandExecutionFailed {
-                    code: ExecutionFailureCode::ResourceLimit
-                }
+                &PublicErrorDetails::ResourceLimit(ExecutionLimitResource::HiddenWorkCeiling)
             );
 
             transcripts.push((

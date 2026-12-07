@@ -983,6 +983,7 @@ impl DriverHost {
                     symbol_path: Vec::new(),
                     authorization_diagnostic: None,
                     idempotency_diagnostic: None,
+                    resource: None,
                     contract_lineage: None,
                     contract_version: None,
                     trace_id: None,
@@ -1024,6 +1025,7 @@ impl DriverHost {
                         symbol_path,
                         authorization_diagnostic,
                         idempotency_diagnostic,
+                        resource,
                         contract_lineage,
                         contract_version,
                         trace_id,
@@ -1039,6 +1041,7 @@ impl DriverHost {
                         symbol_path,
                         authorization_diagnostic,
                         idempotency_diagnostic,
+                        resource,
                         contract_lineage,
                         contract_version,
                         trace_id,
@@ -1054,6 +1057,7 @@ impl DriverHost {
                         symbol_path: Vec::new(),
                         authorization_diagnostic: None,
                         idempotency_diagnostic: None,
+                        resource: None,
                         contract_lineage: None,
                         contract_version: None,
                         trace_id: None,
@@ -1169,6 +1173,7 @@ impl DriverHost {
                             value: DriverValue::Record(fields),
                             application_head: result.commit_sequence,
                             cursor: result.outcome_uri,
+                            disposition: None,
                             replayed: result.replayed,
                         }
                     }
@@ -1735,6 +1740,7 @@ impl DriverHost {
                 value,
                 application_head,
                 cursor,
+                disposition: None,
                 replayed: false,
             },
             Err(error) => application_error(request_id, spec, error, spec.submits_command()),
@@ -1813,6 +1819,7 @@ fn vector_inspection_response(
         value: DriverValue::Record(fields),
         application_head,
         cursor,
+        disposition: None,
         replayed: false,
     }
 }
@@ -1901,6 +1908,7 @@ fn legacy_query_response(
         value: DriverValue::Record(fields),
         application_head: Some(result.application_head),
         cursor: result.next_cursor,
+        disposition: Some(result.disposition.as_str().to_owned()),
         replayed: false,
     }
 }
@@ -1973,11 +1981,14 @@ fn application_error(
             idempotency_diagnostic: context
                 .idempotency_diagnostic()
                 .map(|diagnostic| diagnostic.as_str().to_owned()),
+            resource: semantic
+                .execution_resource()
+                .map(|resource| resource.as_str().to_owned()),
             contract_lineage,
             contract_version,
             trace_id: context.trace_id().map(|value| value.to_string()),
             incident_id: semantic.incident_id().map(ToString::to_string),
-            message: code.safe_message().to_owned(),
+            message: semantic.safe_message().to_owned(),
             retryability: if matches!(
                 code.recovery_action(),
                 riffdb_errors::ApplicationRecoveryAction::Retry
@@ -2114,6 +2125,9 @@ fn application_error(
                 symbol_path: Vec::new(),
                 authorization_diagnostic,
                 idempotency_diagnostic,
+                resource: public
+                    .execution_resource()
+                    .map(|resource| resource.as_str().to_owned()),
                 contract_lineage: None,
                 contract_version: None,
                 trace_id: None,
@@ -2400,6 +2414,7 @@ fn local_error(
         symbol_path: Vec::new(),
         authorization_diagnostic: None,
         idempotency_diagnostic: None,
+        resource: None,
         contract_lineage: None,
         contract_version: None,
         trace_id: None,
@@ -3728,6 +3743,7 @@ mod tests {
             }));
         let replica = StableApplicationClient::scripted_for_test(active_contract())
             .push_scripted_query(Ok(app_v1::ExecuteQueryResponse {
+                disposition: 0,
                 identity: Some(app_v1::QueryIdentity {
                     contract_lineage: catalog.contract_lineage().to_owned(),
                     contract_version: catalog.contract_version(),

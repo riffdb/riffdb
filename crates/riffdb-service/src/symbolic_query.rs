@@ -1833,6 +1833,7 @@ pub struct ExecuteSymbolicQueryResult {
     packed_result: bool,
     enum_variant_names: SharedEnumVariantNames,
     next_cursor: Option<CursorToken>,
+    bounded_progress: bool,
     cache_pinned: bool,
 }
 
@@ -1846,6 +1847,7 @@ impl PartialEq for ExecuteSymbolicQueryResult {
             && self.packed_result == other.packed_result
             && self.enum_variant_names == other.enum_variant_names
             && self.next_cursor == other.next_cursor
+            && self.bounded_progress == other.bounded_progress
     }
 }
 
@@ -1973,6 +1975,7 @@ impl ExecuteSymbolicQueryResult {
             packed_result: false,
             enum_variant_names: SharedEnumVariantNames::from(BTreeMap::new()),
             next_cursor: None,
+            bounded_progress: false,
             cache_pinned: false,
         }
     }
@@ -1984,6 +1987,7 @@ impl ExecuteSymbolicQueryResult {
         retain_compact: bool,
         retain_packed: bool,
     ) -> Self {
+        let bounded_progress = snapshot.is_bounded_progress();
         let cache_probe = if snapshot.is_cache_pinned() && snapshot.continuation().is_none() {
             let raw_fields_ptr = Arc::as_ptr(snapshot.shared_fields()) as usize;
             let plan_hash = program.identity().hash();
@@ -2021,6 +2025,7 @@ impl ExecuteSymbolicQueryResult {
                     packed_result,
                     enum_variant_names,
                     next_cursor: None,
+                    bounded_progress: false,
                     cache_pinned: true,
                 };
             }
@@ -2050,6 +2055,7 @@ impl ExecuteSymbolicQueryResult {
                     packed_result,
                     enum_variant_names,
                     next_cursor: None,
+                    bounded_progress: false,
                     cache_pinned: true,
                 };
             }
@@ -2138,6 +2144,7 @@ impl ExecuteSymbolicQueryResult {
             packed_result,
             enum_variant_names,
             next_cursor: None,
+            bounded_progress,
             cache_pinned,
         }
     }
@@ -2238,6 +2245,7 @@ impl ExecuteSymbolicQueryResult {
             packed_result: false,
             enum_variant_names,
             next_cursor: None,
+            bounded_progress: false,
             cache_pinned: false,
         }
     }
@@ -2259,6 +2267,12 @@ impl ExecuteSymbolicQueryResult {
     #[must_use]
     pub const fn shared_enum_variant_names_ref(&self) -> &SharedEnumVariantNames {
         &self.enum_variant_names
+    }
+
+    /// Whether this page reached the protected scan's hidden-work ceiling.
+    #[must_use]
+    pub const fn is_bounded_progress(&self) -> bool {
+        self.bounded_progress
     }
 
     /// Opaque continuation token, when this page is not final.
@@ -5002,6 +5016,7 @@ fn vector_projection_response(
         packed_result: false,
         enum_variant_names,
         next_cursor: None,
+        bounded_progress: false,
         cache_pinned: false,
     })
 }
@@ -6022,6 +6037,7 @@ fn tokenized_result_response(
         packed_result: false,
         enum_variant_names,
         next_cursor: None,
+        bounded_progress: false,
         cache_pinned: false,
     })
 }
@@ -6110,6 +6126,7 @@ fn exact_result_response(
         packed_result: false,
         enum_variant_names,
         next_cursor: None,
+        bounded_progress: false,
         cache_pinned: false,
     })
 }
@@ -6201,6 +6218,7 @@ fn exact_predicate_result_response(
         packed_result: false,
         enum_variant_names,
         next_cursor: None,
+        bounded_progress: false,
         cache_pinned: false,
     })
 }
@@ -8169,15 +8187,68 @@ pub(crate) fn application_query_target(
     parameters: &QueryParameters,
     ingress: riffdb_types::ServiceIngressKindV1,
 ) -> Option<ApplicationQueryTarget> {
+    let protected = |entity| {
+        bundle
+            .row_policies()
+            .policies()
+            .iter()
+            .any(|policy| policy.entity() == entity)
+    };
+    let (cost, maximum_rows) = query_invocation_budget(program, parameters, protected);
     application_query_target_with_identity(
         bundle,
         program,
         parameters,
         ingress,
         program.identity().hash(),
-        program.cost(),
-        None,
+        cost,
+        maximum_rows,
     )
+}
+
+fn query_invocation_budget(
+    program: &QueryAccessProgramV1,
+    parameters: &QueryParameters,
+    protected: impl FnOnce(riffdb_types::EntityTypeId) -> bool,
+) -> (riffdb_types::QueryCostVectorV1, Option<NonZeroU16>) {
+    let cost = program.cost();
+    let [step] = program.steps() else {
+        return (cost, None);
+    };
+    if !matches!(step.access(), QueryAccessKind::Index { .. })
+        || !matches!(
+            step.row_limit(),
+            riffdb_query_ir::QueryRowLimit::BoundedParameter { .. }
+        )
+        || program.partition_route().is_finite_set()
+        || !program.surface().candidates().is_empty()
+        || program.projected_table_source().is_some()
+        || !protected(step.internal_entity_id())
+    {
+        return (cost, None);
+    }
+    // A protected index page examines at most its actual take and one
+    // admitted lookahead. Its independent hidden counter stays in the executor.
+    let Some(visible_rows) = riffdb_query_executor::validate_row_limit(step, parameters)
+        .ok()
+        .and_then(|take| take.checked_add(1))
+        .and_then(|rows| u16::try_from(rows).ok())
+        .and_then(NonZeroU16::new)
+    else {
+        return (cost, None);
+    };
+    let Some(cost) = riffdb_types::QueryCostVectorV1::new(
+        cost.access_steps(),
+        cost.scanned_index_rows().min(u64::from(visible_rows.get())),
+        cost.point_reads().min(u64::from(visible_rows.get())),
+        cost.dependent_keys(),
+        cost.intermediate_rows(),
+        cost.projected_values(),
+        cost.encoded_result_bytes(),
+    ) else {
+        return (cost, None);
+    };
+    (cost, Some(visible_rows))
 }
 
 struct CachedQueryTargetTemplate {
@@ -8543,11 +8614,20 @@ pub(crate) fn execute_authorized_query_page(
     }
     let target = authorization.target();
     let obligations = authorization.obligations();
+    let (cost, maximum_rows) = query_invocation_budget(program, parameters, |entity| {
+        row_policy.is_some_and(|policy| policy.protects(entity))
+    });
     let exact_target = target.lineage() == program.contract().lineage()
         && target.version() == program.contract().version()
         && target.bundle_hash() == program.contract().bundle_hash()
         && target.plan_hash() == program.identity().hash()
-        && target.cost() == program.cost()
+        && target.cost() == cost
+        && maximum_rows.is_none_or(|maximum| {
+            target
+                .accesses()
+                .iter()
+                .all(|access| access.maximum_rows() == maximum)
+        })
         && target.accesses().len() == program.steps().len()
         && obligations.output_classification()
             == OutputClassification::PolicyFilteredApplicationData
@@ -8664,6 +8744,10 @@ pub(crate) fn execution_failure(
             )
         }
         QueryExecutionError::BackendUnavailable => PublicError::storage_unavailable().into(),
+        QueryExecutionError::HiddenWorkCeiling => PublicError::execution_resource_limit(
+            riffdb_errors::ExecutionLimitResource::HiddenWorkCeiling,
+        )
+        .into(),
         QueryExecutionError::BackendIntegrity => {
             service.internal_failure(operation, InternalDefect::LowerIntegrity)
         }
@@ -9655,6 +9739,7 @@ mod reimport_observation_tests {
             packed_result: false,
             enum_variant_names: SharedEnumVariantNames::from(BTreeMap::new()),
             next_cursor: None,
+            bounded_progress: false,
             cache_pinned: false,
         }
     }

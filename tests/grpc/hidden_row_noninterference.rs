@@ -8,8 +8,9 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -221,6 +222,14 @@ contract HiddenRowNoninterference version 1 {
     amount: i64
   }
 
+  event OtherDocRecorded {
+    partition_by (org_id)
+    policy_anchor current EventDoc(org_id: org_id, doc_id: doc_id)
+    org_id: uuid
+    doc_id: u64
+    amount: i64
+  }
+
   event PublicRecorded {
     partition_by (org_id)
     org_id: uuid
@@ -341,6 +350,34 @@ contract HiddenRowNoninterference version 1 {
         doc_id: entry.doc_id,
         amount: entry.amount,
       }
+    }
+    return RecordedBatch {}
+  }
+
+  bulk command RecordMixedAckBatch {
+    input request_key: string<128>
+    input org_id: uuid
+    input hidden: list<SeedEventItem, 1..1024> aggregate_bytes <= 1048576
+    input visible_doc_id: u64
+    input visible_owner_id: uuid
+    idempotency_key request_key
+    create EventDoc(org_id, visible_doc_id) as visible_doc else Exists {}
+    for entry in hidden {
+      create EventDoc(org_id, entry.doc_id) as hidden_doc else Exists {}
+      set hidden_doc.owner_id = entry.owner_id
+      set hidden_doc.amount = entry.amount
+      emit OtherDocRecorded {
+        org_id: org_id,
+        doc_id: entry.doc_id,
+        amount: entry.amount,
+      }
+    }
+    set visible_doc.owner_id = visible_owner_id
+    set visible_doc.amount = 0
+    emit DocRecorded {
+      org_id: org_id,
+      doc_id: visible_doc_id,
+      amount: 0,
     }
     return RecordedBatch {}
   }
@@ -737,11 +774,23 @@ fn main() -> ExitCode {
     }
 }
 
-const PROOFS: [&str; 5] = [
+const PROOFS: [&str; 17] = [
     "a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress",
     "hidden_candidates_charge_no_visible_bound",
+    "protected_event_pulls_charge_hidden_and_visible_work_separately",
+    "principal_filtered_export_resumes_at_the_hidden_ceiling",
+    "principal_filtered_event_export_releases_visible_ranks",
+    "principal_filtered_event_export_charges_hidden_candidates_only",
+    "principal_filtered_provenance_export_charges_hidden_candidates_only",
+    "protected_consumer_resumes_after_hidden_ceiling_with_visible_items",
+    "protected_consumer_full_batch_does_not_skip_unleased_events",
+    "protected_consumer_acknowledgement_shares_rank_and_prefix_work",
     "a_hidden_commit_does_not_emit_a_live_checkpoint",
+    "indexed_selection_ceiling_names_the_hidden_work_resource",
+    "a_protected_consumer_seeks_after_a_visible_rank",
     "a_released_position_names_no_hidden_event",
+    "protected_replay_resumes_a_causal_rank_at_the_hidden_ceiling",
+    "protected_projected_admission_bounds_hidden_and_visible_rows_independently",
     "projection_progress_and_backlog_are_withheld_from_a_protected_caller",
 ];
 
@@ -776,6 +825,80 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         }
     }
 
+    if should_run(
+        filter,
+        "protected_event_pulls_charge_hidden_and_visible_work_separately",
+    ) {
+        executed += 1;
+        if let Err(err) = protected_event_pulls_charge_hidden_and_visible_work_separately().await {
+            failures.push(format!("protected contextual pull: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "protected_consumer_resumes_after_hidden_ceiling_with_visible_items",
+    ) {
+        executed += 1;
+        if let Err(err) = protected_consumer_resumes_after_hidden_ceiling_with_visible_items().await
+        {
+            failures.push(format!("OBL-0427-1 (protected consumer progress): {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "protected_consumer_full_batch_does_not_skip_unleased_events",
+    ) {
+        executed += 1;
+        if let Err(err) = protected_consumer_full_batch_does_not_skip_unleased_events().await {
+            failures.push(format!("protected consumer full batch: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "protected_consumer_acknowledgement_shares_rank_and_prefix_work",
+    ) {
+        executed += 1;
+        if let Err(err) = protected_consumer_acknowledgement_shares_rank_and_prefix_work().await {
+            failures.push(format!(
+                "protected consumer acknowledgement shared budget: {err}"
+            ));
+        }
+    }
+
+    if should_run(
+        filter,
+        "principal_filtered_export_resumes_at_the_hidden_ceiling",
+    ) {
+        executed += 1;
+        if let Err(err) = principal_filtered_export_resumes_at_the_hidden_ceiling().await {
+            failures.push(format!(
+                "OBL-0427-1 (principal-filtered export progress): {err}"
+            ));
+        }
+    }
+
+    if should_run(
+        filter,
+        "principal_filtered_event_export_releases_visible_ranks",
+    ) {
+        executed += 1;
+        if let Err(err) = principal_filtered_event_export_releases_visible_ranks().await {
+            failures.push(format!("principal-filtered event export positions: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "principal_filtered_event_export_charges_hidden_candidates_only",
+    ) {
+        executed += 1;
+        if let Err(err) = principal_filtered_event_export_charges_hidden_candidates_only().await {
+            failures.push(format!("principal-filtered event export work: {err}"));
+        }
+    }
+
     if should_run(filter, "a_hidden_commit_does_not_emit_a_live_checkpoint") {
         executed += 1;
         if let Err(err) = a_hidden_commit_does_not_emit_a_live_checkpoint().await {
@@ -785,12 +908,65 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         }
     }
 
+    if should_run(
+        filter,
+        "principal_filtered_provenance_export_charges_hidden_candidates_only",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            principal_filtered_provenance_export_charges_hidden_candidates_only().await
+        {
+            failures.push(format!("principal-filtered provenance export work: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "indexed_selection_ceiling_names_the_hidden_work_resource",
+    ) {
+        executed += 1;
+        if let Err(err) = indexed_selection_ceiling_names_the_hidden_work_resource().await {
+            failures.push(format!(
+                "OBL-0427-1 (indexed_selection_ceiling_names_the_hidden_work_resource): {err}"
+            ));
+        }
+    }
+
+    if should_run(filter, "a_protected_consumer_seeks_after_a_visible_rank") {
+        executed += 1;
+        if let Err(err) = a_protected_consumer_seeks_after_a_visible_rank().await {
+            failures.push(format!("OBL-0427-5 (protected consumer seek): {err}"));
+        }
+    }
+
     if should_run(filter, "a_released_position_names_no_hidden_event") {
         executed += 1;
         if let Err(err) = a_released_position_names_no_hidden_event().await {
             failures.push(format!(
                 "OBL-0427-5 (a_released_position_names_no_hidden_event): {err}"
             ));
+        }
+    }
+
+    if should_run(
+        filter,
+        "protected_replay_resumes_a_causal_rank_at_the_hidden_ceiling",
+    ) {
+        executed += 1;
+        if let Err(err) = protected_replay_resumes_a_causal_rank_at_the_hidden_ceiling().await {
+            failures.push(format!("protected replay causal progress: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "protected_projected_admission_bounds_hidden_and_visible_rows_independently",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            protected_projected_admission_bounds_hidden_and_visible_rows_independently().await
+        {
+            failures.push(format!("OBL-0427-2 (projected admission): {err}"));
         }
     }
 
@@ -841,6 +1017,14 @@ impl Drop for TempDir {
     }
 }
 
+fn write_protected_file(path: &Path, bytes: &[u8]) -> TestResult<()> {
+    fs::write(path, bytes)?;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
 fn write_fixture_digest_key(path: &Path, header: &str) -> TestResult<()> {
     let mut key = [0; 32];
     SystemEntropy.fill(&mut key)?;
@@ -850,14 +1034,6 @@ fn write_fixture_digest_key(path: &Path, header: &str) -> TestResult<()> {
     }
     document.push('\n');
     write_protected_file(path, document.as_bytes())
-}
-
-fn write_protected_file(path: &Path, bytes: &[u8]) -> TestResult<()> {
-    fs::write(path, bytes)?;
-    let mut perms = fs::metadata(path)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(path, perms)?;
-    Ok(())
 }
 
 fn fresh_request_id_bytes() -> TestResult<Vec<u8>> {
@@ -883,7 +1059,7 @@ fn org_uuid(tag: u16) -> ApplicationUuid {
 }
 
 struct Harness {
-    _temp: TempDir,
+    temp: TempDir,
     database_path: PathBuf,
     backups_path: PathBuf,
     projections_path: PathBuf,
@@ -901,6 +1077,10 @@ struct Harness {
 
 impl Harness {
     async fn boot(label: &str) -> TestResult<Self> {
+        Self::boot_with_rpc_timeout(label, RPC_TIMEOUT).await
+    }
+
+    async fn boot_with_rpc_timeout(label: &str, rpc_timeout: Duration) -> TestResult<Self> {
         let temp = TempDir::new(label)?;
         let database_path = temp.path.join("riffdb.redb");
         let backups_path = temp.path.join("backups");
@@ -930,7 +1110,7 @@ impl Harness {
             .arg("--database")?
             .arg(database_path.as_os_str())?
             .arg("--listen")?
-            .arg(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).to_string())?
+            .arg(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).to_string())?
             .arg("--environment")?
             .arg(ENVIRONMENT)?
             .arg("--audience")?
@@ -942,7 +1122,8 @@ impl Harness {
             .arg("--capability-keys")?
             .arg(capability_keys.as_os_str())?
             .arg("--idempotency-keys")?
-            .arg(idempotency_keys.as_os_str())?;
+            .arg(idempotency_keys.as_os_str())?
+            .stderr_log(temp.path.join("daemon.stderr"));
 
         let mut process = ChildProcessController::spawn(&spec)?;
         let readiness = process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
@@ -954,7 +1135,7 @@ impl Harness {
 
         let endpoint = Endpoint::from_shared(format!("http://{address}"))?
             .connect_timeout(RPC_TIMEOUT)
-            .timeout(RPC_TIMEOUT);
+            .timeout(rpc_timeout);
         let mut client = RiffDbClient::from_channel(endpoint.clone().connect().await?);
 
         let bundle = compile_contract_source(CONTRACT_SOURCE)
@@ -995,6 +1176,7 @@ impl Harness {
                     actor_kind: v1::ActorKind::Human as i32,
                     requested_lifetime_seconds: 3600,
                     audiences: vec![AUDIENCE.to_owned()],
+                    rotates_capability_id: None,
                     grant: Some(v1::CapabilityGrant {
                         tenant_scope: Some(v1::TenantScope {
                             scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
@@ -1129,12 +1311,12 @@ impl Harness {
             .parse()?;
         let endpoint = Endpoint::from_shared(format!("http://{address}"))?
             .connect_timeout(RPC_TIMEOUT)
-            .timeout(RPC_TIMEOUT);
+            .timeout(rpc_timeout);
         let client = RiffDbClient::from_channel(endpoint.clone().connect().await?);
         let stable = StableApplicationClient::connect(endpoint).await?;
 
         Ok(Self {
-            _temp: temp,
+            temp,
             database_path,
             backups_path,
             projections_path,
@@ -1327,7 +1509,7 @@ impl Harness {
                     scope: v1::CapabilityApplicationExportScope::PrincipalFiltered as i32,
                     entities: true,
                     events: true,
-                    provenance: false,
+                    provenance: true,
                     public_audit: false,
                 }],
             })
@@ -1377,6 +1559,7 @@ impl Harness {
                     actor_kind: v1::ActorKind::Service as i32,
                     requested_lifetime_seconds: 3600,
                     audiences: vec![AUDIENCE.to_owned()],
+                    rotates_capability_id: None,
                     grant: Some(grant),
                 },
                 &self.admin,
@@ -1395,6 +1578,10 @@ impl Harness {
         )?))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each proof pins the row order, policy inputs, and visible payload"
+    )]
     async fn seed_items_range(
         &mut self,
         caller: &CallMetadata,
@@ -1557,8 +1744,7 @@ impl Harness {
 }
 
 fn error_mentions_hidden_work_ceiling(err: &ApplicationClientError) -> bool {
-    let rendered = format!("{err:?} {err}");
-    rendered.contains("hidden work ceiling") || rendered.contains("HiddenWorkCeiling")
+    matches!(err, ApplicationClientError::Client(error) if client_error_mentions_hidden_work_ceiling(error))
 }
 
 fn error_has_no_leaked_numbers(err: &ApplicationClientError, forbidden: &[&str]) -> bool {
@@ -1567,8 +1753,13 @@ fn error_has_no_leaked_numbers(err: &ApplicationClientError, forbidden: &[&str])
 }
 
 fn client_error_mentions_hidden_work_ceiling(err: &ClientError) -> bool {
-    let rendered = format!("{err:?} {err}");
-    rendered.contains("hidden work ceiling") || rendered.contains("HiddenWorkCeiling")
+    use riffdb_errors::ExecutionLimitResource::HiddenWorkCeiling;
+
+    match err {
+        ClientError::Application(error) => error.execution_resource() == Some(HiddenWorkCeiling),
+        ClientError::Public(error) => error.execution_resource() == Some(HiddenWorkCeiling),
+        _ => false,
+    }
 }
 
 async fn run_paged_items_to_exhaustion(
@@ -1584,6 +1775,9 @@ async fn run_paged_items_to_exhaustion(
         if step == 0 {
             opts = opts.read_after_commit(head);
         }
+        if let Some(cursor) = cursor.take() {
+            opts = opts.after(cursor);
+        }
         let query = NamedQuery::new(
             ApplicationContract::Active,
             "PageItems".to_owned(),
@@ -1595,11 +1789,11 @@ async fn run_paged_items_to_exhaustion(
                 ),
                 ("limit".to_owned(), ApplicationValue::U64(10)),
             ]),
-            cursor.clone(),
+            None,
         )?
         .with_options(opts)?;
         let res = harness.stable.execute_named_query(query, caller).await?;
-        let disp = "page";
+        let disp = res.disposition.as_str();
         let rows = res
             .fields
             .get("items")
@@ -1933,26 +2127,27 @@ async fn a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
     )
     .await?;
     let second_live = live_stream.message().await?;
-    match &second_live {
-        Some(ApplicationLiveQueryUpdate::Checkpoint(_)) => {
-            let _ = h.shutdown().await;
-            return Err("hidden commit leaked a live query Checkpoint delivery".into());
-        }
-        Some(ApplicationLiveQueryUpdate::Reset { result, .. }) => {
-            let count = result.fields.get("items").map_or(0, |f| f.records.len());
-            if count != 2 {
-                let _ = h.shutdown().await;
-                return Err(format!(
-                    "hidden commit leaked a no-change live query Reset with {count} items before visible commit"
-                )
-                .into());
-            }
+    let second_frontier = match second_live {
+        Some(ApplicationLiveQueryUpdate::Reset {
+            result,
+            cursor,
+            history_incarnation,
+            application_head,
+            ..
+        }) if result
+            .fields
+            .get("items")
+            .is_some_and(|f| f.records.len() == 2) =>
+        {
+            (cursor, history_incarnation, application_head)
         }
         other => {
             let _ = h.shutdown().await;
-            return Err(format!("unexpected second live update: {other:?}").into());
+            return Err(
+                format!("expected the visible change on the live watch, got {other:?}").into(),
+            );
         }
-    }
+    };
     // Now push org 103 past the 65,535 hidden ceiling; re-evaluation must close with hidden work ceiling.
     h.seed_items_range(
         &writer_other,
@@ -1966,7 +2161,23 @@ async fn a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
         0,
     )
     .await?;
-    match live_stream.message().await {
+    // The fixture writes its batches while the subscription is running.
+    // Already-queued periodic keepalives must repeat the last visible frontier.
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match live_stream.message().await {
+                Ok(Some(ApplicationLiveQueryUpdate::Checkpoint(checkpoint)))
+                    if (
+                        &checkpoint.cursor,
+                        checkpoint.history_incarnation,
+                        checkpoint.application_head,
+                    ) == (&second_frontier.0, second_frontier.1, second_frontier.2) => {}
+                terminal => break terminal,
+            }
+        }
+    })
+    .await?;
+    match terminal {
         Err(err) if error_mentions_hidden_work_ceiling(&err) => {}
         other => {
             let _ = h.shutdown().await;
@@ -2019,10 +2230,14 @@ async fn a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
         .stable
         .execute_named_query(pub_agg_q, &unprotected)
         .await?;
-    if pub_agg.next_cursor.is_some() || !pub_agg.fields.contains_key("total") {
-        return Err(
-            format!("unprotected aggregate returned an incomplete result: {pub_agg:?}").into(),
-        );
+    if pub_agg.disposition.as_str() != "page"
+        || pub_agg.fields["total"].records[0].fields.get("value")
+            != Some(&ApplicationValue::U64(50))
+    {
+        return Err(format!(
+            "unprotected aggregate did not count its 50-row input window: {pub_agg:?}"
+        )
+        .into());
     }
 
     // 6. The caller-supplied rank is sought in a commit containing 1,024
@@ -2048,6 +2263,45 @@ async fn a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
     h.record_events(&caller_c, "map-ceil-b-vis", 106, &[(20_001, CALLER_C, 99)])
         .await?;
 
+    let replay_request = |org_tag, after_event_id, cursor| -> TestResult<v1::ReplayEventsRequest> {
+        Ok(v1::ReplayEventsRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: Some(v1::EventSelection {
+                event_name: "DocRecorded".to_owned(),
+                partition: vec![v1::EventPartitionComponent {
+                    name: "org_id".to_owned(),
+                    value: Some(v1::Value {
+                        kind: Some(v1::value::Kind::UuidValue(org_uuid_bytes(org_tag).to_vec())),
+                    }),
+                }],
+                selected_fields: vec!["doc_id".to_owned(), "amount".to_owned()],
+            }),
+            after_event_id,
+            page: Some(v1::PageRequest {
+                limit: Some(10),
+                cursor,
+            }),
+            observed_history_incarnation: 0,
+        })
+    };
+    let leading = h
+        .client
+        .replay_events(replay_request(105, None, None)?, &caller_c)
+        .await?;
+    riffdb_proto::validate_public_message(&leading).map_err(|error| {
+        format!("leading hidden progress must pass public wire validation: {error:?}")
+    })?;
+    let leading = leading.page.ok_or("missing leading hidden progress page")?;
+    assert_eq!(
+        leading.disposition,
+        v1::EventPageDisposition::BoundedProgress as i32
+    );
+    assert!(
+        leading.items.is_empty()
+            && leading.observed_upper.is_none()
+            && !leading.next_cursor.is_empty()
+    );
+
     for (label, org_tag, s_map) in [
         ("MapPop A", 105_u16, s_map_a),
         ("MapPop B", 106_u16, s_map_b),
@@ -2055,30 +2309,14 @@ async fn a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
         let first_replay = h
             .client
             .replay_events(
-                v1::ReplayEventsRequest {
-                    request_id: fresh_request_id_bytes()?,
-                    selection: Some(v1::EventSelection {
-                        event_name: "DocRecorded".to_owned(),
-                        partition: vec![v1::EventPartitionComponent {
-                            name: "org_id".to_owned(),
-                            value: Some(v1::Value {
-                                kind: Some(v1::value::Kind::UuidValue(
-                                    org_uuid_bytes(org_tag).to_vec(),
-                                )),
-                            }),
-                        }],
-                        selected_fields: vec!["doc_id".to_owned(), "amount".to_owned()],
-                    }),
-                    after_event_id: Some(v1::EventId {
+                replay_request(
+                    org_tag,
+                    Some(v1::EventId {
                         commit_sequence: s_map,
                         event_ordinal: 0,
                     }),
-                    page: Some(v1::PageRequest {
-                        limit: Some(10),
-                        cursor: None,
-                    }),
-                    observed_history_incarnation: 0,
-                },
+                    None,
+                )?,
                 &caller_c,
             )
             .await
@@ -2097,37 +2335,20 @@ async fn a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
         let second_replay = h
             .client
             .replay_events(
-                v1::ReplayEventsRequest {
-                    request_id: fresh_request_id_bytes()?,
-                    selection: Some(v1::EventSelection {
-                        event_name: "DocRecorded".to_owned(),
-                        partition: vec![v1::EventPartitionComponent {
-                            name: "org_id".to_owned(),
-                            value: Some(v1::Value {
-                                kind: Some(v1::value::Kind::UuidValue(
-                                    org_uuid_bytes(org_tag).to_vec(),
-                                )),
-                            }),
-                        }],
-                        selected_fields: vec!["doc_id".to_owned(), "amount".to_owned()],
-                    }),
-                    after_event_id: Some(v1::EventId {
-                        commit_sequence: s_map,
-                        event_ordinal: 0,
-                    }),
-                    page: Some(v1::PageRequest {
-                        limit: Some(10),
-                        cursor: Some(page1.next_cursor),
-                    }),
-                    observed_history_incarnation: 0,
-                },
+                replay_request(org_tag, None, Some(page1.next_cursor))?,
                 &caller_c,
             )
             .await?;
         let page2 = second_replay.page.ok_or("missing replay page2")?;
-        // Note: after=(s_map, rank 0) when s_map has 0 visible events is an invalid/non-existent
-        // rank once finished, OR if s_map ALSO had V0 after 1,024 hidden events it delivers V1!
-        let _ = page2;
+        let delivered = page2.items.first().and_then(|item| item.event_id.as_ref());
+        if page2.disposition != v1::EventPageDisposition::Page as i32
+            || page2.items.len() != 1
+            || delivered.is_none_or(|id| id.commit_sequence <= s_map || id.event_ordinal != 0)
+            || page2.observed_upper.as_ref() != delivered
+            || !page2.next_cursor.is_empty()
+        {
+            return Err(format!("{label}: resuming the hidden commit did not reach the next visible event: {page2:?}").into());
+        }
 
         // Mapping a caller-supplied rank without a continuation cursor must refuse
         // when the hidden-work ceiling is reached inside one commit.
@@ -2247,128 +2468,881 @@ async fn a_hidden_commit_does_not_emit_a_live_checkpoint() -> TestResult<()> {
     h.shutdown().await
 }
 
-/// `OBL-0427-2`: Through a real `riffdbd`, a selection, replay, tail, consumer
-/// and contextual pull, export page, text search, vector inspection, and a query
-/// under a grant's `max_scan_rows` give the same answer with `0` and with
-/// `ceiling - 1` hidden candidates.
-async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
-    let mut h = Harness::boot("obl-0427-2").await?;
-    let caller_c = h.issue_capability(CALLER_C, 0x21, true, 10).await?;
-    let writer_other = h
-        .issue_capability(OTHER_PRINCIPAL, 0x22, true, 65_535)
-        .await?;
-
-    let mut mismatches = Vec::new();
-
-    // Indexed selection must find the same row below the hidden bound and
-    // report its closed resource when that bound is reached.
-    for (org_tag, hidden_count) in [
-        (201_u16, 0_u64),
-        (202, SELECTION_HIDDEN_CEILING - 1),
-        (209, SELECTION_HIDDEN_CEILING),
-    ] {
-        let pool = ApplicationUuid::from_bytes([0x55; 16]);
-        if hidden_count > 0 {
-            let items = (1..=hidden_count)
-                .map(|slot_id| {
-                    Ok(ApplicationValue::Record(BTreeMap::from([
-                        ("slot_id".to_owned(), ApplicationValue::U64(slot_id)),
-                        (
-                            "owner_id".to_owned(),
-                            ApplicationValue::Uuid(ApplicationUuid::from_text(OTHER_PRINCIPAL)?),
-                        ),
-                    ])))
-                })
-                .collect::<TestResult<Vec<_>>>()?;
-            let seed = ApplicationCommand::new(
-                "SeedSlots",
-                Some(1),
-                BTreeMap::from([
+async fn allocate_from_fixture(
+    h: &mut Harness,
+    caller: &CallMetadata,
+    writer_other: &CallMetadata,
+    org_tag: u16,
+    hidden_count: u64,
+) -> TestResult<Result<riffdb_client_rust::ApplicationCommandResult, ApplicationClientError>> {
+    let pool = ApplicationUuid::from_bytes([0x55; 16]);
+    if hidden_count > 0 {
+        let items = (1..=hidden_count)
+            .map(|slot_id| {
+                Ok(ApplicationValue::Record(BTreeMap::from([
+                    ("slot_id".to_owned(), ApplicationValue::U64(slot_id)),
                     (
-                        "request_key".to_owned(),
-                        ApplicationValue::String(format!("slots-hid-{org_tag}")),
+                        "owner_id".to_owned(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_text(OTHER_PRINCIPAL)?),
                     ),
-                    (
-                        "org_id".to_owned(),
-                        ApplicationValue::Uuid(org_uuid(org_tag)),
-                    ),
-                    ("pool_id".to_owned(), ApplicationValue::Uuid(pool.clone())),
-                    ("items".to_owned(), ApplicationValue::List(items)),
-                ]),
-            )?;
-            h.stable
-                .execute_command(seed, three_attempts(), &writer_other)
-                .await?;
-        }
-        let vis_slot = ApplicationCommand::new(
+                ])))
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let seed = ApplicationCommand::new(
             "SeedSlots",
             Some(1),
             BTreeMap::from([
                 (
                     "request_key".to_owned(),
-                    ApplicationValue::String(format!("slots-vis-{org_tag}")),
+                    ApplicationValue::String(format!("slots-hid-{org_tag}")),
                 ),
                 (
                     "org_id".to_owned(),
                     ApplicationValue::Uuid(org_uuid(org_tag)),
                 ),
                 ("pool_id".to_owned(), ApplicationValue::Uuid(pool.clone())),
-                (
-                    "items".to_owned(),
-                    ApplicationValue::List(vec![ApplicationValue::Record(BTreeMap::from([
-                        ("slot_id".to_owned(), ApplicationValue::U64(9_999)),
-                        (
-                            "owner_id".to_owned(),
-                            ApplicationValue::Uuid(ApplicationUuid::from_text(CALLER_C)?),
-                        ),
-                    ]))]),
-                ),
+                ("items".to_owned(), ApplicationValue::List(items)),
             ]),
         )?;
         h.stable
-            .execute_command(vis_slot, three_attempts(), &caller_c)
+            .execute_command(seed, three_attempts(), writer_other)
             .await?;
+    }
+    let vis_slot = ApplicationCommand::new(
+        "SeedSlots",
+        Some(1),
+        BTreeMap::from([
+            (
+                "request_key".to_owned(),
+                ApplicationValue::String(format!("slots-vis-{org_tag}")),
+            ),
+            (
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(org_uuid(org_tag)),
+            ),
+            ("pool_id".to_owned(), ApplicationValue::Uuid(pool.clone())),
+            (
+                "items".to_owned(),
+                ApplicationValue::List(vec![ApplicationValue::Record(BTreeMap::from([
+                    ("slot_id".to_owned(), ApplicationValue::U64(9_999)),
+                    (
+                        "owner_id".to_owned(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_text(CALLER_C)?),
+                    ),
+                ]))]),
+            ),
+        ]),
+    )?;
+    h.stable
+        .execute_command(vis_slot, three_attempts(), caller)
+        .await?;
 
-        let alloc = ApplicationCommand::new(
-            "AllocateFirstSlot",
-            Some(1),
-            BTreeMap::from([
-                (
-                    "request_key".to_owned(),
-                    ApplicationValue::String(format!("alloc-{org_tag}")),
-                ),
-                (
-                    "org_id".to_owned(),
-                    ApplicationValue::Uuid(org_uuid(org_tag)),
-                ),
-                ("pool_id".to_owned(), ApplicationValue::Uuid(pool)),
-            ]),
-        )?;
-        let allocation = h
-            .stable
-            .execute_command(alloc, one_attempt(), &caller_c)
-            .await;
-        if hidden_count == SELECTION_HIDDEN_CEILING {
-            match allocation {
+    let alloc = ApplicationCommand::new(
+        "AllocateFirstSlot",
+        Some(1),
+        BTreeMap::from([
+            (
+                "request_key".to_owned(),
+                ApplicationValue::String(format!("alloc-{org_tag}")),
+            ),
+            (
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(org_uuid(org_tag)),
+            ),
+            ("pool_id".to_owned(), ApplicationValue::Uuid(pool)),
+        ]),
+    )?;
+    Ok(h.stable.execute_command(alloc, one_attempt(), caller).await)
+}
+
+async fn indexed_selection_ceiling_names_the_hidden_work_resource() -> TestResult<()> {
+    let mut h = Harness::boot("obl-0427-selection-resource").await?;
+    let caller = h.issue_capability(CALLER_C, 0x23, true, 10).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x24, true, 65_535)
+        .await?;
+    for (partition, count) in [(209, SELECTION_HIDDEN_CEILING), (210, 1_000)] {
+        for attempt in ["first execution", "replay"] {
+            let result = allocate_from_fixture(&mut h, &caller, &writer, partition, count).await?;
+            match result {
                 Err(ref error) if error_mentions_hidden_work_ceiling(error) => {}
                 other => return Err(format!(
-                    "indexed selection at the hidden work ceiling must name the closed resource: {other:?}"
+                    "indexed selection {attempt} at the hidden work ceiling must name the closed resource: {other:?}"
                 ).into()),
             }
-        } else {
-            match allocation {
-                Ok(result) if result.outcome.as_deref() == Some("Allocated") => {}
-                other => mismatches.push(format!(
-                    "selection with {hidden_count} hidden candidates failed: {other:?}"
-                )),
+        }
+        let lookup = h
+            .client
+            .get_outcome(
+                v1::GetOutcomeRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    contract_lineage: h.bundle.lineage().as_str().to_owned(),
+                    command_name: "AllocateFirstSlot".to_owned(),
+                    idempotency_key: format!("alloc-{partition}"),
+                    outcome_uri: None,
+                },
+                &caller,
+            )
+            .await;
+        match lookup {
+            Err(ref error) if client_error_mentions_hidden_work_ceiling(error) => {}
+            other => {
+                return Err(format!(
+                    "indexed selection outcome lookup must retain the closed resource: {other:?}"
+                )
+                .into());
             }
         }
     }
+    h.shutdown().await
+}
 
+async fn protected_event_pulls_charge_hidden_and_visible_work_separately() -> TestResult<()> {
+    let mut h = Harness::boot("protected-event-pulls").await?;
+    let caller = h.issue_capability(CALLER_C, 0x21, true, 10).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x22, true, 65_535)
+        .await?;
+    let mut mismatches = Vec::new();
+    compare_protected_event_pulls(&mut h, &caller, &writer, &mut mismatches).await?;
+    h.shutdown().await?;
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(mismatches.join("\n").into())
+    }
+}
+
+async fn principal_filtered_export_resumes_at_the_hidden_ceiling() -> TestResult<()> {
+    let mut h = Harness::boot("export-progress").await?;
+    let caller = h.issue_capability(CALLER_C, 0x73, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x74, true, 65_535)
+        .await?;
+    let org = 210;
+    h.seed_items_range(
+        &caller,
+        "export-first",
+        org,
+        CALLER_C,
+        1,
+        1,
+        "first",
+        "export",
+        11,
+    )
+    .await?;
+    h.seed_items_range(
+        &writer,
+        "export-hidden",
+        org,
+        OTHER_PRINCIPAL,
+        100,
+        QUERY_HIDDEN_CEILING,
+        "hidden",
+        "export",
+        0,
+    )
+    .await?;
+    h.seed_items_range(
+        &caller,
+        "export-last",
+        org,
+        CALLER_C,
+        200_000,
+        1,
+        "last",
+        "export",
+        22,
+    )
+    .await?;
+    let op_id = ApplicationExportOperationId::from_unix_milliseconds_and_random(2, [0x52; 10])?;
+    let started = h
+        .client
+        .start_application_export(
+            v1::StartApplicationExportRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: op_id.as_bytes().to_vec(),
+                selection: Some(v1::ApplicationExportSelection {
+                    contract_lineage: h.bundle.lineage().as_str().to_owned(),
+                    scope: v1::CapabilityApplicationExportScope::PrincipalFiltered as i32,
+                    entities: true,
+                    events: false,
+                    provenance: false,
+                    public_audit: false,
+                }),
+                lease_seconds: 600,
+                canonical_portability_manifest_json: Vec::new(),
+            },
+            &caller,
+        )
+        .await?;
+    let page_request = |cursor| -> TestResult<v1::GetApplicationExportPageRequest> {
+        Ok(v1::GetApplicationExportPageRequest {
+            request_id: fresh_request_id_bytes()?,
+            operation_id: op_id.as_bytes().to_vec(),
+            cursor,
+            max_rows: 32,
+        })
+    };
+    let first = h
+        .client
+        .get_application_export_page(page_request(started.cursor)?, &caller)
+        .await?
+        .page
+        .ok_or("missing initial export page")?;
+    if !first.bounded_progress
+        || first.operation_complete
+        || first.canonical_json_lines.len() != 1
+        || first.next_cursor.is_empty()
+    {
+        return Err(format!(
+            "expected the one visible row before the ceiling and an opaque continuation, got {} rows with completion {}",
+            first.canonical_json_lines.len(), first.operation_complete,
+        ).into());
+    }
+    let last = h
+        .client
+        .get_application_export_page(page_request(first.next_cursor)?, &caller)
+        .await?
+        .page
+        .ok_or("missing resumed export page")?;
+    if last.bounded_progress || !last.operation_complete || last.canonical_json_lines.len() != 1 {
+        return Err(format!(
+            "expected only the visible row after the ceiling, got {} rows with completion {}",
+            last.canonical_json_lines.len(),
+            last.operation_complete,
+        )
+        .into());
+    }
+    h.shutdown().await
+}
+
+async fn principal_filtered_event_export_releases_visible_ranks() -> TestResult<()> {
+    let mut h = Harness::boot("export-event-ranks").await?;
+    let caller = h.issue_capability(CALLER_C, 0x78, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x7b, true, 1_000)
+        .await?;
+    let first = h
+        .record_events(
+            &caller,
+            "export-visible",
+            216,
+            &[(1, CALLER_C, 11), (2, CALLER_C, 22)],
+        )
+        .await?;
+    let second = h
+        .record_events(
+            &writer,
+            "export-mixed",
+            217,
+            &[
+                (3, OTHER_PRINCIPAL, 0),
+                (1, CALLER_C, 11),
+                (4, OTHER_PRINCIPAL, 0),
+                (2, CALLER_C, 22),
+            ],
+        )
+        .await?;
+    let op_id = ApplicationExportOperationId::from_unix_milliseconds_and_random(2, [0x57; 10])?;
+    let started = h
+        .client
+        .start_application_export(
+            v1::StartApplicationExportRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: op_id.as_bytes().to_vec(),
+                selection: Some(v1::ApplicationExportSelection {
+                    contract_lineage: h.bundle.lineage().as_str().to_owned(),
+                    scope: v1::CapabilityApplicationExportScope::PrincipalFiltered as i32,
+                    entities: false,
+                    events: true,
+                    provenance: false,
+                    public_audit: false,
+                }),
+                lease_seconds: 600,
+                canonical_portability_manifest_json: Vec::new(),
+            },
+            &caller,
+        )
+        .await
+        .map_err(|error| format!("start event export: {error:?}"))?;
+    let mut cursor = started.cursor;
+    let mut positions = Vec::new();
+    for page_index in 0..8 {
+        let page = h
+            .client
+            .get_application_export_page(
+                v1::GetApplicationExportPageRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    operation_id: op_id.as_bytes().to_vec(),
+                    cursor,
+                    max_rows: 1,
+                },
+                &caller,
+            )
+            .await
+            .map_err(|error| {
+                let stderr = riffdb_testkit_server::process::stderr_log_tail(
+                    &h.temp.path.join("daemon.stderr"),
+                    12,
+                );
+                format!("get event export page {page_index}: {error:?}\n{stderr}")
+            })?
+            .page
+            .ok_or("missing export page")?;
+        for bytes in &page.canonical_json_lines {
+            let row: serde_json::Value = serde_json::from_slice(bytes)?;
+            let sequence = row["commit_sequence"]
+                .as_str()
+                .ok_or("missing commit sequence")?
+                .parse::<u64>()?;
+            let rank = row["event_ordinal"]
+                .as_u64()
+                .ok_or("missing event ordinal")?;
+            let event_id = row["event_id"]
+                .as_str()
+                .ok_or("missing event ID")?
+                .to_owned();
+            positions.push((sequence, rank, event_id));
+        }
+        if page.operation_complete {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    let expected = [(first, 0), (first, 1), (second, 0), (second, 1)]
+        .map(|(sequence, rank)| (sequence, rank, format!("{sequence}:{rank}")));
+    if positions != expected {
+        return Err(format!(
+            "export resumed with event positions {positions:?}, expected {expected:?}"
+        )
+        .into());
+    }
+    h.shutdown().await
+}
+
+async fn principal_filtered_event_export_charges_hidden_candidates_only() -> TestResult<()> {
+    let mut h =
+        Harness::boot_with_rpc_timeout("export-event-work", Duration::from_secs(180)).await?;
+    let caller = h.issue_capability(CALLER_C, 0x58, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x59, true, 1_000)
+        .await?;
+    let org = 218;
+    // Reopening a command row for each candidate must not count as an
+    // additional hidden event. This population stays below the export ceiling.
+    for batch in 0..1_064_u64 {
+        let entries = (0..32)
+            .map(|offset| (100 + batch * 32 + offset, OTHER_PRINCIPAL, 0))
+            .collect::<Vec<_>>();
+        h.record_events(&writer, &format!("export-hidden-{batch}"), org, &entries)
+            .await?;
+    }
+    let visible = h
+        .record_events(&caller, "export-visible-last", org, &[(1, CALLER_C, 11)])
+        .await?;
+    let operation = ApplicationExportOperationId::from_unix_milliseconds_and_random(2, [0x58; 10])?;
+    let start = h
+        .client
+        .start_application_export(
+            v1::StartApplicationExportRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: operation.as_bytes().to_vec(),
+                selection: Some(v1::ApplicationExportSelection {
+                    contract_lineage: h.bundle.lineage().as_str().to_owned(),
+                    scope: v1::CapabilityApplicationExportScope::PrincipalFiltered as i32,
+                    entities: false,
+                    events: true,
+                    provenance: false,
+                    public_audit: false,
+                }),
+                lease_seconds: 600,
+                canonical_portability_manifest_json: Vec::new(),
+            },
+            &caller,
+        )
+        .await
+        .map_err(|error| format!("start protected event export: {error:?}"))?;
+    let page = h
+        .client
+        .get_application_export_page(
+            v1::GetApplicationExportPageRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: operation.as_bytes().to_vec(),
+                cursor: start.cursor,
+                max_rows: 1,
+            },
+            &caller,
+        )
+        .await
+        .map_err(|error| format!("read protected event export page: {error:?}"))?
+        .page
+        .ok_or("missing protected event export page")?;
+    assert!(!page.bounded_progress);
+    let [line] = page.canonical_json_lines.as_slice() else {
+        return Err(format!(
+            "one visible event must fit the first page below the hidden ceiling, got {}",
+            page.canonical_json_lines.len()
+        )
+        .into());
+    };
+    let row: serde_json::Value = serde_json::from_slice(line)?;
+    assert_eq!(
+        row["commit_sequence"].as_str(),
+        Some(visible.to_string().as_str())
+    );
+    assert_eq!(row["event_ordinal"].as_u64(), Some(0));
+    h.shutdown().await
+}
+
+async fn principal_filtered_provenance_export_charges_hidden_candidates_only() -> TestResult<()> {
+    let mut h =
+        Harness::boot_with_rpc_timeout("export-provenance-work", Duration::from_secs(180)).await?;
+    let caller = h.issue_capability(CALLER_C, 0x5a, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x5b, true, 1_000)
+        .await?;
+    let mut writers = tokio::task::JoinSet::new();
+    // Each command creates one hidden provenance candidate. The corresponding
+    // physical command rows and duplicate probes must not force an early page.
+    for worker in 0..4_u16 {
+        let mut client = h.stable.clone();
+        let metadata = writer.clone();
+        writers.spawn(async move {
+            let owner = ApplicationUuid::from_text(OTHER_PRINCIPAL)?;
+            for row in 1..=6_251 {
+                let command = ApplicationCommand::new(
+                    "SeedItems",
+                    Some(1),
+                    BTreeMap::from([
+                        (
+                            "request_key".to_owned(),
+                            ApplicationValue::String(format!("provenance-{worker}-{row}")),
+                        ),
+                        (
+                            "org_id".to_owned(),
+                            ApplicationValue::Uuid(org_uuid(220 + worker)),
+                        ),
+                        (
+                            "items".to_owned(),
+                            ApplicationValue::List(vec![ApplicationValue::Record(BTreeMap::from(
+                                [
+                                    ("row_id".to_owned(), ApplicationValue::U64(row)),
+                                    ("owner_id".to_owned(), ApplicationValue::Uuid(owner.clone())),
+                                    (
+                                        "title".to_owned(),
+                                        ApplicationValue::String("hidden".to_owned()),
+                                    ),
+                                    (
+                                        "tag".to_owned(),
+                                        ApplicationValue::String("export".to_owned()),
+                                    ),
+                                    ("score".to_owned(), ApplicationValue::I64(0)),
+                                ],
+                            ))]),
+                        ),
+                    ]),
+                )?;
+                client
+                    .execute_command(command, three_attempts(), &metadata)
+                    .await?;
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        });
+    }
+    while let Some(result) = writers.join_next().await {
+        result??;
+    }
+    let visible = h
+        .seed_items_range(
+            &caller,
+            "provenance-visible",
+            225,
+            CALLER_C,
+            1,
+            1,
+            "visible",
+            "export",
+            11,
+        )
+        .await?;
+    let operation = ApplicationExportOperationId::from_unix_milliseconds_and_random(2, [0x5a; 10])?;
+    let start = h
+        .client
+        .start_application_export(
+            v1::StartApplicationExportRequest {
+                request_id: fresh_request_id_bytes()?,
+                operation_id: operation.as_bytes().to_vec(),
+                selection: Some(v1::ApplicationExportSelection {
+                    contract_lineage: h.bundle.lineage().as_str().to_owned(),
+                    scope: v1::CapabilityApplicationExportScope::PrincipalFiltered as i32,
+                    entities: false,
+                    events: true,
+                    provenance: true,
+                    public_audit: false,
+                }),
+                lease_seconds: 600,
+                canonical_portability_manifest_json: Vec::new(),
+            },
+            &caller,
+        )
+        .await?;
+    let page_request = |cursor| -> TestResult<_> {
+        Ok(v1::GetApplicationExportPageRequest {
+            request_id: fresh_request_id_bytes()?,
+            operation_id: operation.as_bytes().to_vec(),
+            cursor,
+            max_rows: 1,
+        })
+    };
+    let event_page = h
+        .client
+        .get_application_export_page(page_request(start.cursor)?, &caller)
+        .await?
+        .page
+        .ok_or("missing event export page")?;
+    assert!(event_page.class_complete && event_page.canonical_json_lines.is_empty());
+    let provenance_page = h
+        .client
+        .get_application_export_page(page_request(event_page.next_cursor)?, &caller)
+        .await
+        .map_err(|error| format!("read protected provenance export page: {error:?}"))?
+        .page
+        .ok_or("missing provenance export page")?;
+    assert!(!provenance_page.bounded_progress);
+    let [line] = provenance_page.canonical_json_lines.as_slice() else {
+        return Err(format!("one visible provenance record must fit the first page below the hidden ceiling, got {}", provenance_page.canonical_json_lines.len()).into());
+    };
+    let row: serde_json::Value = serde_json::from_slice(line)?;
+    assert_eq!(
+        row["commit_sequence"].as_str(),
+        Some(visible.to_string().as_str())
+    );
+    h.shutdown().await
+}
+
+async fn protected_consumer_resumes_after_hidden_ceiling_with_visible_items() -> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult,
+        ApplicationEventPullDisposition,
+    };
+
+    let mut h = Harness::boot("consumer-progress").await?;
+    let caller = h.issue_capability(CALLER_C, 0x71, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x72, true, 1_000)
+        .await?;
+    let org_tag = 209;
+    let first = h
+        .record_events(&caller, "progress-first", org_tag, &[(1, CALLER_C, 11)])
+        .await?;
+    let hidden = (0..EVENT_HIDDEN_CEILING)
+        .map(|id| (100 + id, OTHER_PRINCIPAL, 0))
+        .collect::<Vec<_>>();
+    let (before, inside) = hidden.split_at(hidden.len() / 2);
+    h.record_events(&writer, "progress-hidden", org_tag, before)
+        .await?;
+    let mut inside = inside.to_vec();
+    inside.push((2, CALLER_C, 22));
+    let last = h
+        .record_events(&writer, "progress-last", org_tag, &inside)
+        .await?;
+    let consumer = ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            h.reactive_module_hash,
+            "DocStream",
+            BTreeMap::from([(
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(org_uuid(org_tag)),
+            )]),
+        )?,
+        "stream-progress",
+    )?;
+    let options = || EventConsumerOptions {
+        batch_limit: 2,
+        in_flight_limit: 4,
+        lease_seconds: 60,
+        maximum_wait_nanos: 0,
+    };
+    let page = h
+        .stable
+        .consume_event_stream(&consumer, options(), &caller)
+        .await?;
+    if page.disposition != ApplicationEventPullDisposition::BoundedProgress
+        || page.events.len() != 1
+        || page.events[0].event.id.commit_sequence != first
+    {
+        return Err(format!("expected the visible event before the ceiling and BoundedProgress, got {:?} with {} items", page.disposition, page.events.len()).into());
+    }
+    let ApplicationEventConsumerPublicStatus::Protected(status) = page.status else {
+        return Err("protected consumer did not return a cursor".into());
+    };
+    let resumed = h
+        .stable
+        .consume_event_stream_after(&consumer, options(), Some(status.progress_cursor), &caller)
+        .await?;
+    if resumed.disposition != ApplicationEventPullDisposition::Ready
+        || resumed.events.len() != 1
+        || resumed.events[0].event.id.commit_sequence != last
+        || resumed.events[0].event.id.event_ordinal != 0
+    {
+        return Err(format!(
+            "expected only the event after the resumed ceiling, got {:?} with {} items",
+            resumed.disposition,
+            resumed.events.len()
+        )
+        .into());
+    }
+    assert_eq!(
+        h.stable
+            .acknowledge_event(&consumer, &page.events[0], &caller)
+            .await?,
+        ApplicationEventMutationResult::Applied,
+    );
+    let at_capacity = h
+        .stable
+        .consume_event_stream(
+            &consumer,
+            EventConsumerOptions {
+                in_flight_limit: 1,
+                ..options()
+            },
+            &caller,
+        )
+        .await?;
+    if at_capacity.disposition != ApplicationEventPullDisposition::BoundedProgress
+        || !at_capacity.events.is_empty()
+    {
+        return Err(format!("with a full lease window the pull must advance the hidden checkpoint prefix, got {:?} with {} items", at_capacity.disposition, at_capacity.events.len()).into());
+    }
+    assert_eq!(
+        h.stable
+            .acknowledge_event(&consumer, &resumed.events[0], &caller)
+            .await?,
+        ApplicationEventMutationResult::Applied,
+    );
+    h.shutdown().await
+}
+
+// req: RAP-006, RAP-007
+async fn protected_consumer_acknowledgement_shares_rank_and_prefix_work() -> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult,
+        ApplicationEventPullDisposition,
+    };
+
+    let mut h = Harness::boot("consumer-ack-work").await?;
+    let caller = h.issue_capability(CALLER_C, 0x71, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x72, true, 1_000)
+        .await?;
+    let org_tag = 211;
+    h.record_events(&caller, "ack-first", org_tag, &[(1, CALLER_C, 11)])
+        .await?;
+    let half = EVENT_HIDDEN_CEILING / 2;
+    let selected = (0..half)
+        .map(|id| (100 + id, OTHER_PRINCIPAL, 0))
+        .collect::<Vec<_>>();
+    h.record_events(&writer, "ack-selected", org_tag, &selected)
+        .await?;
+    let hidden_owner = ApplicationUuid::from_text(OTHER_PRINCIPAL)?;
+    let item = |doc_id, owner_id| {
+        ApplicationValue::Record(BTreeMap::from([
+            ("doc_id".to_owned(), ApplicationValue::U64(doc_id)),
+            ("owner_id".to_owned(), ApplicationValue::Uuid(owner_id)),
+            ("amount".to_owned(), ApplicationValue::I64(0)),
+        ]))
+    };
+    let unselected = (0..half)
+        .map(|id| item(2_000 + id, hidden_owner.clone()))
+        .collect();
+    let response = h
+        .stable
+        .execute_command(
+            ApplicationCommand::new(
+                "RecordMixedAckBatch",
+                Some(1),
+                BTreeMap::from([
+                    (
+                        "request_key".to_owned(),
+                        ApplicationValue::String("ack-unselected".to_owned()),
+                    ),
+                    (
+                        "org_id".to_owned(),
+                        ApplicationValue::Uuid(org_uuid(org_tag)),
+                    ),
+                    ("hidden".to_owned(), ApplicationValue::List(unselected)),
+                    ("visible_doc_id".to_owned(), ApplicationValue::U64(2)),
+                    (
+                        "visible_owner_id".to_owned(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_text(CALLER_C)?),
+                    ),
+                ]),
+            )?,
+            three_attempts(),
+            &writer,
+        )
+        .await?;
+    let last_sequence = response
+        .commit_sequence
+        .ok_or("missing mixed event commit")?;
+    let consumer = ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            h.reactive_module_hash,
+            "DocStream",
+            BTreeMap::from([(
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(org_uuid(org_tag)),
+            )]),
+        )?,
+        "shared-acknowledgement-budget",
+    )?;
+    let options = || EventConsumerOptions {
+        batch_limit: 2,
+        in_flight_limit: 4,
+        lease_seconds: 60,
+        maximum_wait_nanos: 0,
+    };
+    let first = h
+        .stable
+        .consume_event_stream(&consumer, options(), &caller)
+        .await?;
+    assert_eq!(
+        first.disposition,
+        ApplicationEventPullDisposition::BoundedProgress
+    );
+    let [first_event] = first.events.as_slice() else {
+        return Err("expected one visible lease before the hidden ceiling".into());
+    };
+    let ApplicationEventConsumerPublicStatus::Protected(progress) = first.status else {
+        return Err("protected consumer did not return progress".into());
+    };
+    let last = h
+        .stable
+        .consume_event_stream_after(
+            &consumer,
+            options(),
+            Some(progress.progress_cursor),
+            &caller,
+        )
+        .await?;
+    let [last_event] = last.events.as_slice() else {
+        return Err("expected the visible lease following the hidden ceiling".into());
+    };
+    assert_eq!(last_event.event.id.commit_sequence, last_sequence);
+    assert_eq!(last_event.event.id.event_ordinal, 0);
+
+    // The unresolved first lease holds the checkpoint before both hidden
+    // populations. The rank and prefix each examine half of the single ceiling.
+    let over_budget = h
+        .stable
+        .acknowledge_event(&consumer, last_event, &caller)
+        .await;
+    match over_budget {
+        Err(error) if error_mentions_hidden_work_ceiling(&error) => {}
+        other => return Err(format!("expected the shared hidden ceiling, got {other:?}").into()),
+    }
+    assert_eq!(
+        h.stable
+            .acknowledge_event(&consumer, first_event, &caller)
+            .await?,
+        ApplicationEventMutationResult::Applied,
+    );
+    // A pull can now advance around the hidden selected prefix. Retrying the
+    // same lease must apply when the rank and prefix together fit the ceiling.
+    h.stable
+        .consume_event_stream(&consumer, options(), &caller)
+        .await?;
+    assert_eq!(
+        h.stable
+            .acknowledge_event(&consumer, last_event, &caller)
+            .await?,
+        ApplicationEventMutationResult::Applied,
+    );
+    h.shutdown().await
+}
+
+async fn protected_consumer_full_batch_does_not_skip_unleased_events() -> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationEventConsumerPublicStatus, ApplicationEventPullDisposition,
+    };
+
+    let mut h = Harness::boot("consumer-full-batch").await?;
+    let caller = h.issue_capability(CALLER_C, 0x79, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x7a, true, 1_000)
+        .await?;
+    let org_tag = 215;
+    let visible = h
+        .record_events(
+            &caller,
+            "batch-visible",
+            org_tag,
+            &[(1, CALLER_C, 11), (2, CALLER_C, 22)],
+        )
+        .await?;
+    let hidden = (0..EVENT_HIDDEN_CEILING)
+        .map(|id| (100 + id, OTHER_PRINCIPAL, 0))
+        .collect::<Vec<_>>();
+    h.record_events(&writer, "batch-hidden", org_tag, &hidden)
+        .await?;
+    let consumer = ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            h.reactive_module_hash,
+            "DocStream",
+            BTreeMap::from([(
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(org_uuid(org_tag)),
+            )]),
+        )?,
+        "stream-full-batch",
+    )?;
+    let options = || EventConsumerOptions {
+        batch_limit: 1,
+        in_flight_limit: 4,
+        lease_seconds: 60,
+        maximum_wait_nanos: 0,
+    };
+    let page = h
+        .stable
+        .consume_event_stream(&consumer, options(), &caller)
+        .await?;
+    let ApplicationEventConsumerPublicStatus::Protected(status) = page.status else {
+        return Err("protected consumer did not return a cursor".into());
+    };
+    let resumed = h
+        .stable
+        .consume_event_stream_after(&consumer, options(), Some(status.progress_cursor), &caller)
+        .await?;
+    let ids = |events: &[riffdb_client_rust::ApplicationEventDelivery]| {
+        events
+            .iter()
+            .map(|event| (event.event.id.commit_sequence, event.event.id.event_ordinal))
+            .collect::<Vec<_>>()
+    };
+    if page.disposition != ApplicationEventPullDisposition::Ready
+        || ids(&page.events) != [(visible, 0)]
+        || ids(&resumed.events) != [(visible, 1)]
+    {
+        return Err(format!(
+            "full batch returned {:?} with {:?}, then its continuation returned {:?}; expected Ready with the first visible lease, then the second",
+            page.disposition, ids(&page.events), ids(&resumed.events),
+        ).into());
+    }
+    h.shutdown().await
+}
+
+async fn compare_protected_event_pulls(
+    h: &mut Harness,
+    caller_c: &CallMetadata,
+    writer_other: &CallMetadata,
+    mismatches: &mut Vec<String>,
+) -> TestResult<()> {
     // 2. Replay, tail, consumer pull, and contextual pull: 0 vs 1,023 (1,024 - 1) hidden events.
     for (org_tag, hidden_count) in [(203_u16, 0_u64), (204_u16, EVENT_HIDDEN_CEILING - 1)] {
         h.record_events(
-            &caller_c,
+            caller_c,
             &format!("evt-v1-{org_tag}"),
             org_tag,
             &[(1, CALLER_C, 11)],
@@ -2379,7 +3353,7 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
                 .map(|i| (100 + i, OTHER_PRINCIPAL, 0_i64))
                 .collect::<Vec<_>>();
             h.record_events(
-                &writer_other,
+                writer_other,
                 &format!("evt-hid-{org_tag}"),
                 org_tag,
                 &entries,
@@ -2387,7 +3361,7 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
             .await?;
         }
         h.record_events(
-            &caller_c,
+            caller_c,
             &format!("evt-v2-{org_tag}"),
             org_tag,
             &[(2, CALLER_C, 22)],
@@ -2419,10 +3393,16 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
                     }),
                     observed_history_incarnation: 0,
                 },
-                &caller_c,
+                caller_c,
             )
             .await
-            .map_err(|error| format!("replay fixture events in partition {org_tag}: {error:?}"))?;
+            .map_err(|error| {
+                let stderr = riffdb_testkit_server::process::stderr_log_tail(
+                    &h.temp.path.join("daemon.stderr"),
+                    12,
+                );
+                format!("replay fixture events in partition {org_tag}: {error:?}\n{stderr}")
+            })?;
         let rpage = replay.page.ok_or("missing replay page")?;
         if rpage.items.len() != 2 || !rpage.next_cursor.is_empty() {
             mismatches.push(format!(
@@ -2458,7 +3438,7 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
                     maximum_wait_nanos: 100_000_000,
                     observed_history_incarnation: 0,
                 },
-                &caller_c,
+                caller_c,
             )
             .await
             .map_err(|error| format!("tail fixture events: {error:?}"))?;
@@ -2492,11 +3472,24 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
                     lease_seconds: 60,
                     maximum_wait_nanos: 0,
                 },
-                &caller_c,
+                caller_c,
             )
             .await;
         match pulled {
-            Ok(batch) if batch.events.len() == 2 => {}
+            Ok(batch) if batch.events.len() == 2 => {
+                for delivery in &batch.events {
+                    let answer = h
+                        .stable
+                        .acknowledge_event(&stream_c, delivery, caller_c)
+                        .await;
+                    if !matches!(
+                        answer,
+                        Ok(riffdb_client_rust::ApplicationEventMutationResult::Applied)
+                    ) {
+                        mismatches.push(format!("consumer acknowledgement after {hidden_count} hidden events: {answer:?}"));
+                    }
+                }
+            }
             other => mismatches.push(format!(
                 "consumer pull with {hidden_count} hidden events did not return 2 items: {other:?}"
             )),
@@ -2517,12 +3510,12 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
         for delivery in 0..2 {
             let pulled = h
                 .stable
-                .consume_contextual_subscription(&ctx_c, 0, &caller_c)
+                .consume_contextual_subscription(&ctx_c, 0, caller_c)
                 .await;
             match pulled {
                 Ok(batch) if batch.items.len() == 1 => {
                     h.stable
-                        .acknowledge_contextual_item(&ctx_c, &batch.items[0], &caller_c)
+                        .acknowledge_contextual_item(&ctx_c, &batch.items[0], caller_c)
                         .await
                         .map_err(|error| {
                             format!("acknowledge fixture event in partition {org_tag}: {error:?}")
@@ -2537,6 +3530,35 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
             }
         }
     }
+
+    Ok(())
+}
+
+/// `OBL-0427-2`: Through a real `riffdbd`, a selection, replay, tail, consumer
+/// and contextual pull, export page, text search, vector inspection, and a query
+/// under a grant's `max_scan_rows` give the same answer with `0` and with
+/// `ceiling - 1` hidden candidates.
+async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
+    let mut h = Harness::boot("obl-0427-2").await?;
+    let caller_c = h.issue_capability(CALLER_C, 0x21, true, 10).await?;
+    let writer_other = h
+        .issue_capability(OTHER_PRINCIPAL, 0x22, true, 65_535)
+        .await?;
+
+    let mut mismatches = Vec::new();
+
+    // Indexed selection must find the same row below the hidden bound.
+    for (org_tag, hidden_count) in [(201, 0), (202, SELECTION_HIDDEN_CEILING - 1)] {
+        match allocate_from_fixture(&mut h, &caller_c, &writer_other, org_tag, hidden_count).await?
+        {
+            Ok(result) if result.outcome.as_deref() == Some("Allocated") => {}
+            other => mismatches.push(format!(
+                "selection with {hidden_count} hidden candidates failed: {other:?}"
+            )),
+        }
+    }
+
+    compare_protected_event_pulls(&mut h, &caller_c, &writer_other, &mut mismatches).await?;
 
     // 3. Vector inspection: 0 vs 1,023 (1,024 - 1) hidden stale vector entities.
     for (org_tag, hidden_count) in [(205_u16, 0_u64), (206_u16, VECTOR_HIDDEN_CEILING - 1)] {
@@ -2739,7 +3761,24 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
                 .read_after_commit(head)
                 .with_maximum_attempts(one_attempt()),
         )?;
-        match h.stable.execute_named_query(tq, &caller_c).await {
+        // A cold text provider builds asynchronously. Compare settled answers
+        // after it has published the seeded frontier, with a bounded deadline.
+        let provider_deadline = std::time::Instant::now() + START_TIMEOUT;
+        let text = loop {
+            let result = h.stable.execute_named_query(tq.clone(), &caller_c).await;
+            let waiting_for_frontier = result
+                .as_ref()
+                .err()
+                .and_then(ApplicationClientError::semantic_error)
+                .is_some_and(|error| {
+                    error.code() == riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied
+                });
+            if !waiting_for_frontier || std::time::Instant::now() >= provider_deadline {
+                break result;
+            }
+            tokio::task::yield_now().await;
+        };
+        match text {
             Ok(res) if res.fields["items"].records.len() == 2 => {}
             other => mismatches.push(format!(
                 "text search with {hidden_count} hidden matching rows diverged: {other:?}"
@@ -2795,6 +3834,254 @@ async fn hidden_candidates_charge_no_visible_bound() -> TestResult<()> {
     } else {
         Err(mismatches.join("\n  ").into())
     }
+}
+
+async fn a_protected_consumer_seeks_after_a_visible_rank() -> TestResult<()> {
+    use riffdb_client_rust::{ApplicationEventCheckpoint, ApplicationEventMutationResult};
+
+    let mut h = Harness::boot("protected-seek").await?;
+    let caller = h.issue_capability(CALLER_C, 0x75, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x76, true, 1_000)
+        .await?;
+    let org = 211;
+    h.record_events(
+        &writer,
+        "seek-events",
+        org,
+        &[
+            (90, OTHER_PRINCIPAL, 0),
+            (1, CALLER_C, 11),
+            (91, OTHER_PRINCIPAL, 0),
+            (2, CALLER_C, 22),
+        ],
+    )
+    .await?;
+    let consumer = ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            h.reactive_module_hash,
+            "DocStream",
+            BTreeMap::from([("org_id".to_owned(), ApplicationValue::Uuid(org_uuid(org)))]),
+        )?,
+        "stream-seek",
+    )?;
+    let options = || EventConsumerOptions {
+        batch_limit: 1,
+        in_flight_limit: 4,
+        lease_seconds: 60,
+        maximum_wait_nanos: 0,
+    };
+    let first = h
+        .stable
+        .consume_event_stream(&consumer, options(), &caller)
+        .await?
+        .events
+        .into_iter()
+        .next()
+        .ok_or("missing first event")?;
+    assert_eq!(first.event.id.event_ordinal, 0);
+    assert_eq!(
+        h.stable
+            .seek_event_consumer(
+                &consumer,
+                ApplicationEventCheckpoint::After(first.event.id),
+                &caller,
+            )
+            .await?,
+        ApplicationEventMutationResult::OutstandingLease,
+    );
+    assert_eq!(
+        h.stable
+            .acknowledge_event(&consumer, &first, &caller)
+            .await?,
+        ApplicationEventMutationResult::Applied,
+    );
+    let result = h
+        .stable
+        .seek_event_consumer(
+            &consumer,
+            ApplicationEventCheckpoint::After(first.event.id),
+            &caller,
+        )
+        .await;
+    if !matches!(result, Ok(ApplicationEventMutationResult::Applied)) {
+        return Err(format!("seeking after the first visible rank failed: {result:?}").into());
+    }
+    let issued = h
+        .stable
+        .consume_event_stream(&consumer, options(), &caller)
+        .await?
+        .events
+        .into_iter()
+        .next()
+        .ok_or("missing event after seek")?;
+    assert_eq!(
+        issued.event.id.commit_sequence,
+        first.event.id.commit_sequence
+    );
+    assert_eq!(issued.event.id.event_ordinal, 1);
+    assert_eq!(
+        issued.event.fields.get("doc_id"),
+        Some(&ApplicationValue::U64(2))
+    );
+    let hidden = (0..EVENT_HIDDEN_CEILING)
+        .map(|id| (1_000 + id, OTHER_PRINCIPAL, 0))
+        .collect::<Vec<_>>();
+    let hidden_commit = h
+        .record_events(&writer, "seek-hidden", org, &hidden)
+        .await?;
+    let position = riffdb_client_rust::ApplicationEventId {
+        commit_sequence: hidden_commit,
+        event_ordinal: 0,
+    };
+    let refusal = h
+        .stable
+        .seek_event_consumer(
+            &consumer,
+            ApplicationEventCheckpoint::After(position),
+            &caller,
+        )
+        .await
+        .expect_err("consumer seek has no progress cursor");
+    assert!(error_mentions_hidden_work_ceiling(&refusal));
+    h.shutdown().await
+}
+
+fn record_followup_command(org_tag: u16) -> TestResult<ApplicationCommand> {
+    Ok(ApplicationCommand::new(
+        "RecordSingleReaction",
+        Some(1),
+        BTreeMap::from([
+            (
+                "request_key".to_owned(),
+                ApplicationValue::String("react-doc-3".to_owned()),
+            ),
+            (
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(org_uuid(org_tag)),
+            ),
+            ("doc_id".to_owned(), ApplicationValue::U64(3)),
+            (
+                "owner_id".to_owned(),
+                ApplicationValue::Uuid(ApplicationUuid::from_text(CALLER_C)?),
+            ),
+            ("amount".to_owned(), ApplicationValue::I64(30)),
+        ]),
+    )?)
+}
+
+async fn protected_replay_resumes_a_causal_rank_at_the_hidden_ceiling() -> TestResult<()> {
+    let mut h = Harness::boot("replay-causal-progress").await?;
+    let caller = h.issue_capability(CALLER_C, 0x68, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x69, true, 1_000)
+        .await?;
+    let org_tag = 218;
+    let mut trigger_events = (0..EVENT_HIDDEN_CEILING - 1)
+        .map(|id| (100 + id, OTHER_PRINCIPAL, 0))
+        .collect::<Vec<_>>();
+    trigger_events.push((1, CALLER_C, 11));
+    let trigger = h
+        .record_events(&writer, "causal-prefix", org_tag, &trigger_events)
+        .await?;
+    let after = h
+        .record_events(&caller, "causal-after", org_tag, &[(2, CALLER_C, 22)])
+        .await?;
+    h.record_events(
+        &writer,
+        "causal-hidden",
+        org_tag,
+        &[(10_000, OTHER_PRINCIPAL, 0)],
+    )
+    .await?;
+    let subscription = ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            h.reactive_module_hash,
+            "DocSubscription",
+            BTreeMap::from([(
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(org_uuid(org_tag)),
+            )]),
+        )?,
+        "causal-progress-worker",
+    )?;
+    let delivery = h
+        .stable
+        .consume_contextual_subscription(&subscription, 0, &caller)
+        .await?;
+    let item = delivery.items.first().ok_or("missing visible trigger")?;
+    assert_eq!(item.delivery.event.id.commit_sequence, trigger);
+    assert_eq!(item.delivery.event.id.event_ordinal, 0);
+    let reaction = item
+        .available_reactions
+        .iter()
+        .find(|reaction| reaction.name == "followup")
+        .ok_or("missing followup reaction")?;
+    h.stable
+        .execute_contextual_reaction(
+            &subscription,
+            reaction,
+            record_followup_command(org_tag)?,
+            &caller,
+        )
+        .await?;
+
+    let request = |cursor: Option<Vec<u8>>| -> TestResult<v1::ReplayEventsRequest> {
+        Ok(v1::ReplayEventsRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: Some(v1::EventSelection {
+                event_name: "DocRecorded".to_owned(),
+                partition: vec![v1::EventPartitionComponent {
+                    name: "org_id".to_owned(),
+                    value: Some(v1::Value {
+                        kind: Some(v1::value::Kind::UuidValue(org_uuid_bytes(org_tag).to_vec())),
+                    }),
+                }],
+                selected_fields: vec!["doc_id".to_owned(), "amount".to_owned()],
+            }),
+            after_event_id: cursor.is_none().then_some(v1::EventId {
+                commit_sequence: after,
+                event_ordinal: 0,
+            }),
+            page: Some(v1::PageRequest {
+                limit: Some(10),
+                cursor,
+            }),
+            observed_history_incarnation: 0,
+        })
+    };
+    let first = h
+        .client
+        .replay_events(request(None)?, &caller)
+        .await
+        .map_err(|error| {
+            format!("expected bounded progress inside the causal commit, got {error:?}")
+        })?
+        .page
+        .ok_or("missing causal progress page")?;
+    assert_eq!(
+        first.disposition,
+        v1::EventPageDisposition::BoundedProgress as i32
+    );
+    assert!(first.items.is_empty());
+    assert!(!first.next_cursor.is_empty());
+    let resumed = h
+        .client
+        .replay_events(request(Some(first.next_cursor))?, &caller)
+        .await
+        .map_err(|error| format!("resume the interrupted causal mapping: {error:?}"))?
+        .page
+        .ok_or("missing causal continuation")?;
+    assert_eq!(resumed.items.len(), 1);
+    assert_eq!(
+        resumed.items[0].causing_event_id,
+        Some(v1::EventId {
+            commit_sequence: trigger,
+            event_ordinal: 0,
+        })
+    );
+    assert!(resumed.next_cursor.is_empty());
+    h.shutdown().await
 }
 
 /// `OBL-0427-5`: Through a real `riffdbd`, event positions, `causing_event_id`,
@@ -2920,6 +4207,8 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
     }
 
     // Contextual pull + reaction in both worlds on the 2nd visible event (doc 2):
+    let mut token_exposes_stored_ordinal = false;
+    let mut noisy_reaction = None;
     for (world_label, h, caller) in [
         ("clean", &mut clean, &c_clean),
         ("noisy", &mut noisy, &c_noisy),
@@ -2972,26 +4261,31 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
             .iter()
             .find(|r| r.name == "followup")
             .ok_or("missing followup reaction")?;
-        let react_cmd = ApplicationCommand::new(
-            "RecordSingleReaction",
-            Some(1),
-            BTreeMap::from([
-                (
-                    "request_key".to_owned(),
-                    ApplicationValue::String("react-doc-3".to_owned()),
-                ),
-                ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid(501))),
-                ("doc_id".to_owned(), ApplicationValue::U64(3)),
-                (
-                    "owner_id".to_owned(),
-                    ApplicationValue::Uuid(ApplicationUuid::from_text(CALLER_C)?),
-                ),
-                ("amount".to_owned(), ApplicationValue::I64(30)),
-            ]),
-        )?;
-        h.stable
-            .execute_contextual_reaction(&sub, reaction, react_cmd, caller)
-            .await?;
+        if world_label == "noisy" {
+            let mut stored_id = [0_u8; 12];
+            stored_id[..8].copy_from_slice(&noisy_seq_a.to_be_bytes());
+            stored_id[8..].copy_from_slice(&3_u32.to_be_bytes());
+            token_exposes_stored_ordinal = reaction
+                .causation_token()
+                .windows(stored_id.len())
+                .any(|bytes| bytes == stored_id);
+        }
+        let result = h
+            .stable
+            .execute_contextual_reaction(&sub, reaction, record_followup_command(501)?, caller)
+            .await
+            .map_err(|error| format!("{world_label} execute contextual reaction: {error:?}"))?;
+        let replayed = h
+            .stable
+            .execute_contextual_reaction(&sub, reaction, record_followup_command(501)?, caller)
+            .await
+            .map_err(|error| format!("{world_label} replay contextual reaction: {error:?}"))?;
+        assert!(!result.replayed);
+        assert!(replayed.replayed);
+        assert_eq!(result.commit_sequence, replayed.commit_sequence);
+        if world_label == "noisy" {
+            noisy_reaction = result.commit_sequence.and_then(CommitSequence::new);
+        }
     }
 
     let r_clean = clean
@@ -3027,8 +4321,8 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
         )
         .into());
     }
-    let cause_clean = r_clean.items[2].causing_event_id.clone();
-    let cause_noisy = r_noisy.items[2].causing_event_id.clone();
+    let cause_clean = r_clean.items[2].causing_event_id;
+    let cause_noisy = r_noisy.items[2].causing_event_id;
     if cause_clean.as_ref().map(|c| c.event_ordinal) != Some(1)
         || cause_noisy.as_ref().map(|c| c.event_ordinal) != Some(1)
         || cause_clean.as_ref().map(|c| c.commit_sequence) != Some(clean_seq_a)
@@ -3067,7 +4361,8 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
         let resumed = h
             .client
             .replay_events(req, caller)
-            .await?
+            .await
+            .map_err(|error| format!("{label} replay after visible rank 0: {error:?}"))?
             .page
             .ok_or("resumed page")?;
         if resumed.items.len() != 2
@@ -3082,6 +4377,45 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
             )
             .into());
         }
+    }
+
+    let consume_causal_event = |name: &str| -> TestResult<v1::ConsumeEventStreamRequest> {
+        Ok(v1::ConsumeEventStreamRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: Some(v1::EventConsumerSelection {
+                reactive_module_hash: noisy.reactive_module_hash.to_vec(),
+                operation_name: "DocStream".to_owned(),
+                parameters: vec![v1::EventConsumerParameter {
+                    name: "org_id".to_owned(),
+                    value: Some(v1::Value {
+                        kind: Some(v1::value::Kind::UuidValue(org_uuid_bytes(501).to_vec())),
+                    }),
+                }],
+                consumer_name: name.to_owned(),
+            }),
+            batch_limit: 3,
+            in_flight_limit: 4,
+            lease_seconds: 60,
+            maximum_wait_nanos: 0,
+            progress_cursor: Vec::new(),
+        })
+    };
+    let consumed = noisy
+        .client
+        .consume_event_stream(consume_causal_event("cause-visible")?, &c_noisy)
+        .await
+        .map_err(|error| format!("pull event with visible cause: {error:?}"))?;
+    let cause = consumed
+        .events
+        .last()
+        .and_then(|item| item.event.as_ref())
+        .and_then(|event| event.causing_event_id.as_ref())
+        .map(|id| (id.commit_sequence, id.event_ordinal));
+    if consumed.events.len() != 3 || cause != Some((noisy_seq_a, 1)) {
+        return Err(format!(
+            "the protected consumer released causing_event_id {cause:?}; expected caller rank 1"
+        )
+        .into());
     }
 
     // Hidden causing_event_id -> released as absent (`None`):
@@ -3105,11 +4439,13 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
     noisy
         .stable
         .execute_command(hide_cause, three_attempts(), &other_noisy)
-        .await?;
+        .await
+        .map_err(|error| format!("reassign causing event's row: {error:?}"))?;
     let after_hide = noisy
         .client
         .replay_events(replay_req()?, &c_noisy)
-        .await?
+        .await
+        .map_err(|error| format!("replay after hiding the cause: {error:?}"))?
         .page
         .ok_or("after_hide page")?;
     if after_hide.items.len() != 2 || after_hide.items[1].causing_event_id.is_some() {
@@ -3122,8 +4458,248 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
         .into());
     }
 
+    let consumed = noisy
+        .client
+        .consume_event_stream(consume_causal_event("cause-hidden")?, &c_noisy)
+        .await
+        .map_err(|error| format!("pull event with hidden cause: {error:?}"))?;
+    let hidden_cause = consumed
+        .events
+        .last()
+        .and_then(|item| item.event.as_ref())
+        .and_then(|event| event.causing_event_id.as_ref());
+    if consumed.events.len() != 2 || hidden_cause.is_some() {
+        return Err(format!(
+            "the protected consumer must withhold a hidden cause, got {hidden_cause:?}"
+        )
+        .into());
+    }
+
+    noisy
+        .seed_items_range(
+            &other_noisy,
+            "frontier-hidden",
+            501,
+            OTHER_PRINCIPAL,
+            100,
+            2,
+            "hidden",
+            "frontier",
+            0,
+        )
+        .await?;
+    for (label, h, caller) in [
+        ("clean", &mut clean, &c_clean),
+        ("noisy", &mut noisy, &c_noisy),
+    ] {
+        let head = h
+            .seed_items_range(
+                caller,
+                "frontier-visible",
+                501,
+                CALLER_C,
+                1,
+                1,
+                "visible",
+                "frontier",
+                10,
+            )
+            .await?;
+        let query = ProjectedQuery::new(
+            ApplicationContract::Active,
+            "item_metrics".to_owned(),
+            ApplicationValue::Uuid(org_uuid(501)),
+        )?
+        .select(vec!["score".to_owned()])
+        .limit(Some(4))
+        .freshness(FreshnessPolicy::Available);
+        let settle_by = std::time::Instant::now() + START_TIMEOUT;
+        loop {
+            match h.stable.execute_projected_query(query.clone(), caller).await? {
+                ProjectedQueryOutcome::Ready { rows, frontier, commit_token, .. }
+                    if frontier.position() == FrontierPosition::AppliedThrough(
+                        CommitSequence::new(head).ok_or("missing application frontier")?,
+                    ) =>
+                {
+                    let token = commit_token.ok_or("a sequenced projection must give a CommitToken")?;
+                    assert_eq!(token.frontier(), frontier, "{label} frontier and token positions");
+                    assert_eq!(rows.len(), 1, "{label} projected visible row count");
+                    assert_eq!(rows[0].cells.first(), Some(&riffdb_types::CanonicalValue::I64(11)));
+                    break;
+                }
+                ProjectedQueryOutcome::Ready { .. } | ProjectedQueryOutcome::Building { .. }
+                    | ProjectedQueryOutcome::Lagging { .. }
+                    if std::time::Instant::now() < settle_by => tokio::task::yield_now().await,
+                other => return Err(format!("{label}: expected a sequenced visible projection at the sealed commit, got {other:?}").into()),
+            }
+        }
+    }
+
+    if token_exposes_stored_ordinal {
+        return Err("the contextual token contains the stored triggering event ordinal".into());
+    }
+    let reaction = noisy_reaction.ok_or("missing committed contextual reaction")?;
+    let trigger = CommitSequence::new(noisy_seq_a).ok_or("missing triggering commit")?;
+    check_stored_contextual_cause(&mut noisy, reaction, trigger)
+        .map_err(|error| format!("validate the reopened contextual outcome: {error:?}"))?;
     clean.shutdown().await?;
     noisy.shutdown().await
+}
+
+fn check_stored_contextual_cause(
+    harness: &mut Harness,
+    reaction: CommitSequence,
+    trigger: CommitSequence,
+) -> TestResult<()> {
+    use riffdb_storage_api::{
+        AuthoritativePointReader, EvidencePageLimit, ReadableCapabilityDigestInventory,
+        ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
+        StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+        StructuralEvidenceSession,
+    };
+    use riffdb_types::{DigestKeyId, EventId, Timestamp};
+
+    let mut process = harness.process.take().ok_or("missing running daemon")?;
+    process.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let key = DigestKeyId::new(1).ok_or("missing fixture digest key")?;
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(i64::try_from(now.as_secs())?, now.subsec_nanos())?,
+        ReadableCapabilityDigestInventory::new(vec![ReadableDigestKey::v1(key)])?,
+        ReadableIdempotencyDigestInventory::new(vec![ReadableDigestKey::v1(key)])?,
+    );
+    let mut session = riffdb_storage_redb::RedbStore::open(&harness.database_path)?
+        .begin_structural_evidence(inputs)?;
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let limit = EvidencePageLimit::new(64).ok_or("missing evidence page limit")?;
+    let end = loop {
+        match session.read_structural_evidence(cursor, limit)? {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(
+                    findings.is_empty(),
+                    "unexpected structural findings {findings:?}"
+                );
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_, history) = riffdb_catalog::validate_catalog_history(&mut session)?.into_parts();
+    let (_, _, _, dormant) = session.finish(end, history)?.into_parts();
+    let ports = dormant.into_operational_after_catalog_validation()?;
+    ports.wait_for_exact_locator_fixture_completion()?;
+    let commit = ports
+        .read_commit(reaction)?
+        .ok_or("missing retained reaction commit")?;
+    let provenance = ports
+        .read_provenance(commit.provenance_id())?
+        .ok_or("missing retained reaction provenance")?;
+    let outcome = ports
+        .read_stored_outcome(provenance.identity())?
+        .ok_or("missing retained reaction outcome")?;
+    let cause = outcome
+        .causation()
+        .ok_or("missing retained outcome causation")?;
+    assert_eq!(cause.causing_event_id(), EventId::new(trigger, 3));
+    assert_eq!(
+        cause.released_event_id(),
+        Some(EventId::new(trigger, 1)),
+        "the reopened outcome must retain the rank released to the committing lineage",
+    );
+    Ok(())
+}
+
+async fn protected_projected_admission_bounds_hidden_and_visible_rows_independently()
+-> TestResult<()> {
+    let mut h = Harness::boot("protected-projected-admission").await?;
+    let reader = h.issue_capability(CALLER_C, 0x77, true, 1_000).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x78, true, 65_535)
+        .await?;
+    let org = 212;
+    h.seed_items_range(
+        &reader,
+        "projected-first",
+        org,
+        CALLER_C,
+        1,
+        1,
+        "first",
+        "projection",
+        11,
+    )
+    .await?;
+    h.seed_items_range(
+        &writer,
+        "projected-hidden",
+        org,
+        OTHER_PRINCIPAL,
+        100,
+        99_999,
+        "hidden",
+        "projection",
+        0,
+    )
+    .await?;
+    let last = h
+        .seed_items_range(
+            &reader,
+            "projected-last",
+            org,
+            CALLER_C,
+            200_000,
+            1,
+            "last",
+            "projection",
+            22,
+        )
+        .await?;
+    let query = ProjectedQuery::new(
+        ApplicationContract::Active,
+        "item_metrics".to_owned(),
+        ApplicationValue::Uuid(org_uuid(org)),
+    )?
+    .select(vec!["score".to_owned()])
+    .limit(Some(4))
+    .freshness(FreshnessPolicy::Available);
+    let settle_by = std::time::Instant::now() + START_TIMEOUT;
+    loop {
+        match h
+            .stable
+            .execute_projected_query(query.clone(), &reader)
+            .await
+        {
+            Ok(ProjectedQueryOutcome::Ready { frontier, rows, .. }) if matches!(frontier.position(), FrontierPosition::AppliedThrough(sequence) if sequence.get() >= last) =>
+            {
+                let values = rows.iter().map(|row| row.cells.first()).collect::<Vec<_>>();
+                if values
+                    != [
+                        Some(&riffdb_types::CanonicalValue::I64(12)),
+                        Some(&riffdb_types::CanonicalValue::I64(200_022)),
+                    ]
+                {
+                    return Err(format!(
+                        "protected projection returned unexpected cells {values:?}"
+                    )
+                    .into());
+                }
+                break;
+            }
+            Ok(
+                ProjectedQueryOutcome::Ready { .. }
+                | ProjectedQueryOutcome::Building { .. }
+                | ProjectedQueryOutcome::Lagging { .. },
+            ) if std::time::Instant::now() < settle_by => tokio::task::yield_now().await,
+            other => {
+                return Err(format!(
+                    "projected admission refused 99,999 hidden and two visible rows: {other:?}"
+                )
+                .into());
+            }
+        }
+    }
+    h.shutdown().await
 }
 
 /// `OBL-0427-6`: Through a real `riffdbd`, a protected caller sees no rebuild

@@ -3103,6 +3103,16 @@ impl ProjectionStatusSnapshot {
     pub const fn authoritative_head(&self) -> FrontierPosition {
         self.authoritative_head
     }
+
+    /// Applies ADR-0427's build-progress disclosure boundary.
+    pub(crate) fn withheld_build_progress(mut self) -> Self {
+        if matches!(self.lifecycle, ProjectionLifecycle::Building | ProjectionLifecycle::CatchingUp | ProjectionLifecycle::Rebuilding)
+            && let Some(candidate) = &mut self.candidate
+        {
+            candidate.frontier = FrontierPosition::BeforeFirst;
+        }
+        self
+    }
 }
 
 fn projection_sequence_is_exact_successor(
@@ -4038,6 +4048,8 @@ pub enum AuthoritativeOutcomeSnapshot {
         facts: AuthoritativeOutcomeFacts,
         /// Closed durable failure code.
         code: riffdb_types::ExecutionFailureCode,
+        /// Named execution resource originally refused, when present.
+        execution_resource: Option<riffdb_types::ExecutionLimitResource>,
     },
 }
 
@@ -11673,6 +11685,7 @@ contract OutcomeShapes version 1 {
             AuthoritativeOutcomeSnapshot::ExecutionFailed {
                 facts,
                 code: riffdb_types::ExecutionFailureCode::ArithmeticFault,
+                execution_resource: None,
             },
         ];
 

@@ -473,6 +473,7 @@ export interface TypedQueryResult<T> {
   readonly value: T;
   readonly applicationHead: bigint;
   readonly nextCursor?: string;
+  readonly disposition: "page" | "bounded_progress";
 }
 
 export interface TypedCommandResult<T> {
@@ -634,6 +635,11 @@ export class CliApplicationTransport {
         ],
       },
     ) as R;
+    const disposition = result.disposition ?? "page";
+    if (disposition !== "page" &&
+        (disposition !== "bounded_progress" || typeof result.next_cursor !== "string" || !result.next_cursor)) {
+      throw new Error("RiffDB application returned an invalid query page disposition");
+    }
     const typed: TypedQueryResult<R> = {
       identity: {
         contractLineage: expectSymbol(rawIdentity.contract_lineage),
@@ -645,6 +651,7 @@ export class CliApplicationTransport {
       },
       value,
       applicationHead: positiveBigInt(result.application_head),
+      disposition,
     };
     if (typed.identity.contractLineage !== request.contractLineage
       || typed.identity.contractVersion !== request.contractVersion
@@ -1235,6 +1242,7 @@ export class DriverGeneratedApplicationTransport {
       },
       value,
       applicationHead: result.applicationHead,
+      disposition: result.disposition ?? "page",
       ...(result.cursor === undefined ? {} : { nextCursor: result.cursor }),
     };
   }
@@ -2712,6 +2720,12 @@ function normalizeError(input: Record<string, unknown>): unknown {
   if (input.operation_symbol !== undefined) output.operationSymbol = input.operation_symbol;
   if (input.authorization_diagnostic !== undefined) output.authorizationDiagnostic = input.authorization_diagnostic;
   if (input.idempotency_diagnostic !== undefined) output.idempotencyDiagnostic = input.idempotency_diagnostic;
+  if (input.resource !== undefined && input.resource !== null) {
+    if (input.code !== "RDB-COMMAND-0102" || input.resource !== "hidden work ceiling") {
+      throw new Error("invalid RiffDB application error resource");
+    }
+    output.resource = input.resource;
+  }
   if (input.source_span !== undefined) {
     const span = exactObject(input.source_span);
     output.sourceSpan = { start: Number(expectDecimal(span.start)), end: Number(expectDecimal(span.end)) };
@@ -3260,6 +3274,7 @@ export type {
   DriverBatchSuccess,
   DriverDecimal,
   DriverErrorDetails,
+  ExecutionLimitResource,
   DriverInvokeOptions,
   DriverMoney,
   DriverOperation,

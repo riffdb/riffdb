@@ -5115,6 +5115,7 @@ fn validate_application_export_page(
         || page.next_cursor.len() > MAX_APPLICATION_EXPORT_CURSOR_BYTES
         || page.operation_complete != page.next_cursor.is_empty()
         || page.operation_complete && !page.class_complete
+        || page.bounded_progress && page.class_complete
     {
         return Err(PublicWireError::InconsistentFields);
     }
@@ -9578,7 +9579,7 @@ fn validate_event_page(page: Option<&v1::EventPage>) -> Result<(), PublicWireErr
         .as_ref()
         .map(|_| validate_event_id_value(page.observed_upper.as_ref()))
         .transpose()?;
-    if observed_upper.is_none() && (!page.items.is_empty() || !page.next_cursor.is_empty()) {
+    if observed_upper.is_none() && !page.items.is_empty() {
         return Err(PublicWireError::InconsistentFields);
     }
     let mut prior = None;
@@ -9734,7 +9735,7 @@ fn validate_consumer_pull_shape(
         .map_err(|_| PublicWireError::InvalidValue)?;
     if disposition == v1::EventConsumerPullDisposition::Unspecified
         || wait_timed_out != (disposition == v1::EventConsumerPullDisposition::WaitTimedOut)
-        || (disposition != v1::EventConsumerPullDisposition::Ready && item_count != 0)
+        || (disposition == v1::EventConsumerPullDisposition::WaitTimedOut && item_count != 0)
         || (disposition == v1::EventConsumerPullDisposition::BoundedProgress && protected.is_none())
         || exact.is_some() == protected.is_some()
     {
@@ -12269,6 +12270,7 @@ mod application_export_tests {
             next_cursor: vec![9; 32],
             class_complete: false,
             operation_complete: false,
+            bounded_progress: false,
             page_hash: hash_application_export_page(&preimage)
                 .into_bytes()
                 .to_vec(),
@@ -12768,6 +12770,7 @@ mod application_reimport_tests {
             next_cursor: Vec::new(),
             class_complete: true,
             operation_complete: true,
+            bounded_progress: false,
             page_hash: hash_application_export_page(&preimage)
                 .into_bytes()
                 .to_vec(),
@@ -13100,7 +13103,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 23, operation: "DescribeContract", request: "riffdb.app.v1.DescribeContractRequest", request_fields: 2, response: "riffdb.app.v1.DescribeContractResponse", response_fields: 4, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 24, operation: "CheckQuery", request: "riffdb.app.v1.CheckQueryRequest", request_fields: 3, response: "riffdb.app.v1.CheckQueryResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 25, operation: "ExplainQuery", request: "riffdb.app.v1.ExplainQueryRequest", request_fields: 5, response: "riffdb.app.v1.ExplainQueryResponse", response_fields: 4, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 26, operation: "ExecuteQuery", request: "riffdb.app.v1.ExecuteQueryRequest", request_fields: 10, response: "riffdb.app.v1.ExecuteQueryResponse", response_fields: 8, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 26, operation: "ExecuteQuery", request: "riffdb.app.v1.ExecuteQueryRequest", request_fields: 10, response: "riffdb.app.v1.ExecuteQueryResponse", response_fields: 9, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 27, operation: "DeployQueryModule", request: "riffdb.app.v1.DeployQueryModuleRequest", request_fields: 8, response: "riffdb.app.v1.DeployQueryModuleResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 28, operation: "ApplyContractMigration", request: "riffdb.v1.ApplyContractMigrationRequest", request_fields: 7, response: "riffdb.v1.ApplyContractMigrationResponse", response_fields: 2, request_bytes: 33554432, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 29, operation: "DescribeEvent", request: "riffdb.v1.DescribeEventRequest", request_fields: 2, response: "riffdb.v1.DescribeEventResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },

@@ -62,6 +62,9 @@ use crate::reads::{
 use crate::shared_ports::RedbSharedPorts;
 use crate::store::{RedbOperationalPorts, RedbReadAccess};
 
+type EventCommandCache =
+    std::sync::Arc<std::sync::Mutex<Option<(CommitSequence, Option<CommandAuthorityMember>)>>>;
+
 /// One immutable redb view. Clones retain the same root; no transaction or iterator escapes.
 #[derive(Clone)]
 pub struct RedbOwnedSnapshot {
@@ -78,6 +81,7 @@ pub struct RedbOwnedSnapshot {
     // Provider admission follows every immutable snapshot alias and source pin.
     provider_ownership:
         Option<riffdb_types::OwnedCapacitySharedV1<provider_ownership::ProviderSnapshotOwnership>>,
+    event_command: Option<EventCommandCache>,
 }
 
 impl RedbOwnedSnapshot {
@@ -109,6 +113,35 @@ impl RedbOwnedSnapshot {
         Ok(Some((command, locator)))
     }
 
+    fn capsule_event(
+        &self,
+        event_id: EventId,
+    ) -> Result<Option<StoredDurableEventV1>, StorageError> {
+        let sequence = event_id.commit_sequence();
+        let find = |member: Option<&CommandAuthorityMember>| {
+            let Some(CommandAuthorityMember::CapsuleV2(capsule)) = member else {
+                return Ok(None);
+            };
+            let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
+            let event = capsule.events().get(ordinal).ok_or_else(corrupt)?;
+            if event.event_id() != event_id {
+                return Err(corrupt());
+            }
+            Ok(Some(event.clone()))
+        };
+        let Some(cache) = &self.event_command else {
+            return find(command_member_at_access(&self.access, sequence)?.as_ref());
+        };
+        let mut cached = cache
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        if cached.as_ref().is_none_or(|(prior, _)| *prior != sequence) {
+            drop(cached.take());
+            *cached = Some((sequence, command_member_at_access(&self.access, sequence)?));
+        }
+        find(cached.as_ref().and_then(|(_, member)| member.as_ref()))
+    }
+
     fn verify_snapshot_custody(&self) -> Result<(), StorageError> {
         match &self.validated_custody {
             Some(custody) => custody.verify(),
@@ -126,6 +159,7 @@ impl RedbOwnedSnapshot {
             shared: None,
             validated_custody: None,
             provider_ownership: None,
+            event_command: None,
         }
     }
 
@@ -217,6 +251,7 @@ impl OwnedSnapshotReader for RedbOperationalPorts {
             shared: Some(std::sync::Arc::downgrade(&self.shared)),
             validated_custody: None,
             provider_ownership: None,
+            event_command: None,
         })
     }
 }
@@ -226,6 +261,12 @@ impl OwnedSnapshotReader for RedbSharedPorts {
 
     fn open_owned_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
         self.operational().open_owned_snapshot()
+    }
+
+    fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        let mut snapshot = self.open_owned_snapshot()?;
+        snapshot.event_command = Some(Default::default());
+        Ok(snapshot)
     }
 }
 
@@ -412,15 +453,8 @@ impl AuthoritativePointReader for RedbOwnedSnapshot {
         event_id: EventId,
     ) -> Result<Option<StoredDurableEventV1>, StorageError> {
         self.verify_snapshot_custody()?;
-        if let Some(CommandAuthorityMember::CapsuleV2(capsule)) =
-            command_member_at_access(&self.access, event_id.commit_sequence())?
-        {
-            let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
-            let event = capsule.events().get(ordinal).ok_or_else(corrupt)?;
-            if event.event_id() != event_id {
-                return Err(corrupt());
-            }
-            return Ok(Some(event.clone()));
+        if let Some(event) = self.capsule_event(event_id)? {
+            return Ok(Some(event));
         }
         let key = encode_event_key(event_id);
         let Some(encoded) = self.access.read_value(JournalTable::Events, &key)? else {

@@ -428,11 +428,16 @@ pub enum CommandCapsuleWireVersionV1 {
 }
 
 fn capsule_requires_v9(value: &StoredCommandCapsuleV2) -> bool {
-    value
-        .base()
-        .started_audit()
-        .principal()
-        .is_none_or(|principal| principal.capability_id() != value.base().outcome().lineage_id())
+    let outcome = value.base().outcome();
+    outcome
+        .causation()
+        .and_then(crate::StoredCommandCausationV1::released_event_rank)
+        .is_some()
+        || value
+            .base()
+            .started_audit()
+            .principal()
+            .is_none_or(|principal| principal.capability_id() != outcome.lineage_id())
 }
 
 /// Selects the least-sufficient wire identity for one command capsule.
@@ -563,6 +568,11 @@ fn capsule_v9_to_proto(value: &StoredCommandCapsuleV2) -> wire::StoredCommandCap
         command_prefix_evidence: v8.command_prefix_evidence,
         saga_compensation: v8.saga_compensation,
         lineage_id: value.base().outcome().lineage_id().as_bytes().to_vec(),
+        released_causing_event_rank: value
+            .base()
+            .outcome()
+            .causation()
+            .and_then(crate::StoredCommandCausationV1::released_event_rank),
     }
 }
 
@@ -815,12 +825,13 @@ pub(super) fn capsule_v9_member_from_proto(
         compensation,
     )?;
     let (outcome, provenance, commit, started, terminal) = base.into_parts();
+    let outcome = outcome.with_lineage_id(lineage_id);
+    let outcome = match value.released_causing_event_rank {
+        Some(rank) => storage_result(outcome.with_causal_rank(rank))?,
+        None => outcome,
+    };
     let base = storage_result(StoredCommandCapsuleV1::new(
-        outcome.with_lineage_id(lineage_id),
-        provenance,
-        commit,
-        started,
-        terminal,
+        outcome, provenance, commit, started, terminal,
     ))?;
     let capsule = finish_flat_capsule(
         base,

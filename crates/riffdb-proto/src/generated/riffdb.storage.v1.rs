@@ -1451,6 +1451,8 @@ pub struct StoredPendingAdmissionV4 {
     pub base: ::core::option::Option<StoredPendingAdmissionV3>,
     #[prost(bytes = "vec", tag = "2")]
     pub lineage_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, optional, tag = "3")]
+    pub released_causing_event_rank: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredExecutionFailedV4 {
@@ -1458,6 +1460,8 @@ pub struct StoredExecutionFailedV4 {
     pub pending: ::core::option::Option<StoredPendingAdmissionV4>,
     #[prost(enumeration = "ExecutionFailureCodeV1", tag = "2")]
     pub code: i32,
+    #[prost(enumeration = "StoredExecutionResourceV1", optional, tag = "3")]
+    pub resource: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredOutcomeV4 {
@@ -1465,6 +1469,8 @@ pub struct StoredOutcomeV4 {
     pub base: ::core::option::Option<StoredOutcomeV3>,
     #[prost(bytes = "vec", tag = "2")]
     pub lineage_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, optional, tag = "3")]
+    pub released_causing_event_rank: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StoredCommandCapsuleV9 {
@@ -1486,6 +1492,8 @@ pub struct StoredCommandCapsuleV9 {
     pub saga_compensation: ::core::option::Option<SagaCompensationAuditTargetV1>,
     #[prost(bytes = "vec", tag = "8")]
     pub lineage_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, optional, tag = "9")]
+    pub released_causing_event_rank: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StoredCommandSegmentBodyV8 {
@@ -1514,6 +1522,34 @@ pub struct StoredCommandSegmentV8 {
     pub body: ::core::option::Option<StoredCommandSegmentBodyV8>,
     #[prost(bytes = "vec", tag = "2")]
     pub segment_digest: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum StoredExecutionResourceV1 {
+    Unspecified = 0,
+    HiddenWorkCeiling = 1,
+}
+impl StoredExecutionResourceV1 {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "STORED_EXECUTION_RESOURCE_V1_UNSPECIFIED",
+            Self::HiddenWorkCeiling => "STORED_EXECUTION_RESOURCE_V1_HIDDEN_WORK_CEILING",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "STORED_EXECUTION_RESOURCE_V1_UNSPECIFIED" => Some(Self::Unspecified),
+            "STORED_EXECUTION_RESOURCE_V1_HIDDEN_WORK_CEILING" => {
+                Some(Self::HiddenWorkCeiling)
+            }
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CapabilityMigrationGrantExtensionV1 {

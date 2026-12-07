@@ -641,9 +641,13 @@ async fn inspect_vector_state(
         std::num::NonZeroU16::new(crate::MAX_PAGE_ITEMS)
             .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?,
     );
-    let snapshot = executor
-        .inspect_vector_evidence(&lower_target, row_policy.as_ref())
-        .map_err(|error| crate::symbolic_query::execution_failure(&service, OPERATION, error))?;
+    let snapshot = match executor.inspect_vector_evidence(&lower_target, row_policy.as_ref()) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let failure = crate::symbolic_query::execution_failure(&service, OPERATION, error);
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        }
+    };
     if prior.as_deref().is_some_and(|prior| {
         prior.observation_revision() != snapshot.revision()
             || prior.snapshot_frontier() != snapshot.frontier()
@@ -1825,6 +1829,14 @@ async fn get_projection_status(
     {
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }
+    let snapshot = if return_authorization
+        .internal_row_policy_authority()
+        .is_some()
+    {
+        snapshot.withheld_build_progress()
+    } else {
+        snapshot
+    };
     let result = GetProjectionStatusResult::Found(snapshot);
     if let Err(failure) = ensure_response_budget(&result) {
         return Err(finish_failure(&service, &context, &begun, failure).await);
@@ -3401,7 +3413,7 @@ fn vector_inspection_page<'a>(
                 visible,
                 snapshot.continuation(),
                 snapshot.exact_end(),
-                snapshot.revision(),
+                snapshot.frontier(),
             )?;
             let guard = register_vector_inspection_cursor(
                 service,
@@ -3418,7 +3430,7 @@ fn vector_inspection_page<'a>(
                 effective_limit,
                 items,
                 next,
-                snapshot.revision(),
+                snapshot.frontier(),
             )
             .map_err(|_| service.internal_failure(OPERATION, InternalDefect::LowerIntegrity))?;
             Ok((InspectVectorStateResult::StaleEntities(page), guard))
@@ -3450,7 +3462,7 @@ fn vector_inspection_page<'a>(
                 visible,
                 snapshot.continuation(),
                 snapshot.exact_end(),
-                snapshot.revision(),
+                snapshot.frontier(),
             )?;
             let guard = register_vector_inspection_cursor(
                 service,
@@ -3467,7 +3479,7 @@ fn vector_inspection_page<'a>(
                 effective_limit,
                 items,
                 next,
-                snapshot.revision(),
+                snapshot.frontier(),
             )
             .map_err(|_| service.internal_failure(OPERATION, InternalDefect::LowerIntegrity))?;
             Ok((InspectVectorStateResult::OutdatedModelEntities(page), guard))
