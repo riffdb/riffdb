@@ -46752,6 +46752,7 @@ work_packages:
   - crates/riffdb-query-executor/**
   - crates/riffdb-columnar/src/query.rs
   - crates/riffdb-catalog/src/event_replay_acknowledgement.rs
+  - crates/riffdb-catalog/src/materialization.rs
   - crates/riffdb-query-ir/**
   - crates/riffdb-projection/**
   - crates/riffdb-outbox/**
