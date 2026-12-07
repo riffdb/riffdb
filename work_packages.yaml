@@ -46661,7 +46661,7 @@ work_packages:
 - id: WP-1029
   name: Stored outcomes are released only to the committing capability lineage
   tier: guarantee
-  depends_on: [WP-1026]
+  depends_on: [WP-1022]
   objective: After exact acceptance of ADR-0429, and after WP-1022 and the rowpolicy-followups
     branch land, record a rotation's lineage at capability creation (decision 1), scope stored
     outcomes and reservations to it (decision 2), answer a sibling capability with
