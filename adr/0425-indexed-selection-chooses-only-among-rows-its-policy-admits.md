@@ -14,15 +14,35 @@ amends:
 supersedes: []
 requirements: [RAP-006, RAP-007, RAP-011]
 packages: [WP-1023]
-obligations: []
-# Each obligation below is declared by WP-1023 when its proof lands, as ADR-0419 and ADR-0424 do; the accepted text is unchanged.
-# OBL-0425-1 (owner WP-1023, proof mutate_first_passes_over_a_hidden_candidate_as_if_it_were_absent): Through a real riffdbd, an outsider allocating from a pool whose first slot the owner's policy hides gets the second slot, and its outcome, replay and persisted record are byte-identical to the same command against a pool without the hidden slot.
-# OBL-0425-2 (owner WP-1023, proof a_prefix_of_only_hidden_candidates_answers_as_an_empty_prefix): For mutate first and mutate any, a prefix holding only hidden candidates returns, persists and replays the selector's else outcome byte-identically to an empty prefix, with no AuthorizationDenied and no contention error.
-# OBL-0425-3 (owner WP-1023, proof the_selection_inspection_ceiling_refuses_without_a_count): 255 hidden candidates before an admitted one select it; 256 hidden candidates with no admitted one end in the ResourceLimit execution failure, whose response and replay are byte-identical with 256 and with 1,000 hidden candidates.
-# OBL-0425-4 (owner WP-1023, proof mutate_any_never_acquires_or_reports_a_hidden_candidate): With 16 hidden candidates ahead of an admitted one, and with hidden candidates held by another principal's lease, mutate any selects the admitted candidate, attempts no acquisition of a hidden candidate's conflict keys and never returns contention for one.
-# OBL-0425-5 (owner WP-1023, proof a_selection_visibility_change_before_commit_reevaluates_the_command): At the commit crate's public boundary, with a test-fixtures hook held between evaluation and commit, a relationship row that makes a passed-over candidate visible (mutate first, empty and ceiling outcomes) or the selected candidate hidden causes one rollback and reevaluation, and the answer matches commit-time visibility; for a non-empty mutate any, a passed-over candidate becoming visible causes none.
-# OBL-0425-6 (owner WP-1023, proof a_readable_candidate_the_principal_may_not_update_is_passed_over): A candidate the principal may read but whose Update policy denies is passed over, not refused, and the command answers as if it were absent.
-# OBL-0425-7 (owner WP-1023, proof selection_row_policy_agrees_across_grpc_mcp_cli_and_driver): In tests/public_guarantees, the OBL-0425-1 to 3 fixtures give the same answer through gRPC, the MCP command tool, the CLI and the SDK driver.
+obligations:
+  - id: OBL-0425-1
+    package: WP-1023
+    proof: mutate_first_passes_over_a_hidden_candidate_as_if_it_were_absent
+    says: 'Through a real riffdbd, an outsider allocating from a pool whose first slot the owner''s policy hides gets the second slot, and its outcome, replay and persisted record are byte-identical to the same command against a pool without the hidden slot.'
+  - id: OBL-0425-2
+    package: WP-1023
+    proof: a_prefix_of_only_hidden_candidates_answers_as_an_empty_prefix
+    says: 'For mutate first and mutate any, a prefix holding only hidden candidates returns, persists and replays the selector''s else outcome byte-identically to an empty prefix, with no AuthorizationDenied and no contention error.'
+  - id: OBL-0425-3
+    package: WP-1023
+    proof: the_selection_inspection_ceiling_refuses_without_a_count
+    says: '255 hidden candidates before an admitted one select it; 256 hidden candidates with no admitted one end in the ResourceLimit execution failure, whose response and replay are byte-identical with 256 and with 1,000 hidden candidates.'
+  - id: OBL-0425-4
+    package: WP-1023
+    proof: mutate_any_never_acquires_or_reports_a_hidden_candidate
+    says: 'With 16 hidden candidates ahead of an admitted one, and with hidden candidates held by another principal''s lease, mutate any selects the admitted candidate, attempts no acquisition of a hidden candidate''s conflict keys and never returns contention for one.'
+  - id: OBL-0425-5
+    package: WP-1023
+    proof: a_selection_visibility_change_before_commit_reevaluates_the_command
+    says: 'At the commit crate''s public boundary, with a test-fixtures hook held between evaluation and commit, a relationship row that makes a passed-over candidate visible (mutate first, empty and ceiling outcomes) or the selected candidate hidden causes one rollback and reevaluation, and the answer matches commit-time visibility; for a non-empty mutate any, a passed-over candidate becoming visible causes none.'
+  - id: OBL-0425-6
+    package: WP-1023
+    proof: a_readable_candidate_the_principal_may_not_update_is_passed_over
+    says: 'A candidate the principal may read but whose Update policy denies is passed over, not refused, and the command answers as if it were absent.'
+  - id: OBL-0425-7
+    package: WP-1023
+    proof: selection_row_policy_agrees_across_grpc_mcp_cli_and_driver
+    says: 'In tests/public_guarantees, the OBL-0425-1 to 3 fixtures give the same answer through gRPC, the MCP command tool, the CLI and the SDK driver.'
 review_triggers:
   - A hidden candidate is selected, refused, acquired, reported as contention, counted, or changes which admitted candidate is selected, other than by the ceiling of decision 3.
   - The ceiling failure carries a count, position, key or field, or differs with the number of hidden candidates beyond the ceiling.

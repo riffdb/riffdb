@@ -42,6 +42,8 @@ mod primary_admission_gate;
 mod provenance;
 mod read_only_execution;
 mod read_only_preparation;
+#[cfg(feature = "test-fixtures")]
+mod selection_test_probe;
 mod service_values;
 mod telemetry;
 #[cfg(test)]
@@ -150,5 +152,11 @@ pub use writer_census::{
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use command_observation_policy::changed_observation_rechecks_for_test;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use selection_test_probe::{
+    install_mutate_any_acquisition_probe_for_test, stage_before_next_selection_commit_for_test,
+    take_before_selection_commit_result_for_test,
+};
 #[doc(hidden)]
 pub mod source_checkpoint;

@@ -322,6 +322,26 @@ impl PendingCommandAttempts {
     pub(crate) fn idempotency_identity(&self) -> &riffdb_storage_api::IdempotencyIdentity {
         self.commit_context.pending().identity()
     }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn plan_for_test_probe(&self) -> &riffdb_contract_ir::CommandPlan {
+        self.resolved_plan.plan()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn schema_for_test_probe(&self) -> &riffdb_contract_ir::SchemaIr {
+        self.resolved_plan.bundle().bundle().schema()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn input_facts_for_test_probe(&self) -> &InputDerivedCommandFacts {
+        &self.core.input_facts
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn deadline_for_test_probe(&self) -> Instant {
+        self.core.deadline
+    }
 }
 
 impl fmt::Debug for PendingCommandAttempts {
@@ -2136,6 +2156,9 @@ async fn evaluate_mutate_any_command_attempt(
     snapshots: &dyn SnapshotReader,
     conflicts: &dyn ConflictManager,
 ) -> Result<CommandAttemptResolution, CommandAttemptError> {
+    #[cfg(feature = "test-fixtures")]
+    let _held_probe_leases =
+        crate::selection_test_probe::hold_configured_leases_for_test(&state, conflicts);
     loop {
         if state.completed_attempts >= MAX_COMMAND_EVALUATION_ATTEMPTS_V1 {
             return Err(state.attempt_budget_error());
@@ -2205,6 +2228,8 @@ async fn evaluate_mutate_any_command_attempt(
             let mut candidate_keys = resolved_facts.declared_conflict_keys().to_vec();
             candidate_keys.sort_unstable();
             candidate_keys.dedup();
+            #[cfg(feature = "test-fixtures")]
+            crate::selection_test_probe::observe_try_acquire_for_test(&state, &target);
             let maybe_lease = conflicts
                 .try_acquire_mut(candidate_keys, state.deadline, state.cancellation.clone())
                 .map_err(map_conflict_error)?;

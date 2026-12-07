@@ -2742,6 +2742,36 @@ where
     completed.into()
 }
 
+#[cfg(feature = "test-fixtures")]
+async fn run_staged_before_selection_commit_for_test<P>(
+    port: &P,
+    provenance: &dyn ProvenanceIdSource,
+    lifecycle: &dyn CommandExecutionLifecycle,
+    telemetry: &dyn CommitTelemetry,
+) where
+    P: AdmissionRepository
+        + SnapshotReader
+        + ApplicationCommandTransactionPort
+        + ExecutionFailureTransitionPort,
+{
+    if let Some(staged) = crate::selection_test_probe::take_staged_before_selection_commit_for_test()
+    {
+        let result = Box::pin(drive_command_execution(
+            port,
+            staged.conflicts.as_ref(),
+            staged.admission_clock.as_ref(),
+            staged.service_uuids.as_ref(),
+            provenance,
+            CoordinatorDurability::Sync,
+            lifecycle,
+            telemetry,
+            staged.preparation,
+        ))
+        .await;
+        crate::selection_test_probe::record_before_selection_commit_result_for_test(result);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_parallel_compatible_group<P>(
     port: &P,
@@ -2850,6 +2880,8 @@ where
     }
 
     let evaluated = pool.evaluate(acquired, telemetry);
+    #[cfg(feature = "test-fixtures")]
+    run_staged_before_selection_commit_for_test(port, provenance, lifecycle, telemetry).await;
     if evaluated
         .iter()
         .all(|result| matches!(result, Ok(CommandAttemptResolution::Evaluated(_))))
@@ -4990,6 +5022,8 @@ where
             }
         }
     {
+        #[cfg(feature = "test-fixtures")]
+        run_staged_before_selection_commit_for_test(port, provenance, lifecycle, telemetry).await;
         match resolution {
             Ok(CommandAttemptResolution::Evaluated(attempt)) => evaluated.push((index, attempt)),
             Ok(resolution) => {

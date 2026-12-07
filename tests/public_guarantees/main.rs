@@ -18,6 +18,7 @@ mod mcp_bound_diagnostics;
 mod query_role_auth_agreement;
 mod reaction_uncertainty_reexecution;
 mod rolling_client_rollout;
+mod selection_row_policy_agreement;
 mod serving_window_evolution;
 mod support;
 mod uncertainty_and_restart_recovery;
@@ -194,6 +195,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         command_row_policy_agreement::run().await?;
         eprintln!(
             "[public_guarantees] command_row_policy_agreement passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "selection_row_policy_agreement") {
+        let started = Instant::now();
+        selection_row_policy_agreement::run().await?;
+        eprintln!(
+            "[public_guarantees] selection_row_policy_agreement passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;

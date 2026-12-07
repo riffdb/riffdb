@@ -288,3 +288,9 @@ required-features = ["test-fixtures"]
 name = "projection_validation_retention"
 path = "../../tests/projection_validation_retention.rs"
 required-features = ["test-fixtures"]
+
+[[test]]
+name = "indexed_selection_policy"
+path = "../../tests/grpc/indexed_selection_policy.rs"
+harness = false
+required-features = ["test-fixtures"]
