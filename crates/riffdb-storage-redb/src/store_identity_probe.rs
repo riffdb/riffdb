@@ -279,17 +279,17 @@ fn block_spans(offset: u64, len: usize) -> impl Iterator<Item = (u64, u64, usize
 }
 
 impl redb::StorageBackend for ReadOnlyOverlay {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         Ok(self.lock()?.len)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         let state = self.lock()?;
         let end = offset
             .checked_add(out.len() as u64)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         if end > state.len {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         let mut written = 0;
         for (index, start, length) in block_spans(offset, out.len()) {
@@ -304,7 +304,7 @@ impl redb::StorageBackend for ReadOnlyOverlay {
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> core::result::Result<(), redb::BackendError> {
         let mut state = self.lock()?;
         if len < state.len {
             state.file_visible = state.file_visible.min(len);
@@ -320,11 +320,11 @@ impl redb::StorageBackend for ReadOnlyOverlay {
         Ok(())
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         let mut state = self.lock()?;
         let end = offset
             .checked_add(data.len() as u64)
@@ -338,7 +338,7 @@ impl redb::StorageBackend for ReadOnlyOverlay {
                 if (state.blocks.len() as u64 + 1) * OVERLAY_BLOCK_BYTES > self.limit_bytes {
                     self.exceeded
                         .store(true, std::sync::atomic::Ordering::Release);
-                    return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                    return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
                 }
                 let block_len = usize::try_from(OVERLAY_BLOCK_BYTES).map_err(io::Error::other)?;
                 let mut block = vec![0; block_len].into_boxed_slice();

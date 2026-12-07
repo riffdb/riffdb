@@ -1,6 +1,7 @@
 // req: STO-001, REC-001, REC-002
 
 use super::*;
+use crate::backend_error_kind_tests::BackendErrorKind as _;
 
 // req: PERF-008
 #[test]
@@ -108,10 +109,10 @@ impl Memory {
 }
 
 impl StorageBackend for Memory {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         Ok(self.bytes.lock().unwrap().len() as u64)
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         let bytes = self.bytes.lock().unwrap();
         let start = usize::try_from(offset).map_err(io::Error::other)?;
         let end = start
@@ -123,18 +124,18 @@ impl StorageBackend for Memory {
         out.copy_from_slice(value);
         Ok(())
     }
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> core::result::Result<(), redb::BackendError> {
         self.bytes
             .lock()
             .unwrap()
             .resize(usize::try_from(len).map_err(io::Error::other)?, 0);
         Ok(())
     }
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         self.syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         let start = usize::try_from(offset).map_err(io::Error::other)?;
         let end = start
             .checked_add(data.len())
@@ -225,33 +226,33 @@ struct FaultBackend {
 }
 
 impl StorageBackend for FaultBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         if self.fault == Fault::Length {
-            Err(io::Error::other("injected length"))
+            Err(io::Error::other("injected length").into())
         } else {
             self.inner.len()
         }
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         if self.fault == Fault::Read {
-            Err(io::Error::other("injected read"))
+            Err(io::Error::other("injected read").into())
         } else {
             self.inner.read(offset, out)
         }
     }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         if self.fault == Fault::Write {
-            Err(io::Error::other("injected write"))
+            Err(io::Error::other("injected write").into())
         } else {
             self.inner.write(offset, data)
         }
     }
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> core::result::Result<(), redb::BackendError> {
         self.inner.set_len(len)
     }
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         if self.fault == Fault::Sync {
-            Err(io::Error::other("injected sync"))
+            Err(io::Error::other("injected sync").into())
         } else {
             self.inner.sync_data()
         }
@@ -298,10 +299,10 @@ struct PausingRead {
 }
 
 impl StorageBackend for PausingRead {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         self.inner.len()
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         self.inner.read(offset, out)?;
         if self.pause.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered.send(()).unwrap();
@@ -309,13 +310,13 @@ impl StorageBackend for PausingRead {
         }
         Ok(())
     }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         self.inner.write(offset, data)
     }
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> core::result::Result<(), redb::BackendError> {
         self.inner.set_len(len)
     }
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         self.inner.sync_data()
     }
 }

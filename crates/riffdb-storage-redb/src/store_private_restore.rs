@@ -25,8 +25,7 @@ impl RedbStore {
         let backend = redb::backends::FileBackend::new(
             file.try_clone()
                 .map_err(|_| storage_error(StorageErrorKind::Unavailable))?,
-        )
-        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        );
         Self::open_after_format_preflight(
             OpenMode::PrivateRestore(Arc::new(binding)),
             path,

@@ -83,7 +83,7 @@ impl AccountingHolds {
             .as_ref()
             .map_or(Bound::Unbounded, |key| Bound::Excluded(key.as_slice()));
         for (rows, entry) in audit
-            .range::<&[u8]>((low, Bound::Unbounded))
+            .range((low, Bound::Unbounded))
             .map_err(precommit_storage_error)?
             .enumerate()
         {

@@ -4,6 +4,7 @@
 //! the suffix that the follower's complete startup validation walks.
 // req: REP-002, REP-004, REC-001
 use super::support::*;
+use redb::ReadableTable as _;
 use riffdb_client_rust::{
     ApplicationContract, ApplicationUuid, ApplicationValue, AttemptBudget, BearerCredential,
     CallMetadata, NamedQuery, QueryOptions, RiffDbClient, app_v1, v1,

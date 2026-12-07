@@ -2,6 +2,7 @@
 //! nothing here grants a live database, application write, or readiness port.
 use super::path_guard::PinnedDirectory;
 use crate::error::storage_error;
+use redb::ReadableTable as _;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTableMetadata, TableDefinition, TableHandle,
 };
@@ -113,7 +114,9 @@ impl RedbBootstrapStage {
         let file = directory.open_file_read_write(OsStr::new(FILE))?.into_std();
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(file.try_clone().map_err(unavailable)?)
+            .create_with_backend(redb::backends::FileBackend::new(
+                file.try_clone().map_err(unavailable)?,
+            ))
             .map_err(unavailable)?;
         let read = database.begin_read().map_err(unavailable)?;
         if read
@@ -449,7 +452,9 @@ fn create_database(path: &Path) -> Result<(Database, File, PinnedDirectory), Sto
     let file = directory.open_file_read_write(OsStr::new(FILE))?.into_std();
     let database = Database::builder()
         .set_cache_size(CACHE_BYTES)
-        .create_file(file.try_clone().map_err(unavailable)?)
+        .create_with_backend(redb::backends::FileBackend::new(
+            file.try_clone().map_err(unavailable)?,
+        ))
         .map_err(unavailable)?;
     crash_edge("initial-engine-created");
     Ok((database, file, directory))

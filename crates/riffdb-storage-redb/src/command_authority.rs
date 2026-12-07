@@ -347,7 +347,7 @@ where
 {
     let upper = encode_application_sequence_key(first_expected);
     let mut range = commits
-        .range::<&[u8]>((Unbounded, Included(upper.as_slice())))
+        .range((Unbounded, Included(upper.as_slice())))
         .map_err(precommit_storage_error)?;
     let Some(entry) = range.next_back() else {
         return Ok(None);
@@ -722,7 +722,7 @@ where
 {
     let upper = encode_application_sequence_key(sequence);
     let mut range = commits
-        .range::<&[u8]>((Unbounded, Included(upper.as_slice())))
+        .range((Unbounded, Included(upper.as_slice())))
         .map_err(precommit_storage_error)?;
     let Some(entry) = range.next_back() else {
         return Ok(None);

@@ -1,6 +1,7 @@
 //! Bounded persistent source inventory and source-hold preservation.
 // req: REP-002, REP-003, REC-001, PERF-007
 use super::*;
+use redb::ReadableTable as _;
 
 #[test]
 fn bootstrap_repository_bounds_live_and_abandoned_artifacts_across_reopen() {

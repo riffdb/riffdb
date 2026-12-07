@@ -1,6 +1,7 @@
 //! Exact physical promotion evidence. This module grants no runtime authority.
 use crate::error::{codec_error, precommit_storage_error, storage_error};
 use crate::source_validation_read::{PointRead, ReceiptRead};
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     AuthoritativeMutationV3 as Mutation, AuthoritativeNamespaceV1 as N,
     AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
@@ -102,7 +103,7 @@ pub(crate) fn retirement_of(
     let prefix = crate::keys::encode_audit_by_request_prefix(request);
     let mut found = None;
     let rows = index
-        .range::<&[u8]>((
+        .range((
             std::ops::Bound::Included(prefix.as_slice()),
             std::ops::Bound::Unbounded,
         ))

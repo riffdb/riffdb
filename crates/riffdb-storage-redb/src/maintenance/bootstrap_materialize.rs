@@ -3,6 +3,7 @@
 use super::{RedbBootstrapMaterializationInput, path_guard::PinnedDirectory};
 use crate::error::storage_error;
 use crate::native_file_custody::LegacyFileCustody;
+use redb::ReadableTable as _;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTableMetadata, TableDefinition, TableHandle,
 };
@@ -96,7 +97,9 @@ impl RedbBootstrapMaterializer {
         let file = directory.open_file_read_write(OsStr::new(FILE))?.into_std();
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(file.try_clone().map_err(unavailable)?)
+            .create_with_backend(redb::backends::FileBackend::new(
+                file.try_clone().map_err(unavailable)?,
+            ))
             .map_err(unavailable)?;
         crash_edge("initial-engine-created");
         let transcript = Transcript::new(transfer.manifest().fence());
@@ -189,7 +192,9 @@ impl RedbBootstrapMaterializer {
         let file = directory.open_file_read_write(OsStr::new(FILE))?.into_std();
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(file.try_clone().map_err(unavailable)?)
+            .create_with_backend(redb::backends::FileBackend::new(
+                file.try_clone().map_err(unavailable)?,
+            ))
             .map_err(unavailable)?;
         let read = database.begin_read().map_err(unavailable)?;
         let mut tables = std::collections::BTreeSet::new();

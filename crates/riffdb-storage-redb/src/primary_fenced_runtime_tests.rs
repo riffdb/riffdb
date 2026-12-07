@@ -512,9 +512,8 @@ fn v2_dirty_startup_is_bounded_and_point_validates_its_fence() {
         assert_eq!(refused.kind(), StorageErrorKind::CorruptData, "{damage}");
         let raw = redb::Database::open(&path.0).unwrap();
         let read = raw.begin_read().unwrap();
-        let admission = read
-            .open_table(META)
-            .unwrap()
+        let meta = read.open_table(META).unwrap();
+        let admission = meta
             .get(crate::primary_admission_roots::key().unwrap())
             .unwrap()
             .expect("the admission is never removed");

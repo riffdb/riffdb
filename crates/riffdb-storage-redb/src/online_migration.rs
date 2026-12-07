@@ -1020,7 +1020,7 @@ pub fn read_online_migration_sync_event_fixture(
     database_path: &std::path::Path,
     operation_id: ContractMigrationOperationId,
 ) -> Result<Option<riffdb_storage_api::OnlineMigrationReplicationEventV1>, StorageError> {
-    use redb::ReadableDatabase as _;
+    use redb::{ReadableDatabase as _, ReadableTable as _};
     let database = redb::ReadOnlyDatabase::open(database_path)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     let read = database

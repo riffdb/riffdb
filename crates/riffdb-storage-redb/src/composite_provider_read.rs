@@ -3,6 +3,7 @@
 use super::{RedbCompositeReadView, journal_table};
 use crate::error::{precommit_storage_error, storage_error, table_error};
 use crate::store::{ProviderSourceBytesV1, copy_provider_bytes_v1};
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     BorrowedOverlayPointV1, CompositeTableV1, StorageError, StorageErrorKind,
 };

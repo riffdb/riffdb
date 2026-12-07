@@ -233,6 +233,13 @@ pub struct RecoveryAuthoritySnapshotV1 {
 }
 
 impl RecoveryAuthoritySnapshotV1 {
+    /// The canonical digest of every authoritative row, for a test that
+    /// compares a store across engine builds (ADR-0419).
+    #[must_use]
+    pub const fn authority_digest(&self) -> [u8; 32] {
+        self.authority_digest
+    }
+
     /// Returns true only when every non-lifecycle authoritative key/value byte,
     /// including allocator and frontier metadata, is identical.
     #[must_use]

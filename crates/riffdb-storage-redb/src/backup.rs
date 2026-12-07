@@ -3329,9 +3329,9 @@ fn open_unrepaired_private_location(
     });
     let opened = match location {
         PrivateDatabaseLocation::Path(path) => builder.open(path),
-        PrivateDatabaseLocation::File(file) => {
-            builder.create_file(file.try_clone().map_err(io_unavailable)?)
-        }
+        PrivateDatabaseLocation::File(file) => builder.create_with_backend(
+            redb::backends::FileBackend::new(file.try_clone().map_err(io_unavailable)?),
+        ),
         #[cfg(test)]
         PrivateDatabaseLocation::Backend(backend) => {
             builder.create_with_backend(crate::media::DynStorageBackend(backend))
@@ -3439,11 +3439,12 @@ fn read_database_facts_from_transaction(
         .map_err(precommit_storage_error)?
         .ok_or_else(corrupt)?;
     let database_id = *codec::decode_database_identity_v1(identity.value())?.value();
-    let allocator = meta
+    let encoded_allocator = meta
         .get(META_APPLICATION_SEQUENCE)
         .map_err(precommit_storage_error)?
         .ok_or_else(corrupt)?;
-    let allocator = *codec::decode_application_sequence_allocator_v1(allocator.value())?.value();
+    let allocator =
+        *codec::decode_application_sequence_allocator_v1(encoded_allocator.value())?.value();
     let history_incarnation = match meta
         .get(META_HISTORY_INCARNATION)
         .map_err(precommit_storage_error)?
@@ -3451,6 +3452,7 @@ fn read_database_facts_from_transaction(
         None => None,
         Some(encoded) => Some(*codec::decode_history_incarnation_v1(encoded.value())?.value()),
     };
+    drop((format, identity, encoded_allocator));
     drop(meta);
     // Watermark: 0 when absent (pre-RT-B / unpruned). Exposed as Some for new
     // backup manifests; allocator fencing uses the effective sequence.

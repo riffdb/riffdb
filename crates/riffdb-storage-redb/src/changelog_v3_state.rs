@@ -180,7 +180,7 @@ impl StateCursor {
         let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(namespace.table());
         let table = self.root.open_table(definition).map_err(table_error)?;
         let mut rows = table
-            .range::<&[u8]>(start.as_slice()..)
+            .range(start.as_slice()..)
             .map_err(precommit_storage_error)?;
         let journal_table = JournalTable::ALL
             .into_iter()

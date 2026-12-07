@@ -3,6 +3,7 @@
 //! WP-487 deliberately does not install these values as the production read
 //! frontier. WP-488 owns publication after a known journal fence.
 
+use redb::ReadableTable as _;
 use std::sync::{OnceLock, RwLock};
 
 #[path = "composite_provider_read.rs"]
@@ -557,7 +558,7 @@ impl RedbCompositeMutationStage {
             .map(std::ops::Bound::Excluded)
             .unwrap_or(std::ops::Bound::Unbounded);
         let rows = base
-            .range::<&[u8]>((std::ops::Bound::Included(start_inclusive), end))
+            .range((std::ops::Bound::Included(start_inclusive), end))
             .map_err(precommit_storage_error)?
             .map(|row| {
                 row.map(|(key, value)| {
@@ -611,7 +612,7 @@ impl RedbCompositeMutationStage {
             .map(std::ops::Bound::Excluded)
             .unwrap_or(std::ops::Bound::Unbounded);
         let rows = base
-            .range::<&[u8]>((std::ops::Bound::Included(start_inclusive), end))
+            .range((std::ops::Bound::Included(start_inclusive), end))
             .map_err(precommit_storage_error)?
             .rev()
             .map(|row| {
@@ -983,7 +984,7 @@ impl RedbCompositeReadView {
             .map(std::ops::Bound::Excluded)
             .unwrap_or(std::ops::Bound::Unbounded);
         let rows = base
-            .range::<&[u8]>((std::ops::Bound::Included(start_inclusive), end))
+            .range((std::ops::Bound::Included(start_inclusive), end))
             .map_err(precommit_storage_error)?
             .map(|row| {
                 row.map(|(key, value)| {
@@ -1035,7 +1036,7 @@ impl RedbCompositeReadView {
             .map(std::ops::Bound::Excluded)
             .unwrap_or(std::ops::Bound::Unbounded);
         let rows = base
-            .range::<&[u8]>((std::ops::Bound::Included(start_inclusive), end))
+            .range((std::ops::Bound::Included(start_inclusive), end))
             .map_err(precommit_storage_error)?
             .rev()
             .map(|row| {

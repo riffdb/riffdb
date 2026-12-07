@@ -7,6 +7,7 @@ use crate::{
     source_usage_domain::SourceUsageEpoch,
     store::{RedbReadAccess, SourceReadWork},
 };
+use redb::ReadableTable as _;
 use redb::{ReadableTableMetadata, TableDefinition};
 use riffdb_projection::source_driver::{
     SourceCheckpointOperationKind, SourceNativePreparedAllocationEvidence,
@@ -258,7 +259,7 @@ where
             return Err(SourceDriverError::InputChanged);
         }
         let mut range = table
-            .range::<&[u8]>(prefix.as_slice()..)
+            .range(prefix.as_slice()..)
             .map_err(precommit_storage_error)?;
         let first = range.next().transpose().map_err(precommit_storage_error)?;
         match first {

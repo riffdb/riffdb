@@ -10,6 +10,7 @@
 //! only public commit entries need the durable `Activating` receipt (source)
 //! or the durable prepared marker named by a held notice (follower).
 
+use redb::ReadableTable as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 

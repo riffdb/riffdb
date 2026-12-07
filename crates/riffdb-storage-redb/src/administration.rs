@@ -2369,7 +2369,7 @@ impl CapabilityInventoryReader for RedbOperationalPorts {
                 std::ops::Bound::Excluded(key.as_slice())
             });
         for entry in table
-            .range::<&[u8]>((lower, std::ops::Bound::Unbounded))
+            .range((lower, std::ops::Bound::Unbounded))
             .map_err(precommit_storage_error)?
         {
             let (key, value) = entry.map_err(precommit_storage_error)?;
@@ -2654,7 +2654,7 @@ impl RedbOfflineCapabilityInventory {
                 std::ops::Bound::Excluded(key.as_slice())
             });
         for (examined, entry) in table
-            .range::<&[u8]>((lower, std::ops::Bound::Unbounded))
+            .range((lower, std::ops::Bound::Unbounded))
             .map_err(precommit_storage_error)?
             .enumerate()
         {
@@ -6980,7 +6980,7 @@ mod tests {
             .expect("index table");
         let prefix = crate::keys::encode_audit_by_request_prefix(request);
         let count = index
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Included(prefix.as_slice()),
                 std::ops::Bound::Unbounded,
             ))

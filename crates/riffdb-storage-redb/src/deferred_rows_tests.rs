@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::journal::JournalTable;
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable as _};
 use riffdb_storage_api::ChangelogAttributionV3;
 use riffdb_types::CommitSequence;
 

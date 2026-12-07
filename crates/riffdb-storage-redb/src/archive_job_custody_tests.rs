@@ -38,7 +38,7 @@ fn archive_engine_custody_keeps_actual_native_exclusion_without_shared_or_read_p
     };
     let refusal = NativeFileCustody::acquire(open()).err().unwrap();
     assert_eq!(refusal.kind(), StorageErrorKind::Unavailable);
-    let native_probe = redb::backends::FileBackend::new(open()).unwrap();
+    let native_probe = redb::backends::FileBackend::new(open());
     assert!(
         !native_probe
             .try_lock_range(Bound::Unbounded, Bound::Unbounded)

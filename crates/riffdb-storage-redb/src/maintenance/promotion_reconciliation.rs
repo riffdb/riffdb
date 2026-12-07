@@ -3,6 +3,7 @@ use super::*;
 use crate::error::{codec_error, precommit_storage_error, table_error, transaction_error};
 use crate::promotion_cutover::{corrupt, history_in, validate_record};
 use redb::ReadableDatabase;
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     ChangelogPublicationPort, ReplicationPromotionPhaseV1 as Phase,
     ReplicationPromotionStepV1 as Step, StoredPromotionAdministrationV1 as Record, proto_codec::*,

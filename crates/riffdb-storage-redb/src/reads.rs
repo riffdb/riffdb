@@ -1,5 +1,6 @@
 //! Owned authoritative reads over short redb read transactions.
 
+use redb::ReadableTable as _;
 use redb::{ReadOnlyTable, ReadableTableMetadata};
 use riffdb_storage_api::{
     ApplicationSequenceAllocator, AuthoritativeEntityPartitionScanPage,

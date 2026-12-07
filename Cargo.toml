@@ -165,9 +165,10 @@ openraft = { version = "=0.10.1", default-features = false, features = ["tokio-r
 # the change.
 [patch.crates-io]
 h2 = { git = "https://github.com/koshea/h2", rev = "e9554c2cb105845d0ed6f0a7f89c8032ba24edba" }
-# redb v4.4.0 plus bounded native read-only reopen, point frontier, and
-# reclamation plans required by riffdb-storage-redb (cberner/redb#1354).
-redb = { git = "https://github.com/koshea/redb", rev = "fdb728c4097471323f5c1fa3f6fbb7f47d242882" }
+# redb v5.0.0 plus bounded native read-only reopen, point frontier, and
+# reclamation plans required by riffdb-storage-redb (cberner/redb#1354;
+# ADR-0419 decision 4 lists the fork-only surface).
+redb = { git = "https://github.com/koshea/redb", rev = "d4a20fb608f76541c244b3317b0203b5856b359d" }
 # rustix v1.1.4 plus allocation-free getcwd_raw into caller Buffer<u8>
 # (bytecodealliance/rustix#1728). Remove once a rustix release contains the change.
 rustix = { git = "https://github.com/koshea/rustix", rev = "12b1a39f8a327cdb554322b81b1bd04606b2fdd7" }

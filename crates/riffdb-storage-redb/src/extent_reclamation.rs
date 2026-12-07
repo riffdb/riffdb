@@ -344,7 +344,7 @@ fn validate_absent_extent_references(
                 .map_or(1, |sequence| sequence.get().saturating_add(1));
             let last = entry.covered_sequence.ok_or_else(integrity)?.get();
             for row in commits
-                .range::<&[u8]>(first.to_be_bytes().as_slice()..=last.to_be_bytes().as_slice())
+                .range(first.to_be_bytes().as_slice()..=last.to_be_bytes().as_slice())
                 .map_err(precommit_storage_error)?
             {
                 let (_, value) = row.map_err(precommit_storage_error)?;

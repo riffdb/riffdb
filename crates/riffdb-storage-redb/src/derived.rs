@@ -1492,9 +1492,7 @@ fn scan_projection_controls_from(
     let bounds = lower
         .as_deref()
         .map_or((Unbounded, Unbounded), |lower| (Excluded(lower), Unbounded));
-    let mut scan = controls
-        .range::<&[u8]>(bounds)
-        .map_err(precommit_storage_error)?;
+    let mut scan = controls.range(bounds).map_err(precommit_storage_error)?;
     let maximum = usize::from(limit.get().get());
     let mut result = Vec::with_capacity(maximum);
     let mut bytes = 0usize;
@@ -1631,9 +1629,7 @@ where
         (std::ops::Bound::Included(prefix.as_slice()), Unbounded),
         |lower| (Excluded(lower), Unbounded),
     );
-    let mut scan = markers
-        .range::<&[u8]>(bounds)
-        .map_err(precommit_storage_error)?;
+    let mut scan = markers.range(bounds).map_err(precommit_storage_error)?;
     let maximum = usize::from(request.limit().get().get());
     let mut actual = Vec::with_capacity(maximum);
     let mut bytes = 0usize;
@@ -1814,9 +1810,7 @@ where
         (std::ops::Bound::Included(prefix.as_bytes()), Unbounded),
         |after| (Excluded(after.as_bytes()), Unbounded),
     );
-    let mut scan = rows
-        .range::<&[u8]>(bounds)
-        .map_err(precommit_storage_error)?;
+    let mut scan = rows.range(bounds).map_err(precommit_storage_error)?;
     let maximum = usize::from(request.limit().get().get());
     let mut actual = Vec::with_capacity(maximum);
     let mut bytes = 0usize;
@@ -1966,7 +1960,7 @@ where
 {
     let prefix = projection_marker_namespace_prefix(identity, generation);
     let mut scan = table
-        .range::<&[u8]>(prefix.as_slice()..)
+        .range(prefix.as_slice()..)
         .map_err(precommit_storage_error)?;
     let Some(entry) = scan.next() else {
         return Ok(false);
@@ -1986,7 +1980,7 @@ where
     let prefix =
         riffdb_types::ProjectionGroupPrefixBuilder::new(identity.clone(), generation).finish();
     let mut scan = table
-        .range::<&[u8]>(prefix.as_bytes()..)
+        .range(prefix.as_bytes()..)
         .map_err(precommit_storage_error)?;
     let Some(entry) = scan.next() else {
         return Ok(false);
@@ -2031,7 +2025,7 @@ where
         .map_err(request_value_error)?;
     let mut scan = match request.continuation() {
         Some(continuation) => rows
-            .range::<&[u8]>((
+            .range((
                 Excluded(continuation.exclusive_last_key().as_bytes()),
                 Unbounded,
             ))

@@ -52,35 +52,38 @@ impl SimBackend {
 }
 
 impl redb::StorageBackend for SimBackend {
-    fn len(&self) -> Result<u64, io::Error> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         self.refuse_if_closed(disk::TRACE_LEN)?;
-        self.disk.guarded_len(self.epoch, &self.file)
+        Ok(self.disk.guarded_len(self.epoch, &self.file)?)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), io::Error> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         self.refuse_if_closed(disk::TRACE_READ)?;
-        self.disk.guarded_read(self.epoch, &self.file, offset, out)
+        Ok(self
+            .disk
+            .guarded_read(self.epoch, &self.file, offset, out)?)
     }
 
-    fn set_len(&self, len: u64) -> Result<(), io::Error> {
+    fn set_len(&self, len: u64) -> core::result::Result<(), redb::BackendError> {
         self.refuse_if_closed(disk::TRACE_SET_LEN)?;
-        self.disk.guarded_set_len(self.epoch, &self.file, len)
+        Ok(self.disk.guarded_set_len(self.epoch, &self.file, len)?)
     }
 
-    fn sync_data(&self) -> Result<(), io::Error> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         self.refuse_if_closed(disk::TRACE_SYNC)?;
-        self.disk.guarded_sync(self.epoch, &self.file)
+        Ok(self.disk.guarded_sync(self.epoch, &self.file)?)
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), io::Error> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         self.refuse_if_closed(disk::TRACE_WRITE)?;
-        self.disk
-            .guarded_write(self.epoch, &self.file, offset, data)
+        Ok(self
+            .disk
+            .guarded_write(self.epoch, &self.file, offset, data)?)
     }
 
-    fn close(&self) -> Result<(), io::Error> {
+    fn close(&self) -> core::result::Result<(), redb::BackendError> {
         self.refuse_if_closed(disk::TRACE_CLOSE)?;
         self.closed.store(true, Ordering::SeqCst);
-        self.disk.trace_close(self.epoch, &self.file)
+        Ok(self.disk.trace_close(self.epoch, &self.file)?)
     }
 }

@@ -854,7 +854,7 @@ fn first_locator_of_kind(path: &Path, kind: u8) -> (Vec<u8>, Vec<u8>) {
         .open_table(COMMAND_LOCATOR_TABLE)
         .expect("command_locators");
     let entry = table
-        .range::<&[u8]>([kind].as_slice()..)
+        .range([kind].as_slice()..)
         .expect("range")
         .next()
         .expect("a row of the kind")

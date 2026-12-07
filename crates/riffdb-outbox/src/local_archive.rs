@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::local_archive_census::{LocalArchiveNativeCensus, Stage};
 use crate::local_archive_custody::ArchiveCustody;
+use redb::ReadableTable as _;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTableMetadata, TableDefinition, TableHandle,
 };
@@ -156,7 +157,7 @@ impl DurableLocalArchive {
         let custody = ArchiveCustody::open(path, create)?;
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(custody.engine_file()?)
+            .create_with_backend(redb::backends::FileBackend::new(custody.engine_file()?))
             .map_err(unavailable)?;
         let names = database
             .begin_read()
@@ -233,9 +234,7 @@ impl DurableLocalArchive {
             .after
             .as_ref()
             .map_or(Bound::Unbounded, |key| Bound::Excluded(key.as_slice()));
-        let iter = rows
-            .range::<&[u8]>((low, Bound::Unbounded))
-            .map_err(integrity)?;
+        let iter = rows.range((low, Bound::Unbounded)).map_err(integrity)?;
         let mut page_bytes = 0;
         for (page_rows, item) in iter.enumerate() {
             let (key, encoded) = item.map_err(integrity)?;

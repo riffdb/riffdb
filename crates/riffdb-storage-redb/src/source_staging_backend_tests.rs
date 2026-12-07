@@ -1,5 +1,6 @@
 // req: STO-020, PRJ-004, END-008
 use super::*;
+use crate::backend_error_kind_tests::BackendErrorKind as _;
 use crate::engine_owner::EngineOwner;
 use riffdb_types::exact_provider_budget_v1::PROJECTION_SOURCE_WORKING_MEMORY_BYTES;
 use std::fs::OpenOptions;
@@ -175,7 +176,7 @@ fn staging_backend_cancelled_io_refuses_without_preventing_actual_lock_release()
             (independent.dev(), independent.ino())
         );
     }
-    let another = FileBackend::new(independent_file).unwrap();
+    let another = FileBackend::new(independent_file);
     assert!(
         backend
             .try_lock_range(Bound::Unbounded, Bound::Unbounded)

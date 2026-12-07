@@ -74,7 +74,9 @@ impl RedbValidatedBootstrapCandidate {
         self.owner.verify()?;
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(self.owner.file.try_clone().map_err(unavailable)?)
+            .create_with_backend(redb::backends::FileBackend::new(
+                self.owner.file.try_clone().map_err(unavailable)?,
+            ))
             .map_err(unavailable)?;
         let read = database.begin_read().map_err(unavailable)?;
         let audit = read
@@ -156,7 +158,9 @@ impl RedbValidatedBootstrapCandidate {
         check_current_marker(&mut marker)?;
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(self.owner.file.try_clone().map_err(unavailable)?)
+            .create_with_backend(redb::backends::FileBackend::new(
+                self.owner.file.try_clone().map_err(unavailable)?,
+            ))
             .map_err(unavailable)?;
         self.owner.verify()?;
         let read = database.begin_read().map_err(unavailable)?;

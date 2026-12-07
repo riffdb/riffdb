@@ -4,6 +4,7 @@ use crate::{
     error::{precommit_storage_error, table_error},
     store::{RedbReadAccess, SourceReadWork},
 };
+use redb::ReadableTable as _;
 use redb::TableDefinition;
 use riffdb_storage_api::{
     AuthoritativeNamespaceV3 as N, BorrowedOverlayPointV1, CompositeTableV1,
@@ -239,7 +240,7 @@ impl<'ports> CensusRead<'ports> {
             Excluded(after)
         };
         let mut range = table
-            .range::<&[u8]>((start, Unbounded))
+            .range((start, Unbounded))
             .map_err(precommit_storage_error)?;
         let Some((key, value)) = range.next().transpose().map_err(precommit_storage_error)? else {
             return Ok(ReadRow::End);

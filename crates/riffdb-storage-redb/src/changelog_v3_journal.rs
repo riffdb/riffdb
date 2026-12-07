@@ -459,7 +459,7 @@ fn materialize_native_frame(
                     .map_err(table_error)?;
                 let key = crate::keys::encode_application_sequence_key(sequence);
                 let mut rows = commits
-                    .range::<&[u8]>((
+                    .range((
                         std::ops::Bound::Unbounded,
                         std::ops::Bound::Included(key.as_slice()),
                     ))

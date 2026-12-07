@@ -145,17 +145,18 @@ impl fmt::Debug for SourceVirtualStagingBackend {
 }
 
 impl StorageBackend for SourceVirtualStagingBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         Ok(*self.state()?)
     }
 
-    fn set_len(&self, length: u64) -> io::Result<()> {
+    fn set_len(&self, length: u64) -> core::result::Result<(), redb::BackendError> {
         let mut old = self.state()?;
         if length > MAX_LOGICAL_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "private staging logical capacity exhausted",
-            ));
+            )
+            .into());
         }
         // Never physically truncate or extend the admitted prefix. Re-growing
         // must clear reused bytes before publishing the new logical length.
@@ -187,7 +188,7 @@ impl StorageBackend for SourceVirtualStagingBackend {
         Ok(())
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         let length = self.state()?;
         let end = Self::range_end(offset, out.len(), *length)?;
         let mapped = end.min(PHYSICAL_PREFIX_BYTES).saturating_sub(offset);
@@ -200,23 +201,24 @@ impl StorageBackend for SourceVirtualStagingBackend {
         Ok(())
     }
 
-    fn write(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, bytes: &[u8]) -> core::result::Result<(), redb::BackendError> {
         let length = self.state()?;
         let end = Self::range_end(offset, bytes.len(), *length)?;
         if end > PHYSICAL_PREFIX_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "private staging physical capacity exhausted",
-            ));
+            )
+            .into());
         }
         self.inner.write(offset, bytes)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         let _length = self.state()?;
         self.inner.sync_data()
     }
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> core::result::Result<(), redb::BackendError> {
         self.inner.close()
     }
     fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {

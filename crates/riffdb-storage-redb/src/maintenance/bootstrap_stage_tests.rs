@@ -1,6 +1,7 @@
 //! Transfer durability evidence, not a structural or readiness proof.
 // req: REP-002, REP-003, REC-001
 use super::bootstrap_stage::*;
+use redb::ReadableTable as _;
 use riffdb_storage_api::*;
 
 /// The frozen catalog V3 transfer: the only catalog a receiver materializes.

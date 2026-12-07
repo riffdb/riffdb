@@ -83,7 +83,7 @@ impl OwnedEngineOpen {
                     .truncate(false)
                     .open(path)
                     .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-                let backend = redb::backends::FileBackend::new(file).map_err(database_error)?;
+                let backend = redb::backends::FileBackend::new(file);
                 builder.create_with_backend(
                     crate::checkpoint_rewrite::CheckpointRewriteBackend::new(
                         backend,

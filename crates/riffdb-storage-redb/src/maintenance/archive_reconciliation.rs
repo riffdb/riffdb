@@ -1,6 +1,7 @@
 //! Read-only exact publication evidence for the V3 maintenance driver.
 use super::*;
 use redb::ReadableDatabase;
+use redb::ReadableTable as _;
 use riffdb_storage_api::{ArchiveEncryptionPostureV1, ChangelogAttributionV3};
 use std::io::{Seek, SeekFrom};
 
@@ -203,14 +204,16 @@ impl RedbMaintenanceStorage {
         let receipts = read
             .open_table(crate::changelog_v3_activation::HISTORY)
             .map_err(|_| corrupt())?;
-        let anchor = receipts
-            .get(1_u64.to_be_bytes().as_slice())
+        let anchor = {
+            let anchor = receipts
+                .get(1_u64.to_be_bytes().as_slice())
+                .map_err(|_| corrupt())?
+                .ok_or_else(corrupt)?;
+            riffdb_storage_api::AuthoritativeTransactionV3::decode(
+                &crate::history_stub::resolve_history_value(anchor.value())?,
+            )
             .map_err(|_| corrupt())?
-            .ok_or_else(corrupt)?;
-        let anchor = riffdb_storage_api::AuthoritativeTransactionV3::decode(
-            &crate::history_stub::resolve_history_value(anchor.value())?,
-        )
-        .map_err(|_| corrupt())?;
+        };
         if anchor.attribution() != ChangelogAttributionV3::RestoreAnchor {
             return Ok(None);
         }

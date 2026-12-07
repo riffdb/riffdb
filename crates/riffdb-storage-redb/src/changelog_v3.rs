@@ -896,6 +896,7 @@ pub(crate) fn receipt_from_validated_mutations(
 
 #[cfg(test)]
 mod tests {
+    use redb::ReadableTable as _;
     use riffdb_storage_api::proto_codec::encode_changelog_transaction_allocator_v3;
     use riffdb_storage_api::{
         AuthoritativeNamespaceV1 as N, AuthoritativeTransactionBindingV3,

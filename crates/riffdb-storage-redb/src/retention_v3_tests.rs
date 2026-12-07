@@ -31,7 +31,7 @@ fn tombstone_scan_includes_only_the_predecessor_and_requested_physical_range() {
     ] {
         let (lower, upper) = tombstone_commit_bounds(&table, first, last).unwrap();
         let visited = table
-            .range::<&[u8]>((Included(lower.as_slice()), Included(upper.as_slice())))
+            .range((Included(lower.as_slice()), Included(upper.as_slice())))
             .unwrap()
             .map(|entry| {
                 decode_application_sequence_key(entry.unwrap().0.value())
@@ -47,7 +47,7 @@ fn tombstone_scan_includes_only_the_predecessor_and_requested_physical_range() {
     let (lower, upper) = tombstone_commit_bounds(&table, 1, 9).unwrap();
     assert!(
         table
-            .range::<&[u8]>((Included(lower.as_slice()), Included(upper.as_slice())))
+            .range((Included(lower.as_slice()), Included(upper.as_slice())))
             .unwrap()
             .next()
             .is_none()

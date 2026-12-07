@@ -1,6 +1,7 @@
 //! Page-driven form of the complete retained-chain and source-evidence pass.
 //! An unfinished or failed walk never creates a reclamation proof.
 
+use redb::ReadableTable as _;
 use std::ops::Bound;
 
 use riffdb_storage_api::{
@@ -513,7 +514,7 @@ impl RetainedHistoryValidation {
             .map_or(Bound::Unbounded, |key| Bound::Excluded(key.as_slice()));
         let mut bytes = 0_usize;
         for (rows, entry) in table
-            .range::<&[u8]>((low, Bound::Unbounded))
+            .range((low, Bound::Unbounded))
             .map_err(precommit_storage_error)?
             .enumerate()
         {
@@ -591,7 +592,7 @@ impl RetainedHistoryValidation {
             .map_or(Bound::Unbounded, |key| Bound::Excluded(key.as_slice()));
         let mut bytes = 0_usize;
         for (rows, entry) in audit
-            .range::<&[u8]>((low, Bound::Unbounded))
+            .range((low, Bound::Unbounded))
             .map_err(precommit_storage_error)?
             .enumerate()
         {

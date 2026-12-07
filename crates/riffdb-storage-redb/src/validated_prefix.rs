@@ -430,7 +430,8 @@ pub(crate) fn classify_graceful_checkpoint(
         .map_err(table_error)?
         .len()
         .map_err(precommit_storage_error)?;
-    let Some(encoded) = checkpoint_bytes else {
+    // Moved into a temporary so the None arm leaves no guard borrowing `meta`.
+    let Some(encoded) = std::convert::identity(checkpoint_bytes) else {
         return Ok(if snapshot_rows == 0 {
             SuccessfulGracefulCheckpointDisposition::LeftAbsent
         } else {
@@ -1625,7 +1626,7 @@ fn count_commits_le(
     let upper_key = keys::encode_application_sequence_key(upper);
     let mut count = 0_u64;
     for entry in table
-        .range::<&[u8]>(..=upper_key.as_slice())
+        .range(..=upper_key.as_slice())
         .map_err(precommit_storage_error)?
     {
         let (key, _) = entry.map_err(precommit_storage_error)?;
@@ -1728,7 +1729,7 @@ fn count_audit_le(
     let upper_key = keys::encode_audit_key(upper);
     let mut count = 0_u64;
     for entry in table
-        .range::<&[u8]>(..=upper_key.as_slice())
+        .range(..=upper_key.as_slice())
         .map_err(precommit_storage_error)?
     {
         let (key, _) = entry.map_err(precommit_storage_error)?;

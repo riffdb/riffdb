@@ -307,7 +307,7 @@ pub(crate) fn remove_sequence_range(
         loop {
             let key = {
                 let Some(entry) = table
-                    .range::<&[u8]>(start.as_slice()..=end.as_slice())
+                    .range(start.as_slice()..=end.as_slice())
                     .map_err(|_| corrupt())?
                     .next()
                 else {

@@ -4,6 +4,7 @@ use crate::{
     error::{codec_error, precommit_storage_error, storage_error, table_error},
     layout::*,
 };
+use redb::ReadableTable as _;
 use redb::{Database, TableDefinition};
 use riffdb_storage_api::{proto_codec::*, *};
 use riffdb_types::{

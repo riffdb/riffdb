@@ -2,6 +2,7 @@
 //! a catalog or startup proof.
 // req: REP-002, REP-003, REC-001, STO-012
 use super::*;
+use redb::ReadableTable as _;
 use riffdb_storage_api::*;
 use riffdb_types::{DatabaseId, DigestKeyId, DualFrontier, Timestamp};
 

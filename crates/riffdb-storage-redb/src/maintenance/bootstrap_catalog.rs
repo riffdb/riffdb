@@ -77,7 +77,9 @@ impl RedbBootstrapCatalogSession {
         session.finish_bootstrap_catalog_preflight(end)?;
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(owner.file.try_clone().map_err(unavailable)?)
+            .create_with_backend(redb::backends::FileBackend::new(
+                owner.file.try_clone().map_err(unavailable)?,
+            ))
             .map_err(unavailable)?;
         owner.verify()?;
         Ok(RedbBootstrapCandidate {

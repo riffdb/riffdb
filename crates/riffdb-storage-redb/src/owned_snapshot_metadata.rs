@@ -1,6 +1,7 @@
 //! Bounded semantic metadata reads from one immutable snapshot; no writer ports.
 use super::*;
 use crate::error::{precommit_storage_error, table_error};
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     CapabilityLookupResult, CapabilityReader, ProjectionApplySnapshot,
     ProjectionApplySnapshotReader, ProjectionApplySnapshotRequest, ProjectionQueryReader,

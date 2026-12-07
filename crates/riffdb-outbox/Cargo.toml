@@ -13,7 +13,7 @@ test-fixtures = []
 
 [dependencies]
 cap-std = { version = "=4.0.3", default-features = false }
-redb = { version = "=4.4.0", default-features = false }
+redb = { version = "=5.0.0", default-features = false, features = ["std"] }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 

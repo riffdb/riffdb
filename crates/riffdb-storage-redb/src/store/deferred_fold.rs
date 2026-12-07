@@ -210,7 +210,7 @@ impl SharedRedb {
         let mut run_rows = 0_usize;
         let start = crate::keys::encode_application_sequence_key(first);
         for entry in commits
-            .range::<&[u8]>(start.as_slice()..)
+            .range(start.as_slice()..)
             .map_err(precommit_storage_error)?
         {
             let (_, value) = entry.map_err(precommit_storage_error)?;
@@ -241,7 +241,7 @@ impl SharedRedb {
             .map_err(table_error)?;
         let lower = crate::keys::encode_event_key(riffdb_types::EventId::new(first, 0));
         for entry in intents
-            .range::<&[u8]>(lower.as_slice()..)
+            .range(lower.as_slice()..)
             .map_err(precommit_storage_error)?
         {
             let (key, _) = entry.map_err(precommit_storage_error)?;

@@ -51,6 +51,7 @@
 //! handle, provided every input it reads is fixed by the snapshot. The
 //! snapshot-visible application frontier is the one such value cached here.
 
+use redb::ReadableTable as _;
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock, Weak};

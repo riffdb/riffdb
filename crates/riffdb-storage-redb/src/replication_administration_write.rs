@@ -541,7 +541,7 @@ fn find_record_after_key(
         .map_err(table_error)?;
     let lower = after.map(crate::keys::encode_audit_key);
     let rows = match &lower {
-        Some(lower) => audit.range::<&[u8]>((
+        Some(lower) => audit.range((
             std::ops::Bound::Excluded(lower.as_slice()),
             std::ops::Bound::Unbounded,
         )),

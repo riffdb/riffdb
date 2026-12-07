@@ -105,7 +105,7 @@ struct SourceCommitmentKernelV1 {
     >,
     mode: Mode,
     retain_metadata: bool,
-    range: Option<Range<'static, &'static [u8], &'static [u8]>>,
+    range: Option<redb::OwnedRange<&'static [u8], &'static [u8]>>,
     object:
         Option<source_validation_admission::MaintenanceDecodedSourceV1<ProjectionSourceObjectV1>>,
     locator: ProjectionSourceLocatorV1,
@@ -346,7 +346,7 @@ impl SourceCommitmentKernelV1 {
     fn open_prefix<O: EvidenceScanReadOwnerV1>(
         &self,
         scan: &EvidenceScanCoreV1<O>,
-    ) -> Result<Option<Range<'static, &'static [u8], &'static [u8]>>, StorageError> {
+    ) -> Result<Option<redb::OwnedRange<&'static [u8], &'static [u8]>>, StorageError> {
         let table = match Self::read(scan)?.open_table(source_validation::definition(0)?) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -367,7 +367,7 @@ impl SourceCommitmentKernelV1 {
             return Err(invariant());
         }
         table
-            .range::<&[u8]>((Included(prefix.as_slice()), Excluded(upper.as_slice())))
+            .range_owned((Included(prefix.as_slice()), Excluded(upper.as_slice())))
             .map(Some)
             .map_err(precommit_storage_error)
     }

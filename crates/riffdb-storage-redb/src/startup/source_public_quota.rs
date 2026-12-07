@@ -18,7 +18,7 @@ pub(super) struct SourceQuotaValidationV1 {
     // Charged previous DTO provides constant-space adjacent canonical identity
     // uniqueness. It and its native range die before object-prefix work begins.
     previous_root: Option<RootOwner>,
-    roots: Option<Range<'static, &'static [u8], &'static [u8]>>,
+    roots: Option<redb::OwnedRange<&'static [u8], &'static [u8]>>,
     phase: QuotaPhase,
     roots_seen: u16,
     selected_roots: u16,
@@ -75,7 +75,7 @@ impl SourceQuotaValidationV1 {
                     {
                         Ok(table) => {
                             self.roots =
-                                Some(table.range::<&[u8]>(..).map_err(precommit_storage_error)?)
+                                Some(table.range_owned(..).map_err(precommit_storage_error)?)
                         }
                         Err(redb::TableError::TableDoesNotExist(_)) => {}
                         Err(error) => return Err(table_error(error)),
@@ -231,7 +231,7 @@ impl SourceQuotaValidationV1 {
             Err(error) => return Err(table_error(error)),
         };
         let mut range = table
-            .range::<&[u8]>((Included(prefix.as_slice()), std::ops::Bound::Unbounded))
+            .range((Included(prefix.as_slice()), std::ops::Bound::Unbounded))
             .map_err(precommit_storage_error)?;
         let Some(next) = range.next() else {
             return Ok((None, 0));

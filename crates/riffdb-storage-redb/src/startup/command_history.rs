@@ -120,7 +120,7 @@ impl CommandHistory {
         let rows = match builder.lower_bound() {
             None => commits.iter().map_err(precommit_storage_error)?,
             Some(floor_key) => commits
-                .range::<&[u8]>((Excluded(floor_key), Unbounded))
+                .range((Excluded(floor_key), Unbounded))
                 .map_err(precommit_storage_error)?,
         };
         for entry in rows {
@@ -309,7 +309,7 @@ impl CommandLookup for CommandHistory {
         let events = transaction.open_table(EVENTS).map_err(table_error)?;
         let upper = keys::encode_application_sequence_key(sequence);
         let Some(entry) = commits
-            .range::<&[u8]>((Unbounded, Included(upper.as_slice())))
+            .range((Unbounded, Included(upper.as_slice())))
             .map_err(precommit_storage_error)?
             .next_back()
         else {

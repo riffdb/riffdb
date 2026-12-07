@@ -12,6 +12,7 @@ use super::promoted_restart::maintenance_terminal;
 use super::refused_cutover::{Role, crc32c, write_envelope, write_private};
 use super::refused_start::{assert_unchanged, snapshot, stopped_populated_primary};
 use super::{primary_fence, proxy, support::*, workload};
+use redb::ReadableTable as _;
 use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, v1};
 use std::fs;
 use std::path::Path;

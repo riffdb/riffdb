@@ -1,5 +1,6 @@
 //! Offline storage compaction over a closed database file (ADR-0311).
 
+use redb::ReadableTable as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -122,6 +123,7 @@ impl RedbOfflineCompaction {
         if incarnation < HISTORY_INCARNATION_INITIAL {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
+        drop((encoded_id, encoded_incarnation));
         drop(meta);
 
         let watermark = load_watermark(&transaction)?;
@@ -159,7 +161,10 @@ fn compact_redb_file(path: &Path) -> Result<bool, StorageError> {
     let mut database = builder.open(path).map_err(database_error)?;
     let mut compacted = false;
     for _ in 0..MAX_COMPACTION_PASSES {
-        if database.compact().map_err(compaction_error)? {
+        if database
+            .compact(redb::CompactionMode::Balanced)
+            .map_err(compaction_error)?
+        {
             compacted = true;
         } else {
             break;

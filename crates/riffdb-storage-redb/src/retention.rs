@@ -735,7 +735,7 @@ fn materialize_retained_command_views(
     );
 
     for entry in commits
-        .range::<&[u8]>((
+        .range((
             Included(first_key.as_slice()),
             Included(last_key.as_slice()),
         ))
@@ -947,7 +947,7 @@ fn delete_event_routes_for_range(
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
         );
         for entry in commits
-            .range::<&[u8]>((
+            .range((
                 Included(first_key.as_slice()),
                 Included(last_key.as_slice()),
             ))
@@ -1028,7 +1028,7 @@ impl StatusViewCustody {
     fn lock_unrepaired(path: &Path) -> Result<Self, StorageError> {
         let file =
             std::fs::File::open(path).map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        let backend = redb::backends::FileBackend::new(file).map_err(database_error)?;
+        let backend = redb::backends::FileBackend::new(file);
         match redb::StorageBackend::try_lock_shared_range(
             &backend,
             std::ops::Bound::Unbounded,
@@ -1228,11 +1228,13 @@ fn collect_fencing_inputs_checked(
     let staged = staged_migration_frozen_frontier(transaction)?;
     let head = durable_application_head(transaction)?;
     let meta = transaction.open_table(META).map_err(table_error)?;
-    let database_id = meta
-        .get(META_DATABASE_ID)
-        .map_err(precommit_storage_error)?
-        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-    let database_id = *codec::decode_database_identity_v1(database_id.value())?.value();
+    let database_id = {
+        let database_id = meta
+            .get(META_DATABASE_ID)
+            .map_err(precommit_storage_error)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        *codec::decode_database_identity_v1(database_id.value())?.value()
+    };
     drop(meta);
     let consumers = transaction
         .open_table(EVENT_CONSUMERS)
@@ -1771,7 +1773,7 @@ fn walk_tombstone_preimage(
     let commits = write.open_table(COMMITS).map_err(table_error)?;
     let (lower, upper) = tombstone_commit_bounds(&commits, first, last)?;
     let commit_rows = commits
-        .range::<&[u8]>((Included(lower.as_slice()), Included(upper.as_slice())))
+        .range((Included(lower.as_slice()), Included(upper.as_slice())))
         .map_err(precommit_storage_error)?
         .map(|row| {
             row.map(|(key, value)| (key.value().to_vec(), value.value().to_vec()))
@@ -1785,19 +1787,19 @@ fn walk_tombstone_preimage(
         (
             "events",
             events
-                .range::<&[u8]>((Included(lower.as_slice()), Included(upper.as_slice())))
+                .range((Included(lower.as_slice()), Included(upper.as_slice())))
                 .map_err(precommit_storage_error)?,
         ),
         (
             "outbox",
             outbox
-                .range::<&[u8]>((Included(lower.as_slice()), Included(upper.as_slice())))
+                .range((Included(lower.as_slice()), Included(upper.as_slice())))
                 .map_err(precommit_storage_error)?,
         ),
         (
             "outbox_status",
             statuses
-                .range::<&[u8]>((Included(lower.as_slice()), Included(upper.as_slice())))
+                .range((Included(lower.as_slice()), Included(upper.as_slice())))
                 .map_err(precommit_storage_error)?,
         ),
     ]
@@ -1952,7 +1954,7 @@ fn tombstone_commit_bounds(
     // The exclusive offline gate and subsequent whole-table rewrite validation
     // still reject corrupt history before deletion is committed.
     let predecessor = commits
-        .range::<&[u8]>((Unbounded, Included(first_key.as_slice())))
+        .range((Unbounded, Included(first_key.as_slice())))
         .map_err(precommit_storage_error)?
         .next_back()
         .transpose()
@@ -2028,7 +2030,7 @@ fn align_prune_ceiling_down_to_segment_boundary(
     };
     let end_key = encode_application_sequence_key(ceiling_seq);
     let Some(entry) = table
-        .range::<&[u8]>(..=end_key.as_slice())
+        .range(..=end_key.as_slice())
         .map_err(precommit_storage_error)?
         .next_back()
     else {
@@ -2076,7 +2078,7 @@ fn align_prune_subrange_to_segment_boundary(
     };
     let end_key = encode_application_sequence_key(last_seq);
     let Some(entry) = table
-        .range::<&[u8]>(..=end_key.as_slice())
+        .range(..=end_key.as_slice())
         .map_err(precommit_storage_error)?
         .next_back()
     else {
@@ -2131,7 +2133,7 @@ fn rewrite_pruned_command_segments(
         Some(first_seq) => {
             let first_key = encode_application_sequence_key(first_seq);
             match table
-                .range::<&[u8]>(..=first_key.as_slice())
+                .range(..=first_key.as_slice())
                 .map_err(precommit_storage_error)?
                 .next_back()
             {
@@ -2145,7 +2147,7 @@ fn rewrite_pruned_command_segments(
         None => Vec::new(),
     };
     for entry in table
-        .range::<&[u8]>(start_key.as_slice()..)
+        .range(start_key.as_slice()..)
         .map_err(precommit_storage_error)?
     {
         let (key, value) = entry.map_err(precommit_storage_error)?;
@@ -2286,7 +2288,7 @@ fn delete_event_keyed_range(
     let mut keys = Vec::new();
     let mut budget = RetainedPrunePlanBudget::default();
     for entry in table
-        .range::<&[u8]>((Included(lower.as_slice()), Included(upper.as_slice())))
+        .range((Included(lower.as_slice()), Included(upper.as_slice())))
         .map_err(precommit_storage_error)?
     {
         let (key, _) = entry.map_err(precommit_storage_error)?;

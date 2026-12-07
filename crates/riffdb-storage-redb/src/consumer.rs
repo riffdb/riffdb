@@ -1608,7 +1608,7 @@ where
     let (lower, end) = delivery_bounds(identity);
     let mut rows = Vec::new();
     for entry in deliveries
-        .range::<&[u8]>(lower.as_slice()..end.as_slice())
+        .range(lower.as_slice()..end.as_slice())
         .map_err(precommit_storage_error)?
     {
         if rows.len() == MAX_CONSUMER_DELIVERY_RECORDS {

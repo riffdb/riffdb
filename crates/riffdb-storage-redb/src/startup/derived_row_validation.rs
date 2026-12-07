@@ -12,7 +12,7 @@
 //! For a segment or event above it, each row present must still be exactly
 //! the derived one, and only present rows count toward the lengths.
 
-use redb::{ReadTransaction, ReadableTableMetadata};
+use redb::{ReadTransaction, ReadableTable as _, ReadableTableMetadata};
 use riffdb_storage_api::{StorageError, StructuralFindingCode};
 
 use crate::error::{precommit_storage_error, table_error};

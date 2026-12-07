@@ -2,6 +2,7 @@
 // req: STO-001, REC-001, REC-002
 
 use super::*;
+use redb::ReadableTable as _;
 use redb::{ReadableDatabase, TableDefinition};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -74,27 +75,29 @@ impl StorageBackend for RealBackend {
         self.file.query_lock_range(start, end)
     }
 
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         self.file.len()
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         self.file.read(offset, out)
     }
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> core::result::Result<(), redb::BackendError> {
         self.file.set_len(len)
     }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         self.file.write(offset, data)?;
         if self.counts.armed.load(Ordering::SeqCst) {
             self.counts.writes.fetch_add(data.len(), Ordering::SeqCst);
         }
         Ok(())
     }
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         if self.counts.armed.load(Ordering::SeqCst) {
             match self.edge.as_deref() {
                 Some("before-sync") => std::process::exit(73),
-                Some("fail-sync") => return Err(io::Error::other("injected final sync failure")),
+                Some("fail-sync") => {
+                    return Err(io::Error::other("injected final sync failure").into());
+                }
                 _ => (),
             }
             self.counts.syncs.fetch_add(1, Ordering::SeqCst);
@@ -105,7 +108,7 @@ impl StorageBackend for RealBackend {
         }
         Ok(())
     }
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> core::result::Result<(), redb::BackendError> {
         self.file.close()
     }
 }
@@ -128,7 +131,7 @@ fn open(
     builder
         .create_with_backend(CheckpointRewriteBackend::new(
             RealBackend {
-                file: redb::backends::FileBackend::new(file).unwrap(),
+                file: redb::backends::FileBackend::new(file),
                 counts,
                 edge,
             },
@@ -294,7 +297,7 @@ fn file_backend_wrappers_exclude_another_process_and_release_ownership() {
                     .create_new(true)
                     .open(&path)
                     .unwrap();
-                let backend = redb::backends::FileBackend::new(file).unwrap();
+                let backend = redb::backends::FileBackend::new(file);
                 crate::RedbStore::open_with_storage_media(
                     &path,
                     crate::RedbStorageMedia::new(backend, Arc::new(crate::RealJournalMedia)),

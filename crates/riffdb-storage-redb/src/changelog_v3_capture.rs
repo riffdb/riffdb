@@ -226,14 +226,23 @@ impl<K: Key + 'static> ReadableTable<K, &'static [u8]> for CapturedTable<'_, '_,
     ) -> Result<Option<AccessGuard<'_, &'static [u8]>>, redb::StorageError> {
         self.table.get(key)
     }
-    fn range<'a, KR>(
+    fn range(
         &self,
-        range: impl std::ops::RangeBounds<KR> + 'a,
-    ) -> Result<redb::Range<'_, K, &'static [u8]>, redb::StorageError>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
+        range: impl redb::KeyRange<K>,
+    ) -> Result<redb::Range<'_, K, &'static [u8]>, redb::StorageError> {
         self.table.range(range)
+    }
+    fn lower_bound<'a>(
+        &self,
+        bound: std::ops::Bound<impl Borrow<K::SelfType<'a>>>,
+    ) -> Result<redb::Cursor<'_, K, &'static [u8]>, redb::StorageError> {
+        self.table.lower_bound(bound)
+    }
+    fn upper_bound<'a>(
+        &self,
+        bound: std::ops::Bound<impl Borrow<K::SelfType<'a>>>,
+    ) -> Result<redb::Cursor<'_, K, &'static [u8]>, redb::StorageError> {
+        self.table.upper_bound(bound)
     }
     fn first(
         &self,

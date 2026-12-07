@@ -276,12 +276,8 @@ fn legacy_source_bytes_use_the_actual_barrier_ceiling_without_additional_writer_
     let (_, plan) = super::super::retention::floor(&root, history, history.tail(), None).unwrap();
     let expected = (plan[0]..plan[5])
         .map(|seq| {
-            let row = root
-                .open_table(HISTORY)
-                .unwrap()
-                .get(seq.to_be_bytes().as_slice())
-                .unwrap()
-                .unwrap();
+            let table = root.open_table(HISTORY).unwrap();
+            let row = table.get(seq.to_be_bytes().as_slice()).unwrap().unwrap();
             crate::history_stub::resolve_history_value(row.value())
                 .unwrap()
                 .len() as u64

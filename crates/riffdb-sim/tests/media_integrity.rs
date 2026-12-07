@@ -2,6 +2,7 @@
 //! External corruption uses positional backend writes and sync outside engine
 //! transactions; this does not change the fault RNG or trace encoding.
 
+use redb::ReadableTable as _;
 use redb::{ReadableDatabase, StorageBackend, TableDefinition};
 use riffdb_sim::{FaultConfig, SimBackend, SimDisk};
 

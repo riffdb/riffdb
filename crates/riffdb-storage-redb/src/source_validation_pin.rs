@@ -6,6 +6,7 @@ use crate::{
     error::{precommit_storage_error, storage_error, table_error},
     source_validation_read::{ReceiptRead, SourceReceipt},
 };
+use redb::ReadableTable as _;
 use redb::ReadableTableMetadata;
 use riffdb_storage_api::{
     ChangelogHistoryStateV3 as History, ChangelogTransactionSequence, StorageError,
@@ -101,7 +102,7 @@ impl ValidationSource {
             let start_key = next_sequence.to_be_bytes();
             let end_key = max_checkpoint_seq.to_be_bytes();
             for entry in table
-                .range::<&[u8]>((
+                .range((
                     std::ops::Bound::Included(start_key.as_slice()),
                     std::ops::Bound::Included(end_key.as_slice()),
                 ))
@@ -236,7 +237,7 @@ impl ValidationSource {
         let mut last_key = None;
         let mut merge_needed = false;
         for entry in table
-            .range::<&[u8]>((low, std::ops::Bound::Unbounded))
+            .range((low, std::ops::Bound::Unbounded))
             .map_err(precommit_storage_error)?
         {
             if visited_rows == limit {
@@ -277,7 +278,7 @@ impl ValidationSource {
         }
         let remaining = limit - visited_rows;
         let base = table
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Included(start.as_slice()),
                 std::ops::Bound::Unbounded,
             ))

@@ -140,7 +140,7 @@ impl ConsumerView for OperationalWriteTransaction {
     ) -> Result<Vec<ViewRow>, StorageError> {
         let table = self.open_table(byte_table(table)?).map_err(table_error)?;
         table
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Included(start),
                 end.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
             ))

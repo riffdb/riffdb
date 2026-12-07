@@ -107,7 +107,10 @@ fn transient_error_decisions_feed_the_digest() {
     let error = faulty_backend
         .write(0, &[9; 64])
         .expect_err("seed 6 fires the first transient draw");
-    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(
+        std::io::Error::from(error).kind(),
+        std::io::ErrorKind::Interrupted
+    );
     faulty_backend
         .write(0, &[9; 64])
         .expect("seed 6 spares the second draw");

@@ -12,6 +12,7 @@
 //! catalog V3 promotion (WP-968) can hold a valid retirement, since a fresh or
 //! restored V3 store is at the first epoch and a retirement must be of the
 //! store's incarnation at no later epoch.
+use redb::ReadableTable as _;
 use std::path::Path;
 
 use redb::{Database, Durability, ReadableDatabase};

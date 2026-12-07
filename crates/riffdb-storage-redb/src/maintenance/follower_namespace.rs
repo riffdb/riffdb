@@ -70,8 +70,7 @@ impl FollowerNamespace {
             .ok_or_else(corrupt)?
             .to_os_string();
         let file = parent.open_file_read_write(&name)?.into_std();
-        let backend = redb::backends::FileBackend::new(file.try_clone().map_err(unavailable)?)
-            .map_err(unavailable)?;
+        let backend = redb::backends::FileBackend::new(file.try_clone().map_err(unavailable)?);
         let marker = parent.open_file(&marker_name)?.into_std();
         let mut namespace = Self {
             parent,
@@ -89,8 +88,9 @@ impl FollowerNamespace {
     pub(crate) fn backend(&self) -> Result<redb::backends::FileBackend, StorageError> {
         // The normal builder keeps its existing configuration and repair
         // callback; only the backing descriptor is pinned before engine open.
-        redb::backends::FileBackend::new(self.file.try_clone().map_err(unavailable)?)
-            .map_err(unavailable)
+        Ok(redb::backends::FileBackend::new(
+            self.file.try_clone().map_err(unavailable)?,
+        ))
     }
 
     pub(crate) fn synchronize(&mut self) -> Result<(), StorageError> {

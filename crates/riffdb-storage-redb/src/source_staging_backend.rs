@@ -109,7 +109,7 @@ impl SourceStagingBackend {
         if !metadata.is_file() || metadata.len() != expected_initial_bytes {
             return Err(integrity());
         }
-        let inner = FileBackend::new(file).map_err(|_| unavailable())?;
+        let inner = FileBackend::new(file);
         Ok(Self {
             inner,
             cancellation,
@@ -181,35 +181,35 @@ impl fmt::Debug for SourceStagingBackend {
 }
 
 impl StorageBackend for SourceStagingBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         self.check_running()?;
         let length = self.inner.len()?;
         self.check_length(length)?;
         Ok(length)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         self.check_range(offset, out.len())?;
         self.inner.read(offset, out)
     }
 
-    fn set_len(&self, length: u64) -> io::Result<()> {
+    fn set_len(&self, length: u64) -> core::result::Result<(), redb::BackendError> {
         self.check_running()?;
         self.check_length(length)?;
         self.inner.set_len(length)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         self.check_running()?;
         self.inner.sync_data()
     }
 
-    fn write(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, bytes: &[u8]) -> core::result::Result<(), redb::BackendError> {
         self.check_range(offset, bytes.len())?;
         self.inner.write(offset, bytes)
     }
 
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> core::result::Result<(), redb::BackendError> {
         // Cancellation must never stop release of redb's actual native locks.
         self.inner.close()
     }

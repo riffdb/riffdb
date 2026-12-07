@@ -1,5 +1,6 @@
 //! External maintenance receipt, reconciliation, and staged-publication evidence.
 
+use redb::ReadableTable as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

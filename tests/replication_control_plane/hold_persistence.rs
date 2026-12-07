@@ -6,6 +6,7 @@
 // req: REP-006
 
 use super::*;
+use redb::ReadableTable as _;
 
 const VOTER: [u8; 16] = [0x02; 16];
 

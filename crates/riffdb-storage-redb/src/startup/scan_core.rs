@@ -481,7 +481,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         let prefix = target.prefix().prefix().as_bytes();
         let upper = exclusive_prefix_end(prefix).ok_or_else(corrupt)?;
         let mut range = table
-            .range::<&[u8]>((Included(prefix), Excluded(upper.as_slice())))
+            .range((Included(prefix), Excluded(upper.as_slice())))
             .map_err(precommit_storage_error)?;
         let first = range
             .next()
@@ -850,9 +850,9 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         &self,
         phase: usize,
         table: ReadOnlyTable<&'static [u8], &'static [u8]>,
-    ) -> Result<Range<'static, &'static [u8], &'static [u8]>, StorageError> {
+    ) -> Result<redb::OwnedRange<&'static [u8], &'static [u8]>, StorageError> {
         let Some(checkpoint) = self.checkpoint.as_ref() else {
-            return table.range::<&[u8]>(..).map_err(precommit_storage_error);
+            return table.range_owned(..).map_err(precommit_storage_error);
         };
         let s = checkpoint.checkpoint_commit_sequence;
         let audit_bound = checkpoint.audit_sequence_bound;
@@ -861,17 +861,17 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 let sequence = CommitSequence::new(s).ok_or_else(invariant)?;
                 let key = keys::encode_application_sequence_key(sequence);
                 table
-                    .range::<&[u8]>((Excluded(key.as_slice()), Unbounded))
+                    .range_owned((Excluded(key.as_slice()), Unbounded))
                     .map_err(precommit_storage_error)
             }
             12 | 14 | 15 if s > 0 => {
                 if let Some(lower) = crate::validated_prefix::first_event_key_after(s) {
                     table
-                        .range::<&[u8]>((Included(lower.as_slice()), Unbounded))
+                        .range_owned((Included(lower.as_slice()), Unbounded))
                         .map_err(precommit_storage_error)
                 } else {
                     table
-                        .range::<&[u8]>((Excluded(&[0xff_u8; 12][..]), Unbounded))
+                        .range_owned((Excluded(&[0xff_u8; 12][..]), Unbounded))
                         .map_err(precommit_storage_error)
                 }
             }
@@ -880,10 +880,10 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                     riffdb_types::AdministrationSequence::new(audit_bound).ok_or_else(invariant)?,
                 );
                 table
-                    .range::<&[u8]>((Excluded(key.as_slice()), Unbounded))
+                    .range_owned((Excluded(key.as_slice()), Unbounded))
                     .map_err(precommit_storage_error)
             }
-            _ => table.range::<&[u8]>(..).map_err(precommit_storage_error),
+            _ => table.range_owned(..).map_err(precommit_storage_error),
         }
     }
 
@@ -1470,7 +1470,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                     let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
                     let table: ReadOnlyTable<&'static str, &'static [u8]> =
                         transaction.open_table(META).map_err(table_error)?;
-                    let range = table.range::<&str>(..).map_err(precommit_storage_error)?;
+                    let range = table.range_owned(..).map_err(precommit_storage_error)?;
                     self.structural_cursors.as_mut().ok_or_else(invariant)?.meta = Some(range);
                 }
                 let next = {

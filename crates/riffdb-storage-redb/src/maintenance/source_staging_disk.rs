@@ -375,22 +375,30 @@ impl<'stage, 'work> SourceOwnedStagingBackend<'stage, 'work> {
         )?;
         Ok(Self { backend, disk })
     }
-    pub(crate) fn len(&self) -> std::io::Result<u64> {
+    pub(crate) fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         self.backend.len()
     }
-    pub(crate) fn set_len(&self, bytes: u64) -> std::io::Result<()> {
+    pub(crate) fn set_len(&self, bytes: u64) -> core::result::Result<(), redb::BackendError> {
         self.backend.set_len(bytes)
     }
-    pub(crate) fn read(&self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+    pub(crate) fn read(
+        &self,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> core::result::Result<(), redb::BackendError> {
         self.backend.read(offset, bytes)
     }
-    pub(crate) fn write(&self, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn write(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+    ) -> core::result::Result<(), redb::BackendError> {
         self.backend.write(offset, bytes)
     }
-    pub(crate) fn sync_data(&self) -> std::io::Result<()> {
+    pub(crate) fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         self.backend.sync_data()
     }
-    pub(crate) fn close(&self) -> std::io::Result<()> {
+    pub(crate) fn close(&self) -> core::result::Result<(), redb::BackendError> {
         self.backend.close()
     }
     pub(crate) fn observation(&self) -> Result<(u64, u64), StorageError> {

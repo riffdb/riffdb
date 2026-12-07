@@ -168,8 +168,7 @@ impl PhysicalScrubCopy {
             return Err(corrupt());
         }
         Ok(VerificationBackend {
-            file: redb::backends::FileBackend::new(copy.try_clone().map_err(unavailable)?)
-                .map_err(database_error)?,
+            file: redb::backends::FileBackend::new(copy.try_clone().map_err(unavailable)?),
             maximum_bytes: self.maximum_bytes,
             cancellation: Arc::clone(&self.cancellation),
         })
@@ -289,30 +288,30 @@ impl VerificationBackend {
 }
 
 impl StorageBackend for VerificationBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         self.admitted(0)?;
         self.file.len()
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         self.admitted(0)?;
         self.file.read(offset, out)
     }
-    fn set_len(&self, length: u64) -> io::Result<()> {
+    fn set_len(&self, length: u64) -> core::result::Result<(), redb::BackendError> {
         self.admitted(length)?;
         self.file.set_len(length)
     }
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         self.admitted(0)?;
         self.file.sync_data()
     }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         let end = offset
             .checked_add(u64::try_from(data.len()).map_err(io::Error::other)?)
             .ok_or_else(|| io::Error::other("offline verification offset overflow"))?;
         self.admitted(end)?;
         self.file.write(offset, data)
     }
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> core::result::Result<(), redb::BackendError> {
         self.file.close()
     }
     fn try_lock_range(
@@ -417,7 +416,7 @@ mod tests {
                 .try_lock()
                 .expect("completed scrub must release flock despite an inherited description");
             observer.unlock().unwrap();
-            let backend = redb::backends::FileBackend::new(observer).unwrap();
+            let backend = redb::backends::FileBackend::new(observer);
             assert!(
                 backend
                     .try_lock_range(Bound::Unbounded, Bound::Unbounded)

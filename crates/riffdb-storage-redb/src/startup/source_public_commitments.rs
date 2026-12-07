@@ -15,7 +15,7 @@ struct SourceValidationStateV1 {
     quota: SourceQuotaValidationV1,
     origin: crate::native_source_fresh::SourceOriginObservationV1,
     wrong_origin: bool,
-    objects: Option<Range<'static, &'static [u8], &'static [u8]>>,
+    objects: Option<redb::OwnedRange<&'static [u8], &'static [u8]>>,
     position: u64,
     completed_objects: u64,
     measured_rows: u64,
@@ -218,7 +218,7 @@ impl SourceValidationStateV1 {
             let table = SourceCommitmentKernelV1::read(scan)?
                 .open_table(source_validation::definition(1)?)
                 .map_err(table_error)?;
-            self.objects = Some(table.range::<&[u8]>(..).map_err(precommit_storage_error)?);
+            self.objects = Some(table.range_owned(..).map_err(precommit_storage_error)?);
         }
         let next = self.objects.as_mut().ok_or_else(invariant)?.next();
         let Some(next) = next else {

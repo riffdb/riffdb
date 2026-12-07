@@ -331,30 +331,30 @@ impl redb::StorageBackend for ExternalKillBarrierFileBackend {
         self.inner.query_lock_range(start, end)
     }
 
-    fn len(&self) -> Result<u64, std::io::Error> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         self.inner.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         self.inner.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+    fn set_len(&self, len: u64) -> core::result::Result<(), redb::BackendError> {
         self.inner.set_len(len)
     }
 
-    fn sync_data(&self) -> Result<(), std::io::Error> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         self.controller.wait_before_engine_sync_if_armed()?;
         self.inner.sync_data()?;
         self.controller.note_engine_sync_completed_if_armed();
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         self.inner.write(offset, data)
     }
 
-    fn close(&self) -> Result<(), std::io::Error> {
+    fn close(&self) -> core::result::Result<(), redb::BackendError> {
         self.inner.close()
     }
 }
@@ -2261,7 +2261,7 @@ impl RedbReadAccess {
         }
         let rows = self
             .cached_byte_table(table)?
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Included(start_inclusive),
                 end_exclusive.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
             ))
@@ -2324,7 +2324,7 @@ impl RedbReadAccess {
         }
         let rows = self
             .cached_byte_table(table)?
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Included(start_inclusive),
                 std::ops::Bound::Excluded(end_exclusive),
             ))
@@ -2678,7 +2678,7 @@ impl RedbStore {
             .write(true)
             .open(path)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        let inner = redb::backends::FileBackend::new(file).map_err(database_error)?;
+        let inner = redb::backends::FileBackend::new(file);
         let backend = ExternalKillBarrierFileBackend {
             inner,
             controller: controller.clone(),
@@ -4499,7 +4499,7 @@ impl RedbWriteAccess {
         let transaction = self.transaction()?;
         let opened = transaction.open_table(definition).map_err(table_error)?;
         let rows = opened
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Included(start_inclusive),
                 std::ops::Bound::Excluded(end_exclusive),
             ))
@@ -4552,7 +4552,7 @@ impl RedbWriteAccess {
         let transaction = self.transaction()?;
         let opened = transaction.open_table(definition).map_err(table_error)?;
         let rows = opened
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Included(start_inclusive),
                 std::ops::Bound::Excluded(end_exclusive),
             ))

@@ -5,19 +5,64 @@ use crate::error::{database_error, storage_error};
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 use std::fs::File;
 
+/// Whole-file exclusion that excludes, and is excluded by, both earlier
+/// RiffDB custody (`flock`) and every redb 5 engine open. redb 5 locks only
+/// open-file-description byte ranges and no longer takes the `flock` redb 4.4
+/// took, so the full-range redb lock is what keeps an engine and this custody
+/// apart (ADR-0419). Both are held on one open-file description, which a
+/// `try_clone` of the file shares, so this owner's own engine is not refused.
 pub(crate) struct LegacyFileCustody {
     file: File,
+    ranges: redb::backends::FileBackend,
 }
 
 impl LegacyFileCustody {
     pub(crate) fn acquire(file: File) -> Result<Self, std::fs::TryLockError> {
-        file.try_lock()?;
-        Ok(Self { file })
+        Self::acquire_with(file, false)
     }
 
     pub(crate) fn acquire_shared(file: File) -> Result<Self, std::fs::TryLockError> {
-        file.try_lock_shared()?;
-        Ok(Self { file })
+        Self::acquire_with(file, true)
+    }
+
+    fn acquire_with(file: File, shared: bool) -> Result<Self, std::fs::TryLockError> {
+        use redb::StorageBackend as _;
+        use std::ops::Bound::Unbounded;
+        if shared {
+            file.try_lock_shared()?;
+        } else {
+            file.try_lock()?;
+        }
+        let ranges = match file.try_clone() {
+            Ok(clone) => redb::backends::FileBackend::new(clone),
+            Err(error) => {
+                let _ = file.unlock();
+                return Err(std::fs::TryLockError::Error(error));
+            }
+        };
+        // An exclusive range lock needs a writable descriptor. A read-only
+        // descriptor holds the shared range instead: it still refuses, and is
+        // refused by, every engine writer, while the exclusive flock above
+        // keeps custody owners apart.
+        let writable = rustix::fs::fcntl_getfl(&file).is_ok_and(|flags| {
+            flags.intersects(rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::RDWR)
+        });
+        let acquired = if shared || !writable {
+            ranges.try_lock_shared_range(Unbounded, Unbounded)
+        } else {
+            ranges.try_lock_range(Unbounded, Unbounded)
+        };
+        match acquired {
+            Ok(true) => Ok(Self { file, ranges }),
+            Ok(false) => {
+                let _ = file.unlock();
+                Err(std::fs::TryLockError::WouldBlock)
+            }
+            Err(error) => {
+                let _ = file.unlock();
+                Err(std::fs::TryLockError::Error(error.into()))
+            }
+        }
     }
 
     pub(crate) fn file(&self) -> &File {
@@ -27,8 +72,11 @@ impl LegacyFileCustody {
 
 impl Drop for LegacyFileCustody {
     fn drop(&mut self) {
-        // Closing our descriptor alone does not release a flock when a
-        // concurrent fork retains the same open-file description.
+        use redb::StorageBackend as _;
+        // Closing our descriptor alone does not release a lock when a
+        // concurrent fork retains the same open-file description, so both
+        // the redb range lock and the flock are released explicitly.
+        let _ = self.ranges.close();
         let _ = self.file.unlock();
     }
 }
@@ -149,7 +197,7 @@ mod tests {
             // fork inherits, without depending on process timing.
             let inherited = custody.file.file().try_clone().unwrap();
             let observer = open(&path);
-            let ranges = redb::backends::FileBackend::new(observer.try_clone().unwrap()).unwrap();
+            let ranges = redb::backends::FileBackend::new(observer.try_clone().unwrap());
             assert!(matches!(
                 observer.try_lock(),
                 Err(std::fs::TryLockError::WouldBlock)
@@ -188,7 +236,7 @@ mod tests {
         let scope = crate::test_path::ScopedDirectory::new("native-custody-refusal");
         let path = scope.join("source");
         std::fs::write(&path, b"unchanged source").unwrap();
-        let original = redb::backends::FileBackend::new(open(&path)).unwrap();
+        let original = redb::backends::FileBackend::new(open(&path));
         assert!(
             original
                 .try_lock_range(Bound::Unbounded, Bound::Unbounded)
@@ -206,7 +254,7 @@ mod tests {
             .try_lock()
             .expect("refused native custody must release its flock");
         observer.unlock().unwrap();
-        let ranges = redb::backends::FileBackend::new(observer).unwrap();
+        let ranges = redb::backends::FileBackend::new(observer);
         assert!(
             !ranges
                 .try_lock_range(Bound::Unbounded, Bound::Unbounded)

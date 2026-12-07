@@ -1057,13 +1057,15 @@ impl ApplicationExportSnapshotPort for RedbOperationalPorts {
         let history_incarnation = NonZeroU64::new(history_incarnation).ok_or_else(corrupt)?;
 
         let catalog = access.open_table(CATALOG_ACTIVE).map_err(table_error)?;
-        let active = catalog
-            .get(CATALOG_ACTIVE_KEY.as_slice())
-            .map_err(precommit_storage_error)?
-            .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
-        let active = decode_active_catalog_pointer_v1(active.value())?
-            .into_parts()
-            .0;
+        let active = {
+            let active = catalog
+                .get(CATALOG_ACTIVE_KEY.as_slice())
+                .map_err(precommit_storage_error)?
+                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
+            decode_active_catalog_pointer_v1(active.value())?
+                .into_parts()
+                .0
+        };
         if active.lineage() != lineage {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
@@ -1072,13 +1074,15 @@ impl ApplicationExportSnapshotPort for RedbOperationalPorts {
         let bundle_key = encode_contract_bundle_key(lineage, active.contract_version())
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         let bundles = access.open_table(CONTRACT_BUNDLES).map_err(table_error)?;
-        let bundle = bundles
-            .get(bundle_key.as_slice())
-            .map_err(precommit_storage_error)?
-            .ok_or_else(corrupt)?;
-        let bundle = crate::codec::decode_contract_bundle_v1(bundle.value())?
-            .into_parts()
-            .0;
+        let bundle = {
+            let bundle = bundles
+                .get(bundle_key.as_slice())
+                .map_err(precommit_storage_error)?
+                .ok_or_else(corrupt)?;
+            crate::codec::decode_contract_bundle_v1(bundle.value())?
+                .into_parts()
+                .0
+        };
         if !active.matches_bundle(&bundle) {
             return Err(corrupt());
         }

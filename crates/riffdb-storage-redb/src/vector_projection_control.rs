@@ -1,5 +1,6 @@
 //! Durable vector-projection lifecycle and retention controls.
 
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     StorageError, StorageErrorKind, StoredVectorProjectionControlV1,
     VectorProjectionControlRepository, VectorProjectionControlWriteResultV1,

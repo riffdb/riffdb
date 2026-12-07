@@ -38,7 +38,7 @@ where
     let mut upper = prefix.clone();
     upper.extend_from_slice(&[0xFF; 16]);
     let mut range = markers
-        .range::<&[u8]>(prefix.as_slice()..=upper.as_slice())
+        .range(prefix.as_slice()..=upper.as_slice())
         .map_err(precommit_storage_error)?;
     let Some(entry) = range.next_back() else {
         return Ok(None);
@@ -75,7 +75,7 @@ where
     let mut marker_sequences = BTreeSet::new();
     marker_sequences.insert(frontier);
     for entry in state_table
-        .range::<&[u8]>(state_prefix.as_bytes()..)
+        .range(state_prefix.as_bytes()..)
         .map_err(precommit_storage_error)?
     {
         let (key, value) = entry.map_err(precommit_storage_error)?;
@@ -148,10 +148,7 @@ pub(crate) fn extract_primary_checkpoint(
 
 fn delete_prefix(table: &mut redb::Table<&[u8], &[u8]>, prefix: &[u8]) -> Result<(), StorageError> {
     let mut keys = Vec::new();
-    for entry in table
-        .range::<&[u8]>(prefix..)
-        .map_err(precommit_storage_error)?
-    {
+    for entry in table.range(prefix..).map_err(precommit_storage_error)? {
         let (key, _) = entry.map_err(precommit_storage_error)?;
         if !key.value().starts_with(prefix) {
             break;

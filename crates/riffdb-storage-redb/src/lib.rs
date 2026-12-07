@@ -42,6 +42,8 @@ pub use riffdb_storage_api::{
 
 mod administration;
 mod archive_job_custody;
+#[cfg(test)]
+mod backend_error_kind_tests;
 #[doc(hidden)]
 pub use archive_job_custody::RedbArchiveJobEngineCustodyV1;
 mod application;

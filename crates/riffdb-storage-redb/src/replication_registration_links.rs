@@ -182,7 +182,7 @@ impl RegistrationLinksValidation {
         let target = record.after().hold().storage_key();
         let mut found = None;
         for (ordinal, row) in holds
-            .range::<&[u8]>(..=target.as_slice())
+            .range(..=target.as_slice())
             .map_err(precommit_storage_error)?
             .enumerate()
         {

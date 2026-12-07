@@ -8,6 +8,7 @@
 //! compares, or copies the resolved value, which is byte-identical to what the
 //! table held before stubs existed.
 
+use redb::ReadableTable as _;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -1207,11 +1208,10 @@ fn hydrate_stubs(
                     Err(error) => return Err(crate::error::table_error(error)),
                 };
                 let rows = match after.as_deref() {
-                    Some(key) => table.range::<&[u8]>((
-                        std::ops::Bound::Excluded(key),
-                        std::ops::Bound::Unbounded,
-                    )),
-                    None => table.range::<&[u8]>(..),
+                    Some(key) => {
+                        table.range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
+                    }
+                    None => table.range(..),
                 }
                 .map_err(crate::error::precommit_storage_error)?;
                 for row in rows {

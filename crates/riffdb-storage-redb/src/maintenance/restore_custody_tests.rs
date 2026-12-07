@@ -1,8 +1,10 @@
 // req: REC-001, REC-006, END-001
 
 use super::*;
+use crate::backend_error_kind_tests::BackendErrorKind as _;
 use crate::test_path::ScopedDirectory;
 use redb::ReadableDatabase;
+use redb::ReadableTable as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -92,7 +94,7 @@ fn external_native_open_probe() {
         lock.expect("legacy lock after custody release");
         legacy.unlock().expect("release probe legacy lock");
     }
-    let native = redb::backends::FileBackend::new(legacy).expect("probe native backend");
+    let native = redb::backends::FileBackend::new(legacy);
     let acquired = native
         .try_lock_range(Bound::Unbounded, Bound::Unbounded)
         .expect("probe native range lock");

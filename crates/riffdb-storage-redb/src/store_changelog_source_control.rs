@@ -383,6 +383,7 @@ impl RedbOperationalPorts {
         {
             return Ok(false);
         }
+        drop(row);
         drop(table);
         drop(root);
         let pin = self.published_changelog_snapshot_v3()?;

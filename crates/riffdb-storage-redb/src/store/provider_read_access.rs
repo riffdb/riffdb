@@ -3,6 +3,7 @@
 use super::RedbReadAccess;
 use crate::error::{precommit_storage_error, storage_error};
 use crate::journal::JournalTable;
+use redb::ReadableTable as _;
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 use riffdb_types::exact_provider_budget_v1::{ProviderAllocationOwner, ProviderBudget};
 

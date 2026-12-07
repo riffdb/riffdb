@@ -2,6 +2,7 @@
 // req: OQ-040, PRJ-004
 use super::{RedbOwnedSnapshot, corrupt, provider_read::provider_decode_error};
 use crate::error::{precommit_storage_error, storage_error, table_error};
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, StorageError, StorageErrorKind, StoredContractBundleV1,
 };

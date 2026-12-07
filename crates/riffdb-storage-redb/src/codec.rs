@@ -1011,7 +1011,7 @@ where
         let (locator, charge) = locator.into_parts();
         let key = super::keys::encode_application_sequence_key(locator.commit_sequence());
         let mut range = commits
-            .range::<&[u8]>((
+            .range((
                 std::ops::Bound::Unbounded,
                 std::ops::Bound::Included(key.as_slice()),
             ))

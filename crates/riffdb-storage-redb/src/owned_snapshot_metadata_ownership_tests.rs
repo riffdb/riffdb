@@ -24,6 +24,7 @@ fn metadata_isolated_child(test_name: &str) -> bool {
     false
 }
 
+use redb::ReadableTable as _;
 #[test]
 fn separate_sources_share_actual_resolver_and_view_metadata_owners() {
     if !metadata_isolated_child("separate_sources_share_actual_resolver_and_view_metadata_owners") {

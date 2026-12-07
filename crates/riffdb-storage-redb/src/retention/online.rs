@@ -1240,7 +1240,7 @@ fn plan_step(
     // The watermark is a row boundary: no row that starts below `first` may
     // still hold a command at or above it.
     if let Some(entry) = commits
-        .range::<&[u8]>(..first_key.as_slice())
+        .range(..first_key.as_slice())
         .map_err(precommit_storage_error)?
         .next_back()
     {
@@ -1264,7 +1264,7 @@ fn plan_step(
     };
     let mut stopped = crossed_limit;
     for entry in commits
-        .range::<&[u8]>(first_key.as_slice()..)
+        .range(first_key.as_slice()..)
         .map_err(precommit_storage_error)?
     {
         let (key, value) = entry.map_err(precommit_storage_error)?;
@@ -1398,7 +1398,7 @@ fn intents_delivered(
 ) -> Result<bool, StorageError> {
     let (lower, upper) = event_keyed_range_bounds(first, last);
     for entry in intents
-        .range::<&[u8]>(lower.as_slice()..=upper.as_slice())
+        .range(lower.as_slice()..=upper.as_slice())
         .map_err(precommit_storage_error)?
     {
         let (key, _) = entry.map_err(precommit_storage_error)?;
@@ -1430,7 +1430,7 @@ fn delete_whole_command_rows(
     let mut keys = Vec::new();
     let mut locator_rows = Vec::new();
     for entry in table
-        .range::<&[u8]>(lower.as_slice()..=upper.as_slice())
+        .range(lower.as_slice()..=upper.as_slice())
         .map_err(precommit_storage_error)?
     {
         let (key, value) = entry.map_err(precommit_storage_error)?;

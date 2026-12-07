@@ -199,7 +199,7 @@ impl SharedRedb {
                             .map_err(crate::error::table_error)?;
                         let key = crate::keys::encode_application_sequence_key(sequence);
                         let mut rows = table
-                            .range::<&[u8]>((
+                            .range((
                                 std::ops::Bound::Unbounded,
                                 std::ops::Bound::Included(key.as_slice()),
                             ))

@@ -175,7 +175,7 @@ impl<'request, 'work> CurrentSourceStepRead<'request, 'work> {
             return Err(integrity());
         }
         let mut range = table
-            .range::<&[u8]>(prefix.as_slice()..)
+            .range(prefix.as_slice()..)
             .map_err(precommit_storage_error)?;
         let first = range.next().transpose().map_err(precommit_storage_error)?;
         let selected = first
@@ -304,10 +304,8 @@ impl<'request, 'work> CurrentSourceStepRead<'request, 'work> {
             .open_table(definition)
             .map_err(table_error)?;
         let mut range = match after {
-            None => table.range::<&[u8]>(prefix.as_slice()..),
-            Some(key) => {
-                table.range::<&[u8]>((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
-            }
+            None => table.range(prefix.as_slice()..),
+            Some(key) => table.range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded)),
         }
         .map_err(precommit_storage_error)?;
         while rows.len() < MAX_ROWS {

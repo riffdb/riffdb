@@ -3,6 +3,7 @@
 use super::RedbReadAccess;
 use crate::error::{precommit_storage_error, storage_error};
 use crate::journal::JournalTable;
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     CompositeRow, CompositeTableV1, FrozenCompositeOverlay, MAX_COMPOSITE_COMPONENT_BYTES,
     MAX_COMPOSITE_OVERLAY_TRANSITIONS, StorageError, StorageErrorKind,
@@ -70,7 +71,7 @@ pub(crate) fn copy_provider_range_v1(
     rows.try_reserve_exact(max_rows)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     let mut base = table
-        .range::<&[u8]>((
+        .range((
             std::ops::Bound::Included(range.0),
             std::ops::Bound::Excluded(range.1),
         ))

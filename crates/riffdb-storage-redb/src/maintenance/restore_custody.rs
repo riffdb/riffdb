@@ -288,10 +288,7 @@ impl RestoreCustody {
             .shared
             .observe_io(self.shared.file.try_clone())
             .map_err(unavailable)?;
-        let file = self
-            .shared
-            .observe_io(redb::backends::FileBackend::new(descriptor))
-            .map_err(unavailable)?;
+        let file = redb::backends::FileBackend::new(descriptor);
         leases.generation = generation;
         leases.active = Some(generation);
         Ok(RestoreEngineBackend {
@@ -563,21 +560,21 @@ impl RestoreEngineBackend {
 }
 
 impl StorageBackend for RestoreEngineBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> core::result::Result<u64, redb::BackendError> {
         let _access = self.access()?;
         self.shared.observe_io(self.file.len())
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), redb::BackendError> {
         let _access = self.access()?;
         self.shared.observe_io(self.file.read(offset, out))
     }
-    fn set_len(&self, length: u64) -> io::Result<()> {
+    fn set_len(&self, length: u64) -> core::result::Result<(), redb::BackendError> {
         let _access = self.access()?;
         self.capacity(length)?;
         self.shared.note_mutation()?;
         self.shared.observe_io(self.file.set_len(length))
     }
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> core::result::Result<(), redb::BackendError> {
         let _access = self.access()?;
         #[cfg(all(unix, not(test)))]
         if self.shared.maximum_bytes.load(Ordering::Acquire) == 0 {
@@ -585,7 +582,7 @@ impl StorageBackend for RestoreEngineBackend {
         }
         self.shared.observe_io(self.file.sync_data())
     }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> core::result::Result<(), redb::BackendError> {
         let _access = self.access()?;
         let end = offset
             .checked_add(u64::try_from(data.len()).map_err(io::Error::other)?)
@@ -594,7 +591,7 @@ impl StorageBackend for RestoreEngineBackend {
         self.shared.note_mutation()?;
         self.shared.observe_io(self.file.write(offset, data))
     }
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> core::result::Result<(), redb::BackendError> {
         let mut leases = match self.shared.leases.write() {
             Ok(leases) => leases,
             Err(poisoned) => {

@@ -4,6 +4,7 @@
 
 use super::failover::{Voters, await_designee, name, released_on, unreleased_on};
 use super::*;
+use redb::ReadableTable as _;
 
 /// ADR-0410 Amendment 3 decisions 2 and 6: an attached follower that has
 /// acknowledged past the anchor resumes after a restart. With its store

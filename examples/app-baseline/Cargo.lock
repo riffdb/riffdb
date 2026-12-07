@@ -1044,8 +1044,8 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "redb"
-version = "4.4.0"
-source = "git+https://github.com/koshea/redb?rev=fdb728c4097471323f5c1fa3f6fbb7f47d242882#fdb728c4097471323f5c1fa3f6fbb7f47d242882"
+version = "5.0.0"
+source = "git+https://github.com/koshea/redb?rev=d4a20fb608f76541c244b3317b0203b5856b359d#d4a20fb608f76541c244b3317b0203b5856b359d"
 dependencies = [
  "libc",
 ]

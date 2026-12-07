@@ -2,6 +2,7 @@
 //! Physical engine damage independent of canonical record envelopes.
 
 use super::*;
+use crate::backend_error_kind_tests::BackendErrorKind as _;
 
 /// A deployed Fresh V3 store with the indexed migration contract active.
 fn fresh_deployed_migration_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
@@ -78,12 +79,16 @@ fn offline_copy_refuses_capacity_growth_cancellation_and_replaced_original_bindi
         crate::maintenance::PhysicalScrubCopy::capture(&path.0, Arc::clone(&cancellation)).unwrap();
     let backend = copy.backend().unwrap();
     let length = backend.len().unwrap();
+    // The admitted capacity is the source length. A redb 5 engine check may
+    // leave the copy shorter, so probe the bound itself, not the copy's end.
+    let capacity = u64::try_from(primary.len()).unwrap();
+    assert!(length <= capacity);
     assert_eq!(
-        backend.set_len(length + 1).unwrap_err().kind(),
+        backend.set_len(capacity + 1).unwrap_err().kind(),
         std::io::ErrorKind::StorageFull
     );
     assert_eq!(
-        backend.write(length, &[1]).unwrap_err().kind(),
+        backend.write(capacity, &[1]).unwrap_err().kind(),
         std::io::ErrorKind::StorageFull
     );
     assert_eq!(backend.len().unwrap(), length);

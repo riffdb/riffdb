@@ -6,6 +6,7 @@ use crate::{
     layout::META,
     store::{OriginalSourceReadContext, source_usage_domain::SourceUsageMutation},
 };
+use redb::ReadableTable as _;
 use redb::{ReadableDatabase, TableDefinition};
 use riffdb_storage_api::{
     AuthoritativeNamespaceV3 as N, MAX_PROJECTION_SOURCE_CONTROL_BYTES,

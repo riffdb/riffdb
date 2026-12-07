@@ -14,7 +14,7 @@ fn unknown_file_fixture() -> (
         .create_new(true)
         .open(root.join("db.redb"))
         .unwrap();
-    let backend = redb::backends::FileBackend::new(file).unwrap();
+    let backend = redb::backends::FileBackend::new(file);
     // The dynamic seam deliberately erases concrete backend provenance. A
     // caller-supplied file backend must not receive the closed File-arm brand.
     let media = crate::RedbStorageMedia::new(backend, std::sync::Arc::new(crate::RealJournalMedia));
@@ -273,8 +273,14 @@ fn actual_primary_context_forgotten_children_retain_same_base_engine_after_outer
             .write(true)
             .open(root.join("db.redb"))
             .unwrap();
+        let ranges = redb::backends::FileBackend::new(file);
         assert!(
-            file.try_lock().is_err(),
+            !redb::StorageBackend::try_lock_range(
+                &ranges,
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+            )
+            .unwrap(),
             "actual original base backend must remain open"
         );
         eprintln!(

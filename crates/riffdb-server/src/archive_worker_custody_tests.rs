@@ -10,14 +10,25 @@ fn is_excluded(path: &Path) -> bool {
         .write(true)
         .open(path)
         .unwrap();
-    match file.try_lock() {
+    // redb 5 excludes with open-file-description byte-range locks, not the
+    // flock redb 4.4 also took, so an engine is detected by its range lock.
+    let ranges = redb::backends::FileBackend::new(file.try_clone().unwrap());
+    let engine = !redb::StorageBackend::try_lock_range(
+        &ranges,
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Unbounded,
+    )
+    .unwrap();
+    redb::StorageBackend::close(&ranges).unwrap();
+    let custody = match file.try_lock() {
         Err(TryLockError::WouldBlock) => true,
         Ok(()) => {
             file.unlock().unwrap();
             false
         }
         result => panic!("actual file exclusion error: {result:?}"),
-    }
+    };
+    engine || custody
 }
 fn exclusion(path: &Path, held: bool) {
     assert_eq!(is_excluded(path), held);

@@ -1,5 +1,6 @@
 // req: STO-020, PRJ-004, END-008
 use super::*;
+use crate::backend_error_kind_tests::BackendErrorKind as _;
 use riffdb_types::exact_provider_budget_v1::PROJECTION_SOURCE_WORKING_MEMORY_BYTES;
 use std::{fs::OpenOptions, sync::atomic::Ordering};
 
@@ -210,7 +211,7 @@ fn virtual_staging_poison_refuses_io_but_preserves_native_lock_release() {
         .write(true)
         .open(scope.join("stage.redb"))
         .unwrap();
-    let another = redb::backends::FileBackend::new(independent).unwrap();
+    let another = redb::backends::FileBackend::new(independent);
     assert!(
         !another
             .try_lock_range(Bound::Unbounded, Bound::Unbounded)

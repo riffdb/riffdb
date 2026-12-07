@@ -60,7 +60,9 @@ impl InspectionEngine {
         match redb::Database::builder().open_read_only(descriptor) {
             Ok(database) => Ok(Self::ReadOnly(database)),
             Err(redb::DatabaseError::RepairAborted) => redb::Database::builder()
-                .create_file(file.try_clone().map_err(io_unavailable)?)
+                .create_with_backend(redb::backends::FileBackend::new(
+                    file.try_clone().map_err(io_unavailable)?,
+                ))
                 .map(Self::Repairing)
                 .map_err(database_error),
             Err(error) => Err(database_error(error)),
@@ -84,7 +86,9 @@ impl InspectionEngine {
             Self::ReadOnly(database) => {
                 drop(database);
                 redb::Database::builder()
-                    .create_file(file.try_clone().map_err(io_unavailable)?)
+                    .create_with_backend(redb::backends::FileBackend::new(
+                        file.try_clone().map_err(io_unavailable)?,
+                    ))
                     .map_err(database_error)
             }
         }
@@ -141,6 +145,7 @@ impl InspectionEngine {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use redb::ReadableTable as _;
 
     const WHICH: redb::TableDefinition<&str, u64> = redb::TableDefinition::new("which");
 

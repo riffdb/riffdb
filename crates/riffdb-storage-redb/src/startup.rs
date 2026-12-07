@@ -41,7 +41,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use redb::{
-    MultimapTableHandle, Range, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    MultimapTableHandle, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, TableDefinition, TableHandle,
 };
 use riffdb_catalog::validate_catalog_history;
@@ -698,8 +698,8 @@ struct StructuralCursors {
     /// Next logical command expected while walking physical COMMITS rows.
     next_commit_sequence: Option<CommitSequence>,
     commit_sequence_initialized: bool,
-    meta: Option<Range<'static, &'static str, &'static [u8]>>,
-    bytes: Option<Range<'static, &'static [u8], &'static [u8]>>,
+    meta: Option<redb::OwnedRange<&'static str, &'static [u8]>>,
+    bytes: Option<redb::OwnedRange<&'static [u8], &'static [u8]>>,
 }
 
 /// One entity's continuity state built from a single forward COMMITS pass.
@@ -1930,7 +1930,7 @@ fn run_checkpoint_sample_windows_with_owner(
                 continue;
             };
             for entry in commits
-                .range::<&[u8]>((Included(lower_key.as_slice()), Unbounded))
+                .range((Included(lower_key.as_slice()), Unbounded))
                 .map_err(precommit_storage_error)?
             {
                 let (key, value) = entry.map_err(precommit_storage_error)?;
@@ -1978,7 +1978,7 @@ fn run_checkpoint_sample_windows_with_owner(
             let lower_event = keys::encode_event_key(riffdb_types::EventId::new(lower_seq, 0));
             let events = transaction.open_table(EVENTS).map_err(table_error)?;
             for entry in events
-                .range::<&[u8]>((Included(lower_event.as_slice()), Unbounded))
+                .range((Included(lower_event.as_slice()), Unbounded))
                 .map_err(precommit_storage_error)?
             {
                 let (key, value) = entry.map_err(precommit_storage_error)?;
@@ -2019,7 +2019,7 @@ fn run_checkpoint_sample_windows_with_owner(
             let lower_key = keys::encode_audit_key(lower_seq);
             let audit = transaction.open_table(AUDIT).map_err(table_error)?;
             for entry in audit
-                .range::<&[u8]>((Included(lower_key.as_slice()), Unbounded))
+                .range((Included(lower_key.as_slice()), Unbounded))
                 .map_err(precommit_storage_error)?
             {
                 let (key, value) = entry.map_err(precommit_storage_error)?;
@@ -2321,10 +2321,10 @@ fn inspect_vector_observation_row(
         let prefix_end = next_prefix_upper_bound(&prefix);
         let rows = match prefix_end.as_deref() {
             Some(end) => table
-                .range::<&[u8]>(prefix.as_slice()..end)
+                .range(prefix.as_slice()..end)
                 .map_err(precommit_storage_error)?,
             None => table
-                .range::<&[u8]>(prefix.as_slice()..)
+                .range(prefix.as_slice()..)
                 .map_err(precommit_storage_error)?,
         };
         for row in rows {
@@ -2397,7 +2397,7 @@ fn inspect_vector_observation_row(
     let mut stale = 0_u64;
     let mut models = BTreeMap::new();
     for row in index_table
-        .range::<&[u8]>((Included(prefix.as_slice()), Excluded(upper.as_slice())))
+        .range((Included(prefix.as_slice()), Excluded(upper.as_slice())))
         .map_err(precommit_storage_error)?
     {
         let (index_key, index_value) = row.map_err(precommit_storage_error)?;
@@ -4766,7 +4766,7 @@ fn single_commit_pass(
     // Rows at or below the history floor belong to the historical plan
     // alone; an iteration failure there is the plan's, never the history's.
     if let (Some(collector), Some(floor_key)) = (plans.as_mut(), history_floor.as_ref()) {
-        match commits.range::<&[u8]>(..=floor_key.as_slice()) {
+        match commits.range(..=floor_key.as_slice()) {
             Ok(rows) => {
                 for entry in rows {
                     match entry {
@@ -4786,7 +4786,7 @@ fn single_commit_pass(
     let rows = match history_floor.as_ref() {
         None => commits.iter().map_err(precommit_storage_error)?,
         Some(floor_key) => commits
-            .range::<&[u8]>((Excluded(floor_key.as_slice()), Unbounded))
+            .range((Excluded(floor_key.as_slice()), Unbounded))
             .map_err(precommit_storage_error)?,
     };
     for entry in rows {
@@ -5085,7 +5085,7 @@ impl PersistedEvidenceTableCursor {
             };
             let lower = self.after.as_deref().map_or(Unbounded, Excluded);
             let mut rows = table
-                .range::<&[u8]>((lower, Unbounded))
+                .range((lower, Unbounded))
                 .map_err(precommit_storage_error)?;
             let mut stopped_early = false;
             for entry in &mut rows {
@@ -6534,10 +6534,10 @@ impl EntityChainBuilder {
         let upper = crate::reads::exclusive_prefix_end(&prefix);
         let range = match upper.as_ref() {
             Some(upper) => retained
-                .range::<&[u8]>(prefix.as_slice()..upper.as_slice())
+                .range(prefix.as_slice()..upper.as_slice())
                 .map_err(precommit_storage_error)?,
             None => retained
-                .range::<&[u8]>(prefix.as_slice()..)
+                .range(prefix.as_slice()..)
                 .map_err(precommit_storage_error)?,
         };
         let mut retired_rows = Vec::new();
@@ -6964,9 +6964,9 @@ fn build_entity_chains(
     let table = transaction.open_table(COMMITS).map_err(table_error)?;
     let range = match builder.lower_bound() {
         Some(lower) => table
-            .range::<&[u8]>((Excluded(lower), Unbounded))
+            .range((Excluded(lower), Unbounded))
             .map_err(precommit_storage_error)?,
-        None => table.range::<&[u8]>(..).map_err(precommit_storage_error)?,
+        None => table.range(..).map_err(precommit_storage_error)?,
     };
     let events = transaction.open_table(EVENTS).map_err(table_error)?;
     for entry in range {
@@ -7905,7 +7905,7 @@ fn service_lifecycle_is_reciprocal(
     let mut retirement_seen = false;
     let mut terminal_control_link = None;
     let scan = index
-        .range::<&[u8]>((Included(prefix.as_slice()), Unbounded))
+        .range((Included(prefix.as_slice()), Unbounded))
         .map_err(precommit_storage_error)?;
     for (visited, entry) in scan.enumerate() {
         let (physical_key, index_value) = entry.map_err(precommit_storage_error)?;
@@ -8468,7 +8468,7 @@ fn administration_allocator_matches(
                     .ok_or_else(invariant)?,
             );
             table
-                .range::<&[u8]>((Excluded(lower.as_slice()), Unbounded))
+                .range((Excluded(lower.as_slice()), Unbounded))
                 .map_err(precommit_storage_error)?
         }
     } else {

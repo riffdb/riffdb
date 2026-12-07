@@ -6,6 +6,7 @@ use crate::{
     journal::JournalTable,
     store::RedbReadAccess,
 };
+use redb::ReadableTable as _;
 use riffdb_storage_api::{
     AuthoritativeNamespaceV2, ChangelogCursorErrorV3, ChangelogHistoryPointV3,
     PrimaryFenceSourceEvidenceV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldStateV1,

@@ -25,11 +25,10 @@ impl<'cursor, 'stage, 'work, 'schema> SourceStageCursor<'cursor, 'stage, 'work, 
             let read = map.active()?.begin_read().map_err(|_| unavailable())?;
             let table = read.open_table(ROWS).map_err(|_| unavailable())?;
             match after {
-                None => table.range_owned::<&[u8]>(..),
-                Some(key) => table.range_owned::<&[u8]>((
-                    std::ops::Bound::Excluded(key),
-                    std::ops::Bound::Unbounded,
-                )),
+                None => table.range_owned(..),
+                Some(key) => {
+                    table.range_owned((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
+                }
             }
             .map_err(|_| unavailable())
         })();
@@ -101,7 +100,7 @@ impl<'cursor, 'stage, 'work, 'schema> SourceReadonlyStageCursor<'cursor, 'stage,
     ) -> Result<Self, StorageError> {
         let read = map.active()?.begin_read().map_err(|_| unavailable())?;
         let table = read.open_table(ROWS).map_err(|_| unavailable())?;
-        let range = table.range_owned::<&[u8]>(..).map_err(|_| unavailable())?;
+        let range = table.range_owned(..).map_err(|_| unavailable())?;
         Ok(Self {
             range: Some(range),
             map,

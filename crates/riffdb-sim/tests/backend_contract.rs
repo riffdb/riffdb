@@ -179,7 +179,10 @@ fn transient_errors_fail_the_operation_leave_state_unchanged_and_allow_retry() {
         match backend.write(0, &[9; 512]) {
             Ok(()) => break,
             Err(error) => {
-                assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                assert_eq!(
+                    std::io::Error::from(error).kind(),
+                    std::io::ErrorKind::Interrupted
+                );
                 failures += 1;
                 assert!(failures < 1000);
                 assert_eq!(
@@ -218,7 +221,10 @@ fn growth_beyond_capacity_fails_with_storage_full_and_no_state_change() {
     let backend = SimBackend::new(&disk, FILE);
     backend.set_len(4096).expect("fits capacity");
     let error = backend.set_len(4097).expect_err("beyond capacity");
-    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(
+        std::io::Error::from(error).kind(),
+        std::io::ErrorKind::StorageFull
+    );
     assert_eq!(backend.len().expect("length unchanged"), 4096);
     assert_eq!(disk.counters().capacity_rejections, 1);
     backend.set_len(2048).expect("shrink always fits");
