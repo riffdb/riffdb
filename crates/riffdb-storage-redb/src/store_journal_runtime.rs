@@ -5,12 +5,25 @@ use super::*;
 
 /// The overlay bytes a write may stage over (`ADR-0417`); zero while the
 /// `test-fixtures` overlay ceiling hook is armed.
-fn overlay_stage_bound() -> usize {
+pub(crate) fn overlay_stage_bound() -> usize {
     #[cfg(feature = "test-fixtures")]
-    if crate::capacity_fixture::overlay_ceiling_armed() {
-        return 0;
+    {
+        if crate::capacity_fixture::overlay_ceiling_armed() {
+            return 0;
+        }
+        if let Some(ceiling) = crate::capacity_fixture::standard_overlay_ceiling_bytes() {
+            return ceiling * 3 / 4;
+        }
     }
     JOURNAL_STAGE_OVERLAY_MAX_PREDECESSOR_BYTES
+}
+
+pub(crate) fn checkpoint_start_overlay_bytes() -> usize {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(ceiling) = crate::capacity_fixture::standard_overlay_ceiling_bytes() {
+        return ceiling / 2;
+    }
+    JOURNAL_CHECKPOINT_START_OVERLAY_BYTES
 }
 
 /// Progress steps one admission takes under the writer lease (publishing the
@@ -420,15 +433,23 @@ impl SharedRedb {
         ))
     }
 
+    fn standard_deferred_rows_bytes(&self) -> Result<usize, StorageError> {
+        if !self.deferred_rows.checkpoints_defer() || self.deferred_rows.enabled() {
+            return Ok(0);
+        }
+        Ok(self.deferred_rows.current()?.bytes())
+    }
+
     pub(super) fn published_overlay_charged_bytes(&self) -> Result<usize, StorageError> {
-        Ok(self
+        let overlay = self
             .composite_publication
             .read()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
             .as_ref()
             .map(crate::composite_view::RedbCompositePublication::overlay_charged_bytes)
             .transpose()?
-            .unwrap_or(0))
+            .unwrap_or(0);
+        Ok(overlay.saturating_add(self.standard_deferred_rows_bytes()?))
     }
 
     pub(super) fn private_overlay_charged_bytes(&self) -> Result<usize, StorageError> {
@@ -438,7 +459,10 @@ impl SharedRedb {
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
             .as_ref()
         {
-            return Ok(private.overlay().charged_bytes());
+            return Ok(private
+                .overlay()
+                .charged_bytes()
+                .saturating_add(self.standard_deferred_rows_bytes()?));
         }
         self.published_overlay_charged_bytes()
     }
@@ -471,7 +495,7 @@ impl SharedRedb {
                     || profile.extent_is_full(runtime.suffix_physical_bytes, runtime.extent_frames)
                     || (runtime.suffix_transitions != 0
                         && self.mutation_gate.source_checkpoint_requested()?)
-                    || overlay_bytes >= JOURNAL_CHECKPOINT_START_OVERLAY_BYTES
+                    || overlay_bytes >= checkpoint_start_overlay_bytes()
             }
         };
         if should_drain {
@@ -517,6 +541,13 @@ impl SharedRedb {
             // A start that fails for exhausted storage refuses as such.
             self.maybe_start_async_checkpoint()?;
             if !self.async_checkpoint_in_flight()? {
+                #[cfg(feature = "test-fixtures")]
+                let ceiling_forced_zero = crate::capacity_fixture::overlay_ceiling_armed();
+                #[cfg(not(feature = "test-fixtures"))]
+                let ceiling_forced_zero = false;
+                if !ceiling_forced_zero && self.fold_standard_deferred_through(u64::MAX)? {
+                    continue;
+                }
                 return Err(storage_error(StorageErrorKind::LimitExceeded));
             }
         }
@@ -707,7 +738,7 @@ impl SharedRedb {
         };
         let scheduled = runtime.suffix_transitions >= journal_checkpoint_start_transitions()
             || runtime.suffix_bytes >= JOURNAL_CHECKPOINT_START_BYTES
-            || overlay_bytes >= JOURNAL_CHECKPOINT_START_OVERLAY_BYTES;
+            || overlay_bytes >= checkpoint_start_overlay_bytes();
         let full = self
             .extent_profile
             .extent_is_full(runtime.suffix_physical_bytes, runtime.extent_frames);
@@ -745,7 +776,7 @@ impl SharedRedb {
         let checkpoint_triggers = [
             runtime.suffix_transitions >= journal_checkpoint_start_transitions(),
             runtime.suffix_bytes >= JOURNAL_CHECKPOINT_START_BYTES
-                || overlay_bytes >= JOURNAL_CHECKPOINT_START_OVERLAY_BYTES,
+                || overlay_bytes >= checkpoint_start_overlay_bytes(),
             full,
             runtime.reanchor_required,
         ];

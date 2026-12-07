@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 const OVERLAY_CEILING_ARM: &str = "RIFFDB_TEST_OVERLAY_CEILING_ARM";
 const CHECKPOINT_HOLD: &str = "RIFFDB_TEST_CHECKPOINT_HOLD";
 const STORAGE_EXHAUSTED_ARM: &str = "RIFFDB_TEST_STORAGE_EXHAUSTED_ARM";
+const STANDARD_OVERLAY_CEILING_BYTES: &str = "RIFFDB_TEST_STANDARD_OVERLAY_CEILING_BYTES";
+const STANDARD_FOLD_START_ENTRIES: &str = "RIFFDB_TEST_STANDARD_FOLD_START_ENTRIES";
 
 fn armed_path(
     variable: &'static str,
@@ -65,5 +67,31 @@ pub(crate) fn exhausted_commit_error() -> Option<redb::CommitError> {
         redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::from(
             std::io::ErrorKind::StorageFull,
         )))
+    })
+}
+
+/// Optional lowered 256-MiB overlay ceiling for `test-fixtures` daemons.
+pub(crate) fn standard_overlay_ceiling_bytes() -> Option<usize> {
+    static BYTES: OnceLock<Option<usize>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var(STANDARD_OVERLAY_CEILING_BYTES)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&value| {
+                (4096..=riffdb_storage_api::MAX_COMPOSITE_OVERLAY_BYTES).contains(&value)
+            })
+    })
+}
+
+/// Optional lowered Standard fold-start entry threshold for `test-fixtures` daemons.
+pub(crate) fn standard_fold_start_entries() -> Option<usize> {
+    static ENTRIES: OnceLock<Option<usize>> = OnceLock::new();
+    *ENTRIES.get_or_init(|| {
+        std::env::var(STANDARD_FOLD_START_ENTRIES)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&value| {
+                (1..=crate::deferred_rows::STANDARD_FOLD_START_ENTRIES).contains(&value)
+            })
     })
 }

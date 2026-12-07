@@ -167,6 +167,11 @@ pub(crate) struct CapturedImmediateWrite {
     /// ADR-0420 Amendments 5 and 6: when set, this direct transaction defers
     /// its locator and pending-outbox rows to the deferred-rows map.
     deferred: Option<std::cell::RefCell<crate::deferred_rows::Stage>>,
+    /// ADR-0420 Amendment 7: a Standard direct transaction's already-folded
+    /// map stage. Unlike `deferred`, this transaction writes its own derived
+    /// rows directly to redb and advances the fold watermark to its head at
+    /// `finish`.
+    drained_fold: Option<crate::deferred_rows::Stage>,
     /// Whether this transaction has written, or handed out for writing, any
     /// `COMMAND_LOCATORS` row: a fold, a prune's deletes, an explicit
     /// mutation. Until then its locator table is its begin root's.
@@ -256,6 +261,7 @@ impl CapturedImmediateWrite {
             source,
             footprint,
             deferred: None,
+            drained_fold: None,
             locators_written: std::cell::Cell::new(false),
         })
     }
@@ -265,6 +271,17 @@ impl CapturedImmediateWrite {
     /// transaction began from (ADR-0420 Amendments 5 and 6).
     pub(crate) fn defer_derived_rows(&mut self, stage: crate::deferred_rows::Stage) {
         self.deferred = Some(std::cell::RefCell::new(stage));
+    }
+
+    /// Installs the already-folded map stage of a Standard direct transaction
+    /// without deferring this transaction's own derived rows.
+    pub(crate) fn install_drained_fold(&mut self, stage: crate::deferred_rows::Stage) {
+        self.locators_written.set(true);
+        self.drained_fold = Some(stage);
+    }
+
+    pub(crate) fn note_locators_written(&self) {
+        self.locators_written.set(true);
     }
 
     fn deferral(
@@ -514,7 +531,18 @@ impl CapturedImmediateWrite {
             )?
             .stage(&self.transaction)?;
         }
-        let deferred = self.deferred.and_then(|stage| stage.into_inner().finish());
+        let deferred = match (self.deferred, self.drained_fold) {
+            (Some(stage), _) => stage.into_inner().finish(),
+            (None, Some(mut stage)) => {
+                let head =
+                    crate::deferred_rows::write_transaction_materialized_head(&self.transaction)?;
+                if stage.watermark().is_some_and(|w| w < head) {
+                    stage.advance_to(&self.transaction, head)?;
+                }
+                stage.finish()
+            }
+            (None, None) => None,
+        };
         Ok(PreparedImmediateReceipt {
             transaction: self.transaction,
             footprint,
@@ -619,6 +647,7 @@ impl CapturedImmediateWrite {
             crate::journal::apply_mutation(&self.transaction, mutation)
                 .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
             if mutation.table() == JournalTable::Commits && mutation.value().is_some() {
+                self.locators_written.set(true);
                 crate::derivation_evidence::direct_segment(false);
             }
             return Ok(());
@@ -674,6 +703,7 @@ impl CapturedImmediateWrite {
         if self.deferred.is_none() {
             crate::journal::apply_commits_put_with_rows(&self.transaction, mutation, rows)
                 .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
+            self.locators_written.set(true);
             crate::derivation_evidence::direct_segment(true);
             return Ok(());
         }

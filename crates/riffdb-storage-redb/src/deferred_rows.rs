@@ -771,10 +771,25 @@ impl Limits {
 
     /// A Standard source handle's limits (Amendment 7 item 2).
     pub(crate) fn use_standard(&self) {
+        let mut start = STANDARD_FOLD_START_ENTRIES;
+        let mut batch = STANDARD_FOLD_BATCH_MAX_ENTRIES;
+        let mut wait_bytes = WRITER_WAIT_BYTES;
+        #[cfg(feature = "test-fixtures")]
+        {
+            if let Some(lowered) = crate::capacity_fixture::standard_fold_start_entries() {
+                start = lowered;
+                batch = lowered.saturating_mul(2).max(2);
+            }
+            if let Some(ceiling) = crate::capacity_fixture::standard_overlay_ceiling_bytes() {
+                wait_bytes = ceiling / 2;
+            }
+        }
         self.fold_start_entries
-            .store(STANDARD_FOLD_START_ENTRIES, AtomicOrdering::Release);
+            .store(start, AtomicOrdering::Release);
         self.fold_batch_entries
-            .store(STANDARD_FOLD_BATCH_MAX_ENTRIES, AtomicOrdering::Release);
+            .store(batch, AtomicOrdering::Release);
+        self.writer_wait_bytes
+            .store(wait_bytes, AtomicOrdering::Release);
     }
 }
 
@@ -1292,6 +1307,11 @@ impl Stage {
         self.base.entries()
     }
 
+    /// Accounted bytes of the map this transaction began from that it has not folded.
+    pub(crate) fn base_bytes(&self) -> usize {
+        self.base.bytes()
+    }
+
     /// Advances the watermark to `sequence` in this transaction, which has
     /// written the rows of every segment through it.
     pub(crate) fn advance_to(
@@ -1386,6 +1406,79 @@ impl Stage {
                 .with_run(self.run.finish(), self.max_run),
         )
     }
+}
+
+/// Accounted deferred-map bytes of `rows` if staged as one run.
+pub(crate) fn locator_rows_accounted_bytes(rows: &[crate::command_locators::LocatorRow]) -> usize {
+    rows.iter()
+        .map(|(key, _)| entry_bytes(key))
+        .fold(0_usize, usize::saturating_add)
+}
+
+/// The highest application commit sequence materialized in `transaction`.
+pub(crate) fn write_transaction_materialized_head(
+    transaction: &redb::WriteTransaction,
+) -> Result<u64, StorageError> {
+    use redb::ReadableTable;
+    let mut head = 0_u64;
+    match transaction.open_table(crate::layout::META) {
+        Ok(meta) => {
+            if let Some(row) = meta
+                .get(crate::layout::META_APPLICATION_SEQUENCE)
+                .map_err(crate::error::precommit_storage_error)?
+            {
+                let next =
+                    match crate::codec::decode_application_sequence_allocator_v1(row.value())?
+                        .into_parts()
+                        .0
+                    {
+                        riffdb_storage_api::ApplicationSequenceAllocator::Next(next) => {
+                            next.get().saturating_sub(1)
+                        }
+                        riffdb_storage_api::ApplicationSequenceAllocator::Exhausted => u64::MAX,
+                    };
+                head = head.max(next);
+            }
+            if let Some(row) = meta
+                .get(crate::layout::META_RETENTION_WATERMARK)
+                .map_err(crate::error::precommit_storage_error)?
+            {
+                let watermark = riffdb_storage_api::decode_retention_watermark_v1(row.value())
+                    .map_err(crate::error::codec_error)?
+                    .into_parts()
+                    .0
+                    .watermark_sequence();
+                head = head.max(watermark);
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(error) => return Err(crate::error::table_error(error)),
+    }
+    match transaction.open_table(crate::layout::COMMITS) {
+        Ok(commits) => {
+            if let Some((key, value)) = commits
+                .last()
+                .map_err(crate::error::precommit_storage_error)?
+            {
+                let physical = crate::keys::decode_application_sequence_key(key.value())
+                    .map_err(|_| corrupt())?;
+                let end = match crate::history_stub::decode_segment_value(value.value()) {
+                    Ok(segment) => segment.value().last_commit_sequence().get(),
+                    Err(error)
+                        if error.kind()
+                            == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
+                    {
+                        physical.get()
+                    }
+                    Err(error) => return Err(crate::error::codec_error(error)),
+                };
+                head = head.max(end);
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(error) => return Err(crate::error::table_error(error)),
+    }
+    Ok(head)
 }
 
 #[cfg(test)]

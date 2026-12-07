@@ -990,3 +990,281 @@ fn validation_and_scrub_refuse_a_planted_bad_derived_row() {
         );
     }
 }
+
+#[cfg(feature = "test-fixtures")]
+mod fold_and_prune_regressions {
+    use super::*;
+    use riffdb_storage_redb::RedbCheckpointTestPoint as Point;
+
+    const FOLD_WATERMARK_KEY: &str = "command_row_fold_watermark/v1";
+
+    fn seal_journaled(ports: &RedbOperationalPorts, ordinal: u64) {
+        let epoch = ports
+            .begin_deferred_command_epoch()
+            .expect("begin command epoch");
+        DeferredCommandEpoch::seal(apply_unpublished_command_fixture(
+            epoch,
+            &command_fixture_at(ordinal),
+        ))
+        .expect("seal command epoch")
+        .wait()
+        .expect("wait for journal fence");
+    }
+
+    fn deliver_all_pending(ports: &mut RedbOperationalPorts) {
+        let destination = OutboxDestinationIdV1::new("prune-destination").expect("destination");
+        for (event_id, status) in pending_events(ports) {
+            let claim = OutboxClaimV1::new(
+                event_id,
+                status,
+                destination.clone(),
+                Timestamp::new(1_700_000_010, 0).expect("claimed at"),
+                Timestamp::new(1_700_000_070, 0).expect("lease deadline"),
+            )
+            .expect("claim");
+            let OutboxTransitionResultV1::Applied(delivering) =
+                ports.claim_outbox(&claim).expect("claim outbox")
+            else {
+                panic!("claim must apply");
+            };
+            let success = OutboxSucceedV1::new(
+                delivering,
+                Timestamp::new(1_700_000_020, 0).expect("delivered at"),
+            )
+            .expect("succeed");
+            assert!(matches!(
+                ports.succeed_outbox(&success).expect("succeed outbox"),
+                OutboxTransitionResultV1::Applied(_)
+            ));
+        }
+    }
+
+    fn force_checkpoint_install(
+        ports: &RedbOperationalPorts,
+        schedule: &riffdb_storage_redb::RedbCheckpointTestSchedule,
+    ) {
+        schedule.arm(Point::Materialized);
+        schedule.request_checkpoint();
+        drop(
+            ports
+                .begin_deferred_command_epoch()
+                .expect("start checkpoint"),
+        );
+        schedule.wait(Point::Materialized);
+        schedule.release(Point::Materialized);
+        drop(
+            ports
+                .begin_deferred_command_epoch()
+                .expect("install checkpoint"),
+        );
+    }
+
+    fn raw_fold_watermark(path: &Path) -> Option<u64> {
+        let database = Database::open(path).expect("open raw store");
+        let read = database.begin_read().expect("raw read");
+        let meta = read.open_table(META).expect("meta table");
+        meta.get(FOLD_WATERMARK_KEY)
+            .expect("read fold watermark")
+            .map(|row| {
+                let bytes = row.value();
+                assert_eq!(bytes.len(), 9);
+                assert_eq!(bytes[0], 1);
+                u64::from_be_bytes(bytes[1..9].try_into().expect("watermark sequence"))
+            })
+    }
+
+    // req: STO-032, TXN-042, REC-001
+    #[test]
+    fn online_retention_over_unfolded_checkpoint_recovers_after_crash() {
+        let path = TestDatabasePath::new("locator-prune-unfolded-crash");
+        prepare_command_database(&path.0);
+        {
+            let (controller, schedule) = RedbTestController::checkpoint_schedule();
+            let mut ports = open_operational_completed_fixture(
+                RedbStore::open_with_test_controller(&path.0, controller)
+                    .expect("open controlled store"),
+            );
+            seal_journaled(&ports, 1);
+            seal_journaled(&ports, 2);
+            deliver_all_pending(&mut ports);
+            force_checkpoint_install(&ports, &schedule);
+            // Crash-like drop without graceful close: joins the extent sealer
+            // while leaving commands 1..=2 unfolded above watermark 0.
+        }
+        assert_eq!(raw_fold_watermark(&path.0), Some(0));
+        assert_eq!(
+            raw_table_len(&path.0, "command_locators"),
+            0,
+            "the checkpoint deferred its locator rows before any fold"
+        );
+
+        {
+            let ports = open_operational_completed_fixture(
+                RedbStore::open(&path.0).expect("reopen with deferred rows above watermark"),
+            );
+            seal_journaled(&ports, 3);
+            assert_eq!(
+                ports
+                    .online_retention_step(locator_sequences(1), locator_sequences(256))
+                    .expect("online retention step over unfolded checkpoint"),
+                OnlineRetentionStep::Advanced {
+                    through: 2,
+                    sequences: 2,
+                }
+            );
+            // Simulated crash immediately after RetentionPrune syncs to the journal.
+        }
+
+        let ports = open_operational_completed_fixture(
+            RedbStore::open(&path.0)
+                .expect("reopen must recover cleanly after crash following RetentionPrune"),
+        );
+        for pruned in [1_u64, 2] {
+            assert_eq!(
+                ports
+                    .read_commit(CommitSequence::new(pruned).expect("pruned seq"))
+                    .expect_err("pruned commit is absent")
+                    .kind(),
+                riffdb_storage_api::StorageErrorKind::HistoryPruned
+            );
+            assert!(matches!(
+                ports
+                    .lookup_admission(command_fixture_at(pruned).candidates)
+                    .expect("pruned idempotency lookup"),
+                AdmissionLookupResultV1::Found(_)
+            ));
+        }
+        let f3 = command_fixture_at(3);
+        assert_eq!(
+            ports
+                .read_commit(CommitSequence::new(3).expect("retained seq"))
+                .expect("read retained commit"),
+            Some(f3.records.commit().clone())
+        );
+        assert!(matches!(
+            ports
+                .lookup_admission(f3.candidates)
+                .expect("retained idempotency lookup"),
+            AdmissionLookupResultV1::Found(_)
+        ));
+        assert_eq!(
+            ports.complete_graceful_close().lifecycle(),
+            riffdb_storage_redb::GracefulLifecycleOutcomeV1::CleanCommitted
+        );
+        drop(ports);
+        assert!(
+            collect_structural_findings(RedbStore::open(&path.0).expect("open for validation"))
+                .is_empty()
+        );
+    }
+
+    // req: TXN-042, REC-001
+    #[test]
+    fn standard_direct_commit_writes_derived_rows_to_redb_instead_of_deferring() {
+        let path = TestDatabasePath::new("standard-direct-writes-rows");
+        prepare_command_database(&path.0);
+        {
+            let (controller, schedule) = RedbTestController::checkpoint_schedule();
+            let ports = open_operational_completed_fixture(
+                RedbStore::open_with_test_controller(&path.0, controller)
+                    .expect("open controlled store"),
+            );
+            seal_journaled(&ports, 1);
+            seal_journaled(&ports, 2);
+            force_checkpoint_install(&ports, &schedule);
+            // `deferred_rows` is now non-empty in memory (holding commands 1 and 2).
+            // Execute a Standard direct command commit (`DurabilityMode::Sync`).
+            commit_command_group(&ports, &[command_fixture_at(3)]);
+            // Drop without graceful close so no shutdown fold hides missing redb rows.
+        }
+        let segments: BTreeSet<u64> = locator_rows(&path.0)
+            .into_iter()
+            .filter(|(kind, _)| *kind == PROVENANCE_KIND)
+            .map(|(_, first)| first)
+            .collect();
+        assert_eq!(
+            segments,
+            BTreeSet::from([1, 2, 3]),
+            "Standard direct commit must write its own COMMAND_LOCATORS rows directly to redb"
+        );
+        assert_eq!(
+            raw_table_len(&path.0, "outbox_pending"),
+            3,
+            "Standard direct commit must write its own OUTBOX_PENDING row directly to redb"
+        );
+    }
+
+    // req: REC-005, TXN-042
+    #[test]
+    fn standard_materializations_advance_the_fold_watermark_to_the_head() {
+        let path = TestDatabasePath::new("standard-watermark-advances");
+        prepare_command_database(&path.0);
+        // 1. Standard direct commit after a deferring checkpoint advances watermark to 3.
+        {
+            let (controller, schedule) = RedbTestController::checkpoint_schedule();
+            let ports = open_operational_completed_fixture(
+                RedbStore::open_with_test_controller(&path.0, controller)
+                    .expect("open controlled store"),
+            );
+            seal_journaled(&ports, 1);
+            seal_journaled(&ports, 2);
+            force_checkpoint_install(&ports, &schedule);
+            commit_command_group(&ports, &[command_fixture_at(3)]);
+        }
+        assert_eq!(
+            raw_fold_watermark(&path.0),
+            Some(3),
+            "Standard direct transaction must advance META_COMMAND_ROW_FOLD_WATERMARK to 3"
+        );
+
+        // 2. Barrier drain (`complete_graceful_close`) when `deferred_rows` is already empty
+        //    still advances the active watermark across newly materialized suffix commands 4..=5.
+        {
+            let ports = open_operational_completed_fixture(
+                RedbStore::open(&path.0).expect("reopen at watermark 3"),
+            );
+            seal_journaled(&ports, 4);
+            seal_journaled(&ports, 5);
+            assert_eq!(
+                ports.complete_graceful_close().lifecycle(),
+                riffdb_storage_redb::GracefulLifecycleOutcomeV1::CleanCommitted
+            );
+        }
+        assert_eq!(
+            raw_fold_watermark(&path.0),
+            Some(5),
+            "barrier drain must advance META_COMMAND_ROW_FOLD_WATERMARK to 5"
+        );
+
+        // 3. Checkpoint batch ending with a `RetentionPrune` frame advances watermark to 6.
+        {
+            let (controller, schedule) = RedbTestController::checkpoint_schedule();
+            let mut ports = open_operational_completed_fixture(
+                RedbStore::open_with_test_controller(&path.0, controller)
+                    .expect("reopen controlled at watermark 5"),
+            );
+            deliver_all_pending(&mut ports);
+            force_checkpoint_install(&ports, &schedule);
+        }
+        {
+            let (controller, schedule) = RedbTestController::checkpoint_schedule();
+            let ports = open_operational_completed_fixture(
+                RedbStore::open_with_test_controller(&path.0, controller)
+                    .expect("reopen with sealed extent"),
+            );
+            seal_journaled(&ports, 6);
+            assert!(matches!(
+                ports
+                    .online_retention_step(locator_sequences(4), locator_sequences(256))
+                    .expect("prune step"),
+                OnlineRetentionStep::Advanced { .. }
+            ));
+            force_checkpoint_install(&ports, &schedule);
+        }
+        assert_eq!(
+            raw_fold_watermark(&path.0),
+            Some(6),
+            "checkpoint batch ending in RetentionPrune must advance META_COMMAND_ROW_FOLD_WATERMARK to 6"
+        );
+    }
+}

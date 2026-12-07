@@ -757,10 +757,30 @@ impl RedbOperationalPorts {
     ) -> Result<OnlineRetentionStep, StorageError> {
         let preparing = std::time::Instant::now();
         let prepared = match super::prepared::PreparedPrune::prepare(self, retain, allowance)? {
-            Ok(prepared) => prepared,
-            Err(hold) => {
+            super::prepared::PrepareOutcome::Ready(prepared) => prepared,
+            super::prepared::PrepareOutcome::Held(hold) => {
                 phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
                 return Ok(OnlineRetentionStep::Held(hold));
+            }
+            super::prepared::PrepareOutcome::FoldThrough(through) => {
+                match self.fold_standard_deferred_for_retention(through)? {
+                    Some(hold) => {
+                        phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
+                        return Ok(OnlineRetentionStep::Held(hold));
+                    }
+                    None => match super::prepared::PreparedPrune::prepare(self, retain, allowance)?
+                    {
+                        super::prepared::PrepareOutcome::Ready(prepared) => prepared,
+                        super::prepared::PrepareOutcome::Held(hold) => {
+                            phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
+                            return Ok(OnlineRetentionStep::Held(hold));
+                        }
+                        super::prepared::PrepareOutcome::FoldThrough(_) => {
+                            phases.preplan_us = elapsed_us(preparing, std::time::Instant::now());
+                            return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
+                        }
+                    },
+                }
             }
         };
         let waiting = std::time::Instant::now();
@@ -836,6 +856,19 @@ impl RedbOperationalPorts {
                 binding,
             )));
         }
+        if let Some(folded) = read
+            .open_table(META)
+            .map_err(table_error)?
+            .get(crate::layout::META_COMMAND_ROW_FOLD_WATERMARK)
+            .map_err(precommit_storage_error)?
+            .map(|row| crate::deferred_rows::decode_watermark(row.value()))
+            .transpose()?
+            && prepared.last > folded
+        {
+            phases.plan_us = elapsed_us(validating, std::time::Instant::now());
+            access.abort()?;
+            return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
+        }
         if !prepared.validate_and_stage(&access)? {
             phases.plan_us = elapsed_us(validating, std::time::Instant::now());
             access.abort()?;
@@ -864,6 +897,28 @@ impl RedbOperationalPorts {
             through: prepared.last,
             sequences: prepared.last - prepared.first + 1,
         })
+    }
+
+    fn fold_standard_deferred_for_retention(
+        &self,
+        through: u64,
+    ) -> Result<Option<OnlineRetentionHold>, StorageError> {
+        let _lease = self.shared.mutation_gate.acquire()?;
+        if self
+            .shared
+            .write_fenced
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.shared.cutover_sealed()
+        {
+            return Err(self.shared.fenced_write_refusal());
+        }
+        self.shared.poll_async_checkpoint_locked(false)?;
+        if self.shared.async_checkpoint_in_flight()? {
+            return Ok(Some(OnlineRetentionHold::CheckpointInFlight));
+        }
+        self.shared.publish_pending_journal_prefix()?;
+        self.shared.fold_standard_deferred_through(through)?;
+        Ok(None)
     }
 
     fn online_retention_step_with(

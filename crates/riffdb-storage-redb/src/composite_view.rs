@@ -855,6 +855,24 @@ impl RedbCompositeReadView {
         })
     }
 
+    /// Replaces only the underlying checkpoint root after a Standard deferred-row
+    /// fold commits without changing any frontier, suffix or changelog state.
+    pub(crate) fn with_folded_checkpoint_root(
+        &self,
+        root: crate::checkpoint_root::CheckpointRootOwner,
+    ) -> Result<Self, StorageError> {
+        let identity = checkpoint_identity(&root, self.overlay.checkpoint().terminal_frame_hash())?;
+        if &identity != self.overlay.checkpoint() {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        Ok(PreparedRedbCompositeRebase {
+            changelog: self.changelog.clone(),
+            root,
+            overlay: self.overlay.clone(),
+        }
+        .finish())
+    }
+
     pub(crate) fn resolve_point(
         &self,
         table: CompositeTableV1,

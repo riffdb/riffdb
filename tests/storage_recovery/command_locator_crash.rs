@@ -159,25 +159,46 @@ fn writer_row_segments(database: &Database) -> TestResult<u64> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_checkpoint_writes_exactly_the_rows_its_writer_derived() -> TestResult<()> {
     let mut database = Database::new("locator-writer-rows", Profile::Standard)?;
-    let daemon = database.spawn_with_scheduled_transitions(LOWERED_SCHEDULED_TRANSITIONS)?;
+    let transitions = LOWERED_SCHEDULED_TRANSITIONS.to_string();
+    let daemon = Daemon::spawn(
+        &database,
+        &[
+            (SCHEDULED_CHECKPOINT_TRANSITIONS, transitions.as_str()),
+            ("RIFFDB_TEST_STANDARD_FOLD_START_ENTRIES", "1024"),
+        ],
+    )?;
     let address = daemon.address()?;
     database.bootstrap_and_deploy(address).await?;
     let mut acknowledged = Vec::new();
     while writer_row_segments(&database)? == 0 {
         if database.next_command >= MAX_LOAD_COMMANDS {
-            return Err(failure("no checkpoint wrote the rows its writer derived"));
+            return Err(failure(
+                "no checkpoint folded the rows its writer derived into redb",
+            ));
         }
         acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
     }
-    daemon.shutdown()?;
-    let materialized = locators_match_commits(&database.database, "after the checkpoint")?;
-    if materialized == 0 {
-        return Err(failure("the checkpoint materialized no command"));
+    // Killed without graceful close so the redb rows proven below come from
+    // the checkpoint's own fold transaction rather than the shutdown barrier.
+    drop(daemon);
+    let (Some(folded), _) = fold_state(&database.database)? else {
+        return Err(failure("the checkpoint wrote no fold watermark"));
+    };
+    let checkpointed_tail =
+        locators_match_commits_through(&database.database, "at the checkpoint fold", Some(folded))?;
+    if checkpointed_tail == 0 || checkpointed_tail < folded {
+        return Err(failure(format!(
+            "the checkpoint materialized rows only through {checkpointed_tail}, watermark {folded}"
+        )));
     }
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database.verify_recovered(address, &acknowledged).await?;
     daemon.shutdown()?;
+    let materialized = locators_match_commits(&database.database, "after clean close")?;
+    if materialized < folded {
+        return Err(failure("clean close regressed materialized rows"));
+    }
     Ok(())
 }
 

@@ -29,6 +29,7 @@ use support::*;
 const OVERLAY_CEILING_ARM: &str = "RIFFDB_TEST_OVERLAY_CEILING_ARM";
 const CHECKPOINT_HOLD: &str = "RIFFDB_TEST_CHECKPOINT_HOLD";
 const STORAGE_EXHAUSTED_ARM: &str = "RIFFDB_TEST_STORAGE_EXHAUSTED_ARM";
+const STANDARD_OVERLAY_CEILING_BYTES: &str = "RIFFDB_TEST_STANDARD_OVERLAY_CEILING_BYTES";
 /// A low scheduled checkpoint trigger, so the armed storage exhaustion is
 /// reached by a few ordinary writes.
 const SCHEDULED_TRANSITIONS: &str = "8";
@@ -1052,4 +1053,88 @@ fn path_str(path: &Path) -> TestResult<&str> {
 
 fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// ADR-0420 Amendment 7 item 2 & decision 8: on a Standard store, unfolded
+/// `deferred_rows` bytes count toward the 256-MiB overlay ceiling. When
+/// `deferred_rows` + `composite_overlay` exceed the admission bound (even
+/// while `composite_overlay` alone lies well below it), writes wait for the
+/// in-flight checkpoint and refuse as `Overloaded` (`RDB-CAPACITY-0101`) at
+/// their deadline; releasing the checkpoint folds `deferred_rows` and frees
+/// headroom so later writes succeed.
+// req: TXN-042, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standard_deferred_rows_count_toward_overlay_ceiling_and_fold_under_pressure()
+-> TestResult<()> {
+    let mut database = Database::new("standard-deferred-ceiling", Profile::Standard)?;
+    let hold = database.root.join("checkpoint.hold");
+    // 256 KiB ceiling -> 128 KiB checkpoint/fold start, 192 KiB stage admission bound.
+    let daemon = Daemon::spawn(
+        &database,
+        &[
+            (STANDARD_OVERLAY_CEILING_BYTES, "262144"),
+            (CHECKPOINT_HOLD, path_str(&hold)?),
+            (SCHEDULED_CHECKPOINT_TRANSITIONS, SCHEDULED_TRANSITIONS),
+        ],
+    )?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    // 200 commands (~112 KiB of locator rows in `deferred_rows`, below the 128 KiB
+    // fold start, while checkpoints every 8 transitions keep `composite_overlay` tiny).
+    let mut acknowledged = database.write(address, 200, false).await?;
+
+    // Hold the next checkpoint in flight so `deferred_rows` (~112 KiB) stays unfolded.
+    hold_a_checkpoint(&mut database, address, &mut acknowledged, &hold).await?;
+
+    // Submit at most 10 writes (~95 KiB in `composite_overlay` alone, well below
+    // the 192 KiB stage bound, yet > 192 KiB once `deferred_rows` is counted).
+    let authenticated = database.authenticated()?;
+    let mut client = connect(address).await?;
+    let mut refusals = Vec::new();
+    for _ in 0..10 {
+        let index = database.next_command;
+        database.next_command += 1;
+        let started = Instant::now();
+        let metadata = authenticated
+            .clone()
+            .with_request_deadline(started + REQUEST_BUDGET);
+        let submitted = tokio::time::timeout(
+            REQUEST_BUDGET + ARRIVAL_SLACK,
+            execute(
+                &mut client,
+                Workload::Create,
+                index,
+                one_attempt(),
+                &metadata,
+            ),
+        )
+        .await
+        .map_err(|_| failure(format!("write {index} missed its deadline")))?;
+        match submitted {
+            Ok((_, commit_sequence)) => {
+                acknowledged.push(Acknowledged {
+                    workload: Workload::Create,
+                    index,
+                    commit_sequence,
+                });
+            }
+            Err(error) => {
+                refusals.push(codes(&error));
+                break;
+            }
+        }
+    }
+    if refusals.is_empty() {
+        return Err(failure(
+            "no RDB-CAPACITY-0101 refusal within 10 writes: Standard ignored deferred_rows bytes",
+        ));
+    }
+    assert_refusals(&refusals, &[OVERLOADED])?;
+
+    // Releasing the held checkpoint folds `deferred_rows` back to zero bytes,
+    // restoring full capacity so writes proceed cleanly.
+    release_checkpoint(&hold)?;
+    acknowledged.extend(database.write(address, 32, false).await?);
+    daemon.shutdown()?;
+    restart_and_verify(&mut database, &acknowledged).await
 }

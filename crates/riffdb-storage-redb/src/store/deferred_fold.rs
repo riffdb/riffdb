@@ -77,6 +77,99 @@ impl SharedRedb {
         Ok(())
     }
 
+    /// Folds deferred rows through `through` on a Standard source handle while
+    /// holding the mutation lease and with no async checkpoint in flight or
+    /// unpublished journal prefix pending, rebasing any active composite
+    /// publication onto the folded checkpoint root.
+    pub(crate) fn fold_standard_deferred_through(
+        self: &Arc<Self>,
+        through: u64,
+    ) -> Result<bool, StorageError> {
+        if self.write_fenced.load(Ordering::Acquire) {
+            return Err(self.fenced_write_refusal());
+        }
+        if self.deferred_rows.enabled() || !self.deferred_rows.checkpoints_defer() {
+            return Ok(false);
+        }
+        if self.async_checkpoint_in_flight()? {
+            return Ok(false);
+        }
+        let published = self.deferred_rows.current()?;
+        if published.is_empty() || published.watermark().is_none_or(|w| w >= through) {
+            return Ok(false);
+        }
+        let entries_before = published.entries();
+        let mut stage = crate::deferred_rows::Stage::new(published, &self.deferred_rows.limits);
+        let mut transaction = self.database.begin_write().map_err(transaction_error)?;
+        transaction.set_two_phase_commit(self.application_commit_profile.uses_two_phase());
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        if let Err(error) = stage.fold_through(&transaction, through) {
+            drop(transaction.abort());
+            if error.kind() == StorageErrorKind::CorruptData {
+                self.fence_writes(None);
+            }
+            return Err(error);
+        }
+        let entries_after = stage.base_entries();
+        let Some(snapshot) = stage.finish() else {
+            drop(transaction.abort());
+            return Ok(false);
+        };
+        self.deferred_rows.stage(snapshot)?;
+        let committed = self.commit_durable(transaction);
+        let unconsumed = self.deferred_rows.take_staged();
+        committed?;
+        if unconsumed?.is_some() {
+            self.fence_writes(None);
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        self.deferred_rows
+            .note_fold(entries_before.saturating_sub(entries_after));
+        let root = self.capture_checkpoint_root()?;
+        let current = self
+            .composite_publication
+            .read()
+            .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?
+            .as_ref()
+            .map(crate::composite_view::RedbCompositePublication::capture)
+            .transpose()?;
+        if let Some(current) = current {
+            let successor = riffdb_types::OwnedCapacitySharedV1::new(
+                current.with_folded_checkpoint_root(root.clone())?,
+            );
+            let mut private = self
+                .private_composite_frontier
+                .lock()
+                .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
+            if private
+                .as_ref()
+                .is_none_or(|private| !private.same_allocation(&current))
+            {
+                self.fence_writes(None);
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
+            let publication = self
+                .composite_publication
+                .read()
+                .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
+            publication
+                .as_ref()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
+                .publish_rebased(&current, successor.clone())?;
+            *private = Some(successor);
+        }
+        let mut frontier = self
+            .durable_read_frontier
+            .write()
+            .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
+        if frontier.is_some() {
+            *frontier = Some(root);
+        }
+        Ok(true)
+    }
+
     /// Amendment 5 item 3: derives the rows of every segment and standalone
     /// intent past the fold watermark into the map, from `COMMITS`, `OUTBOX`
     /// and the current `OUTBOX_STATUS`. The suffix is bounded by the fold's

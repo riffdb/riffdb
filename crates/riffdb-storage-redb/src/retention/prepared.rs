@@ -10,6 +10,12 @@ use std::sync::Arc;
 
 type ObservedRows = BTreeMap<(JournalTable, Vec<u8>), Option<Vec<u8>>>;
 
+pub(crate) enum PrepareOutcome {
+    Ready(PreparedPrune),
+    Held(OnlineRetentionHold),
+    FoldThrough(u64),
+}
+
 pub(crate) struct PreparedPrune {
     pub(super) first: u64,
     pub(super) last: u64,
@@ -125,9 +131,16 @@ impl PreparedPrune {
         ports: &RedbOperationalPorts,
         retain: NonZeroU64,
         allowance: u64,
-    ) -> Result<Result<Self, OnlineRetentionHold>, StorageError> {
+    ) -> Result<PrepareOutcome, StorageError> {
         let read = ports.begin_composite_read()?;
         let derived = ports.begin_derived_read()?;
+        let fold_watermark = read
+            .read_value(
+                JournalTable::Meta,
+                crate::layout::META_COMMAND_ROW_FOLD_WATERMARK.as_bytes(),
+            )?
+            .map(|bytes| crate::deferred_rows::decode_watermark(&bytes))
+            .transpose()?;
         let mut views = PreparedViews::new(&read);
         let watermark = views
             .observe(JournalTable::Meta, META_RETENTION_WATERMARK.as_bytes())?
@@ -162,7 +175,7 @@ impl PreparedPrune {
             .unwrap_or(0)
             .saturating_sub(retain.get());
         if current >= target {
-            return Ok(Err(OnlineRetentionHold::TargetReached));
+            return Ok(PrepareOutcome::Held(OnlineRetentionHold::TargetReached));
         }
         let (limit, mut binding) = compute_max_permissible_watermark(&fences);
         let mut limit = limit.unwrap_or(0).min(target);
@@ -177,7 +190,7 @@ impl PreparedPrune {
             binding = RetentionFenceBinding::SourcePrefixClosure;
         }
         if limit <= current {
-            return Ok(Err(OnlineRetentionHold::Fenced(binding)));
+            return Ok(PrepareOutcome::Held(OnlineRetentionHold::Fenced(binding)));
         }
         let first = current
             .checked_add(1)
@@ -224,13 +237,27 @@ impl PreparedPrune {
             });
             if end > limit {
                 if last == current && limit < target {
-                    return Ok(Err(OnlineRetentionHold::Fenced(binding)));
+                    return Ok(PrepareOutcome::Held(OnlineRetentionHold::Fenced(binding)));
                 }
                 break;
             }
             if end > current.saturating_add(allowance)
                 && (last > current || end - current > ONLINE_RETENTION_STEP_SEQUENCES)
             {
+                break;
+            }
+            // ADR-0420 Amendment 5 item 4 & Amendment 7 item 3: a prune step
+            // covers only sequences at or below the durable fold watermark so
+            // journal recovery against raw redb always finds the before-images
+            // of its locator deletes.
+            if let Some(folded) = fold_watermark
+                && end > folded
+            {
+                if last == current {
+                    return Ok(PrepareOutcome::FoldThrough(
+                        limit.min(current.saturating_add(allowance)).max(end),
+                    ));
+                }
                 break;
             }
             command_bytes = command_bytes.saturating_add(canonical.len());
@@ -255,7 +282,7 @@ impl PreparedPrune {
                     .flat_map(|command| command.events())
                 {
                     if !delivered(&views, event.event_id())? {
-                        return Ok(Err(OnlineRetentionHold::Fenced(
+                        return Ok(PrepareOutcome::Held(OnlineRetentionHold::Fenced(
                             RetentionFenceBinding::UndeliveredOutboxLowWater,
                         )));
                     }
@@ -272,7 +299,7 @@ impl PreparedPrune {
             }
         }
         if last == current {
-            return Ok(Err(OnlineRetentionHold::RowBoundary));
+            return Ok(PrepareOutcome::Held(OnlineRetentionHold::RowBoundary));
         }
         let mut additional = Vec::new();
         let (lower, upper) = event_keyed_range_bounds(first, last);
@@ -294,7 +321,7 @@ impl PreparedPrune {
                             .map_err(|_| storage_error(StorageErrorKind::CorruptData))?,
                     )?
                 {
-                    return Ok(Err(OnlineRetentionHold::Fenced(
+                    return Ok(PrepareOutcome::Held(OnlineRetentionHold::Fenced(
                         RetentionFenceBinding::UndeliveredOutboxLowWater,
                     )));
                 }
@@ -473,7 +500,7 @@ impl PreparedPrune {
                 .map_err(crate::error::codec_error)?
                 .as_bytes(),
         )?;
-        Ok(Ok(Self {
+        Ok(PrepareOutcome::Ready(Self {
             first,
             last,
             incarnation,

@@ -3762,6 +3762,9 @@ impl RedbOperationalPorts {
                 return Err(error);
             }
         };
+        if journal_checkpoint.is_some() {
+            transaction.note_locators_written();
+        }
         // ADR-0420 Amendments 5 and 6: under this lease the published map is
         // exactly the one paired with the root this transaction began from.
         if self.shared.deferred_rows.enabled() {
@@ -3770,7 +3773,7 @@ impl RedbOperationalPorts {
                 &self.shared.deferred_rows.limits,
             ));
         } else if let Some(folded) = standard_fold {
-            transaction.defer_derived_rows(folded);
+            transaction.install_drained_fold(folded);
         }
         Ok(Some(RedbWriteAccess {
             shared: Arc::clone(&self.shared),
@@ -5241,7 +5244,7 @@ impl SharedRedb {
         // first folds every row the checkpoints deferred, so no mutation in
         // the suffix meets a row the map still holds. The folded map is
         // installed with this root.
-        let standard_fold = match self.fold_for_standard_direct(&transaction) {
+        let mut standard_fold = match self.fold_for_standard_direct(&transaction) {
             Ok(folded) => folded,
             Err(error) => {
                 let _ = transaction.abort();
@@ -5293,6 +5296,24 @@ impl SharedRedb {
         }
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-staged");
+        if let Some(stage) = standard_fold.as_mut() {
+            let head = match crate::deferred_rows::write_transaction_materialized_head(&transaction)
+            {
+                Ok(head) => head,
+                Err(error) => {
+                    let _ = transaction.abort();
+                    self.restore_journal_runtime(runtime)?;
+                    return Err(error);
+                }
+            };
+            if stage.watermark().is_some_and(|w| w < head)
+                && let Err(error) = stage.advance_to(&transaction, head)
+            {
+                let _ = transaction.abort();
+                self.restore_journal_runtime(runtime)?;
+                return Err(error);
+            }
+        }
         if let Some(snapshot) = standard_fold.and_then(crate::deferred_rows::Stage::finish)
             && let Err(error) = self.deferred_rows.stage(snapshot)
         {
@@ -5774,7 +5795,7 @@ impl SharedRedb {
         }))
     }
 
-    fn async_checkpoint_in_flight(&self) -> Result<bool, StorageError> {
+    pub(crate) fn async_checkpoint_in_flight(&self) -> Result<bool, StorageError> {
         self.journal_checkpoint
             .lock()
             .map(|checkpoint| checkpoint.is_some())
@@ -5893,7 +5914,10 @@ impl SharedRedb {
         Ok(stage)
     }
 
-    fn poll_async_checkpoint_locked(self: &Arc<Self>, wait: bool) -> Result<(), StorageError> {
+    pub(crate) fn poll_async_checkpoint_locked(
+        self: &Arc<Self>,
+        wait: bool,
+    ) -> Result<(), StorageError> {
         {
             let mut checkpoint = match self.journal_checkpoint.lock() {
                 Ok(checkpoint) => checkpoint,
@@ -6377,7 +6401,7 @@ impl SharedRedb {
             && !current.reanchor_required
             && current.suffix_transitions < journal_checkpoint_start_transitions()
             && current.suffix_bytes < JOURNAL_CHECKPOINT_START_BYTES
-            && overlay_bytes < JOURNAL_CHECKPOINT_START_OVERLAY_BYTES
+            && overlay_bytes < crate::store::journal_runtime::checkpoint_start_overlay_bytes()
         {
             return Ok(None);
         }

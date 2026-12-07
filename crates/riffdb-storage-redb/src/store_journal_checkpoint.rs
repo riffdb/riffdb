@@ -55,6 +55,7 @@ impl SharedRedb {
         // deferring Standard store, staged in the map for the fold
         // (Amendment 7 item 1).
         let mut locator_rows = Vec::new();
+        let mut direct_locator_tail = batch.checkpoint_sequence;
         let mut deferral = self.checkpoint_deferral(&transaction)?;
         // The batch is one redb transaction: no state between two of its frames
         // is durable or visible. The physical roots, including the terminal
@@ -262,7 +263,15 @@ impl SharedRedb {
                         if let Some(stage) = deferral.as_mut() {
                             stage.fold_through(&transaction, u64::MAX)?;
                         }
-                        insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
+                        if !locator_rows.is_empty() {
+                            insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
+                            direct_locator_tail = last_sequence;
+                        }
+                        if let (Some(stage), Some(covered)) = (deferral.as_mut(), last_sequence)
+                            && stage.watermark().is_some_and(|w| w < covered.get())
+                        {
+                            stage.advance_to(&transaction, covered.get())?;
+                        }
                     }
                     crate::journal::apply_validated_composite_mutation(&transaction, mutation)
                         .map_err(journal_io_error)?;
@@ -316,13 +325,16 @@ impl SharedRedb {
             last_hash = frame.frame_hash;
         }
         match deferral.as_mut() {
-            // Amendment 7 item 2: at the start bound the map folds in this
-            // transaction with this batch's rows, all sorted, and the
-            // watermark covers the batch.
+            // Amendment 7 item 2: at the start bound or byte trigger the map
+            // folds in this transaction with this batch's rows, all sorted,
+            // and the watermark covers the batch.
             Some(stage)
                 if !locator_rows.is_empty()
-                    && stage.base_entries().saturating_add(locator_rows.len())
-                        >= self.deferred_rows.limits.fold_start_entries() =>
+                    && (stage.base_entries().saturating_add(locator_rows.len())
+                        >= self.deferred_rows.limits.fold_start_entries()
+                        || stage.base_bytes().saturating_add(
+                            crate::deferred_rows::locator_rows_accounted_bytes(&locator_rows),
+                        ) >= self.deferred_rows.limits.writer_wait_bytes()) =>
             {
                 stage.fold_through(&transaction, u64::MAX)?;
                 insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
@@ -334,11 +346,20 @@ impl SharedRedb {
             Some(stage) if !locator_rows.is_empty() => stage_locator_rows(
                 &transaction,
                 stage,
-                batch.checkpoint_sequence,
+                direct_locator_tail,
                 batch.last_sequence,
                 &locator_rows,
             )?,
-            _ => insert_sorted_locator_rows(&transaction, &mut locator_rows)?,
+            Some(stage) => {
+                insert_sorted_locator_rows(&transaction, &mut locator_rows)?;
+                if stage.base_entries() == 0
+                    && let Some(last) = batch.last_sequence
+                    && stage.watermark().is_some_and(|w| w < last.get())
+                {
+                    stage.advance_to(&transaction, last.get())?;
+                }
+            }
+            None => insert_sorted_locator_rows(&transaction, &mut locator_rows)?,
         }
         if last_sequence != batch.last_sequence
             || last_administration_sequence != batch.last_administration_sequence
@@ -513,9 +534,10 @@ impl SharedRedb {
             return Ok(None);
         }
         // Under the lease, with no checkpoint running, the published map
-        // is the current root's.
+        // is the current root's. Track any active watermark even when the map
+        // is currently empty so newly materialized segments advance it.
         let published = self.deferred_rows.current()?;
-        if published.is_empty() {
+        if published.is_empty() && published.watermark().is_none() {
             return Ok(None);
         }
         let mut stage = crate::deferred_rows::Stage::new(published, &self.deferred_rows.limits);
