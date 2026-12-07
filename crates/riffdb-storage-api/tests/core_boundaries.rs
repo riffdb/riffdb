@@ -257,6 +257,30 @@ fn sealed_entity_postimage_materializes_without_reencoding_or_deep_clone() {
     );
 }
 
+// req: RAP-004
+#[test]
+fn durable_entity_decode_does_not_materialize_unrelated_business_fields() {
+    let writer = plan(1);
+    let original = StoredEntityRecordV1::new(
+        target(1),
+        EntityVersion::first(),
+        writer.contract_version(),
+        DurableKeySchemaBindingV1::from_plan(&writer),
+        payload_record(64 * 1024),
+    )
+    .expect("stored record");
+    let encoded = riffdb_storage_api::encode_entity_record_v1(&original).expect("encode");
+    let decoded = riffdb_storage_api::decode_entity_record_v1(encoded.as_bytes())
+        .expect("decode")
+        .into_parts().0;
+
+    assert!(!decoded.test_has_materialized_fields(), "durable read decoded the entire row before policy");
+    assert_eq!(decoded.fields_encoded(), original.fields_encoded());
+    assert_eq!(decoded, original);
+    assert!(!decoded.test_has_materialized_fields(), "row identity eagerly decoded the entire row");
+    assert_eq!(decoded.fields(), original.fields());
+}
+
 #[test]
 fn evaluated_command_rejects_noncanonical_mutation_order() {
     let plan = plan(1);

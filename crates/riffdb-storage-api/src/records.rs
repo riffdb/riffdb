@@ -243,6 +243,13 @@ impl StoredEntityRecordV1 {
         &self.schema_binding
     }
 
+    /// Whether all durable fields have been materialized.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn test_has_materialized_fields(&self) -> bool {
+        true
+    }
+
     /// Borrows all canonical fields, including compatible unknown fields.
     #[must_use]
     pub fn fields(&self) -> &CanonicalRecord {
