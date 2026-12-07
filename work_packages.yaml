@@ -46750,6 +46750,8 @@ work_packages:
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
   - crates/riffdb-query-executor/**
+  - crates/riffdb-columnar/src/query.rs
+  - crates/riffdb-catalog/src/event_replay_acknowledgement.rs
   - crates/riffdb-query-ir/**
   - crates/riffdb-projection/**
   - crates/riffdb-outbox/**
