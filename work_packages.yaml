@@ -46736,6 +46736,7 @@ work_packages:
   - crates/riffdb-server/**
   - crates/riffdb-api-grpc/**
   - crates/riffdb-api-mcp/**
+  - crates/riffdb-mcp-stdio/src/backend.rs
   - crates/riffdb-cli/**
   - crates/riffdb-client-rust/**
   - crates/riffdb-client-python-native/**
