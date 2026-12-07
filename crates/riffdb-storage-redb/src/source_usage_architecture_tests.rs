@@ -865,8 +865,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-983 (771bdb33b): `require_fresh_v3_origin` now
         // classifies the origin oneof before decoding it, a read with no
         // write transaction or table open, so the argument is unchanged.
+        // Renewed for WP-1014 (ADR-0419): imports `redb::ReadableTable as _`;
+        // no table recipe changed.
         "native_source_fresh.rs",
-        "eba25d783d95a403841b6fbd2f69f0a761b424e5a2b2c364efd9bc586039c383",
+        "323df72fcd15d1b406b60a239b09734306a29a833c7bb85a2e9484d40bf71557",
     ),
     (
         "source_usage_fresh.rs",
@@ -1005,8 +1007,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // checkpoint-start checks include Standard deferred-row bytes, and
         // `RedbWriteAccess::read_command_range_reverse` reads `COMMITS` in
         // reverse; no source-table recipe changed.
+        // Renewed for WP-1014 (ADR-0419): mechanical redb 5.0 port
+        // (`redb::BackendError` on `ExternalKillBarrierFileBackend`, infallible
+        // `FileBackend::new`, and four `.range(` calls without key turbofish);
+        // no table recipe changed.
         "store.rs",
-        "61e2e73ae98fb1a23e38f713ae51acd53f4502caefa50cb5fa1a7223b16221a8",
+        "4f568a74cd71c3cd33bbda01b7d1c2e4184840e4d8c664e6843ed4910fb863b5",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
@@ -1056,7 +1062,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "5cc4fbd9b4ef46c8633c6d05482dc2dec1453c43479ac04010311a1178b649b0",
     ),
     (
+        // Renewed for WP-1014 (ADR-0419): `std::convert::identity` drops the
+        // `None`-arm borrow of `meta`, and two read ranges drop their key
+        // turbofish; no table recipe changed.
         "validated_prefix.rs",
-        "28ecd4f67d912c084eff54e72d45eb24639f9fe37e08ca763dcf7c864a76a92e",
+        "b05368a17305aed6146ac1ac3dca104226ac191ebbccb79ebdac6af805355427",
     ),
 ];
