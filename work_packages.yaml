@@ -45954,7 +45954,7 @@ work_packages:
       one changed recheck per direction (OBL-0424-5);
       a_hidden_read_row_answers_absent_whatever_its_size and
       a_hidden_delete_row_answers_absent_whatever_its_cascade_holds (OBL-0424-9 and 10,
-      Amendment 1 and proposed Amendment 8 at dfcd6d510 under the 4 MiB write-graph bound), RED at
+      Amendment 1 and Amendment 8 accepted 2026-12-07 at 48d262332 under the 4 MiB write-graph bound), RED at
       c445b5471 where the hidden row answered ResourceLimit, GREEN with the decision taken in the
       read view, and each with a visible-row control that still answers ResourceLimit. Amendment 2 in the same file:
       a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size and
@@ -46925,8 +46925,6 @@ work_packages:
     - Store writer identity advances to epoch 2, layout 1, minimum reader 7, writer 7 under
       ADR-0399 decision 2, with regenerated durable format manifest and version topology.
     hazards:
-    - Proposed ADR-0424 Amendment 8 (dfcd6d510) updates OBL-0424-10 for the 4 MiB write-graph
-      bound and requires human acceptance before merge.
     - Downstream adapters riffdb-langgraph (PutCheckpointWithBlobs, PutCheckpointBlobs,
       PutCheckpointWrites) and riffdb-mlflow (LogBatch) declare batch write graphs above 4 MiB and
       must lower their batch maxima when adopting this contract compiler.

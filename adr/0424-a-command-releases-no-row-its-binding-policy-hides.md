@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-04
 accepted: "2026-12-04"
-acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651; Amendment 2 accepted in session, 2026-12-05, exact text as it stands at b53d97e26; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at 15b0bfd07; Amendment 4 accepted in session, 2026-12-05, exact text as it stands at f71dbd541; Amendment 5 accepted in session, 2026-12-05, exact text as it stands at 4c234b6bd; Amendment 6 accepted in session, 2026-12-05, exact text as it stands at 4dcea8cc1; Amendment 7 accepted in session, 2026-12-05, exact text as it stands at 6e9b2e0cd'
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651; Amendment 2 accepted in session, 2026-12-05, exact text as it stands at b53d97e26; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at 15b0bfd07; Amendment 4 accepted in session, 2026-12-05, exact text as it stands at f71dbd541; Amendment 5 accepted in session, 2026-12-05, exact text as it stands at 4c234b6bd; Amendment 6 accepted in session, 2026-12-05, exact text as it stands at 4dcea8cc1; Amendment 7 accepted in session, 2026-12-05, exact text as it stands at 6e9b2e0cd; Amendment 8 accepted in session, 2026-12-07, exact text as it stands at 48d262332 ("I accept the amendment")'
 requires: [ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
 amends:
   - ADR-0111 "Writes prove current-row and successor-row authority", by making the transaction-current verifier also prove the authority under which each present protected row was observed, and by answering a row that authority hides with its binding's declared absence outcome (decisions 1 to 4).
@@ -420,7 +420,7 @@ transition to the write-set sizing only when the hidden child has evidence.
    - `hidden_cascade_vector_evidence_never_tips_a_bound`: at the write margin and at the evidence
      read-target margin, hidden children with and without evidence give the same answer as none.
 
-### Amendment 8: the second Amendment 1 proof under the 4 MiB write-graph bound (proposed 2026-12-06)
+### Amendment 8: the second Amendment 1 proof under the 4 MiB write-graph bound (accepted 2026-12-07)
 
 Amendment 1 item 5's second proof (`OBL-0424-10`) has a cascade parent's children alone exceed
 the 16 MiB read-state bound. ADR-0039 Amendment 2 decision 6 and SPEC `DEL-004` refuse at
