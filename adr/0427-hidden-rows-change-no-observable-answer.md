@@ -5,17 +5,18 @@ status: accepted
 tier: guarantee
 date: 2026-12-05
 accepted: "2026-12-05"
-acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac'
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendment 1 accepted in session, 2026-12-07 ("Approve exact amendment")'
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.
-requires: [ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0080, ADR-0086, ADR-0174, ADR-0062, ADR-0391, ADR-0004, ADR-0339]
+requires: [ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0080, ADR-0086, ADR-0174, ADR-0062, ADR-0391, ADR-0004, ADR-0339, ADR-0217]
 amends:
   - ADR-0111 "Security", by replacing "Timing and cardinality inference remain subject to the existing stated policy boundary" with decisions 1 to 7.
   - ADR-0116 "Hidden-event checkpoint and replay semantics", by reading "never receives a hidden event ID, sequence, or gap" as no hidden event position and no gap beyond commit volume (decisions 5(d) and 6), by charging its candidate ceiling with hidden candidates only, and by letting a bounded-progress result carry the visible items found before the ceiling in place of "with no visible item" (decision 7).
   - ADR-0174 decision 1, decision 5 and "Security", by charging a protected caller's hidden candidates and their provider work to the hidden-work ceiling, answered by decision 7, and by excepting decision 7's answer from "Unauthorized rows affect no count, overflow detail".
   - ADR-0425 decisions 3 and 8, by counting only hidden candidates toward the 256 inspection ceiling and charging them as hidden work, not to the 4,096 read targets or other command budgets (decision 7).
   - ADR-0086 decision 7, by withholding ProjectionBuilding and ProjectionRebuilding progress from a protected caller and answering its ProjectionDegraded reason MAINTENANCE_BACKLOG as APPLY_LAG_SLO (decision 5(d)).
+  - ADR-0217, as stated in Amendment 1 for principal-filtered exports governed by row policy.
 supersedes: []
 requirements: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
 packages: [WP-1026]
@@ -172,6 +173,15 @@ scopes stored outcomes.
     visible to the caller."
     RAP-006 gains: "Hidden work is charged only to the fixed hidden-work ceilings of ADR-0427
     decision 7."
+
+## Amendment 1 — Protected application exports
+
+For principal-filtered exports governed by row policy, ADR-0427 decision 7 replaces ADR-0217’s
+combined public-page work ceiling. A protected event page may use the captured snapshot’s ordered
+event locators, verifying each locator against the same snapshot’s authoritative event. Its private
+continuation may retain the last verified event key. ADR-0217’s per-source-call bounds, provenance
+order, and opaque public cursor continue to apply. Whole-application export continues to use
+ADR-0217.
 
 ## Options considered
 
