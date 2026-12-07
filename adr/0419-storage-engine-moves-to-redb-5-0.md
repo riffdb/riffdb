@@ -11,10 +11,20 @@ amends: []
 supersedes: []
 requirements: [STO-001, STO-020, STO-021, REC-001]
 packages: [WP-1014]
-# The format proof exists now. The lock and performance proofs are added at
-# WP-1014 closure, as ADR-0418 does: planned proofs are named under Checks.
-obligations: []
-# ADR-0419-O1 (proof a_store_written_by_the_redb_4_engine_opens_and_round_trips_under_redb_5, owner WP-1014) is declared by WP-1014 when its proof lands.
+# Obligations declared at WP-1014 closure, as ADR-0418 does.
+obligations:
+  - id: ADR-0419-O1
+    package: WP-1014
+    proof: a_store_written_by_the_redb_4_engine_opens_and_round_trips_under_redb_5
+    says: Clean and SIGKILL-dirty stores written by a main redb 4.4 build open, verify all 13 authoritative table row counts and the redb 4.4 authority digest, refuse non-repairing dirty opens with RepairAborted, repair, round-trip a redb 5.0 write, and reopen unchanged without bumping RiffDB format identity.
+  - id: ADR-0419-O2
+    package: WP-1014
+    proof: a_live_daemon_refuses_second_process_offline_maintenance_opens
+    says: While a real riffdbd daemon holds a store under production durability, a second process's daemon start, offline CLI capability inventory, compaction, retention status and prune, RedbStore::open, redb::Database::open, and redb::ReadOnlyDatabase::open are all refused cleanly without corrupting the store, and an offline status view blocks a concurrent daemon open.
+  - id: ADR-0419-O3
+    package: WP-1014
+    proof: c3d_redb5_perf_surface_gate_holds
+    says: On the C3D benchmark host across five interleaved perf-surface pairs at 32 clients under Standard durability, the redb 5.0 build's base-row write throughput is at least main's with write_p99_ms and writer_busy_us_per_doc no worse than run-to-run spread.
 review_triggers:
   - The redb file format version, page layout, or region header changes, or any table key or value type gains a fixed-width or Option encoding redb 5 encodes differently from redb 4.4.
   - A RiffDB exclusion that must keep a redb engine off a file takes a whole-file flock without redb's full-range lock, or a redb engine opens a file that RiffDB custody holds.
