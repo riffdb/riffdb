@@ -45954,7 +45954,7 @@ work_packages:
       one changed recheck per direction (OBL-0424-5);
       a_hidden_read_row_answers_absent_whatever_its_size and
       a_hidden_delete_row_answers_absent_whatever_its_cascade_holds (OBL-0424-9 and 10,
-      Amendment 1 and proposed Amendment 8 at c21bea4b6 under the 4 MiB write-graph bound), RED at
+      Amendment 1 and proposed Amendment 8 at dfcd6d510 under the 4 MiB write-graph bound), RED at
       c445b5471 where the hidden row answered ResourceLimit, GREEN with the decision taken in the
       read view, and each with a visible-row control that still answers ResourceLimit. Amendment 2 in the same file:
       a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size and
@@ -45964,7 +45964,11 @@ work_packages:
       Amendment 4 (OBL-0424-13):
       a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal, RED at cdbf193f1
       with AuthorizationDenied for the undeletable hidden child, GREEN with the cascade refusal,
-      and a deletable hidden child deleted with its parent. Amendment 5 (OBL-0424-14):
+      and a deletable hidden child deleted with its parent;
+      an_unprotected_cascade_parent_rechecks_its_protected_children_before_commit, RED with
+      AuthorizationDenied when observation_authority discarded ObservationRead on an unprotected
+      parent plan, GREEN rechecking revoked and granted child Delete and Read relationships and
+      inactive stored capabilities across the 0-mutation cut-off path. Amendment 5 (OBL-0424-14):
       hidden_cascade_children_never_tip_the_read_state_bound, RED at 62adc2203 with ResourceLimit
       for one hidden child at the margin where none deleted the folder, GREEN with the same answer
       for 0, 1 and 12 hidden children at the margin and one byte past it.
@@ -46129,6 +46133,12 @@ work_packages:
       its binding at once, as the write bound does, so the runtime answers that binding's
       declared cascade refusal. A visible predecessor is not decided by Delete in the read view;
       the commit-time transition still refuses it with AuthorizationDenied.
+    - (review fix) observation_authority retains ObservationRead whenever present even when the
+      plan binds only an unprotected cascade parent, failing closed as Integrity if decisions are
+      missing for a protected plan or protected cascade target; plan_reads_relationship_evidence
+      includes DeleteCheckModeV1::Cascade child entities so relationship-bearing cascade deletes
+      never stage detached; and recheck_row_policy plus entry_lookups propagate
+      InvalidRelationshipPlan and RowPolicyVerdictV1::Integrity as Integrity ahead of denials.
     - (Amendment 5) The admission request marks the delete bindings' cascade ranges as cascade
       discovery (SnapshotRequest::with_cascade_discovery_ranges), and the predecessor reread keeps
       the marks. Their entries, and every held, released or unread cascade predecessor with its
@@ -46893,7 +46903,7 @@ work_packages:
       RDB-C020 command_write_graph_bytes source-spanned snapshot and semantic assertion, and
       high_cardinality_collections BLK-069 compile boundaries. Decision 7 writer identity
       (crates/riffdb-storage-api, crates/riffdb-storage-redb, tests/replication_follower.rs):
-      release format markers advanced to epoch 2, layout 1, minimum reader 6, writer 6, refusing
+      release format markers advanced to epoch 2, layout 1, minimum reader 7, writer 7, refusing
       earlier stores before engine open with RDB-FORMAT-0101. Crash recovery
       (tests/storage_recovery/in_place_checkpoint_crash.rs):
       near_limit_journal_frame_recovers_after_kill_and_restart and
@@ -46912,13 +46922,13 @@ work_packages:
       min(declared_max, 1 MiB) or aggregate_bytes, events once, cascade declared deletes once,
       outbox entries as references) with MAX_COLLECTION_COMMAND_GRAPH_BYTES_V1 lowered to 8 MiB at
       both compilation and bundle validation.
-    - Store writer identity advances to epoch 2, layout 1, minimum reader 6, writer 6 under
+    - Store writer identity advances to epoch 2, layout 1, minimum reader 7, writer 7 under
       ADR-0399 decision 2, with regenerated durable format manifest and version topology.
     hazards:
-    - Proposed ADR-0424 Amendment 8 (c21bea4b6) updates OBL-0424-10 for the 4 MiB write-graph
+    - Proposed ADR-0424 Amendment 8 (dfcd6d510) updates OBL-0424-10 for the 4 MiB write-graph
       bound and requires human acceptance before merge.
     - Downstream adapters riffdb-langgraph (PutCheckpointWithBlobs, PutCheckpointBlobs,
       PutCheckpointWrites) and riffdb-mlflow (LogBatch) declare batch write graphs above 4 MiB and
       must lower their batch maxima when adopting this contract compiler.
-    - Stores written by writer 5 or earlier are refused before engine open with RDB-FORMAT-0101 and
+    - Stores written by writer 6 or earlier are refused before engine open with RDB-FORMAT-0101 and
       must be recreated from contract source and application data pre-1.0.

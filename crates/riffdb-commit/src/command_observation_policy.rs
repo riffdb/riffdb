@@ -14,10 +14,12 @@
 
 use riffdb_catalog::{CommandPolicyObservationV1, CommandPolicyPositions, ResolvedExecutablePlan};
 use riffdb_contract_ir::{
-    BindingMode, RowPolicyExpressionNodeV1, RowPolicyOperandV1, RowPolicyOperationV1,
-    RowPolicyValueSourceV1,
+    BindingMode, DeleteCheckModeV1, RowPolicyExpressionNodeV1, RowPolicyOperandV1,
+    RowPolicyOperationV1, RowPolicyValueSourceV1,
 };
-use riffdb_policy::AuthorizedCommandRowPolicyContextV1;
+use riffdb_policy::{
+    AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1, RowPolicyVerdictV1,
+};
 use riffdb_storage_api::{
     EntityObservationPosition, IndexRangeTarget, SnapshotCascadeCutOff, SnapshotCascadeDecision,
     SnapshotObservationDecider, SnapshotPolicyEvidence, SnapshotRequest, SnapshotRowVisibility,
@@ -157,10 +159,10 @@ pub(crate) fn plan_binds_protected(resolved: &ResolvedExecutablePlan) -> bool {
         })
 }
 
-/// Whether any row policy over an entity the plan binds or validates reads
-/// relationship rows (an indexed `exists`). Those rows are policy evidence,
-/// outside the read set, so binding keys cannot prove such a command
-/// independent of the commands staged before it in one writer group.
+/// Whether any row policy over an entity the plan binds, validates, or
+/// cascades to reads relationship rows (an indexed `exists`). Those rows are
+/// policy evidence, outside the read set, so binding keys cannot prove such a
+/// command independent of the commands staged before it in one writer group.
 pub(crate) fn plan_reads_relationship_evidence(resolved: &ResolvedExecutablePlan) -> bool {
     let plan = resolved.plan();
     let policies = resolved.bundle().bundle().row_policies().policies();
@@ -181,6 +183,12 @@ pub(crate) fn plan_reads_relationship_evidence(resolved: &ResolvedExecutablePlan
             .root_validation_reads()
             .iter()
             .any(|read| reads_relationship(read.entity_type()))
+        || plan.delete_checks().iter().any(|check| match check.mode() {
+            DeleteCheckModeV1::Cascade { relationships } => relationships
+                .into_iter()
+                .any(|relationship| reads_relationship(relationship.source_entity())),
+            _ => false,
+        })
 }
 
 /// Decision 3: the capability's row-policy grant must name every protected
@@ -321,42 +329,54 @@ fn policy_fields(
     .map_err(|_| ())
 }
 
+type EntryLookupPair = (
+    Option<Vec<TransactionCurrentPolicyLookupV1>>,
+    Option<Vec<TransactionCurrentPolicyLookupV1>>,
+);
+
 /// Lookups of one entry: its operation's, then Read's when a denial of a
 /// mutate or delete row depends on whether the principal may read it.
 fn entry_lookups(
     context: &AuthorizedCommandRowPolicyContextV1,
     entry: &ObservationEntry,
-) -> (
-    Option<Vec<TransactionCurrentPolicyLookupV1>>,
-    Option<Vec<TransactionCurrentPolicyLookupV1>>,
-) {
-    let lookups = |operation| {
-        let lookups = context
-            .relationship_lookups(
-                entry.entity,
-                operation,
-                Some(&entry.fields),
-                Some(&entry.fields),
-            )
-            .ok()?;
-        lookups
-            .iter()
-            .map(|lookup| {
+) -> Result<EntryLookupPair, ()> {
+    let lookups = |operation| -> Result<Option<Vec<TransactionCurrentPolicyLookupV1>>, ()> {
+        let lookups = match context.relationship_lookups(
+            entry.entity,
+            operation,
+            Some(&entry.fields),
+            Some(&entry.fields),
+        ) {
+            Ok(lookups) => lookups,
+            // A plan that cannot derive its own relationship lookups is an
+            // integrity defect, never a policy denial.
+            Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan) => return Err(()),
+            Err(
+                CommandRowPolicyContextErrorV1::MissingOperationBinding
+                | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
+            ) => return Ok(None),
+        };
+        let mut converted = Vec::with_capacity(lookups.len());
+        for lookup in lookups {
+            converted.push(
                 TransactionCurrentPolicyLookupV1::new(
                     lookup.target_entity(),
                     lookup.index_id(),
                     lookup.partition().clone(),
                     lookup.index_prefix().to_vec(),
                 )
-                .ok()
-            })
-            .collect::<Option<Vec<_>>>()
+                .map_err(|_| ())?,
+            );
+        }
+        Ok(Some(converted))
     };
-    let primary = lookups(entry.operation);
-    let read = (entry.answer == DenialAnswer::AbsentUnlessReadable)
-        .then(|| lookups(RowPolicyOperationV1::Read))
-        .flatten();
-    (primary, read)
+    let primary = lookups(entry.operation)?;
+    let read = if entry.answer == DenialAnswer::AbsentUnlessReadable {
+        lookups(RowPolicyOperationV1::Read)?
+    } else {
+        None
+    };
+    Ok((primary, read))
 }
 
 /// The closed policy request for every entry, in entry order.
@@ -366,7 +386,7 @@ fn policy_request(
 ) -> Result<TransactionCurrentPolicyRequestV1, ()> {
     let mut all = Vec::new();
     for entry in entries {
-        let (primary, read) = entry_lookups(context, entry);
+        let (primary, read) = entry_lookups(context, entry)?;
         all.extend(primary.into_iter().flatten());
         all.extend(read.into_iter().flatten());
     }
@@ -389,7 +409,7 @@ fn decide(
     let mut evidence = evidence;
     let mut outcomes = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (primary, read) = entry_lookups(context, entry);
+        let (primary, read) = entry_lookups(context, entry)?;
         let mut allows = |operation, lookups: Option<Vec<TransactionCurrentPolicyLookupV1>>| {
             let Some(lookups) = lookups else {
                 // The grant lacks this operation, or the policy cannot derive
@@ -398,13 +418,17 @@ fn decide(
             };
             let (selected, remaining) = evidence.split_at_checked(lookups.len()).ok_or(())?;
             evidence = remaining;
-            Ok(context.allows_transition(
+            match context.allows_transition(
                 entry.entity,
                 operation,
                 Some(&entry.fields),
                 Some(&entry.fields),
                 selected,
-            ))
+            ) {
+                RowPolicyVerdictV1::Allow => Ok(true),
+                RowPolicyVerdictV1::Deny => Ok(false),
+                RowPolicyVerdictV1::Integrity => Err(()),
+            }
         };
         let allowed = allows(entry.operation, primary)?;
         let readable = if entry.answer == DenialAnswer::AbsentUnlessReadable {
@@ -886,6 +910,20 @@ fn invariant() -> StorageError {
     StorageError::new(StorageErrorKind::InvariantViolation, None)
 }
 
+pub(crate) enum ObservationRecheckError {
+    Integrity,
+    Storage(StorageError),
+}
+
+impl ObservationRecheckError {
+    pub(crate) fn into_storage_error(self) -> StorageError {
+        match self {
+            Self::Integrity => invariant(),
+            Self::Storage(error) => error,
+        }
+    }
+}
+
 /// Decision 4: re-proves every retained decision over transaction-current
 /// relationship evidence and the current capability record. The rows are the
 /// retained snapshot rows: unchanged read dependencies, proven by the caller
@@ -896,24 +934,26 @@ pub(crate) fn recheck_observations(
     mut read: impl FnMut(
         &TransactionCurrentPolicyRequestV1,
     ) -> Result<TransactionCurrentPolicyStateV1, StorageError>,
-) -> Result<ObservationRecheck, StorageError> {
+) -> Result<ObservationRecheck, ObservationRecheckError> {
     if !decisions.binds_protected {
         return Ok(ObservationRecheck::Unchanged);
     }
     let Some(context) = context else {
         return Ok(ObservationRecheck::Denied);
     };
-    let request = policy_request(context, &decisions.entries).map_err(|()| invariant())?;
+    let request = policy_request(context, &decisions.entries)
+        .map_err(|()| ObservationRecheckError::Integrity)?;
     let (state, whole) = match read(&request) {
         Ok(state) => (state, true),
         // One probe matches more entries than the evidence bound. Read the
         // capability alone and each entry's evidence alone, deciding the
         // over-wide entry exactly as the read view did.
         Err(error) if error.kind() == StorageErrorKind::LimitExceeded => (
-            read(&policy_request(context, &[]).map_err(|()| invariant())?)?,
+            read(&policy_request(context, &[]).map_err(|()| ObservationRecheckError::Integrity)?)
+                .map_err(ObservationRecheckError::Storage)?,
             false,
         ),
-        Err(error) => return Err(error),
+        Err(error) => return Err(ObservationRecheckError::Storage(error)),
     };
     if !state
         .capability()
@@ -923,24 +963,26 @@ pub(crate) fn recheck_observations(
     }
     let outcomes = if whole {
         decide(context, &decisions.entries, state.relationship_exists())
-            .map_err(|()| invariant())?
+            .map_err(|()| ObservationRecheckError::Integrity)?
     } else {
         let mut outcomes = Vec::with_capacity(decisions.entries.len());
         for entry in &decisions.entries {
             let entries = std::slice::from_ref(entry);
-            let request = policy_request(context, entries).map_err(|()| invariant())?;
+            let request = policy_request(context, entries)
+                .map_err(|()| ObservationRecheckError::Integrity)?;
             let relationships = if request.lookups().is_empty() {
                 Some(Vec::new())
             } else {
                 let mut reader = RecheckEvidence(&mut read);
-                read_entry_evidence(&mut reader, &request)?
+                read_entry_evidence(&mut reader, &request)
+                    .map_err(ObservationRecheckError::Storage)?
                     .map(|state| state.relationship_exists().to_vec())
             };
             outcomes.push(match relationships {
                 Some(relationships) => decide(context, entries, &relationships)
-                    .map_err(|()| invariant())?
+                    .map_err(|()| ObservationRecheckError::Integrity)?
                     .pop()
-                    .ok_or_else(invariant)?,
+                    .ok_or(ObservationRecheckError::Integrity)?,
                 None => denied_outcome(entry),
             });
         }

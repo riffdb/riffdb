@@ -1261,7 +1261,9 @@ async fn relationship_policy_routes_a_probe_through_a_partition_narrower_than_th
 /// or mutation." When a relationship probe's argument is a principal fact the
 /// reader's capability does not carry, the policy denies the row without
 /// reading evidence. A projected read returns no row, even one the grant would
-/// admit, and an update is refused. Neither is answered as an internal defect.
+/// admit; under ADR-0424 decision 2 a `mutate` whose `Read` also denies answers
+/// as absent (`Missing`), while an `init_or_mutate` is refused with
+/// `AuthorizationDenied`. None is answered as an internal defect.
 // req: RAP-005, RAP-007, RAP-009
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_principal_fact_in_a_relationship_probe_denies_reads_and_updates() {
@@ -1303,6 +1305,21 @@ async fn a_missing_principal_fact_in_a_relationship_probe_denies_reads_and_updat
     create DocumentGrant(org_id, doc_id, subject_id) as stored else AlreadyExists {}
     return Granted {}
   }
+  command EnsureDocument {
+    input request_key: uuid
+    input org_id: uuid
+    input doc_id: uuid
+    input title: string<256>
+    input state: string<32>
+    idempotency_key request_key
+    init_or_mutate Document(org_id, doc_id) as stored initialize {
+      title: title,
+      state: state,
+    }
+    overwrite stored.title = title
+    overwrite stored.state = state
+    return Ensured {}
+  }
   command CreateDocument"#,
             1,
         );
@@ -1327,7 +1344,24 @@ async fn a_missing_principal_fact_in_a_relationship_probe_denies_reads_and_updat
     let head = grant(&mut client, &reader, 10, 0x11, 35, reader_id).await;
 
     assert_documents(&mut queries, &reader, module, head, &[]).await;
-    assert_update_denied(&mut client, &reader, 60, 35).await;
+    assert_eq!(
+        update_outcome(&mut client, &reader, 60, 35).await,
+        "Missing"
+    );
+    for attempt in [61_u8, 161_u8] {
+        let mut ensure = update_request(61, 35);
+        ensure.command_name = "EnsureDocument".into();
+        ensure.request_id = request_id(attempt);
+        let error = client
+            .execute(ensure, &reader)
+            .await
+            .expect_err("a denied init_or_mutate must not commit");
+        assert_eq!(
+            error.public_error().map(|error| error.kind()),
+            Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+            "EnsureDocument 35: expected an authorization refusal, got {error:?}"
+        );
+    }
     stop(&mut primary);
 }
 

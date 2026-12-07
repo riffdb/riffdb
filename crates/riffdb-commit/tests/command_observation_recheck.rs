@@ -1100,6 +1100,24 @@ impl RecheckDatabase {
         key_text: String,
         fields: Vec<(&'static str, CanonicalValue)>,
     ) -> CommandExecutionPreparation {
+        self.prepare_with_capability_seed(
+            inspector,
+            command,
+            key_text,
+            fields,
+            self.capability_seed,
+        )
+        .await
+    }
+
+    async fn prepare_with_capability_seed(
+        &self,
+        inspector: &CommandIdempotencyInspector,
+        command: &'static str,
+        key_text: String,
+        fields: Vec<(&'static str, CanonicalValue)>,
+        capability_seed: u8,
+    ) -> CommandExecutionPreparation {
         let resolved = &self.plans[command];
         let plan = resolved.plan();
         let reference = resolved.reference();
@@ -1133,7 +1151,7 @@ impl RecheckDatabase {
         let request_id =
             request_id_from_counter(self.request_counter.fetch_add(1, Ordering::Relaxed));
         let authorize = CommandAuthorizer {
-            capability_seed: self.capability_seed,
+            capability_seed,
             bundle: self.checked_bundle.clone(),
             command,
             partition: facts.partition_key().clone(),
@@ -1158,7 +1176,7 @@ impl RecheckDatabase {
         .expect("command preparation")
         .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(
             request_id,
-            authorization_fixture(&self.checked_bundle, self.capability_seed)
+            authorization_fixture(&self.checked_bundle, capability_seed)
                 .authenticated_principal()
                 .capability_id(),
         )))
@@ -1297,6 +1315,23 @@ impl Harness {
             .block_on(self.database.prepare(&self.inspector, command, key, fields))
     }
 
+    fn prepare_with_capability_seed(
+        &self,
+        command: &'static str,
+        key: String,
+        fields: Vec<(&'static str, CanonicalValue)>,
+        capability_seed: u8,
+    ) -> CommandExecutionPreparation {
+        self.runtime
+            .block_on(self.database.prepare_with_capability_seed(
+                &self.inspector,
+                command,
+                key,
+                fields,
+                capability_seed,
+            ))
+    }
+
     fn execute(
         &self,
         preparation: CommandExecutionPreparation,
@@ -1328,6 +1363,16 @@ impl Harness {
         first: CommandExecutionPreparation,
         second: CommandExecutionPreparation,
     ) -> [CommandExecutionResult; 4] {
+        self.try_execute_queued_behind_held_writer((holder, duplicate), first, second)
+            .map(|result| result.expect("command completes"))
+    }
+
+    fn try_execute_queued_behind_held_writer(
+        &self,
+        (holder, duplicate): (CommandExecutionPreparation, CommandExecutionPreparation),
+        first: CommandExecutionPreparation,
+        second: CommandExecutionPreparation,
+    ) -> [Result<CommandExecutionResult, CommandExecutionError>; 4] {
         self.pauses.arm(Point::BeforeCommandApply);
         let submit = |preparation| {
             self.runtime
@@ -1342,11 +1387,7 @@ impl Harness {
         let first = submit(first);
         let second = submit(second);
         self.pauses.release(Point::BeforeCommandApply);
-        [held, duplicate, first, second].map(|receipt| {
-            self.runtime
-                .block_on(receipt.completion())
-                .expect("command completes")
-        })
+        [held, duplicate, first, second].map(|receipt| self.runtime.block_on(receipt.completion()))
     }
 
     /// Holds the writer at the epoch open of an unrelated command, queues a
@@ -1630,6 +1671,25 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
         )
         .expect("row policy binding")
     });
+    let extra_cascade_child = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|candidate| candidate.name() == "CrateItem")
+        .map(|candidate| {
+            CapabilityRowPolicyBindingV1::new(
+                lineage.clone(),
+                RowPolicyName::new("CrateItemAccess").expect("policy"),
+                candidate.id(),
+                vec![
+                    CapabilityRowPolicyOperationV1::Read,
+                    CapabilityRowPolicyOperationV1::Create,
+                    CapabilityRowPolicyOperationV1::Delete,
+                ],
+            )
+            .expect("row policy binding")
+        });
     CapabilityGrantV1::new(
         TenantScope::Global,
         PartitionScopeV1::All,
@@ -1691,6 +1751,7 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
             ]
             .into_iter()
             .chain(album_children)
+            .chain(extra_cascade_child)
             .collect(),
         )
         .expect("row policy grant"),
@@ -4270,5 +4331,326 @@ fn maximum_key_four_thousand_ninety_six_runtime_counterpart_answers_resource_lim
             ),
         ],
         "Applied",
+    );
+}
+
+const UNPROTECTED_PARENT_CASCADE_SOURCE: &str = r#"
+  entity CrateSlot {
+    key (org_id: uuid, slot_id: uuid)
+  }
+  entity CrateBox {
+    key (org_id: uuid, slot_id: uuid, box_id: uuid)
+    delete_policy cascade {
+      relationship CrateItem.item_box using CrateItem.by_box maximum 4
+    }
+  }
+  entity CrateItem {
+    key (org_id: uuid, slot_id: uuid, item_id: uuid)
+    field box_slot_id: uuid
+    field box_id: uuid
+    field open: bool
+    index by_box (org_id, box_slot_id, box_id)
+    reference item_box (org_id, box_slot_id, box_id) -> CrateBox(org_id, slot_id, box_id)
+    delete_policy no_inbound
+  }
+  aggregate CrateSlots {
+    root CrateSlot
+    child CrateBox
+    child CrateItem
+    child CrateItemReadGrant
+    child CrateItemDeleteGrant
+    partition_by org_id
+    conflict_key (org_id, slot_id)
+  }
+  entity CrateItemReadGrant {
+    key (org_id: uuid, slot_id: uuid, box_id: uuid, subject_id: uuid)
+    index by_box_subject (org_id, slot_id, box_id, subject_id)
+    delete_policy no_inbound
+  }
+  entity CrateItemDeleteGrant {
+    key (org_id: uuid, slot_id: uuid, box_id: uuid, subject_id: uuid)
+    index by_box_subject (org_id, slot_id, box_id, subject_id)
+    delete_policy no_inbound
+  }
+  row policy CrateItemAccess on CrateItem {
+    allow read when open == true
+      || exists CrateItemReadGrant.by_box_subject(org_id, slot_id, box_id, principal.id)
+    allow create when open == false || open == true
+    allow delete when exists CrateItemDeleteGrant.by_box_subject(org_id, slot_id, box_id, principal.id)
+  }
+  command CreateCrateBox {
+    input request_key: string<128>
+    input org_id: uuid
+    input slot_id: uuid
+    input box_id: uuid
+    idempotency_key request_key
+    create CrateBox(org_id, slot_id, box_id) as b else BoxExists {}
+    return BoxCreated {}
+  }
+  command CreateCrateItem {
+    input request_key: string<128>
+    input org_id: uuid
+    input slot_id: uuid
+    input box_slot_id: uuid
+    input box_id: uuid
+    input item_id: uuid
+    input open: bool
+    idempotency_key request_key
+    read CrateBox(org_id, box_slot_id, box_id) as b else BoxMissing {}
+    create CrateItem(org_id, slot_id, item_id) as item else ItemExists {}
+    set item.box_slot_id = box_slot_id
+    set item.box_id = box_id
+    set item.open = open
+    return ItemCreated {}
+  }
+  command GrantCrateItemRead {
+    input request_key: string<128>
+    input org_id: uuid
+    input slot_id: uuid
+    input box_id: uuid
+    input subject_id: uuid
+    idempotency_key request_key
+    create CrateItemReadGrant(org_id, slot_id, box_id, subject_id) as grant else GrantExists {}
+    return Granted {}
+  }
+  command GrantCrateItemDelete {
+    input request_key: string<128>
+    input org_id: uuid
+    input slot_id: uuid
+    input box_id: uuid
+    input subject_id: uuid
+    idempotency_key request_key
+    create CrateItemDeleteGrant(org_id, slot_id, box_id, subject_id) as grant else GrantExists {}
+    return Granted {}
+  }
+  command RevokeCrateItemDelete {
+    input request_key: string<128>
+    input org_id: uuid
+    input slot_id: uuid
+    input box_id: uuid
+    input subject_id: uuid
+    idempotency_key request_key
+    delete CrateItemDeleteGrant(org_id, slot_id, box_id, subject_id) as grant else NoGrant {}
+    return Revoked {}
+  }
+  bulk command DeleteCrateBox {
+    input request_key: string<128>
+    input org_id: uuid
+    input slot_id: uuid
+    input box_ids: list<uuid, 1..1>
+    idempotency_key request_key
+    for box_id in box_ids {
+      delete CrateBox(org_id, slot_id, box_id) as b else BoxMissing {}
+        cascade CannotDeleteBox {}
+    }
+    return BoxDeleted {}
+  }
+"#;
+
+/// ADR-0424 decision 4 & Amendment 4: deleting an unprotected cascade parent
+/// whose cascade reaches protected children still carries `ObservationDecisions`
+/// into commit-time verification (`recheck_observations`), so relationship
+/// changes or an inactive stored capability ahead of commit reevaluate or deny
+/// instead of leaking `AuthorizationDenied` or committing a stale cascade refusal.
+// req: RAP-007, RAP-011
+#[test]
+fn an_unprotected_cascade_parent_rechecks_its_protected_children_before_commit() {
+    const BOX_SLOT: [u8; 16] = [0x01; 16];
+    const GRANT_SLOT: [u8; 16] = [0x02; 16];
+    let harness = Harness::with_database(RecheckDatabase::create_in(
+        "unprotected-parent-cascade",
+        0x60,
+        &[
+            "CreateCrateBox",
+            "CreateCrateItem",
+            "GrantCrateItemRead",
+            "GrantCrateItemDelete",
+            "RevokeCrateItemDelete",
+            "DeleteCrateBox",
+        ],
+        Some(UNPROTECTED_PARENT_CASCADE_SOURCE),
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+    ));
+    let org = || ("org_id", CanonicalValue::Uuid(ORG));
+    let box_slot = || ("slot_id", CanonicalValue::Uuid(BOX_SLOT));
+    let grant_slot = || ("slot_id", CanonicalValue::Uuid(GRANT_SLOT));
+    let box_id = |id: u8| ("box_id", CanonicalValue::Uuid([id; 16]));
+    let create_box_and_item = |id: u8, item: u8| {
+        harness.expect_outcome(
+            "CreateCrateBox",
+            vec![org(), box_slot(), box_id(id)],
+            "BoxCreated",
+        );
+        harness.expect_outcome(
+            "CreateCrateItem",
+            vec![
+                org(),
+                grant_slot(),
+                ("box_slot_id", CanonicalValue::Uuid(BOX_SLOT)),
+                box_id(id),
+                ("item_id", CanonicalValue::Uuid([item; 16])),
+                ("open", CanonicalValue::Bool(false)),
+            ],
+            "ItemCreated",
+        );
+    };
+    let delete_box = |id: u8, key: &str| {
+        let box_ids = CanonicalValue::list(vec![CanonicalValue::Uuid([id; 16])]).expect("box ids");
+        harness.prepare_with_key(
+            "DeleteCrateBox",
+            key.to_owned(),
+            vec![org(), box_slot(), ("box_ids", box_ids)],
+        )
+    };
+    let grant_cmd = |cmd: &'static str, id: u8| {
+        harness.prepare(
+            cmd,
+            vec![
+                org(),
+                grant_slot(),
+                box_id(id),
+                ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
+            ],
+        )
+    };
+
+    // 1. Subcase A (`hidden + deletable` -> `hidden + undeletable` ahead of commit):
+    //    `RevokeCrateItemDelete` commits before `DeleteCrateBox` in the same group.
+    //    `DeleteCrateBox` must recheck, reevaluate, and commit `CannotDeleteBox`,
+    //    never reject with `AuthorizationDenied`.
+    create_box_and_item(0x71, 0x71);
+    harness.expect_outcome(
+        "GrantCrateItemDelete",
+        vec![
+            org(),
+            grant_slot(),
+            box_id(0x71),
+            ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
+        ],
+        "Granted",
+    );
+
+    let rechecks = changed_observation_rechecks_for_test(harness.capability());
+    let [held, replayed, revoked, after_revoke] = harness.try_execute_queued_behind_held_writer(
+        harness.holder(0x81),
+        grant_cmd("RevokeCrateItemDelete", 0x71),
+        delete_box(0x71, "delete-after-revoke"),
+    );
+    let held = held.expect("holder completes");
+    let replayed = replayed.expect("replay completes");
+    let revoked = revoked.expect("revoke completes");
+    let after_revoke =
+        after_revoke.expect("revoked delete grant must reevaluate to cascade refusal, not error");
+    assert_holder_and_replay(&harness, &held, &replayed);
+    assert_eq!(
+        harness
+            .database
+            .outcome_name("RevokeCrateItemDelete", &revoked),
+        "Revoked"
+    );
+    assert!(committed_sequence(&revoked) < committed_sequence(&after_revoke));
+    assert_eq!(
+        harness
+            .database
+            .outcome_name("DeleteCrateBox", &after_revoke),
+        "CannotDeleteBox",
+        "hidden child whose Delete grant was revoked ahead of commit must commit cascade refusal"
+    );
+    assert_eq!(
+        changed_observation_rechecks_for_test(harness.capability()),
+        rechecks + 1,
+        "recheck_observations must observe the revoked Delete grant on the protected cascade child"
+    );
+
+    // 2. Subcase B (`hidden + undeletable` cut-off -> `hidden + deletable` ahead of commit):
+    //    Box 0x71 still exists with its hidden undeletable child. Staging
+    //    `GrantCrateItemDelete` ahead of `DeleteCrateBox` must recheck, reevaluate,
+    //    and delete both parent and child instead of committing stale `CannotDeleteBox`.
+    let rechecks = changed_observation_rechecks_for_test(harness.capability());
+    let [held, replayed, granted, after_grant] = harness.execute_queued_behind_held_writer(
+        harness.holder(0x82),
+        grant_cmd("GrantCrateItemDelete", 0x71),
+        delete_box(0x71, "delete-after-grant"),
+    );
+    assert_holder_and_replay(&harness, &held, &replayed);
+    assert_eq!(
+        harness
+            .database
+            .outcome_name("GrantCrateItemDelete", &granted),
+        "Granted"
+    );
+    assert!(committed_sequence(&granted) < committed_sequence(&after_grant));
+    assert_eq!(
+        harness
+            .database
+            .outcome_name("DeleteCrateBox", &after_grant),
+        "BoxDeleted",
+        "hidden child whose Delete grant arrived ahead of commit must reevaluate and delete"
+    );
+    assert_eq!(
+        changed_observation_rechecks_for_test(harness.capability()),
+        rechecks + 1,
+        "recheck_observations must observe the newly granted Delete on the cut-off cascade child"
+    );
+    // Both CrateBox(0x71) and CrateItem(0x71) were deleted.
+    create_box_and_item(0x71, 0x71);
+
+    // 3. Subcase C (`hidden + undeletable` cut-off -> `visible + undeletable` ahead of commit):
+    //    Box 0x72 has a hidden undeletable child (no Delete grant). Staging
+    //    `GrantCrateItemRead` ahead of `DeleteCrateBox` makes the child visible,
+    //    so reevaluation includes the child in the delete set and refuses
+    //    `AuthorizationDenied` rather than committing stale `CannotDeleteBox`.
+    create_box_and_item(0x72, 0x72);
+    let rechecks = changed_observation_rechecks_for_test(harness.capability());
+    let [held, replayed, read_granted, after_read_grant] = harness
+        .try_execute_queued_behind_held_writer(
+            harness.holder(0x83),
+            grant_cmd("GrantCrateItemRead", 0x72),
+            delete_box(0x72, "delete-after-read-grant"),
+        );
+    assert_holder_and_replay(&harness, &held.expect("holder"), &replayed.expect("replay"));
+    assert_eq!(
+        harness.database.outcome_name(
+            "GrantCrateItemRead",
+            &read_granted.expect("read grant completes")
+        ),
+        "Granted"
+    );
+    let read_err = after_read_grant
+        .expect_err("visible child without Delete grant must refuse AuthorizationDenied");
+    assert_eq!(
+        read_err.kind(),
+        CommandExecutionErrorKind::AuthorizationDenied
+    );
+    assert_eq!(
+        changed_observation_rechecks_for_test(harness.capability()),
+        rechecks + 1,
+        "recheck_observations must observe the child becoming visible ahead of commit"
+    );
+
+    // 4. Subcase D (inactive capability in storage on the 0-mutation cut-off path):
+    //    Box 0x73 has a hidden undeletable child (`0` mutations, withheld predecessor).
+    //    A capability absent from stored `CAPABILITIES` (`seed = 0x99`) must be
+    //    denied at `recheck_observations`, never commit `CannotDeleteBox`.
+    create_box_and_item(0x73, 0x73);
+    let sequence_before = harness.commit_sequence_now(0x84);
+    let box_ids = CanonicalValue::list(vec![CanonicalValue::Uuid([0x73; 16])]).expect("box ids");
+    let inactive_err = harness
+        .execute(harness.prepare_with_capability_seed(
+            "DeleteCrateBox",
+            "delete-with-inactive-capability".to_owned(),
+            vec![org(), box_slot(), ("box_ids", box_ids)],
+            0x99,
+        ))
+        .expect_err("inactive capability on cut-off cascade must be refused AuthorizationDenied");
+    assert_eq!(
+        inactive_err.kind(),
+        CommandExecutionErrorKind::AuthorizationDenied
+    );
+    let sequence_after = harness.commit_sequence_now(0x85);
+    assert_eq!(
+        sequence_after.get(),
+        sequence_before.get() + 1,
+        "denied cut-off delete must assign no commit sequence"
     );
 }

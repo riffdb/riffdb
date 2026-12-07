@@ -431,7 +431,82 @@ where
 {
     /// Rechecks every protected mutation inside the authoritative write transaction.
     pub(super) fn recheck_row_policy(self) -> CheckedRowPolicyDecision<C> {
-        use crate::command_observation_policy::{ObservationRecheck, recheck_observations};
+        use crate::command_observation_policy::{
+            ObservationRecheck, ObservationRecheckError, recheck_observations,
+        };
+        let transitions = match command_policy_transitions(&self) {
+            Ok(transitions) => transitions,
+            Err(()) => return CheckedRowPolicyDecision::Integrity,
+        };
+        // Validate transition relationship plans before any storage policy read
+        // so a malformed relationship plan fails closed as Integrity rather
+        // than being masked by a capability or observation denial.
+        enum PreparedTransitionPolicy {
+            Empty,
+            Denied,
+            Ready {
+                request: TransactionCurrentPolicyRequestV1,
+                lookup_counts: Vec<usize>,
+            },
+        }
+        let prepared = if transitions.is_empty() {
+            PreparedTransitionPolicy::Empty
+        } else if let Some(context) = self.attempt.row_policy() {
+            let mut all_lookups = Vec::with_capacity(transitions.len());
+            let mut lookup_counts = Vec::with_capacity(transitions.len());
+            let mut denied = false;
+            for transition in &transitions {
+                let lookups = match context.relationship_lookups(
+                    transition.entity_type,
+                    transition.operation,
+                    transition.current.as_ref(),
+                    transition.successor.as_ref(),
+                ) {
+                    Ok(lookups) => lookups,
+                    // A plan that cannot derive its own relationship lookups is a
+                    // defect, not a policy decision: denying would hide it.
+                    Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan) => {
+                        return CheckedRowPolicyDecision::Integrity;
+                    }
+                    Err(
+                        CommandRowPolicyContextErrorV1::MissingOperationBinding
+                        | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
+                    ) => {
+                        denied = true;
+                        break;
+                    }
+                };
+                lookup_counts.push(lookups.len());
+                for lookup in lookups {
+                    let storage_lookup = TransactionCurrentPolicyLookupV1::new(
+                        lookup.target_entity(),
+                        lookup.index_id(),
+                        lookup.partition().clone(),
+                        lookup.index_prefix().to_vec(),
+                    );
+                    match storage_lookup {
+                        Ok(lookup) => all_lookups.push(lookup),
+                        Err(_) => return CheckedRowPolicyDecision::Integrity,
+                    }
+                }
+            }
+            if denied {
+                PreparedTransitionPolicy::Denied
+            } else {
+                let principal = context.internal_authority().internal_principal();
+                match TransactionCurrentPolicyRequestV1::new(principal.capability_id(), all_lookups)
+                {
+                    Ok(request) => PreparedTransitionPolicy::Ready {
+                        request,
+                        lookup_counts,
+                    },
+                    Err(_) => return CheckedRowPolicyDecision::Integrity,
+                }
+            }
+        } else {
+            PreparedTransitionPolicy::Denied
+        };
+
         // ADR-0424 decision 4: re-prove every observation decision taken
         // before evaluation. A changed decision is a dependency change.
         match recheck_observations(
@@ -448,58 +523,25 @@ where
             Ok(ObservationRecheck::Denied) => {
                 return CheckedRowPolicyDecision::Denied(self.reject_row_policy());
             }
-            Err(error) => return CheckedRowPolicyDecision::StorageFailure(error),
+            Err(ObservationRecheckError::Integrity) => return CheckedRowPolicyDecision::Integrity,
+            Err(ObservationRecheckError::Storage(error)) => {
+                return CheckedRowPolicyDecision::StorageFailure(error);
+            }
         }
-        let transitions = match command_policy_transitions(&self) {
-            Ok(transitions) => transitions,
-            Err(()) => return CheckedRowPolicyDecision::Integrity,
+
+        let (request, lookup_counts) = match prepared {
+            PreparedTransitionPolicy::Empty => return CheckedRowPolicyDecision::Authorized(self),
+            PreparedTransitionPolicy::Denied => {
+                return CheckedRowPolicyDecision::Denied(self.reject_row_policy());
+            }
+            PreparedTransitionPolicy::Ready {
+                request,
+                lookup_counts,
+            } => (request, lookup_counts),
         };
-        if transitions.is_empty() {
-            return CheckedRowPolicyDecision::Authorized(self);
-        }
         let Some(context) = self.attempt.row_policy() else {
             return CheckedRowPolicyDecision::Denied(self.reject_row_policy());
         };
-        let mut all_lookups = Vec::with_capacity(transitions.len());
-        let mut lookup_counts = Vec::with_capacity(transitions.len());
-        for transition in &transitions {
-            let lookups = match context.relationship_lookups(
-                transition.entity_type,
-                transition.operation,
-                transition.current.as_ref(),
-                transition.successor.as_ref(),
-            ) {
-                Ok(lookups) => lookups,
-                // A plan that cannot derive its own relationship lookups is a
-                // defect, not a policy decision: denying would hide it.
-                Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan) => {
-                    return CheckedRowPolicyDecision::Integrity;
-                }
-                Err(
-                    CommandRowPolicyContextErrorV1::MissingOperationBinding
-                    | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
-                ) => return CheckedRowPolicyDecision::Denied(self.reject_row_policy()),
-            };
-            lookup_counts.push(lookups.len());
-            for lookup in lookups {
-                let storage_lookup = TransactionCurrentPolicyLookupV1::new(
-                    lookup.target_entity(),
-                    lookup.index_id(),
-                    lookup.partition().clone(),
-                    lookup.index_prefix().to_vec(),
-                );
-                match storage_lookup {
-                    Ok(lookup) => all_lookups.push(lookup),
-                    Err(_) => return CheckedRowPolicyDecision::Integrity,
-                }
-            }
-        }
-        let principal = context.internal_authority().internal_principal();
-        let request =
-            match TransactionCurrentPolicyRequestV1::new(principal.capability_id(), all_lookups) {
-                Ok(request) => request,
-                Err(_) => return CheckedRowPolicyDecision::Integrity,
-            };
         let current_policy = match self.candidate.read_transaction_current_policy(&request) {
             Ok(current) => current,
             Err(error) => return CheckedRowPolicyDecision::StorageFailure(error),

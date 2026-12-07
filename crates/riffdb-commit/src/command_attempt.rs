@@ -967,7 +967,9 @@ impl ExecutionFaultAttempt {
         awaiting: &A,
         current: &TransactionCurrentState,
     ) -> Result<crate::command_observation_policy::ObservationRecheck, StorageError> {
-        use crate::command_observation_policy::{ObservationRecheck, recheck_observations};
+        use crate::command_observation_policy::{
+            ObservationRecheck, ObservationRecheckError, recheck_observations,
+        };
         // ADR-0424 decision 4: every observation decision is re-proven before
         // an execution failure is persisted; a changed decision reevaluates.
         let state = self.state();
@@ -975,7 +977,8 @@ impl ExecutionFaultAttempt {
             state.row_policy.as_ref(),
             &state.observation_decisions,
             |request| awaiting.read_transaction_current_policy(request),
-        )?;
+        )
+        .map_err(ObservationRecheckError::into_storage_error)?;
         if observed != ObservationRecheck::Unchanged {
             return Ok(observed);
         }
@@ -1788,19 +1791,33 @@ pub(crate) fn evaluate_transaction_local_acquired_command_attempt(
 /// already answered every hidden row absent; a refusal refuses here.
 fn observation_authority(state: &mut PendingCommandAttempts) -> Result<(), CommandAttemptError> {
     use crate::command_observation_policy::ObservationVerdict;
+    use crate::command_validation::entity_is_policy_protected;
     state.observation_decisions = Default::default();
-    let read = state.observation_read.take();
-    if !crate::command_observation_policy::plan_binds_protected(&state.resolved_plan) {
-        return Ok(());
-    }
-    // Every snapshot read of a protected plan is decided; a snapshot without
-    // its decisions is a defect, never a pass.
-    match read.map(|read| read.verdict) {
-        None => Err(CommandAttemptError::Integrity),
+    match state.observation_read.take().map(|read| read.verdict) {
         Some(ObservationVerdict::Refused) => Err(CommandAttemptError::PolicyDenied),
         Some(ObservationVerdict::Proceed(decisions)) => {
             state.observation_decisions = decisions;
             Ok(())
+        }
+        None => {
+            // Every snapshot read of a protected plan or protected cascade
+            // predecessor is decided; a snapshot without its decisions is a
+            // defect, never a pass.
+            let cascade_binds_protected =
+                state
+                    .snapshot_request
+                    .cascade_targets()
+                    .iter()
+                    .any(|target| {
+                        entity_is_policy_protected(&state.resolved_plan, target.entity_type_id())
+                    });
+            if crate::command_observation_policy::plan_binds_protected(&state.resolved_plan)
+                || cascade_binds_protected
+            {
+                Err(CommandAttemptError::Integrity)
+            } else {
+                Ok(())
+            }
         }
     }
 }
