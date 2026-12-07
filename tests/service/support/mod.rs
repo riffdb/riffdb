@@ -1904,6 +1904,29 @@ impl ServiceHarness {
         self.ports.replace_active_catalog(catalog);
     }
 
+    pub(crate) fn install_row_policy_budget_catalog(&mut self) -> riffdb_types::EntityTypeId {
+        let source = self.database.source.replacen(
+            "  command CreateBudget {",
+            "  row policy BudgetAccess on Budget {\n    allow read when true\n  }\n\n  command CreateBudget {",
+            1,
+        );
+        self.database = AuditDatabase::create_from_source(source);
+        let entity = self
+            .database
+            .active_catalog
+            .bundle()
+            .bundle()
+            .schema()
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == "Budget")
+            .expect("Budget entity")
+            .id();
+        self.ports
+            .replace_active_catalog(self.database.active_catalog.clone());
+        entity
+    }
+
     pub(crate) fn commit_snapshot_with_incomplete_affected_key(
         &self,
         sequence: CommitSequence,

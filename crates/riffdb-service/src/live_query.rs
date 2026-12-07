@@ -623,48 +623,66 @@ impl ServiceLiveQuerySubscription {
     async fn execute_current(
         &mut self,
     ) -> Result<ExecuteSymbolicQueryResult, LiveQueryTerminalReason> {
-        if !self.current_definition_matches().await? {
-            return Err(LiveQueryTerminalReason::DefinitionChanged);
+        const MAX_CATALOG_REBIND_RETRIES: u8 = 4;
+        for attempt in 0..=MAX_CATALOG_REBIND_RETRIES {
+            if !self.current_definition_matches().await? {
+                return Err(LiveQueryTerminalReason::DefinitionChanged);
+            }
+            let authorization = self
+                .authorize_application_query()
+                .ok_or(LiveQueryTerminalReason::AuthorizationChanged)?;
+            let row_policy = self.resolve_row_policy(&authorization)?;
+            let executor = self
+                .service
+                .providers
+                .query_executor
+                .as_ref()
+                .ok_or(LiveQueryTerminalReason::ServiceUnavailable)?;
+            let prior_pointer = self.prepared.catalog.pointer().clone();
+            let snapshot = match execute_authorized_query_page(
+                &authorization,
+                executor.as_ref(),
+                &self.prepared.program,
+                &[],
+                &self.prepared.parameters,
+                None,
+                row_policy.as_ref(),
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    if !self.current_definition_matches().await? {
+                        return Err(LiveQueryTerminalReason::DefinitionChanged);
+                    }
+                    if matches!(error, QueryExecutionError::BackendIntegrity)
+                        && self.prepared.catalog.pointer() != &prior_pointer
+                        && attempt < MAX_CATALOG_REBIND_RETRIES
+                    {
+                        continue;
+                    }
+                    return Err(map_live_execution(error));
+                }
+            };
+            // A static top-N query is one complete watched value even when the
+            // engine proves that later scan pages exist. Reactive compilation
+            // rejects caller-paginated `after` queries, and every invalidation
+            // re-executes this same first bounded page rather than following or
+            // exposing the engine continuation.
+            if !self.current_definition_matches().await? {
+                return Err(LiveQueryTerminalReason::DefinitionChanged);
+            }
+            self.authorized_now()?;
+            let result = ExecuteSymbolicQueryResult::from_named_snapshot(
+                &self.prepared.program,
+                self.prepared.query_module.identity(),
+                snapshot,
+                (self.prepared.pinned_bundle.enum_variant_names()).clone(),
+            );
+            if !result.all_enum_variants_present() {
+                return Err(LiveQueryTerminalReason::DefinitionChanged);
+            }
+            return Ok(result);
         }
-        let authorization = self
-            .authorize_application_query()
-            .ok_or(LiveQueryTerminalReason::AuthorizationChanged)?;
-        let row_policy = self.resolve_row_policy(&authorization)?;
-        let executor = self
-            .service
-            .providers
-            .query_executor
-            .as_ref()
-            .ok_or(LiveQueryTerminalReason::ServiceUnavailable)?;
-        let snapshot = execute_authorized_query_page(
-            &authorization,
-            executor.as_ref(),
-            &self.prepared.program,
-            &[],
-            &self.prepared.parameters,
-            None,
-            row_policy.as_ref(),
-        )
-        .map_err(map_live_execution)?;
-        // A static top-N query is one complete watched value even when the
-        // engine proves that later scan pages exist. Reactive compilation
-        // rejects caller-paginated `after` queries, and every invalidation
-        // re-executes this same first bounded page rather than following or
-        // exposing the engine continuation.
-        if !self.current_definition_matches().await? {
-            return Err(LiveQueryTerminalReason::DefinitionChanged);
-        }
-        self.authorized_now()?;
-        let result = ExecuteSymbolicQueryResult::from_named_snapshot(
-            &self.prepared.program,
-            self.prepared.query_module.identity(),
-            snapshot,
-            (self.prepared.pinned_bundle.enum_variant_names()).clone(),
-        );
-        if !result.all_enum_variants_present() {
-            return Err(LiveQueryTerminalReason::DefinitionChanged);
-        }
-        Ok(result)
+        Err(LiveQueryTerminalReason::ServiceUnavailable)
     }
 
     async fn current_definition_matches(&mut self) -> Result<bool, LiveQueryTerminalReason> {
@@ -794,7 +812,8 @@ async fn establish_live_query(
     request: WatchLiveNamedQueryRequest,
 ) -> ServiceResult<WatchLiveNamedQueryResult> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::WatchNamedQuery;
-    let prepared = prepare_live_query(&service, &context, request.selection).await?;
+    const MAX_CATALOG_REBIND_RETRIES: u8 = 4;
+    let mut prepared = prepare_live_query(&service, &context, request.selection).await?;
     let targets = ServiceAuditTargetMap::symbolic_query(
         prepared.pinned_bundle.lineage().clone(),
         prepared.pinned_bundle.contract_version(),
@@ -808,31 +827,150 @@ async fn establish_live_query(
             AuditScope::StandardRead,
         )
         .await?;
-    let authorization = begun
-        .reauthorize_read(&service, &context)
-        .await?
-        .into_application_query()
-        .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let row_policy = resolve_authorized_query_row_policy_context(
-        &authorization,
-        prepared.pinned_bundle.bundle(),
-    )
-    .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let executor = service
         .providers
         .query_executor
         .as_ref()
         .ok_or_else(PublicError::storage_unavailable)?;
-    let snapshot = execute_authorized_query_page(
-        &authorization,
-        executor.as_ref(),
-        &prepared.program,
-        &[],
-        &prepared.parameters,
-        None,
-        row_policy.as_ref(),
-    )
-    .map_err(|error| execution_failure(&service, OPERATION, error))?;
+    let mut snapshot = None;
+    for attempt in 0..=MAX_CATALOG_REBIND_RETRIES {
+        let authorization = if attempt == 0 {
+            begun.reauthorize_read(&service, &context).await?
+        } else {
+            begun.reauthorize(&service, &context).await?
+        }
+        .into_application_query()
+        .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+        let row_policy = resolve_authorized_query_row_policy_context(
+            &authorization,
+            prepared.pinned_bundle.bundle(),
+        )
+        .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
+        match execute_authorized_query_page(
+            &authorization,
+            executor.as_ref(),
+            &prepared.program,
+            &[],
+            &prepared.parameters,
+            None,
+            row_policy.as_ref(),
+        ) {
+            Ok(page) => {
+                snapshot = Some(page);
+                break;
+            }
+            Err(error) => {
+                let current = match wait_with_control(
+                    context.control(),
+                    service.providers.deadline_scheduler.as_ref(),
+                    service
+                        .providers
+                        .catalog
+                        .prepare_active_catalog(context.control()),
+                )
+                .await
+                {
+                    Ok(Ok(Some(current))) => current,
+                    Ok(Ok(None)) | Ok(Err(_)) => {
+                        let _ = begun
+                            .finish(
+                                &service,
+                                &context,
+                                ServiceAuditPhaseV1::Failed,
+                                ServiceAuditLinkV1::None,
+                            )
+                            .await;
+                        return Err(PublicError::storage_unavailable().into());
+                    }
+                    Err(wait_error) => {
+                        let _ = begun
+                            .finish(
+                                &service,
+                                &context,
+                                ServiceAuditPhaseV1::Cancelled,
+                                ServiceAuditLinkV1::None,
+                            )
+                            .await;
+                        return Err(controlled_failure(wait_error));
+                    }
+                };
+                if current
+                    .serving_window_exact_bundle(
+                        prepared.pinned_bundle.contract_version(),
+                        prepared.pinned_bundle.bundle_hash(),
+                    )
+                    .is_none()
+                {
+                    let _ = begun
+                        .finish(
+                            &service,
+                            &context,
+                            ServiceAuditPhaseV1::Failed,
+                            ServiceAuditLinkV1::None,
+                        )
+                        .await;
+                    return Err(PublicError::contract_mismatch(
+                        current.pointer().contract_version(),
+                    )
+                    .into());
+                }
+                if matches!(error, QueryExecutionError::BackendIntegrity)
+                    && current.pointer() != prepared.catalog.pointer()
+                    && attempt < MAX_CATALOG_REBIND_RETRIES
+                {
+                    let rebound = match current.bind_query_program(&prepared.raw_program) {
+                        Ok(program) => program,
+                        Err(_) => {
+                            let _ = begun
+                                .finish(
+                                    &service,
+                                    &context,
+                                    ServiceAuditPhaseV1::Failed,
+                                    ServiceAuditLinkV1::None,
+                                )
+                                .await;
+                            return Err(PublicError::contract_mismatch(
+                                current.pointer().contract_version(),
+                            )
+                            .into());
+                        }
+                    };
+                    prepared.program = riffdb_types::OwnedCapacitySharedV1::new(rebound);
+                    prepared.row_policy_protected = prepared.program.steps().iter().any(|step| {
+                        current
+                            .bundle()
+                            .bundle()
+                            .row_policies()
+                            .policies()
+                            .iter()
+                            .any(|policy| policy.entity() == step.internal_entity_id())
+                    });
+                    prepared.catalog = current;
+                    continue;
+                }
+                let _ = begun
+                    .finish(
+                        &service,
+                        &context,
+                        ServiceAuditPhaseV1::Failed,
+                        ServiceAuditLinkV1::None,
+                    )
+                    .await;
+                return Err(execution_failure(&service, OPERATION, error));
+            }
+        }
+    }
+    let Some(snapshot) = snapshot else {
+        let _ = begun
+            .finish(
+                &service,
+                &context,
+                ServiceAuditPhaseV1::Failed,
+                ServiceAuditLinkV1::None,
+            )
+            .await;
+        return Err(PublicError::storage_unavailable().into());
+    };
     // The engine continuation describes rows beyond this statically bounded
     // top-N result. It is neither a partial-result signal nor public watch
     // state; caller-paginated queries are rejected by reactive compilation.
@@ -908,6 +1046,59 @@ async fn establish_live_query(
             }
         }
     };
+    let active_at_return = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .catalog
+            .prepare_active_catalog(context.control()),
+    )
+    .await
+    {
+        Ok(Ok(Some(current))) => current,
+        Ok(Ok(None)) | Ok(Err(_)) => {
+            let _ = begun
+                .finish(
+                    &service,
+                    &context,
+                    ServiceAuditPhaseV1::Failed,
+                    ServiceAuditLinkV1::None,
+                )
+                .await;
+            return Err(PublicError::storage_unavailable().into());
+        }
+        Err(wait_error) => {
+            let _ = begun
+                .finish(
+                    &service,
+                    &context,
+                    ServiceAuditPhaseV1::Cancelled,
+                    ServiceAuditLinkV1::None,
+                )
+                .await;
+            return Err(controlled_failure(wait_error));
+        }
+    };
+    if active_at_return
+        .serving_window_exact_bundle(
+            prepared.pinned_bundle.contract_version(),
+            prepared.pinned_bundle.bundle_hash(),
+        )
+        .is_none()
+    {
+        let _ = begun
+            .finish(
+                &service,
+                &context,
+                ServiceAuditPhaseV1::Failed,
+                ServiceAuditLinkV1::None,
+            )
+            .await;
+        return Err(
+            PublicError::contract_mismatch(active_at_return.pointer().contract_version()).into(),
+        );
+    }
     begun.reauthorize_read(&service, &context).await?;
     ensure_response_budget(&initial)?;
     begun

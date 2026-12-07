@@ -3583,3 +3583,393 @@ fn f166_discovery_fails_closed_when_a_legacy_module_carries_a_tool_broken_for_an
 /// Returned copies of the budget record that push one query's result schema
 /// past the 65,536-byte MCP tool schema bound.
 const WIDE_BUDGET_COPIES: usize = 200;
+
+// req: RAP-007, RAP-008
+#[test]
+fn live_named_query_rechecks_catalog_activation_when_snapshot_execution_hits_writer_version_race() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use riffdb_catalog::{ValidatedQueryModule, ValidatedReactiveModule};
+    use riffdb_query_module::{
+        NamedQuerySource, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
+    };
+    use riffdb_service::{
+        AuthoritativeCommitNotification, LiveNamedQueryApplication, LiveNamedQuerySelection,
+        LiveQueryTerminalReason, LiveQueryUpdate, QueryModuleReadPort, QueryParameters,
+        ReactiveModuleReadPort, WatchLiveNamedQueryRequest,
+    };
+    use riffdb_types::{
+        CanonicalValue, CapabilityPermissionV1, CommitSequence, ReactiveOperationName,
+    };
+    use support::{
+        FixedLiveQueryClock, FixedQueryModulePort, FixedReactiveModulePort, ServiceHarness,
+    };
+
+    const LIST_BUDGETS: &str = r#"
+query ListBudgets(
+    $organization_id: Budget.organization_id,
+    $fiscal_year: Budget.fiscal_year,
+) {
+    many budgets from Budget
+        where organization_id == $organization_id
+            && fiscal_year == $fiscal_year
+        order by fiscal_year asc
+        take 5
+
+    return Found {
+        budgets: budgets {
+            organization_id
+            fiscal_year
+            approved_amount
+        }
+    }
+
+    outcomes Found
+}
+"#;
+    const REACTIVE: &str = r#"
+reactive RaceBudgetLive version 1 {
+  watch RaceBudgetWatch($fiscal_year: Budget.fiscal_year, $organization_id: Budget.organization_id) query ListBudgets updates reset;
+}
+"#;
+
+    struct RaceQueryExecutor {
+        calls: AtomicU64,
+        next_race: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl RaceQueryExecutor {
+        fn new() -> Self {
+            Self {
+                calls: AtomicU64::new(0),
+                next_race: Mutex::new(None),
+            }
+        }
+
+        fn arm(&self, action: impl FnOnce() + Send + 'static) {
+            *self.next_race.lock().expect("race mutex") = Some(Box::new(action));
+        }
+
+        fn run_page(
+            &self,
+            program: &riffdb_query_ir::QueryAccessProgramV1,
+            parameters: &riffdb_query_executor::QueryParameters,
+            prior: Option<&riffdb_query_executor::QueryContinuation>,
+        ) -> Result<
+            riffdb_query_executor::QueryOwnedSnapshot,
+            riffdb_query_executor::QueryExecutionError,
+        > {
+            if let Some(action) = self.next_race.lock().expect("race mutex").take() {
+                action();
+                return Err(riffdb_query_executor::QueryExecutionError::BackendIntegrity);
+            }
+            struct EmptyView {
+                application_head: u64,
+            }
+            impl riffdb_query_executor::QueryReadView for EmptyView {
+                type Error = ();
+                fn fault(&self, _error: &Self::Error) -> riffdb_query_executor::QueryBackendFault {
+                    riffdb_query_executor::QueryBackendFault::Unavailable
+                }
+                fn application_head(&self) -> u64 {
+                    self.application_head
+                }
+                fn point(
+                    &mut self,
+                    _step: &riffdb_query_ir::QueryAccessStep,
+                    _predicates: &[riffdb_query_executor::BoundPredicate],
+                    _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                ) -> Result<Option<riffdb_query_executor::QueryRow>, Self::Error> {
+                    Ok(None)
+                }
+                fn dependent_point_batch(
+                    &mut self,
+                    _step: &riffdb_query_ir::QueryAccessStep,
+                    predicates: &[Vec<riffdb_query_executor::BoundPredicate>],
+                    _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                ) -> Result<Vec<Option<riffdb_query_executor::QueryRow>>, Self::Error>
+                {
+                    Ok(vec![None; predicates.len()])
+                }
+                fn scan(
+                    &mut self,
+                    _step: &riffdb_query_ir::QueryAccessStep,
+                    _predicates: &[riffdb_query_executor::BoundPredicate],
+                    _limit: u64,
+                    _after: Option<&[u8]>,
+                    _after_inclusive: bool,
+                    _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                ) -> Result<riffdb_query_executor::QueryScanPage, Self::Error> {
+                    Ok(riffdb_query_executor::QueryScanPage::exact_end(
+                        Vec::new(),
+                        0,
+                    ))
+                }
+                fn nearest(
+                    &mut self,
+                    _step: &riffdb_query_ir::QueryAccessStep,
+                    _predicates: &[riffdb_query_executor::BoundPredicate],
+                    _k: u32,
+                    _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
+                    Ok(riffdb_query_executor::QueryNearestPage {
+                        rows: Vec::new(),
+                        scanned_rows: 0,
+                    })
+                }
+            }
+            let head = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            riffdb_query_executor::execute_page_in_snapshot(
+                program,
+                parameters,
+                prior,
+                &mut EmptyView {
+                    application_head: head,
+                },
+            )
+        }
+    }
+
+    impl riffdb_query_executor::QueryExecutionPort for RaceQueryExecutor {
+        fn execute_query_page(
+            &self,
+            program: &riffdb_query_ir::QueryAccessProgramV1,
+            parameters: &riffdb_query_executor::QueryParameters,
+            prior: Option<&riffdb_query_executor::QueryContinuation>,
+        ) -> Result<
+            riffdb_query_executor::QueryOwnedSnapshot,
+            riffdb_query_executor::QueryExecutionError,
+        > {
+            self.run_page(program, parameters, prior)
+        }
+
+        fn execute_policy_query_page(
+            &self,
+            program: &riffdb_query_ir::QueryAccessProgramV1,
+            parameters: &riffdb_query_executor::QueryParameters,
+            prior: Option<&riffdb_query_executor::QueryContinuation>,
+            _policy: &riffdb_policy::AuthorizedQueryRowPolicyContextV1,
+        ) -> Result<
+            riffdb_query_executor::QueryOwnedSnapshot,
+            riffdb_query_executor::QueryExecutionError,
+        > {
+            self.run_page(program, parameters, prior)
+        }
+
+        fn execute_query_group(
+            &self,
+            _requests: &[riffdb_query_executor::QueryExecutionRequest<'_>],
+        ) -> Result<
+            Vec<riffdb_query_executor::QueryOwnedSnapshot>,
+            riffdb_query_executor::QueryExecutionError,
+        > {
+            Err(riffdb_query_executor::QueryExecutionError::InvalidProgram)
+        }
+    }
+
+    run_async(async move {
+        let parameters = || {
+            QueryParameters::checked(BTreeMap::from([
+                ("fiscal_year".to_owned(), CanonicalValue::I64(2026)),
+                (
+                    "organization_id".to_owned(),
+                    CanonicalValue::Uuid([0x31; 16]),
+                ),
+            ]))
+            .expect("canonical parameters")
+        };
+
+        // 1 & 2: Protected watch — initial establishment race rebinds cleanly
+        // without LowerIntegrity, and mid-stream re-execution race closes as
+        // AuthorizationChanged rather than IntegrityFailure.
+        for establish_race in [true, false] {
+            let mut seed = ServiceHarness::operations();
+            let budget_entity = seed.install_row_policy_budget_catalog();
+            let contract = seed.active_validated_bundle();
+            let query_module = ValidatedQueryModule::compile(
+                QueryModuleCandidate::new(
+                    QueryModuleName::new("race_budget_live").expect("module name"),
+                    QueryModuleVersion::new(1).expect("module version"),
+                    vec![NamedQuerySource::new("ListBudgets", LIST_BUDGETS).expect("query source")],
+                )
+                .expect("module candidate"),
+                &contract,
+            )
+            .expect("validated query module");
+            let reactive_module = ValidatedReactiveModule::compile(
+                REACTIVE,
+                &contract,
+                std::slice::from_ref(&query_module),
+            )
+            .expect("validated reactive module");
+            let reactive_hash = reactive_module.identity();
+            let operation_name =
+                ReactiveOperationName::new("RaceBudgetWatch").expect("operation name");
+            let permission = CapabilityPermissionV1::WatchNamedQuery(
+                contract.lineage().clone(),
+                reactive_hash,
+                operation_name.clone(),
+            );
+            drop(seed);
+
+            let executor = Arc::new(RaceQueryExecutor::new());
+            let mut harness = ServiceHarness::live_named_queries(
+                executor.clone(),
+                Arc::new(FixedQueryModulePort::new(query_module)) as Arc<dyn QueryModuleReadPort>,
+                Arc::new(FixedReactiveModulePort::new(reactive_module))
+                    as Arc<dyn ReactiveModuleReadPort>,
+                Arc::new(FixedLiveQueryClock),
+                vec![permission.clone()],
+            );
+            let _ = harness.install_row_policy_budget_catalog();
+            let bundle = harness.active_validated_bundle();
+            let principal = harness.policy.install_row_policy_principal(
+                bundle.bundle(),
+                [0x61; 16],
+                "BudgetAccess",
+                budget_entity,
+                vec![permission],
+            );
+            let harness = Arc::new(harness);
+            let selection =
+                LiveNamedQuerySelection::new(reactive_hash, operation_name, parameters());
+
+            if establish_race {
+                let h = Arc::clone(&harness);
+                executor.arm(move || h.use_compatible_successor_as_active());
+                let (context, _cancel) =
+                    harness.context_as(0xc2, Instant::now() + Duration::from_secs(30), principal);
+                let mut sub = harness
+                    .service
+                    .watch_live_named_query(context, WatchLiveNamedQueryRequest::new(selection))
+                    .await
+                    .expect("establishment race must rebind and succeed")
+                    .into_subscription();
+                assert!(matches!(
+                    sub.next().await.expect("initial snapshot"),
+                    LiveQueryUpdate::Snapshot(_)
+                ));
+                assert!(
+                    harness.health.failures().is_empty(),
+                    "establishment race must never fence readiness"
+                );
+            } else {
+                let second = CommitSequence::new(2).expect("commit 2");
+                harness.set_read_commit_snapshot(harness.budget_mutation_snapshot(second));
+                harness.configure_commit_subscription(
+                    vec![AuthoritativeCommitNotification::Advanced(second)],
+                    false,
+                );
+                let (context, _cancel) =
+                    harness.context_as(0xc3, Instant::now() + Duration::from_secs(30), principal);
+                let mut sub = harness
+                    .service
+                    .watch_live_named_query(context, WatchLiveNamedQueryRequest::new(selection))
+                    .await
+                    .expect("protected watch establishes")
+                    .into_subscription();
+                assert!(matches!(
+                    sub.next().await.expect("initial snapshot"),
+                    LiveQueryUpdate::Snapshot(_)
+                ));
+                let h = Arc::clone(&harness);
+                executor.arm(move || h.use_compatible_successor_as_active());
+                let update = sub.next().await.expect("terminal update");
+                assert!(
+                    matches!(
+                        update,
+                        LiveQueryUpdate::Terminal(term)
+                            if term.reason() == LiveQueryTerminalReason::AuthorizationChanged
+                    ),
+                    "protected watch hitting writer-version race must close as AuthorizationChanged, got {update:?}"
+                );
+                assert!(harness.health.failures().is_empty());
+            }
+        }
+
+        // 3: Unprotected watch — mid-execution additive activation rebinds and
+        // delivers Reset; catalog removal/retirement closes as DefinitionChanged.
+        let seed = ServiceHarness::operations();
+        let contract = seed.active_validated_bundle();
+        let query_module = ValidatedQueryModule::compile(
+            QueryModuleCandidate::new(
+                QueryModuleName::new("race_budget_live").expect("module name"),
+                QueryModuleVersion::new(1).expect("module version"),
+                vec![NamedQuerySource::new("ListBudgets", LIST_BUDGETS).expect("query source")],
+            )
+            .expect("module candidate"),
+            &contract,
+        )
+        .expect("validated query module");
+        let reactive_module = ValidatedReactiveModule::compile(
+            REACTIVE,
+            &contract,
+            std::slice::from_ref(&query_module),
+        )
+        .expect("validated reactive module");
+        let reactive_hash = reactive_module.identity();
+        let operation_name = ReactiveOperationName::new("RaceBudgetWatch").expect("operation name");
+        let permission = CapabilityPermissionV1::WatchNamedQuery(
+            contract.lineage().clone(),
+            reactive_hash,
+            operation_name.clone(),
+        );
+        drop(seed);
+
+        let executor = Arc::new(RaceQueryExecutor::new());
+        let harness = Arc::new(ServiceHarness::live_named_queries(
+            executor.clone(),
+            Arc::new(FixedQueryModulePort::new(query_module)) as Arc<dyn QueryModuleReadPort>,
+            Arc::new(FixedReactiveModulePort::new(reactive_module))
+                as Arc<dyn ReactiveModuleReadPort>,
+            Arc::new(FixedLiveQueryClock),
+            vec![permission],
+        ));
+        let second = CommitSequence::new(2).expect("commit 2");
+        let third = CommitSequence::new(3).expect("commit 3");
+        harness.set_read_commit_snapshot(harness.budget_mutation_snapshot(second));
+        harness.configure_commit_subscription(
+            vec![
+                AuthoritativeCommitNotification::Advanced(second),
+                AuthoritativeCommitNotification::Advanced(third),
+            ],
+            false,
+        );
+        let selection = LiveNamedQuerySelection::new(reactive_hash, operation_name, parameters());
+        let (context, _cancel) = harness.context(0xc4);
+        let mut sub = harness
+            .service
+            .watch_live_named_query(context, WatchLiveNamedQueryRequest::new(selection))
+            .await
+            .expect("unprotected watch establishes")
+            .into_subscription();
+        assert!(matches!(
+            sub.next().await.expect("initial snapshot"),
+            LiveQueryUpdate::Snapshot(_)
+        ));
+        let h = Arc::clone(&harness);
+        executor.arm(move || h.use_compatible_successor_as_active());
+        let reset = sub.next().await.expect("rebound reset");
+        assert!(
+            matches!(reset, LiveQueryUpdate::Reset(_)),
+            "unprotected watch hitting writer-version race must rebind and emit Reset, got {reset:?}"
+        );
+
+        harness.set_read_commit_snapshot(harness.budget_mutation_snapshot(third));
+        let h = Arc::clone(&harness);
+        executor.arm(move || h.remove_active_catalog());
+        let term = sub.next().await.expect("retired terminal");
+        assert!(
+            matches!(
+                term,
+                LiveQueryUpdate::Terminal(t)
+                    if t.reason() == LiveQueryTerminalReason::DefinitionChanged
+            ),
+            "retired/absent catalog during query execution must close as DefinitionChanged, got {term:?}"
+        );
+        assert!(harness.health.failures().is_empty());
+    });
+}

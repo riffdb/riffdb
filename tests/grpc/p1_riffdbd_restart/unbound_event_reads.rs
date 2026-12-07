@@ -2653,3 +2653,582 @@ async fn a_protected_consumer_pinned_to_the_predecessor_version_delivers_and_res
     );
     Ok(())
 }
+
+/// A capability that may read operational statistics and nothing else.
+async fn stats_reader(client: &mut RiffDbClient, admin: &CallMetadata) -> TestResult<CallMetadata> {
+    normal_capability_metadata(
+        client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                    principal_id: "stats-reader".to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![v1::CapabilityPermission {
+                            permission: Some(Permission::ReadStatistics(v1::Unit {})),
+                        }],
+                        max_scan_rows: 1,
+                        ..Default::default()
+                    }),
+                },
+                admin,
+            )
+            .await?,
+    )
+}
+
+async fn wait_for_commit_subscribers(
+    client: &mut RiffDbClient,
+    stats: &CallMetadata,
+    expected: u32,
+) -> TestResult<()> {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let response = client
+                .stats(
+                    v1::StatsRequest {
+                        request_id: fresh_request_id_bytes()?,
+                    },
+                    stats,
+                )
+                .await?;
+            if response.active_commit_subscribers >= expected {
+                return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| test_failure(format!("commit subscribers never reached {expected}")))?
+}
+
+fn create_owned_document_in_org(
+    expected_version: Option<u64>,
+    org: [u8; 16],
+    request_key: &str,
+    document: u8,
+    owner: &str,
+) -> TestResult<ApplicationCommand> {
+    Ok(ApplicationCommand::new(
+        "CreateDocument",
+        expected_version,
+        BTreeMap::from([
+            (
+                "request_key".into(),
+                ApplicationValue::String(request_key.into()),
+            ),
+            (
+                "org_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(org)),
+            ),
+            (
+                "doc_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes([document; 16])),
+            ),
+            (
+                "owner_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_text(owner)?),
+            ),
+        ]),
+    )?)
+}
+
+fn consumer_in_org(
+    fixture: &Fixture,
+    org: [u8; 16],
+    operation: &str,
+    name: &str,
+) -> TestResult<ApplicationEventConsumer> {
+    let module_hash: [u8; 32] = fixture
+        .module_hash
+        .clone()
+        .try_into()
+        .map_err(|_| test_failure("module hash width"))?;
+    Ok(ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            module_hash,
+            operation,
+            BTreeMap::from([(
+                "org_id".to_owned(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(org)),
+            )]),
+        )?,
+        name,
+    )?)
+}
+
+/// Long-polling unary, server-streaming, and contextual consumers that parked
+/// while version 1 was active refresh their catalog across an additive
+/// version 2 activation + write and deliver only the principal's own items,
+/// and long-polling consumers parked while version 1 was in the serving window
+/// refuse with `ContractMismatch` as soon as version 1 is retired.
+// req: RAP-005, RAP-007, RAP-013, EVT-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_polling_protected_consumer_refreshes_across_additive_activation_and_refuses_retirement()
+-> TestResult<()> {
+    const RETIRE_ORG: [u8; 16] = [0x42; 16];
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture: predecessor,
+    } = deploy(&temporary).await?;
+    let writer = capability(&mut client, &admin, &predecessor, 0x51, Bindings::Full).await?;
+    let health = health_reader(&mut client, &admin).await?;
+    let stats = stats_reader(&mut client, &admin).await?;
+
+    let endpoint = Endpoint::from_shared(format!("http://{address}"))?;
+    let wait_options = EventConsumerOptions {
+        batch_limit: 4,
+        in_flight_limit: 4,
+        lease_seconds: 60,
+        maximum_wait_nanos: 15_000_000_000,
+    };
+    let refused = |error: ApplicationClientError| format!("refused {:?}", code::<()>(&Err(error)));
+
+    // Part A: park unary pull, server-stream, and contextual pull at v1, then
+    // activate additive v2 and write v2 rows.
+    let stream_a = consumer(&predecessor, "DocumentAdded", "longpoll-stream")?;
+    let writer_a1 = writer.clone();
+    let endpoint_a1 = endpoint.clone();
+    let unary_task = tokio::spawn(async move {
+        let mut c = StableApplicationClient::connect(endpoint_a1).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            c.consume_event_stream(&stream_a, wait_options, &writer_a1)
+                .await,
+        )
+    });
+
+    let rpc_a = consumer(&predecessor, "DocumentAdded", "longpoll-rpc")?;
+    let writer_a2 = writer.clone();
+    let endpoint_a2 = endpoint.clone();
+    let rpc_task = tokio::spawn(async move {
+        let mut c = StableApplicationClient::connect(endpoint_a2).await?;
+        match c
+            .stream_event_consumer(&rpc_a, wait_options, &writer_a2)
+            .await
+        {
+            Ok(mut s) => Ok::<_, Box<dyn std::error::Error + Send + Sync>>(s.message().await),
+            Err(error) => Ok(Err(error)),
+        }
+    });
+
+    let ctx_a = consumer(&predecessor, "TriageDocument", "longpoll-contextual")?;
+    let writer_a3 = writer.clone();
+    let endpoint_a3 = endpoint.clone();
+    let ctx_task = tokio::spawn(async move {
+        let mut c = StableApplicationClient::connect(endpoint_a3).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            c.consume_contextual_subscription(&ctx_a, 15_000_000_000, &writer_a3)
+                .await,
+        )
+    });
+
+    wait_for_commit_subscribers(&mut client, &stats, 3).await?;
+    activate_additive_successor(&mut client, &admin).await?;
+
+    let mut stable = StableApplicationClient::connect(endpoint.clone()).await?;
+    for (request_key, document, owner) in [("hidden-v2", 0x03, OTHER), ("visible-v2", 0x04, OWNER)]
+    {
+        let written = stable
+            .execute_command(
+                create_owned_document_at(None, request_key, document, owner)?,
+                one_attempt(),
+                &writer,
+            )
+            .await?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+
+    let mut answers = Vec::new();
+    answers.push((
+        "additive wakeup unary pull",
+        match unary_task.await?? {
+            Ok(batch) => {
+                let docs = batch
+                    .events
+                    .iter()
+                    .map(delivered_document)
+                    .collect::<TestResult<Vec<_>>>()?;
+                format!("docs={docs:?}")
+            }
+            Err(error) => refused(error),
+        },
+    ));
+    answers.push((
+        "additive wakeup server-stream",
+        match rpc_task.await?? {
+            Ok(Some(batch)) => {
+                let docs = batch
+                    .events
+                    .iter()
+                    .map(delivered_document)
+                    .collect::<TestResult<Vec<_>>>()?;
+                format!("docs={docs:?}")
+            }
+            Ok(None) => "end of stream".to_owned(),
+            Err(error) => refused(error),
+        },
+    ));
+    answers.push((
+        "additive wakeup contextual pull",
+        match ctx_task.await?? {
+            Ok(batch) => {
+                let [item] = batch.items.as_slice() else {
+                    return Err(test_failure(format!(
+                        "expected one contextual item: {batch:?}"
+                    )));
+                };
+                let doc = delivered_document(&item.delivery)?;
+                let notes = item
+                    .hydrations
+                    .iter()
+                    .find(|hydration| hydration.name == "notes")
+                    .map(|hydration| hydration.outcome.as_str())
+                    .unwrap_or("missing");
+                format!("doc={doc} notes={notes}")
+            }
+            Err(error) => refused(error),
+        },
+    ));
+
+    // Wait for Part A's subscriber leases to drop before counting Part B's.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let s = client
+                .stats(
+                    v1::StatsRequest {
+                        request_id: fresh_request_id_bytes()?,
+                    },
+                    &stats,
+                )
+                .await?;
+            if s.active_commit_subscribers == 0 {
+                break Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| test_failure("Part A subscribers did not drain"))??;
+
+    // Part B: park unary pull, server-stream, and contextual pull while v1 is
+    // in [v1, v2], then retire v1 from the serving window and write at v2.
+    let stream_b = consumer_in_org(&predecessor, RETIRE_ORG, "DocumentAdded", "retire-stream")?;
+    let writer_b1 = writer.clone();
+    let endpoint_b1 = endpoint.clone();
+    let retire_unary_task = tokio::spawn(async move {
+        let mut c = StableApplicationClient::connect(endpoint_b1).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            c.consume_event_stream(&stream_b, wait_options, &writer_b1)
+                .await,
+        )
+    });
+
+    let rpc_b = consumer_in_org(&predecessor, RETIRE_ORG, "DocumentAdded", "retire-rpc")?;
+    let writer_b2 = writer.clone();
+    let endpoint_b2 = endpoint.clone();
+    let retire_rpc_task = tokio::spawn(async move {
+        let mut c = StableApplicationClient::connect(endpoint_b2).await?;
+        match c
+            .stream_event_consumer(&rpc_b, wait_options, &writer_b2)
+            .await
+        {
+            Ok(mut s) => Ok::<_, Box<dyn std::error::Error + Send + Sync>>(s.message().await),
+            Err(error) => Ok(Err(error)),
+        }
+    });
+
+    let ctx_b = consumer_in_org(
+        &predecessor,
+        RETIRE_ORG,
+        "TriageDocument",
+        "retire-contextual",
+    )?;
+    let writer_b3 = writer.clone();
+    let endpoint_b3 = endpoint.clone();
+    let retire_ctx_task = tokio::spawn(async move {
+        let mut c = StableApplicationClient::connect(endpoint_b3).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            c.consume_contextual_subscription(&ctx_b, 15_000_000_000, &writer_b3)
+                .await,
+        )
+    });
+
+    wait_for_commit_subscribers(&mut client, &stats, 3).await?;
+    retire_predecessor_from_serving_window(&mut client, &admin).await?;
+    let written = stable
+        .execute_command(
+            create_owned_document_in_org(None, RETIRE_ORG, "visible-retired", 0x06, OWNER)?,
+            one_attempt(),
+            &writer,
+        )
+        .await?;
+    assert_eq!(written.outcome.as_deref(), Some("Created"));
+
+    answers.push((
+        "retired wakeup unary pull",
+        match retire_unary_task.await?? {
+            Ok(batch) => {
+                let docs = batch
+                    .events
+                    .iter()
+                    .map(delivered_document)
+                    .collect::<TestResult<Vec<_>>>()?;
+                format!("unexpected docs={docs:?}")
+            }
+            Err(error) => refused(error),
+        },
+    ));
+    answers.push((
+        "retired wakeup server-stream",
+        match retire_rpc_task.await?? {
+            Ok(Some(batch)) => {
+                let docs = batch
+                    .events
+                    .iter()
+                    .map(delivered_document)
+                    .collect::<TestResult<Vec<_>>>()?;
+                format!("unexpected docs={docs:?}")
+            }
+            Ok(None) => "end of stream".to_owned(),
+            Err(error) => refused(error),
+        },
+    ));
+    answers.push((
+        "retired wakeup contextual pull",
+        match retire_ctx_task.await?? {
+            Ok(batch) => format!("unexpected items={}", batch.items.len()),
+            Err(error) => refused(error),
+        },
+    ));
+
+    assert_authoritative_components_healthy(&mut client, &health).await?;
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    assert_eq!(
+        answers,
+        vec![
+            ("additive wakeup unary pull", "docs=[4]".to_owned()),
+            ("additive wakeup server-stream", "docs=[4]".to_owned()),
+            (
+                "additive wakeup contextual pull",
+                "doc=4 notes=Found".to_owned()
+            ),
+            (
+                "retired wakeup unary pull",
+                "refused Some(\"ContractMismatch\")".to_owned()
+            ),
+            (
+                "retired wakeup server-stream",
+                "refused Some(\"ContractMismatch\")".to_owned()
+            ),
+            (
+                "retired wakeup contextual pull",
+                "refused Some(\"ContractMismatch\")".to_owned()
+            ),
+        ],
+        "long-polling consumers must refresh across additive activation, refuse in-flight retirement, and keep the database ready"
+    );
+    Ok(())
+}
+
+/// A `TailEvents` call parked while version 1 is active refreshes its catalog
+/// across an additive version 2 activation + write, releases only visible
+/// events for a protected caller (and all matching events for an unrestricted
+/// caller), and never marks the database not ready.
+// req: EVT-003, RAP-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_polling_event_tail_refreshes_across_additive_activation_and_keeps_the_database_ready()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
+    let writer = capability(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
+    let unrestricted = create_capability(
+        &mut client,
+        &admin,
+        v1::CapabilityGrant {
+            tenant_scope: Some(v1::TenantScope {
+                scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+            }),
+            partition_scope: Some(v1::PartitionScope {
+                scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+            }),
+            permissions: vec![v1::CapabilityPermission {
+                permission: Some(Permission::ReadCommit(v1::Unit {})),
+            }],
+            max_scan_rows: 100,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let health = health_reader(&mut client, &admin).await?;
+    let stats = stats_reader(&mut client, &admin).await?;
+
+    let endpoint = Endpoint::from_shared(format!("http://{address}"))?;
+    let selection = replay_request()?.selection;
+
+    let writer_tail = writer.clone();
+    let endpoint_protected = endpoint.clone();
+    let selection_protected = selection.clone();
+    let protected_tail = tokio::spawn(async move {
+        let mut tail_client = RiffDbClient::connect(endpoint_protected).await?;
+        let req = v1::TailEventsRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection: selection_protected,
+            after_event_id: None,
+            page: Some(v1::PageRequest {
+                limit: Some(10),
+                cursor: None,
+            }),
+            maximum_wait_nanos: 15_000_000_000,
+            observed_history_incarnation: 0,
+        };
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            tail_client.tail_events(req, &writer_tail).await,
+        )
+    });
+
+    let endpoint_unrestricted = endpoint.clone();
+    let unrestricted_tail = tokio::spawn(async move {
+        let mut tail_client = RiffDbClient::connect(endpoint_unrestricted).await?;
+        let req = v1::TailEventsRequest {
+            request_id: fresh_request_id_bytes()?,
+            selection,
+            after_event_id: None,
+            page: Some(v1::PageRequest {
+                limit: Some(10),
+                cursor: None,
+            }),
+            maximum_wait_nanos: 15_000_000_000,
+            observed_history_incarnation: 0,
+        };
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            tail_client.tail_events(req, &unrestricted).await,
+        )
+    });
+
+    wait_for_commit_subscribers(&mut client, &stats, 2).await?;
+    activate_additive_successor(&mut client, &admin).await?;
+
+    let mut stable = StableApplicationClient::connect(endpoint).await?;
+    for (request_key, document, owner) in [("hidden-v2", 0x03, OTHER), ("visible-v2", 0x04, OWNER)]
+    {
+        let written = stable
+            .execute_command(
+                create_owned_document_at(None, request_key, document, owner)?,
+                one_attempt(),
+                &writer,
+            )
+            .await?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+    }
+
+    let event_docs = |response: Result<v1::TailEventsResponse, ClientError>| match response {
+        Ok(resp) => {
+            let docs = resp
+                .page
+                .map(|page| {
+                    page.items
+                        .into_iter()
+                        .filter_map(|item| {
+                            item.fields
+                                .into_iter()
+                                .find(|field| field.name == "doc_id")
+                                .and_then(|field| field.value)
+                                .and_then(|value| match value.kind {
+                                    Some(v1::value::Kind::UuidValue(bytes)) => {
+                                        bytes.first().copied()
+                                    }
+                                    _ => None,
+                                })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            format!("docs={docs:?}")
+        }
+        Err(error) => format!("refused {}", refusal(&error)),
+    };
+
+    let protected_answer = event_docs(protected_tail.await??);
+    let unrestricted_answer = event_docs(unrestricted_tail.await??);
+    assert_authoritative_components_healthy(&mut client, &health).await?;
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    assert_eq!(
+        protected_answer, "docs=[4]",
+        "protected TailEvents must release only the principal's own v2 event"
+    );
+    assert!(
+        unrestricted_answer == "docs=[3]" || unrestricted_answer == "docs=[3, 4]",
+        "unrestricted TailEvents must materialize v2 events cleanly, got {unrestricted_answer}"
+    );
+    Ok(())
+}
+
+async fn assert_authoritative_components_healthy(
+    client: &mut RiffDbClient,
+    health: &CallMetadata,
+) -> TestResult<()> {
+    let response = client
+        .health(
+            v1::HealthRequest {
+                request_id: Some(fresh_request_id_bytes()?),
+            },
+            health,
+        )
+        .await?;
+    let Some(v1::health_response::Result::Authenticated(report)) = response.result else {
+        return Err(test_failure(format!(
+            "expected authenticated health report: {response:?}"
+        )));
+    };
+    assert_ne!(
+        report.status,
+        v1::HealthStatus::NotReady as i32,
+        "database readiness must not be withdrawn: {report:?}"
+    );
+    for required in [
+        v1::HealthComponentKind::AuthoritativeStorage,
+        v1::HealthComponentKind::Catalog,
+        v1::HealthComponentKind::CommitCoordinator,
+        v1::HealthComponentKind::Projection,
+        v1::HealthComponentKind::Replication,
+    ] {
+        let status = report
+            .components
+            .iter()
+            .find(|component| component.component == required as i32)
+            .map(|component| component.status);
+        assert_eq!(
+            status,
+            Some(v1::HealthComponentStatus::Healthy as i32),
+            "component {required:?} must stay Healthy: {report:?}"
+        );
+    }
+    Ok(())
+}

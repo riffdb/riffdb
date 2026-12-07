@@ -796,6 +796,100 @@ async fn prepare_catalog(
     }
 }
 
+type ProtectedEventBinding = (
+    (riffdb_types::CapabilityId, std::num::NonZeroU64),
+    riffdb_types::CapabilityRowPolicyGrantV1,
+);
+
+type ObservedCatalogIdentity = (
+    riffdb_types::ContractLineage,
+    riffdb_types::ContractVersion,
+    riffdb_types::ContractBundleHash,
+);
+
+fn catalog_identity(catalog: &riffdb_catalog::ActiveCatalogSnapshot) -> ObservedCatalogIdentity {
+    let pointer = catalog.pointer();
+    (
+        pointer.lineage().clone(),
+        pointer.contract_version(),
+        pointer.bundle_hash(),
+    )
+}
+
+fn extract_protected_event_binding(
+    authorization: &AuthorizedOperation,
+) -> Option<ProtectedEventBinding> {
+    authorization
+        .internal_row_policy_authority()
+        .map(|authority| {
+            (
+                authorization.internal_capability_identity(),
+                authority.internal_grant().clone(),
+            )
+        })
+}
+
+fn event_read_policy_request(
+    service: &RiffDbServiceInner,
+    operation: ServiceOperationV1,
+    catalog: &riffdb_catalog::ActiveCatalogSnapshot,
+    requested_limit: std::num::NonZeroU16,
+) -> ServiceResult<OperationRequest> {
+    let pointer = catalog.pointer();
+    match operation {
+        ServiceOperationV1::ReplayEvents => Ok(OperationRequest::replay_events(
+            pointer.lineage().clone(),
+            pointer.contract_version(),
+            requested_limit,
+        )),
+        ServiceOperationV1::TailEvents => Ok(OperationRequest::tail_events(
+            pointer.lineage().clone(),
+            pointer.contract_version(),
+            requested_limit,
+        )),
+        _ => Err(service.internal_failure(operation, InternalDefect::ProofMismatch)),
+    }
+}
+
+async fn prepare_catalog_for_active_invocation(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    begun: &BegunInvocation,
+    operation: ServiceOperationV1,
+    initial_identity: &ObservedCatalogIdentity,
+    protected: bool,
+) -> ServiceResult<riffdb_catalog::ActiveCatalogSnapshot> {
+    let catalog = match prepare_catalog(service, context, operation).await {
+        Ok(catalog) => catalog,
+        Err(ServiceFailure::Cancelled) => {
+            return Err(
+                finish_controlled(service, context, begun, ControlledWaitError::Cancelled).await,
+            );
+        }
+        Err(ServiceFailure::DeadlineExceeded) => {
+            return Err(finish_controlled(
+                service,
+                context,
+                begun,
+                ControlledWaitError::DeadlineExceeded,
+            )
+            .await);
+        }
+        Err(failure) => return Err(finish_failure(service, context, begun, failure).await),
+    };
+    let (initial_lineage, initial_version, initial_hash) = initial_identity;
+    if catalog.pointer().lineage() != initial_lineage
+        || (protected
+            && catalog
+                .serving_window_exact_bundle(*initial_version, *initial_hash)
+                .is_none())
+    {
+        let failure = PublicError::contract_mismatch(catalog.pointer().contract_version()).into();
+        return Err(finish_failure(service, context, begun, failure).await);
+    }
+    Ok(catalog)
+}
+
 async fn describe_event(
     service: Arc<RiffDbServiceInner>,
     context: RequestContext,
@@ -875,30 +969,16 @@ async fn execute_event_read(
         ServiceOperationV1::ReplayEvents
     };
     check_incarnation(&service, request.observed_history_incarnation())?;
-    let catalog = prepare_catalog(&service, &context, operation).await?;
-    let pointer = catalog.pointer();
-    let policy_request = match operation {
-        ServiceOperationV1::ReplayEvents => OperationRequest::replay_events(
-            pointer.lineage().clone(),
-            pointer.contract_version(),
-            request.page().limit().get(),
-        ),
-        ServiceOperationV1::TailEvents => OperationRequest::tail_events(
-            pointer.lineage().clone(),
-            pointer.contract_version(),
-            request.page().limit().get(),
-        ),
-        _ => return Err(service.internal_failure(operation, InternalDefect::ProofMismatch)),
-    };
+    let mut catalog = prepare_catalog(&service, &context, operation).await?;
+    let initial_identity = catalog_identity(&catalog);
+    let requested_limit = request.page().limit().get();
+    let policy_request = event_read_policy_request(&service, operation, &catalog, requested_limit)?;
     let begun = service
         .begin_invocation(
             &context,
             policy_request,
-            ServiceAuditTargetMap::symbolic_query(
-                pointer.lineage().clone(),
-                pointer.contract_version(),
-            )
-            .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
+            ServiceAuditTargetMap::symbolic_query(initial_identity.0.clone(), initial_identity.1)
+                .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
             AuditScope::Intrinsic,
         )
         .await?;
@@ -907,26 +987,25 @@ async fn execute_event_read(
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }
 
-    let replay_policy_binding = begun
-        .initial_authorization()
-        .internal_row_policy_authority()
-        .map(|authority| {
-            let (capability_id, revision) =
-                begun.initial_authorization().internal_capability_identity();
-            EventReplayPolicyBinding::new(
-                capability_id,
-                revision,
-                authority.internal_grant().application_role_hash(),
-            )
-        });
+    let initial_protected_binding = extract_protected_event_binding(begun.initial_authorization());
+    let replay_policy_binding =
+        initial_protected_binding
+            .as_ref()
+            .map(|((capability_id, revision), grant)| {
+                EventReplayPolicyBinding::new(
+                    *capability_id,
+                    *revision,
+                    grant.application_role_hash(),
+                )
+            });
     let protected = replay_policy_binding.is_some();
     let lookup = EventReplayCursorLookup::new(
-        pointer.lineage().clone(),
-        pointer.contract_version(),
-        pointer.bundle_hash(),
+        initial_identity.0.clone(),
+        initial_identity.1,
+        initial_identity.2,
         request.selection().clone(),
         request.page().limit(),
-        replay_policy_binding,
+        replay_policy_binding.clone(),
     );
     let cursor_state = match request.page().cursor() {
         Some(token) => match service.cursors.resolve_event_replay(
@@ -1011,7 +1090,10 @@ async fn execute_event_read(
             &service,
             &context,
             &begun,
-            &catalog,
+            &mut catalog,
+            &initial_identity,
+            initial_protected_binding.as_ref(),
+            requested_limit,
             request.selection(),
             position,
             initial_limit,
@@ -1044,11 +1126,20 @@ async fn execute_event_read(
             } else {
                 lower_page.observed_upper()
             };
+            let publish_pointer = catalog.pointer();
+            let publish_lookup = EventReplayCursorLookup::new(
+                publish_pointer.lineage().clone(),
+                publish_pointer.contract_version(),
+                publish_pointer.bundle_hash(),
+                request.selection().clone(),
+                request.page().limit(),
+                replay_policy_binding,
+            );
             let page = publish_event_page(
                 &service,
                 &context,
                 &begun,
-                lookup,
+                publish_lookup,
                 lower_page,
                 items,
                 observed_upper,
@@ -1079,6 +1170,15 @@ async fn execute_event_read(
         .await
         {
             Ok(Ok(AuthoritativeCommitNotification::Advanced(_))) => {
+                catalog = prepare_catalog_for_active_invocation(
+                    &service,
+                    &context,
+                    &begun,
+                    operation,
+                    &initial_identity,
+                    protected,
+                )
+                .await?;
                 position = EventReplayPosition::Initial {
                     after: observed_upper,
                 };
@@ -1117,8 +1217,32 @@ async fn execute_event_read(
             }
             Ok(Ok(AuthoritativeCommitNotification::CutoverDrain))
             | Err(TailWaitError::MaximumWait) => {
-                let authorization = begun.reauthorize(&service, &context).await?;
+                catalog = prepare_catalog_for_active_invocation(
+                    &service,
+                    &context,
+                    &begun,
+                    operation,
+                    &initial_identity,
+                    protected,
+                )
+                .await?;
+                let current_policy_request =
+                    match event_read_policy_request(&service, operation, &catalog, requested_limit)
+                    {
+                        Ok(req) => req,
+                        Err(failure) => {
+                            return Err(finish_failure(&service, &context, &begun, failure).await);
+                        }
+                    };
+                let authorization = begun
+                    .reauthorize_request(&service, &context, current_policy_request)
+                    .await?;
                 if !valid_event_authorization(&service, &authorization, operation, true) {
+                    return Err(begun.finish_authorization_denial(&service, &context).await);
+                }
+                if extract_protected_event_binding(&authorization).as_ref()
+                    != initial_protected_binding.as_ref()
+                {
                     return Err(begun.finish_authorization_denial(&service, &context).await);
                 }
                 let page = EventPage {
@@ -1223,7 +1347,10 @@ async fn read_event_page(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    catalog: &riffdb_catalog::ActiveCatalogSnapshot,
+    catalog: &mut riffdb_catalog::ActiveCatalogSnapshot,
+    initial_identity: &ObservedCatalogIdentity,
+    initial_protected_binding: Option<&ProtectedEventBinding>,
+    requested_limit: std::num::NonZeroU16,
     selection: &EventSelection,
     position: EventReplayPosition,
     maximum_limit: PageLimit,
@@ -1233,137 +1360,175 @@ async fn read_event_page(
     PageLimit,
     AuthoritativeEventReplayDisposition,
 )> {
-    let resolved = match catalog.resolve_event_replay(
-        selection.event_name(),
-        selection
-            .partition()
-            .iter()
-            .map(|component| (component.name(), component.value().clone())),
-        selection.selected_fields().iter().map(String::as_str),
-    ) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            return Err(finish_failure(service, context, begun, map_event_selection(error)).await);
-        }
-    };
-    let permit = match wait_with_control(
-        context.control(),
-        service.providers.deadline_scheduler.as_ref(),
-        service
-            .providers
-            .authoritative
-            .reserve_replay_events(context.control()),
-    )
-    .await
-    {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(error)) => return Err(finish_admission(service, context, begun, error).await),
-        Err(error) => return Err(finish_controlled(service, context, begun, error).await),
-    };
-    let authorization = begun.reauthorize(service, context).await?;
-    if !valid_event_authorization(service, &authorization, operation, true) {
-        let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
-        return Err(finish_failure(service, context, begun, failure).await);
-    }
-    let current_limit = effective_limit(maximum_limit, &authorization)
-        .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
-    let protected_binding = authorization
-        .internal_row_policy_authority()
-        .map(|authority| {
-            (
-                authorization.internal_capability_identity(),
-                authority.internal_grant().clone(),
-            )
-        });
-    let lower_request = if protected_binding.is_some() {
-        let entities = replay_policy_entities(catalog, selection.event_name())?;
-        let policy = match resolve_authorized_event_replay_row_policy_context(
-            &authorization,
-            catalog.bundle().bundle(),
-            &entities,
+    const MAX_CATALOG_REBIND_RETRIES: u8 = 4;
+    for attempt in 0..=MAX_CATALOG_REBIND_RETRIES {
+        let prior_identity = catalog_identity(catalog);
+        let resolved = match catalog.resolve_event_replay(
+            selection.event_name(),
+            selection
+                .partition()
+                .iter()
+                .map(|component| (component.name(), component.value().clone())),
+            selection.selected_fields().iter().map(String::as_str),
         ) {
-            Ok(Some(policy)) => policy,
-            Ok(None) => {
-                let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
-                return Err(finish_failure(service, context, begun, failure).await);
-            }
+            Ok(resolved) => resolved,
             Err(error) => {
-                let failure = service.row_policy_resolution_failure(operation, error);
-                return Err(finish_failure(service, context, begun, failure).await);
+                return Err(
+                    finish_failure(service, context, begun, map_event_selection(error)).await,
+                );
             }
         };
-        let observed_at = service
-            .providers
-            .consumer_clock
-            .as_ref()
-            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?
-            .now()
-            .map_err(|_| PublicError::storage_unavailable())?;
-        AuthoritativeEventReplayRequest::protected(
-            resolved,
-            position,
-            current_limit,
-            service.identity.history_incarnation(),
-            observed_at,
-            policy,
+        let permit = match wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            service
+                .providers
+                .authoritative
+                .reserve_replay_events(context.control()),
         )
-    } else {
-        AuthoritativeEventReplayRequest::unrestricted(
-            resolved,
-            position,
-            current_limit,
-            service.identity.history_incarnation(),
-        )
-    };
-    let receipt = match permit.submit(lower_request) {
-        Ok(receipt) => receipt,
-        Err(error) => return Err(finish_admission(service, context, begun, error).await),
-    };
-    let lower = match wait_with_control(
-        context.control(),
-        service.providers.deadline_scheduler.as_ref(),
-        receipt,
-    )
-    .await
-    {
-        Ok(Ok(Ok(page))) => page,
-        Ok(Ok(Err(error))) => {
-            let failure = map_authoritative(service, operation, error);
-            return Err(finish_failure(service, context, begun, failure).await);
-        }
-        Ok(Err(PortDriverStopped)) => {
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(error)) => return Err(finish_admission(service, context, begun, error).await),
+            Err(error) => return Err(finish_controlled(service, context, begun, error).await),
+        };
+        let current_policy_request =
+            match event_read_policy_request(service, operation, catalog, requested_limit) {
+                Ok(req) => req,
+                Err(failure) => return Err(finish_failure(service, context, begun, failure).await),
+            };
+        let authorization = begun
+            .reauthorize_request(service, context, current_policy_request.clone())
+            .await?;
+        if !valid_event_authorization(service, &authorization, operation, true) {
             let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
             return Err(finish_failure(service, context, begun, failure).await);
         }
-        Err(error) => return Err(finish_controlled(service, context, begun, error).await),
-    };
-    let return_authorization = begun.reauthorize(service, context).await?;
-    if !valid_event_authorization(service, &return_authorization, operation, true) {
-        return Err(begun.finish_authorization_denial(service, context).await);
-    }
-    let return_binding = return_authorization
-        .internal_row_policy_authority()
-        .map(|authority| {
-            (
-                return_authorization.internal_capability_identity(),
-                authority.internal_grant(),
+        let current_limit = effective_limit(maximum_limit, &authorization)
+            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+        let protected_binding = extract_protected_event_binding(&authorization);
+        if protected_binding.as_ref() != initial_protected_binding {
+            return Err(begun.finish_authorization_denial(service, context).await);
+        }
+        let lower_request = if protected_binding.is_some() {
+            let entities = match replay_policy_entities(catalog, selection.event_name()) {
+                Ok(entities) => entities,
+                Err(failure) => {
+                    return Err(finish_failure(service, context, begun, failure).await);
+                }
+            };
+            let policy = match resolve_authorized_event_replay_row_policy_context(
+                &authorization,
+                catalog.bundle().bundle(),
+                &entities,
+            ) {
+                Ok(Some(policy)) => policy,
+                Ok(None) => {
+                    let failure =
+                        service.internal_failure(operation, InternalDefect::ProofMismatch);
+                    return Err(finish_failure(service, context, begun, failure).await);
+                }
+                Err(error) => {
+                    let failure = service.row_policy_resolution_failure(operation, error);
+                    return Err(finish_failure(service, context, begun, failure).await);
+                }
+            };
+            let observed_at = match service.providers.consumer_clock.as_ref() {
+                Some(clock) => match clock.now() {
+                    Ok(now) => now,
+                    Err(_) => {
+                        return Err(finish_failure(
+                            service,
+                            context,
+                            begun,
+                            PublicError::storage_unavailable().into(),
+                        )
+                        .await);
+                    }
+                },
+                None => {
+                    let failure =
+                        service.internal_failure(operation, InternalDefect::ProofMismatch);
+                    return Err(finish_failure(service, context, begun, failure).await);
+                }
+            };
+            AuthoritativeEventReplayRequest::protected(
+                resolved,
+                position,
+                current_limit,
+                service.identity.history_incarnation(),
+                observed_at,
+                policy,
             )
-        });
-    if protected_binding
-        .as_ref()
-        .map(|(identity, grant)| (identity, grant))
-        != return_binding
-            .as_ref()
-            .map(|(identity, grant)| (identity, *grant))
-    {
-        return Err(begun.finish_authorization_denial(service, context).await);
+        } else {
+            AuthoritativeEventReplayRequest::unrestricted(
+                resolved,
+                position,
+                current_limit,
+                service.identity.history_incarnation(),
+            )
+        };
+        let receipt = match permit.submit(lower_request) {
+            Ok(receipt) => receipt,
+            Err(error) => return Err(finish_admission(service, context, begun, error).await),
+        };
+        let lower = match wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            receipt,
+        )
+        .await
+        {
+            Ok(Ok(Ok(page))) => page,
+            Ok(Ok(Err(AuthoritativeReadError::Integrity)))
+                if attempt < MAX_CATALOG_REBIND_RETRIES =>
+            {
+                let fresh = prepare_catalog_for_active_invocation(
+                    service,
+                    context,
+                    begun,
+                    operation,
+                    initial_identity,
+                    initial_protected_binding.is_some(),
+                )
+                .await?;
+                if catalog_identity(&fresh) != prior_identity {
+                    *catalog = fresh;
+                    continue;
+                }
+                let failure =
+                    map_authoritative(service, operation, AuthoritativeReadError::Integrity);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+            Ok(Ok(Err(error))) => {
+                let failure = map_authoritative(service, operation, error);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+            Ok(Err(PortDriverStopped)) => {
+                let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+            Err(error) => return Err(finish_controlled(service, context, begun, error).await),
+        };
+        let return_authorization = begun
+            .reauthorize_request(service, context, current_policy_request)
+            .await?;
+        if !valid_event_authorization(service, &return_authorization, operation, true) {
+            return Err(begun.finish_authorization_denial(service, context).await);
+        }
+        let return_binding = extract_protected_event_binding(&return_authorization);
+        if protected_binding != return_binding {
+            return Err(begun.finish_authorization_denial(service, context).await);
+        }
+        let return_limit = effective_limit(current_limit, &return_authorization)
+            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+        let Some((lower_page, disposition)) = lower.into_parts() else {
+            return Err(begun.finish_authorization_denial(service, context).await);
+        };
+        return Ok((lower_page, return_limit, disposition));
     }
-    let return_limit = effective_limit(current_limit, &return_authorization)
-        .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
-    let Some((lower_page, disposition)) = lower.into_parts() else {
-        return Err(begun.finish_authorization_denial(service, context).await);
-    };
-    Ok((lower_page, return_limit, disposition))
+    let failure = PublicError::storage_unavailable().into();
+    Err(finish_failure(service, context, begun, failure).await)
 }
 
 fn replay_policy_entities(

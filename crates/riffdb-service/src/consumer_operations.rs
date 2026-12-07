@@ -1574,11 +1574,45 @@ async fn begin_consumer(
         .await
 }
 
+/// Refreshes the active catalog snapshot and proves `prepared.pinned_bundle`
+/// remains in the active serving window (`[v_floor ..= v_active]`).
+async fn refresh_consumer_catalog(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    prepared: &mut PreparedConsumer,
+) -> ServiceResult<()> {
+    let current = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .catalog
+            .prepare_active_catalog(context.control()),
+    )
+    .await
+    {
+        Ok(Ok(Some(catalog))) => catalog,
+        Ok(Ok(None)) | Ok(Err(_)) => return Err(PublicError::storage_unavailable().into()),
+        Err(error) => return Err(controlled_failure(error)),
+    };
+    if current
+        .serving_window_exact_bundle(
+            prepared.pinned_bundle.contract_version(),
+            prepared.pinned_bundle.bundle_hash(),
+        )
+        .is_none()
+    {
+        return Err(PublicError::contract_mismatch(current.pointer().contract_version()).into());
+    }
+    prepared.catalog = current;
+    Ok(())
+}
+
 async fn inspect_consumer(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
 ) -> ServiceResult<Option<EventConsumerStatus>> {
     let port = service.providers.event_consumers.as_ref().ok_or_else(|| {
         service.internal_failure(
@@ -1594,6 +1628,7 @@ async fn inspect_consumer(
     .await
     .map_err(controlled_failure)?
     .map_err(map_admission)?;
+    refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(
         service,
@@ -1628,61 +1663,83 @@ async fn read_window(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     after: Option<EventId>,
     limit: u16,
 ) -> ServiceResult<AuthoritativeReactiveEventWindow> {
-    let permit = wait_with_control(
-        context.control(),
-        service.providers.deadline_scheduler.as_ref(),
-        service
-            .providers
-            .authoritative
-            .reserve_reactive_event_window(context.control()),
-    )
-    .await
-    .map_err(controlled_failure)?
-    .map_err(map_admission)?;
-    let authorization = begun.reauthorize(service, context).await?;
-    ensure_consumer_authorization(
-        service,
-        &authorization,
-        begun.initial_authorization().operation(),
-        prepared,
-    )?;
-    let request = AuthoritativeReactiveEventWindowRequest::new(
-        prepared.resolve_stream()?,
-        after,
-        limit,
-        service.identity.history_incarnation(),
-    )
-    .ok_or_else(invalid_consumer_request)?;
-    let receipt = permit.submit(request).map_err(map_admission)?;
-    match receipt.completion().await {
-        Ok(Ok(window)) => Ok(window),
-        Ok(Err(crate::AuthoritativeReadError::Cancelled)) => Err(ServiceFailure::Cancelled),
-        Ok(Err(crate::AuthoritativeReadError::DeadlineExceeded)) => {
-            Err(ServiceFailure::DeadlineExceeded)
-        }
-        Ok(Err(crate::AuthoritativeReadError::Unavailable)) | Err(PortDriverStopped) => {
-            Err(PublicError::storage_unavailable().into())
-        }
-        // Retired history is a correct-request client outcome (RDB-HISTORY-0102),
-        // never an internal defect. Registered consumers fence prune through
-        // consumer_low_water, but the window position is client-chosen: a
-        // consumer registered after a prune (or seeking an explicit stale
-        // checkpoint) can always resolve below the retention watermark.
-        Ok(Err(crate::AuthoritativeReadError::HistoryPruned)) => {
-            Err(PublicError::history_pruned().into())
-        }
-        Ok(Err(crate::AuthoritativeReadError::ContractMismatch {
-            active_contract_version,
-        })) => Err(PublicError::contract_mismatch(active_contract_version).into()),
-        Ok(Err(_)) => Err(service.internal_failure(
+    const MAX_ACTIVATION_REBIND_RETRIES: u8 = 4;
+    for attempt in 0..=MAX_ACTIVATION_REBIND_RETRIES {
+        let permit = wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            service
+                .providers
+                .authoritative
+                .reserve_reactive_event_window(context.control()),
+        )
+        .await
+        .map_err(controlled_failure)?
+        .map_err(map_admission)?;
+        refresh_consumer_catalog(service, context, prepared).await?;
+        let prior_pointer = prepared.catalog.pointer().clone();
+        let authorization = begun.reauthorize(service, context).await?;
+        ensure_consumer_authorization(
+            service,
+            &authorization,
             begun.initial_authorization().operation(),
-            InternalDefect::ProofMismatch,
-        )),
+            prepared,
+        )?;
+        let request = AuthoritativeReactiveEventWindowRequest::new(
+            prepared.resolve_stream()?,
+            after,
+            limit,
+            service.identity.history_incarnation(),
+        )
+        .ok_or_else(invalid_consumer_request)?;
+        let receipt = permit.submit(request).map_err(map_admission)?;
+        match receipt.completion().await {
+            Ok(Ok(window)) => return Ok(window),
+            Ok(Err(crate::AuthoritativeReadError::Cancelled)) => {
+                return Err(ServiceFailure::Cancelled);
+            }
+            Ok(Err(crate::AuthoritativeReadError::DeadlineExceeded)) => {
+                return Err(ServiceFailure::DeadlineExceeded);
+            }
+            Ok(Err(crate::AuthoritativeReadError::Unavailable)) | Err(PortDriverStopped) => {
+                return Err(PublicError::storage_unavailable().into());
+            }
+            // Retired history is a correct-request client outcome (RDB-HISTORY-0102),
+            // never an internal defect. Registered consumers fence prune through
+            // consumer_low_water, but the window position is client-chosen: a
+            // consumer registered after a prune (or seeking an explicit stale
+            // checkpoint) can always resolve below the retention watermark.
+            Ok(Err(crate::AuthoritativeReadError::HistoryPruned)) => {
+                return Err(PublicError::history_pruned().into());
+            }
+            Ok(Err(crate::AuthoritativeReadError::ContractMismatch {
+                active_contract_version,
+            })) => return Err(PublicError::contract_mismatch(active_contract_version).into()),
+            Ok(Err(crate::AuthoritativeReadError::Integrity))
+                if attempt < MAX_ACTIVATION_REBIND_RETRIES =>
+            {
+                refresh_consumer_catalog(service, context, prepared).await?;
+                if prepared.catalog.pointer() != &prior_pointer {
+                    continue;
+                }
+                return Err(service.internal_failure(
+                    begun.initial_authorization().operation(),
+                    InternalDefect::ProofMismatch,
+                ));
+            }
+            Ok(Err(_)) => {
+                return Err(service.internal_failure(
+                    begun.initial_authorization().operation(),
+                    InternalDefect::ProofMismatch,
+                ));
+            }
+        }
     }
+    Err(PublicError::storage_unavailable().into())
 }
 
 /// Reads only the selected prefix from the consumer checkpoint through the
@@ -1693,57 +1750,79 @@ async fn read_acknowledgement_prefix(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     after: Option<EventId>,
     event_id: EventId,
 ) -> ServiceResult<Option<ReactiveAcknowledgementPrefix>> {
-    let permit = wait_with_control(
-        context.control(),
-        service.providers.deadline_scheduler.as_ref(),
-        service
-            .providers
-            .authoritative
-            .reserve_reactive_acknowledgement_prefix(context.control()),
-    )
-    .await
-    .map_err(controlled_failure)?
-    .map_err(map_admission)?;
-    let authorization = begun.reauthorize(service, context).await?;
-    ensure_consumer_authorization(
-        service,
-        &authorization,
-        begun.initial_authorization().operation(),
-        prepared,
-    )?;
-    let request = AuthoritativeReactiveAcknowledgementPrefixRequest::new(
-        prepared.resolve_stream()?,
-        after,
-        event_id,
-        service.identity.history_incarnation(),
-    )
-    .ok_or_else(invalid_consumer_request)?;
-    let receipt = permit.submit(request).map_err(map_admission)?;
-    match receipt.completion().await {
-        Ok(Ok(prefix)) => Ok(prefix),
-        Ok(Err(crate::AuthoritativeReadError::Cancelled)) => Err(ServiceFailure::Cancelled),
-        Ok(Err(crate::AuthoritativeReadError::DeadlineExceeded)) => {
-            Err(ServiceFailure::DeadlineExceeded)
-        }
-        Ok(Err(crate::AuthoritativeReadError::Unavailable)) | Err(PortDriverStopped) => {
-            Err(PublicError::storage_unavailable().into())
-        }
-        // As for the window: retired history is a correct-request outcome.
-        Ok(Err(crate::AuthoritativeReadError::HistoryPruned)) => {
-            Err(PublicError::history_pruned().into())
-        }
-        Ok(Err(crate::AuthoritativeReadError::ContractMismatch {
-            active_contract_version,
-        })) => Err(PublicError::contract_mismatch(active_contract_version).into()),
-        Ok(Err(_)) => Err(service.internal_failure(
+    const MAX_ACTIVATION_REBIND_RETRIES: u8 = 4;
+    for attempt in 0..=MAX_ACTIVATION_REBIND_RETRIES {
+        let permit = wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            service
+                .providers
+                .authoritative
+                .reserve_reactive_acknowledgement_prefix(context.control()),
+        )
+        .await
+        .map_err(controlled_failure)?
+        .map_err(map_admission)?;
+        refresh_consumer_catalog(service, context, prepared).await?;
+        let prior_pointer = prepared.catalog.pointer().clone();
+        let authorization = begun.reauthorize(service, context).await?;
+        ensure_consumer_authorization(
+            service,
+            &authorization,
             begun.initial_authorization().operation(),
-            InternalDefect::ProofMismatch,
-        )),
+            prepared,
+        )?;
+        let request = AuthoritativeReactiveAcknowledgementPrefixRequest::new(
+            prepared.resolve_stream()?,
+            after,
+            event_id,
+            service.identity.history_incarnation(),
+        )
+        .ok_or_else(invalid_consumer_request)?;
+        let receipt = permit.submit(request).map_err(map_admission)?;
+        match receipt.completion().await {
+            Ok(Ok(prefix)) => return Ok(prefix),
+            Ok(Err(crate::AuthoritativeReadError::Cancelled)) => {
+                return Err(ServiceFailure::Cancelled);
+            }
+            Ok(Err(crate::AuthoritativeReadError::DeadlineExceeded)) => {
+                return Err(ServiceFailure::DeadlineExceeded);
+            }
+            Ok(Err(crate::AuthoritativeReadError::Unavailable)) | Err(PortDriverStopped) => {
+                return Err(PublicError::storage_unavailable().into());
+            }
+            // As for the window: retired history is a correct-request outcome.
+            Ok(Err(crate::AuthoritativeReadError::HistoryPruned)) => {
+                return Err(PublicError::history_pruned().into());
+            }
+            Ok(Err(crate::AuthoritativeReadError::ContractMismatch {
+                active_contract_version,
+            })) => return Err(PublicError::contract_mismatch(active_contract_version).into()),
+            Ok(Err(crate::AuthoritativeReadError::Integrity))
+                if attempt < MAX_ACTIVATION_REBIND_RETRIES =>
+            {
+                refresh_consumer_catalog(service, context, prepared).await?;
+                if prepared.catalog.pointer() != &prior_pointer {
+                    continue;
+                }
+                return Err(service.internal_failure(
+                    begun.initial_authorization().operation(),
+                    InternalDefect::ProofMismatch,
+                ));
+            }
+            Ok(Err(_)) => {
+                return Err(service.internal_failure(
+                    begun.initial_authorization().operation(),
+                    InternalDefect::ProofMismatch,
+                ));
+            }
+        }
     }
+    Err(PublicError::storage_unavailable().into())
 }
 
 async fn validate_event_policy_anchors(
@@ -1918,7 +1997,7 @@ async fn submit_consumer_mutation(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     request: EventConsumerPortRequest,
 ) -> ServiceResult<EventConsumerPortResponse> {
     let port = service.providers.event_consumers.as_ref().ok_or_else(|| {
@@ -1935,6 +2014,7 @@ async fn submit_consumer_mutation(
     .await
     .map_err(controlled_failure)?
     .map_err(map_admission)?;
+    refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(
         service,
@@ -1969,7 +2049,7 @@ async fn submit_protected_consumer_lease(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     entities: &[EntityTypeId],
     observed_at: Timestamp,
     expires_at: Timestamp,
@@ -1993,6 +2073,7 @@ async fn submit_protected_consumer_lease(
     .await
     .map_err(controlled_failure)?
     .map_err(map_admission)?;
+    refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
     let policy = resolve_authorized_event_row_policy_context(
@@ -2039,7 +2120,7 @@ async fn submit_protected_consumer_resolution(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     entities: &[EntityTypeId],
     event_id: EventId,
     token: EventLeaseToken,
@@ -2062,6 +2143,7 @@ async fn submit_protected_consumer_resolution(
     .await
     .map_err(controlled_failure)?
     .map_err(map_admission)?;
+    refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
     let policy = resolve_authorized_event_row_policy_context(
@@ -2136,7 +2218,7 @@ async fn consume_dispatch(
     const MAX_NOTIFICATIONS: u16 = 256;
     const DELIVERY_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
     let requested_progress_cursor = request.progress_cursor;
-    let prepared = prepare_consumer(&service, &context, request.selection, operation).await?;
+    let mut prepared = prepare_consumer(&service, &context, request.selection, operation).await?;
     let (batch_limit, in_flight_limit, lease) = match prepared.operation.plan() {
         riffdb_query_module::ReactiveOperationPlanV1::Subscription { limits, .. } => (
             limits.batch(),
@@ -2161,7 +2243,7 @@ async fn consume_dispatch(
         .initial_authorization()
         .internal_row_policy_authority()
         .is_some();
-    let initial_status = match inspect_consumer(&service, &context, &begun, &prepared).await {
+    let initial_status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
         Ok(status) => status,
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
@@ -2237,7 +2319,12 @@ async fn consume_dispatch(
             .checkpoint_after(initial_status.as_ref())
             .map(EventId::commit_sequence);
         match establish_consumer_notification_source(
-            &service, &context, &begun, &prepared, after, operation,
+            &service,
+            &context,
+            &begun,
+            &mut prepared,
+            after,
+            operation,
         )
         .await
         {
@@ -2262,7 +2349,7 @@ async fn consume_dispatch(
     let mut notifications = 0_u16;
     let mut examined_candidates = 0_u16;
     loop {
-        let status = match inspect_consumer(&service, &context, &begun, &prepared).await {
+        let status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
             Ok(status) => status,
             Err(failure) => {
                 return Err(finish_failure(&service, &context, &begun, failure).await);
@@ -2281,7 +2368,7 @@ async fn consume_dispatch(
                 &service,
                 &context,
                 &begun,
-                &prepared,
+                &mut prepared,
                 Vec::new(),
                 status,
                 EventConsumerPullDisposition::BoundedProgress,
@@ -2296,7 +2383,7 @@ async fn consume_dispatch(
             &service,
             &context,
             &begun,
-            &prepared,
+            &mut prepared,
             checkpoint_before,
             window_limit,
         )
@@ -2359,7 +2446,7 @@ async fn consume_dispatch(
                 &service,
                 &context,
                 &begun,
-                &prepared,
+                &mut prepared,
                 &entities,
                 observed_at,
                 expires_at,
@@ -2371,14 +2458,16 @@ async fn consume_dispatch(
             )
             .await
         } else {
+            let identity = prepared.port_identity_for(&context, begun.initial_authorization());
+            let partition_hash = prepared.partition_hash;
             submit_consumer_mutation(
                 &service,
                 &context,
                 &begun,
-                &prepared,
+                &mut prepared,
                 EventConsumerPortRequest::Lease {
-                    identity: prepared.port_identity_for(&context, begun.initial_authorization()),
-                    partition_hash: prepared.partition_hash,
+                    identity,
+                    partition_hash,
                     history_incarnation: service.identity.history_incarnation(),
                     observed_at,
                     expires_at,
@@ -2450,7 +2539,7 @@ async fn consume_dispatch(
                 &service,
                 &context,
                 &begun,
-                &prepared,
+                &mut prepared,
                 consumed,
                 status,
                 EventConsumerPullDisposition::Ready,
@@ -2468,7 +2557,7 @@ async fn consume_dispatch(
                     &service,
                     &context,
                     &begun,
-                    &prepared,
+                    &mut prepared,
                     Vec::new(),
                     status,
                     EventConsumerPullDisposition::BoundedProgress,
@@ -2484,7 +2573,7 @@ async fn consume_dispatch(
                 &service,
                 &context,
                 &begun,
-                &prepared,
+                &mut prepared,
                 Vec::new(),
                 status,
                 EventConsumerPullDisposition::Ready,
@@ -2512,6 +2601,11 @@ async fn consume_dispatch(
         .await
         {
             Ok(Ok(AuthoritativeCommitNotification::Advanced(_))) => {
+                if let Err(failure) =
+                    refresh_consumer_catalog(&service, &context, &mut prepared).await
+                {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
                 notifications = notifications.saturating_add(1);
                 if notifications >= MAX_NOTIFICATIONS {
                     let authorization = begun.reauthorize(&service, &context).await?;
@@ -2520,7 +2614,7 @@ async fn consume_dispatch(
                         &service,
                         &context,
                         &begun,
-                        &prepared,
+                        &mut prepared,
                         Vec::new(),
                         status,
                         notification_bound_disposition(protected_delivery),
@@ -2531,13 +2625,18 @@ async fn consume_dispatch(
                 }
             }
             Ok(Ok(AuthoritativeCommitNotification::CutoverDrain)) => {
+                if let Err(failure) =
+                    refresh_consumer_catalog(&service, &context, &mut prepared).await
+                {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
                 let authorization = begun.reauthorize(&service, &context).await?;
                 ensure_consumer_authorization(&service, &authorization, operation, &prepared)?;
                 let mut out = finalize_consumer_delivery(
                     &service,
                     &context,
                     &begun,
-                    &prepared,
+                    &mut prepared,
                     Vec::new(),
                     status,
                     EventConsumerPullDisposition::WaitTimedOut,
@@ -2550,15 +2649,27 @@ async fn consume_dispatch(
                 }
                 return Ok(out);
             }
-            Err(TailWaitError::MaximumWait) if wait_until < deadline => continue,
+            Err(TailWaitError::MaximumWait) if wait_until < deadline => {
+                if let Err(failure) =
+                    refresh_consumer_catalog(&service, &context, &mut prepared).await
+                {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+                continue;
+            }
             Err(TailWaitError::MaximumWait) => {
+                if let Err(failure) =
+                    refresh_consumer_catalog(&service, &context, &mut prepared).await
+                {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
                 let authorization = begun.reauthorize(&service, &context).await?;
                 ensure_consumer_authorization(&service, &authorization, operation, &prepared)?;
                 return finalize_consumer_delivery(
                     &service,
                     &context,
                     &begun,
-                    &prepared,
+                    &mut prepared,
                     Vec::new(),
                     status,
                     EventConsumerPullDisposition::WaitTimedOut,
@@ -2616,13 +2727,16 @@ async fn finalize_consumer_delivery(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     consumed: Vec<ConsumedEvent>,
     status: EventConsumerStatus,
     disposition: EventConsumerPullDisposition,
     protected_cursor_lookup: Option<&EventConsumerProgressCursorLookup>,
     operation: ServiceOperationV1,
 ) -> ServiceResult<ConsumerDispatchResult> {
+    if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
+        return Err(finish_failure(service, context, begun, failure).await);
+    }
     let (public_status, cursor_guard) = match protected_cursor_lookup {
         Some(lookup) => {
             let authorization = begun.reauthorize(service, context).await?;
@@ -2660,6 +2774,9 @@ async fn finalize_consumer_delivery(
         None => (EventConsumerPublicStatus::Exact(status), None),
     };
     if operation == ServiceOperationV1::ConsumeContextualSubscription {
+        if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
+            return Err(finish_failure(service, context, begun, failure).await);
+        }
         let authorization = begun.reauthorize(service, context).await?;
         ensure_consumer_authorization(service, &authorization, operation, prepared)?;
         let result = hydrate_contextual_delivery(
@@ -2676,6 +2793,9 @@ async fn finalize_consumer_delivery(
             Ok(result) => result,
             Err(failure) => return Err(finish_failure(service, context, begun, failure).await),
         };
+        if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
+            return Err(finish_failure(service, context, begun, failure).await);
+        }
         let authorization = begun.reauthorize(service, context).await?;
         ensure_consumer_authorization(service, &authorization, operation, prepared)?;
         finish_success(service, context, begun).await?;
@@ -2684,6 +2804,9 @@ async fn finalize_consumer_delivery(
         }
         Ok(ConsumerDispatchResult::Contextual(result))
     } else {
+        if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
+            return Err(finish_failure(service, context, begun, failure).await);
+        }
         finish_success(service, context, begun).await?;
         if let Some(guard) = cursor_guard {
             guard.publish();
@@ -2697,17 +2820,18 @@ async fn finalize_consumer_delivery(
 async fn hydrate_contextual_delivery(
     service: &RiffDbServiceInner,
     context: &RequestContext,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     authorization: &AuthorizedOperation,
     consumed: Vec<ConsumedEvent>,
     status: EventConsumerPublicStatus,
     disposition: EventConsumerPullDisposition,
 ) -> ServiceResult<ConsumeContextualSubscriptionResult> {
+    let compiled_operation = prepared.operation.clone();
     let riffdb_query_module::ReactiveOperationPlanV1::Subscription {
         hydrations,
         reactions,
         ..
-    } = prepared.operation.plan()
+    } = compiled_operation.plan()
     else {
         return Err(service.internal_failure(
             ServiceOperationV1::ConsumeContextualSubscription,
@@ -2764,25 +2888,28 @@ async fn hydrate_contextual_delivery(
                     InternalDefect::ProofMismatch,
                 )
             })?;
-        let program = query.shared_ordinary_program().ok_or_else(|| {
+        let raw_program = query.shared_ordinary_program().ok_or_else(|| {
             service.internal_failure(
                 ServiceOperationV1::ConsumeContextualSubscription,
                 InternalDefect::ProofMismatch,
             )
         })?;
         let program = riffdb_types::OwnedCapacitySharedV1::new(
-            prepared.catalog.bind_query_program(&program).map_err(|_| {
-                service.internal_failure(
-                    ServiceOperationV1::ConsumeContextualSubscription,
-                    InternalDefect::ProofMismatch,
-                )
-            })?,
+            prepared
+                .catalog
+                .bind_query_program(&raw_program)
+                .map_err(|_| {
+                    service.internal_failure(
+                        ServiceOperationV1::ConsumeContextualSubscription,
+                        InternalDefect::ProofMismatch,
+                    )
+                })?,
         );
-        compiled_hydrations.push((hydration, program));
+        compiled_hydrations.push((hydration, raw_program, program));
     }
     let mut hydration_entities = compiled_hydrations
         .iter()
-        .flat_map(|(_, program)| program.steps())
+        .flat_map(|(_, _, program)| program.steps())
         .map(riffdb_query_ir::QueryAccessStep::internal_entity_id)
         .collect::<Vec<_>>();
     hydration_entities.sort_unstable();
@@ -2818,7 +2945,7 @@ async fn hydrate_contextual_delivery(
             .collect::<BTreeMap<_, _>>();
         let parameters = compiled_hydrations
             .iter()
-            .map(|(hydration, _)| {
+            .map(|(hydration, _, _)| {
                 riffdb_query_module::bind_reactive_arguments(
                     hydration.arguments(),
                     &selection_parameters,
@@ -2834,23 +2961,52 @@ async fn hydrate_contextual_delivery(
                 })
             })
             .collect::<ServiceResult<Vec<_>>>()?;
-        let requests = compiled_hydrations
-            .iter()
-            .zip(&parameters)
-            .map(|((_, program), parameters)| {
-                QueryExecutionRequest::new(program.as_ref(), parameters)
-            })
-            .collect::<Vec<_>>();
-        let snapshots = match row_policy.as_ref() {
-            Some(policy) => executor.execute_policy_query_group(&requests, policy),
-            None => executor.execute_query_group(&requests),
-        }
-        .map_err(|_| {
-            service.internal_failure(
-                ServiceOperationV1::ConsumeContextualSubscription,
-                InternalDefect::ProofMismatch,
-            )
-        })?;
+        let snapshots = loop {
+            let prior_pointer = prepared.catalog.pointer().clone();
+            let requests = compiled_hydrations
+                .iter()
+                .zip(&parameters)
+                .map(|((_, _, program), parameters)| {
+                    QueryExecutionRequest::new(program.as_ref(), parameters)
+                })
+                .collect::<Vec<_>>();
+            let executed = match row_policy.as_ref() {
+                Some(policy) => executor.execute_policy_query_group(&requests, policy),
+                None => executor.execute_query_group(&requests),
+            };
+            match executed {
+                Ok(snapshots) => break snapshots,
+                Err(riffdb_query_executor::QueryExecutionError::BackendIntegrity) => {
+                    refresh_consumer_catalog(service, context, prepared).await?;
+                    if prepared.catalog.pointer() != &prior_pointer {
+                        for (_, raw_program, program) in &mut compiled_hydrations {
+                            *program = riffdb_types::OwnedCapacitySharedV1::new(
+                                prepared
+                                    .catalog
+                                    .bind_query_program(raw_program)
+                                    .map_err(|_| {
+                                        service.internal_failure(
+                                            ServiceOperationV1::ConsumeContextualSubscription,
+                                            InternalDefect::ProofMismatch,
+                                        )
+                                    })?,
+                            );
+                        }
+                        continue;
+                    }
+                    return Err(service.internal_failure(
+                        ServiceOperationV1::ConsumeContextualSubscription,
+                        InternalDefect::ProofMismatch,
+                    ));
+                }
+                Err(_) => {
+                    return Err(service.internal_failure(
+                        ServiceOperationV1::ConsumeContextualSubscription,
+                        InternalDefect::ProofMismatch,
+                    ));
+                }
+            }
+        };
         let context_head =
             validate_contextual_snapshot_head(&snapshots, delivery.event().event_id()).ok_or_else(
                 || {
@@ -2867,7 +3023,7 @@ async fn hydrate_contextual_delivery(
         let hydrated = compiled_hydrations
             .iter()
             .zip(snapshots)
-            .map(|((dependency, _), snapshot)| {
+            .map(|((dependency, _, _), snapshot)| {
                 let outcome = snapshot.outcome().to_owned();
                 let fields = snapshot.into_fields();
                 if needs_enum_check
@@ -3037,7 +3193,7 @@ async fn establish_consumer_notification_source(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     after: Option<riffdb_types::CommitSequence>,
     operation: ServiceOperationV1,
 ) -> ServiceResult<Box<dyn CommitNotificationSource>> {
@@ -3052,6 +3208,7 @@ async fn establish_consumer_notification_source(
     .await
     .map_err(controlled_failure)?
     .map_err(map_admission)?;
+    refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
     let request = AuthoritativeCommitSubscriptionRequest::new(after, PageLimit::default())
@@ -3153,7 +3310,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
             PublicError::authorization_denied()
         }
     })?;
-    let prepared = prepare_consumer(
+    let mut prepared = prepare_consumer(
         &service,
         &context,
         selection,
@@ -3217,6 +3374,9 @@ pub(crate) async fn execute_contextual_reaction_operation(
         policy_request(&prepared, ServiceOperationV1::ExecuteContextualReaction, 1)?,
     )
     .await?;
+    if let Err(failure) = refresh_consumer_catalog(&service, &context, &mut prepared).await {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     let authorization = begun.reauthorize(&service, &context).await?;
     ensure_consumer_authorization(
         &service,
@@ -3272,8 +3432,14 @@ pub(crate) async fn execute_contextual_reaction_operation(
             observed_at,
         },
     };
-    let validation =
-        submit_consumer_mutation(&service, &context, &begun, &prepared, validation_request).await;
+    let validation = submit_consumer_mutation(
+        &service,
+        &context,
+        &begun,
+        &mut prepared,
+        validation_request,
+    )
+    .await;
     let validation = match validation {
         Ok(EventConsumerPortResponse::LeaseValidation(validation)) => validation,
         Ok(_) => {
@@ -3294,6 +3460,9 @@ pub(crate) async fn execute_contextual_reaction_operation(
     // redelivered therefore resolves to its committed outcome.
     let admit_new = matches!(validation, EventConsumerLeaseValidation::Live)
         && observed_at < claims.expires_at();
+    if let Err(failure) = refresh_consumer_catalog(&service, &context, &mut prepared).await {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     let authorization = begun.reauthorize(&service, &context).await?;
     ensure_consumer_authorization(
         &service,
@@ -3407,7 +3576,7 @@ async fn acknowledge(
     let event_id = lease.event_id();
     let token = lease.token();
     let history_incarnation = lease.history_incarnation();
-    let prepared = prepare_consumer(&service, &context, lease.selection, operation).await?;
+    let mut prepared = prepare_consumer(&service, &context, lease.selection, operation).await?;
     let begun = begin_consumer(
         &service,
         &context,
@@ -3415,7 +3584,7 @@ async fn acknowledge(
         policy_request(&prepared, operation, 1)?,
     )
     .await?;
-    let status = match inspect_consumer(&service, &context, &begun, &prepared).await {
+    let status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
         Ok(Some(status)) => status,
         Ok(None) => {
             finish_success(&service, &context, &begun).await?;
@@ -3423,12 +3592,13 @@ async fn acknowledge(
         }
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
+    let checkpoint_after = prepared.checkpoint_after(Some(&status));
     let prefix = match read_acknowledgement_prefix(
         &service,
         &context,
         &begun,
-        &prepared,
-        prepared.checkpoint_after(Some(&status)),
+        &mut prepared,
+        checkpoint_after,
         event_id,
     )
     .await
@@ -3480,7 +3650,7 @@ async fn acknowledge(
             &service,
             &context,
             &begun,
-            &prepared,
+            &mut prepared,
             &entities,
             event_id,
             token,
@@ -3509,7 +3679,7 @@ async fn acknowledge(
                 selected_prefix,
             },
         };
-        submit_consumer_mutation(&service, &context, &begun, &prepared, port_request).await
+        submit_consumer_mutation(&service, &context, &begun, &mut prepared, port_request).await
     };
     finish_mutation_response(&service, &context, &begun, response).await
 }
@@ -3531,7 +3701,7 @@ async fn acknowledge_batch(
         leases,
         history_incarnation,
     } = request;
-    let prepared = prepare_consumer(&service, &context, selection, operation).await?;
+    let mut prepared = prepare_consumer(&service, &context, selection, operation).await?;
     let begun = begin_consumer(
         &service,
         &context,
@@ -3549,7 +3719,7 @@ async fn acknowledge_batch(
         )
         .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))
     };
-    let status = match inspect_consumer(&service, &context, &begun, &prepared).await {
+    let status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
         Ok(Some(status)) => status,
         Ok(None) => {
             let result = answer(vec![EventConsumerMutationResult::NotFound; leases.len()]);
@@ -3571,7 +3741,12 @@ async fn acknowledge_batch(
         None => None,
         Some(&highest) => {
             match read_acknowledgement_prefix(
-                &service, &context, &begun, &prepared, checkpoint, highest,
+                &service,
+                &context,
+                &begun,
+                &mut prepared,
+                checkpoint,
+                highest,
             )
             .await
             {
@@ -3633,7 +3808,7 @@ async fn acknowledge_batch(
         &service,
         &context,
         &begun,
-        &prepared,
+        &mut prepared,
         protected.then_some(entities.as_slice()),
         leases.clone(),
         history_incarnation,
@@ -3664,7 +3839,7 @@ async fn submit_consumer_acknowledgement_batch(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
-    prepared: &PreparedConsumer,
+    prepared: &mut PreparedConsumer,
     protected_entities: Option<&[EntityTypeId]>,
     leases: Vec<EventLeaseEvidence>,
     history_incarnation: u64,
@@ -3686,6 +3861,7 @@ async fn submit_consumer_acknowledgement_batch(
     .await
     .map_err(controlled_failure)?
     .map_err(map_admission)?;
+    refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
     let identity = prepared.port_identity_for(context, &authorization);
@@ -3739,7 +3915,7 @@ async fn seek(
 ) -> ServiceResult<EventConsumerMutationResult> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::SeekEventStreamConsumer;
     let target = request.target();
-    let prepared =
+    let mut prepared =
         prepare_consumer(&service, &context, request.selection().clone(), OPERATION).await?;
     let begun = begin_consumer(
         &service,
@@ -3801,7 +3977,7 @@ async fn seek(
             &service,
             &context,
             &begun,
-            &prepared,
+            &mut prepared,
             after,
             MAX_CONSUMER_EVENT_WINDOW_ITEMS,
         )
@@ -3815,13 +3991,14 @@ async fn seek(
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
     }
+    let identity = prepared.port_identity_for(&context, begun.initial_authorization());
     let response = submit_consumer_mutation(
         &service,
         &context,
         &begun,
-        &prepared,
+        &mut prepared,
         EventConsumerPortRequest::Seek {
-            identity: prepared.port_identity_for(&context, begun.initial_authorization()),
+            identity,
             checkpoint,
         },
     )
@@ -3835,7 +4012,7 @@ async fn retire(
     selection: EventConsumerSelection,
 ) -> ServiceResult<EventConsumerMutationResult> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::RetireEventStreamConsumer;
-    let prepared = prepare_consumer(&service, &context, selection, OPERATION).await?;
+    let mut prepared = prepare_consumer(&service, &context, selection, OPERATION).await?;
     let begun = begin_consumer(
         &service,
         &context,
@@ -3843,14 +4020,13 @@ async fn retire(
         policy_request(&prepared, OPERATION, 1)?,
     )
     .await?;
+    let identity = prepared.port_identity_for(&context, begun.initial_authorization());
     let response = submit_consumer_mutation(
         &service,
         &context,
         &begun,
-        &prepared,
-        EventConsumerPortRequest::Retire {
-            identity: prepared.port_identity_for(&context, begun.initial_authorization()),
-        },
+        &mut prepared,
+        EventConsumerPortRequest::Retire { identity },
     )
     .await;
     finish_mutation_response(&service, &context, &begun, response).await
@@ -3862,7 +4038,7 @@ async fn status(
     selection: EventConsumerSelection,
     operation: ServiceOperationV1,
 ) -> ServiceResult<Option<EventConsumerPublicStatus>> {
-    let prepared = prepare_consumer(&service, &context, selection, operation).await?;
+    let mut prepared = prepare_consumer(&service, &context, selection, operation).await?;
     let begun = begin_consumer(
         &service,
         &context,
@@ -3870,7 +4046,7 @@ async fn status(
         policy_request(&prepared, operation, 1)?,
     )
     .await?;
-    let result = inspect_consumer(&service, &context, &begun, &prepared).await;
+    let result = inspect_consumer(&service, &context, &begun, &mut prepared).await;
     match result {
         Ok(None) => {
             finish_success(&service, &context, &begun).await?;
@@ -3887,6 +4063,10 @@ async fn status(
                 .ok_or_else(|| {
                     service.internal_failure(operation, InternalDefect::ProofMismatch)
                 })?;
+            if let Err(failure) = refresh_consumer_catalog(&service, &context, &mut prepared).await
+            {
+                return Err(finish_failure(&service, &context, &begun, failure).await);
+            }
             let authorization = begun.reauthorize(&service, &context).await?;
             ensure_consumer_authorization(&service, &authorization, operation, &prepared)?;
             if prepared

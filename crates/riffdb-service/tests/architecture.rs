@@ -1146,6 +1146,61 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
         }
     }
 
+    let refresh_helper = CONSUMER_SOURCE
+        .split_once("async fn refresh_consumer_catalog(")
+        .expect("consumer catalog serving-window refresh helper exists")
+        .1
+        .split_once("async fn inspect_consumer(")
+        .expect("consumer catalog refresh helper has a closed boundary")
+        .0;
+    assert!(
+        refresh_helper.contains("serving_window_exact_bundle(")
+            && refresh_helper.contains("PublicError::contract_mismatch("),
+        "refresh_consumer_catalog must enforce serving_window_exact_bundle and refuse ContractMismatch"
+    );
+    for (fn_start, fn_end) in [
+        (
+            "async fn consume_dispatch(",
+            "async fn finalize_consumer_delivery(",
+        ),
+        (
+            "async fn finalize_consumer_delivery(",
+            "async fn hydrate_contextual_delivery(",
+        ),
+        (
+            "async fn submit_consumer_mutation(",
+            "async fn submit_protected_consumer_lease(",
+        ),
+        (
+            "async fn submit_protected_consumer_lease(",
+            "async fn submit_protected_consumer_resolution(",
+        ),
+        (
+            "async fn submit_protected_consumer_resolution(",
+            "async fn consume_stream(",
+        ),
+        (
+            "async fn execute_contextual_reaction_operation(",
+            "pub(crate) fn bind_reaction_idempotency(",
+        ),
+        (
+            "async fn submit_consumer_acknowledgement_batch(",
+            "async fn seek(",
+        ),
+    ] {
+        let body = CONSUMER_SOURCE
+            .split_once(fn_start)
+            .unwrap_or_else(|| panic!("missing consumer function {fn_start}"))
+            .1
+            .split_once(fn_end)
+            .unwrap_or_else(|| panic!("missing consumer boundary {fn_end}"))
+            .0;
+        assert!(
+            body.contains("refresh_consumer_catalog("),
+            "{fn_start} must refresh the active catalog and verify the serving window"
+        );
+    }
+
     let execute_current = LIVE_QUERY_SOURCE
         .split_once("async fn execute_current(")
         .expect("live query execute_current exists")
@@ -1156,14 +1211,36 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
     let (_, after_query) = execute_current
         .split_once("execute_authorized_query_page(")
         .expect("execute_current executes the authorized query page");
-    let post_check = after_query
-        .find("self.current_definition_matches().await?")
-        .expect("execute_current must recheck current_definition_matches after query execution");
-    let post_authorize = after_query
-        .find("self.authorized_now()?")
-        .expect("execute_current must revalidate authorization after query execution");
     assert!(
-        post_check < post_authorize,
-        "post-execution definition/activation check must precede authorized_now"
+        after_query
+            .matches("self.current_definition_matches().await?")
+            .count()
+            >= 2,
+        "execute_current must recheck current_definition_matches on both query error and query success"
+    );
+    let err_arm = after_query
+        .split_once("Err(error) =>")
+        .expect("execute_current handles query execution errors explicitly")
+        .1
+        .split_once("self.authorized_now()?")
+        .expect("execute_current revalidates authorization after query execution")
+        .0;
+    assert!(
+        err_arm.find("self.current_definition_matches().await?")
+            < err_arm.find("map_live_execution(error)"),
+        "execute_current error path must recheck current_definition_matches before map_live_execution"
+    );
+
+    let event_tail = EVENT_SOURCE
+        .split_once("wait_for_tail_notification(")
+        .expect("event tail wait exists")
+        .1
+        .split_once("async fn establish_tail_source(")
+        .expect("event tail wait has a closed boundary")
+        .0;
+    assert!(
+        event_tail.contains("prepare_catalog_for_active_invocation(")
+            && event_tail.contains(".reauthorize_request("),
+        "event tail wakeup must refresh the active catalog and reauthorize against the refreshed pointer"
     );
 }
