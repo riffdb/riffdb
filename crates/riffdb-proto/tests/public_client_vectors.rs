@@ -436,6 +436,16 @@ fn descriptor_delta() -> (BTreeSet<String>, BTreeSet<String>) {
 fn expected_enum_values() -> BTreeSet<String> {
     let mut values = [
         (
+            "riffdb.v1.ExecutionLimitResource",
+            0,
+            "EXECUTION_LIMIT_RESOURCE_UNSPECIFIED",
+        ),
+        (
+            "riffdb.v1.ExecutionLimitResource",
+            1,
+            "EXECUTION_LIMIT_RESOURCE_HIDDEN_WORK_CEILING",
+        ),
+        (
             "riffdb.v1.PrimaryFenceRefusal",
             0,
             "PRIMARY_FENCE_REFUSAL_UNSPECIFIED",

@@ -798,6 +798,17 @@ pub struct EventConsumerPortIdentity {
     pub principal: Option<EventConsumerPrincipalScopeV1>,
 }
 
+/// Authoritative pre-admission observation for one compound acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventConsumerAcknowledgementObservation {
+    /// The consumer identity was absent.
+    Absent,
+    /// The consumer was found and its selected prefix was resolved.
+    Present,
+    /// An issued position no longer resolves in the caller's policy view.
+    PolicyChanged,
+}
+
 /// One closed request crossing the consumer-owned lower port.
 pub enum EventConsumerPortRequest {
     /// Inspect status without mutation.
@@ -971,8 +982,8 @@ pub enum EventConsumerPortRequest {
     AcknowledgeBatch {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
-        /// Whether pre-admission inspection observed a durable consumer row.
-        consumer_found: bool,
+        /// Result of pre-admission consumer and position resolution.
+        observation: EventConsumerAcknowledgementObservation,
         /// Leases in strictly ascending event order.
         leases: Vec<EventLeaseEvidence>,
         /// Authoritative history incarnation used for prefix validation.
@@ -3752,22 +3763,32 @@ pub(crate) fn bind_reaction_idempotency(
     .map_err(|_| invalid_consumer_request())
 }
 
+fn resolve_consumer_position_policy(
+    service: &RiffDbServiceInner,
+    prepared: &PreparedConsumer,
+    authorization: &AuthorizedOperation,
+    operation: ServiceOperationV1,
+) -> ServiceResult<AuthorizedQueryRowPolicyContextV1> {
+    let stream_entities = prepared.resolve_stream()?.policy_anchor_entities();
+    resolve_authorized_event_row_policy_context(
+        authorization,
+        prepared.pinned_bundle.bundle(),
+        &stream_entities,
+    )
+    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
+    .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))
+}
+
 async fn map_visible_consumer_positions(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
     prepared: &mut PreparedConsumer,
     positions: Vec<EventId>,
-) -> ServiceResult<(Vec<EventId>, EventRankHiddenObservations)> {
+) -> ServiceResult<(Option<Vec<EventId>>, EventRankHiddenObservations)> {
     let operation = begun.initial_authorization().operation();
     let authorization = begun.reauthorize(service, context).await?;
-    let policy = resolve_authorized_event_row_policy_context(
-        &authorization,
-        prepared.pinned_bundle.bundle(),
-        &[],
-    )
-    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
-    .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+    let policy = resolve_consumer_position_policy(service, prepared, &authorization, operation)?;
     let count = positions.len();
     let observed_at = service
         .providers
@@ -3787,13 +3808,7 @@ async fn map_visible_consumer_positions(
         EventConsumerPortResponse::MappedPositions {
             positions,
             hidden_observations,
-        } if positions.len() == count => {
-            let mapped = positions
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(invalid_consumer_request)?;
-            Ok((mapped, hidden_observations))
-        }
+        } if positions.len() == count => Ok((positions.into_iter().collect(), hidden_observations)),
         EventConsumerPortResponse::PositionAuthorizationChanged => {
             Err(PublicError::authorization_denied().into())
         }
@@ -3822,6 +3837,20 @@ async fn acknowledge(
         policy_request(&prepared, operation, 1)?,
     )
     .await?;
+    let protected = begun
+        .initial_authorization()
+        .internal_row_policy_authority()
+        .is_some();
+    if protected
+        && let Err(failure) = resolve_consumer_position_policy(
+            &service,
+            &prepared,
+            begun.initial_authorization(),
+            operation,
+        )
+    {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
     let status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
         Ok(Some(status)) => status,
         Ok(None) => {
@@ -3830,10 +3859,14 @@ async fn acknowledge(
         }
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
-    let protected = begun
-        .initial_authorization()
-        .internal_row_policy_authority()
-        .is_some();
+    let checkpoint_after = prepared.checkpoint_after(Some(&status));
+    if protected
+        && checkpoint_after
+            .is_some_and(|after| event_id.commit_sequence() < after.commit_sequence())
+    {
+        finish_success(&service, &context, &begun).await?;
+        return Ok(EventConsumerMutationResult::AlreadyResolved);
+    }
     let (event_id, rank_observations) = if protected {
         match map_visible_consumer_positions(
             &service,
@@ -3844,16 +3877,19 @@ async fn acknowledge(
         )
         .await
         {
-            Ok((mut mapped, hidden_observations)) => (
+            Ok((Some(mut mapped), hidden_observations)) => (
                 mapped.pop().ok_or_else(invalid_consumer_request)?,
                 Some(hidden_observations),
             ),
+            Ok((None, _)) => {
+                finish_success(&service, &context, &begun).await?;
+                return Ok(EventConsumerMutationResult::StateChanged);
+            }
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
         }
     } else {
         (event_id, None)
     };
-    let checkpoint_after = prepared.checkpoint_after(Some(&status));
     let prefix = match read_acknowledgement_prefix(
         &service,
         &context,
@@ -3868,6 +3904,10 @@ async fn acknowledge(
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
     let Some(prefix) = prefix.filter(|prefix| prefix.selected().event_id() == event_id) else {
+        if protected {
+            finish_success(&service, &context, &begun).await?;
+            return Ok(EventConsumerMutationResult::StateChanged);
+        }
         let failure = invalid_consumer_request();
         return Err(finish_failure(&service, &context, &begun, failure).await);
     };
@@ -3975,10 +4015,31 @@ async fn acknowledge_batch(
         .initial_authorization()
         .internal_row_policy_authority()
         .is_some();
-    let (consumer_found, prefix_after, selected_prefix, entities, stored_leases, rank_observations) =
+    if protected
+        && let Err(failure) = resolve_consumer_position_policy(
+            &service,
+            &prepared,
+            begun.initial_authorization(),
+            operation,
+        )
+    {
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
+    use EventConsumerAcknowledgementObservation::{Absent, PolicyChanged, Present};
+    let policy_changed = |prefix_after| {
+        (
+            PolicyChanged,
+            prefix_after,
+            Vec::new(),
+            Vec::new(),
+            leases.clone(),
+            None,
+        )
+    };
+    let (observation, prefix_after, selected_prefix, entities, stored_leases, rank_observations) = 'inspection: {
         match inspect_consumer(&service, &context, &begun, &mut prepared).await {
             Ok(None) => (
-                false,
+                Absent,
                 EventConsumerCheckpoint::BeforeFirst,
                 Vec::new(),
                 Vec::new(),
@@ -3986,8 +4047,18 @@ async fn acknowledge_batch(
                 None,
             ),
             Ok(Some(status)) => {
-                let (stored_leases, rank_observations) = if protected {
-                    let ids = leases.iter().map(EventLeaseEvidence::event_id).collect();
+                let prefix_after = status.checkpoint();
+                let checkpoint = prepared.checkpoint_after(Some(&status));
+                // The writer rechecks this checkpoint before answering. An ordinal
+                // from an earlier commit cannot advance it or resolve a live lease.
+                let resolved = leases.partition_point(|lease| {
+                    checkpoint.is_some_and(|after| {
+                        lease.event_id().commit_sequence() < after.commit_sequence()
+                    })
+                });
+                let (stored_leases, rank_observations) = if protected && resolved < leases.len() {
+                    let pending = &leases[resolved..];
+                    let ids = pending.iter().map(EventLeaseEvidence::event_id).collect();
                     match map_visible_consumer_positions(
                         &service,
                         &context,
@@ -3997,14 +4068,19 @@ async fn acknowledge_batch(
                     )
                     .await
                     {
-                        Ok((mapped, hidden_observations)) => (
-                            mapped
-                                .into_iter()
-                                .zip(&leases)
-                                .map(|(id, lease)| EventLeaseEvidence::new(id, lease.token()))
-                                .collect::<Vec<_>>(),
-                            Some(hidden_observations),
-                        ),
+                        Ok((Some(mapped), hidden_observations)) => {
+                            (
+                                leases[..resolved]
+                                    .iter()
+                                    .cloned()
+                                    .chain(mapped.into_iter().zip(pending).map(|(id, lease)| {
+                                        EventLeaseEvidence::new(id, lease.token())
+                                    }))
+                                    .collect::<Vec<_>>(),
+                                Some(hidden_observations),
+                            )
+                        }
+                        Ok((None, _)) => break 'inspection policy_changed(prefix_after),
                         Err(failure) => {
                             return Err(finish_failure(&service, &context, &begun, failure).await);
                         }
@@ -4012,8 +4088,6 @@ async fn acknowledge_batch(
                 } else {
                     (leases.clone(), None)
                 };
-                let prefix_after = status.checkpoint();
-                let checkpoint = prepared.checkpoint_after(Some(&status));
                 let above = stored_leases
                     .iter()
                     .map(EventLeaseEvidence::event_id)
@@ -4037,6 +4111,7 @@ async fn acknowledge_batch(
                             Ok(Some(prefix)) if prefix.selected().event_id() == highest => {
                                 Some(prefix)
                             }
+                            Ok(_) if protected => break 'inspection policy_changed(prefix_after),
                             Ok(_) => {
                                 let failure = invalid_consumer_request();
                                 return Err(
@@ -4058,6 +4133,9 @@ async fn acknowledge_batch(
                     .iter()
                     .any(|event_id| selected_prefix.binary_search(event_id).is_err())
                 {
+                    if protected {
+                        break 'inspection policy_changed(prefix_after);
+                    }
                     let failure = invalid_consumer_request();
                     return Err(finish_failure(&service, &context, &begun, failure).await);
                 }
@@ -4083,7 +4161,7 @@ async fn acknowledge_batch(
                     }
                 };
                 (
-                    true,
+                    Present,
                     prefix_after,
                     selected_prefix,
                     entities,
@@ -4092,7 +4170,8 @@ async fn acknowledge_batch(
                 )
             }
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
-        };
+        }
+    };
     let observed_at = match service
         .providers
         .consumer_clock
@@ -4111,7 +4190,7 @@ async fn acknowledge_batch(
         &context,
         &begun,
         &mut prepared,
-        consumer_found,
+        observation,
         protected.then_some(entities.as_slice()),
         stored_leases,
         history_incarnation,
@@ -4145,7 +4224,7 @@ async fn submit_consumer_acknowledgement_batch(
     context: &RequestContext,
     begun: &BegunInvocation,
     prepared: &mut PreparedConsumer,
-    consumer_found: bool,
+    observation: EventConsumerAcknowledgementObservation,
     protected_entities: Option<&[EntityTypeId]>,
     leases: Vec<EventLeaseEvidence>,
     history_incarnation: u64,
@@ -4191,7 +4270,9 @@ async fn submit_consumer_acknowledgement_batch(
     if identity.principal.is_some() != protected_entities.is_some() {
         return Err(PublicError::authorization_denied().into());
     }
-    let policy = match protected_entities.filter(|_| consumer_found) {
+    let policy = match protected_entities
+        .filter(|_| observation == EventConsumerAcknowledgementObservation::Present)
+    {
         None => None,
         Some(entities) => Some(
             resolve_authorized_event_row_policy_context(
@@ -4216,7 +4297,7 @@ async fn submit_consumer_acknowledgement_batch(
     let receipt = permit
         .submit(EventConsumerPortRequest::AcknowledgeBatch {
             identity,
-            consumer_found,
+            observation,
             leases,
             history_incarnation,
             observed_at,
@@ -4289,7 +4370,7 @@ async fn seek(
             )
             .await
             {
-                Ok((mapped, _)) => match mapped.as_slice() {
+                Ok((Some(mapped), _)) => match mapped.as_slice() {
                     [event_id] => EventConsumerCheckpoint::After(*event_id),
                     _ => {
                         let failure =
@@ -4297,12 +4378,16 @@ async fn seek(
                         return Err(finish_failure(&service, &context, &begun, failure).await);
                     }
                 },
+                Ok((None, _)) => {
+                    let failure = invalid_consumer_request();
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
                 Err(failure) => {
                     return Err(finish_failure(&service, &context, &begun, failure).await);
                 }
             }
         }
-        (_, EventConsumerSeekTarget::Exact(checkpoint)) => checkpoint,
+        (false, EventConsumerSeekTarget::Exact(checkpoint)) => checkpoint,
         (true, EventConsumerSeekTarget::Protected(cursor)) => {
             let lookup = prepared
                 .progress_cursor_lookup(&service, &context, begun.initial_authorization())

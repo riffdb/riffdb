@@ -567,6 +567,15 @@ async fn an_event_read_without_a_read_binding_is_refused_by_policy_not_an_intern
                 .await,
         ),
     ));
+    let unused_stream = consumer(&fixture, "DocumentAdded", "unused-worker")?;
+    answers.push((
+        "a stream acknowledgement without a read binding for an unused consumer",
+        code(
+            &stable
+                .acknowledge_event(&unused_stream, delivery, &without_read)
+                .await,
+        ),
+    ));
 
     // Contextual subscription: the pull, hydration of an entity the
     // capability has no read binding for, the reaction, and acknowledgement.
@@ -1507,7 +1516,7 @@ async fn a_forged_event_position_or_cursor_is_refused_and_keeps_the_database_rea
                 "InvalidArgument: request validation failed".to_owned()
             ),
         ],
-        "each call is answered with genuine input: the issued seek reaches the consumer, whose leases are out; a protected consumer seeks only by an issued cursor"
+        "the issued seek reaches the consumer's outstanding leases, while a protected reset before the first event requires an issued cursor"
     );
 
     let forged_ids = [

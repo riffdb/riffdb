@@ -5,10 +5,11 @@ use std::sync::Arc;
 use riffdb_commit::{AdministrationClock, prepare_write_ahead_audit_intent};
 use riffdb_query_executor::EventRankHiddenObservations;
 use riffdb_service::{
-    BoxPortCapacityPermit, EventConsumerCheckpoint, EventConsumerLeaseValidation,
-    EventConsumerMutationResult, EventConsumerPort, EventConsumerPortError,
-    EventConsumerPortIdentity, EventConsumerPortLease, EventConsumerPortRequest,
-    EventConsumerPortResponse, EventConsumerStatus, PortAdmissionError, PortFuture, RequestControl,
+    BoxPortCapacityPermit, EventConsumerAcknowledgementObservation, EventConsumerCheckpoint,
+    EventConsumerLeaseValidation, EventConsumerMutationResult, EventConsumerPort,
+    EventConsumerPortError, EventConsumerPortIdentity, EventConsumerPortLease,
+    EventConsumerPortRequest, EventConsumerPortResponse, EventConsumerStatus, PortAdmissionError,
+    PortFuture, RequestControl,
 };
 use riffdb_storage_api::{
     ConsumerAcknowledgementLeaseV1, ConsumerCheckpointV1, CoordinateConsumerAcknowledgementBatchV1,
@@ -446,7 +447,7 @@ fn coordinate_request(
         .map_err(map_storage),
         EventConsumerPortRequest::AcknowledgeBatch {
             identity,
-            consumer_found,
+            observation,
             leases,
             history_incarnation,
             observed_at,
@@ -477,10 +478,14 @@ fn coordinate_request(
             // A protected consumer's leases above the prefix's checkpoint are
             // authorized under current row policy; storage re-checks the
             // admission inside its writer-lease fence.
-            let evaluation = if !consumer_found {
-                EventConsumerAcknowledgementEvaluationV1::NotFound
-            } else {
-                match policy {
+            let evaluation = match observation {
+                EventConsumerAcknowledgementObservation::Absent => {
+                    EventConsumerAcknowledgementEvaluationV1::NotFound
+                }
+                EventConsumerAcknowledgementObservation::PolicyChanged => {
+                    EventConsumerAcknowledgementEvaluationV1::PolicyStateChanged
+                }
+                EventConsumerAcknowledgementObservation::Present => match policy {
                     None => EventConsumerAcknowledgementEvaluationV1::Evaluate { admission: None },
                     Some(policy) => {
                         let above = leases
@@ -511,7 +516,7 @@ fn coordinate_request(
                             }
                         }
                     }
-                }
+                },
             };
             storage
                 .coordinate_event_consumer_acknowledgement_batch(

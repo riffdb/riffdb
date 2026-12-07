@@ -6429,8 +6429,12 @@ mod tests {
                             "maxLength": 22,
                         }, {"type": "null"}],
                     },
+                    "disposition": {
+                        "type": "string",
+                        "enum": ["page", "bounded_progress"],
+                    },
                 },
-                "required": ["next_cursor"],
+                "required": ["next_cursor", "disposition"],
             })
         );
         assert!(tool.input_schema.len() <= 65_536);
@@ -6439,16 +6443,22 @@ mod tests {
         let business = serde_json::to_string(&json!({"outcome":"Found"})).expect("business");
         let with_cursor = serde_json::to_string(&json!({
             "result": {"outcome":"Found"},
-            "page": {"next_cursor":"AAAAAAAAAAAAAAAAAAAAAA"},
+            "page": {"next_cursor":"AAAAAAAAAAAAAAAAAAAAAA", "disposition":"page"},
         }))
         .expect("cursor envelope");
         let final_page = serde_json::to_string(&json!({
             "result": {"outcome":"Found"},
-            "page": {"next_cursor": null},
+            "page": {"next_cursor": null, "disposition":"page"},
         }))
         .expect("final envelope");
-        assert_eq!(with_cursor.len(), business.len() + 59);
-        assert_eq!(final_page.len(), business.len() + 39);
+        let bounded_progress = serde_json::to_string(&json!({
+            "result": {"outcome":"Found"},
+            "page": {"next_cursor":"AAAAAAAAAAAAAAAAAAAAAA", "disposition":"bounded_progress"},
+        }))
+        .expect("bounded progress envelope");
+        assert_eq!(with_cursor.len(), business.len() + 80);
+        assert_eq!(final_page.len(), business.len() + 60);
+        assert_eq!(bounded_progress.len(), business.len() + 92);
     }
 
     // req: OQ-031, SAFE-001
