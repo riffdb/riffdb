@@ -46718,7 +46718,7 @@ work_packages:
 - id: WP-1026
   name: Hidden rows change no observable answer, with fixed hidden-work ceilings and per-caller positions
   tier: guarantee
-  depends_on: [WP-1022, WP-1023]
+  depends_on: [WP-1022, WP-1023, WP-1029]
   objective: After exact acceptance of ADR-0427, and after the rowpolicy-followups and
     auth-before-readiness branches land, close the observable channels of decisions 1 to 4 for
     every surface, release per-caller event ranks (decision 6), charge hidden work only to the fixed
@@ -46762,6 +46762,8 @@ work_packages:
   - fixtures/**
   - tests/**
   - docs/**
+  - release/distribution/manifest-v1.json
+  - release/durable-format-manifest-v1.json
   - release/RELEASE_NOTES.md
   deliverables:
   - "Decisions 1 to 4: consumer status, cascade effects, live deliveries, replay counting and scanned-row work answered as for C-equivalent executions, each with its RED test."
