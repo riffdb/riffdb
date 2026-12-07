@@ -72,6 +72,14 @@ fn main() -> ExitCode {
     if std::env::var_os(CHILD_MODE).is_some() {
         return riffdb_server::riffdbd_main();
     }
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments.iter().any(|argument| argument == "--ignored") {
+        return ExitCode::SUCCESS;
+    }
+    if arguments.iter().any(|argument| argument == "--list") {
+        println!("anonymous_callers_cannot_tell_serving_lifecycle_stages_apart: test");
+        return ExitCode::SUCCESS;
+    }
     match anonymous_callers_cannot_tell_serving_lifecycle_stages_apart() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
