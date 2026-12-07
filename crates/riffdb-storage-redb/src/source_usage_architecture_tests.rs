@@ -1014,8 +1014,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1030 (ADR-0039 Amendment 2): `journal_frame_occupancy`
         // and `command_frame_ledger` only read the retained journal buffer's
         // length; no transaction or table recipe changed.
+        // Renewed for WP-1016: the off-lease headroom check prepares a
+        // checkpoint only when rotation names are free. The actual write
+        // obtains the same lease and performs the same authoritative writes.
         "store.rs",
-        "bef4ee43ebd502f3704f4be7b06afba098cc458f738cb51898744fe8ae15034c",
+        "33e8e6b035b6462f72d36ff699b35f6a4f0b3560a50f042686167264a9e46aa5",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
