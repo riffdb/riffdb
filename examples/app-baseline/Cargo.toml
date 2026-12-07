@@ -47,7 +47,7 @@ riffdb-app-baseline-core = { path = "core", version = "0.2.5" }
 riffdb-app-baseline-postgres = { path = "postgres", version = "0.2.5" }
 riffdb-app-baseline-riffdb = { path = "riffdb", version = "0.2.5" }
 riffdb-bench-root = { path = "../../crates/riffdb-bench-root", version = "0.2.5", default-features = false }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
 
 [[bin]]

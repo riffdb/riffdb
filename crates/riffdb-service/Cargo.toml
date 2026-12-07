@@ -31,7 +31,7 @@ riffdb-query-module = { version = "0.2.5", path = "../riffdb-query-module", defa
 riffdb-riffql-syntax = { version = "0.2.5", path = "../riffdb-riffql-syntax", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 riffdb-commit = { version = "0.2.5", path = "../riffdb-commit", default-features = false, features = ["simulation"] }

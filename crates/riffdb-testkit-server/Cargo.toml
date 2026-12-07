@@ -22,7 +22,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["macros", "
 # language recorder on the load machine shares (ADR-0385 decision 12).
 rustix = { version = "=1.1.4", default-features = false, features = ["std", "time"] }
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 # Endurance evidence binds every document by SHA-256 (ADR-0385 decision 18).
 sha2 = { version = "=0.11.1", default-features = false }
 # The committed check decodes base64 so a topology cannot hide in it

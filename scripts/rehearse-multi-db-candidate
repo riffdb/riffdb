@@ -272,7 +272,7 @@ project = work_dir / "rust-runner"
     "[dependencies]\n"
     f'riffdb-client-rust = "={version}"\n'
     f'riffdb-config = "={version}"\n'
-    'serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }\n'
+    'serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }\n'
     'tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "time"] }\n',
     encoding="utf-8",
 )

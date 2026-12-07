@@ -18,7 +18,7 @@ riffdb-query-ir = { version = "0.2.5", path = "../riffdb-query-ir", default-feat
 riffdb-reactive-syntax = { version = "0.2.5", path = "../riffdb-reactive-syntax", default-features = false }
 riffdb-riffql-syntax = { version = "0.2.5", path = "../riffdb-riffql-syntax", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "=0.11.1", default-features = false }
 
 [dev-dependencies]

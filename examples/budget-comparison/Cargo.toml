@@ -52,7 +52,7 @@ riffdb-storage-api = { path = "../../crates/riffdb-storage-api", version = "0.2.
 riffdb-storage-redb = { path = "../../crates/riffdb-storage-redb", version = "0.2.5", default-features = false }
 riffdb-testkit = { path = "../../crates/riffdb-testkit", version = "0.2.5", default-features = false }
 riffdb-types = { path = "../../crates/riffdb-types", version = "0.2.5", default-features = false }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "time"] }
 tonic = { version = "=0.14.9", default-features = false, features = ["channel", "codegen"] }
 

@@ -38,7 +38,7 @@ zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 [dev-dependencies]
 # Features tonic already enables; tests obtain real client connection errors.
 hyper = { version = "=1.12.0", default-features = false, features = ["client", "http2"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 tempfile = { workspace = true }
 # Current-thread runtime for batch re-entry tests that exercise real Overloaded
 # backoff sleeps via execute_retry_attempts (needs `rt` + `time`).
