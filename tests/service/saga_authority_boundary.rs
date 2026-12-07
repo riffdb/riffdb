@@ -1,4 +1,4 @@
-// req: WF-005, WF-011, WF-012, WF-013, WF-015, ID-001, TXN-001, SGC-002, SGC-003, SGC-004, SGC-005, SGC-007, SGC-008, SGC-009
+// req: OUT-001, OUT-002, RAP-007, WF-005, WF-011, WF-012, WF-013, WF-015, ID-001, TXN-001, SGC-002, SGC-003, SGC-004, SGC-005, SGC-007, SGC-008, SGC-009
 
 //! Saga resume and cancel authority rules at the public boundary: a real
 //! `riffdbd` (`Standard` / `CoordinatorDurability::Group`), verified-TLS gRPC,
@@ -31,7 +31,7 @@ use riffdb_client_rust::{
     ClientSagaDisposition, ClientSagaInstanceView, ClientSagaStatus, RiffDbClient,
     StableApplicationClient,
 };
-use riffdb_errors::PublicErrorKind;
+use riffdb_errors::{ApplicationErrorCode, IdempotencyDiagnosticCode, PublicErrorKind};
 use riffdb_types::{AggregateTypeId, PartitionKeyBuilder};
 
 /// Sagas the authority database deploys beside `CrossOrgCredit`, so the
@@ -117,9 +117,9 @@ use super::support::{
     execute_grpc_command, execute_grpc_query, require_cli_success, run_cli, uuid_str,
 };
 use super::{
-    LINEAGE, QUERY_GET_V1, QUERY_LIST_V1, REACTIVE_V1, V1_CONTRACT, VersionArtifacts,
-    bootstrap_migration_operator, read_locked_artifacts_and_bind_role, saga_step_barrier_dir,
-    spawn_coexistence_server, stage_application_files, uuid_bytes_for,
+    LINEAGE, MultiDbServer, QUERY_GET_V1, QUERY_LIST_V1, REACTIVE_V1, V1_CONTRACT,
+    VersionArtifacts, bootstrap_migration_operator, read_locked_artifacts_and_bind_role,
+    saga_step_barrier_dir, spawn_coexistence_server, stage_application_files, uuid_bytes_for,
 };
 
 const ORG_A: u32 = 100;
@@ -159,6 +159,16 @@ impl Fixture<'_> {
         capability: SagaCapability<'_>,
         lifetime_seconds: u32,
     ) -> TestResult<CallMetadata> {
+        self.issue_capability(capability, lifetime_seconds, true)
+            .await
+    }
+
+    async fn issue_capability(
+        &self,
+        capability: SagaCapability<'_>,
+        lifetime_seconds: u32,
+        execute_sagas: bool,
+    ) -> TestResult<CallMetadata> {
         let partition_scope = match capability.organizations {
             None => serde_json::json!({"type": "all"}),
             Some(organizations) => {
@@ -182,7 +192,7 @@ impl Fixture<'_> {
         };
         let mut audiences = vec![GRPC_AUDIENCE.to_owned(), self.ws.mcp_audience()];
         audiences.sort_unstable();
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "principal_id": capability.principal_id,
             "actor_kind": "agent",
             "requested_lifetime_seconds": lifetime_seconds,
@@ -217,6 +227,9 @@ impl Fixture<'_> {
                 "approval_required": []
             }
         });
+        if !execute_sagas {
+            request["grant"]["permissions"] = serde_json::json!([{"type": "read_health"}]);
+        }
         let request_path = self
             .ws
             .root()
@@ -409,19 +422,29 @@ fn expect_denied<T: std::fmt::Debug>(
     context: &str,
 ) -> TestResult<()> {
     match result {
-        Err(error) if public_kind(&error) == Some(PublicErrorKind::AuthorizationDenied) => Ok(()),
+        Err(error)
+            if public_kind(&error) == Some(PublicErrorKind::AuthorizationDenied)
+                || error.semantic_error().is_some_and(|error| {
+                    error.code() == ApplicationErrorCode::AuthorizationDenied
+                }) =>
+        {
+            Ok(())
+        }
         other => Err(format!("{context}: expected AuthorizationDenied, got {other:?}").into()),
     }
 }
 
-pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResult<()> {
-    let server_opts = ServerOptions {
+fn authority_server_options() -> ServerOptions {
+    ServerOptions {
         commit_profile: CommitProfile::StandardGroup,
         environment: "development",
         authorization_diagnostics: None,
-    };
+    }
+}
+
+async fn deploy_authority_fixture(ws: &TestWorkspace) -> TestResult<(MultiDbServer, Fixture<'_>)> {
     let barrier = SagaStepBarrier::create(saga_step_barrier_dir(ws))?;
-    let mut server = spawn_coexistence_server(ws, &server_opts)?;
+    let server = spawn_coexistence_server(ws, &authority_server_options())?;
     bootstrap_migration_operator(ws)?;
     stage_application_files(
         ws,
@@ -502,7 +525,7 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
         .ok_or("missing CreditAccount")?
         .command_id()
         .get();
-    let mut fixture = Fixture {
+    let fixture = Fixture {
         ws,
         barrier,
         app,
@@ -512,7 +535,474 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
         reader_meta,
         sagas: RiffDbClient::connect_verified_tls(&ws.tls_config()?).await?,
     };
+    Ok((server, fixture))
+}
 
+pub(super) async fn run_saga_starter_lineage(ws: &TestWorkspace) -> TestResult<()> {
+    let (mut server, mut fixture) = deploy_authority_fixture(ws).await?;
+    let results = [
+        (
+            "OBL-0430-1",
+            two_principals_sharing_a_saga_key_admit_independently(&mut fixture, &mut server).await,
+        ),
+        (
+            "OBL-0430-2",
+            saga_replay_exempts_only_the_declared_saga_id_field(&mut fixture).await,
+        ),
+        (
+            "OBL-0430-3",
+            a_rotated_capability_replays_and_controls_its_predecessors_saga(&mut fixture).await,
+        ),
+        (
+            "OBL-0430-4",
+            a_sibling_capability_gets_key_reuse_on_start_and_not_found_by_id(&mut fixture).await,
+        ),
+        (
+            "OBL-0430-5",
+            invisible_sagas_answer_not_found_and_role_refusals_precede_lookup(&mut fixture).await,
+        ),
+    ];
+    let failures = results
+        .into_iter()
+        .filter_map(|(proof, result)| result.err().map(|error| format!("{proof}: {error}")))
+        .collect::<Vec<_>>();
+    if !failures.is_empty() {
+        return Err(failures.join("\n").into());
+    }
+    drop(fixture);
+    server.shutdown()
+}
+
+async fn two_principals_sharing_a_saga_key_admit_independently(
+    fixture: &mut Fixture<'_>,
+    server: &mut MultiDbServer,
+) -> TestResult<()> {
+    let both = [ORG_A, ORG_B];
+    let first = fixture
+        .capability(SagaCapability {
+            principal_id: "starter-key-first",
+            file_stem: "starter-key-first",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let second = fixture
+        .capability(SagaCapability {
+            principal_id: "starter-key-second",
+            file_stem: "starter-key-second",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let first_id = uuid_str(14_001);
+    let second_id = uuid_str(14_002);
+    fixture
+        .admit(&first_id, "shared-starter-key", 1, 1, &first)
+        .await?;
+    fixture
+        .admit(&second_id, "shared-starter-key", 1, 1, &second)
+        .await
+        .map_err(|error| {
+            format!("another principal's equal key must admit its own saga: {error:?}")
+        })?;
+    assert_eq!(fixture.settled(&first_id, &first).await?.saga_id, first_id);
+    assert_eq!(
+        fixture.settled(&second_id, &second).await?.saga_id,
+        second_id
+    );
+
+    let starter = fixture
+        .capability(SagaCapability {
+            principal_id: "original-orchestrator",
+            file_stem: "original-orchestrator",
+            organizations: None,
+            capability_id: None,
+        })
+        .await?;
+    let replacement = fixture
+        .capability(SagaCapability {
+            principal_id: "replacement-orchestrator",
+            file_stem: "replacement-orchestrator",
+            organizations: None,
+            capability_id: None,
+        })
+        .await?;
+    let parked = uuid_str(14_003);
+    park_on_step_two_with_live_authority(fixture, &parked, "starter-key-rebind", (1, 1), &starter)
+        .await?;
+    fixture
+        .sagas
+        .resume_saga(&parked, budget(3), &replacement)
+        .await?
+        .ok_or("unscoped replacement must see and resume the parked saga")?;
+    assert_eq!(
+        fixture.settled(&parked, &replacement).await?.status,
+        ClientSagaStatus::Completed
+    );
+    server.shutdown()?;
+    *server = spawn_coexistence_server(fixture.ws, &authority_server_options())?;
+    fixture.reconnect().await?;
+    let replay = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&uuid_str(14_004)),
+            Fixture::saga_input("starter-key-rebind", 1, 1),
+            None,
+            budget(3),
+            &starter,
+        )
+        .await?;
+    assert_eq!(replay.disposition, ClientSagaDisposition::Replayed);
+    assert_eq!(replay.instance.saga_id, parked);
+    Ok(())
+}
+
+async fn saga_replay_exempts_only_the_declared_saga_id_field(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "saga-input-owner",
+            file_stem: "saga-input-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let first = uuid_str(14_011);
+    let retry = uuid_str(14_012);
+    let mut input = Fixture::saga_input("saga-id-exemption", 1, 1);
+    input.insert("account_a".to_owned(), app_uuid(14_011));
+    let first_result = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&first),
+            input.clone(),
+            None,
+            budget(3),
+            &owner,
+        )
+        .await?;
+    assert_eq!(first_result.disposition, ClientSagaDisposition::Admitted);
+    let replay = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&retry),
+            input.clone(),
+            None,
+            budget(3),
+            &owner,
+        )
+        .await?;
+    assert_eq!(replay.disposition, ClientSagaDisposition::Replayed);
+    assert_eq!(replay.instance.saga_id, first);
+
+    input.insert("account_a".to_owned(), app_uuid(14_012));
+    let refused = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&retry),
+            input,
+            None,
+            budget(1),
+            &owner,
+        )
+        .await;
+    expect_saga_key_reuse(refused, None, "changing the business UUID")
+}
+
+fn expect_saga_key_reuse<T: std::fmt::Debug>(
+    result: Result<T, ApplicationClientError>,
+    diagnostic: Option<IdempotencyDiagnosticCode>,
+    context: &str,
+) -> TestResult<()> {
+    match result {
+        Err(ApplicationClientError::Client(riffdb_client_rust::ClientError::Public(error)))
+            if error.kind() == PublicErrorKind::IdempotencyKeyReuse
+                && error.idempotency_diagnostic() == diagnostic =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "{context}: expected the requested IdempotencyKeyReuse, got {other:?}"
+        )
+        .into()),
+    }
+}
+
+async fn a_rotated_capability_replays_and_controls_its_predecessors_saga(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let predecessor = uuid_str(14_020);
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "rotated-saga-owner",
+            file_stem: "rotated-saga-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: Some(&predecessor),
+        })
+        .await?;
+    let resume = uuid_str(14_021);
+    let cancel = uuid_str(14_022);
+    park_on_step_two_with_live_authority(fixture, &resume, "saga-rotation-resume", (1, 1), &owner)
+        .await?;
+    park_on_step_two_with_live_authority(fixture, &cancel, "saga-rotation-cancel", (1, 1), &owner)
+        .await?;
+    let output = fixture.ws.root().join("rotated-saga-successor.credential");
+    let inventory = fixture
+        .ws
+        .root()
+        .join("rotated-saga-owner.credential.inventory.json");
+    let request = fixture.ws.root().join("rotated-saga-owner-cap.json");
+    require_cli_success(
+        run_cli(
+            [
+                "--config".into(),
+                fixture.ws.operator_config_path.clone().into_os_string(),
+                "capability".into(),
+                "rotate".into(),
+                predecessor.into(),
+                "--inventory-file".into(),
+                inventory.into_os_string(),
+                "--request".into(),
+                request.into_os_string(),
+                "--credential-output".into(),
+                output.clone().into_os_string(),
+            ],
+            None,
+        )?,
+        "rotate saga starter capability",
+    )?;
+    let (_, successor) = fixture.ws.connect_app_client(&output).await?;
+    let sibling = fixture
+        .capability(SagaCapability {
+            principal_id: "rotated-saga-owner",
+            file_stem: "rotated-saga-sibling",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let result = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&uuid_str(14_023)),
+            Fixture::saga_input("saga-rotation-resume", 1, 1),
+            None,
+            budget(3),
+            &successor,
+        )
+        .await?;
+    assert_eq!(result.disposition, ClientSagaDisposition::Replayed);
+    assert_eq!(result.instance.saga_id, resume);
+    assert_eq!(
+        fixture.view(&resume, &successor).await?.status,
+        ClientSagaStatus::BlockedAuthority
+    );
+    assert_eq!(
+        fixture.settled(&resume, &successor).await?.status,
+        ClientSagaStatus::BlockedAuthority
+    );
+    let sibling_view = fixture.sagas.get_saga(&resume, budget(1), &sibling).await;
+    if !matches!(sibling_view, Ok(None)) {
+        return Err(format!(
+            "only the rotation successor may see the predecessor's saga: {sibling_view:?}"
+        )
+        .into());
+    }
+    assert!(
+        fixture
+            .sagas
+            .resume_saga(&resume, budget(3), &successor)
+            .await?
+            .is_some()
+    );
+    assert_eq!(
+        fixture.settled(&resume, &successor).await?.status,
+        ClientSagaStatus::Completed
+    );
+    assert!(
+        fixture
+            .sagas
+            .cancel_saga(&cancel, budget(3), &successor)
+            .await?
+            .is_some()
+    );
+    assert_eq!(
+        fixture.settled(&cancel, &successor).await?.status,
+        ClientSagaStatus::Compensated
+    );
+    Ok(())
+}
+
+async fn a_sibling_capability_gets_key_reuse_on_start_and_not_found_by_id(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let both = [ORG_A, ORG_B];
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "sibling-saga-principal",
+            file_stem: "sibling-saga-owner",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let sibling = fixture
+        .capability(SagaCapability {
+            principal_id: "sibling-saga-principal",
+            file_stem: "sibling-saga-other",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let saga = uuid_str(14_031);
+    fixture
+        .admit(&saga, "sibling-held-key", 1, 1, &owner)
+        .await?;
+    let identical = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&uuid_str(14_032)),
+            Fixture::saga_input("sibling-held-key", 1, 1),
+            None,
+            budget(1),
+            &sibling,
+        )
+        .await;
+    let changed = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&uuid_str(14_033)),
+            Fixture::saga_input("sibling-held-key", 2, 1),
+            None,
+            budget(1),
+            &sibling,
+        )
+        .await;
+    let collision = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&saga),
+            Fixture::saga_input("sibling-unheld-key", 1, 1),
+            None,
+            budget(1),
+            &sibling,
+        )
+        .await;
+    let diagnostic = Some(IdempotencyDiagnosticCode::KeyHeldByAnotherCapability);
+    expect_saga_key_reuse(identical, diagnostic, "sibling with identical input")?;
+    expect_saga_key_reuse(changed, diagnostic, "sibling with changed input")?;
+    expect_saga_key_reuse(collision, None, "occupied saga ID with an unheld key")?;
+    for (operation, answer) in [
+        (
+            "get",
+            fixture.sagas.get_saga(&saga, budget(1), &sibling).await,
+        ),
+        (
+            "await",
+            fixture
+                .sagas
+                .await_saga(&saga, Duration::from_millis(10), budget(1), &sibling)
+                .await,
+        ),
+        (
+            "cancel",
+            fixture.sagas.cancel_saga(&saga, budget(1), &sibling).await,
+        ),
+        (
+            "resume",
+            fixture.sagas.resume_saga(&saga, budget(1), &sibling).await,
+        ),
+    ] {
+        if !matches!(answer, Ok(None)) {
+            return Err(format!("sibling {operation} must answer NotFound: {answer:?}").into());
+        }
+    }
+    Ok(())
+}
+
+async fn invisible_sagas_answer_not_found_and_role_refusals_precede_lookup(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let both = [ORG_A, ORG_B];
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "visibility-saga-owner",
+            file_stem: "visibility-saga-owner",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let other = fixture
+        .capability(SagaCapability {
+            principal_id: "visibility-saga-other",
+            file_stem: "visibility-saga-other",
+            organizations: Some(&both),
+            capability_id: None,
+        })
+        .await?;
+    let no_role = fixture
+        .issue_capability(
+            SagaCapability {
+                principal_id: "visibility-without-role",
+                file_stem: "visibility-without-role",
+                organizations: Some(&both),
+                capability_id: None,
+            },
+            3_600,
+            false,
+        )
+        .await?;
+    let saga = uuid_str(14_041);
+    let absent = uuid_str(14_042);
+    fixture
+        .admit(&saga, "saga-visibility", 1, 1, &owner)
+        .await?;
+    for (index, id) in [&saga, &absent].into_iter().enumerate() {
+        expect_denied(
+            fixture
+                .reader
+                .get_saga(Some("CrossOrgCredit"), id, budget(1), &no_role)
+                .await,
+            "named get without ExecuteSaga",
+        )?;
+        expect_denied(
+            fixture.sagas.get_saga(id, budget(1), &no_role).await,
+            "unnamed get without any saga role",
+        )?;
+        assert_eq!(
+            abandon_refusal(
+                abandon(fixture, 14_050 + index as u32, id, "scoped attempt", &owner).await
+            ),
+            Some(PublicErrorKind::AuthorizationDenied)
+        );
+        let answer = fixture.sagas.get_saga(id, budget(1), &other).await;
+        if !matches!(answer, Ok(None)) {
+            return Err(format!(
+                "foreign scoped get must answer NotFound for existing and absent IDs: {answer:?}"
+            )
+            .into());
+        }
+        let wrong_name = fixture
+            .reader
+            .get_saga(Some("NoHandlerProbe"), id, budget(1), &other)
+            .await;
+        if !matches!(wrong_name, Ok(None)) {
+            return Err(format!("foreign named get must answer NotFound before comparing the saga name: {wrong_name:?}").into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResult<()> {
+    let server_opts = authority_server_options();
+    let (mut server, mut fixture) = deploy_authority_fixture(ws).await?;
     resume_of_a_running_saga_changes_nothing(&mut fixture).await?;
     no_wider_capability_replaces_authority_of_a_parked_saga(&mut fixture).await?;
     cancel_compensates_a_step_committed_before_blocked_authority(&mut fixture).await?;

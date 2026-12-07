@@ -63,8 +63,12 @@ fn main() -> ExitCode {
     });
     match runtime.block_on(async {
         timeout(SCENARIO_TIMEOUT, async {
-            let ws = TestWorkspace::new("saga-authority")?;
-            saga_authority_boundary::run_saga_authority_boundary(&ws).await
+            if std::env::var_os("RIFFDB_SAGA_STARTER_ONLY").is_none() {
+                let ws = TestWorkspace::new("saga-authority")?;
+                saga_authority_boundary::run_saga_authority_boundary(&ws).await?;
+            }
+            let ws = TestWorkspace::new("saga-starter-lineage")?;
+            saga_authority_boundary::run_saga_starter_lineage(&ws).await
         })
         .await
         .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {

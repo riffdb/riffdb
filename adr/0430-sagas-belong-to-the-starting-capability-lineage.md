@@ -17,12 +17,32 @@ supersedes: []
 requirements: [OUT-001, OUT-002, RAP-007, WF-005, SGC-009]
 packages: [WP-1032]
 # Each obligation below is declared by WP-1032 when its proof lands, as ADR-0429 does.
-obligations: []
-# OBL-0430-1 (owner WP-1032, proof two_principals_sharing_a_saga_key_admit_independently): Through a real riffdbd, two principals in one tenant starting the same saga with the same caller key admit independent sagas under their own policies, and unscoped cross-principal resume_saga preserves the starter's admission key across restart.
-# OBL-0430-2 (owner WP-1032, proof saga_replay_exempts_only_the_declared_saga_id_field): Through a real riffdbd, retrying start_saga with a fresh saga_id replays when only saga_plan.saga_id_field() changes and answers IdempotencyKeyReuse when any business UUID field that equalled the first saga_id changes to the second.
-# OBL-0430-3 (owner WP-1032, proof a_rotated_capability_replays_and_controls_its_predecessors_saga): Through a real riffdbd, a capability rotated with rotates_capability_id replays start_saga and reads, awaits, cancels and resumes its predecessor's saga.
-# OBL-0430-4 (owner WP-1032, proof a_sibling_capability_gets_key_reuse_on_start_and_not_found_by_id): Through a real riffdbd, a sibling capability of the same principal outside starter_lineage_id gets IdempotencyKeyReuse with KeyHeldByAnotherCapability on start_saga whatever the input or state, and gets NotFound on get_saga, await_saga, cancel_saga and resume_saga.
-# OBL-0430-5 (owner WP-1032, proof invisible_sagas_answer_not_found_and_role_refusals_precede_lookup): Through a real riffdbd, a scoped caller addressing another principal's or another saga's invisible saga_id gets NotFound, while a caller lacking ExecuteSaga for the named saga or unscoped AbandonSaga authority gets AuthorizationDenied whether saga_id exists or not.
+obligations:
+  - id: OBL-0430-1
+    package: WP-1032
+    proof: two_principals_sharing_a_saga_key_admit_independently
+    says: >-
+      Through a real riffdbd, two principals in one tenant starting the same saga with the same caller key admit independent sagas under their own policies, and unscoped cross-principal resume_saga preserves the starter's admission key across restart.
+  - id: OBL-0430-2
+    package: WP-1032
+    proof: saga_replay_exempts_only_the_declared_saga_id_field
+    says: >-
+      Through a real riffdbd, retrying start_saga with a fresh saga_id replays when only saga_plan.saga_id_field() changes and answers IdempotencyKeyReuse when any business UUID field that equalled the first saga_id changes to the second.
+  - id: OBL-0430-3
+    package: WP-1032
+    proof: a_rotated_capability_replays_and_controls_its_predecessors_saga
+    says: >-
+      Through a real riffdbd, a capability rotated with rotates_capability_id replays start_saga and reads, awaits, cancels and resumes its predecessor's saga.
+  - id: OBL-0430-4
+    package: WP-1032
+    proof: a_sibling_capability_gets_key_reuse_on_start_and_not_found_by_id
+    says: >-
+      Through a real riffdbd, a sibling capability of the same principal outside starter_lineage_id gets IdempotencyKeyReuse with KeyHeldByAnotherCapability on start_saga whatever the input or state, and gets NotFound on get_saga, await_saga, cancel_saga and resume_saga.
+  - id: OBL-0430-5
+    package: WP-1032
+    proof: invisible_sagas_answer_not_found_and_role_refusals_precede_lookup
+    says: >-
+      Through a real riffdbd, a scoped caller addressing another principal's or another saga's invisible saga_id gets NotFound, while a caller lacking ExecuteSaga for the named saga or unscoped AbandonSaga authority gets AuthorizationDenied whether saga_id exists or not.
 review_triggers:
   - Saga admission omits starter_principal_id or environment, or mutates starter_principal_id or starter_lineage_id after admission.
   - Saga replay input comparison exempts any field other than saga_plan.saga_id_field().
