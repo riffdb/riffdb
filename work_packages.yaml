@@ -46776,14 +46776,14 @@ work_packages:
 - id: WP-1028
   name: A CI-wired differential noninterference gate covers every public operation
   tier: guarantee
-  depends_on: [WP-1027]
+  depends_on: [WP-1027, WP-1029, WP-1032]
   objective: After exact acceptance of ADR-0428, build the public-boundary differential
     noninterference gate of decision 7 in tests/row_noninterference/ with deterministic clock and
     UUIDv7, setup-log bijection, token registry, leak-class self-test and test-fixtures injectors,
     register every public operation, test the threat-model page against its registries, and run
     scripts/check-row-noninterference from ci-all and release-poc.
   requirements: [RAP-006, RAP-007, RAP-008, RAP-011, RAP-018]
-  required_adrs: [ADR-0428, ADR-0427, ADR-0429, ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0174, ADR-0418, ADR-0040, ADR-0080, ADR-0062, ADR-0391]
+  required_adrs: [ADR-0428, ADR-0427, ADR-0429, ADR-0430, ADR-0111, ADR-0116, ADR-0424, ADR-0425, ADR-0174, ADR-0418, ADR-0040, ADR-0080, ADR-0062, ADR-0391]
   allowed_paths:
   - SPEC.md
   - work_packages.yaml
@@ -47076,3 +47076,56 @@ work_packages:
       must lower their batch maxima when adopting this contract compiler.
     - Stores written by writer 6 or earlier are refused before engine open with RDB-FORMAT-0101 and
       must be recreated from contract source and application data pre-1.0.
+- id: WP-1032
+  name: Sagas admit per principal and environment and release views only to the starting capability lineage
+  tier: guarantee
+  depends_on: [WP-1029]
+  objective: After exact acceptance of ADR-0430, record immutable starter_principal_id and
+    starter_lineage_id on stored saga instances (decisions 1 and 5), scope saga admission to the
+    starting principal and environment and exempt only saga_plan.saga_id_field() on replay input
+    comparison (decision 2), answer a sibling capability outside starter_lineage_id with
+    IdempotencyKeyReuse and KeyHeldByAnotherCapability on start_saga (decision 3), and enforce
+    pre-lookup role checks and lineage visibility returning NotFound on get_saga, await_saga,
+    cancel_saga and resume_saga (decision 4).
+  requirements: [OUT-001, OUT-002, RAP-007, WF-005, SGC-009]
+  required_adrs: [ADR-0430, ADR-0334, ADR-0374, ADR-0377, ADR-0378, ADR-0381, ADR-0409, ADR-0427, ADR-0429, ADR-0005, ADR-0026, ADR-0399]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0430-sagas-belong-to-the-starting-capability-lineage.md
+  - crates/riffdb-types/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-policy/**
+  - crates/riffdb-auth/**
+  - crates/riffdb-errors/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-api-mcp/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-client-rust/**
+  - fixtures/**
+  - release/durable-format-manifest-v1.json
+  - release/distribution/manifest-v1.json
+  - release/RELEASE_NOTES.md
+  - tests/**
+  - docs/**
+  deliverables:
+  - "Decisions 1 and 5: immutable starter_principal_id and starter_lineage_id on StoredSagaInstanceV2 within ADR-0429's writer-identity advance, preserved across unscoped cross-principal resume_saga, CAS, drop and frame replay, with regenerated saga compatibility fixtures."
+  - "Decision 2: SagaAdmissionIndexKey scoped by (database_id, environment, tenant_scope, starter_principal_id, contract_lineage, saga_name, caller_idempotency_key) and saga_inputs_match_for_idempotent_replay exempting only saga_plan.saga_id_field()."
+  - "Decision 3: IdempotencyKeyReuse with KeyHeldByAnotherCapability on start_saga for a sibling capability outside starter_lineage_id whatever the input or state, and plain IdempotencyKeyReuse on occupied saga_id UUID collisions."
+  - "Decision 4: pre-lookup ExecuteSaga and unscoped AbandonSaga role checks before reading saga_id, NotFound for any non-visible saga on get_saga, await_saga, cancel_saga, resume_saga and AbandonSaga before checking saga_name or state, and post-lookup live ExecuteSaga recheck on visible sagas."
+  - "Proofs OBL-0430-1 to 5, each RED first under Group durability through a real riffdbd, declared in ADR-0430's front matter in the package's RED-test commit."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1032
+  - ./scripts/ci-all
+  exit_gate: Through a real riffdbd under Group durability, two principals sharing a caller saga key
+    admit independently, replay input comparison exempts only saga_plan.saga_id_field(), a rotated
+    capability replays and controls its predecessor's saga, a sibling capability gets
+    IdempotencyKeyReuse with KeyHeldByAnotherCapability on start_saga and NotFound by identity, and
+    non-visible sagas answer NotFound with pre-lookup role refusals.
+  standing_design_tests:
+    interface_safety: No new public request field, option or wire hint is added; role refusals precede storage lookup, and non-visible sagas are indistinguishable from absent ones.
+    scale: Two fixed-bound identifiers per stored saga row and two fields in the per-partition in-memory admission key; input comparison remains one linear pass over canonical fields.
+  human_review_triggers: *id001
