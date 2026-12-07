@@ -1049,40 +1049,247 @@ impl riffdb_storage_api::SnapshotPolicyEvidence for BatchPolicyEvidence<'_> {
     }
 }
 
-fn read_transaction_local_snapshot(
+fn decode_transaction_local_selection_entry(
+    physical_key: &[u8],
+    encoded: &[u8],
+    expected_partition: &riffdb_types::PartitionKey,
+) -> Result<IndexRangeEntry, StorageError> {
+    let key = decode_index_entry_key(physical_key)
+        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+    let decoded = decode_index_entry_v2(encoded)?;
+    if decoded.value().key() != &key || decoded.value().partition_key() != expected_partition {
+        return Err(storage_error(StorageErrorKind::CorruptData));
+    }
+    IndexRangeEntry::new(
+        key.index_id(),
+        key,
+        decoded.value().covered_values().clone(),
+    )
+    .map_err(|_| storage_error(StorageErrorKind::CorruptData))
+}
+
+fn read_transaction_local_indexed_selection(
     core: &BatchCore,
     request: SnapshotRequest,
+    observed_through: Option<riffdb_types::CommitSequence>,
     mut decider: Option<&mut dyn riffdb_storage_api::SnapshotObservationDecider>,
+    evidence: &mut dyn riffdb_storage_api::SnapshotPolicyEvidence,
 ) -> Result<ReadSnapshot, StorageError> {
-    let mut evidence = BatchPolicyEvidence(core);
-    let observed_through = core
-        .staged
-        .last()
-        .map(|evidence| evidence.outcome().commit_sequence())
-        .or_else(|| match core.allocator {
-            ApplicationSequenceAllocator::Next(next)
-                if next == riffdb_types::CommitSequence::first() =>
-            {
-                None
-            }
-            ApplicationSequenceAllocator::Next(next) => {
-                riffdb_types::CommitSequence::new(next.get().saturating_sub(1))
-            }
-            ApplicationSequenceAllocator::Exhausted => riffdb_types::CommitSequence::new(u64::MAX),
-        });
-    if let Some(selection) = request.indexed_selection() {
-        let target = selection.range();
-        let prefix = target.prefix().as_bytes();
-        let upper = exclusive_prefix_end(prefix)
-            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-        let epoch = core
-            .index_generations
-            .get(target.generation_target())
-            .copied()
-            .map_or_else(
-                || epoch_position_from_access(&core.access, target.generation_target()),
-                Ok,
+    let corrupt = || storage_error(StorageErrorKind::CorruptData);
+    let selection = request.indexed_selection().ok_or_else(corrupt)?.clone();
+    let target = selection.range().clone();
+    let prefix = target.prefix().as_bytes();
+    let upper = exclusive_prefix_end(prefix).ok_or_else(corrupt)?;
+    let epoch = core
+        .index_generations
+        .get(target.generation_target())
+        .copied()
+        .map_or_else(
+            || epoch_position_from_access(&core.access, target.generation_target()),
+            Ok,
+        )?;
+    let expected_partition = target.generation_target().partition_key();
+    let filtered = decider
+        .as_ref()
+        .is_some_and(|decider| decider.filters_indexed_selection());
+
+    if selection.is_candidate_window() {
+        let resolved = request
+            .resolve_candidate_window()
+            .map_err(materialization_value)?;
+        let entry_limit = riffdb_storage_api::MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1;
+        let ceiling = riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1;
+        let mut admitted = Vec::new();
+        let mut inspected = 0usize;
+        let mut start = prefix.to_vec();
+        while admitted.len() < entry_limit
+            && inspected < ceiling
+            && start.as_slice() < upper.as_slice()
+        {
+            let read_limit = if filtered {
+                (ceiling - inspected).min(entry_limit)
+            } else {
+                entry_limit - admitted.len()
+            };
+            let entries = core.access.read_command_range(
+                JournalTable::SecondaryIndexes,
+                &start,
+                &upper,
+                read_limit,
             )?;
+            let count = entries.len();
+            let last_key = entries.last().map(|(key, _)| key.to_vec());
+            for (physical_key, encoded) in entries {
+                let cand_entry = decode_transaction_local_selection_entry(
+                    &physical_key,
+                    &encoded,
+                    expected_partition,
+                )?;
+                inspected += 1;
+                if filtered {
+                    let cand_target = selection
+                        .selected_target(&cand_entry)
+                        .map_err(|_| corrupt())?;
+                    let obs = entity_observation_from_access(&core.access, &cand_target)?.0;
+                    selection
+                        .validate_record(&cand_entry, &obs)
+                        .map_err(|_| corrupt())?;
+                    let EntityObservation::Present(record) = &obs else {
+                        return Err(corrupt());
+                    };
+                    let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
+                    if decider_ref.decide_selection_candidate(record, false, evidence)?
+                        == riffdb_storage_api::SnapshotRowVisibility::Visible
+                    {
+                        admitted.push(cand_entry);
+                    }
+                } else {
+                    admitted.push(cand_entry);
+                }
+                if admitted.len() == entry_limit || inspected == ceiling {
+                    break;
+                }
+            }
+            if count < read_limit || admitted.len() == entry_limit || inspected == ceiling {
+                break;
+            }
+            start = last_key.ok_or_else(corrupt)?;
+            start.push(0);
+        }
+        if let Some(decider) = decider.as_mut() {
+            decider.begin(&resolved, evidence)?;
+        }
+        let mut snapshot =
+            ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+        let mut range = snapshot
+            .begin_range(target, epoch)
+            .map_err(materialization_value)?;
+        for entry in admitted {
+            range.push_entry(entry).map_err(materialization_value)?;
+        }
+        range.finish().map_err(materialization_value)?;
+        if let Some(decider) = decider.as_mut() {
+            decider.finish(evidence)?;
+        }
+        return snapshot.finish().map_err(materialization_value);
+    }
+
+    let mut preloaded_selected: Option<EntityObservation> = None;
+    let mut passed_over: Vec<(EntityTarget, riffdb_types::EntityVersion)> = Vec::new();
+    let ceiling = riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1;
+    let entry = if let Some(pinned) = selection.pinned_candidate() {
+        let entries = core.access.read_command_range(
+            JournalTable::SecondaryIndexes,
+            pinned.key().as_bytes(),
+            &upper,
+            1,
+        )?;
+        let mut found = entries
+            .into_iter()
+            .next()
+            .map(|(physical_key, encoded)| {
+                decode_transaction_local_selection_entry(
+                    &physical_key,
+                    &encoded,
+                    expected_partition,
+                )
+            })
+            .transpose()?;
+        if found.as_ref() != Some(pinned) {
+            found = None;
+        }
+        if found.is_some() && filtered {
+            let cand_target = selection.selected_target(pinned).map_err(|_| corrupt())?;
+            let obs = entity_observation_from_access(&core.access, &cand_target)?.0;
+            selection
+                .validate_record(pinned, &obs)
+                .map_err(|_| corrupt())?;
+            let EntityObservation::Present(record) = &obs else {
+                return Err(corrupt());
+            };
+            let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
+            if decider_ref.decide_selection_candidate(record, false, evidence)?
+                == riffdb_storage_api::SnapshotRowVisibility::Visible
+            {
+                preloaded_selected = Some(obs);
+            } else {
+                found = None;
+            }
+        }
+        found
+    } else if filtered {
+        let mut selected = None;
+        let mut inspected = 0usize;
+        let mut start = prefix.to_vec();
+        let mut first_batch = true;
+        while inspected < ceiling && start.as_slice() < upper.as_slice() {
+            let read_limit = if first_batch {
+                first_batch = false;
+                1
+            } else {
+                (ceiling - inspected).min(16)
+            };
+            let entries = core.access.read_command_range(
+                JournalTable::SecondaryIndexes,
+                &start,
+                &upper,
+                read_limit,
+            )?;
+            let count = entries.len();
+            let last_key = entries.last().map(|(key, _)| key.to_vec());
+            for (physical_key, encoded) in entries {
+                let cand_entry = decode_transaction_local_selection_entry(
+                    &physical_key,
+                    &encoded,
+                    expected_partition,
+                )?;
+                let cand_target = selection
+                    .selected_target(&cand_entry)
+                    .map_err(|_| corrupt())?;
+                let obs = entity_observation_from_access(&core.access, &cand_target)?.0;
+                selection
+                    .validate_record(&cand_entry, &obs)
+                    .map_err(|_| corrupt())?;
+                let EntityObservation::Present(record) = &obs else {
+                    return Err(corrupt());
+                };
+                inspected += 1;
+                let version = record.entity_version();
+                let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
+                if decider_ref.decide_selection_candidate(record, true, evidence)?
+                    == riffdb_storage_api::SnapshotRowVisibility::Visible
+                {
+                    selected = Some(cand_entry);
+                    preloaded_selected = Some(obs);
+                    break;
+                }
+                drop(obs);
+                passed_over.push((cand_target, version));
+                if inspected == ceiling {
+                    break;
+                }
+            }
+            if selected.is_some() || count < read_limit || inspected == ceiling {
+                break;
+            }
+            start = last_key.ok_or_else(corrupt)?;
+            start.push(0);
+        }
+        if selected.is_none() && inspected == ceiling {
+            decider
+                .as_mut()
+                .ok_or_else(corrupt)?
+                .note_selection_ceiling_reached();
+        }
+        if selected.is_some() && !selection.retains_passed_over_on_selection() {
+            passed_over.clear();
+            decider
+                .as_mut()
+                .ok_or_else(corrupt)?
+                .discard_passed_over_selection_candidates();
+        }
+        selected
+    } else {
         let resume_key = core
             .selection_resume_keys
             .borrow()
@@ -1111,84 +1318,118 @@ fn read_transaction_local_snapshot(
                 (target.generation_target().clone(), upper.clone()),
             );
         }
-        let entry = entries
+        entries
             .into_iter()
             .next()
             .map(|(physical_key, encoded)| {
-                let key = decode_index_entry_key(&physical_key)
-                    .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-                let decoded = decode_index_entry_v2(&encoded)?;
-                if decoded.value().key() != &key
-                    || decoded.value().partition_key() != target.generation_target().partition_key()
-                {
-                    return Err(storage_error(StorageErrorKind::CorruptData));
-                }
-                IndexRangeEntry::new(
-                    key.index_id(),
-                    key,
-                    decoded.value().covered_values().clone(),
+                decode_transaction_local_selection_entry(
+                    &physical_key,
+                    &encoded,
+                    expected_partition,
                 )
-                .map_err(|_| storage_error(StorageErrorKind::CorruptData))
             })
-            .transpose()?;
-        let resolved = request
-            .resolve_indexed_selection(entry.as_ref())
-            .map_err(materialization_value)?;
-        let range_target = resolved
-            .range_targets()
-            .first()
-            .cloned()
-            .unwrap_or_else(|| target.clone());
-        let range_epoch = if range_target.is_point_validated() {
-            IndexEpochPosition::BeforeFirst
-        } else {
-            epoch
+            .transpose()?
+    };
+
+    let resolved = request
+        .resolve_indexed_selection(entry.as_ref())
+        .map_err(materialization_value)?;
+    let range_target = resolved
+        .range_targets()
+        .first()
+        .cloned()
+        .unwrap_or_else(|| target.clone());
+    let range_epoch = if range_target.is_point_validated() {
+        IndexEpochPosition::BeforeFirst
+    } else {
+        epoch
+    };
+    if let Some(decider) = decider.as_mut() {
+        decider.begin(&resolved, evidence)?;
+    }
+    let mut snapshot =
+        ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+    for (index, target) in resolved.binding_targets().iter().enumerate() {
+        let observation = match preloaded_selected.take() {
+            Some(obs) if obs.target() == target => obs,
+            other => {
+                preloaded_selected = other;
+                entity_observation_from_access(&core.access, target)?.0
+            }
         };
-        if let Some(decider) = decider.as_mut() {
-            decider.begin(&resolved, &mut evidence)?;
-        }
-        let mut snapshot =
-            ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
-        for (index, target) in resolved.binding_targets().iter().enumerate() {
-            crate::reads::push_decided_entity(
-                &mut snapshot,
-                EntityObservationPosition::Binding(index),
-                entity_observation_from_access(&core.access, target)?.0,
-                &mut decider,
-                &mut evidence,
-            )?;
-        }
-        for (index, target) in resolved.root_validation_targets().iter().enumerate() {
-            crate::reads::push_decided_entity(
-                &mut snapshot,
-                EntityObservationPosition::RootValidation(index),
-                entity_observation_from_access(&core.access, target)?.0,
-                &mut decider,
-                &mut evidence,
-            )?;
-        }
-        let mut range = snapshot
-            .begin_range(range_target, range_epoch)
+        crate::reads::push_decided_entity(
+            &mut snapshot,
+            EntityObservationPosition::Binding(index),
+            observation,
+            &mut decider,
+            evidence,
+        )?;
+    }
+    for (index, target) in resolved.root_validation_targets().iter().enumerate() {
+        crate::reads::push_decided_entity(
+            &mut snapshot,
+            EntityObservationPosition::RootValidation(index),
+            entity_observation_from_access(&core.access, target)?.0,
+            &mut decider,
+            evidence,
+        )?;
+    }
+    for (hidden_target, hidden_version) in passed_over {
+        snapshot
+            .push_passed_over_selection_candidate(hidden_target, hidden_version)
             .map_err(materialization_value)?;
-        if let Some(entry) = entry {
-            range.push_entry(entry).map_err(materialization_value)?;
-        }
-        range.finish().map_err(materialization_value)?;
-        if let Some(decider) = decider.as_mut() {
-            decider.finish(&mut evidence)?;
-        }
-        let snapshot = snapshot.finish().map_err(materialization_value)?;
-        selection
-            .selected_key(&snapshot)
-            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-        core.access.observe_indexed_selection(
-            snapshot
-                .ranges()
-                .iter()
-                .map(|range| range.entries().len())
-                .sum(),
+    }
+    let mut range = snapshot
+        .begin_range(range_target, range_epoch)
+        .map_err(materialization_value)?;
+    if let Some(entry) = entry {
+        range.push_entry(entry).map_err(materialization_value)?;
+    }
+    range.finish().map_err(materialization_value)?;
+    if let Some(decider) = decider.as_mut() {
+        decider.finish(evidence)?;
+    }
+    let snapshot = snapshot.finish().map_err(materialization_value)?;
+    selection.selected_key(&snapshot).map_err(|_| corrupt())?;
+    core.access.observe_indexed_selection(
+        snapshot
+            .ranges()
+            .iter()
+            .map(|range| range.entries().len())
+            .sum(),
+    );
+    Ok(snapshot)
+}
+
+fn read_transaction_local_snapshot(
+    core: &BatchCore,
+    request: SnapshotRequest,
+    mut decider: Option<&mut dyn riffdb_storage_api::SnapshotObservationDecider>,
+) -> Result<ReadSnapshot, StorageError> {
+    let mut evidence = BatchPolicyEvidence(core);
+    let observed_through = core
+        .staged
+        .last()
+        .map(|evidence| evidence.outcome().commit_sequence())
+        .or_else(|| match core.allocator {
+            ApplicationSequenceAllocator::Next(next)
+                if next == riffdb_types::CommitSequence::first() =>
+            {
+                None
+            }
+            ApplicationSequenceAllocator::Next(next) => {
+                riffdb_types::CommitSequence::new(next.get().saturating_sub(1))
+            }
+            ApplicationSequenceAllocator::Exhausted => riffdb_types::CommitSequence::new(u64::MAX),
+        });
+    if request.indexed_selection().is_some() {
+        return read_transaction_local_indexed_selection(
+            core,
+            request,
+            observed_through,
+            decider,
+            &mut evidence,
         );
-        return Ok(snapshot);
     }
     if let Some(decider) = decider.as_mut() {
         decider.begin(&request, &mut evidence)?;
@@ -3328,6 +3569,7 @@ fn current_state_uncached(
     if !request.binding_targets().is_empty()
         || !request.root_validation_targets().is_empty()
         || !request.cascade_targets().is_empty()
+        || !request.passed_over_selection_targets().is_empty()
     {
         let entities = transaction.open_table(ENTITIES).map_err(table_error)?;
         for target in request.binding_targets() {
@@ -3350,6 +3592,12 @@ fn current_state_uncached(
             };
             builder
                 .push_cascade_predecessor(observation)
+                .map_err(materialization_value)?;
+        }
+        for target in request.passed_over_selection_targets() {
+            let expected = entity_observation_from_table(&entities, target)?.expected_state();
+            builder
+                .push_passed_over_selection(target.clone(), expected)
                 .map_err(materialization_value)?;
         }
     }
@@ -3402,6 +3650,12 @@ fn current_state_cached(
         };
         builder
             .push_range(CurrentRangeObservation::new(target.clone(), epoch))
+            .map_err(materialization_value)?;
+    }
+    for target in request.passed_over_selection_targets() {
+        let expected = cached_entity_observation(core, target)?.expected_state();
+        builder
+            .push_passed_over_selection(target.clone(), expected)
             .map_err(materialization_value)?;
     }
     builder.finish().map_err(materialization_value)

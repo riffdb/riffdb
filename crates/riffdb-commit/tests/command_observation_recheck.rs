@@ -1691,30 +1691,33 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
             )
             .expect("row policy binding")
         });
-    let selection_slots: Vec<_> = [("FirstSlot", "FirstSlotAccess"), ("AnySlot", "AnySlotAccess")]
-        .into_iter()
-        .filter_map(|(entity_name, policy_name)| {
-            bundle
-                .bundle()
-                .schema()
-                .entities()
-                .iter()
-                .find(|candidate| candidate.name() == entity_name)
-                .map(|candidate| {
-                    CapabilityRowPolicyBindingV1::new(
-                        lineage.clone(),
-                        RowPolicyName::new(policy_name).expect("policy"),
-                        candidate.id(),
-                        vec![
-                            CapabilityRowPolicyOperationV1::Read,
-                            CapabilityRowPolicyOperationV1::Create,
-                            CapabilityRowPolicyOperationV1::Update,
-                        ],
-                    )
-                    .expect("row policy binding")
-                })
-        })
-        .collect();
+    let selection_slots: Vec<_> = [
+        ("FirstSlot", "FirstSlotAccess"),
+        ("AnySlot", "AnySlotAccess"),
+    ]
+    .into_iter()
+    .filter_map(|(entity_name, policy_name)| {
+        bundle
+            .bundle()
+            .schema()
+            .entities()
+            .iter()
+            .find(|candidate| candidate.name() == entity_name)
+            .map(|candidate| {
+                CapabilityRowPolicyBindingV1::new(
+                    lineage.clone(),
+                    RowPolicyName::new(policy_name).expect("policy"),
+                    candidate.id(),
+                    vec![
+                        CapabilityRowPolicyOperationV1::Read,
+                        CapabilityRowPolicyOperationV1::Create,
+                        CapabilityRowPolicyOperationV1::Update,
+                    ],
+                )
+                .expect("row policy binding")
+            })
+    })
+    .collect();
     CapabilityGrantV1::new(
         TenantScope::Global,
         PartitionScopeV1::All,
@@ -4866,82 +4869,32 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
     let probe_clock: Arc<dyn AdmissionClock> = Arc::new(FixedClock(timestamp(1_700_000_010)));
     let probe_uuids: Arc<dyn ServiceUuidV7Source> = Arc::new(SequentialUuidV7Source::new(0x9000));
 
-    let prepare_intervening = |harness: &Harness, cmd: &'static str, pool: u8, ordinal: u16| {
-        let resolved = &harness.database.plans[cmd];
-        let plan = resolved.plan();
-        let reference = resolved.reference();
-        let key_text = format!(
-            "{cmd}-intervening-{}",
-            harness.database.request_counter.fetch_add(1, Ordering::Relaxed)
-        );
-        let fields = vec![
-            ("org_id", CanonicalValue::Uuid(ORG)),
-            ("pool_id", CanonicalValue::Uuid([pool; 16])),
-            ("slot_id", CanonicalValue::Uuid(selection_slot_uuid(ordinal))),
-            ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
-            (
-                "request_key",
-                CanonicalValue::string(&key_text).expect("request key"),
-            ),
-        ];
-        let input = input_record(plan.input().record(), fields);
-        let facts = derive_input_command_facts(plan, input.clone()).expect("input facts");
-        let caller_key = IdempotencyKey::new(&key_text).expect("caller key");
-        let inspected = harness
-            .runtime
-            .block_on(harness.inspector.inspect(CommandIdempotencyInspectionRequest::new(
-                database_id(),
-                environment(),
-                TenantScope::Global,
-                ActorId::new(PRINCIPAL).expect("principal"),
-                reference.contract_lineage().clone(),
-                reference.command_id(),
-                caller_key,
-            )))
-            .expect("inspect idempotency");
-        let idempotency = inspected
-            .confirm_selected_plan(
-                &input,
-                plan.idempotency_input().expect("idempotency input"),
-                reference.clone(),
-            )
-            .expect("confirm selected plan");
-        let request_id = request_id_from_counter(
-            harness.database.request_counter.fetch_add(1, Ordering::Relaxed),
-        );
-        let authorize = CommandAuthorizer {
-            capability_seed: harness.database.capability_seed,
-            bundle: harness.database.checked_bundle.clone(),
-            command: cmd,
-            partition: facts.partition_key().clone(),
-        };
-        let (control, _cancellation) = CommandRequestControl::new(
-            Instant::now()
-                .checked_add(Duration::from_secs(30))
-                .expect("deadline"),
-        );
-        CommandExecutionPreparation::new(
-            database_id(),
-            &environment(),
-            resolved.clone(),
-            input,
-            idempotency,
-            facts,
-            authorize.authorize().expect("authorize command"),
-            request_id,
-            ServiceIngressKindV1::Grpc,
-            control,
-        )
-        .expect("intervening preparation")
-    };
-
     let execute_with_intervening_relationship_write =
         |harness: &Harness,
          intervening_cmd: &'static str,
          pool: u8,
          ordinal: u16,
          alloc: CommandExecutionPreparation| {
-            let intervening = prepare_intervening(harness, intervening_cmd, pool, ordinal);
+            let key_text = format!(
+                "{intervening_cmd}-intervening-{}",
+                harness
+                    .database
+                    .request_counter
+                    .fetch_add(1, Ordering::Relaxed)
+            );
+            let intervening = harness.prepare_with_key(
+                intervening_cmd,
+                key_text,
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("pool_id", CanonicalValue::Uuid([pool; 16])),
+                    (
+                        "slot_id",
+                        CanonicalValue::Uuid(selection_slot_uuid(ordinal)),
+                    ),
+                    ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
+                ],
+            );
             stage_before_next_selection_commit_for_test(
                 intervening,
                 Arc::clone(&probe_conflicts),
@@ -4955,31 +4908,35 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             (intervening_res, alloc_res)
         };
 
-    let seed_batch =
-        |harness: &Harness, cmd: &'static str, tag: &str, pool: u8, ordinals: &[u16], secret: &str| {
-            for (chunk_idx, chunk) in ordinals.chunks(200).enumerate() {
-                let items = chunk
-                    .iter()
-                    .map(|ordinal| CanonicalValue::Uuid(selection_slot_uuid(*ordinal)))
-                    .collect();
-                let res = harness
-                    .execute(harness.prepare_with_key(
-                        cmd,
-                        format!("{cmd}-{tag}-pool-{pool}-{chunk_idx}"),
-                        vec![
-                            ("org_id", CanonicalValue::Uuid(ORG)),
-                            ("pool_id", CanonicalValue::Uuid([pool; 16])),
-                            ("slot_ids", CanonicalValue::list(items).expect("list")),
-                            ("secret", CanonicalValue::string(secret).expect("secret")),
-                        ],
-                    ))
-                    .expect("seed pool");
-                assert!(matches!(
-                    harness.database.outcome_name(cmd, &res).as_str(),
-                    "SeededFirst" | "SeededAny"
-                ));
-            }
-        };
+    let seed_batch = |harness: &Harness,
+                      cmd: &'static str,
+                      tag: &str,
+                      pool: u8,
+                      ordinals: &[u16],
+                      secret: &str| {
+        for (chunk_idx, chunk) in ordinals.chunks(200).enumerate() {
+            let items = chunk
+                .iter()
+                .map(|ordinal| CanonicalValue::Uuid(selection_slot_uuid(*ordinal)))
+                .collect();
+            let res = harness
+                .execute(harness.prepare_with_key(
+                    cmd,
+                    format!("{cmd}-{tag}-pool-{pool}-{chunk_idx}"),
+                    vec![
+                        ("org_id", CanonicalValue::Uuid(ORG)),
+                        ("pool_id", CanonicalValue::Uuid([pool; 16])),
+                        ("slot_ids", CanonicalValue::list(items).expect("list")),
+                        ("secret", CanonicalValue::string(secret).expect("secret")),
+                    ],
+                ))
+                .expect("seed pool");
+            assert!(matches!(
+                harness.database.outcome_name(cmd, &res).as_str(),
+                "SeededFirst" | "SeededAny"
+            ));
+        }
+    };
     let seed_pool = |harness: &Harness, cmd: &'static str, pool: u8, slots: &[(u16, &str)]| {
         for (idx, (ordinal, secret)) in slots.iter().enumerate() {
             seed_batch(
@@ -4999,7 +4956,10 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             vec![
                 ("org_id", CanonicalValue::Uuid(ORG)),
                 ("pool_id", CanonicalValue::Uuid([pool; 16])),
-                ("slot_id", CanonicalValue::Uuid(selection_slot_uuid(ordinal))),
+                (
+                    "slot_id",
+                    CanonicalValue::Uuid(selection_slot_uuid(ordinal)),
+                ),
                 ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
             ],
         )
@@ -5036,9 +4996,17 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
         "GrantFirstSlot",
         POOL_FIRST_SKIP,
         1,
-        alloc_cmd(&harness, "AllocateFirst", "recheck-first-skip", POOL_FIRST_SKIP),
+        alloc_cmd(
+            &harness,
+            "AllocateFirst",
+            "recheck-first-skip",
+            POOL_FIRST_SKIP,
+        ),
     );
-    assert_eq!(harness.database.outcome_name("GrantFirstSlot", &granted), "SlotGranted");
+    assert_eq!(
+        harness.database.outcome_name("GrantFirstSlot", &granted),
+        "SlotGranted"
+    );
     assert!(committed_sequence(&granted) < committed_sequence(&allocated));
     assert_eq!(
         harness.database.outcome_name("AllocateFirst", &allocated),
@@ -5079,7 +5047,10 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             1,
             alloc_cmd(&harness, alloc_name, &key, pool),
         );
-        assert_eq!(harness.database.outcome_name(grant_name, &granted), "SlotGranted");
+        assert_eq!(
+            harness.database.outcome_name(grant_name, &granted),
+            "SlotGranted"
+        );
         assert!(committed_sequence(&granted) < committed_sequence(&allocated));
         assert_eq!(
             harness.database.outcome_name(alloc_name, &allocated),
@@ -5095,7 +5066,13 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             rechecks + 1,
             "{alloc_name} empty outcome visibility change causes one rollback"
         );
-        verified_commits.push((alloc_name, Box::leak(key.into_boxed_str()), pool, allocated, vec![]));
+        verified_commits.push((
+            alloc_name,
+            Box::leak(key.into_boxed_str()),
+            pool,
+            allocated,
+            vec![],
+        ));
     }
 
     // 3. Ceiling outcomes (mutate first and mutate any): 256 hidden candidates
@@ -5141,7 +5118,10 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             10,
             alloc_cmd(&harness, alloc_name, &key, pool),
         );
-        assert_eq!(harness.database.outcome_name(grant_name, &granted), "SlotGranted");
+        assert_eq!(
+            harness.database.outcome_name(grant_name, &granted),
+            "SlotGranted"
+        );
         assert!(committed_sequence(&granted) < committed_sequence(&allocated));
         assert_eq!(
             harness.database.outcome_name(alloc_name, &allocated),
@@ -5199,7 +5179,10 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             1,
             alloc_cmd(&harness, alloc_name, &key, pool),
         );
-        assert_eq!(harness.database.outcome_name(revoke_name, &revoked), "SlotRevoked");
+        assert_eq!(
+            harness.database.outcome_name(revoke_name, &revoked),
+            "SlotRevoked"
+        );
         assert!(committed_sequence(&revoked) < committed_sequence(&after_revoke));
         assert_eq!(
             harness.database.outcome_name(alloc_name, &after_revoke),
@@ -5240,9 +5223,17 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
         "GrantAnySlot",
         POOL_ANY_NONEMPTY,
         1,
-        alloc_cmd(&harness, "AllocateAny", "recheck-any-no-rollback", POOL_ANY_NONEMPTY),
+        alloc_cmd(
+            &harness,
+            "AllocateAny",
+            "recheck-any-no-rollback",
+            POOL_ANY_NONEMPTY,
+        ),
     );
-    assert_eq!(harness.database.outcome_name("GrantAnySlot", &granted), "SlotGranted");
+    assert_eq!(
+        harness.database.outcome_name("GrantAnySlot", &granted),
+        "SlotGranted"
+    );
     assert!(committed_sequence(&granted) < committed_sequence(&any_allocated));
     assert_eq!(
         harness.database.outcome_name("AllocateAny", &any_allocated),
@@ -5308,13 +5299,19 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
         );
         for token in &forbidden {
             assert!(
-                !format!("{:?}", first_committed.stored_outcome().declared_outcome().value())
-                    .contains(token),
+                !format!(
+                    "{:?}",
+                    first_committed.stored_outcome().declared_outcome().value()
+                )
+                .contains(token),
                 "released outcome leaked {token}"
             );
             assert!(
-                !format!("{:?}", replay_committed.stored_outcome().declared_outcome().value())
-                    .contains(token),
+                !format!(
+                    "{:?}",
+                    replay_committed.stored_outcome().declared_outcome().value()
+                )
+                .contains(token),
                 "replayed outcome leaked {token}"
             );
         }
@@ -5336,12 +5333,18 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             .read_commit(expected_outcome.commit_sequence())
             .expect("read commit")
             .expect("commit present");
-        assert_eq!(commit.declared_outcome(), expected_outcome.declared_outcome());
+        assert_eq!(
+            commit.declared_outcome(),
+            expected_outcome.declared_outcome()
+        );
         let prov = reopened
             .read_provenance(expected_outcome.provenance_id())
             .expect("read provenance")
             .expect("provenance present");
-        assert_eq!(prov.outcome_id(), expected_outcome.declared_outcome().outcome_id());
+        assert_eq!(
+            prov.outcome_id(),
+            expected_outcome.declared_outcome().outcome_id()
+        );
         assert_eq!(prov.commit_sequence(), expected_outcome.commit_sequence());
         for token in &forbidden {
             assert!(!format!("{:?}", commit.declared_outcome().value()).contains(token));

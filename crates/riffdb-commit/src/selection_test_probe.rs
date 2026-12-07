@@ -102,6 +102,13 @@ pub fn take_before_selection_commit_result_for_test()
         .take()
 }
 
+pub(crate) fn has_staged_before_selection_commit_for_test() -> bool {
+    before_commit_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
 pub(crate) fn take_staged_before_selection_commit_for_test() -> Option<StagedInterveningCommand> {
     before_commit_slot()
         .lock()

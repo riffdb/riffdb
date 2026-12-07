@@ -6,6 +6,9 @@ use super::*;
 /// Maximum candidate entries scanned per `mutate any` evaluation attempt (`ADR-0333`).
 pub const MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1: usize = 16;
 
+/// Server-owned inspection ceiling per indexed selection walk (`ADR-0425` decision 3).
+pub const MAX_SELECTION_POLICY_INSPECTIONS_V1: usize = 256;
+
 /// Closed selector mode for an indexed `mutate` binding (`ADR-0264`, `ADR-0333`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(u8)]
@@ -28,12 +31,23 @@ impl IndexedSelectionModeV1 {
 }
 
 /// One ascending, exact equality-prefix selection with a mode-specific candidate bound.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct IndexedSelectionPlan {
     mode: IndexedSelectionModeV1,
     index: IndexId,
     prefix_expressions: Vec<ExprId>,
+    policy_filtered: bool,
 }
+
+impl PartialEq for IndexedSelectionPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.index == other.index
+            && self.prefix_expressions == other.prefix_expressions
+    }
+}
+
+impl Eq for IndexedSelectionPlan {}
 
 impl IndexedSelectionPlan {
     /// Builds a strict `mutate first` descriptor; command construction verifies its schema and ownership.
@@ -54,7 +68,14 @@ impl IndexedSelectionPlan {
             mode,
             index,
             prefix_expressions,
+            policy_filtered: false,
         })
+    }
+
+    /// Whether this selector binds an entity governed by a row policy (`ADR-0425` decision 8).
+    #[must_use]
+    pub const fn is_policy_filtered(&self) -> bool {
+        self.policy_filtered
     }
 
     /// Closed selector mode (`First` or `Any`).
@@ -101,6 +122,21 @@ impl BindingPlan {
 }
 
 impl CommandPlan {
+    pub(crate) fn mark_protected_indexed_selections(
+        &mut self,
+        row_policies: &crate::RowPolicyCatalogV1,
+    ) {
+        for binding in &mut self.bindings {
+            let entity = binding.entity_type();
+            if let Some(selection) = &mut binding.indexed_selection {
+                selection.policy_filtered = row_policies
+                    .policies()
+                    .iter()
+                    .any(|policy| policy.entity() == entity);
+            }
+        }
+    }
+
     /// Selected binding and its bounded descriptor, if this command selects a row.
     #[must_use]
     pub fn indexed_selection(&self) -> Option<(&BindingPlan, &IndexedSelectionPlan)> {

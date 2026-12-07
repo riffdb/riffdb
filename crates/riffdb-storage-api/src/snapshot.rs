@@ -6,7 +6,10 @@
 //! Owned command snapshots, observations, and canonical read dependencies.
 
 mod indexed_selection;
-pub use indexed_selection::IndexedSelectionRequest;
+pub use indexed_selection::{
+    IndexedSelectionRequest, MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1,
+    MAX_SELECTION_POLICY_INSPECTIONS_V1,
+};
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -1260,6 +1263,7 @@ pub struct ReadSnapshot {
     read_dependencies: ReadDependencies,
     semantic_bytes: usize,
     cascade_withholding: CascadeWithholding,
+    passed_over_selection_targets: Vec<EntityTarget>,
 }
 
 /// The cascade predecessors a snapshot holds outside its read charge, or
@@ -1367,6 +1371,7 @@ pub struct ReadSnapshotBuilder<'request> {
     cascade_dependencies: usize,
     semantic_bytes: usize,
     cascade_withholding: CascadeWithholding,
+    passed_over_selection_targets: Vec<EntityTarget>,
 }
 
 /// Incremental materialization of one range inside a [`ReadSnapshotBuilder`].
@@ -1418,6 +1423,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             cascade_dependencies: 0,
             semantic_bytes,
             cascade_withholding: CascadeWithholding::for_request(request),
+            passed_over_selection_targets: Vec::new(),
         })
     }
 
@@ -1523,6 +1529,43 @@ impl<'request> ReadSnapshotBuilder<'request> {
         self.retain_charge(absent.semantic_bytes()?, charged)?;
         self.install_dependency(dependency, prepared);
         Ok(absent)
+    }
+
+    /// Installs a hidden passed-over selection candidate's version dependency
+    /// without retaining its fields or charging its bytes to the read state
+    /// (`ADR-0425` decisions 2, 3 and 4).
+    pub fn push_passed_over_selection_candidate(
+        &mut self,
+        target: EntityTarget,
+        version: EntityVersion,
+    ) -> Result<(), StorageValueError> {
+        if self.passed_over_selection_targets.len() >= MAX_SELECTION_POLICY_INSPECTIONS_V1 {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        let total_targets = self
+            .request
+            .binding_targets()
+            .len()
+            .checked_add(self.request.root_validation_targets().len())
+            .and_then(|v| v.checked_add(self.request.cascade_targets().len()))
+            .and_then(|v| v.checked_add(self.request.range_targets().len()))
+            .and_then(|v| v.checked_add(self.passed_over_selection_targets.len()))
+            .and_then(|v| v.checked_add(1))
+            .ok_or(StorageValueError::SizeOverflow)?;
+        if total_targets > MAX_COMMAND_READ_TARGETS {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        if self.passed_over_selection_targets.contains(&target) {
+            return Err(StorageValueError::Duplicate);
+        }
+        let dependency = ReadDependency::EntityObservation {
+            target: target.clone(),
+            expected: ExpectedEntityState::Present(version),
+        };
+        let prepared = self.prepare_dependency(&dependency)?;
+        self.install_dependency(dependency, prepared);
+        self.passed_over_selection_targets.push(target);
+        Ok(())
     }
 
     /// Installs a hidden cascade predecessor's real version dependency
@@ -1745,6 +1788,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             read_dependencies: ReadDependencies(self.dependencies),
             semantic_bytes: self.semantic_bytes,
             cascade_withholding: self.cascade_withholding,
+            passed_over_selection_targets: self.passed_over_selection_targets,
         })
     }
 
@@ -2058,6 +2102,7 @@ impl ReadSnapshot {
             read_dependencies,
             semantic_bytes,
             cascade_withholding,
+            passed_over_selection_targets: Vec::new(),
         })
     }
 
@@ -2135,6 +2180,7 @@ impl ReadSnapshot {
             read_dependencies,
             semantic_bytes: _,
             cascade_withholding,
+            passed_over_selection_targets,
         } = self;
         let bindings = try_map_present_observations(
             bindings,
@@ -2172,6 +2218,7 @@ impl ReadSnapshot {
             read_dependencies,
             semantic_bytes,
             cascade_withholding,
+            passed_over_selection_targets,
         })
     }
 
@@ -2265,6 +2312,13 @@ impl ReadSnapshot {
             .collect()
     }
 
+    /// Passed-over hidden selection candidate targets whose versions were
+    /// retained as dependencies (`ADR-0425` decision 4).
+    #[must_use]
+    pub fn passed_over_selection_targets(&self) -> &[EntityTarget] {
+        &self.passed_over_selection_targets
+    }
+
     /// Constructs the transaction-current read request for this exact snapshot.
     #[must_use]
     pub fn validation_request(&self) -> ValidationReadRequest {
@@ -2295,6 +2349,7 @@ impl ReadSnapshot {
             unread_cascade: self.cascade_withholding.unread.clone(),
             cascade_reserve: self.cascade_withholding.reserve,
             cascade_reserve_key_bytes: self.cascade_withholding.reserve_key_bytes,
+            passed_over_selection_targets: self.passed_over_selection_targets.clone(),
         }
     }
 }
@@ -2430,6 +2485,7 @@ pub struct ValidationReadRequest {
     unread_cascade: Vec<usize>,
     cascade_reserve: usize,
     cascade_reserve_key_bytes: usize,
+    passed_over_selection_targets: Vec<EntityTarget>,
 }
 
 impl ValidationReadRequest {
@@ -2507,6 +2563,13 @@ impl ValidationReadRequest {
     #[must_use]
     pub fn hidden_positions(&self) -> &[EntityObservationPosition] {
         &self.hidden
+    }
+
+    /// Borrows passed-over hidden selection candidate targets whose versions
+    /// must remain unchanged at commit (`ADR-0425` decision 4).
+    #[must_use]
+    pub fn passed_over_selection_targets(&self) -> &[EntityTarget] {
+        &self.passed_over_selection_targets
     }
 
     pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
@@ -2793,6 +2856,9 @@ const fn affected_epoch_current_fixed_semantic_bytes() -> usize {
     4
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct PassedOverSelections(Vec<(EntityTarget, ExpectedEntityState)>);
+
 /// Complete transaction-current values for every requested validation target.
 #[derive(Clone, Eq, PartialEq)]
 pub struct TransactionCurrentState {
@@ -2803,6 +2869,7 @@ pub struct TransactionCurrentState {
     hidden: Vec<(EntityObservationPosition, ExpectedEntityState)>,
     held_cascade: Vec<usize>,
     unread_cascade: Vec<usize>,
+    passed_over_selection: Option<Box<PassedOverSelections>>,
     semantic_bytes: usize,
 }
 
@@ -2818,6 +2885,7 @@ pub struct TransactionCurrentStateBuilder<'request> {
     cascade_predecessors: Vec<EntityObservation>,
     ranges: Vec<CurrentRangeObservation>,
     hidden: Vec<(EntityObservationPosition, ExpectedEntityState)>,
+    passed_over_selection: Vec<(EntityTarget, ExpectedEntityState)>,
     semantic_bytes: usize,
 }
 
@@ -2832,6 +2900,7 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
             cascade_predecessors: Vec::new(),
             ranges: Vec::new(),
             hidden: Vec::new(),
+            passed_over_selection: Vec::new(),
             semantic_bytes: transaction_current_fixed_semantic_bytes(),
         }
     }
@@ -2943,12 +3012,34 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
         Ok(())
     }
 
+    /// Retains the transaction-current presence/version of a passed-over
+    /// hidden selection candidate without retaining or charging its fields
+    /// (`ADR-0425` decision 4).
+    pub fn push_passed_over_selection(
+        &mut self,
+        target: EntityTarget,
+        expected: ExpectedEntityState,
+    ) -> Result<(), StorageValueError> {
+        let expected_target = self
+            .request
+            .passed_over_selection_targets()
+            .get(self.passed_over_selection.len())
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        if &target != expected_target {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        self.passed_over_selection.push((target, expected));
+        Ok(())
+    }
+
     /// Finishes only after every validation position was retained.
     pub fn finish(self) -> Result<TransactionCurrentState, StorageValueError> {
         if self.bindings.len() != self.request.binding_targets().len()
             || self.root_validations.len() != self.request.root_validation_targets().len()
             || self.cascade_predecessors.len() != self.request.cascade_targets().len()
             || self.ranges.len() != self.request.range_targets().len()
+            || self.passed_over_selection.len()
+                != self.request.passed_over_selection_targets().len()
         {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -2960,6 +3051,8 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
             hidden: self.hidden,
             held_cascade: self.request.held_cascade.clone(),
             unread_cascade: self.request.unread_cascade.clone(),
+            passed_over_selection: (!self.passed_over_selection.is_empty())
+                .then(|| Box::new(PassedOverSelections(self.passed_over_selection))),
             semantic_bytes: self.semantic_bytes,
         })
     }
@@ -2978,6 +3071,53 @@ impl<'request> TransactionCurrentStateBuilder<'request> {
 }
 
 impl TransactionCurrentState {
+    /// Projects a checked snapshot into its matching transaction-current state
+    /// for off-thread index preparation.
+    pub fn from_snapshot(snapshot: &ReadSnapshot) -> Result<Self, StorageValueError> {
+        let request = snapshot.validation_request();
+        let mut builder = TransactionCurrentStateBuilder::new(&request);
+        for observation in snapshot.bindings() {
+            builder.push_binding(observation.clone())?;
+        }
+        for observation in snapshot.root_validations() {
+            builder.push_root_validation(observation.clone())?;
+        }
+        for observation in snapshot.cascade_predecessors() {
+            builder.push_cascade_predecessor(observation.clone())?;
+        }
+        for range in snapshot.ranges() {
+            builder.push_range(CurrentRangeObservation::new(
+                range.target().clone(),
+                range.epoch(),
+            ))?;
+        }
+        for target in request.passed_over_selection_targets() {
+            let expected = snapshot
+                .read_dependencies()
+                .entity_expectation(target)
+                .ok_or(StorageValueError::IdentityMismatch)?;
+            builder.push_passed_over_selection(target.clone(), expected)?;
+        }
+        let mut state = builder.finish()?;
+        for (position, expected) in &mut state.hidden {
+            if let Some(target) = match *position {
+                EntityObservationPosition::Binding(index) => state.bindings.get(index),
+                EntityObservationPosition::RootValidation(index) => {
+                    state.root_validations.get(index)
+                }
+                EntityObservationPosition::CascadePredecessor(index) => {
+                    state.cascade_predecessors.get(index)
+                }
+            }
+            .map(EntityObservation::target)
+                && let Some(retained) = snapshot.read_dependencies().entity_expectation(target)
+            {
+                *expected = retained;
+            }
+        }
+        Ok(state)
+    }
+
     /// Validates exact positional coverage of one validation request.
     pub fn new(
         request: &ValidationReadRequest,
@@ -3062,6 +3202,9 @@ impl TransactionCurrentState {
             &cascade_predecessors,
             &ranges,
         )?;
+        if !request.passed_over_selection_targets.is_empty() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         Ok(Self {
             bindings,
             root_validations,
@@ -3070,6 +3213,7 @@ impl TransactionCurrentState {
             hidden,
             held_cascade: request.held_cascade.clone(),
             unread_cascade: request.unread_cascade.clone(),
+            passed_over_selection: None,
             semantic_bytes,
         })
     }
@@ -3126,6 +3270,15 @@ impl TransactionCurrentState {
             self.binding_and_root_positions()
                 .chain(cascades)
                 .filter_map(|position| self.entity_dependency(position))
+                .chain(
+                    self.passed_over_selection
+                        .iter()
+                        .flat_map(|items| items.0.iter())
+                        .map(|(target, expected)| ReadDependency::EntityObservation {
+                            target: target.clone(),
+                            expected: *expected,
+                        }),
+                )
                 .chain(
                     self.ranges
                         .iter()
@@ -3197,6 +3350,7 @@ impl TransactionCurrentState {
             hidden,
             held_cascade,
             unread_cascade,
+            passed_over_selection,
             semantic_bytes: _,
         } = self;
         let bindings = try_map_present_observations(
@@ -3239,6 +3393,7 @@ impl TransactionCurrentState {
             hidden,
             held_cascade,
             unread_cascade,
+            passed_over_selection,
             semantic_bytes,
         })
     }
@@ -3468,6 +3623,34 @@ pub trait SnapshotObservationDecider {
     /// Whether the entries of one range are read; `false` answers the range
     /// empty with its real epoch, as for a missing key's delete check.
     fn reads_range_entries(&self, target: &IndexRangeTarget) -> bool;
+
+    /// Whether this decider filters indexed selection candidates by row policy (`ADR-0425`).
+    fn filters_indexed_selection(&self) -> bool {
+        false
+    }
+
+    /// Decides one candidate encountered during an indexed selection walk (`ADR-0425`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the candidate or its policy evidence cannot be decided.
+    fn decide_selection_candidate(
+        &mut self,
+        record: &StoredEntityRecordV1,
+        retain_passed_over: bool,
+        evidence: &mut dyn SnapshotPolicyEvidence,
+    ) -> Result<SnapshotRowVisibility, StorageError> {
+        let _ = (record, retain_passed_over, evidence);
+        Ok(SnapshotRowVisibility::Visible)
+    }
+
+    /// Discards retained passed-over hidden candidate decisions once a
+    /// non-empty `mutate any` selects an admitted candidate (`ADR-0425` decision 4).
+    fn discard_passed_over_selection_candidates(&mut self) {}
+
+    /// Records that an indexed selection walk inspected `MAX_SELECTION_POLICY_INSPECTIONS_V1`
+    /// hidden candidates without admitting one (`ADR-0425` decision 3).
+    fn note_selection_ceiling_reached(&mut self) {}
 
     /// Finishes the read inside the same view, after every row was decided.
     ///

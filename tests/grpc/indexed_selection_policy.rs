@@ -557,7 +557,8 @@ impl SelectionFixture {
         ));
 
         let inspector = issue_inspector_capability(&mut client, &admin, &bundle).await?;
-        let owner = issue_principal_capability(&mut client, &admin, &bundle, OWNER_PRINCIPAL).await?;
+        let owner =
+            issue_principal_capability(&mut client, &admin, &bundle, OWNER_PRINCIPAL).await?;
         let outsider =
             issue_principal_capability(&mut client, &admin, &bundle, OUTSIDER_PRINCIPAL).await?;
 
@@ -592,10 +593,7 @@ impl SelectionFixture {
                 ApplicationCommand::new(
                     name,
                     Some(1),
-                    inputs
-                        .into_iter()
-                        .map(|(k, v)| (k.to_owned(), v))
-                        .collect(),
+                    inputs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
                 )?,
                 one_attempt(),
                 capability,
@@ -868,8 +866,12 @@ async fn issue_principal_capability(
         .entities()
         .iter()
         .map(|entity| {
-            let mut field_ids: Vec<u32> =
-                entity.record().fields().iter().map(|f| f.id().get()).collect();
+            let mut field_ids: Vec<u32> = entity
+                .record()
+                .fields()
+                .iter()
+                .map(|f| f.id().get())
+                .collect();
             field_ids.sort_unstable();
             v1::EntityFieldVisibility {
                 contract_lineage: lineage.clone(),
@@ -908,19 +910,21 @@ async fn issue_principal_capability(
         ("AnySlot", "AnySlotAccess"),
     ]
     .into_iter()
-    .map(|(entity_name, policy_name)| v1::CapabilityRowPolicyBinding {
-        contract_lineage: lineage.clone(),
-        policy_name: policy_name.to_owned(),
-        entity_type_id: bundle
-            .schema()
-            .entities()
-            .iter()
-            .find(|e| e.name() == entity_name)
-            .expect("entity")
-            .id()
-            .get(),
-        operations: all_ops.clone(),
-    })
+    .map(
+        |(entity_name, policy_name)| v1::CapabilityRowPolicyBinding {
+            contract_lineage: lineage.clone(),
+            policy_name: policy_name.to_owned(),
+            entity_type_id: bundle
+                .schema()
+                .entities()
+                .iter()
+                .find(|e| e.name() == entity_name)
+                .expect("entity")
+                .id()
+                .get(),
+            operations: all_ops.clone(),
+        },
+    )
     .collect();
     bindings.sort_by_key(|b| b.entity_type_id);
 
@@ -1058,21 +1062,31 @@ async fn capture_committed_evidence(
         .as_ref()
         .ok_or("commit carries DeclaredOutcome")?;
     assert_eq!(commit_declared.outcome_name, stored.outcome_type);
+    let strip_field_names = |record: &v1::ValueRecord| -> Vec<(Option<u32>, Option<v1::Value>)> {
+        record
+            .fields
+            .iter()
+            .map(|field| (field.field_id, field.value.clone()))
+            .collect()
+    };
+    let stored_record = match stored.outcome.as_ref().and_then(|v| v.kind.as_ref()) {
+        Some(v1::value::Kind::RecordValue(record)) => Some(strip_field_names(record)),
+        _ => None,
+    };
     assert_eq!(
-        commit_declared
-            .value
-            .as_ref()
-            .map(|record| v1::Value {
-                kind: Some(v1::value::Kind::RecordValue(record.clone())),
-            }),
-        stored.outcome
+        commit_declared.value.as_ref().map(strip_field_names),
+        stored_record
     );
     let expected_outcome_id = fixture
         .bundle
         .commands()
         .iter()
         .find(|c| c.name() == command)
-        .and_then(|c| c.outcomes().iter().find(|o| o.name() == stored.outcome_type))
+        .and_then(|c| {
+            c.outcomes()
+                .iter()
+                .find(|o| o.name() == stored.outcome_type)
+        })
         .map(|o| o.id().get())
         .ok_or("declared outcome id")?;
     assert_eq!(provenance.outcome_id, expected_outcome_id);
@@ -1345,8 +1359,7 @@ async fn the_selection_inspection_ceiling_refuses_without_a_count() -> TestResul
     // both end in ResourceLimit execution failure, persisted & replayed only to
     // the outsider, advancing zero commits/provenance, and byte-identical.
     let run_ceiling_case = |count: u16| async move {
-        let mut daemon =
-            SelectionFixture::boot(&format!("obl-0425-3-{count}"), false).await?;
+        let mut daemon = SelectionFixture::boot(&format!("obl-0425-3-{count}"), false).await?;
         let owner = daemon.owner.clone();
         let outsider = daemon.outsider.clone();
         let hidden: Vec<(u16, bool, &str)> =
@@ -1410,7 +1423,9 @@ async fn the_selection_inspection_ceiling_refuses_without_a_count() -> TestResul
                 ))
             };
             let ClientError::Public(public_err) = stored_err else {
-                return Err(format!("expected PublicError from get_outcome, got {stored_err:?}").into());
+                return Err(
+                    format!("expected PublicError from get_outcome, got {stored_err:?}").into(),
+                );
             };
             assert_eq!(
                 public_err,

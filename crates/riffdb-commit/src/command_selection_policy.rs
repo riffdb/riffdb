@@ -9,30 +9,32 @@ use riffdb_storage_api::{
     TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1, TransactionCurrentState,
 };
 
+use crate::command_observation_policy::ObservationRecheck;
+
 pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
     resolved: &ResolvedExecutablePlan,
     context: Option<&AuthorizedCommandRowPolicyContextV1>,
     awaiting: &A,
     current: &TransactionCurrentState,
-) -> Result<bool, StorageError> {
+) -> Result<ObservationRecheck, StorageError> {
     let Some((binding, _)) = resolved.plan().indexed_selection() else {
-        return Ok(true);
+        return Ok(ObservationRecheck::Unchanged);
     };
     let Some(row) = current
         .bindings()
         .iter()
         .find(|row| row.target().entity_type_id() == binding.entity_type())
     else {
-        return Ok(true);
+        return Ok(ObservationRecheck::Unchanged);
     };
     if !super::command_validation::entity_is_policy_protected(resolved, binding.entity_type()) {
-        return Ok(true);
+        return Ok(ObservationRecheck::Unchanged);
     }
-    let EntityObservation::Present(row) = row else {
-        return Ok(false);
-    };
     let Some(context) = context else {
-        return Ok(false);
+        return Ok(ObservationRecheck::Denied);
+    };
+    let EntityObservation::Present(row) = row else {
+        return Ok(ObservationRecheck::Changed);
     };
     let operation = RowPolicyOperationV1::Update;
     let lookups = match context.relationship_lookups(
@@ -52,7 +54,7 @@ pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
         Err(
             CommandRowPolicyContextErrorV1::MissingOperationBinding
             | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
-        ) => return Ok(false),
+        ) => return Ok(ObservationRecheck::Denied),
     };
     let lookups = lookups
         .iter()
@@ -78,7 +80,7 @@ pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
     if !evidence.capability().is_some_and(|capability| {
         super::command_validation::capability_matches_policy_context(context, capability)
     }) {
-        return Ok(false);
+        return Ok(ObservationRecheck::Denied);
     }
     match context.allows_transition(
         binding.entity_type(),
@@ -87,8 +89,8 @@ pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
         Some(row.fields()),
         evidence.relationship_exists(),
     ) {
-        RowPolicyVerdictV1::Allow => Ok(true),
-        RowPolicyVerdictV1::Deny => Ok(false),
+        RowPolicyVerdictV1::Allow => Ok(ObservationRecheck::Unchanged),
+        RowPolicyVerdictV1::Deny => Ok(ObservationRecheck::Changed),
         // Evidence that does not answer the plan's probes is a defect, never
         // a hidden row.
         RowPolicyVerdictV1::Integrity => Err(StorageError::new(

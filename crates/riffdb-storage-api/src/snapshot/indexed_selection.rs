@@ -1,9 +1,11 @@
 //! Storage-owned lowering and checking of one bounded selection observation.
 use super::*;
 use riffdb_contract_ir::{
-    CommandPlan, EntitySchema, IndexSchema, IndexedSelectionModeV1, KeySchema,
-    MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1, SchemaIr, encode_operational_index_cover_v1,
-    encode_operational_index_values_v1,
+    CommandPlan, EntitySchema, IndexSchema, IndexedSelectionModeV1, KeySchema, SchemaIr,
+    encode_operational_index_cover_v1, encode_operational_index_values_v1,
+};
+pub use riffdb_contract_ir::{
+    MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1, MAX_SELECTION_POLICY_INSPECTIONS_V1,
 };
 use riffdb_types::CanonicalValue;
 
@@ -18,6 +20,7 @@ pub struct IndexedSelectionRequest {
     range: IndexRangeTarget,
     roots: Vec<(usize, KeySchema)>,
     pinned_candidate: Option<IndexRangeEntry>,
+    candidate_window: bool,
 }
 
 impl IndexedSelectionRequest {
@@ -75,13 +78,28 @@ impl IndexedSelectionRequest {
             range,
             roots,
             pinned_candidate: None,
+            candidate_window: false,
         })
+    }
+
+    /// Whether this request discovers a bounded `mutate any` candidate window (`ADR-0333`, `ADR-0425`).
+    #[must_use]
+    pub const fn is_candidate_window(&self) -> bool {
+        self.candidate_window
     }
 
     /// Returns the compiled selection mode (`first` vs `any`).
     #[must_use]
     pub const fn mode(&self) -> IndexedSelectionModeV1 {
         self.mode
+    }
+
+    /// Whether a non-empty selection retains passed-over hidden candidate
+    /// dependencies (`mutate first` does; non-empty `mutate any` does not,
+    /// `ADR-0425` decision 4).
+    #[must_use]
+    pub const fn retains_passed_over_on_selection(&self) -> bool {
+        matches!(self.mode, IndexedSelectionModeV1::First)
     }
 
     /// Returns the candidate entry pinned after non-blocking conflict acquisition (`mutate any`).
@@ -96,7 +114,7 @@ impl IndexedSelectionRequest {
         mut self,
         entry: IndexRangeEntry,
     ) -> Result<Self, StorageValueError> {
-        if self.mode != IndexedSelectionModeV1::Any {
+        if self.mode != IndexedSelectionModeV1::Any || self.candidate_window {
             return Err(StorageValueError::IdentityMismatch);
         }
         self.selected_target(&entry)?;
@@ -284,16 +302,33 @@ impl SnapshotRequest {
             .indexed_selection
             .as_ref()
             .ok_or(StorageValueError::IdentityMismatch)?;
-        if selection.mode != IndexedSelectionModeV1::Any {
+        if selection.mode != IndexedSelectionModeV1::Any || selection.candidate_window {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let mut window_selection = selection.clone();
+        window_selection.candidate_window = true;
+        window_selection.pinned_candidate = None;
         let mut request = self.clone();
-        request.indexed_selection = None;
+        request.indexed_selection = Some(window_selection);
         request.binding_targets.clear();
         request.root_validation_targets.clear();
         request.cascade_targets.clear();
         request.range_targets = vec![selection.range.clone()];
         request.range_entry_limits = vec![MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1];
+        Ok(request)
+    }
+
+    /// Clears the selector window marker to materialize the discovered `mutate any` window.
+    pub fn resolve_candidate_window(&self) -> Result<Self, StorageValueError> {
+        let selection = self
+            .indexed_selection
+            .as_ref()
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        if !selection.candidate_window {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let mut request = self.clone();
+        request.indexed_selection = None;
         Ok(request)
     }
 
@@ -327,6 +362,9 @@ impl SnapshotRequest {
             .indexed_selection
             .as_ref()
             .ok_or(StorageValueError::IdentityMismatch)?;
+        if selection.candidate_window {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         let mut request = self.clone();
         request.indexed_selection = None;
         if let Some(entry) = entry {

@@ -890,6 +890,18 @@ fn validate_snapshot_shape(
         }
         EntityObservation::Present(_) => ReadDependency::from_entity(observation),
     };
+    if !snapshot.passed_over_selection_targets().is_empty() {
+        let Some((selection_binding, _)) = resolved.plan().indexed_selection() else {
+            return Err(CommandSnapshotMaterializationError::integrity());
+        };
+        if snapshot
+            .passed_over_selection_targets()
+            .iter()
+            .any(|target| target.entity_type_id() != selection_binding.entity_type())
+        {
+            return Err(CommandSnapshotMaterializationError::integrity());
+        }
+    }
     let reconstructed = ReadDependencies::new(
         snapshot
             .bindings()
@@ -911,6 +923,22 @@ fn validate_snapshot_shape(
                             .is_err()
                     })
                     .map(|(_, observation)| hidden_or_observed(observation)),
+            )
+            .chain(
+                snapshot
+                    .passed_over_selection_targets()
+                    .iter()
+                    .filter_map(|target| {
+                        match snapshot.read_dependencies().entity_expectation(target) {
+                            Some(
+                                expected @ riffdb_storage_api::ExpectedEntityState::Present(_),
+                            ) => Some(ReadDependency::EntityObservation {
+                                target: target.clone(),
+                                expected,
+                            }),
+                            _ => None,
+                        }
+                    }),
             )
             .chain(snapshot.ranges().iter().map(ReadDependency::from_range)),
     )?;

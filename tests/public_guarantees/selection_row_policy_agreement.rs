@@ -262,17 +262,17 @@ impl Principal {
         slots: &[(u32, &str)],
     ) -> TestResult<()> {
         let owner_id = ApplicationUuid::from_text(principal_uuid)?;
-        let org_id = ApplicationUuid::from_text(&uuid_str(ORG))?;
-        let pool_id = ApplicationUuid::from_text(&uuid_str(pool))?;
+        let org_id = ApplicationUuid::from_text(uuid_str(ORG))?;
+        let pool_id = ApplicationUuid::from_text(uuid_str(pool))?;
         let (client, metadata) = &mut self.grpc;
         let mut idx = 0usize;
         while idx < slots.len() {
             let secret = slots[idx].1;
             let mut list = Vec::new();
             while idx < slots.len() && slots[idx].1 == secret && list.len() < 200 {
-                list.push(ApplicationValue::Uuid(ApplicationUuid::from_text(&uuid_str(
-                    slots[idx].0,
-                ))?));
+                list.push(ApplicationValue::Uuid(ApplicationUuid::from_text(
+                    uuid_str(slots[idx].0),
+                )?));
                 idx += 1;
             }
             let res = execute_grpc_command(
@@ -286,9 +286,15 @@ impl Principal {
                             ApplicationValue::String(format!("{key_prefix}-{pool}-{idx}")),
                         ),
                         ("org_id".to_owned(), ApplicationValue::Uuid(org_id.clone())),
-                        ("pool_id".to_owned(), ApplicationValue::Uuid(pool_id.clone())),
+                        (
+                            "pool_id".to_owned(),
+                            ApplicationValue::Uuid(pool_id.clone()),
+                        ),
                         ("slot_ids".to_owned(), ApplicationValue::List(list)),
-                        ("owner_id".to_owned(), ApplicationValue::Uuid(owner_id.clone())),
+                        (
+                            "owner_id".to_owned(),
+                            ApplicationValue::Uuid(owner_id.clone()),
+                        ),
                         (
                             "secret".to_owned(),
                             ApplicationValue::String(secret.to_owned()),
@@ -333,37 +339,58 @@ impl Principal {
                     ("request_key".to_owned(), ApplicationValue::String(key)),
                     (
                         "org_id".to_owned(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_text(&org_text)?),
+                        ApplicationValue::Uuid(ApplicationUuid::from_text(org_text.as_str())?),
                     ),
                     (
                         "pool_id".to_owned(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_text(&pool_text)?),
+                        ApplicationValue::Uuid(ApplicationUuid::from_text(pool_text)?),
                     ),
                 ]),
             )?;
             let ans = match execute_grpc_command(client, metadata, cmd, 1).await {
-                Ok(res) => SurfaceAnswer {
-                    disposition: SurfaceDisposition::Outcome(
-                        res.outcome.ok_or("gRPC result missing outcome")?,
-                    ),
-                    rendered: format!("{:?}", res.outcome_value),
-                    grpc_commit_sequence: res.commit_sequence,
-                },
+                Ok(res) => {
+                    fn populate_uuid_text(val: &ApplicationValue) {
+                        match val {
+                            ApplicationValue::Uuid(u) => {
+                                let _ = u.as_str();
+                            }
+                            ApplicationValue::Record(fields) => {
+                                for v in fields.values() {
+                                    populate_uuid_text(v);
+                                }
+                            }
+                            ApplicationValue::List(items) => {
+                                for v in items {
+                                    populate_uuid_text(v);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(ref v) = res.outcome_value {
+                        populate_uuid_text(v);
+                    }
+                    SurfaceAnswer {
+                        disposition: SurfaceDisposition::Outcome(
+                            res.outcome.ok_or("gRPC result missing outcome")?,
+                        ),
+                        rendered: format!("{:?}", res.outcome_value),
+                        grpc_commit_sequence: res.commit_sequence,
+                    }
+                }
                 Err(ApplicationClientError::Client(ClientError::Application(err)))
                     if err.code() == ApplicationErrorCode::CommandExecutionFailed =>
                 {
                     SurfaceAnswer {
                         disposition: SurfaceDisposition::ExecutionFailedResourceLimit,
-                        rendered: format!(
-                            "{}:{}",
-                            err.code().as_str(),
-                            err.safe_message()
-                        ),
+                        rendered: format!("{}:{}", err.code().as_str(), err.safe_message()),
                         grpc_commit_sequence: None,
                     }
                 }
                 Err(other) => {
-                    return Err(format!("{command} over gRPC failed unexpectedly: {other:?}").into());
+                    return Err(
+                        format!("{command} over gRPC failed unexpectedly: {other:?}").into(),
+                    );
                 }
             };
             answers.insert("grpc", ans);
@@ -461,9 +488,7 @@ impl Principal {
                         grpc_commit_sequence: None,
                     }
                 } else {
-                    return Err(
-                        format!("{command} over CLI unexpected failure: {combined}").into()
-                    );
+                    return Err(format!("{command} over CLI unexpected failure: {combined}").into());
                 }
             };
             answers.insert("cli", ans);
@@ -503,11 +528,21 @@ impl Principal {
                 Ok(other) => {
                     return Err(format!("unexpected driver response: {other:?}").into());
                 }
-                Err(error) if error.kind == "command_execution_failed" => SurfaceAnswer {
-                    disposition: SurfaceDisposition::ExecutionFailedResourceLimit,
-                    rendered: format!("{} {:?}", error.kind, error.details),
-                    grpc_commit_sequence: None,
-                },
+                Err(error)
+                    if error.kind == "application"
+                        && error
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("code"))
+                            .and_then(Value::as_str)
+                            == Some("RDB-COMMAND-0102") =>
+                {
+                    SurfaceAnswer {
+                        disposition: SurfaceDisposition::ExecutionFailedResourceLimit,
+                        rendered: format!("{} {:?}", error.kind, error.details),
+                        grpc_commit_sequence: None,
+                    }
+                }
                 Err(error) => {
                     return Err(format!(
                         "{command} over driver failed unexpectedly: {:?} {:?}",
@@ -600,16 +635,96 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
     let app = ws.lock_and_deploy_bound(ROLE, Some(OWNER))?;
     let mut owner = Principal::bind(&ws, OWNER, "sel-policy-owner").await?;
     let mut outsider = Principal::bind(&ws, OUTSIDER, "sel-policy-outsider").await?;
-    let (mut operator_client, operator_meta) = ws.connect_operator_grpc().await?;
-    let (mut outsider_raw_client, outsider_raw_meta) =
-        ws.connect_operator_grpc_with(&outsider.credential_path).await?;
+    let (mut operator_client, bootstrap_meta) = ws.connect_operator_grpc().await?;
+    let operator_meta = {
+        use v1::capability_permission::Permission;
+        let compiled = riffdb_contract_compiler::compile_contract_source(&contract_source())
+            .map_err(|e| format!("compile contract: {e:?}"))?;
+        let mut permissions = vec![v1::CapabilityPermission {
+            permission: Some(Permission::ReadContract(v1::Unit {})),
+        }];
+        let mut cmd_ids: Vec<u32> = compiled
+            .commands()
+            .iter()
+            .map(|cmd| cmd.command_id().get())
+            .collect();
+        cmd_ids.sort_unstable();
+        for stable_id in cmd_ids {
+            permissions.push(v1::CapabilityPermission {
+                permission: Some(Permission::ExplainCommand(v1::LineageScopedStableId {
+                    contract_lineage: CONTRACT_LINEAGE.to_owned(),
+                    stable_id,
+                })),
+            });
+        }
+        permissions.push(v1::CapabilityPermission {
+            permission: Some(Permission::ReadCommit(v1::Unit {})),
+        });
+        permissions.push(v1::CapabilityPermission {
+            permission: Some(Permission::ReadProvenance(v1::Unit {})),
+        });
+        let created = operator_client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: generate_request_id()?.as_bytes().to_vec(),
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: riffdb_client_rust::generate_capability_id()?
+                        .as_bytes()
+                        .to_vec(),
+                    principal_id: "sel-policy-inspector".to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3_600,
+                    audiences: vec![crate::support::GRPC_AUDIENCE.to_owned()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions,
+                        max_scan_rows: 100,
+                        ..Default::default()
+                    }),
+                },
+                &bootstrap_meta,
+            )
+            .await
+            .map_err(|e| format!("create_capability inspector: {e:?}"))?;
+        let Some(v1::create_capability_response::Result::Normal(normal)) = created.result else {
+            return Err("expected normal capability response".into());
+        };
+        let Some(v1::normal_create_capability_result::Result::Created(minted)) = normal.result
+        else {
+            return Err("expected created inspector capability".into());
+        };
+        riffdb_client_rust::CallMetadata::authenticated(riffdb_client_rust::BearerCredential::new(
+            &minted.token,
+        )?)
+        .with_database(riffdb_client_rust::DatabaseAlias::default_alias())
+    };
+    let (mut outsider_raw_client, outsider_raw_meta) = ws
+        .connect_operator_grpc_with(&outsider.credential_path)
+        .await?;
 
     // 1. OBL-0425-1 across gRPC, MCP, CLI, and SDK driver:
     //    Each surface gets its own pool holding [hidden slot 1, admitted slot 2].
-    let obl1_pools = BTreeMap::from([("cli", 8_101), ("driver", 8_102), ("grpc", 8_103), ("mcp", 8_104)]);
+    let obl1_pools = BTreeMap::from([
+        ("cli", 8_101),
+        ("driver", 8_102),
+        ("grpc", 8_103),
+        ("mcp", 8_104),
+    ]);
     for &pool in obl1_pools.values() {
         owner
-            .seed_slots(&app, OWNER, "SeedFirstSlots", "obl1-owner", pool, &[(1, HIDDEN_SECRET)])
+            .seed_slots(
+                &app,
+                OWNER,
+                "SeedFirstSlots",
+                "obl1-owner",
+                pool,
+                &[(1, HIDDEN_SECRET)],
+            )
             .await?;
         outsider
             .seed_slots(
@@ -630,7 +745,10 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
     let obl1_replay = outsider
         .run_on_surfaces(&ws, &app, "AllocateFirst", "obl1-alloc", &obl1_pools)
         .await?;
-    for (label, answers) in [("OBL-0425-1 first", &obl1_first), ("OBL-0425-1 replay", &obl1_replay)] {
+    for (label, answers) in [
+        ("OBL-0425-1 first", &obl1_first),
+        ("OBL-0425-1 replay", &obl1_replay),
+    ] {
         assert_surface_agreement(
             label,
             answers,
@@ -655,7 +773,8 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
                 },
                 &outsider_raw_meta,
             )
-            .await?;
+            .await
+            .map_err(|e| format!("get_outcome obl1: {e:?}"))?;
         assert!(
             matches!(stored.result, Some(v1::get_outcome_response::Result::Found(ref r))
                 if r.outcome_type == "Allocated")
@@ -670,7 +789,8 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
                 },
                 &operator_meta,
             )
-            .await?;
+            .await
+            .map_err(|e| format!("get_commit obl1: {e:?}"))?;
         let prov = operator_client
             .trace_provenance(
                 v1::TraceProvenanceRequest {
@@ -681,7 +801,8 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
                 },
                 &operator_meta,
             )
-            .await?;
+            .await
+            .map_err(|e| format!("trace_provenance obl1: {e:?}"))?;
         assert!(
             matches!(commit.result, Some(v1::get_commit_response::Result::Found(ref c))
                 if c.outcome.as_ref().map(|o| o.outcome_name.as_str()) == Some("Allocated")
@@ -696,7 +817,12 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
 
     // 2. OBL-0425-2 across gRPC, MCP, CLI, and SDK driver:
     //    Hidden-only prefix answers NoCapacity for both mutate first and mutate any.
-    let obl2_pools = BTreeMap::from([("cli", 8_201), ("driver", 8_202), ("grpc", 8_203), ("mcp", 8_204)]);
+    let obl2_pools = BTreeMap::from([
+        ("cli", 8_201),
+        ("driver", 8_202),
+        ("grpc", 8_203),
+        ("mcp", 8_204),
+    ]);
     for &pool in obl2_pools.values() {
         for seed_cmd in ["SeedFirstSlots", "SeedAnySlots"] {
             owner
@@ -731,8 +857,12 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
 
     // 3. OBL-0425-3 across gRPC, MCP, CLI, and SDK driver:
     //    Part A: 255 hidden slots ahead of admitted slot 256 select slot 256.
-    let obl3_ok_pools =
-        BTreeMap::from([("cli", 8_301), ("driver", 8_302), ("grpc", 8_303), ("mcp", 8_304)]);
+    let obl3_ok_pools = BTreeMap::from([
+        ("cli", 8_301),
+        ("driver", 8_302),
+        ("grpc", 8_303),
+        ("mcp", 8_304),
+    ]);
     let hidden_255: Vec<(u32, &str)> = (1u32..=255).map(|i| (i, HIDDEN_SECRET)).collect();
     for &pool in obl3_ok_pools.values() {
         owner
@@ -751,7 +881,13 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
     }
     let admitted_slot_256 = uuid_str(256);
     let obl3_ok = outsider
-        .run_on_surfaces(&ws, &app, "AllocateFirst", "obl3-under-ceiling", &obl3_ok_pools)
+        .run_on_surfaces(
+            &ws,
+            &app,
+            "AllocateFirst",
+            "obl3-under-ceiling",
+            &obl3_ok_pools,
+        )
         .await?;
     assert_surface_agreement(
         "OBL-0425-3 255 hidden + 1 admitted",
@@ -768,7 +904,14 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
     let hidden_256: Vec<(u32, &str)> = (1u32..=256).map(|i| (i, HIDDEN_SECRET)).collect();
     let hidden_1000: Vec<(u32, &str)> = (1u32..=1_000).map(|i| (i, HIDDEN_SECRET)).collect();
     owner
-        .seed_slots(&app, OWNER, "SeedFirstSlots", "obl3-ceil-256", pool_256, &hidden_256)
+        .seed_slots(
+            &app,
+            OWNER,
+            "SeedFirstSlots",
+            "obl3-ceil-256",
+            pool_256,
+            &hidden_256,
+        )
         .await?;
     owner
         .seed_slots(
@@ -781,8 +924,12 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
         )
         .await?;
 
-    let pools_256 =
-        BTreeMap::from([("cli", pool_256), ("driver", pool_256), ("grpc", pool_256), ("mcp", pool_256)]);
+    let pools_256 = BTreeMap::from([
+        ("cli", pool_256),
+        ("driver", pool_256),
+        ("grpc", pool_256),
+        ("mcp", pool_256),
+    ]);
     let pools_1000 = BTreeMap::from([
         ("cli", pool_1000),
         ("driver", pool_1000),
@@ -850,7 +997,8 @@ async fn selection_row_policy_agrees_across_grpc_mcp_cli_and_driver() -> TestRes
                 },
                 &operator_meta,
             )
-            .await?;
+            .await
+            .map_err(|e| format!("explain_command {cmd_name}: {e:?}"))?;
         let Some(v1::explain_command_response::Result::Found(found)) = explained.result else {
             return Err(format!("ExplainCommand {cmd_name} not found").into());
         };

@@ -506,24 +506,8 @@ pub(super) fn prepare_command_body(
         return Ok(None);
     }
     let snapshot = attempt.materialized_snapshot().snapshot();
-    let request = snapshot.validation_request();
-    let current = TransactionCurrentState::new_with_cascade(
-        &request,
-        snapshot.bindings().to_vec(),
-        snapshot.root_validations().to_vec(),
-        snapshot.cascade_predecessors().to_vec(),
-        snapshot
-            .ranges()
-            .iter()
-            .map(|range| {
-                riffdb_storage_api::CurrentRangeObservation::new(
-                    range.target().clone(),
-                    range.epoch(),
-                )
-            })
-            .collect(),
-    )
-    .map_err(|_| CommandIndexError::internal_defect())?;
+    let current = TransactionCurrentState::from_snapshot(snapshot)
+        .map_err(|_| CommandIndexError::internal_defect())?;
     if !attempt.sealed_decision_evaluation_is_exact() {
         return Err(CommandIndexError::internal_defect());
     }

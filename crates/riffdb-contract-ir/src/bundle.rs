@@ -1632,6 +1632,9 @@ impl ContractBundle {
             &projections,
             ir_version,
         )?;
+        for command in &mut commands {
+            command.mark_protected_indexed_selections(&row_policies);
+        }
         let mut bundle = Self {
             format_version,
             grammar_version,

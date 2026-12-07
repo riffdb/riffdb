@@ -82,6 +82,7 @@ pub(crate) struct PendingCommandCore {
     observation_decisions: crate::command_observation_policy::ObservationDecisions,
     /// Decisions of the latest decided snapshot read, consumed by evaluation.
     observation_read: Option<crate::command_observation_policy::ObservationRead>,
+    selection_ceiling_reached: bool,
     completed_attempts: usize,
     last_rejection: Option<CandidateValidationRejection>,
 }
@@ -198,6 +199,7 @@ impl PendingCommandAttempts {
                 row_policy,
                 observation_decisions: Default::default(),
                 observation_read: None,
+                selection_ceiling_reached: false,
                 completed_attempts: 0,
                 last_rejection: None,
             }),
@@ -261,6 +263,7 @@ impl PendingCommandAttempts {
             self.snapshot_request = self.discovery_request.clone();
         }
         self.cascade_groups.clear();
+        self.selection_ceiling_reached = false;
     }
 
     pub(crate) fn can_stage_detached(&self) -> bool {
@@ -299,6 +302,10 @@ impl PendingCommandAttempts {
     /// Returns whether this is a fresh synchronous terminal-admission attempt,
     /// the initial closed eligibility class for serial micro-batching.
     pub(crate) fn serial_micro_batch_eligible(&self) -> bool {
+        #[cfg(feature = "test-fixtures")]
+        if crate::selection_test_probe::has_staged_before_selection_commit_for_test() {
+            return false;
+        }
         self.terminal_admission
             && !self
                 .resolved_plan
@@ -1035,13 +1042,6 @@ impl ExecutionFaultAttempt {
                 .as_ref()
                 .map_or(current, |normalized| normalized.state()),
         )
-        .map(|allowed| {
-            if allowed {
-                ObservationRecheck::Unchanged
-            } else {
-                ObservationRecheck::Denied
-            }
-        })
     }
 
     /// Rechecks advisory request control at the final pre-transition safe point.
@@ -1813,12 +1813,16 @@ fn observation_authority(state: &mut PendingCommandAttempts) -> Result<(), Comma
     use crate::command_observation_policy::ObservationVerdict;
     use crate::command_validation::entity_is_policy_protected;
     state.observation_decisions = Default::default();
-    match state.observation_read.take().map(|read| read.verdict) {
-        Some(ObservationVerdict::Refused) => Err(CommandAttemptError::PolicyDenied),
-        Some(ObservationVerdict::Proceed(decisions)) => {
-            state.observation_decisions = decisions;
-            Ok(())
-        }
+    state.selection_ceiling_reached = false;
+    match state.observation_read.take() {
+        Some(read) => match read.verdict {
+            ObservationVerdict::Refused => Err(CommandAttemptError::PolicyDenied),
+            ObservationVerdict::Proceed(decisions) => {
+                state.observation_decisions = decisions;
+                state.selection_ceiling_reached = read.selection_ceiling_reached;
+                Ok(())
+            }
+        },
         None => {
             // Every snapshot read of a protected plan or protected cascade
             // predecessor is decided; a snapshot without its decisions is a
@@ -1900,6 +1904,16 @@ fn finish_acquired_evaluation(
             ));
         }
     };
+    if state.selection_ceiling_reached {
+        check_request_control(state.deadline, &state.cancellation)?;
+        return Ok(CommandAttemptResolution::ExecutionFault(
+            ExecutionFaultAttempt::ResourceLimit {
+                state,
+                lease,
+                evidence: ResourceLimitFaultEvidence::Runtime(snapshot),
+            },
+        ));
+    }
     evaluate_materialized_snapshot(state, lease, snapshot)
 }
 
@@ -2174,9 +2188,13 @@ async fn evaluate_mutate_any_command_attempt(
             .snapshot_request
             .candidate_window_request()
             .map_err(|_| CommandAttemptError::Integrity)?;
-        let window_snapshot = snapshots
-            .read_snapshot(window_request)
-            .map_err(CommandAttemptError::SnapshotRead)?;
+        let window_snapshot = read_published(&mut state, snapshots, window_request, None)?;
+        if matches!(
+            state.observation_read.take().map(|read| read.verdict),
+            Some(crate::command_observation_policy::ObservationVerdict::Refused)
+        ) {
+            return Err(CommandAttemptError::PolicyDenied);
+        }
         let candidates = window_snapshot
             .ranges()
             .first()
@@ -2204,6 +2222,7 @@ async fn evaluate_mutate_any_command_attempt(
                 return finish_acquired_evaluation(state, lease, empty_check);
             }
             drop(lease);
+            state.observation_read = None;
             state.last_rejection = None;
             state.completed_attempts = state
                 .completed_attempts
@@ -2263,6 +2282,7 @@ async fn evaluate_mutate_any_command_attempt(
                 return finish_acquired_evaluation(state, lease, pinned_snapshot);
             }
             drop(lease);
+            state.observation_read = None;
         }
 
         state.last_rejection = None;
@@ -2301,6 +2321,18 @@ fn transaction_context(context: &PreEvaluationCommitContext) -> TransactionConte
 
 fn snapshot_matches_request(request: &SnapshotRequest, snapshot: &ReadSnapshot) -> bool {
     if let Some(selection) = request.indexed_selection() {
+        if selection.is_candidate_window() {
+            return request
+                .resolve_candidate_window()
+                .is_ok_and(|resolved| snapshot_matches_request(&resolved, snapshot))
+                && snapshot.ranges().first().is_some_and(|range| {
+                    range.entries().len() <= riffdb_contract_ir::MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1
+                        && range
+                            .entries()
+                            .iter()
+                            .all(|entry| selection.selected_target(entry).is_ok())
+                });
+        }
         if selection.selected_key(snapshot).is_err() || snapshot.ranges().len() != 1 {
             return false;
         }
@@ -2830,6 +2862,7 @@ contract AttemptMaterialization version {version} {{
                 selected_facts: None,
                 observation_decisions: Default::default(),
                 observation_read: None,
+                selection_ceiling_reached: false,
                 commit_context,
                 raw_conflict_keys,
                 discovery_request: snapshot_request.clone(),
@@ -2996,6 +3029,7 @@ contract AttemptMaterialization version {version} {{
                     selected_facts: None,
                     observation_decisions: Default::default(),
                     observation_read: None,
+                    selection_ceiling_reached: false,
                     commit_context,
                     raw_conflict_keys,
                     discovery_request: snapshot_request.clone(),

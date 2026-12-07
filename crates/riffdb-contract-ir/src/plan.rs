@@ -28,6 +28,7 @@ mod write_proofs;
 use commit_coverage::{validate_commit_checks, validate_root_validation_reads};
 pub use indexed_selection::{
     IndexedSelectionModeV1, IndexedSelectionPlan, MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1,
+    MAX_SELECTION_POLICY_INSPECTIONS_V1,
 };
 use indexed_selection::{
     is_selected_root_conflict_dependency, validate_binding_plans, validate_indexed_selection,

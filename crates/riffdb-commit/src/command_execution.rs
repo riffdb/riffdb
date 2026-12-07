@@ -1530,7 +1530,13 @@ where
             frontier_eligible && unique
         })
     });
-    let serial_eligible = pending_count > 0
+    #[cfg(feature = "test-fixtures")]
+    let force_published_for_probe =
+        crate::selection_test_probe::has_staged_before_selection_commit_for_test();
+    #[cfg(not(feature = "test-fixtures"))]
+    let force_published_for_probe = false;
+    let serial_eligible = !force_published_for_probe
+        && pending_count > 0
         && (evaluation_frontier == CommandEvaluationFrontier::WriterPrivate || groups.len() > 1)
         && serial_members_eligible;
     telemetry.record(CommitTelemetryEvent::CommandGroupPartitioned {
@@ -2742,36 +2748,6 @@ where
     completed.into()
 }
 
-#[cfg(feature = "test-fixtures")]
-async fn run_staged_before_selection_commit_for_test<P>(
-    port: &P,
-    provenance: &dyn ProvenanceIdSource,
-    lifecycle: &dyn CommandExecutionLifecycle,
-    telemetry: &dyn CommitTelemetry,
-) where
-    P: AdmissionRepository
-        + SnapshotReader
-        + ApplicationCommandTransactionPort
-        + ExecutionFailureTransitionPort,
-{
-    if let Some(staged) = crate::selection_test_probe::take_staged_before_selection_commit_for_test()
-    {
-        let result = Box::pin(drive_command_execution(
-            port,
-            staged.conflicts.as_ref(),
-            staged.admission_clock.as_ref(),
-            staged.service_uuids.as_ref(),
-            provenance,
-            CoordinatorDurability::Sync,
-            lifecycle,
-            telemetry,
-            staged.preparation,
-        ))
-        .await;
-        crate::selection_test_probe::record_before_selection_commit_result_for_test(result);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn prepare_parallel_compatible_group<P>(
     port: &P,
@@ -2881,7 +2857,15 @@ where
 
     let evaluated = pool.evaluate(acquired, telemetry);
     #[cfg(feature = "test-fixtures")]
-    run_staged_before_selection_commit_for_test(port, provenance, lifecycle, telemetry).await;
+    run_staged_before_selection_commit_for_test(
+        port,
+        administration_clock,
+        provenance,
+        durability,
+        lifecycle,
+        telemetry,
+    )
+    .await;
     if evaluated
         .iter()
         .all(|result| matches!(result, Ok(CommandAttemptResolution::Evaluated(_))))
@@ -5023,7 +5007,15 @@ where
         }
     {
         #[cfg(feature = "test-fixtures")]
-        run_staged_before_selection_commit_for_test(port, provenance, lifecycle, telemetry).await;
+        run_staged_before_selection_commit_for_test(
+            port,
+            administration_clock,
+            provenance,
+            durability,
+            lifecycle,
+            telemetry,
+        )
+        .await;
         match resolution {
             Ok(CommandAttemptResolution::Evaluated(attempt)) => evaluated.push((index, attempt)),
             Ok(resolution) => {
@@ -7003,6 +6995,54 @@ fn conflict_failure(
     CommandExecutionError {
         kind,
         detail: CommandExecutionErrorDetail::Conflict(error),
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+async fn run_staged_before_selection_commit_for_test<P>(
+    port: &P,
+    administration_clock: &dyn crate::AdministrationClock,
+    provenance: &dyn ProvenanceIdSource,
+    durability: CoordinatorDurability,
+    lifecycle: &dyn CommandExecutionLifecycle,
+    telemetry: &dyn CommitTelemetry,
+) where
+    P: AdmissionRepository
+        + SnapshotReader
+        + ApplicationCommandTransactionPort
+        + ExecutionFailureTransitionPort,
+{
+    if let Some(staged) =
+        crate::selection_test_probe::take_staged_before_selection_commit_for_test()
+    {
+        let admission = reduce_command_admission(
+            port,
+            staged.admission_clock.as_ref(),
+            staged.service_uuids.as_ref(),
+            staged.preparation,
+        );
+        let result = match admission {
+            Ok(CommandAdmissionResult::Execute(candidate)) => {
+                match PendingCommandAttempts::from_admission(candidate) {
+                    Ok(state) => {
+                        Box::pin(drive_pending_command_attempts(
+                            port,
+                            staged.conflicts.as_ref(),
+                            provenance,
+                            Some(administration_clock),
+                            durability,
+                            lifecycle,
+                            telemetry,
+                            state,
+                        ))
+                        .await
+                    }
+                    Err(err) => Err(command_attempt_failure(err, lifecycle)),
+                }
+            }
+            _ => Err(internal_defect_error()),
+        };
+        crate::selection_test_probe::record_before_selection_commit_result_for_test(result);
     }
 }
 

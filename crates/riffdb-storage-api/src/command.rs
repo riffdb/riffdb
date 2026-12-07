@@ -1651,6 +1651,29 @@ fn evaluated_fixed_semantic_bytes(
             })
             .ok_or(StorageValueError::SizeOverflow)?
     };
+    if !request.passed_over_selection_targets().is_empty() {
+        let explicit = request
+            .binding_targets()
+            .iter()
+            .chain(request.root_validation_targets())
+            .chain(request.cascade_targets())
+            .collect::<std::collections::BTreeSet<_>>();
+        for target in request.passed_over_selection_targets() {
+            if !explicit.contains(target)
+                && let Some(expected) = dependencies.entity_expectation(target)
+            {
+                withheld = withheld
+                    .checked_add(
+                        crate::ReadDependency::EntityObservation {
+                            target: target.clone(),
+                            expected,
+                        }
+                        .semantic_bytes()?,
+                    )
+                    .ok_or(StorageValueError::SizeOverflow)?;
+            }
+        }
+    }
     plan.semantic_bytes()
         .and_then(|value| value.checked_add(request.semantic_bytes().ok()?))
         .and_then(|value| value.checked_add(dependencies.semantic_bytes().ok()?))
@@ -1708,6 +1731,9 @@ fn validate_evaluated_snapshot_budget(
         .checked_add(validation_request.root_validation_targets().len())
         .and_then(|value| value.checked_add(cascade_count))
         .and_then(|value| value.checked_add(validation_request.range_targets().len()))
+        .and_then(|value| {
+            value.checked_add(validation_request.passed_over_selection_targets().len())
+        })
         .ok_or(StorageValueError::SizeOverflow)?;
     let dependencies = snapshot.read_dependencies().as_slice().len();
     let dependency_count = if reserve == 0 {

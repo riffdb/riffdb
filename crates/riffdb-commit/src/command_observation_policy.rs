@@ -258,7 +258,7 @@ fn select_entry(
             // selected row in the verifier (decision 7).
             if plan
                 .indexed_selection()
-                .is_some_and(|(selection, _)| selection.entity_type() == binding.entity_type())
+                .is_some_and(|(selection, _)| selection.id() == binding.id())
             {
                 return Ok(None);
             }
@@ -379,6 +379,43 @@ fn entry_lookups(
     Ok((primary, read))
 }
 
+/// The closed deduplicated policy request for every entry, plus the positional
+/// map back to each entry's lookups.
+fn deduplicated_policy_request(
+    context: &AuthorizedCommandRowPolicyContextV1,
+    entries: &[ObservationEntry],
+) -> Result<(TransactionCurrentPolicyRequestV1, Vec<usize>), ()> {
+    let mut unique = Vec::new();
+    let mut positions = Vec::new();
+    for entry in entries {
+        let (primary, read) = entry_lookups(context, entry)?;
+        for lookup in primary
+            .into_iter()
+            .flatten()
+            .chain(read.into_iter().flatten())
+        {
+            let index = match unique.iter().position(|known| known == &lookup) {
+                Some(index) => index,
+                None => {
+                    let index = unique.len();
+                    unique.push(lookup);
+                    index
+                }
+            };
+            positions.push(index);
+        }
+    }
+    let request = TransactionCurrentPolicyRequestV1::new(
+        context
+            .internal_authority()
+            .internal_principal()
+            .capability_id(),
+        unique,
+    )
+    .map_err(|_| ())?;
+    Ok((request, positions))
+}
+
 /// The closed policy request for every entry, in entry order.
 fn policy_request(
     context: &AuthorizedCommandRowPolicyContextV1,
@@ -477,6 +514,9 @@ pub(crate) struct ObservationDecider<'a> {
     cascade_groups: &'a [CascadeGroup],
     cascade: Vec<CascadeGroupState>,
     positions: Option<CommandPolicyPositions>,
+    selection_entries: Vec<ObservationEntry>,
+    selection_ceiling_reached: bool,
+    probe_memo: Vec<(TransactionCurrentPolicyLookupV1, Option<bool>)>,
     entries: Vec<ObservationEntry>,
     unread_ranges: Vec<IndexRangeTarget>,
     shown_now: Vec<usize>,
@@ -503,6 +543,9 @@ pub(crate) struct ObservationRead {
     /// the attempt answers as a changed decision (ADR-0424 decision 4) by
     /// evaluating again.
     pub(crate) discovery_changed: bool,
+    /// Whether indexed selection inspected `MAX_SELECTION_POLICY_INSPECTIONS_V1`
+    /// hidden candidates with no admitted candidate (`ADR-0425` decision 3).
+    pub(crate) selection_ceiling_reached: bool,
 }
 
 impl<'a> ObservationDecider<'a> {
@@ -563,6 +606,9 @@ impl<'a> ObservationDecider<'a> {
             cascade_groups: &[],
             cascade: Vec::new(),
             positions: None,
+            selection_entries: Vec::new(),
+            selection_ceiling_reached: false,
+            probe_memo: Vec::new(),
             entries: Vec::new(),
             unread_ranges: Vec::new(),
             shown_now: Vec::new(),
@@ -585,16 +631,18 @@ impl<'a> ObservationDecider<'a> {
                 .any(|binding| binding.mode() == BindingMode::Create)
     }
 
-    /// The decisions of the finished read. Decided cascade predecessors are
-    /// rechecked like any protected observation.
-    pub(crate) fn into_read(self) -> ObservationRead {
-        let verdict = if !self.binds_protected && self.entries.is_empty() {
+    /// The decisions of the finished read. Decided cascade predecessors and
+    /// inspected selection candidates are rechecked like any protected observation.
+    pub(crate) fn into_read(mut self) -> ObservationRead {
+        self.selection_entries.extend(self.entries);
+        let entries = self.selection_entries;
+        let verdict = if !self.binds_protected && entries.is_empty() {
             ObservationVerdict::Proceed(ObservationDecisions::default())
         } else if self.refused {
             ObservationVerdict::Refused
         } else {
             ObservationVerdict::Proceed(ObservationDecisions {
-                entries: self.entries,
+                entries,
                 binds_protected: true,
             })
         };
@@ -602,6 +650,7 @@ impl<'a> ObservationDecider<'a> {
             verdict,
             shown_deletes: self.shown_now,
             discovery_changed: self.discovery_changed,
+            selection_ceiling_reached: self.selection_ceiling_reached,
         }
     }
 
@@ -613,7 +662,7 @@ impl<'a> ObservationDecider<'a> {
     }
 
     fn outcome(
-        &self,
+        &mut self,
         entry: &ObservationEntry,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<ObservationOutcome, StorageError> {
@@ -627,12 +676,60 @@ impl<'a> ObservationDecider<'a> {
         let relationships = if request.lookups().is_empty() {
             Vec::new()
         } else {
-            match read_entry_evidence(evidence, &request)? {
-                Some(state) => state.relationship_exists().to_vec(),
-                // An over-wide relationship probe proves nothing, exactly as
-                // it proves nothing for a missing key: the row is denied.
-                None => return Ok(denied_outcome(entry)),
+            let mut uncached = Vec::new();
+            for lookup in request.lookups() {
+                if !self.probe_memo.iter().any(|(known, _)| known == lookup)
+                    && !uncached.contains(lookup)
+                {
+                    uncached.push(lookup.clone());
+                }
             }
+            if !uncached.is_empty() {
+                let capability_id = context
+                    .internal_authority()
+                    .internal_principal()
+                    .capability_id();
+                let batch_req =
+                    TransactionCurrentPolicyRequestV1::new(capability_id, uncached.clone())
+                        .map_err(|_| invariant())?;
+                match read_entry_evidence(evidence, &batch_req)? {
+                    Some(state) => {
+                        for (lookup, exists) in uncached
+                            .into_iter()
+                            .zip(state.relationship_exists().iter().copied())
+                        {
+                            self.probe_memo.push((lookup, Some(exists)));
+                        }
+                    }
+                    None => {
+                        for lookup in uncached {
+                            let single_req = TransactionCurrentPolicyRequestV1::new(
+                                capability_id,
+                                vec![lookup.clone()],
+                            )
+                            .map_err(|_| invariant())?;
+                            let value = read_entry_evidence(evidence, &single_req)?
+                                .and_then(|state| state.relationship_exists().first().copied());
+                            self.probe_memo.push((lookup, value));
+                        }
+                    }
+                }
+            }
+            let mut resolved = Vec::with_capacity(request.lookups().len());
+            for lookup in request.lookups() {
+                match self
+                    .probe_memo
+                    .iter()
+                    .find(|(known, _)| known == lookup)
+                    .and_then(|(_, exists)| *exists)
+                {
+                    Some(exists) => resolved.push(exists),
+                    // An over-wide relationship probe proves nothing, exactly as
+                    // it proves nothing for a missing key: the row is denied.
+                    None => return Ok(denied_outcome(entry)),
+                }
+            }
+            resolved
         };
         decide(context, entries, &relationships)
             .map_err(|()| invariant())?
@@ -666,7 +763,6 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         self.entries.clear();
         self.unread_ranges.clear();
         self.shown_now.clear();
-        self.refused = false;
         self.discovery_changed = false;
         self.cascade = vec![CascadeGroupState::default(); self.cascade_groups.len()];
         if !self.binds_protected || !self.require_capability {
@@ -879,6 +975,71 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         !self.unread_ranges.contains(target)
     }
 
+    fn filters_indexed_selection(&self) -> bool {
+        self.resolved
+            .plan()
+            .indexed_selection()
+            .is_some_and(|(binding, _)| {
+                entity_is_policy_protected(self.resolved, binding.entity_type())
+            })
+    }
+
+    fn decide_selection_candidate(
+        &mut self,
+        record: &StoredEntityRecordV1,
+        retain_passed_over: bool,
+        evidence: &mut dyn SnapshotPolicyEvidence,
+    ) -> Result<SnapshotRowVisibility, StorageError> {
+        if !self.filters_indexed_selection() {
+            return Ok(SnapshotRowVisibility::Visible);
+        }
+        if self.context.is_none() {
+            self.refused = true;
+            return Ok(SnapshotRowVisibility::Hidden);
+        }
+        let observation = self
+            .resolved
+            .command_policy_cascade_observation(0, record)
+            .map_err(|_| invariant())?;
+        let fields = policy_fields(
+            self.resolved,
+            observation.entity_type(),
+            observation.fields(),
+        )
+        .map_err(|()| invariant())?;
+        let mut entry = ObservationEntry {
+            entity: observation.entity_type(),
+            operation: RowPolicyOperationV1::Update,
+            // ADR-0425 decision 1: eligibility is Update alone; a readable
+            // candidate the principal may not update is passed over, never refused.
+            answer: DenialAnswer::Absent,
+            fields,
+            outcome: ObservationOutcome::Visible,
+        };
+        let outcome = self.outcome(&entry, evidence)?;
+        entry.outcome = outcome;
+        if !self.require_capability
+            && (outcome == ObservationOutcome::Visible || retain_passed_over)
+        {
+            self.selection_entries.push(entry);
+        }
+        Ok(match outcome {
+            ObservationOutcome::Visible => SnapshotRowVisibility::Visible,
+            ObservationOutcome::Hidden | ObservationOutcome::Refused => {
+                SnapshotRowVisibility::Hidden
+            }
+        })
+    }
+
+    fn discard_passed_over_selection_candidates(&mut self) {
+        self.selection_entries
+            .retain(|entry| entry.outcome == ObservationOutcome::Visible);
+    }
+
+    fn note_selection_ceiling_reached(&mut self) {
+        self.selection_ceiling_reached = true;
+    }
+
     fn finish(&mut self, _evidence: &mut dyn SnapshotPolicyEvidence) -> Result<(), StorageError> {
         Ok(())
     }
@@ -941,7 +1102,7 @@ pub(crate) fn recheck_observations(
     let Some(context) = context else {
         return Ok(ObservationRecheck::Denied);
     };
-    let request = policy_request(context, &decisions.entries)
+    let (request, positions) = deduplicated_policy_request(context, &decisions.entries)
         .map_err(|()| ObservationRecheckError::Integrity)?;
     let (state, whole) = match read(&request) {
         Ok(state) => (state, true),
@@ -962,7 +1123,16 @@ pub(crate) fn recheck_observations(
         return Ok(ObservationRecheck::Denied);
     }
     let outcomes = if whole {
-        decide(context, &decisions.entries, state.relationship_exists())
+        let mut expanded = Vec::with_capacity(positions.len());
+        for index in positions {
+            expanded.push(
+                *state
+                    .relationship_exists()
+                    .get(index)
+                    .ok_or(ObservationRecheckError::Integrity)?,
+            );
+        }
+        decide(context, &decisions.entries, &expanded)
             .map_err(|()| ObservationRecheckError::Integrity)?
     } else {
         let mut outcomes = Vec::with_capacity(decisions.entries.len());
@@ -1074,15 +1244,21 @@ pub(crate) fn decide_scripted_snapshot(
             Err(invariant())
         }
     }
-    let concrete = if request.indexed_selection().is_some() {
-        request
-            .resolve_indexed_selection(
-                snapshot
-                    .ranges()
-                    .first()
-                    .and_then(|range| range.entries().first()),
-            )
-            .map_err(|_| invariant())?
+    let concrete = if let Some(selection) = request.indexed_selection() {
+        if selection.is_candidate_window() {
+            request
+                .resolve_candidate_window()
+                .map_err(|_| invariant())?
+        } else {
+            request
+                .resolve_indexed_selection(
+                    snapshot
+                        .ranges()
+                        .first()
+                        .and_then(|range| range.entries().first()),
+                )
+                .map_err(|_| invariant())?
+        }
     } else {
         request.clone()
     };
