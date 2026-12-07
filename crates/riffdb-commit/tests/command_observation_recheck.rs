@@ -4819,6 +4819,28 @@ const SELECTION_RECHECK_ADDITIONS: &str = r#"
     set slot.available = false checked_by free
     return Allocated { slot_id: slot.slot_id, secret: slot.secret }
   }
+  command FaultAllocateFirst {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input bump: i64
+    idempotency_key request_key
+    mutate first FirstSlot.by_available(org_id, pool_id, true) as slot else NoCapacity {}
+    require free: slot.available else NoCapacity {}
+    set slot.available = false checked_by free
+    return Allocated { slot_id: slot.slot_id, secret: slot.secret, total: bump + 1 }
+  }
+  command FaultAllocateAny {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input bump: i64
+    idempotency_key request_key
+    mutate any AnySlot.by_available(org_id, pool_id, true) as slot else NoCapacity {}
+    require free: slot.available else NoCapacity {}
+    set slot.available = false checked_by free
+    return Allocated { slot_id: slot.slot_id, secret: slot.secret, total: bump + 1 }
+  }
 "#;
 
 fn selection_slot_uuid(ordinal: u16) -> [u8; 16] {
@@ -4858,6 +4880,8 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
             "RevokeAnySlot",
             "AllocateFirst",
             "AllocateAny",
+            "FaultAllocateFirst",
+            "FaultAllocateAny",
         ],
         Some(SELECTION_RECHECK_ADDITIONS),
         riffdb_storage_redb::JournalExtentProfile::Standard,
@@ -5257,6 +5281,151 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
         vec!["passed-over-any-slot-1"],
     ));
 
+    // 6. Selected candidate becoming hidden when a post-selection execution
+    //    fault occurred (mutate first and mutate any):
+    //    (a) Only slot 1 is granted. FaultAllocate* admits slot 1 and hits
+    //        ArithmeticFault on `bump + 1` (`bump = i64::MAX`), then Revoke*Slot
+    //        hides slot 1 before begin_execution_failure_transition commits ->
+    //        1 rollback and reevaluation -> NoCapacity (zero persisted execution
+    //        failure and zero released secret).
+    //    (b) Slots 1 and 2 are both granted. FaultAllocate* admits slot 1 and
+    //        faults, Revoke*Slot hides slot 1 -> 1 rollback and reevaluation ->
+    //        passes over hidden slot 1, admits still-visible slot 2, faults,
+    //        passes check_fault (Unchanged), and commits ArithmeticFault.
+    let fault_alloc_cmd = |harness: &Harness, cmd: &'static str, key: &str, pool: u8| {
+        harness.prepare_with_key(
+            cmd,
+            key.to_owned(),
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("pool_id", CanonicalValue::Uuid([pool; 16])),
+                ("bump", CanonicalValue::I64(i64::MAX)),
+            ],
+        )
+    };
+    let mut verified_fault_replays = Vec::new();
+    for (seed_cmd, grant_name, revoke_name, fault_cmd, pool_empty, pool_next) in [
+        (
+            "SeedFirstSlots",
+            "GrantFirstSlot",
+            "RevokeFirstSlot",
+            "FaultAllocateFirst",
+            0xa9u8,
+            0xaau8,
+        ),
+        (
+            "SeedAnySlots",
+            "GrantAnySlot",
+            "RevokeAnySlot",
+            "FaultAllocateAny",
+            0xabu8,
+            0xacu8,
+        ),
+    ] {
+        // (a) Single admitted candidate hidden before fault commit -> NoCapacity.
+        seed_pool(
+            &harness,
+            seed_cmd,
+            pool_empty,
+            &[(1, "fault-revoked-selected-secret")],
+        );
+        harness
+            .execute(grant_cmd(&harness, grant_name, pool_empty, 1))
+            .expect("grant slot 1 for fault");
+        let rechecks = changed_observation_rechecks_for_test(harness.capability());
+        let key_empty = format!("recheck-fault-selected-hidden-{fault_cmd}");
+        let (revoked, after_fault_revoke) = execute_with_intervening_relationship_write(
+            &harness,
+            revoke_name,
+            pool_empty,
+            1,
+            fault_alloc_cmd(&harness, fault_cmd, &key_empty, pool_empty),
+        );
+        assert_eq!(
+            harness.database.outcome_name(revoke_name, &revoked),
+            "SlotRevoked"
+        );
+        assert!(committed_sequence(&revoked) < committed_sequence(&after_fault_revoke));
+        assert_eq!(
+            harness
+                .database
+                .outcome_name(fault_cmd, &after_fault_revoke),
+            "NoCapacity",
+            "{fault_cmd} post-selection fault whose selected candidate became hidden must reevaluate to NoCapacity without persisting ExecutionFailed"
+        );
+        assert_eq!(returned_secret(&after_fault_revoke), None);
+        assert_eq!(
+            changed_observation_rechecks_for_test(harness.capability()),
+            rechecks + 1,
+            "{fault_cmd} post-selection fault visibility change causes one rollback"
+        );
+        let CommandExecutionResult::Committed(first_no_cap) = &after_fault_revoke else {
+            panic!("expected Committed NoCapacity after post-selection fault reevaluation");
+        };
+        let replay_no_cap = harness
+            .execute(fault_alloc_cmd(&harness, fault_cmd, &key_empty, pool_empty))
+            .expect("replay NoCapacity succeeds");
+        let CommandExecutionResult::Committed(replayed_no_cap) = &replay_no_cap else {
+            panic!("expected Committed NoCapacity replay, never ExecutionFailed");
+        };
+        assert_eq!(
+            replayed_no_cap.disposition(),
+            CommittedOutcomeDisposition::Replay
+        );
+        assert_eq!(
+            replayed_no_cap.stored_outcome(),
+            first_no_cap.stored_outcome()
+        );
+        verified_fault_replays.push((
+            first_no_cap.stored_outcome().clone(),
+            vec!["fault-revoked-selected-secret"],
+        ));
+
+        // (b) Slot 1 and slot 2 admitted; slot 1 hidden before fault commit ->
+        //     1 rollback, reevaluates onto slot 2, passes check_fault, and
+        //     terminalizes ArithmeticFault.
+        seed_pool(
+            &harness,
+            seed_cmd,
+            pool_next,
+            &[
+                (1, "fault-hidden-slot-1-secret"),
+                (2, "fault-visible-slot-2-secret"),
+            ],
+        );
+        harness
+            .execute(grant_cmd(&harness, grant_name, pool_next, 1))
+            .expect("grant slot 1");
+        harness
+            .execute(grant_cmd(&harness, grant_name, pool_next, 2))
+            .expect("grant slot 2");
+        let rechecks_next = changed_observation_rechecks_for_test(harness.capability());
+        let key_next = format!("recheck-fault-next-slot-{fault_cmd}");
+        let (revoked_next, faulted_next) = execute_with_intervening_relationship_write(
+            &harness,
+            revoke_name,
+            pool_next,
+            1,
+            fault_alloc_cmd(&harness, fault_cmd, &key_next, pool_next),
+        );
+        assert_eq!(
+            harness.database.outcome_name(revoke_name, &revoked_next),
+            "SlotRevoked"
+        );
+        let CommandExecutionResult::ExecutionFailed(failed) = &faulted_next else {
+            panic!("expected ExecutionFailed on second admitted slot, got {faulted_next:?}");
+        };
+        assert_eq!(
+            failed.code(),
+            riffdb_types::ExecutionFailureCode::ArithmeticFault
+        );
+        assert_eq!(
+            changed_observation_rechecks_for_test(harness.capability()),
+            rechecks_next + 1,
+            "{fault_cmd} hiding slot 1 rolls back once before faulting on slot 2"
+        );
+    }
+
     // Verify explain output for both protected selectors names policy filtering
     // and the 256 ceiling with no data or count.
     for cmd_name in ["AllocateFirst", "AllocateAny"] {
@@ -5317,6 +5486,7 @@ fn a_selection_visibility_change_before_commit_reevaluates_the_command() {
         }
         persisted_checks.push((first_committed.stored_outcome().clone(), forbidden));
     }
+    persisted_checks.extend(verified_fault_replays);
 
     harness.pauses.release(Point::BeforeCommandApply);
     if let Some(coordinator) = harness.coordinator.take() {

@@ -46394,14 +46394,16 @@ work_packages:
       All seven public-boundary proofs (OBL-0425-1 to OBL-0425-7) were declared in ADR-0425's
       front matter, run RED first against the unpatched WP-1022 base (f1d332374, failing with
       AuthorizationDenied on hidden candidates, 0 recheck rollbacks on visibility transitions,
-      and missing explain policy-filtering metadata), and pass GREEN on 833d3a6ff under
-      production group durability (CoordinatorDurability::Group) with zero sleeps:
+      and missing explain policy-filtering metadata), and pass GREEN on 833d3a6ff (plus review
+      proofs for post-selection fault visibility transitions and mutated-successor Update
+      refusals) under production group durability (CoordinatorDurability::Group) with zero sleeps:
       (1) tests/grpc/indexed_selection_policy.rs
       mutate_first_passes_over_a_hidden_candidate_as_if_it_were_absent (OBL-0425-1) proves an
       outsider allocating past an owner-hidden first slot selects the second slot, with outcome,
-      idempotent replay, GetOutcome, ScanCommits, and TraceProvenance matching an unoccupied-first
-      control pool and releasing zero hidden key or field values, while a successor mutation that
-      violates Update policy still refuses as AuthorizationDenied with nothing persisted
+      idempotent replay, GetOutcome, GetCommit, and TraceProvenance matching an unoccupied-first
+      control pool and releasing zero hidden key or field values, while TransferFirstOwner
+      selecting an admitted slot and mutating its successor owner_id outside Update policy still
+      refuses as AuthorizationDenied with ScanCommits count unchanged and GetOutcome None
       (ADR-0425 decision 7).
       (2) a_prefix_of_only_hidden_candidates_answers_as_an_empty_prefix (OBL-0425-2) proves both
       mutate first and mutate any over a hidden-only prefix return, persist, and replay the
@@ -46421,14 +46423,17 @@ work_packages:
       deterministic test-fixtures probe between evaluation and commit and proves a concurrent
       relationship write making a passed-over candidate visible causes exactly one rollback and
       reevaluation for mutate first, empty (else), and 256-ceiling outcomes; making the selected
-      candidate hidden (both when evaluation succeeded and when a post-selection execution fault
-      occurred) causes one rollback and reevaluation; and for a non-empty mutate any, a
-      passed-over candidate becoming visible causes zero rollback.
+      candidate hidden (both when evaluation succeeded and when FaultAllocateFirst or
+      FaultAllocateAny hit a post-selection ArithmeticFault, plus direct check_fault coverage in
+      a_selected_row_fault_whose_candidate_became_hidden_reports_changed_never_denied) causes one
+      rollback and reevaluation; and for a non-empty mutate any, a passed-over candidate becoming
+      visible causes zero rollback.
       (6) tests/grpc/indexed_selection_policy.rs
       a_readable_candidate_the_principal_may_not_update_is_passed_over (OBL-0425-6) proves Read
-      visibility never turns an Update-denied candidate into a refusal: GetSlot sees the readable
-      slot, while AllocateFirst and AllocateAny pass over it as absent and explain_command names
-      policy-filtered=update and policy-inspection-ceiling=256 with no data or count.
+      visibility never turns an Update-denied candidate into a refusal: PeekFirstSlot and
+      PeekAnySlot see the readable slot, while AllocateFirst and AllocateAny pass over it as
+      absent and explain_command names policy-filtered=update and policy-inspection-ceiling=256
+      with no data or count.
       (7) tests/public_guarantees/selection_row_policy_agreement.rs
       selection_row_policy_agrees_across_grpc_mcp_cli_and_driver (OBL-0425-7) proves OBL-0425-1
       to OBL-0425-3 agree across verified-TLS gRPC, hosted MCP, the riffdb CLI, and the

@@ -302,6 +302,146 @@ fn a_relationship_plan_defect_before_a_selected_row_fault_is_an_integrity_failur
     );
 }
 
+// req: RAP-006, RAP-007, RAP-011
+#[test]
+fn a_selected_row_fault_whose_candidate_became_hidden_reports_changed_never_denied() {
+    use crate::command_observation_policy::ObservationRecheck;
+    use riffdb_storage_api::{
+        CapabilityLifecycleV1, StoredCapabilityRecordV1, TransactionCurrentPolicyStateV1,
+    };
+    use riffdb_types::{
+        AdministrationSequence, ApplicationRoleHash, CapabilityGrantV1, CapabilityPermissionV1,
+        CapabilityPermissionsV1, CapabilityTokenDigest, DigestKeyId, PartitionScopeV1, RequestId,
+    };
+
+    struct FaultPolicyEvidence {
+        capability: Option<StoredCapabilityRecordV1>,
+        exists: bool,
+    }
+    impl ExecutionFailureAwaitingDecision for FaultPolicyEvidence {
+        fn read_transaction_current_policy(
+            &self,
+            request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
+        ) -> Result<TransactionCurrentPolicyStateV1, riffdb_storage_api::StorageError> {
+            TransactionCurrentPolicyStateV1::new(
+                request,
+                self.capability.clone(),
+                vec![self.exists; request.lookups().len()],
+            )
+            .map_err(|_| {
+                riffdb_storage_api::StorageError::new(StorageErrorKind::InvariantViolation, None)
+            })
+        }
+        fn terminalize(
+            self,
+        ) -> Result<riffdb_storage_api::StoredExecutionFailedV1, riffdb_storage_api::StorageError>
+        {
+            Err(riffdb_storage_api::StorageError::new(
+                StorageErrorKind::InvariantViolation,
+                None,
+            ))
+        }
+        fn abandon(self) {}
+    }
+
+    let (state, snapshot) =
+        selection_fixture_from_source(&relationship_policy_source(), Some(8), None);
+    let context = relationship_policy_context(&state);
+    let authority = context.internal_authority();
+    let principal = authority.internal_principal();
+    let plan = state.resolved_plan.plan();
+    let reference = state.resolved_plan.reference();
+    let role = ApplicationRoleHash::from_bytes([0x63; 32]);
+    let grant = CapabilityGrantV1::new(
+        principal.tenant_scope().clone(),
+        PartitionScopeV1::All,
+        CapabilityPermissionsV1::new(vec![
+            CapabilityPermissionV1::InvokeCommand(
+                reference.contract_lineage().clone(),
+                plan.command_id(),
+            ),
+            CapabilityPermissionV1::ApplicationRoleIdentity(role),
+        ])
+        .expect("permissions"),
+        Vec::new(),
+        std::num::NonZeroU16::new(10).expect("row bound"),
+        Vec::new(),
+    )
+    .expect("grant")
+    .with_row_policy(authority.internal_grant().clone())
+    .expect("row policy grant");
+    let stored_capability = StoredCapabilityRecordV1::from_stored_parts(
+        principal.capability_id(),
+        principal.revision(),
+        CapabilityTokenDigest::from_hmac_bytes(DigestKeyId::new(1).expect("key id"), [7; 32]),
+        principal.database_id(),
+        principal.environment().clone(),
+        principal.principal_id().clone(),
+        principal.actor_kind(),
+        principal.internal_audiences().to_vec(),
+        principal.issued_at(),
+        principal.expires_at(),
+        AdministrationSequence::first(),
+        RequestId::from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x09,
+        ])
+        .expect("request id"),
+        grant,
+        CapabilityLifecycleV1::Active,
+    )
+    .expect("stored capability");
+    let current = TransactionCurrentState::new(
+        &snapshot.validation_request(),
+        snapshot.bindings().to_vec(),
+        vec![],
+        vec![CurrentRangeObservation::new(
+            snapshot.ranges()[0].target().clone(),
+            snapshot.ranges()[0].epoch(),
+        )],
+    )
+    .expect("current");
+
+    assert_eq!(
+        crate::command_selection_policy::check_fault(
+            &state.resolved_plan,
+            Some(&context),
+            &FaultPolicyEvidence {
+                capability: Some(stored_capability.clone()),
+                exists: true,
+            },
+            &current,
+        )
+        .expect("still visible"),
+        ObservationRecheck::Unchanged
+    );
+    assert_eq!(
+        crate::command_selection_policy::check_fault(
+            &state.resolved_plan,
+            Some(&context),
+            &FaultPolicyEvidence {
+                capability: Some(stored_capability),
+                exists: false,
+            },
+            &current,
+        )
+        .expect("hidden before fault commit"),
+        ObservationRecheck::Changed
+    );
+    assert_eq!(
+        crate::command_selection_policy::check_fault(
+            &state.resolved_plan,
+            Some(&context),
+            &FaultPolicyEvidence {
+                capability: None,
+                exists: true,
+            },
+            &current,
+        )
+        .expect("missing capability"),
+        ObservationRecheck::Denied
+    );
+}
+
 // req: RAP-009, RAP-011
 #[test]
 fn a_command_row_that_does_not_fit_the_plan_is_an_integrity_failure_never_a_denial() {

@@ -147,6 +147,18 @@ contract IndexedSelectionPolicy version 1 {
     return Allocated { slot_id: slot.slot_id, secret: slot.secret }
   }
 
+  command TransferFirstOwner {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input new_owner_id: uuid
+    idempotency_key request_key
+    mutate first FirstSlot.by_available(org_id, pool_id, true) as slot else NoCapacity {}
+    require free: slot.available else NoCapacity {}
+    set slot.owner_id = new_owner_id checked_by free
+    return Transferred { slot_id: slot.slot_id }
+  }
+
   command AllocateAny {
     input request_key: string<128>
     input org_id: uuid
@@ -1213,6 +1225,61 @@ async fn mutate_first_passes_over_a_hidden_candidate_as_if_it_were_absent() -> T
         format!("{:?}", owner_peek.outcome_value).contains("Bool(true)"),
         "hidden slot 1 must remain available: {:?}",
         owner_peek.outcome_value
+    );
+
+    // ADR-0425 decision 7 / RAP-010: selecting an admitted slot and mutating its
+    // successor state so Update policy denies (`owner_id` transferred to another
+    // principal) still refuses with AuthorizationDenied and persists nothing.
+    with_hidden
+        .seed_slots(
+            &outsider,
+            OUTSIDER_PRINCIPAL,
+            "SeedFirstSlots",
+            "seed-admitted-3",
+            &[(3, false, "admitted-slot-three-secret")],
+        )
+        .await?;
+    let commits_before_transfer = with_hidden.commit_count().await?;
+    let transfer_err = with_hidden
+        .run(
+            &outsider,
+            "TransferFirstOwner",
+            vec![
+                (
+                    "request_key",
+                    ApplicationValue::String("transfer-bad-successor".to_owned()),
+                ),
+                (
+                    "org_id",
+                    ApplicationValue::Uuid(ApplicationUuid::from_bytes(ORG_BYTES)),
+                ),
+                (
+                    "pool_id",
+                    ApplicationValue::Uuid(ApplicationUuid::from_bytes(POOL_BYTES)),
+                ),
+                (
+                    "new_owner_id",
+                    ApplicationValue::Uuid(ApplicationUuid::from_text(OWNER_PRINCIPAL)?),
+                ),
+            ],
+        )
+        .await?
+        .expect_err("mutating successor owner_id outside Update policy must fail");
+    let ApplicationClientError::Client(ClientError::Application(app_err)) = transfer_err else {
+        return Err(format!("expected Application error, got {transfer_err:?}").into());
+    };
+    assert_eq!(app_err.code(), ApplicationErrorCode::AuthorizationDenied);
+    assert_eq!(
+        with_hidden.commit_count().await?,
+        commits_before_transfer,
+        "denied successor mutation must append no commit"
+    );
+    assert!(
+        with_hidden
+            .stored_outcome(&outsider, "TransferFirstOwner", "transfer-bad-successor")
+            .await?
+            .is_none(),
+        "denied successor mutation must persist no idempotency outcome"
     );
 
     with_hidden.shutdown().await?;
