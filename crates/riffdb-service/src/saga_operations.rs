@@ -515,7 +515,7 @@ fn authorize_saga_role(
         .ok_or_else(|| PublicError::authorization_denied().into())
 }
 
-/// Live ExecuteSaga authorization and whether its scope is unbounded by partitions or rows.
+/// Live `ExecuteSaga` authorization and whether its scope is unbounded by partitions or rows.
 fn current_saga_authority(
     service: &RiffDbServiceInner,
     principal: &AuthenticatedPrincipal,

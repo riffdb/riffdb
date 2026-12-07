@@ -574,6 +574,25 @@ impl SagaTestServer {
         partition_scope: PartitionScopeV1,
         include_commands: bool,
     ) -> AuthenticatedPrincipal {
+        self.issue_principal_with_rotation(
+            actor_name,
+            lifetime_seconds,
+            seed,
+            partition_scope,
+            include_commands,
+            None,
+        )
+    }
+
+    fn issue_principal_with_rotation(
+        &self,
+        actor_name: &str,
+        lifetime_seconds: u32,
+        seed: u8,
+        partition_scope: PartitionScopeV1,
+        include_commands: bool,
+        rotates: Option<CapabilityId>,
+    ) -> AuthenticatedPrincipal {
         let storage = self.real.storage.clone();
         let issued =
             riffdb_auth::issue_capability_token(&SystemEntropy, self.capability_keys.as_ref())
@@ -655,7 +674,8 @@ impl SagaTestServer {
             token_digest,
             initiator.clone(),
             None,
-        );
+        )
+        .with_rotates_capability_id(rotates);
         let (awaiting, _current) = storage
             .begin_capability_create(candidate)
             .expect("begin capability create")
@@ -673,7 +693,8 @@ impl SagaTestServer {
                     initiator,
                     None,
                 )
-                .expect("create intent"),
+                .expect("create intent")
+                .with_rotates_capability_id(rotates),
             )
             .expect("commit capability create");
         assert!(matches!(created, CapabilityCreateResult::Created { .. }));
@@ -2592,8 +2613,8 @@ async fn partition_scoped_principal_cannot_access_other_principals_saga_and_unau
         .await
         .expect("scoped_a starts saga");
 
-    // F-76: Partition-scoped principal B cannot get/await/cancel/resume A's saga.
-    for failure in [
+    // ADR-0430: a foreign scoped principal sees absence in each operation.
+    for result in [
         server
             .service
             .get_saga(
@@ -2601,7 +2622,7 @@ async fn partition_scoped_principal_cannot_access_other_principals_saga_and_unau
                 GetSagaRequest::new(saga_id),
             )
             .await
-            .expect_err("scoped_b get_saga denied"),
+            .expect("scoped peer get result"),
         server
             .service
             .await_saga(
@@ -2609,7 +2630,7 @@ async fn partition_scoped_principal_cannot_access_other_principals_saga_and_unau
                 AwaitSagaRequest::new(saga_id, Duration::from_secs(1)).unwrap(),
             )
             .await
-            .expect_err("scoped_b await_saga denied"),
+            .expect("scoped peer await result"),
         server
             .service
             .cancel_saga(
@@ -2617,7 +2638,7 @@ async fn partition_scoped_principal_cannot_access_other_principals_saga_and_unau
                 CancelSagaRequest::new(saga_id),
             )
             .await
-            .expect_err("scoped_b cancel_saga denied"),
+            .expect("scoped peer cancel result"),
         server
             .service
             .resume_saga(
@@ -2625,13 +2646,9 @@ async fn partition_scoped_principal_cannot_access_other_principals_saga_and_unau
                 ResumeSagaRequest::new(saga_id),
             )
             .await
-            .expect_err("scoped_b resume_saga denied"),
+            .expect("scoped peer resume result"),
     ] {
-        assert_eq!(
-            failure.public_error().map(riffdb_errors::PublicError::kind),
-            Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
-            "expected AuthorizationDenied, got {failure:?}"
-        );
+        assert!(matches!(result, GetSagaResult::NotFound));
     }
 
     // F-76: Principal without any saga role gets AuthorizationDenied even for a
@@ -2785,8 +2802,8 @@ async fn unscoped_non_owner_cannot_hijack_partition_scoped_owners_blocked_author
         "expected AuthorizationDenied for same-principal widening, got {same_principal_widen_err:?}"
     );
 
-    // Same partition-scoped owner with a freshly renewed equal-scope capability CAN resume its own saga.
-    let scoped_a_renewed = server.issue_principal_with_scope(
+    // A successor in the starter's lineage can resume the saga.
+    let scoped_a_renewed = server.issue_principal_with_rotation(
         "scoped-owner",
         3600,
         3,
@@ -2795,6 +2812,7 @@ async fn unscoped_non_owner_cannot_hijack_partition_scoped_owners_blocked_author
             part_a,
         )]),
         true,
+        Some(scoped_a_short.capability_id()),
     );
     let resumed = server
         .service
@@ -3089,20 +3107,15 @@ async fn different_capability_cannot_take_over_a_running_saga_and_owner_can_stil
     admit_checkout_without_await(&server, &owner, saga_id, "checkout-f76-running", 710, 2).await;
     let before_resume = stored_saga(&server, saga_id);
 
-    let resumed = found_view(
-        server
-            .service
-            .resume_saga(
-                server.request_context(&narrower_same_principal, 4),
-                ResumeSagaRequest::new(saga_id),
-            )
-            .await
-            .expect("no-wider same-principal resume of a running saga stays authorised"),
-    );
-    assert_eq!(
-        resumed.lifecycle_status(),
-        SagaLifecycleStatusV1::RunningForward
-    );
+    let sibling_result = server
+        .service
+        .resume_saga(
+            server.request_context(&narrower_same_principal, 4),
+            ResumeSagaRequest::new(saga_id),
+        )
+        .await
+        .expect("scoped sibling resume result");
+    assert!(matches!(sibling_result, GetSagaResult::NotFound));
     assert_eq!(
         stored_saga(&server, saga_id)
             .retained_authority()
@@ -3117,9 +3130,6 @@ async fn different_capability_cannot_take_over_a_running_saga_and_owner_can_stil
         before_resume,
         "a different capability's resume of a running saga must change nothing"
     );
-    assert_eq!(resumed.revision(), before_resume.revision());
-    assert_eq!(resumed.fencing_token(), before_resume.fencing_token());
-
     // The original owner is not locked out by the narrower capability's resume.
     server
         .service
@@ -3210,7 +3220,13 @@ async fn no_wider_capability_replaces_retained_authority_only_when_blocked_autho
     let server = SagaTestServer::new("f76-blocked-narrower");
     let seeder = server.issue_principal("blocked-seeder", 3600, 1);
     seed_inventory_and_wallet(&server, &seeder).await;
-    let short_lived_owner = server.issue_principal("blocked-owner", 60, 2);
+    let short_lived_owner = server.issue_principal_with_scope(
+        "blocked-owner",
+        60,
+        2,
+        order_partition_scope(&server, 1),
+        true,
+    );
     let saga_id = SagaId::from_unix_milliseconds_and_random(712, [0x97; 10]).expect("saga id");
     admit_checkout_without_await(
         &server,
@@ -3241,18 +3257,19 @@ async fn no_wider_capability_replaces_retained_authority_only_when_blocked_autho
         SagaLifecycleStatusV1::BlockedAuthority
     );
 
-    let renewed_narrower = server.issue_principal_with_scope(
+    let successor = server.issue_principal_with_rotation(
         "blocked-owner",
         3600,
         5,
         order_partition_scope(&server, 1),
         true,
+        Some(short_lived_owner.capability_id()),
     );
     let resumed = found_view(
         server
             .service
             .resume_saga(
-                server.request_context(&renewed_narrower, 6),
+                server.request_context(&successor, 6),
                 ResumeSagaRequest::new(saga_id),
             )
             .await
@@ -3265,12 +3282,11 @@ async fn no_wider_capability_replaces_retained_authority_only_when_blocked_autho
     let replaced = stored_saga(&server, saga_id);
     assert_eq!(
         replaced.retained_authority().capability_id(),
-        renewed_narrower.capability_id(),
+        successor.capability_id(),
         "a blocked saga's retained authority is replaced by the no-wider capability"
     );
 
-    // The now-narrowed, running saga cannot be widened back by the same
-    // principal's unscoped capability.
+    // Separate unscoped authority must still pass the no-widen check.
     let widen_back =
         server.issue_principal_with_scope("blocked-owner", 3600, 7, PartitionScopeV1::All, true);
     let widen_err = server
@@ -3289,7 +3305,7 @@ async fn no_wider_capability_replaces_retained_authority_only_when_blocked_autho
         stored_saga(&server, saga_id)
             .retained_authority()
             .capability_id(),
-        renewed_narrower.capability_id()
+        successor.capability_id()
     );
 }
 

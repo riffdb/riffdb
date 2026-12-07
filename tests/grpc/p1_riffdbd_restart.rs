@@ -746,6 +746,7 @@ fn v1_saga_frame_crash_child() {
     let _ = riffdb_storage_api::SagaCoordinationRepository::admit_or_get_saga(
         &ports,
         &v1_fixture_saga(database_id),
+        riffdb_types::FieldId::new(1).unwrap(),
     );
     panic!("the armed crash after the journal commit did not run");
 }

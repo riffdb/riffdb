@@ -8,6 +8,21 @@ pub(super) fn saga_instance(
     saga_with_state(0x22, "order-1", revision, false)
 }
 
+fn replayable_saga_instance(
+    revision: riffdb_types::SagaRevision,
+) -> riffdb_types::StoredSagaInstanceV2 {
+    use riffdb_types::{CanonicalRecord, CanonicalValue, FieldId, encode_canonical_record};
+
+    let mut parts = saga_instance(revision).to_parts();
+    let input = CanonicalRecord::new(vec![(
+        FieldId::new(1).unwrap(),
+        CanonicalValue::Uuid(parts.saga_id.into_bytes()),
+    )])
+    .unwrap();
+    parts.saga_input_bytes = encode_canonical_record(&input).unwrap();
+    parts.build().unwrap()
+}
+
 fn saga_with_state(
     id_seed: u8,
     idempotency_key: &str,
@@ -204,8 +219,8 @@ fn saga_journal_crash_child() {
     let ports = open_operational_completed_fixture(
         RedbStore::open_with_test_controller(&path, controller).unwrap(),
     );
-    let initial = saga_instance(riffdb_types::SagaRevision::first());
-    let next = saga_instance(initial.revision().checked_next().unwrap());
+    let initial = replayable_saga_instance(riffdb_types::SagaRevision::first());
+    let next = replayable_saga_instance(initial.revision().checked_next().unwrap());
     assert!(matches!(
         ports
             .admit_or_get_saga(&initial, riffdb_types::FieldId::new(1).unwrap())
@@ -281,8 +296,8 @@ fn saga_journal_crashes_preserve_exact_state_and_v3_receipts() {
             assert_child_aborted(child.status, phase);
         }
         assert_eq!(reader_floor(), release_floor);
-        let initial = saga_instance(riffdb_types::SagaRevision::first());
-        let next = saga_instance(initial.revision().checked_next().unwrap());
+        let initial = replayable_saga_instance(riffdb_types::SagaRevision::first());
+        let next = replayable_saga_instance(initial.revision().checked_next().unwrap());
         let id = initial.saga_id();
         let expected_state = match saga_receipt_count {
             0 => None,
