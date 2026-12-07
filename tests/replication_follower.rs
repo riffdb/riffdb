@@ -33,6 +33,10 @@ mod export;
 mod follower_kill_restart;
 #[path = "replication_follower/follower_maintenance.rs"]
 mod follower_maintenance;
+// Fused consumer acknowledgement frames replicate and keep the ADR-0416 epoch (ADR-0421).
+#[cfg(feature = "test-fixtures")]
+#[path = "replication_follower/fused_acknowledgement_parity.rs"]
+mod fused_acknowledgement_parity;
 #[path = "replication_follower/history_oracle.rs"]
 mod history_oracle;
 #[path = "replication_follower/interrupted_restore.rs"]

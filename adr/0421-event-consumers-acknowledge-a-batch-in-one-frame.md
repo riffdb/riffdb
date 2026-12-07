@@ -35,11 +35,22 @@ obligations:
     package: WP-1017
     proof: client_acknowledges_a_pulled_batch_in_one_call
     says: The Rust SDK acknowledges a whole pull in one call and returns the typed per-lease answers; the single-delivery helper sends a batch of one.
-# Each obligation below is declared by WP-1018 when its proof lands, as ADR-0419 does; the accepted text is unchanged.
-# OBL-0421-6 (owner WP-1018, proof a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame): Under production durability an acknowledgement writes one journal frame holding Started, the consumer transition and Succeeded, and no separate audit frame; a request that changes nothing writes one fused audit pair; the census counts one group sync per acknowledgement.
-# OBL-0421-7 (owner WP-1018, proof batched_acknowledgement_crash_at_each_step_is_whole_or_absent): Kills before and after the frame's group sync, during and after its checkpoint leave, on each of two reopens, either the audit pair and the transition together or none of them, with one receipt and no commit, event or outcome.
-# OBL-0421-8 (owner WP-1018, proof follower_applies_fused_acknowledgement_frames_as_ordinary_history): After catch-up a follower's consumer, delivery and audit rows and receipt chain equal the primary's, and the ADR-0416 counter records no epoch move from fused frames.
-# OBL-0421-9 (owner WP-1018, proof a_consumer_acknowledging_each_pull_keeps_up_with_a_partition_under_32_writers): In release and debug, a serial consumer pulling up to 64 and acknowledging each pull in one request sustains at least twice its partition's event rate under 32 unpaced writers for 60 s, and its checkpoint reaches the head within 5 s of the load stopping.
+  - id: OBL-0421-6
+    package: WP-1018
+    proof: a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame
+    says: Under production durability an acknowledgement writes one journal frame holding Started, the consumer transition and Succeeded, and no separate audit frame; a request that changes nothing writes one fused audit pair; the census counts one group sync per acknowledgement.
+  - id: OBL-0421-7
+    package: WP-1018
+    proof: batched_acknowledgement_crash_at_each_step_is_whole_or_absent
+    says: Kills before and after the frame's group sync, during and after its checkpoint leave, on each of two reopens, either the audit pair and the transition together or none of them, with one receipt and no commit, event or outcome.
+  - id: OBL-0421-8
+    package: WP-1018
+    proof: follower_applies_fused_acknowledgement_frames_as_ordinary_history
+    says: After catch-up a follower's consumer, delivery and audit rows and receipt chain equal the primary's, and the ADR-0416 counter records no epoch move from fused frames.
+  - id: OBL-0421-9
+    package: WP-1018
+    proof: a_consumer_acknowledging_each_pull_keeps_up_with_a_partition_under_32_writers
+    says: In release and debug, a serial consumer pulling up to 64 and acknowledging each pull in one request sustains at least twice its partition's event rate under 32 unpaced writers for 60 s, and its checkpoint reaches the head within 5 s of the load stopping.
 review_triggers:
   - An acknowledgement request accepts more than 64 entries, entries of more than one consumer, or an entry without its own lease token, or any cumulative form that resolves an event whose lease the request does not carry.
   - One acknowledgement request produces more than one consumer transition frame, or its audit rows and transition commit in separate frames under the Standard profile.

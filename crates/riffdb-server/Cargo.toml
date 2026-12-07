@@ -196,6 +196,11 @@ path = "../../tests/event_consumers/batched_acknowledgement.rs"
 required-features = ["test-fixtures"]
 
 [[test]]
+name = "consumer_acknowledgement_keep_up"
+path = "../../tests/event_consumers/acknowledgement_keep_up.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
 name = "storage_capacity_refusals"
 path = "../../tests/storage_recovery/storage_capacity_refusals.rs"
 required-features = ["test-fixtures"]
@@ -208,6 +213,11 @@ required-features = ["test-fixtures"]
 [[test]]
 name = "journaled_outbox_crash"
 path = "../../tests/storage_recovery/journaled_outbox_crash.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "batched_acknowledgement_crash"
+path = "../../tests/storage_recovery/batched_acknowledgement_crash.rs"
 required-features = ["test-fixtures"]
 
 [[test]]
