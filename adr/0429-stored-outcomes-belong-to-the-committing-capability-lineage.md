@@ -17,13 +17,27 @@ amends:
 supersedes: []
 requirements: [RAP-007, DRV-001, CTX-005]
 packages: [WP-1029]
-obligations: []
-# Each obligation below is declared by WP-1029 when its proof lands, as ADR-0424 does; the accepted text is unchanged.
-# OBL-0429-1 (owner WP-1029, proof a_rotated_capability_recovers_its_predecessors_outcome): Through a real riffdbd, a capability rotated with riffdb capability rotate recovers, replays and looks up its predecessor's pending and complete outcomes.
-# OBL-0429-2 (owner WP-1029, proof a_sibling_capability_gets_key_reuse_for_a_held_key): Through a real riffdbd, a sibling capability of the same principal presenting a held key, with equal and different input, pending and complete, by retry, GetOutcome and RecoverOutcome, gets IdempotencyKeyReuse with KeyHeldByAnotherCapability, nothing committed and nothing released.
-# OBL-0429-3 (owner WP-1029, proof a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged): Through a real riffdbd and each SDK, a sibling capability that re-pulls a reacted item and reacts gets IdempotencyKeyReuse, the SDK acknowledges the item, and the reaction committed once.
-# OBL-0429-4 (owner WP-1029, proof a_store_written_under_the_previous_writer_identity_is_refused): A store, and a backup, written under the previous writer identity are refused before engine open with RDB-FORMAT-0101 unsupported_format, action create_new_database, and every file is unchanged.
-# OBL-0429-5 (owner WP-1029, proof a_rotation_with_unequal_grants_or_a_second_successor_is_refused): Through a real riffdbd, CreateCapability naming a predecessor with an unequal grant, one that already has a successor, or one revoked for a reason other than Replaced is refused InvalidArgument and creates nothing; a predecessor of another principal or tenant is refused the same way, and an expired predecessor with an equal grant is accepted.
+obligations:
+  - id: OBL-0429-1
+    package: WP-1029
+    proof: a_rotated_capability_recovers_its_predecessors_outcome
+    says: 'Through a real riffdbd, a capability rotated with riffdb capability rotate recovers, replays and looks up its predecessor''s pending and complete outcomes.'
+  - id: OBL-0429-2
+    package: WP-1029
+    proof: a_sibling_capability_gets_key_reuse_for_a_held_key
+    says: 'Through a real riffdbd, a sibling capability of the same principal presenting a held key, with equal and different input, pending and complete, by retry, GetOutcome and RecoverOutcome, gets IdempotencyKeyReuse with KeyHeldByAnotherCapability, nothing committed and nothing released.'
+  - id: OBL-0429-3
+    package: WP-1029
+    proof: a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged
+    says: 'Through a real riffdbd and each SDK, a sibling capability that re-pulls a reacted item and reacts gets IdempotencyKeyReuse, the SDK acknowledges the item, and the reaction committed once.'
+  - id: OBL-0429-4
+    package: WP-1029
+    proof: a_store_written_under_the_previous_writer_identity_is_refused
+    says: 'A store, and a backup, written under the previous writer identity are refused before engine open with RDB-FORMAT-0101 unsupported_format, action create_new_database, and every file is unchanged.'
+  - id: OBL-0429-5
+    package: WP-1029
+    proof: a_rotation_with_unequal_grants_or_a_second_successor_is_refused
+    says: 'Through a real riffdbd, CreateCapability naming a predecessor with an unequal grant, one that already has a successor, or one revoked for a reason other than Replaced is refused InvalidArgument and creates nothing; a predecessor of another principal or tenant is refused the same way, and an expired predecessor with an equal grant is accepted.'
 review_triggers:
   - A stored outcome or pending reservation is released to, or recovered by, a capability outside the committing lineage, or a different principal reads one.
   - Lineage can be set, widened or joined by anything but a rotation of the same principal and tenant with equal grants, recorded once at capability creation.

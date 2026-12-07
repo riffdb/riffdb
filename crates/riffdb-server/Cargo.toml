@@ -137,6 +137,10 @@ name = "p1_riffdbd_restart"
 path = "../../tests/grpc/p1_riffdbd_restart.rs"
 
 [[test]]
+name = "capability_lineage_outcomes"
+path = "../../tests/grpc/capability_lineage_outcomes.rs"
+
+[[test]]
 name = "offline_maintenance_recovery"
 path = "../../tests/maintenance/offline_maintenance_recovery.rs"
 
