@@ -57,6 +57,14 @@ slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
 path = "junit.xml"
 
 [[profile.ci.overrides]]
+# This daemon proof writes the full hidden ceiling into several populations
+# under Group durability. Reserve the runner for its bounded fixture workload.
+filter = 'binary_id(=riffdb-server::hidden_row_noninterference) & test(=a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress)'
+threads-required = "num-test-threads"
+priority = 100
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.ci.overrides]]
 # This campaign performs several complete bootstrap/recovery cycles and restarts
 # durable daemons with temporary TCP port release. Reserve the runner while
 # exercising the bounded lifecycle waits.

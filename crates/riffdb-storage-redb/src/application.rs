@@ -1174,6 +1174,11 @@ fn read_transaction_local_indexed_selection(
         }
         let mut snapshot =
             ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+        if filtered {
+            selection
+                .reserve_protected_dependencies(&mut snapshot)
+                .map_err(materialization_value)?;
+        }
         for (target, version) in passed_over {
             snapshot
                 .push_passed_over_selection_candidate(target, version)
@@ -1381,6 +1386,11 @@ fn read_transaction_local_indexed_selection(
     }
     let mut snapshot =
         ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+    if filtered {
+        selection
+            .reserve_protected_dependencies(&mut snapshot)
+            .map_err(materialization_value)?;
+    }
     for (index, target) in resolved.binding_targets().iter().enumerate() {
         let observation = match preloaded_selected.take() {
             Some(obs) if obs.target() == target => obs,

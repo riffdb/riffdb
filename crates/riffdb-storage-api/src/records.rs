@@ -616,6 +616,13 @@ impl StoredIndexEntryV2 {
         &self.partition_key
     }
 
+    pub(crate) fn into_policy_index_entry(self) -> crate::ProviderPolicyIndexEntryV1 {
+        crate::ProviderPolicyIndexEntryV1 {
+            key: self.key,
+            partition_key: self.partition_key,
+        }
+    }
+
     pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
         let covered_bytes = framed_bytes(self.covered.encoded.len())?;
         let binding_bytes = match &self.legacy_key_binding {
@@ -2704,8 +2711,20 @@ impl EncodedWriteSetUpperBound {
         classes: CommandWriteClassBreakdownV1,
         frame: CommandFrameBoundV1,
     ) -> Result<Self, StorageValueError> {
+        Self::new_with_frame_and_selection_reserve(classes, frame, 0)
+    }
+
+    pub(crate) fn new_with_frame_and_selection_reserve(
+        classes: CommandWriteClassBreakdownV1,
+        frame: CommandFrameBoundV1,
+        selection_reserve: usize,
+    ) -> Result<Self, StorageValueError> {
         let total = classes.total()?;
-        if total == 0 || total > MAX_COMMAND_WRITE_BYTES || frame.payload_bytes() < total {
+        if total == 0
+            || classes.commit() < selection_reserve
+            || total - selection_reserve > MAX_COMMAND_WRITE_BYTES
+            || frame.payload_bytes() < total
+        {
             return Err(StorageValueError::LimitExceeded);
         }
         Ok(Self {
@@ -4454,8 +4473,8 @@ fn atomic_semantic_breakdown(
     )
 }
 
-/// One semantic class's held hidden cascade bytes, withheld, and its
-/// relationships' reserve, charged in their place (ADR-0424 Amendment 7).
+/// One semantic class's hidden bytes withheld and any fixed cascade reserve
+/// charged in their place (ADR-0424 Amendment 7, ADR-0427 decision 7).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct WithheldClassCharge {
     withheld: usize,
@@ -4488,9 +4507,8 @@ impl WithheldClassCharge {
     }
 }
 
-/// A command's semantic charge for its held hidden cascade children: what
-/// each class withholds and what each relationship's reserve charges in its
-/// place, fixed before any sequence so the staged charge equals it.
+/// Hidden evidence withheld from the semantic write classes and the fixed
+/// cascade charges. Staging uses the same adjustments as presequence sizing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct CascadeSemanticChargeV1 {
     entities: WithheldClassCharge,
@@ -4509,6 +4527,20 @@ impl CascadeSemanticChargeV1 {
         withholding: &crate::CascadeWithholdingV1,
     ) -> Result<Self, StorageValueError> {
         let mut charge = Self::default();
+        let evaluated = intent.evaluated();
+        let validation = evaluated.validation_request();
+        if validation.selection_dependency_reserve().is_some() {
+            for target in validation.selection_only_targets() {
+                let expected = evaluated
+                    .read_dependencies()
+                    .entity_expectation(target)
+                    .ok_or(StorageValueError::IdentityMismatch)?;
+                charge.commit.withhold(read_dependency_semantic_bytes(
+                    target.key().as_bytes().len(),
+                    matches!(expected, ExpectedEntityState::Present(_)),
+                )?)?;
+            }
+        }
         let reserve = withholding.reserve();
         if reserve.is_empty() {
             return Ok(charge);
@@ -4520,9 +4552,8 @@ impl CascadeSemanticChargeV1 {
             vector_evidence,
             withholding,
         )?;
-        let evaluated = intent.evaluated();
         let binding = evaluated.post_image_schema_binding();
-        let hidden = evaluated.validation_request().hidden_cascade_targets();
+        let hidden = validation.hidden_cascade_targets();
         for (mutation, _) in evaluated
             .mutations()
             .iter()

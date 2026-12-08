@@ -1271,6 +1271,13 @@ pub struct ReadSnapshot {
     semantic_bytes: usize,
     cascade_withholding: CascadeWithholding,
     passed_over_selection_targets: Vec<EntityTarget>,
+    selection_dependency_reserve: Option<SelectionDependencyReserve>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SelectionDependencyReserve {
+    pub(crate) entity: EntityTypeId,
+    pub(crate) maximum_key_bytes: usize,
 }
 
 /// The cascade predecessors a snapshot holds outside its read charge, or
@@ -1380,6 +1387,7 @@ pub struct ReadSnapshotBuilder<'request> {
     semantic_bytes: usize,
     cascade_withholding: CascadeWithholding,
     passed_over_selection_targets: Vec<EntityTarget>,
+    selection_dependency_reserve: Option<SelectionDependencyReserve>,
 }
 
 /// Incremental materialization of one range inside a [`ReadSnapshotBuilder`].
@@ -1433,6 +1441,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             semantic_bytes,
             cascade_withholding: CascadeWithholding::for_request(request),
             passed_over_selection_targets: Vec::new(),
+            selection_dependency_reserve: None,
         })
     }
 
@@ -1553,6 +1562,12 @@ impl<'request> ReadSnapshotBuilder<'request> {
         }
         if self.passed_over_selection_targets.contains(&target) {
             return Err(StorageValueError::Duplicate);
+        }
+        if self.selection_dependency_reserve.is_some_and(|reserve| {
+            target.entity_type_id() != reserve.entity
+                || target.key().as_bytes().len() > reserve.maximum_key_bytes
+        }) {
+            return Err(StorageValueError::IdentityMismatch);
         }
         let dependency = ReadDependency::EntityObservation {
             target: target.clone(),
@@ -1788,6 +1803,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             semantic_bytes: self.semantic_bytes,
             cascade_withholding: self.cascade_withholding,
             passed_over_selection_targets: self.passed_over_selection_targets,
+            selection_dependency_reserve: self.selection_dependency_reserve,
         })
     }
 
@@ -2113,6 +2129,7 @@ impl ReadSnapshot {
             semantic_bytes,
             cascade_withholding,
             passed_over_selection_targets: Vec::new(),
+            selection_dependency_reserve: None,
         })
     }
 
@@ -2191,6 +2208,7 @@ impl ReadSnapshot {
             semantic_bytes: _,
             cascade_withholding,
             passed_over_selection_targets,
+            selection_dependency_reserve,
         } = self;
         let bindings = try_map_present_observations(
             bindings,
@@ -2229,6 +2247,7 @@ impl ReadSnapshot {
             semantic_bytes,
             cascade_withholding,
             passed_over_selection_targets,
+            selection_dependency_reserve,
         })
     }
 
@@ -2360,6 +2379,7 @@ impl ReadSnapshot {
             cascade_reserve: self.cascade_withholding.reserve,
             cascade_reserve_key_bytes: self.cascade_withholding.reserve_key_bytes,
             passed_over_selection_targets: self.passed_over_selection_targets.clone(),
+            selection_dependency_reserve: self.selection_dependency_reserve,
         }
     }
 }
@@ -2496,9 +2516,30 @@ pub struct ValidationReadRequest {
     cascade_reserve: usize,
     cascade_reserve_key_bytes: usize,
     passed_over_selection_targets: Vec<EntityTarget>,
+    selection_dependency_reserve: Option<SelectionDependencyReserve>,
 }
 
 impl ValidationReadRequest {
+    pub(crate) const fn selection_dependency_reserve(&self) -> Option<SelectionDependencyReserve> {
+        self.selection_dependency_reserve
+    }
+
+    pub(crate) fn selection_only_targets(&self) -> Vec<&EntityTarget> {
+        if self.passed_over_selection_targets.is_empty() {
+            return Vec::new();
+        }
+        let ordinary = self
+            .binding_targets
+            .iter()
+            .chain(&self.root_validation_targets)
+            .chain(&self.cascade_targets)
+            .collect::<std::collections::BTreeSet<_>>();
+        self.passed_over_selection_targets
+            .iter()
+            .filter(|target| !ordinary.contains(target))
+            .collect()
+    }
+
     /// The cascade children reserved against the count bounds in place of
     /// those discovered (ADR-0424 Amendment 6), or zero.
     #[must_use]

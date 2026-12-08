@@ -1796,27 +1796,17 @@ fn evaluated_fixed_semantic_bytes(
             })
             .ok_or(StorageValueError::SizeOverflow)?
     };
-    if !request.passed_over_selection_targets().is_empty() {
-        let explicit = request
-            .binding_targets()
-            .iter()
-            .chain(request.root_validation_targets())
-            .chain(request.cascade_targets())
-            .collect::<std::collections::BTreeSet<_>>();
-        for target in request.passed_over_selection_targets() {
-            if !explicit.contains(target)
-                && let Some(expected) = dependencies.entity_expectation(target)
-            {
-                withheld = withheld
-                    .checked_add(
-                        crate::ReadDependency::EntityObservation {
-                            target: target.clone(),
-                            expected,
-                        }
-                        .semantic_bytes()?,
-                    )
-                    .ok_or(StorageValueError::SizeOverflow)?;
-            }
+    for target in request.selection_only_targets() {
+        if let Some(expected) = dependencies.entity_expectation(target) {
+            withheld = withheld
+                .checked_add(
+                    crate::ReadDependency::EntityObservation {
+                        target: target.clone(),
+                        expected,
+                    }
+                    .semantic_bytes()?,
+                )
+                .ok_or(StorageValueError::SizeOverflow)?;
         }
     }
     plan.semantic_bytes()
@@ -1879,21 +1869,7 @@ fn validate_evaluated_snapshot_budget(
         .ok_or(StorageValueError::SizeOverflow)?;
     // Hidden selection witnesses have a sealed, independent bound. A
     // witness already represented by an ordinary target adds no dependency.
-    let selection_targets = validation_request.passed_over_selection_targets();
-    let selection_only = if selection_targets.is_empty() {
-        0
-    } else {
-        let ordinary_targets = validation_request
-            .binding_targets()
-            .iter()
-            .chain(validation_request.root_validation_targets())
-            .chain(validation_request.cascade_targets())
-            .collect::<std::collections::BTreeSet<_>>();
-        selection_targets
-            .iter()
-            .filter(|target| !ordinary_targets.contains(target))
-            .count()
-    };
+    let selection_only = validation_request.selection_only_targets().len();
     let dependencies = snapshot
         .read_dependencies()
         .as_slice()

@@ -3979,7 +3979,9 @@ fn admitted_indexed_relationship_exists<R: riffdb_storage_api::ProviderPolicySou
 #[cfg(all(test, feature = "test-fixtures"))]
 mod provider_policy_admission_tests {
     use super::*;
-    use riffdb_storage_api::{ProviderPolicySourceReaderV1, SnapshotIndexRangePageV1};
+    use riffdb_storage_api::{
+        ProviderPolicyIndexRangePageV1, ProviderPolicySourceReaderV1, SnapshotIndexRangePageV1,
+    };
     use riffdb_types::exact_provider_budget_v1::{
         EXACT_PROVIDER_BUDGET_BYTES, ProviderAllocationOwner, ProviderBudget,
     };
@@ -4008,7 +4010,7 @@ mod provider_policy_admission_tests {
             &self,
             _: &SnapshotIndexRangeRequestV1,
             _: &ProviderBudget,
-        ) -> Result<ProviderAllocationOwner<SnapshotIndexRangePageV1>, StorageError> {
+        ) -> Result<ProviderAllocationOwner<ProviderPolicyIndexRangePageV1>, StorageError> {
             panic!("unprotected policy cannot request relationship evidence")
         }
     }
@@ -4464,18 +4466,28 @@ contract TeamPolicy version 1 {
                 &self,
                 request: &SnapshotIndexRangeRequestV1,
                 budget: &ProviderBudget,
-            ) -> Result<ProviderAllocationOwner<SnapshotIndexRangePageV1>, StorageError>
+            ) -> Result<ProviderAllocationOwner<ProviderPolicyIndexRangePageV1>, StorageError>
             {
                 self.relationship_reads.fetch_add(1, Ordering::Relaxed);
                 let entries = if request.lower() == self.allowed_prefix.as_slice() {
+                    let encoded =
+                        riffdb_storage_api::encode_index_entry_v2(&self.allowed_index_entry)
+                            .unwrap();
+                    let decoded =
+                        riffdb_storage_api::decode_provider_policy_index_entry_admitted_v1(
+                            encoded.as_bytes(),
+                            budget,
+                        )
+                        .unwrap();
                     vec![EncodedPageItem::new(
-                        self.allowed_index_entry.clone(),
-                        EncodedContentCharge::new(64).unwrap(),
+                        (*decoded).clone(),
+                        EncodedContentCharge::new(encoded.as_bytes().len()).unwrap(),
                     )]
                 } else {
                     Vec::new()
                 };
-                let page = SnapshotIndexRangePageV1::new(request, entries, false).unwrap();
+                let page =
+                    ProviderPolicyIndexRangePageV1::new_policy(request, entries, false).unwrap();
                 let reservation = budget
                     .reserve(1024)
                     .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;

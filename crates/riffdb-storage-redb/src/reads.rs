@@ -273,6 +273,11 @@ fn read_indexed_selection_snapshot_from_access(
         }
         let mut snapshot =
             ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+        if filtered {
+            selection
+                .reserve_protected_dependencies(&mut snapshot)
+                .map_err(materialization_value)?;
+        }
         for (target, version) in passed_over {
             snapshot
                 .push_passed_over_selection_candidate(target, version)
@@ -436,6 +441,11 @@ fn read_indexed_selection_snapshot_from_access(
     }
     let mut snapshot =
         ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+    if filtered {
+        selection
+            .reserve_protected_dependencies(&mut snapshot)
+            .map_err(materialization_value)?;
+    }
     for (index, target) in resolved.binding_targets().iter().enumerate() {
         let observation = match preloaded_selected.take() {
             Some(obs) if obs.target() == target => obs,
@@ -2452,6 +2462,17 @@ mod tests {
             let mut table = write.open_table(SECONDARY_INDEXES).unwrap();
             for i in 1..=6 {
                 let record = filtered_row(i, 1, "budget");
+                let record = StoredIndexEntryV2::new(
+                    record.key().clone(),
+                    record.schema_binding().clone(),
+                    CanonicalRecord::new(vec![(
+                        riffdb_types::FieldId::new(1).unwrap(),
+                        riffdb_types::CanonicalValue::string("unrelated cover").unwrap(),
+                    )])
+                    .unwrap(),
+                    record.partition_key().clone(),
+                )
+                .unwrap();
                 let encoded = encode_index_entry_v2(&record).unwrap();
                 table
                     .insert(record.key().as_bytes(), encoded.as_bytes())
@@ -2492,7 +2513,20 @@ mod tests {
             let page = pinned
                 .read_provider_policy_index_range_v1(&request, &budget)
                 .unwrap();
-            assert!(*page == ordinary);
+            assert_eq!(page.next_after(), ordinary.next_after());
+            assert_eq!(page.entries().len(), ordinary.entries().len());
+            for (metadata, complete) in page.entries().iter().zip(ordinary.entries()) {
+                assert_eq!(metadata.value().key(), complete.value().key());
+                assert_eq!(
+                    metadata.value().partition_key(),
+                    complete.value().partition_key()
+                );
+                assert_eq!(
+                    metadata.encoded_content_charge(),
+                    complete.encoded_content_charge()
+                );
+                assert!(!complete.value().test_has_materialized_cover());
+            }
             keys.extend(
                 page.entries()
                     .iter()

@@ -351,12 +351,12 @@ fn entry_lookups(
     Ok((primary, read))
 }
 
-/// The closed deduplicated policy request for every entry, plus the positional
+/// The deduplicated policy lookups for every entry, plus the positional
 /// map back to each entry's lookups.
-fn deduplicated_policy_request(
+fn deduplicated_policy_lookups(
     context: &AuthorizedCommandRowPolicyContextV1,
     entries: &[ObservationEntry],
-) -> Result<(TransactionCurrentPolicyRequestV1, Vec<usize>), ()> {
+) -> Result<(Vec<TransactionCurrentPolicyLookupV1>, Vec<usize>), ()> {
     let mut unique = Vec::new();
     let mut positions = Vec::new();
     for entry in entries {
@@ -377,15 +377,7 @@ fn deduplicated_policy_request(
             positions.push(index);
         }
     }
-    let request = TransactionCurrentPolicyRequestV1::new(
-        context
-            .internal_authority()
-            .internal_principal()
-            .capability_id(),
-        unique,
-    )
-    .map_err(|_| ())?;
-    Ok((request, positions))
+    Ok((unique, positions))
 }
 
 /// The closed policy request for every entry, in entry order.
@@ -1173,32 +1165,50 @@ pub(crate) fn recheck_observations(
     let Some(context) = context else {
         return Ok(ObservationRecheck::Denied);
     };
-    let (request, positions) = deduplicated_policy_request(context, &decisions.entries)
+    let capability_id = context
+        .internal_authority()
+        .internal_principal()
+        .capability_id();
+    let (lookups, positions) = deduplicated_policy_lookups(context, &decisions.entries)
         .map_err(|()| ObservationRecheckError::Integrity)?;
-    let (state, whole) = match read(&request) {
-        Ok(state) => (state, true),
-        // One probe matches more entries than the evidence bound. Read the
-        // capability alone and each entry's evidence alone, deciding the
-        // over-wide entry exactly as the read view did.
-        Err(error) if error.kind() == StorageErrorKind::LimitExceeded => (
-            read(&policy_request(context, &[]).map_err(|()| ObservationRecheckError::Integrity)?)
-                .map_err(ObservationRecheckError::Storage)?,
-            false,
-        ),
-        Err(error) => return Err(ObservationRecheckError::Storage(error)),
+    let has_current_authority = |state: &TransactionCurrentPolicyStateV1| {
+        state
+            .capability()
+            .is_some_and(|capability| capability_matches_policy_context(context, capability))
     };
-    if !state
-        .capability()
-        .is_some_and(|capability| capability_matches_policy_context(context, capability))
-    {
-        return Ok(ObservationRecheck::Denied);
+    let mut relationships = Vec::with_capacity(lookups.len());
+    let mut whole = true;
+    // Hidden selection witnesses have their own ceiling. Keep each storage
+    // request within its existing bound and recheck all batches in this same
+    // transaction. Even a policy with no probes rechecks the capability.
+    let batches = lookups
+        .chunks(riffdb_storage_api::MAX_VALIDATION_TARGETS)
+        .chain(lookups.is_empty().then_some(&[][..]));
+    for batch in batches {
+        let request = TransactionCurrentPolicyRequestV1::new(capability_id, batch.to_vec())
+            .map_err(|_| ObservationRecheckError::Integrity)?;
+        match read(&request) {
+            Ok(state) => {
+                if !has_current_authority(&state) {
+                    return Ok(ObservationRecheck::Denied);
+                }
+                if state.relationship_exists().len() != batch.len() {
+                    return Err(ObservationRecheckError::Integrity);
+                }
+                relationships.extend_from_slice(state.relationship_exists());
+            }
+            Err(error) if error.kind() == StorageErrorKind::LimitExceeded => {
+                whole = false;
+                break;
+            }
+            Err(error) => return Err(ObservationRecheckError::Storage(error)),
+        }
     }
     let outcomes = if whole {
         let mut expanded = Vec::with_capacity(positions.len());
         for index in positions {
             expanded.push(
-                *state
-                    .relationship_exists()
+                *relationships
                     .get(index)
                     .ok_or(ObservationRecheckError::Integrity)?,
             );
@@ -1206,6 +1216,14 @@ pub(crate) fn recheck_observations(
         decide(context, &decisions.entries, &expanded)
             .map_err(|()| ObservationRecheckError::Integrity)?
     } else {
+        // An over-wide relationship probe is decided like it was in the
+        // read view. Reload the capability and evaluate each entry separately.
+        let request =
+            policy_request(context, &[]).map_err(|()| ObservationRecheckError::Integrity)?;
+        let state = read(&request).map_err(ObservationRecheckError::Storage)?;
+        if !has_current_authority(&state) {
+            return Ok(ObservationRecheck::Denied);
+        }
         let mut outcomes = Vec::with_capacity(decisions.entries.len());
         for entry in &decisions.entries {
             let entries = std::slice::from_ref(entry);

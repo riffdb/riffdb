@@ -24,7 +24,7 @@ pub struct IndexedSelectionRequest {
 }
 
 impl IndexedSelectionRequest {
-    /// Lowers a checked selector with its input-derived prefix and partition.
+    /// Lowers a checked selector with its input-derived prefix and partition route.
     pub fn from_plan(
         plan: &CommandPlan,
         schema: &SchemaIr,
@@ -40,6 +40,18 @@ impl IndexedSelectionRequest {
         let entity = schema
             .entity(binding.entity_type())
             .ok_or(StorageValueError::IdentityMismatch)?;
+        // A companion binding can supply the command's locality aggregate.
+        // The selector's entries and epoch are namespaced by its own aggregate.
+        let owner = schema
+            .aggregate_for_entity(entity.id())
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        let partition = if partition.aggregate_type_id() == owner.id() {
+            partition
+        } else {
+            schema
+                .rebind_partition_key(&partition, owner.id())
+                .ok_or(StorageValueError::IdentityMismatch)?
+        };
         let index = entity
             .indexes()
             .iter()
@@ -80,6 +92,25 @@ impl IndexedSelectionRequest {
             pinned_candidate: None,
             candidate_window: false,
         })
+    }
+
+    /// Fixes the private write reservation for a protected selector before
+    /// retaining its witnesses, even if the window contains no hidden rows.
+    pub fn reserve_protected_dependencies(
+        &self,
+        snapshot: &mut ReadSnapshotBuilder<'_>,
+    ) -> Result<(), StorageValueError> {
+        if snapshot.request.plan.command_plan_hash() != self.plan_hash
+            || snapshot.selection_dependency_reserve.is_some()
+            || !snapshot.passed_over_selection_targets.is_empty()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        snapshot.selection_dependency_reserve = Some(SelectionDependencyReserve {
+            entity: self.entity.id(),
+            maximum_key_bytes: self.entity.primary_key().maximum_encoded_bytes(),
+        });
+        Ok(())
     }
 
     /// Whether this request discovers a bounded `mutate any` candidate window (`ADR-0333`, `ADR-0425`).

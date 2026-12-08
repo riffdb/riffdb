@@ -143,6 +143,35 @@ pub fn decode_provider_index_record_admitted_v1(
     work.commit_value(record).map_err(Into::into)
 }
 
+/// Verify an index row for a relationship probe and retain only its exact key
+/// and partition. The ordinary mapper checks the encoded cover's canonical
+/// shape without reconstructing its native values.
+#[doc(hidden)]
+pub fn decode_provider_policy_index_entry_admitted_v1(
+    encoded: &[u8],
+    budget: &ProviderBudget,
+) -> Result<ProviderAllocationOwner<crate::ProviderPolicyIndexEntryV1>, ProviderRecordDecodeErrorV1>
+{
+    let input = inspect_provider_source_decode_v1::<wire::StoredIndexEntryV2>(encoded)
+        .map_err(DurableCodecError::from_decode_envelope)?;
+    let maximum = u64::try_from(encoded.len())
+        .ok()
+        .and_then(|bytes| bytes.checked_mul(8))
+        .and_then(|bytes| bytes.checked_add(32 * 1024))
+        .ok_or(BudgetUnavailable)?;
+    let work = budget.reserve(maximum)?;
+    let mut scratch = ProviderDecodeScratchV1::new(encoded.len(), budget)?;
+    let message = input.decode_with_scratch(&mut scratch)?;
+    let entry =
+        super::application::index_entry_from_proto((*message).clone())?.into_policy_index_entry();
+    drop(message);
+    drop(scratch);
+    let retained = (entry.key().as_bytes().len() + entry.partition_key().as_bytes().len()) as u64;
+    work.retain(2 * retained + 2048)?
+        .commit_value(entry)
+        .map_err(Into::into)
+}
+
 /// Decode index-generation source metadata with the ordinary target/binding
 /// mapper and caller-admitted canonical scratch on both framing variants.
 #[doc(hidden)]

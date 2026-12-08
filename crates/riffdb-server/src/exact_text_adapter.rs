@@ -4880,7 +4880,7 @@ fn authorize_provider_projected_candidates(
             budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
         ) -> Result<
             riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<
-                riffdb_storage_api::SnapshotIndexRangePageV1,
+                riffdb_storage_api::ProviderPolicyIndexRangePageV1,
             >,
             riffdb_storage_api::StorageError,
         > {
