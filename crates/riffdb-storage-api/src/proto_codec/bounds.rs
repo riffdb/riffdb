@@ -1121,7 +1121,8 @@ pub fn command_write_set_upper_bound_with_audits_v1(
         }))?
         .checked_add(sum_sizes(charged_mutations().map(|mutation| {
             sizing_chain_head_charge(
-                entity_target_to_proto(mutation.post_image().target()).encoded_len(),
+                entity_target_to_proto(mutation.target()).encoded_len(),
+                post_image_version(mutation),
             )
         }))?)
         .ok_or_else(DurableCodecError::invariant)?
@@ -1135,7 +1136,7 @@ pub fn command_write_set_upper_bound_with_audits_v1(
                 bytes_field_len(5, 0),
             ])?;
             sizing_charge_len(ENTITY, entity)?
-                .checked_add(sizing_chain_head_charge(target_len)?)
+                .checked_add(sizing_chain_head_charge(target_len, None)?)
                 .ok_or_else(DurableCodecError::invariant)
         }))?)
         .ok_or_else(DurableCodecError::invariant)?
@@ -1225,10 +1226,18 @@ pub fn command_write_set_upper_bound_with_audits_v1(
             .map(|mutation| {
                 sizing_capsule_entity_transition(
                     entity_target_to_proto(mutation.target()).encoded_len(),
+                    mutation
+                        .expected_version()
+                        .map(riffdb_types::EntityVersion::get),
+                    post_image_version(mutation),
                 )
             })
             .chain(repeat_reserved(reserve, |relationship| {
-                sizing_capsule_entity_transition(ReservedChild::new(relationship).target_len)
+                sizing_capsule_entity_transition(
+                    ReservedChild::new(relationship).target_len,
+                    Some(MAXIMUM_WIDTH_U64),
+                    None,
+                )
             }))
             .chain(charged_epoch_payloads().map(|payload| {
                 let transition = sum_proto_fields([
@@ -1309,31 +1318,55 @@ fn command_frame_bound(
     CommandFrameBoundV1::new(journal_mutations, payload).map_err(|_| DurableCodecError::invariant())
 }
 
-fn sizing_live_chain_state_len() -> Result<usize, DurableCodecError> {
-    sum_proto_fields([
-        varint_field_len(1, 2_u32),
-        varint_field_len(2, MAXIMUM_WIDTH_U64),
-        bytes_field_len(3, SIZING_ENTITY_RECORD_HASH.len()),
-    ])
+fn post_image_version(mutation: &EntityMutation) -> Option<u64> {
+    match mutation {
+        EntityMutation::Create(_) => Some(riffdb_types::EntityVersion::first().get()),
+        EntityMutation::Replace {
+            expected_version, ..
+        } => Some(expected_version.get().saturating_add(1)),
+        EntityMutation::Delete { .. } => None,
+    }
 }
 
-fn sizing_capsule_entity_transition(target_len: usize) -> Result<usize, DurableCodecError> {
-    let live_state = sizing_live_chain_state_len()?;
+fn sizing_chain_state_len(version: Option<u64>) -> Result<usize, DurableCodecError> {
+    match version {
+        Some(version) => sum_proto_fields([
+            varint_field_len(1, 2_u32),
+            varint_field_len(2, version),
+            bytes_field_len(3, SIZING_ENTITY_RECORD_HASH.len()),
+        ]),
+        // A deleted or never-existing state carries only its one-byte enum.
+        None => varint_field_len(1, 3_u32),
+    }
+}
+
+fn sizing_capsule_entity_transition(
+    target_len: usize,
+    prior_version: Option<u64>,
+    next_version: Option<u64>,
+) -> Result<usize, DurableCodecError> {
+    let ordinal = u64::try_from(crate::MAX_ENTITY_MUTATIONS - 1)
+        .map_err(|_| DurableCodecError::invariant())?;
     let transition = sum_proto_fields([
         varint_field_len(1, MAXIMUM_WIDTH_U64),
-        varint_field_len(2, u32::MAX),
+        varint_field_len(2, ordinal),
         message_field_len(3, target_len),
-        message_field_len(4, live_state),
+        message_field_len(4, sizing_chain_state_len(prior_version)?),
+        // A create can reuse a deleted identity with a prior chain revision
+        // and hash, even though there is no prior live entity version.
         varint_field_len(5, MAXIMUM_WIDTH_U64),
         bytes_field_len(6, 32),
-        message_field_len(7, live_state),
+        message_field_len(7, sizing_chain_state_len(next_version)?),
         bytes_field_len(8, 32),
     ])?;
     message_field_len(5, transition)
 }
 
-fn sizing_chain_head_charge(target_len: usize) -> Result<usize, DurableCodecError> {
-    let state = sizing_live_chain_state_len()?;
+fn sizing_chain_head_charge(
+    target_len: usize,
+    version: Option<u64>,
+) -> Result<usize, DurableCodecError> {
+    let state = sizing_chain_state_len(version)?;
     let payload = sum_proto_fields([
         message_field_len(1, target_len),
         varint_field_len(2, MAXIMUM_WIDTH_U64),
