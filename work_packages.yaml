@@ -46783,6 +46783,33 @@ work_packages:
     interface_safety: No request field, flag, tool argument, option or contract construct can raise a hidden-work ceiling, opt out of per-caller ranks, or learn a hidden row's count, position or key beyond decision 5.
     scale: Hidden work per request is bounded by a fixed ceiling per surface and per-commit rank mapping by MAX_EVENT_INTENTS; nothing scales with hidden population.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-07'
+    requirements_satisfied: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
+    evidence: >-
+      The six ADR-0427 obligation proofs failed on the unfixed code and passed
+      on the accepted implementation. Real daemon proofs cover hidden work,
+      continuation, caller-relative positions, protected exports and consumer
+      acknowledgement under Group durability. Compiler and transport proofs
+      cover the alignment warning and bounded_progress parity. Public Group
+      regressions prove relationship coverage, multi-aggregate selection,
+      writer probe batching, complete capsule reservations and durable
+      witness retention at the ordinary write-size limit. All 31 steps of
+      WP-1026 acceptance passed against main, including 9,303 nextest cases.
+      The SDK, generated artifacts, and packaging checks passed with the
+      reviewed Todos fixture. The writer stays at 8.
+    decisions_taken:
+    - Use the accepted independent hidden-work ceilings and opaque continuations.
+    - Release per-caller ranks and preserve canonical stored event positions.
+    - Retain exact protected selection witnesses and reserve physical frame space independently of hidden population.
+    - Materialize only policy operands until admission and verify unrelated encoded bodies without reconstructing their values.
+    - Warn about policy alignment without changing compiled bundle identity.
+    hazards: >-
+      Protected operations with continuations may answer bounded_progress.
+      Consumers should use the returned opaque continuation and the ranks
+      issued to their authorized context. The threat model lists accepted
+      inferences and alignment guidance.
 - id: WP-1029
   name: Stored outcomes are released only to the committing capability lineage
   tier: guarantee
