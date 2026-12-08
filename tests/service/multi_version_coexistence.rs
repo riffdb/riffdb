@@ -274,7 +274,7 @@ fn with_name_probe_saga(contract: &str, command: &str, outcome: &str) -> String 
 /// `scope_blocked` sagas are parked on a step their live, org_a-scoped
 /// capability can never be authorized for, with step 1 committed; each owner
 /// cancels its own. `revoked` is parked the same way because its capability
-/// was revoked; a capability of the same owner cancels it. On a catalog V2
+/// was revoked; its successor in the starter lineage cancels it. On a catalog V2
 /// store cancel rebinds the saga to that no-wider capability; on a catalog V3
 /// store cancel changes no authority and the compensation runs under the
 /// revoked capability pinned on step 1. One cancel each drops the blocked
@@ -339,9 +339,8 @@ async fn a_blocked_authority_saga_terminates_after_cancel_and_unblocks_retire_be
         "retire-before 2 must refuse while the revoked-capability v1 saga is BlockedAuthority"
     );
 
-    // The saga's own capability is revoked. A capability of the same owner
-    // that is no wider cancels it; cancel rebinds the saga to that capability,
-    // so the compensation it owes runs and one cancel terminates it.
+    // The saga's successor in the starter lineage cancels it. Compensation
+    // uses the authority pinned to the committed step.
     let (revoked_saga_id, renewed, revoked_delta_a) = revoked;
     let cancelled = sagas
         .cancel_saga(revoked_saga_id, budget(), renewed)
@@ -665,17 +664,6 @@ async fn run_multi_version_coexistence_in(
         )?;
         let (_saga_revoked_app, meta_revoked) = ws.connect_app_client(&revoked_saga_cred).await?;
         let revoked_saga_id = uuid_str(504);
-        let revoked_renewed_cred = create_org_scoped_saga_credential(
-            ws,
-            aggregate_type_id,
-            uuid_bytes_for(org_a),
-            credit_stable_id,
-            "saga-revoked-owner",
-            "org-a-saga-revoked-renewed",
-            None,
-        )?;
-        let (_saga_revoked_renewed_app, meta_revoked_renewed) =
-            ws.connect_app_client(&revoked_renewed_cred).await?;
         saga_barrier.hold_forward_step(&revoked_saga_id, 1);
         let started_revoked_saga = raw_client
             .start_saga(
@@ -713,21 +701,33 @@ async fn run_multi_version_coexistence_in(
         saga_barrier
             .wait_forward_step_held(&revoked_saga_id, 1)
             .await?;
+        let revoked_renewed_cred = ws.root().join("org-a-saga-revoked-successor.credential");
         require_cli_success(
             run_cli(
                 [
                     "--config".into(),
                     ws.operator_config_path.clone().into_os_string(),
                     "capability".into(),
-                    "revoke".into(),
+                    "rotate".into(),
                     revoked_capability_id.into(),
-                    "--reason".into(),
-                    "requested".into(),
+                    "--inventory-file".into(),
+                    ws.root()
+                        .join("org-a-saga-revoked.credential.inventory.json")
+                        .into_os_string(),
+                    "--request".into(),
+                    ws.root().join("org-a-saga-revoked-cap.json").into_os_string(),
+                    "--ttl-ms".into(),
+                    "3600000".into(),
+                    "--credential-output".into(),
+                    revoked_renewed_cred.clone().into_os_string(),
+                    "--revoke-old".into(),
                 ],
                 None,
             )?,
-            "revoke the v1 saga owner's capability",
+            "rotate and revoke the v1 saga owner's capability",
         )?;
+        let (_saga_revoked_renewed_app, meta_revoked_renewed) =
+            ws.connect_app_client(&revoked_renewed_cred).await?;
         saga_barrier.release_forward_step(&revoked_saga_id, 1);
         let revoked_parked = raw_client
             .await_saga(
