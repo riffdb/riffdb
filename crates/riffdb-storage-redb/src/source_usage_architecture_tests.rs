@@ -1017,8 +1017,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1016: the off-lease headroom check prepares a
         // checkpoint only when rotation names are free. The actual write
         // obtains the same lease and performs the same authoritative writes.
+        // Renewed for WP-1026 (ADR-0427). The crate-private provider visitor
+        // re-export uses an existing read-only table and captured overlay.
+        // The Source-absence and Fresh-guard arguments continue to apply.
         "store.rs",
-        "33e8e6b035b6462f72d36ff699b35f6a4f0b3560a50f042686167264a9e46aa5",
+        "d55e051501d83730e5a50041ce3e796a49c344618ca18829c5ca47dcbc727fce",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
