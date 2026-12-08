@@ -3822,7 +3822,7 @@ const fn limit_exceeded() -> StorageError {
 }
 
 /// Evaluate the ordinary policy kernel on admitted rows from one captured view.
-/// All observations and evaluation scratch remain owned until final proof settlement.
+/// Each row's scratch retires after its decision. The final owner holds only the proof.
 #[doc(hidden)]
 pub fn authorize_provider_projected_candidates_admitted_v1<
     R: riffdb_storage_api::ProviderPolicySourceReaderV1,
@@ -3857,16 +3857,19 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
             .ok_or_else(unavailable)?;
         maximum = maximum.checked_add(bytes).ok_or_else(unavailable)?;
     }
-    // Declaration order matters on failure: observations are destroyed before
-    // the construction reservation. Final settlement transfers only the proof.
+    // The bounded lookup cache lives until proof settlement. Per-candidate
+    // scratch and projected business values are released after each decision.
+    const MAX_CACHED_RELATIONSHIPS: usize = 256;
     let mut work = budget.reserve(maximum).map_err(|_| unavailable())?;
     let mut relationship_cache = BTreeMap::new();
-    let mut observations = Vec::with_capacity(candidates.len());
+    let mut admission = policy.begin_projected_candidate_admission(entity);
     let requested = policy.read_field_ids(entity);
     for key in candidates {
         let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
         let Some(record) = snapshot.read_provider_entity_record_v1(&target, budget)? else {
-            observations.push(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
+            admission
+                .observe(ProjectedPolicyCandidateObservationV1::missing(key.clone()))
+                .map_err(map_projected_admission_error)?;
             continue;
         };
         let capacity = riffdb_types::inspect_canonical_projection_capacity_v1(
@@ -3874,9 +3877,12 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
             &requested,
         )
         .map_err(|_| corrupt())?;
-        work.absorb(budget.reserve(capacity).map_err(|_| unavailable())?)
+        let _projection_work = (capacity != 0)
+            .then(|| budget.reserve(capacity))
+            .transpose()
             .map_err(|_| unavailable())?;
         let row = record.project_fields(&requested).map_err(|_| corrupt())?;
+        drop(record);
         let additional = policy
             .provider_work_bound_v1(
                 entity,
@@ -3884,8 +3890,7 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
                 work.inspection_scope().map_err(|_| unavailable())?,
             )
             .map_err(|_| unavailable())?;
-        work.absorb(budget.reserve(additional).map_err(|_| unavailable())?)
-            .map_err(|_| unavailable())?;
+        let _policy_work = budget.reserve(additional).map_err(|_| unavailable())?;
         let lookups = policy
             .relationship_lookups(entity, &row)
             .map_err(|_| invariant())?;
@@ -3897,19 +3902,29 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
                     return Ok(*exists);
                 }
                 let exists = admitted_indexed_relationship_exists(snapshot, &cache_key.0, budget)?;
-                relationship_cache.insert(cache_key, exists);
+                if relationship_cache.len() < MAX_CACHED_RELATIONSHIPS {
+                    // Admit the retained probe buffers and an upper bound for
+                    // its tree node before transferring it into the cache.
+                    let bytes = (cache_key.0.partition().as_bytes().len()
+                        + cache_key.0.index_prefix().len()) as u64
+                        * 4
+                        + 4 * 1024;
+                    work.absorb(budget.reserve(bytes).map_err(|_| unavailable())?)
+                        .map_err(|_| unavailable())?;
+                    relationship_cache.insert(cache_key, exists);
+                }
                 Ok(exists)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        observations.push(ProjectedPolicyCandidateObservationV1::current(
-            key.clone(),
-            row,
-            evidence,
-        ));
+        admission
+            .observe(ProjectedPolicyCandidateObservationV1::current(
+                key.clone(),
+                row,
+                evidence,
+            ))
+            .map_err(map_projected_admission_error)?;
     }
-    let proof = policy
-        .authorize_projected_candidates(entity, observations)
-        .map_err(map_projected_admission_error)?;
+    let proof = admission.finish();
     // Release query-local lookup scratch while its construction reservation
     // still covers it. Settlement retains only the returned admission proof.
     drop(relationship_cache);
