@@ -1231,7 +1231,10 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
     let map_error = err_arm
         .find("return Err(match error {")
         .expect("execution error maps to a typed live query closure");
-    assert!(recheck < map_error, "the definition check precedes the closure");
+    assert!(
+        recheck < map_error,
+        "the definition check precedes the closure"
+    );
 
     let event_tail = EVENT_SOURCE
         .split_once("wait_for_tail_notification(")

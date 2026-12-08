@@ -1876,11 +1876,30 @@ fn validate_evaluated_snapshot_budget(
         .checked_add(validation_request.root_validation_targets().len())
         .and_then(|value| value.checked_add(cascade_count))
         .and_then(|value| value.checked_add(validation_request.range_targets().len()))
-        .and_then(|value| {
-            value.checked_add(validation_request.passed_over_selection_targets().len())
-        })
         .ok_or(StorageValueError::SizeOverflow)?;
-    let dependencies = snapshot.read_dependencies().as_slice().len();
+    // Hidden selection witnesses have a sealed, independent bound. A
+    // witness already represented by an ordinary target adds no dependency.
+    let selection_targets = validation_request.passed_over_selection_targets();
+    let selection_only = if selection_targets.is_empty() {
+        0
+    } else {
+        let ordinary_targets = validation_request
+            .binding_targets()
+            .iter()
+            .chain(validation_request.root_validation_targets())
+            .chain(validation_request.cascade_targets())
+            .collect::<std::collections::BTreeSet<_>>();
+        selection_targets
+            .iter()
+            .filter(|target| !ordinary_targets.contains(target))
+            .count()
+    };
+    let dependencies = snapshot
+        .read_dependencies()
+        .as_slice()
+        .len()
+        .checked_sub(selection_only)
+        .ok_or(StorageValueError::IdentityMismatch)?;
     let dependency_count = if reserve == 0 {
         dependencies
     } else {

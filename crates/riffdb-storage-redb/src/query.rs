@@ -37,8 +37,8 @@ use riffdb_storage_api::{
     StorageError, StorageErrorKind, VectorObservationTargetV1,
 };
 use riffdb_types::{
-    ApplicationRoleHash, CanonicalRecord, CanonicalValue, ContractLineage, EntityKey, EntityTypeId,
-    FieldId, IndexEntryKey, IndexId,
+    ApplicationRoleHash, CanonicalValue, ContractLineage, EntityKey, EntityTypeId, FieldId,
+    IndexEntryKey, IndexId,
 };
 
 use crate::codec::{
@@ -1260,10 +1260,8 @@ impl RedbQueryView<'_> {
                     }
                     let record = self.read_entity(&target)?.ok_or_else(corrupt)?;
                     let null_fill = plan.resolve_null_fill(&record)?;
-                    let policy_row = normalized_policy_record(&record, null_fill)?;
                     let policy_started = self.profile.as_ref().map(|_| Instant::now());
-                    let allowed =
-                        self.allows_policy_record(policy, step.internal_entity_id(), &policy_row)?;
+                    let allowed = self.allows_policy_record(policy, &record, null_fill)?;
                     if let (Some(profile), Some(started)) = (self.profile.as_mut(), policy_started)
                     {
                         profile.stage_ns[ROW_POLICY] =
@@ -1592,9 +1590,8 @@ impl RedbQueryView<'_> {
             return Ok(None);
         };
         let null_fill = plan.resolve_null_fill(&record)?;
-        let policy_row = normalized_policy_record(&record, null_fill)?;
         let policy_started = self.profile.as_ref().map(|_| Instant::now());
-        let allowed = self.allows_policy_record(policy, step.internal_entity_id(), &policy_row)?;
+        let allowed = self.allows_policy_record(policy, &record, null_fill)?;
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), policy_started) {
             profile.stage_ns[ROW_POLICY] =
                 profile.stage_ns[ROW_POLICY].saturating_add(elapsed_nanos(started));
@@ -1616,17 +1613,21 @@ impl RedbQueryView<'_> {
     fn allows_policy_record(
         &mut self,
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
-        entity: riffdb_types::EntityTypeId,
-        row: &riffdb_types::CanonicalRecord,
+        record: &riffdb_storage_api::StoredEntityRecordV1,
+        null_fill: &[FieldId],
     ) -> Result<bool, StorageError> {
         let Some(policy) = policy else {
             return Ok(true);
         };
+        let entity = record.target().entity_type_id();
         if !policy.protects(entity) {
             return Ok(true);
         }
+        let row = record
+            .project_fields_with_null_fill(&policy.read_field_ids(entity), null_fill)
+            .map_err(|_| corrupt())?;
         let lookups = policy
-            .relationship_lookups(entity, row)
+            .relationship_lookups(entity, &row)
             .map_err(|_| invariant())?;
         let mut evidence = Vec::with_capacity(lookups.len());
         for lookup in lookups {
@@ -1639,7 +1640,7 @@ impl RedbQueryView<'_> {
             self.relationship_cache.insert(cache_key, exists);
             evidence.push(exists);
         }
-        match policy.allows(entity, row, &evidence) {
+        match policy.allows(entity, &row, &evidence) {
             riffdb_policy::RowPolicyVerdictV1::Allow => Ok(true),
             riffdb_policy::RowPolicyVerdictV1::Deny => Ok(false),
             riffdb_policy::RowPolicyVerdictV1::Integrity => Err(invariant()),
@@ -1955,30 +1956,6 @@ fn extract_covered_field_v1(
             .map(|(_, value)| value.clone())
             .ok_or_else(corrupt)
     }
-}
-
-fn normalized_policy_record<'a>(
-    record: &'a riffdb_storage_api::StoredEntityRecordV1,
-    null_fill: &[FieldId],
-) -> Result<std::borrow::Cow<'a, CanonicalRecord>, StorageError> {
-    if null_fill.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed(record.fields()));
-    }
-    let existing = record.fields().fields();
-    let mut merged = Vec::with_capacity(existing.len().saturating_add(null_fill.len()));
-    merged.extend(existing.iter().cloned());
-    for field_id in null_fill {
-        if existing
-            .binary_search_by_key(&field_id.get(), |(id, _)| id.get())
-            .is_err()
-        {
-            merged.push((*field_id, CanonicalValue::Null));
-        }
-    }
-    merged.sort_by_key(|(id, _)| id.get());
-    CanonicalRecord::new(merged)
-        .map(std::borrow::Cow::Owned)
-        .map_err(|_| corrupt())
 }
 
 const fn invariant() -> StorageError {

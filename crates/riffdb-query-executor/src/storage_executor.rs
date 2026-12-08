@@ -24,7 +24,7 @@ use riffdb_storage_api::{
     VectorEvidenceIndexEntryV1, VectorEvidenceIndexScanRequestV1, VectorObservationTargetV1,
 };
 use riffdb_types::{
-    ApplicationRoleHash, CanonicalRecord, CanonicalValue, ContractBundleHash, ContractLineage,
+    ApplicationRoleHash, CanonicalValue, ContractBundleHash, ContractLineage,
     EVENT_HIDDEN_WORK_CEILING, EntityKey, EntityTypeId, EventId, EventRankPrefixV1, FieldId,
     PartitionKeyHash, ProtectedEventDeliveryProgressV1, Timestamp,
 };
@@ -765,8 +765,11 @@ fn observe_event_release<H: OwnedSnapshotHandle>(
             Err(QueryExecutionError::BackendIntegrity)
         };
     }
+    let row = record
+        .project_fields(&policy.event_anchor_field_ids(anchor.source().entity_type_id()))
+        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
     let lookups = policy
-        .relationship_lookups(anchor.source().entity_type_id(), record.fields())
+        .relationship_lookups(anchor.source().entity_type_id(), &row)
         .map_err(|_| QueryExecutionError::BackendIntegrity)?;
     let mut relationships = Vec::with_capacity(lookups.len());
     let mut evidence = Vec::with_capacity(lookups.len());
@@ -786,7 +789,7 @@ fn observe_event_release<H: OwnedSnapshotHandle>(
         anchor.source().key().clone(),
         anchor.read_policy().clone(),
     );
-    let decision = policy.authorize_event_release(&candidate, record.fields(), &evidence);
+    let decision = policy.authorize_event_release(&candidate, &row, &evidence);
     if decision.is_integrity_fault() {
         return Err(QueryExecutionError::BackendIntegrity);
     }
@@ -1283,13 +1286,12 @@ where
             return Ok(None);
         };
         let null_fill = plan.resolve_null_fill(&record)?;
-        let policy_row = normalized_policy_record(&record, null_fill)?;
         if !allows_policy_record(
             self.snapshot,
             &mut self.relationship_cache,
             policy,
-            step.internal_entity_id(),
-            &policy_row,
+            &record,
+            null_fill,
         )? {
             return Ok(None);
         }
@@ -1593,13 +1595,12 @@ where
                         .read_entity(&entity_target)?
                         .ok_or_else(corrupt)?;
                     let null_fill = plan.resolve_null_fill(&fetched)?;
-                    let policy_row = normalized_policy_record(&fetched, null_fill)?;
                     if !allows_policy_record(
                         self.snapshot,
                         &mut self.relationship_cache,
                         policy,
-                        step.internal_entity_id(),
-                        &policy_row,
+                        &fetched,
+                        null_fill,
                     )? {
                         self.hidden_candidates += 1;
                         if self.hidden_candidates == scan_ceiling {
@@ -2504,8 +2505,11 @@ fn observe_projected_candidate<H: OwnedSnapshotHandle>(
     let Some(record) = snapshot.read_entity(&target)? else {
         return Ok(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
     };
+    let row = record
+        .project_fields(&policy.read_field_ids(entity))
+        .map_err(|_| corrupt())?;
     let lookups = policy
-        .relationship_lookups(entity, record.fields())
+        .relationship_lookups(entity, &row)
         .map_err(|_| invariant())?;
     let evidence = lookups
         .into_iter()
@@ -2513,7 +2517,7 @@ fn observe_projected_candidate<H: OwnedSnapshotHandle>(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ProjectedPolicyCandidateObservationV1::current(
         key.clone(),
-        record.fields().clone(),
+        row,
         evidence,
     ))
 }
@@ -2631,23 +2635,27 @@ fn allows_policy_record<H: OwnedSnapshotHandle>(
     snapshot: &H,
     relationship_cache: &mut BTreeMap<RelationshipLookupCacheKey, bool>,
     policy: Option<&AuthorizedQueryRowPolicyContextV1>,
-    entity: EntityTypeId,
-    row: &riffdb_types::CanonicalRecord,
+    record: &riffdb_storage_api::StoredEntityRecordV1,
+    null_fill: &[FieldId],
 ) -> Result<bool, StorageError> {
     let Some(policy) = policy else {
         return Ok(true);
     };
+    let entity = record.target().entity_type_id();
     if !policy.protects(entity) {
         return Ok(true);
     }
+    let row = record
+        .project_fields_with_null_fill(&policy.read_field_ids(entity), null_fill)
+        .map_err(|_| corrupt())?;
     let lookups = policy
-        .relationship_lookups(entity, row)
+        .relationship_lookups(entity, &row)
         .map_err(|_| invariant())?;
     let evidence = lookups
         .into_iter()
         .map(|lookup| cached_indexed_relationship_exists(snapshot, relationship_cache, lookup))
         .collect::<Result<Vec<_>, _>>()?;
-    match policy.allows(entity, row, &evidence) {
+    match policy.allows(entity, &row, &evidence) {
         RowPolicyVerdictV1::Allow => Ok(true),
         RowPolicyVerdictV1::Deny => Ok(false),
         RowPolicyVerdictV1::Integrity => Err(invariant()),
@@ -3516,30 +3524,6 @@ fn extract_covered_field_v1(
     }
 }
 
-fn normalized_policy_record<'a>(
-    record: &'a riffdb_storage_api::StoredEntityRecordV1,
-    null_fill: &[FieldId],
-) -> Result<std::borrow::Cow<'a, CanonicalRecord>, StorageError> {
-    if null_fill.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed(record.fields()));
-    }
-    let existing = record.fields().fields();
-    let mut merged = Vec::with_capacity(existing.len().saturating_add(null_fill.len()));
-    merged.extend(existing.iter().cloned());
-    for field_id in null_fill {
-        if existing
-            .binary_search_by_key(&field_id.get(), |(id, _)| id.get())
-            .is_err()
-        {
-            merged.push((*field_id, CanonicalValue::Null));
-        }
-    }
-    merged.sort_by_key(|(id, _)| id.get());
-    CanonicalRecord::new(merged)
-        .map(std::borrow::Cow::Owned)
-        .map_err(|_| corrupt())
-}
-
 const MAX_CACHED_STORAGE_PROGRAM_PLANS: usize = 256;
 
 struct CoveredScanPlan {
@@ -3878,23 +3862,32 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
     let mut work = budget.reserve(maximum).map_err(|_| unavailable())?;
     let mut relationship_cache = BTreeMap::new();
     let mut observations = Vec::with_capacity(candidates.len());
+    let requested = policy.read_field_ids(entity);
     for key in candidates {
         let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
         let Some(record) = snapshot.read_provider_entity_record_v1(&target, budget)? else {
             observations.push(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
             continue;
         };
+        let capacity = riffdb_types::inspect_canonical_projection_capacity_v1(
+            record.fields_encoded(),
+            &requested,
+        )
+        .map_err(|_| corrupt())?;
+        work.absorb(budget.reserve(capacity).map_err(|_| unavailable())?)
+            .map_err(|_| unavailable())?;
+        let row = record.project_fields(&requested).map_err(|_| corrupt())?;
         let additional = policy
             .provider_work_bound_v1(
                 entity,
-                record.fields(),
+                &row,
                 work.inspection_scope().map_err(|_| unavailable())?,
             )
             .map_err(|_| unavailable())?;
         work.absorb(budget.reserve(additional).map_err(|_| unavailable())?)
             .map_err(|_| unavailable())?;
         let lookups = policy
-            .relationship_lookups(entity, record.fields())
+            .relationship_lookups(entity, &row)
             .map_err(|_| invariant())?;
         let evidence = lookups
             .into_iter()
@@ -3910,7 +3903,7 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
             .collect::<Result<Vec<_>, _>>()?;
         observations.push(ProjectedPolicyCandidateObservationV1::current(
             key.clone(),
-            record.fields().clone(),
+            row,
             evidence,
         ));
     }

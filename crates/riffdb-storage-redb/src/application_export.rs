@@ -802,15 +802,7 @@ impl RedbApplicationExportSnapshot {
 fn application_export_event(
     event: &riffdb_storage_api::StoredDurableEventV1,
 ) -> Result<(ApplicationExportEventRecordV1, usize), StorageError> {
-    if let Some(anchor) = event.policy_anchor() {
-        let event = riffdb_storage_api::StoredDurableEventV2::new(
-            event.event_id(),
-            event.event_type_id(),
-            event.payload().clone(),
-            event.event_hash(),
-            anchor.clone(),
-        )
-        .map_err(|_| corrupt())?;
+    if let Some(event) = event.to_anchored() {
         let charge = riffdb_storage_api::encode_durable_event_v2(&event)
             .map_err(codec_error)?
             .encoded_content_charge()

@@ -1,6 +1,6 @@
 //! Actual encoded index data retains its charge through semantic record clones.
 // req: OQ-040
-use super::StoredIndexEntryV2;
+use super::{CanonicalRecordBody, RecordFields, StoredIndexEntryV2};
 use riffdb_types::exact_provider_budget_v1::{
     BudgetUnavailable, ProviderAllocationOwner, Reservation,
 };
@@ -32,18 +32,22 @@ impl StoredIndexEntryV2 {
             key,
             schema_binding,
             legacy_key_binding,
-            covered_values,
-            covered_values_encoded,
+            covered,
             partition_key,
             provider_encoded: _,
         } = record;
-        let original = bytes.commit_value(covered_values_encoded)?;
+        // Admitted provider records own the already reserved values. Semantic
+        // clones take their own allocation allowance as before.
+        let (fields, encoded) = covered.into_owned_parts();
+        let original = bytes.commit_value(encoded)?;
         Ok(Self {
             key,
             schema_binding,
             legacy_key_binding,
-            covered_values,
-            covered_values_encoded: (*original).clone(),
+            covered: CanonicalRecordBody {
+                fields: RecordFields::Owned(fields),
+                encoded: (*original).clone(),
+            },
             partition_key,
             provider_encoded: ProviderIndexEncodedCaptureV1 {
                 data: Some(original),

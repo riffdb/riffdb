@@ -336,6 +336,20 @@ impl AuthorizedCommandRowPolicyContextV1 {
         self.policies.contains_key(&entity)
     }
 
+    /// Sorted field union of the policy selected for this command's entity.
+    #[doc(hidden)]
+    pub fn row_field_ids(&self, entity: EntityTypeId) -> Vec<FieldId> {
+        let mut fields = self
+            .policies
+            .get(&entity)
+            .into_iter()
+            .flat_map(|policy| operand_fields(policy, None))
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        fields.dedup();
+        fields
+    }
+
     /// Derives every exact relationship lookup needed for current and successor rows.
     #[doc(hidden)]
     pub fn relationship_lookups(
@@ -692,6 +706,32 @@ impl AuthorizedQueryRowPolicyContextV1 {
         bytes.extend_from_slice(&entity.to_be_bytes());
         bytes.extend_from_slice(selected.policy.name().as_bytes());
         Some(bytes)
+    }
+
+    /// Sorted field union of the selected Read policy.
+    #[doc(hidden)]
+    pub fn read_field_ids(&self, entity: EntityTypeId) -> Vec<FieldId> {
+        let mut fields = self
+            .policies
+            .get(&entity)
+            .into_iter()
+            .flat_map(|policy| operand_fields(policy, Some(RowPolicyOperationV1::Read)))
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        fields.dedup();
+        fields
+    }
+
+    /// Read operands and key components required to verify a durable event anchor.
+    #[doc(hidden)]
+    pub fn event_anchor_field_ids(&self, entity: EntityTypeId) -> Vec<FieldId> {
+        let mut fields = self.read_field_ids(entity);
+        if let Some(policy) = self.policies.get(&entity) {
+            fields.extend_from_slice(&policy.primary_key_fields);
+            fields.sort_unstable();
+            fields.dedup();
+        }
+        fields
     }
 
     /// Derives the complete bounded relationship lookups required for a row.
@@ -1132,6 +1172,27 @@ fn pair_evidence(
             .map(|(probe, exists)| probe.into_evidence(*exists))
             .collect()
     })
+}
+
+fn operand_fields(
+    policy: &AuthorizedEntityPolicyV1,
+    operation: Option<RowPolicyOperationV1>,
+) -> impl Iterator<Item = FieldId> + '_ {
+    policy
+        .policy
+        .rules()
+        .iter()
+        .filter(move |rule| operation.is_none_or(|operation| rule.operation() == operation))
+        .flat_map(|rule| rule.nodes())
+        .flat_map(|node| match node {
+            RowPolicyExpressionNodeV1::Operand(operand) => std::slice::from_ref(operand),
+            RowPolicyExpressionNodeV1::IndexedExists { arguments, .. } => arguments.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|operand| match operand.source() {
+            RowPolicyValueSourceV1::RowField(field) => Some(*field),
+            _ => None,
+        })
 }
 
 fn row_entity_key(selected: &AuthorizedEntityPolicyV1, row: &CanonicalRecord) -> Option<EntityKey> {

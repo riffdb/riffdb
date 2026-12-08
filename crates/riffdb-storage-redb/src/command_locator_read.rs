@@ -1061,7 +1061,13 @@ fn command_value_charge(command: &StoredCommandCapsuleV2) -> Option<usize> {
         .checked_add(record_charge(base.commit().declared_outcome().value())?)?
         .checked_add(record_charge(base.outcome().service_values())?)?;
     command.events().iter().try_fold(bytes, |bytes, event| {
-        bytes.checked_add(record_charge(event.payload())?)
+        // The cache can retain these values after release materializes them.
+        // Keep the full capacity covered without constructing a hidden payload.
+        let capacity = riffdb_types::inspect_canonical_decode_capacity_v1(event.payload_encoded())
+            .ok()?
+            .owned_heap_bytes();
+        let capacity = usize::try_from(capacity).ok()?.checked_add(64)?;
+        bytes.checked_add(capacity)
     })
 }
 

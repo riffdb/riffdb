@@ -149,7 +149,7 @@ where
         if current_dependencies != *attempt.read_dependencies() {
             awaiting.abandon();
             return ExecutionFailureCurrentDecision::Retry(Box::new(
-                attempt.recover_pending_after_proven_rollback(),
+                attempt.recover_pending_after_dependency_change(),
             ));
         }
         match attempt.recheck_selected_fault_policy(&awaiting, &current) {
@@ -157,7 +157,7 @@ where
             Ok(crate::command_observation_policy::ObservationRecheck::Changed) => {
                 awaiting.abandon();
                 return ExecutionFailureCurrentDecision::Retry(Box::new(
-                    attempt.recover_pending_after_proven_rollback(),
+                    attempt.recover_pending_after_dependency_change(),
                 ));
             }
             Ok(crate::command_observation_policy::ObservationRecheck::Denied) => {

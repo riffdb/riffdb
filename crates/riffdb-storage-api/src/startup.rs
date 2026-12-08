@@ -697,7 +697,7 @@ impl IndexMigrationSemanticRow {
 
     /// Borrows the complete canonical covered values.
     #[must_use]
-    pub const fn covered_values(&self) -> &CanonicalRecord {
+    pub fn covered_values(&self) -> &CanonicalRecord {
         match self {
             Self::V1(row) => row.covered_values(),
             Self::V2(row) => row.covered_values(),

@@ -39,9 +39,8 @@ use riffdb_types::{
     ApplicationExportSelectionV1, ApplicationExportSnapshotBindingV1,
     ApplicationPortabilityManifestHash, ApplicationRoleHash, CanonicalValue,
     CapabilityApplicationExportScopeV1, CapabilityId, CommitSequence, ContractBundleHash,
-    ContractLineage, ContractVersion, DatabaseId, EntityTypeId, EventId, EventRankPrefixV1,
-    HashDomain, PartitionScopeV1, QueryModuleHash, ReactiveModuleHash, ScopedPartitionV1,
-    Timestamp, hash,
+    ContractLineage, ContractVersion, DatabaseId, EventId, EventRankPrefixV1, HashDomain,
+    PartitionScopeV1, QueryModuleHash, ReactiveModuleHash, ScopedPartitionV1, Timestamp, hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -2134,13 +2133,23 @@ fn serialize_record(
 fn partition_allows_row(
     partition_scope: &PartitionScopeV1,
     bundle: &ValidatedContractBundle,
-    entity: EntityTypeId,
-    row: &riffdb_types::CanonicalRecord,
+    record: &riffdb_storage_api::StoredEntityRecordV1,
 ) -> Result<bool, ApplicationExportMutationPortErrorV1> {
     let PartitionScopeV1::Explicit(entries) = partition_scope else {
         return Ok(true);
     };
-    let partition_key = derive_entity_partition_key(bundle, entity, row)
+    let entity = record.target().entity_type_id();
+    let schema = bundle
+        .bundle()
+        .schema()
+        .entity(entity)
+        .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
+    let mut required = schema.primary_key_fields().to_vec();
+    required.sort_unstable();
+    let fields = record
+        .project_fields(&required)
+        .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
+    let partition_key = derive_entity_partition_key(bundle, entity, &fields)
         .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
     let scoped = ScopedPartitionV1::new(bundle.bundle().lineage().clone(), partition_key);
     Ok(entries.contains(&scoped))
@@ -2159,21 +2168,11 @@ fn record_visible(
     }
     match record {
         ApplicationExportSourceRecordV1::Entity(record) => {
-            if !partition_allows_row(
-                partition_scope,
-                bundle,
-                record.target().entity_type_id(),
-                record.fields(),
-            )? {
+            if !partition_allows_row(partition_scope, bundle, record)? {
                 return Ok(false);
             }
             match policy {
-                Some(policy) => policy_allows_row(
-                    policy,
-                    record.target().entity_type_id(),
-                    record.fields(),
-                    snapshot,
-                ),
+                Some(policy) => policy_allows_row(policy, record, snapshot),
                 None => Ok(true),
             }
         }
@@ -2189,19 +2188,20 @@ fn record_visible(
             else {
                 return Ok(false);
             };
-            if !partition_allows_row(
-                partition_scope,
-                bundle,
-                row.target().entity_type_id(),
-                row.fields(),
-            )? {
+            if !partition_allows_row(partition_scope, bundle, &row)? {
                 return Ok(false);
             }
             let Some(policy) = policy else {
                 return Ok(true);
             };
+            if !policy.protects(row.target().entity_type_id()) {
+                return Ok(false);
+            }
+            let fields = row
+                .project_fields(&policy.event_anchor_field_ids(row.target().entity_type_id()))
+                .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
             let lookups = policy
-                .relationship_lookups(row.target().entity_type_id(), row.fields())
+                .relationship_lookups(row.target().entity_type_id(), &fields)
                 .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
             let evidence = relationship_evidence(snapshot, &lookups)?;
             let candidate = EventPolicyCandidateV1::new(
@@ -2209,7 +2209,7 @@ fn record_visible(
                 event.policy_anchor().source().key().clone(),
                 event.policy_anchor().read_policy().clone(),
             );
-            let decision = policy.authorize_event_release(&candidate, row.fields(), &evidence);
+            let decision = policy.authorize_event_release(&candidate, &fields, &evidence);
             if decision.is_integrity_fault() {
                 return Err(ApplicationExportMutationPortErrorV1::Integrity);
             }
@@ -2226,21 +2226,11 @@ fn record_visible(
                 else {
                     return Ok(false);
                 };
-                if !partition_allows_row(
-                    partition_scope,
-                    bundle,
-                    row.target().entity_type_id(),
-                    row.fields(),
-                )? {
+                if !partition_allows_row(partition_scope, bundle, &row)? {
                     return Ok(false);
                 }
                 if let Some(policy) = policy
-                    && !policy_allows_row(
-                        policy,
-                        row.target().entity_type_id(),
-                        row.fields(),
-                        snapshot,
-                    )?
+                    && !policy_allows_row(policy, &row, snapshot)?
                 {
                     return Ok(false);
                 }
@@ -2256,15 +2246,21 @@ fn record_visible(
 
 fn policy_allows_row(
     policy: &AuthorizedQueryRowPolicyContextV1,
-    entity: riffdb_types::EntityTypeId,
-    row: &riffdb_types::CanonicalRecord,
+    record: &riffdb_storage_api::StoredEntityRecordV1,
     snapshot: &dyn ApplicationExportSnapshotReader,
 ) -> Result<bool, ApplicationExportMutationPortErrorV1> {
+    let entity = record.target().entity_type_id();
+    if !policy.protects(entity) {
+        return Ok(true);
+    }
+    let row = record
+        .project_fields(&policy.read_field_ids(entity))
+        .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
     let lookups = policy
-        .relationship_lookups(entity, row)
+        .relationship_lookups(entity, &row)
         .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
     let evidence = relationship_evidence(snapshot, &lookups)?;
-    match policy.allows(entity, row, &evidence) {
+    match policy.allows(entity, &row, &evidence) {
         riffdb_policy::RowPolicyVerdictV1::Allow => Ok(true),
         riffdb_policy::RowPolicyVerdictV1::Deny => Ok(false),
         riffdb_policy::RowPolicyVerdictV1::Integrity => {

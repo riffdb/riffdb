@@ -231,7 +231,9 @@ shape!(READ_DEPENDENCY: StoredReadDependencyV1 [
     message(1, &ENTITY_READ_DEPENDENCY),
     message(2, &INDEX_RANGE_DEPENDENCY),
 ]);
-shape!(READ_DEPENDENCIES: StoredReadDependenciesV1 [repeated_message(1, MAX_COMMAND_ITEMS, &READ_DEPENDENCY,)]);
+shape!(READ_DEPENDENCIES: StoredReadDependenciesV1 [
+    repeated_message(1, riffdb_types::MAX_STORED_READ_DEPENDENCIES_V1, &READ_DEPENDENCY,),
+]);
 shape!(DECLARED_OUTCOME: DeclaredOutcomeV1 [bytes(2, MAX_DOCUMENT_BYTES)]);
 shape!(ENTITY_RECORD: StoredEntityRecordV1 [
     message(1, &ENTITY_TARGET),

@@ -660,9 +660,16 @@ impl ReadDependencies {
     pub fn new(
         dependencies: impl IntoIterator<Item = ReadDependency>,
     ) -> Result<Self, StorageValueError> {
+        Self::new_bounded(dependencies, MAX_READ_DEPENDENCIES)
+    }
+
+    fn new_bounded(
+        dependencies: impl IntoIterator<Item = ReadDependency>,
+        maximum: usize,
+    ) -> Result<Self, StorageValueError> {
         let mut keyed = Vec::new();
         for dependency in dependencies {
-            if keyed.len() == MAX_READ_DEPENDENCIES {
+            if keyed.len() == maximum {
                 return Err(StorageValueError::LimitExceeded);
             }
             keyed.push((dependency.target_key(), dependency));
@@ -868,7 +875,7 @@ pub struct StoredReadDependenciesV1(Vec<StoredReadDependencyV1>);
 impl StoredReadDependenciesV1 {
     /// Validates decoded structural dependencies without claiming IR semantics.
     pub fn new(mut dependencies: Vec<StoredReadDependencyV1>) -> Result<Self, StorageValueError> {
-        if dependencies.len() > MAX_READ_DEPENDENCIES {
+        if dependencies.len() > riffdb_types::MAX_STORED_READ_DEPENDENCIES_V1 {
             return Err(StorageValueError::LimitExceeded);
         }
         dependencies.sort_by_cached_key(StoredReadDependencyV1::target_key);
@@ -1369,6 +1376,7 @@ pub struct ReadSnapshotBuilder<'request> {
     /// the request's cascade reserve rather than the dependency bound
     /// (ADR-0424 Amendment 6).
     cascade_dependencies: usize,
+    selection_dependencies: usize,
     semantic_bytes: usize,
     cascade_withholding: CascadeWithholding,
     passed_over_selection_targets: Vec<EntityTarget>,
@@ -1421,6 +1429,7 @@ impl<'request> ReadSnapshotBuilder<'request> {
             ranges: Vec::new(),
             dependencies: Vec::new(),
             cascade_dependencies: 0,
+            selection_dependencies: 0,
             semantic_bytes,
             cascade_withholding: CascadeWithholding::for_request(request),
             passed_over_selection_targets: Vec::new(),
@@ -1542,19 +1551,6 @@ impl<'request> ReadSnapshotBuilder<'request> {
         if self.passed_over_selection_targets.len() >= MAX_SELECTION_POLICY_INSPECTIONS_V1 {
             return Err(StorageValueError::LimitExceeded);
         }
-        let total_targets = self
-            .request
-            .binding_targets()
-            .len()
-            .checked_add(self.request.root_validation_targets().len())
-            .and_then(|v| v.checked_add(self.request.cascade_targets().len()))
-            .and_then(|v| v.checked_add(self.request.range_targets().len()))
-            .and_then(|v| v.checked_add(self.passed_over_selection_targets.len()))
-            .and_then(|v| v.checked_add(1))
-            .ok_or(StorageValueError::SizeOverflow)?;
-        if total_targets > MAX_COMMAND_READ_TARGETS {
-            return Err(StorageValueError::LimitExceeded);
-        }
         if self.passed_over_selection_targets.contains(&target) {
             return Err(StorageValueError::Duplicate);
         }
@@ -1562,8 +1558,11 @@ impl<'request> ReadSnapshotBuilder<'request> {
             target: target.clone(),
             expected: ExpectedEntityState::Present(version),
         };
-        let prepared = self.prepare_dependency(&dependency)?;
-        self.install_dependency(dependency, prepared);
+        let prepared = self.prepare_dependency_with_selection_reserve(&dependency, true)?;
+        if let PreparedDependencyInsert::Insert { index, .. } = prepared {
+            self.dependencies.insert(index, dependency);
+            self.selection_dependencies += 1;
+        }
         self.passed_over_selection_targets.push(target);
         Ok(())
     }
@@ -1844,6 +1843,14 @@ impl<'request> ReadSnapshotBuilder<'request> {
         &self,
         dependency: &ReadDependency,
     ) -> Result<PreparedDependencyInsert, StorageValueError> {
+        self.prepare_dependency_with_selection_reserve(dependency, false)
+    }
+
+    fn prepare_dependency_with_selection_reserve(
+        &self,
+        dependency: &ReadDependency,
+        hidden_selection: bool,
+    ) -> Result<PreparedDependencyInsert, StorageValueError> {
         match self
             .dependencies
             .binary_search_by(|current| compare_dependency_targets(current, dependency))
@@ -1857,12 +1864,15 @@ impl<'request> ReadSnapshotBuilder<'request> {
                 // counts against the reserve and every other one against the
                 // bound less the reserve (ADR-0424 Amendment 6).
                 let reserve = self.request.cascade_reserve();
-                let full = if reserve == 0 {
-                    self.dependencies.len() == MAX_READ_DEPENDENCIES
+                let command_dependencies = self.dependencies.len() - self.selection_dependencies;
+                let full = if hidden_selection {
+                    self.selection_dependencies == MAX_SELECTION_POLICY_INSPECTIONS_V1
+                } else if reserve == 0 {
+                    command_dependencies == MAX_READ_DEPENDENCIES
                 } else if self.in_cascade_phase() {
                     self.cascade_dependencies >= reserve
                 } else {
-                    self.dependencies.len() - self.cascade_dependencies + reserve
+                    command_dependencies - self.cascade_dependencies + reserve
                         >= MAX_READ_DEPENDENCIES
                 };
                 if full {
@@ -3266,7 +3276,7 @@ impl TransactionCurrentState {
     pub fn read_dependencies(&self) -> Result<ReadDependencies, StorageValueError> {
         let cascades =
             (0..self.cascade_predecessors.len()).map(EntityObservationPosition::CascadePredecessor);
-        ReadDependencies::new(
+        ReadDependencies::new_bounded(
             self.binding_and_root_positions()
                 .chain(cascades)
                 .filter_map(|position| self.entity_dependency(position))
@@ -3287,6 +3297,11 @@ impl TransactionCurrentState {
                             expected: range.epoch(),
                         }),
                 ),
+            MAX_READ_DEPENDENCIES
+                + self
+                    .passed_over_selection
+                    .as_ref()
+                    .map_or(0, |items| items.0.len()),
         )
     }
 
@@ -3648,9 +3663,23 @@ pub trait SnapshotObservationDecider {
     /// non-empty `mutate any` selects an admitted candidate (`ADR-0425` decision 4).
     fn discard_passed_over_selection_candidates(&mut self) {}
 
-    /// Records that an indexed selection walk inspected `MAX_SELECTION_POLICY_INSPECTIONS_V1`
-    /// hidden candidates without admitting one (`ADR-0425` decision 3).
-    fn note_selection_ceiling_reached(&mut self) {}
+    /// Hidden candidates still available to selection in this request.
+    fn remaining_selection_hidden_work(&self) -> usize {
+        MAX_SELECTION_POLICY_INSPECTIONS_V1
+    }
+
+    /// Charges the hidden candidates evaluated in this scan.
+    fn charge_selection_hidden_work(&mut self, _count: usize) {}
+
+    /// Reuses a complete empty selection decision from the same immutable view.
+    fn reuse_empty_selection(
+        &mut self,
+        _target: &IndexRangeTarget,
+        _epoch: IndexEpochPosition,
+        _observed_through: Option<CommitSequence>,
+    ) -> Option<Vec<(EntityTarget, EntityVersion)>> {
+        None
+    }
 
     /// Finishes the read inside the same view, after every row was decided.
     ///

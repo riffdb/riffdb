@@ -89,6 +89,10 @@ continuation return `ResourceLimit` for the `hidden work ceiling` resource.
 Projected admission keeps its existing refusal. A live query refuses at
 establishment or closes on reevaluation if the scan hits the ceiling.
 
+Indexed selection counts hidden candidates across discovery and verification
+within one evaluation. A writer rejection for changed read or policy evidence
+starts a new evaluation within the existing three-evaluation retry budget.
+
 An index aligned with a row policy can reduce hidden work. Put a field that
 every disjunct binds by equality to `principal.id` or a scalar `principal.fact`
 immediately after the partition fields, and bind it by equality in the scan.

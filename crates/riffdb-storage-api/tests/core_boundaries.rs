@@ -261,24 +261,192 @@ fn sealed_entity_postimage_materializes_without_reencoding_or_deep_clone() {
 #[test]
 fn durable_entity_decode_does_not_materialize_unrelated_business_fields() {
     let writer = plan(1);
+    let owner = FieldId::first();
+    let body = FieldId::new(2).expect("business field");
+    let added = FieldId::new(3).expect("optional successor field");
+    let fields = CanonicalRecord::new(vec![
+        (owner, CanonicalValue::U64(7)),
+        (
+            body,
+            CanonicalValue::bytes(vec![0xa5; 64 * 1024]).expect("bounded business field"),
+        ),
+    ])
+    .expect("record");
     let original = StoredEntityRecordV1::new(
         target(1),
         EntityVersion::first(),
         writer.contract_version(),
         DurableKeySchemaBindingV1::from_plan(&writer),
-        payload_record(64 * 1024),
+        fields,
     )
     .expect("stored record");
     let encoded = riffdb_storage_api::encode_entity_record_v1(&original).expect("encode");
     let decoded = riffdb_storage_api::decode_entity_record_v1(encoded.as_bytes())
         .expect("decode")
-        .into_parts().0;
+        .into_parts()
+        .0;
 
-    assert!(!decoded.test_has_materialized_fields(), "durable read decoded the entire row before policy");
+    assert!(
+        !decoded.test_has_materialized_fields(),
+        "durable read decoded the entire row before policy"
+    );
     assert_eq!(decoded.fields_encoded(), original.fields_encoded());
     assert_eq!(decoded, original);
-    assert!(!decoded.test_has_materialized_fields(), "row identity eagerly decoded the entire row");
-    assert_eq!(decoded.fields(), original.fields());
+    assert!(
+        !decoded.test_has_materialized_fields(),
+        "row identity eagerly decoded the entire row"
+    );
+    assert_eq!(
+        decoded
+            .project_fields_with_null_fill(&[owner, added], &[added])
+            .expect("policy projection")
+            .fields(),
+        &[
+            (owner, CanonicalValue::U64(7)),
+            (added, CanonicalValue::Null)
+        ]
+    );
+    assert!(
+        !decoded.test_has_materialized_fields(),
+        "policy projection decoded the rest of the row"
+    );
+    assert_eq!(decoded.clone().fields(), original.fields());
+    assert!(
+        decoded.test_has_materialized_fields(),
+        "the full row is available after admission"
+    );
+}
+
+// req: RAP-004, RAP-007
+#[test]
+fn protected_event_decode_leaves_payload_unmaterialized_until_release() {
+    use riffdb_storage_api::{
+        StoredDurableEventV1, StoredEventPolicyAnchorV1, decode_durable_event_v1,
+        derive_event_hash_v2, encode_durable_event_v1,
+    };
+    use riffdb_types::{CommitSequence, EventId, RowPolicyName};
+
+    let writer = plan(1);
+    let event_id = EventId::new(CommitSequence::first(), 0);
+    let event_type = EventTypeId::first();
+    let payload = payload_record(64 * 1024);
+    let anchor = StoredEventPolicyAnchorV1::new(
+        DurableKeySchemaBindingV1::from_plan(&writer),
+        event_type,
+        target(1),
+        RowPolicyName::new("Restricted").expect("policy name"),
+    );
+    let hash = derive_event_hash_v2(event_id, event_type, &payload, &anchor).expect("event hash");
+    let original =
+        StoredDurableEventV1::new_anchored(event_id, event_type, payload, hash, anchor.clone())
+            .expect("anchored event");
+    let encoded = encode_durable_event_v1(&original).expect("encode");
+    let decoded = decode_durable_event_v1(encoded.as_bytes())
+        .expect("decode")
+        .into_parts()
+        .0;
+    assert!(
+        !decoded.test_has_materialized_payload(),
+        "the event payload decoded before policy"
+    );
+    assert!(decoded.policy_anchor() == Some(&anchor));
+    assert_eq!(decoded.event_hash(), hash);
+    assert!(decoded == original);
+    assert!(
+        !decoded.test_has_materialized_payload(),
+        "event witness comparison decoded business data"
+    );
+    assert_eq!(decoded.payload(), original.payload());
+}
+
+// req: RAP-004, RAP-007
+#[test]
+fn index_scan_can_check_candidate_identity_before_materializing_cover() {
+    use riffdb_storage_api::{
+        DurableIndexSchemaBindingV1, IndexLayoutEpoch, StoredIndexEntryV2, decode_index_entry_v2,
+        encode_index_entry_v2,
+    };
+    use riffdb_types::IndexEntryKeyBuilder;
+
+    let entity = target(1);
+    let index = IndexId::first();
+    let mut key = IndexEntryKeyBuilder::new(index);
+    key.push_u64(7).expect("key component");
+    let key = key.finish(entity.key().clone()).expect("index key");
+    let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
+    partition.push_u64(1).expect("partition component");
+    let original = StoredIndexEntryV2::new(
+        key.clone(),
+        DurableIndexSchemaBindingV1::new(
+            plan(1).contract_lineage().clone(),
+            entity.entity_type_id(),
+            index,
+            IndexLayoutEpoch::new(std::num::NonZeroU64::MIN),
+        ),
+        payload_record(64 * 1024),
+        partition.finish().expect("partition"),
+    )
+    .expect("index record");
+
+    let encoded = encode_index_entry_v2(&original).expect("encode");
+    let decoded = decode_index_entry_v2(encoded.as_bytes())
+        .expect("decode")
+        .into_parts()
+        .0;
+    assert_eq!(decoded.key(), &key);
+    assert_eq!(decoded.partition_key(), original.partition_key());
+    assert!(decoded == original);
+    assert!(
+        !decoded.test_has_materialized_cover(),
+        "scan materialized the cover before policy"
+    );
+    assert_eq!(
+        decoded.into_covered_values(),
+        original.covered_values().clone()
+    );
+}
+
+// req: RAP-006, RAP-007
+#[test]
+fn hidden_selection_witnesses_fit_beside_the_full_visible_dependency_budget() {
+    use riffdb_storage_api::{
+        MAX_COMMAND_READ_TARGETS, ReadSnapshotBuilder, StoredReadDependenciesV1,
+    };
+
+    let writer = plan(1);
+    let mut prefix = IndexRangePrefixBuilder::new(IndexId::first());
+    prefix.push_u64(1).expect("index prefix");
+    let range = IndexRangeTarget::new(
+        pending(writer.clone()).partition_key().clone(),
+        prefix.finish(),
+    );
+    let bindings = (1..MAX_COMMAND_READ_TARGETS as u64)
+        .map(target)
+        .collect::<Vec<_>>();
+    let request = SnapshotRequest::new(writer, bindings.clone(), Vec::new(), vec![range.clone()])
+        .expect("the normal read target budget is exactly full");
+    let mut builder = ReadSnapshotBuilder::new(&request, None).expect("builder");
+    for binding in bindings {
+        builder
+            .push_binding(EntityObservation::Absent(binding))
+            .expect("visible target");
+    }
+    let hidden = target(MAX_COMMAND_READ_TARGETS as u64);
+    builder
+        .push_passed_over_selection_candidate(hidden.clone(), EntityVersion::first())
+        .expect("hidden witness is charged only to selection");
+    builder
+        .begin_range(range, IndexEpochPosition::BeforeFirst)
+        .expect("the range still fits")
+        .finish()
+        .expect("finish range");
+    let snapshot = builder.finish().expect("snapshot");
+    assert_eq!(snapshot.passed_over_selection_targets(), &[hidden]);
+    assert_eq!(
+        snapshot.read_dependencies().as_slice().len(),
+        MAX_COMMAND_READ_TARGETS + 1
+    );
+    assert!(StoredReadDependenciesV1::from_live(snapshot.read_dependencies()).is_ok());
 }
 
 #[test]

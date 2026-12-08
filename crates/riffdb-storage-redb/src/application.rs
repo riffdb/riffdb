@@ -1055,19 +1055,14 @@ fn decode_transaction_local_selection_entry(
     physical_key: &[u8],
     encoded: &[u8],
     expected_partition: &riffdb_types::PartitionKey,
-) -> Result<IndexRangeEntry, StorageError> {
+) -> Result<riffdb_storage_api::StoredIndexEntryV2, StorageError> {
     let key = decode_index_entry_key(physical_key)
         .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
     let decoded = decode_index_entry_v2(encoded)?;
     if decoded.value().key() != &key || decoded.value().partition_key() != expected_partition {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
-    IndexRangeEntry::new(
-        key.index_id(),
-        key,
-        decoded.value().covered_values().clone(),
-    )
-    .map_err(|_| storage_error(StorageErrorKind::CorruptData))
+    Ok(decoded.into_parts().0)
 }
 
 fn read_transaction_local_indexed_selection(
@@ -1095,21 +1090,26 @@ fn read_transaction_local_indexed_selection(
         .as_ref()
         .is_some_and(|decider| decider.filters_indexed_selection());
 
+    let ceiling = decider.as_ref().map_or(
+        riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1,
+        |decider| decider.remaining_selection_hidden_work(),
+    );
+
     if selection.is_candidate_window() {
         let resolved = request
             .resolve_candidate_window()
             .map_err(materialization_value)?;
         let entry_limit = riffdb_storage_api::MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1;
-        let ceiling = riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1;
         let mut admitted = Vec::new();
-        let mut inspected = 0usize;
+        let mut passed_over = Vec::new();
+        let mut hidden = 0usize;
         let mut start = prefix.to_vec();
         while admitted.len() < entry_limit
-            && inspected < ceiling
+            && hidden < ceiling
             && start.as_slice() < upper.as_slice()
         {
             let read_limit = if filtered {
-                (ceiling - inspected).min(entry_limit)
+                (ceiling - hidden).min(entry_limit)
             } else {
                 entry_limit - admitted.len()
             };
@@ -1127,42 +1127,58 @@ fn read_transaction_local_indexed_selection(
                     &encoded,
                     expected_partition,
                 )?;
-                inspected += 1;
                 if filtered {
                     let cand_target = selection
-                        .selected_target(&cand_entry)
+                        .selected_target_from_index_key(cand_entry.key())
                         .map_err(|_| corrupt())?;
                     let obs = entity_observation_from_access(&core.access, &cand_target)?.0;
-                    selection
-                        .validate_record(&cand_entry, &obs)
-                        .map_err(|_| corrupt())?;
                     let EntityObservation::Present(record) = &obs else {
                         return Err(corrupt());
                     };
                     let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
-                    if decider_ref.decide_selection_candidate(record, false, evidence)?
+                    if decider_ref.decide_selection_candidate(record, true, evidence)?
                         == riffdb_storage_api::SnapshotRowVisibility::Visible
                     {
-                        admitted.push(cand_entry);
+                        let entry = crate::reads::materialize_selection_entry(cand_entry)?;
+                        selection
+                            .validate_record(&entry, &obs)
+                            .map_err(|_| corrupt())?;
+                        admitted.push(entry);
+                    } else {
+                        hidden += 1;
+                        passed_over.push((cand_target, record.entity_version()));
                     }
                 } else {
-                    admitted.push(cand_entry);
+                    admitted.push(crate::reads::materialize_selection_entry(cand_entry)?);
                 }
-                if admitted.len() == entry_limit || inspected == ceiling {
+                if admitted.len() == entry_limit || hidden == ceiling {
                     break;
                 }
             }
-            if count < read_limit || admitted.len() == entry_limit || inspected == ceiling {
+            if count < read_limit || admitted.len() == entry_limit || hidden == ceiling {
                 break;
             }
             start = last_key.ok_or_else(corrupt)?;
             start.push(0);
         }
+        if hidden == ceiling {
+            admitted.clear();
+        }
         if let Some(decider) = decider.as_mut() {
+            decider.charge_selection_hidden_work(hidden);
+            if !admitted.is_empty() {
+                passed_over.clear();
+                decider.discard_passed_over_selection_candidates();
+            }
             decider.begin(&resolved, evidence)?;
         }
         let mut snapshot =
             ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+        for (target, version) in passed_over {
+            snapshot
+                .push_passed_over_selection_candidate(target, version)
+                .map_err(materialization_value)?;
+        }
         let mut range = snapshot
             .begin_range(target, epoch)
             .map_err(materialization_value)?;
@@ -1178,8 +1194,15 @@ fn read_transaction_local_indexed_selection(
 
     let mut preloaded_selected: Option<EntityObservation> = None;
     let mut passed_over: Vec<(EntityTarget, riffdb_types::EntityVersion)> = Vec::new();
-    let ceiling = riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1;
-    let entry = if let Some(pinned) = selection.pinned_candidate() {
+    let empty = decider
+        .as_mut()
+        .and_then(|decider| decider.reuse_empty_selection(&target, epoch, observed_through));
+    let entry = if let Some(hidden) = empty {
+        passed_over = hidden;
+        None
+    } else if ceiling == 0 {
+        None
+    } else if let Some(pinned) = selection.pinned_candidate() {
         let entries = core.access.read_command_range(
             JournalTable::SecondaryIndexes,
             pinned.key().as_bytes(),
@@ -1197,39 +1220,45 @@ fn read_transaction_local_indexed_selection(
                 )
             })
             .transpose()?;
-        if found.as_ref() != Some(pinned) {
-            found = None;
-        }
+        found = found.filter(|entry| entry.key() == pinned.key());
         if found.is_some() && filtered {
             let cand_target = selection.selected_target(pinned).map_err(|_| corrupt())?;
             let obs = entity_observation_from_access(&core.access, &cand_target)?.0;
-            selection
-                .validate_record(pinned, &obs)
-                .map_err(|_| corrupt())?;
             let EntityObservation::Present(record) = &obs else {
                 return Err(corrupt());
             };
             let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
-            if decider_ref.decide_selection_candidate(record, false, evidence)?
+            if decider_ref.decide_selection_candidate(record, true, evidence)?
                 == riffdb_storage_api::SnapshotRowVisibility::Visible
             {
                 preloaded_selected = Some(obs);
             } else {
+                decider_ref.charge_selection_hidden_work(1);
+                passed_over.push((cand_target, record.entity_version()));
                 found = None;
             }
+        }
+        let found = found
+            .map(crate::reads::materialize_selection_entry)
+            .transpose()?;
+        let found = found.filter(|entry| entry == pinned);
+        if let (Some(found), Some(obs)) = (&found, &preloaded_selected) {
+            selection
+                .validate_record(found, obs)
+                .map_err(|_| corrupt())?;
         }
         found
     } else if filtered {
         let mut selected = None;
-        let mut inspected = 0usize;
+        let mut hidden = 0usize;
         let mut start = prefix.to_vec();
         let mut first_batch = true;
-        while inspected < ceiling && start.as_slice() < upper.as_slice() {
+        while hidden < ceiling && start.as_slice() < upper.as_slice() {
             let read_limit = if first_batch {
                 first_batch = false;
                 1
             } else {
-                (ceiling - inspected).min(16)
+                (ceiling - hidden).min(16)
             };
             let entries = core.access.read_command_range(
                 JournalTable::SecondaryIndexes,
@@ -1246,43 +1275,42 @@ fn read_transaction_local_indexed_selection(
                     expected_partition,
                 )?;
                 let cand_target = selection
-                    .selected_target(&cand_entry)
+                    .selected_target_from_index_key(cand_entry.key())
                     .map_err(|_| corrupt())?;
                 let obs = entity_observation_from_access(&core.access, &cand_target)?.0;
-                selection
-                    .validate_record(&cand_entry, &obs)
-                    .map_err(|_| corrupt())?;
                 let EntityObservation::Present(record) = &obs else {
                     return Err(corrupt());
                 };
-                inspected += 1;
                 let version = record.entity_version();
                 let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
                 if decider_ref.decide_selection_candidate(record, true, evidence)?
                     == riffdb_storage_api::SnapshotRowVisibility::Visible
                 {
-                    selected = Some(cand_entry);
+                    let entry = crate::reads::materialize_selection_entry(cand_entry)?;
+                    selection
+                        .validate_record(&entry, &obs)
+                        .map_err(|_| corrupt())?;
+                    selected = Some(entry);
                     preloaded_selected = Some(obs);
                     break;
                 }
+                hidden += 1;
                 drop(obs);
                 passed_over.push((cand_target, version));
-                if inspected == ceiling {
+                if hidden == ceiling {
                     break;
                 }
             }
-            if selected.is_some() || count < read_limit || inspected == ceiling {
+            if selected.is_some() || count < read_limit || hidden == ceiling {
                 break;
             }
             start = last_key.ok_or_else(corrupt)?;
             start.push(0);
         }
-        if selected.is_none() && inspected == ceiling {
-            decider
-                .as_mut()
-                .ok_or_else(corrupt)?
-                .note_selection_ceiling_reached();
-        }
+        decider
+            .as_mut()
+            .ok_or_else(corrupt)?
+            .charge_selection_hidden_work(hidden);
         if selected.is_some() && !selection.retains_passed_over_on_selection() {
             passed_over.clear();
             decider
@@ -1330,6 +1358,8 @@ fn read_transaction_local_indexed_selection(
                     expected_partition,
                 )
             })
+            .transpose()?
+            .map(crate::reads::materialize_selection_entry)
             .transpose()?
     };
 

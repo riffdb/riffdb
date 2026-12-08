@@ -34,7 +34,6 @@ use super::{
     event_id_to_proto, expected_from_proto, expected_to_proto, fixed, identity_from_proto,
     identity_to_proto, logical_time_from_proto, plan_from_proto, plan_to_proto, require,
     storage_result, structural_prefix_from_bytes, timestamp_to_proto,
-    verified_canonical_record_from_bytes,
 };
 
 pub(super) const ENTITY: &str = "riffdb.storage.v1.StoredEntityRecordV1";
@@ -142,12 +141,12 @@ pub(super) fn entity_to_proto(value: &StoredEntityRecordV1) -> wire::StoredEntit
 pub(super) fn entity_from_proto(
     value: wire::StoredEntityRecordV1,
 ) -> Result<StoredEntityRecordV1, DurableCodecError> {
-    storage_result(StoredEntityRecordV1::from_verified_canonical_fields(
+    storage_result(StoredEntityRecordV1::from_encoded_fields(
         entity_target_from_proto(require(value.target)?)?,
         EntityVersion::new(value.entity_version).ok_or_else(DurableCodecError::corrupt)?,
         ContractVersion::new(value.written_by_contract).ok_or_else(DurableCodecError::corrupt)?,
         binding_from_proto(require(value.schema_binding)?)?,
-        verified_canonical_record_from_bytes(&value.canonical_fields)?,
+        value.canonical_fields,
     ))
 }
 
@@ -186,26 +185,23 @@ pub(super) fn index_entry_from_proto(
 ) -> Result<StoredIndexEntryV2, DurableCodecError> {
     let key = IndexEntryKey::from_bytes(value.index_entry_key)
         .map_err(|_| DurableCodecError::corrupt())?;
-    let covered = verified_canonical_record_from_bytes(&value.canonical_covered_values)?;
     let partition =
         PartitionKey::from_bytes(value.partition_key).map_err(|_| DurableCodecError::corrupt())?;
     match (value.schema_binding, value.index_schema_binding) {
-        (None, Some(index_binding)) => {
-            storage_result(StoredIndexEntryV2::from_verified_canonical_covered_values(
+        (None, Some(index_binding)) => storage_result(StoredIndexEntryV2::from_encoded_cover(
+            key,
+            super::common::index_binding_from_proto(index_binding)?,
+            value.canonical_covered_values,
+            partition,
+        )),
+        (Some(legacy_binding), None) => {
+            storage_result(StoredIndexEntryV2::from_legacy_encoded_cover(
                 key,
-                super::common::index_binding_from_proto(index_binding)?,
-                covered,
+                binding_from_proto(legacy_binding)?,
+                value.canonical_covered_values,
                 partition,
             ))
         }
-        (Some(legacy_binding), None) => storage_result(
-            StoredIndexEntryV2::from_legacy_verified_canonical_covered_values(
-                key,
-                binding_from_proto(legacy_binding)?,
-                covered,
-                partition,
-            ),
-        ),
         (None, None) | (Some(_), Some(_)) => Err(DurableCodecError::corrupt()),
     }
 }
@@ -385,10 +381,10 @@ pub(super) fn event_to_proto(value: &StoredDurableEventV1) -> wire::StoredDurabl
 pub(super) fn event_from_proto(
     value: wire::StoredDurableEventV1,
 ) -> Result<StoredDurableEventV1, DurableCodecError> {
-    storage_result(StoredDurableEventV1::new(
+    storage_result(StoredDurableEventV1::from_encoded_payload(
         event_id_from_proto(require(value.event_id)?)?,
         EventTypeId::new(value.event_type_id).ok_or_else(DurableCodecError::corrupt)?,
-        canonical_record_from_bytes(&value.canonical_payload)?,
+        value.canonical_payload,
         EventHash::from_bytes(fixed(value.event_hash)?),
     ))
 }
@@ -428,10 +424,10 @@ fn event_v2_to_proto(value: &StoredDurableEventV2) -> wire::StoredDurableEventV2
 pub(super) fn event_v2_from_proto(
     value: wire::StoredDurableEventV2,
 ) -> Result<StoredDurableEventV2, DurableCodecError> {
-    storage_result(StoredDurableEventV2::new(
+    storage_result(StoredDurableEventV2::from_encoded_payload(
         event_id_from_proto(require(value.event_id)?)?,
         EventTypeId::new(value.event_type_id).ok_or_else(DurableCodecError::corrupt)?,
-        canonical_record_from_bytes(&value.canonical_payload)?,
+        value.canonical_payload,
         EventHash::from_bytes(fixed(value.event_hash)?),
         event_policy_anchor_from_proto(require(value.policy_anchor)?)?,
     ))
