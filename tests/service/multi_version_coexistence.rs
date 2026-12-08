@@ -152,8 +152,8 @@ async fn account_balance(
 /// Every result names the identity its start returned (v1 and the v1 plan
 /// hash), in the response and in the view, never the active bundle's.
 ///
-/// Decision 2: the same operations sent under another compiled saga's name
-/// are refused as invalid input before anything is written.
+/// Decision 2: a caller authorized for both saga names receives invalid input
+/// when it addresses a visible instance under the other name.
 // req: DRV-001, GEN-005
 async fn by_identity_saga_operations_answer_with_the_start_identity(
     clients: Vec<(
@@ -422,7 +422,12 @@ async fn run_multi_version_coexistence_in(
         QUERY_GET_V1,
         QUERY_LIST_V1,
         REACTIVE_V1,
-        &["OpenAccount", "CreditAccount", "CrossOrgCredit"],
+        &[
+            "OpenAccount",
+            "CreditAccount",
+            "CrossOrgCredit",
+            NAME_PROBE_SAGA,
+        ],
         None,
     )?;
     require_cli_success(
@@ -715,7 +720,9 @@ async fn run_multi_version_coexistence_in(
                         .join("org-a-saga-revoked.credential.inventory.json")
                         .into_os_string(),
                     "--request".into(),
-                    ws.root().join("org-a-saga-revoked-cap.json").into_os_string(),
+                    ws.root()
+                        .join("org-a-saga-revoked-cap.json")
+                        .into_os_string(),
                     "--ttl-ms".into(),
                     "3600000".into(),
                     "--credential-output".into(),
@@ -828,7 +835,12 @@ async fn run_multi_version_coexistence_in(
         QUERY_GET_V2,
         QUERY_LIST_V1,
         REACTIVE_V2,
-        &["OpenAccount", "CreditAccount", "CrossOrgCredit"],
+        &[
+            "OpenAccount",
+            "CreditAccount",
+            "CrossOrgCredit",
+            NAME_PROBE_SAGA,
+        ],
         Some(("v1-to-v2", V1_TO_V2_MIGRATION)),
     )?;
 
@@ -1601,7 +1613,12 @@ async fn run_multi_version_coexistence_in(
         QUERY_GET_V3,
         QUERY_LIST_V3,
         REACTIVE_V3,
-        &["OpenAccount", "AdjustAccount", "CrossOrgCredit"],
+        &[
+            "OpenAccount",
+            "AdjustAccount",
+            "CrossOrgCredit",
+            NAME_PROBE_SAGA,
+        ],
         Some(("v2-to-v3", V2_TO_V3_MIGRATION)),
     )?;
 
@@ -2169,7 +2186,12 @@ async fn run_multi_version_coexistence_in(
         QUERY_GET_V4,
         QUERY_LIST_V3,
         REACTIVE_V4,
-        &["OpenAccount", "AdjustAccount", "CrossOrgCredit"],
+        &[
+            "OpenAccount",
+            "AdjustAccount",
+            "CrossOrgCredit",
+            NAME_PROBE_SAGA,
+        ],
         Some(("v3-to-v4", V3_TO_V4_MIGRATION)),
     )?;
     // Read v4's proposed lock hash BEFORE push so `--accept-lock` authorizes the push ceremony!

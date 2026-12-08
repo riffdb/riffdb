@@ -11,6 +11,87 @@ const VOTER: [u8; 16] = [0x01; 16];
 /// The configured quorum acknowledgement timeout.
 const QUORUM_TIMEOUT: Duration = Duration::from_millis(2_000);
 
+/// Deploys the ordinary write workload together with a saga the audit
+/// principal may orchestrate. The saga itself is never started.
+async fn deploy_audit_workload(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    admin: &riffdb_client_rust::CallMetadata,
+) -> riffdb_client_rust::CallMetadata {
+    let mut source = workload::CONTRACT
+        .trim_end()
+        .strip_suffix('}')
+        .unwrap()
+        .to_owned();
+    source.push_str(
+        r#"
+  role AuditOrchestrator {
+    commands (CreateOrganization)
+  }
+
+  saga AuditOnlySaga {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input name: string<64>
+    idempotency_key idempotency_key
+    execution_role AuditOrchestrator
+
+    step enroll {
+      command CreateOrganization(idempotency_key, organization_id, name)
+      on Created (effectful) => complete Created {}
+      on OrganizationExists (no_effect) => abort AlreadyExists {}
+    }
+  }
+}
+"#,
+    );
+    workload::deploy_source(client, admin, &source).await;
+    let response = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(0x77).as_bytes().to_vec(),
+                principal_id: "audit-only-orchestrator".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![support::AUDIENCE.into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![v1::CapabilityPermission {
+                        permission: Some(v1::capability_permission::Permission::ExecuteSaga(
+                            v1::SagaPermission {
+                                contract_lineage: "TicketDesk".into(),
+                                saga_name: "AuditOnlySaga".into(),
+                            },
+                        )),
+                    }],
+                    max_scan_rows: 100,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    let Some(v1::create_capability_response::Result::Normal(normal)) = response.result else {
+        panic!("normal saga orchestrator capability");
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
+        panic!("created saga orchestrator capability");
+    };
+    riffdb_client_rust::CallMetadata::authenticated(
+        riffdb_client_rust::BearerCredential::new(&created.token).unwrap(),
+    )
+}
+
 /// Abandons a saga that does not exist. Its only durable effect is the
 /// operation's own audit rows, so nothing but audit follows the last
 /// acknowledged point. Returns the answer and how long it took.
@@ -76,7 +157,10 @@ async fn assert_audit_only_answers_released(
             "{setting}: audit-only answer {attempt} was not released: OutcomeUnknown after {elapsed:?}"
         );
         assert!(
-            result.is_ok(),
+            result.as_ref().is_ok_and(|reply| matches!(
+                reply.result,
+                Some(v1::abandon_saga_response::Result::NotFound(_))
+            )),
             "{setting}: audit-only answer {attempt} failed: {result:?}"
         );
         assert!(
@@ -143,7 +227,7 @@ async fn sixty_four_acknowledgements_travel_on_one_stream_and_the_tail_rests() {
     primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
     let replication = create_replication_capability(&mut client, &admin).await;
-    workload::deploy(&mut client, &admin).await;
+    let orchestrator = deploy_audit_workload(&mut client, &admin).await;
     register_hold(&mut client, &admin, lineage, VOTER, 4096).await;
     let application = riffdb_client_rust::CallMetadata::authenticated(
         riffdb_client_rust::BearerCredential::new(
@@ -169,8 +253,9 @@ async fn sixty_four_acknowledgements_travel_on_one_stream_and_the_tail_rests() {
     let mut follower = fixture.start("follower", Some("follower"));
     await_quorum_acknowledged_write(&fixture, &application, deadline).await;
     for batch in 0..16u8 {
-        assert_audit_only_answers_released(&fixture, &admin, 0x40 + batch * 4, "64 answers").await;
-        abandon_absent_saga(&fixture, &admin, 0x40 + batch * 4 + 3)
+        assert_audit_only_answers_released(&fixture, &orchestrator, 0x40 + batch * 4, "64 answers")
+            .await;
+        abandon_absent_saga(&fixture, &orchestrator, 0x40 + batch * 4 + 3)
             .await
             .0
             .unwrap();
@@ -337,7 +422,7 @@ async fn a_replay_after_only_audit_receipts_is_released() {
     primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
     let replication = create_replication_capability(&mut client, &admin).await;
-    workload::deploy(&mut client, &admin).await;
+    let orchestrator = deploy_audit_workload(&mut client, &admin).await;
     register_hold(&mut client, &admin, lineage, VOTER, 4096).await;
     let application = riffdb_client_rust::CallMetadata::authenticated(
         riffdb_client_rust::BearerCredential::new(
@@ -369,7 +454,8 @@ async fn a_replay_after_only_audit_receipts_is_released() {
         let request_id = fresh_request_id();
         // The answer itself, released once its frame is acknowledged.
         let (first, _) =
-            abandon_absent_saga_as(&fixture, &admin, 0x90 + attempt, request_id.clone()).await;
+            abandon_absent_saga_as(&fixture, &orchestrator, 0x90 + attempt, request_id.clone())
+                .await;
         let first = first.unwrap();
         // A denied call: its audit row is the only receipt that follows.
         let denied = fixture
@@ -387,7 +473,8 @@ async fn a_replay_after_only_audit_receipts_is_released() {
         assert!(denied.is_err(), "the replication principal may not revoke");
         // The replay commits nothing; the tail it waits on is audit only.
         let (replay, elapsed) =
-            abandon_absent_saga_as(&fixture, &admin, 0x90 + attempt, request_id.clone()).await;
+            abandon_absent_saga_as(&fixture, &orchestrator, 0x90 + attempt, request_id.clone())
+                .await;
         assert_eq!(
             replay.as_ref().ok(),
             Some(&first),
@@ -415,7 +502,7 @@ async fn audit_only_administrative_answers_are_released_under_quorum_acknowledge
     primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
     let replication = create_replication_capability(&mut client, &admin).await;
-    workload::deploy(&mut client, &admin).await;
+    let orchestrator = deploy_audit_workload(&mut client, &admin).await;
     register_hold(&mut client, &admin, lineage, VOTER, 4096).await;
     let application = riffdb_client_rust::CallMetadata::authenticated(
         riffdb_client_rust::BearerCredential::new(
@@ -442,7 +529,7 @@ async fn audit_only_administrative_answers_are_released_under_quorum_acknowledge
     let mut primary = fixture.start("primary", None);
     let mut follower = fixture.start("follower", Some("follower"));
     await_quorum_acknowledged_write(&fixture, &application, deadline).await;
-    assert_audit_only_answers_released(&fixture, &admin, 0x10, "static quorum").await;
+    assert_audit_only_answers_released(&fixture, &orchestrator, 0x10, "static quorum").await;
     stop(&mut follower);
     stop(&mut primary);
 
@@ -492,7 +579,8 @@ async fn audit_only_administrative_answers_are_released_under_quorum_acknowledge
     expect_formed_and_designated(&seed, 2, deadline);
     expect_line(&follower, &format!("{OBSERVED}\tmember\t2"), deadline);
     await_quorum_acknowledged_probe(&fixture, &application, 0x5b, deadline).await;
-    assert_audit_only_answers_released(&fixture, &admin, 0x20, "control plane quorum:1").await;
+    assert_audit_only_answers_released(&fixture, &orchestrator, 0x20, "control plane quorum:1")
+        .await;
     stop(&mut follower);
     stop(&mut seed);
 }

@@ -5,14 +5,23 @@ use riffdb_app_baseline_core::{Scale, SeedDataset, format_uuid as uuid};
 use riffdb_client_rust::{AttemptBudget, BearerCredential, CallMetadata, RiffDbClient, v1};
 use riffdb_ticketdesk::*;
 
-const CONTRACT: &str = include_str!("../../examples/app-baseline/contracts/ticketdesk.riff");
+pub(super) const CONTRACT: &str =
+    include_str!("../../examples/app-baseline/contracts/ticketdesk.riff");
 
 pub(super) async fn deploy(client: &mut RiffDbClient, metadata: &CallMetadata) {
+    deploy_source(client, metadata, CONTRACT).await;
+}
+
+pub(super) async fn deploy_source(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    source: &str,
+) {
     let result = client
         .deploy_contract(
             v1::DeployContractRequest {
                 request_id: request_id(20),
-                source: CONTRACT.into(),
+                source: source.into(),
                 expected_active_version: None,
                 expected_active_bundle_hash: vec![],
                 expected_candidate_bundle_hash: vec![],
