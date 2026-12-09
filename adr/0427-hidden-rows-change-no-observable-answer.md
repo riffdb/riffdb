@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-05
 accepted: "2026-12-05"
-acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment")'
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment"); Amendment 3 accepted in session, 2026-12-08 ("yes")'
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.
@@ -46,6 +46,10 @@ obligations:
     package: WP-1026
     proof: projection_progress_and_backlog_are_withheld_from_a_protected_caller
     says: 'Through a real riffdbd, a protected caller sees no rebuild or build progress counts and APPLY_LAG_SLO for a maintenance backlog; an unprotected caller sees both unchanged.'
+  - id: OBL-0427-7
+    package: WP-1026
+    proof: a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row
+    says: 'Through a real riffdbd, a cursor-paged query whose dependent point step or expansion reaches the hidden-work ceiling answers bounded_progress holding the root rows before the first incomplete one, resumes at that root row and completes, gives identical answers for hidden populations that place the ceiling-th candidate in the same root row''s reads, and refuses with ResourceLimit when one root row''s dependent reads alone reach the ceiling (Amendment 3).'
 review_triggers:
   - A channel, hidden class or accepted inference is added, removed or widened, or a hidden-work ceiling answer carries rows past the ceiling, a count, position or key.
   - A hidden candidate is charged to a bound a visible answer depends on, or bounded_progress is answered by a query whose public result carries no resumable cursor.
@@ -209,6 +213,21 @@ hidden versions and current policy evidence under ADR-0425 decision 4. A changed
 fresh walk. Hidden work is cumulative across discovery and verification in one evaluation. A
 writer-rejected evaluation with a changed read or policy dependency receives a fresh ceiling on
 reevaluation within the existing three-evaluation budget.
+
+## Amendment 3 — Hidden work after a cursor page's root scan
+
+In a cursor-paged query, the steps that read from the page's rows after its root scan (dependent
+point reads, expansions and binding-dependent index scans) are charged to the request's hidden-work
+ceiling, counted after the root scan's candidates, step by step and, within a step, in root-row
+order. When one of them reaches the ceiling, the request answers `bounded_progress` holding the
+root rows before the first root row whose dependent reads did not complete, each with its complete
+dependent results. Its server-held cursor resumes at that root row, inclusive, and its bytes encode
+no position. A page that keeps no rows still advances past the hidden root candidates already
+counted. When the ceiling is reached within one root row's dependent reads, counting from that same
+row, no partial answer exists and the request is refused with `ResourceLimit`, as for an aggregate.
+Accepted inference 5(c) extends to the root row whose dependent reads hold the ceiling-th hidden
+candidate under this counting order. Aggregates, unpaged queries and contextual hydration keep
+their refusal.
 
 ## Options considered
 
