@@ -253,6 +253,7 @@ pub struct CommandExecutionPreparation {
     audited_lifecycle: Option<AuditedCommandLifecycle>,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
+    cause_policy: Option<ProtectedCausePolicy>,
     replay_only: bool,
     queued_byte_units_override: Option<u32>,
 }
@@ -270,6 +271,11 @@ pub(crate) struct CompleteOutcomeReleaseProof {
 
 impl CommandExecutionPreparation {
     pub(crate) fn deferred_pipeline_compatibility(&self) -> Option<PreparedCommandCompatibility> {
+        // This command must not make a terminal cause decision against an
+        // already submitted but not yet durable predecessor.
+        if self.cause_policy.is_some() {
+            return None;
+        }
         self.audited_lifecycle.as_ref()?;
         let plan = self.resolved_plan.plan();
         if plan.indexed_selection().is_some_and(|(_, selection)| {
@@ -393,6 +399,7 @@ impl CommandExecutionPreparation {
             audited_lifecycle: None,
             post_evaluation_authorizer: None,
             causation: None,
+            cause_policy: None,
             replay_only: false,
             queued_byte_units_override: None,
         })
@@ -465,6 +472,7 @@ impl CommandExecutionPreparation {
             audited_lifecycle: None,
             post_evaluation_authorizer: None,
             causation: None,
+            cause_policy: None,
             replay_only: false,
             queued_byte_units_override: None,
         })
@@ -544,6 +552,33 @@ impl CommandExecutionPreparation {
         Ok(self)
     }
 
+    /// Attaches server-resolved policy for a protected contextual trigger. The
+    /// pending cause reserves a rank slot but its value is not an outcome fact.
+    #[doc(hidden)]
+    pub fn with_protected_cause(
+        self,
+        causing_event_id: riffdb_types::EventId,
+        root_request_id: RequestId,
+        partition: riffdb_types::PartitionKeyHash,
+        observed_at: riffdb_types::Timestamp,
+        policy: std::sync::Arc<riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        trigger_bundle: &riffdb_catalog::ValidatedContractBundle,
+    ) -> Result<Self, CommandExecutionPreparationError> {
+        let mut preparation =
+            self.with_causation_rank(causing_event_id, root_request_id, Some(0))?;
+        preparation.cause_policy = Some(ProtectedCausePolicy {
+            partition,
+            observed_at,
+            trigger_bundle: riffdb_storage_api::DurableKeySchemaBindingV1::new(
+                trigger_bundle.lineage().clone(),
+                trigger_bundle.contract_version(),
+                trigger_bundle.bundle_hash(),
+            ),
+            policy,
+        });
+        Ok(preparation)
+    }
+
     /// Restricts admission to replaying what is already stored under this
     /// command's idempotency identity. A stored outcome or execution failure
     /// is replayed; a pending admission is never resumed and reports the
@@ -586,6 +621,7 @@ impl CommandExecutionPreparation {
             audited_lifecycle: self.audited_lifecycle,
             post_evaluation_authorizer: self.post_evaluation_authorizer,
             causation: self.causation,
+            cause_policy: self.cause_policy,
             replay_only: self.replay_only,
         }
     }
@@ -595,6 +631,13 @@ impl fmt::Debug for CommandExecutionPreparation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("CommandExecutionPreparation([REDACTED])")
     }
+}
+
+pub(crate) struct ProtectedCausePolicy {
+    pub(crate) partition: riffdb_types::PartitionKeyHash,
+    pub(crate) observed_at: riffdb_types::Timestamp,
+    pub(crate) trigger_bundle: riffdb_storage_api::DurableKeySchemaBindingV1,
+    pub(crate) policy: std::sync::Arc<riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
 }
 
 pub(crate) struct CommandExecutionPreparationParts {
@@ -610,6 +653,7 @@ pub(crate) struct CommandExecutionPreparationParts {
     pub(crate) audited_lifecycle: Option<AuditedCommandLifecycle>,
     pub(crate) post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     pub(crate) causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
+    pub(crate) cause_policy: Option<ProtectedCausePolicy>,
     pub(crate) replay_only: bool,
 }
 

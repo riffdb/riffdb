@@ -44,6 +44,9 @@ use riffdb_types::{
 };
 use tonic::transport::Endpoint;
 
+#[path = "hidden_row_noninterference_regressions.rs"]
+mod regressions;
+
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const CHILD_MODE: &str = "RIFFDB_HIDDEN_ROW_NONINTERFERENCE_CHILD";
@@ -139,6 +142,39 @@ contract HiddenRowNoninterference version 1 {
     allow read when owner_id == principal.id
     allow create when true
     allow update when owner_id == principal.id
+  }
+
+  entity TextPayloadDoc {
+    key (org_id: uuid, row_id: u64)
+    field owner_id: uuid
+    field title: string<64>
+    field unrelated_payload: string<65536>
+    index by_row (org_id, row_id)
+    text_index search_payload_docs(
+      (title weight 1), analyzer standard_v1,
+      staleness_slo 60, replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000, result boolean_v1,
+      max_terms 8, max_candidates 65535, max_results 50
+    )
+  }
+
+  aggregate TextPayloadDocs {
+    root TextPayloadDoc
+    child TextPayloadGrant
+    partition_by org_id
+    conflict_key (org_id)
+  }
+
+  entity TextPayloadGrant {
+    key (org_id: uuid, row_id: u64, grant_id: u64)
+    field payload: string<65536>
+    index by_row (org_id, row_id) cover (payload)
+  }
+
+
+  row policy TextPayloadDocAccess on TextPayloadDoc {
+    allow read when owner_id == principal.id || exists TextPayloadGrant.by_row(org_id, row_id)
+    allow create when true
   }
 
   entity PublicItem {
@@ -268,6 +304,35 @@ contract HiddenRowNoninterference version 1 {
     return Seeded {}
   }
 
+  bulk command SeedTextPayloadItems {
+    input request_key: string<128>
+    input org_id: uuid
+    input owner_id: uuid
+    input payload: string<65536>
+    input title: string<64>
+    input row_ids: list<u64, 1..8>
+    idempotency_key request_key
+    for row_id in row_ids {
+      create TextPayloadDoc(org_id, row_id) as item else Exists {}
+      set item.owner_id = owner_id
+      set item.title = title
+      set item.unrelated_payload = payload
+    }
+    return SeededPayloadItems {}
+  }
+
+  command SeedTextPayloadGrant {
+    input request_key: string<128>
+    input org_id: uuid
+    input payload: string<65536>
+    input row_id: u64
+    input grant_id: u64
+    idempotency_key request_key
+    create TextPayloadGrant(org_id, row_id, grant_id) as grant else Exists {}
+    set grant.payload = payload
+    return SeededPayloadGrant {}
+  }
+
   bulk command SeedPublicItems {
     input request_key: string<128>
     input org_id: uuid
@@ -331,6 +396,19 @@ contract HiddenRowNoninterference version 1 {
       overwrite doc.title = "stale-source"
     }
     return UpdatedVectors {}
+  }
+
+  bulk command SeedHydrationDocs {
+    input request_key: string<128>
+    input org_id: uuid
+    input entries: list<SeedEventItem, 1..1024> aggregate_bytes <= 1048576
+    idempotency_key request_key
+    for entry in entries {
+      create EventDoc(org_id, entry.doc_id) as doc else Exists {}
+      set doc.owner_id = entry.owner_id
+      set doc.amount = entry.amount
+    }
+    return SeededDocs {}
   }
 
   bulk command RecordEventBatch {
@@ -509,6 +587,24 @@ query LiveItems($org_id: Item.org_id) {
 }
 "#;
 
+const QUERY_SEARCH_PAYLOAD_DOCS: &str = r#"
+query SearchPayloadDocs($org_id: TextPayloadDoc.org_id, $needle: TextPayloadDoc.title, $limit: Limit<10>) {
+    many items from TextPayloadDoc
+        where org_id == $org_id
+        matching(search_payload_docs, conjunction, $needle)
+        order by row_id asc
+        take $limit
+
+    return Found {
+        items: items {
+            row_id
+            title
+        }
+    }
+    outcomes Found
+}
+"#;
+
 const QUERY_SEARCH_TITLE: &str = r#"
 query SearchItemsByTitle(
     $org_id: Item.org_id,
@@ -584,6 +680,37 @@ query HydrateEventDocs($org_id: EventDoc.org_id) {
 }
 "#;
 
+const QUERY_HYDRATE_EVENT_POINT: &str = r#"
+query HydrateEventPoint($org_id: EventDoc.org_id) {
+    one doc from EventDoc
+        where org_id == $org_id && doc_id == 0
+        else NotFound
+
+    return Found {
+        doc: doc { doc_id }
+    }
+    outcomes Found | NotFound
+}
+"#;
+
+const EVENT_GRANT_SOURCE: &str = r#"
+  entity EventDocGrant {
+    key (org_id: uuid, doc_id: u64, grant_id: u64)
+    index by_doc (org_id, doc_id)
+  }
+  bulk command SeedEventDocGrants {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: u64
+    input grant_ids: list<u64, 1..32>
+    idempotency_key request_key
+    for grant_id in grant_ids {
+      create EventDocGrant(org_id, doc_id, grant_id) as stored else Exists {}
+    }
+    return GrantsSeeded {}
+  }
+"#;
+
 const REACTIVE_SOURCE: &str = r#"
 reactive NoninterferenceActivity version 1 {
   stream DocStream($org_id: EventDoc.org_id) {
@@ -595,6 +722,19 @@ reactive NoninterferenceActivity version 1 {
     hydrate docs query HydrateEventDocs(org_id = $org_id);
     reaction followup command RecordSingleReaction;
     limits { batch 2; in_flight 8; lease_seconds 60; }
+  }
+  subscription TwoHydrationScans($org_id: EventDoc.org_id) {
+    stream DocStream(org_id = $org_id);
+    hydrate first query HydrateEventDocs(org_id = $org_id);
+    hydrate second query HydrateEventDocs(org_id = $org_id);
+    limits { batch 1; in_flight 8; lease_seconds 60; }
+  }
+  subscription HydrationScansAndPoint($org_id: EventDoc.org_id) {
+    stream DocStream(org_id = $org_id);
+    hydrate first query HydrateEventDocs(org_id = $org_id);
+    hydrate second query HydrateEventDocs(org_id = $org_id);
+    hydrate point query HydrateEventPoint(org_id = $org_id);
+    limits { batch 1; in_flight 8; lease_seconds 60; }
   }
   watch ItemsWatch($org_id: Item.org_id) query LiveItems updates reset;
 }
@@ -731,6 +871,16 @@ fn install_child_lifecycle_probe_if_configured() {
 fn main() -> ExitCode {
     if std::env::var_os(CHILD_MODE).is_some() {
         install_child_lifecycle_probe_if_configured();
+        regressions::install_child_commit_notification_probe();
+        regressions::install_child_protected_lease_probe();
+        regressions::install_child_contextual_preparation_probe();
+        let _fixture_provider_work = match regressions::reserve_fixture_provider_work() {
+            Ok(work) => work,
+            Err(error) => {
+                eprintln!("fixture provider work: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
         return riffdb_server::riffdbd_main();
     }
 
@@ -774,10 +924,20 @@ fn main() -> ExitCode {
     }
 }
 
-const PROOFS: [&str; 17] = [
+const PROOFS: [&str; 27] = [
     "a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress",
     "hidden_candidates_charge_no_visible_bound",
     "protected_event_pulls_charge_hidden_and_visible_work_separately",
+    "contextual_hydration_has_one_hidden_work_allowance",
+    "contextual_hydration_only_materializes_admitted_rows",
+    "a_catalog_change_during_hydration_does_not_restart_its_hidden_allowance",
+    "contextual_preparation_cannot_outlive_its_rank_view",
+    "an_expired_hydrated_lease_does_not_spend_an_attempt",
+    "a_new_protected_reaction_cannot_use_a_retired_trigger_bundle",
+    "ordinary_commit_wakeups_do_not_report_hidden_progress",
+    "protected_text_rebuild_ignores_hidden_payload_size",
+    "protected_text_relationship_ignores_unrelated_cover",
+    "contextual_reaction_persists_the_commit_time_cause_rank",
     "principal_filtered_export_resumes_at_the_hidden_ceiling",
     "principal_filtered_event_export_releases_visible_ranks",
     "principal_filtered_event_export_charges_hidden_candidates_only",
@@ -813,6 +973,105 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
             failures.push(format!(
                 "OBL-0427-1 (a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress): {err}"
             ));
+        }
+    }
+
+    if should_run(filter, "contextual_hydration_has_one_hidden_work_allowance") {
+        executed += 1;
+        if let Err(err) = regressions::contextual_hydration_has_one_hidden_work_allowance().await {
+            failures.push(format!("contextual hydration hidden allowance: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "contextual_hydration_only_materializes_admitted_rows",
+    ) {
+        executed += 1;
+        if let Err(err) = regressions::contextual_hydration_only_materializes_admitted_rows().await
+        {
+            failures.push(format!("contextual hydration materialization: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "a_catalog_change_during_hydration_does_not_restart_its_hidden_allowance",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            regressions::a_catalog_change_during_hydration_does_not_restart_its_hidden_allowance()
+                .await
+        {
+            failures.push(format!("hydration catalog retry: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "ordinary_commit_wakeups_do_not_report_hidden_progress",
+    ) {
+        executed += 1;
+        if let Err(err) = regressions::ordinary_commit_wakeups_do_not_report_hidden_progress().await
+        {
+            failures.push(format!("empty route wakeups: {err}"));
+        }
+    }
+
+    if should_run(filter, "protected_text_rebuild_ignores_hidden_payload_size") {
+        executed += 1;
+        if let Err(err) = regressions::protected_text_rebuild_ignores_hidden_payload_size().await {
+            failures.push(format!("protected text rebuild: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "protected_text_relationship_ignores_unrelated_cover",
+    ) {
+        executed += 1;
+        if let Err(err) = regressions::protected_text_relationship_ignores_unrelated_cover().await {
+            failures.push(format!("protected text relationship cover: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "contextual_preparation_cannot_outlive_its_rank_view",
+    ) {
+        executed += 1;
+        if let Err(err) = regressions::contextual_preparation_cannot_outlive_its_rank_view().await {
+            failures.push(format!("contextual preparation rank view: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "an_expired_hydrated_lease_does_not_spend_an_attempt",
+    ) {
+        executed += 1;
+        if let Err(err) = regressions::an_expired_hydrated_lease_does_not_spend_an_attempt().await {
+            failures.push(format!("contextual preparation expiry: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "a_new_protected_reaction_cannot_use_a_retired_trigger_bundle",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            regressions::a_new_protected_reaction_cannot_use_a_retired_trigger_bundle().await
+        {
+            failures.push(format!("contextual trigger catalog fence: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "contextual_reaction_persists_the_commit_time_cause_rank",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            regressions::contextual_reaction_persists_the_commit_time_cause_rank().await
+        {
+            failures.push(format!("commit-time contextual cause rank: {err}"));
         }
     }
 
@@ -1075,12 +1334,26 @@ struct Harness {
     reactive_module_hash: [u8; 32],
 }
 
+fn provides_fixture_query(bundle: &riffdb_contract_ir::ContractBundle, name: &str) -> bool {
+    !matches!(name, "SearchItemsByTitle" | "SearchPayloadDocs")
+        || !bundle.schema().text_index_specs().is_empty()
+}
+
 impl Harness {
     async fn boot(label: &str) -> TestResult<Self> {
         Self::boot_with_rpc_timeout(label, RPC_TIMEOUT).await
     }
 
     async fn boot_with_rpc_timeout(label: &str, rpc_timeout: Duration) -> TestResult<Self> {
+        Self::boot_with_contract(label, rpc_timeout, CONTRACT_SOURCE.to_owned(), false).await
+    }
+
+    async fn boot_with_contract(
+        label: &str,
+        rpc_timeout: Duration,
+        contract: String,
+        hardened: bool,
+    ) -> TestResult<Self> {
         let temp = TempDir::new(label)?;
         let database_path = temp.path.join("riffdb.redb");
         let backups_path = temp.path.join("backups");
@@ -1094,6 +1367,14 @@ impl Harness {
         fs::set_permissions(&backups_path, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(&projections_path, fs::Permissions::from_mode(0o700))?;
         fs::write(&lifecycle_file, "ready")?;
+        if [
+            regressions::HYDRATION_TRACE_FIXTURE,
+            regressions::HYDRATION_CATALOG_FIXTURE,
+        ]
+        .contains(&label)
+        {
+            fs::create_dir(temp.path.join(regressions::HYDRATION_TRACE_DIRECTORY))?;
+        }
         write_fixture_digest_key(&capability_keys, "riffdb-capability-digest-keys-v1")?;
         write_fixture_digest_key(&idempotency_keys, "riffdb-idempotency-digest-keys-v1")?;
 
@@ -1124,6 +1405,11 @@ impl Harness {
             .arg("--idempotency-keys")?
             .arg(idempotency_keys.as_os_str())?
             .stderr_log(temp.path.join("daemon.stderr"));
+        let spec = if hardened {
+            spec.arg("--redb-commit-profile")?.arg("hardened")?
+        } else {
+            spec
+        };
 
         let mut process = ChildProcessController::spawn(&spec)?;
         let readiness = process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
@@ -1138,7 +1424,7 @@ impl Harness {
             .timeout(rpc_timeout);
         let mut client = RiffDbClient::from_channel(endpoint.clone().connect().await?);
 
-        let bundle = compile_contract_source(CONTRACT_SOURCE)
+        let bundle = compile_contract_source(&contract)
             .map_err(|error| format!("compile hidden-row test contract: {error:?}"))?;
         let lineage = bundle.lineage().as_str().to_owned();
         use v1::capability_permission::Permission;
@@ -1208,7 +1494,7 @@ impl Harness {
             .deploy_contract(
                 v1::DeployContractRequest {
                     request_id: fresh_request_id_bytes()?,
-                    source: CONTRACT_SOURCE.to_owned(),
+                    source: contract,
                     ..Default::default()
                 },
                 &admin,
@@ -1245,6 +1531,10 @@ impl Harness {
                             source: QUERY_HYDRATE_EVENT_DOCS.to_owned(),
                         },
                         app_v1::NamedQuerySource {
+                            name: "HydrateEventPoint".to_owned(),
+                            source: QUERY_HYDRATE_EVENT_POINT.to_owned(),
+                        },
+                        app_v1::NamedQuerySource {
                             name: "LiveItems".to_owned(),
                             source: QUERY_LIVE_ITEMS.to_owned(),
                         },
@@ -1261,10 +1551,17 @@ impl Harness {
                             source: QUERY_SEARCH_TITLE.to_owned(),
                         },
                         app_v1::NamedQuerySource {
+                            name: "SearchPayloadDocs".to_owned(),
+                            source: QUERY_SEARCH_PAYLOAD_DOCS.to_owned(),
+                        },
+                        app_v1::NamedQuerySource {
                             name: "UnpagedPublicItems".to_owned(),
                             source: QUERY_PUBLIC_UNPAGED_LARGE.to_owned(),
                         },
-                    ],
+                    ]
+                    .into_iter()
+                    .filter(|query| provides_fixture_query(&bundle, &query.name))
+                    .collect(),
                     expected_active: Some(
                         app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
                     ),
@@ -1397,10 +1694,14 @@ impl Harness {
             "CandidateSortItems",
             "LiveItems",
             "SearchItemsByTitle",
+            "SearchPayloadDocs",
             "PagePublicItems",
             "UnpagedPublicItems",
             "HydrateEventDocs",
         ] {
+            if !provides_fixture_query(&self.bundle, query_name) {
+                continue;
+            }
             perms.push(Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
                 contract_lineage: lineage.clone(),
                 query_module_hash: self.query_module_hash.to_vec(),
@@ -1415,6 +1716,12 @@ impl Harness {
         perms.push(Permission::ConsumeEventStream(reactive("DocStream")));
         perms.push(Permission::ConsumeContextualSubscription(reactive(
             "DocSubscription",
+        )));
+        perms.push(Permission::ConsumeContextualSubscription(reactive(
+            "TwoHydrationScans",
+        )));
+        perms.push(Permission::ConsumeContextualSubscription(reactive(
+            "HydrationScansAndPoint",
         )));
         perms.push(Permission::WatchNamedQuery(reactive("ItemsWatch")));
         perms.push(Permission::ReadCommit(v1::Unit {}));
@@ -1490,6 +1797,12 @@ impl Harness {
                     policy_name: "EventDocAccess".to_owned(),
                     entity_type_id: entity_id("EventDoc"),
                     operations: vec![Read as i32, Create as i32, Update as i32],
+                },
+                v1::CapabilityRowPolicyBinding {
+                    contract_lineage: lineage.clone(),
+                    policy_name: "TextPayloadDocAccess".to_owned(),
+                    entity_type_id: entity_id("TextPayloadDoc"),
+                    operations: vec![Read as i32, Create as i32],
                 },
             ];
             policies.sort_by_key(|p| p.entity_type_id);
@@ -1704,6 +2017,18 @@ impl Harness {
         org_tag: u16,
         entries: &[(u64, &str, i64)],
     ) -> TestResult<u64> {
+        self.write_event_docs("RecordEventBatch", caller, request_key, org_tag, entries)
+            .await
+    }
+
+    async fn write_event_docs(
+        &mut self,
+        command: &str,
+        caller: &CallMetadata,
+        request_key: &str,
+        org_tag: u16,
+        entries: &[(u64, &str, i64)],
+    ) -> TestResult<u64> {
         let list = entries
             .iter()
             .map(|(doc_id, owner, amount)| {
@@ -1718,7 +2043,7 @@ impl Harness {
             })
             .collect::<TestResult<Vec<_>>>()?;
         let cmd = ApplicationCommand::new(
-            "RecordEventBatch",
+            command,
             Some(1),
             BTreeMap::from([
                 (
@@ -3948,9 +4273,16 @@ async fn a_protected_consumer_seeks_after_a_visible_rank() -> TestResult<()> {
 }
 
 fn record_followup_command(org_tag: u16) -> TestResult<ApplicationCommand> {
+    record_followup_command_with_version(org_tag, Some(1))
+}
+
+fn record_followup_command_with_version(
+    org_tag: u16,
+    version: Option<u64>,
+) -> TestResult<ApplicationCommand> {
     Ok(ApplicationCommand::new(
         "RecordSingleReaction",
-        Some(1),
+        version,
         BTreeMap::from([
             (
                 "request_key".to_owned(),
@@ -4540,7 +4872,7 @@ async fn a_released_position_names_no_hidden_event() -> TestResult<()> {
     }
     let reaction = noisy_reaction.ok_or("missing committed contextual reaction")?;
     let trigger = CommitSequence::new(noisy_seq_a).ok_or("missing triggering commit")?;
-    check_stored_contextual_cause(&mut noisy, reaction, trigger)
+    check_stored_contextual_cause(&mut noisy, reaction, trigger, 3, Some(1))
         .map_err(|error| format!("validate the reopened contextual outcome: {error:?}"))?;
     clean.shutdown().await?;
     noisy.shutdown().await
@@ -4550,6 +4882,8 @@ fn check_stored_contextual_cause(
     harness: &mut Harness,
     reaction: CommitSequence,
     trigger: CommitSequence,
+    stored_ordinal: u32,
+    released_rank: Option<u32>,
 ) -> TestResult<()> {
     use riffdb_storage_api::{
         AuthoritativePointReader, EvidencePageLimit, ReadableCapabilityDigestInventory,
@@ -4601,10 +4935,13 @@ fn check_stored_contextual_cause(
     let cause = outcome
         .causation()
         .ok_or("missing retained outcome causation")?;
-    assert_eq!(cause.causing_event_id(), EventId::new(trigger, 3));
+    assert_eq!(
+        cause.causing_event_id(),
+        EventId::new(trigger, stored_ordinal)
+    );
     assert_eq!(
         cause.released_event_id(),
-        Some(EventId::new(trigger, 1)),
+        released_rank.map(|rank| EventId::new(trigger, rank)),
         "the reopened outcome must retain the rank released to the committing lineage",
     );
     Ok(())

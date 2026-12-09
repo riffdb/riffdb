@@ -46785,7 +46785,7 @@ work_packages:
   human_review_triggers: *id001
   closure:
     status: complete
-    completed_at: '2026-12-07'
+    completed_at: '2026-12-08'
     requirements_satisfied: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
     evidence: >-
       The six ADR-0427 obligation proofs failed on the unfixed code and passed
@@ -46795,21 +46795,36 @@ work_packages:
       cover the alignment warning and bounded_progress parity. Public Group
       regressions prove relationship coverage, multi-aggregate selection,
       writer probe batching, complete capsule reservations and durable
-      witness retention at the ordinary write-size limit. All 31 steps of
-      WP-1026 acceptance passed against main, including 9,303 nextest cases.
-      The SDK, generated artifacts, and packaging checks passed with the
-      reviewed Todos fixture. The writer stays at 8.
+      witness retention at the ordinary write-size limit. Daemon regressions
+      failed on the unfixed code and pass now for policy-field-only hydration
+      of denied rows and for refusing a catalog change during hydration; the
+      protected text payload proof fails against the old full-page read. All
+      31 steps of WP-1026 acceptance passed on 2026-12-08, including 9,315
+      nextest cases, check-generated and container startup. The writer stays
+      at 8.
     decisions_taken:
     - Use the accepted independent hidden-work ceilings and opaque continuations.
     - Release per-caller ranks and preserve canonical stored event positions.
     - Retain exact protected selection witnesses and reserve physical frame space independently of hidden population.
     - Materialize only policy operands until admission and verify unrelated encoded bodies without reconstructing their values.
     - Warn about policy alignment without changing compiled bundle identity.
+    - Decide query row policy from a borrowed projection of the policy fields; load a complete row only after Allow on the same snapshot.
+    - Cap each protected text rebuild page by the remaining hidden and visible allowances, with one probe key for visible overflow (maintainer, in session, 2026-12-08, without a boundary regression).
+    - Refuse a contextual pull with retryable StorageUnavailable when the catalog changes during hydration instead of restarting it with a fresh hidden-work allowance (maintainer, in session, 2026-12-08).
+    - Size the protected text payload fixture's free window to hold provider snapshot and source-pin ownership of recent writes (maintainer, in session, 2026-12-08).
     hazards: >-
       Protected operations with continuations may answer bounded_progress.
       Consumers should use the returned opaque continuation and the ranks
       issued to their authorized context. The threat model lists accepted
-      inferences and alignment guidance.
+      inferences and alignment guidance. Follow-ups: the protected text visible
+      cutoff has no boundary regression, because a protected tokenized rebuild
+      of a 100,001-row partition fails as transient about every 1.8 seconds and
+      restarts indefinitely instead of reporting a capacity failure, so the
+      visible bound is unreachable at the boundary. Provider snapshot and
+      source-pin ownership of uncheckpointed writes, hidden payloads included,
+      counts against the protected rebuild budget; whether hidden write volume
+      may cause a protected refusal is an open storage-ownership design
+      question for its own record.
 - id: WP-1029
   name: Stored outcomes are released only to the committing capability lineage
   tier: guarantee

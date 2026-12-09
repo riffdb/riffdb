@@ -315,34 +315,10 @@ impl QueryExecutionPort for RedbOperationalPorts {
         requests: &[QueryExecutionRequest<'_>],
         policy: &AuthorizedQueryRowPolicyContextV1,
     ) -> Result<Vec<QueryOwnedSnapshot>, QueryExecutionError> {
-        validate_query_execution_group(requests)?;
-        let transaction = self
-            .begin_composite_read()
-            .map_err(map_storage_query_error)?;
-        note_query_table_open(QueryTableKind::Commits);
-        let head = transaction
-            .application_frontier()
-            .map_err(map_storage_query_error)?
-            .map_or(0, riffdb_types::CommitSequence::get);
-        requests
-            .iter()
-            .map(|request| {
-                let mut view = RedbQueryView::new(
-                    &transaction,
-                    head,
-                    request.program(),
-                    request.parameters(),
-                    None,
-                );
-                execute_policy_page_in_snapshot(
-                    request.program(),
-                    request.parameters(),
-                    None,
-                    &mut view,
-                    policy,
-                )
-            })
-            .collect()
+        riffdb_query_executor::StorageQueryExecutor::new(Self {
+            shared: Arc::clone(&self.shared),
+        })
+        .execute_policy_query_group(requests, policy)
     }
 
     fn authorize_projected_candidates(
@@ -756,6 +732,7 @@ fn map_storage_query_error(error: StorageError) -> QueryExecutionError {
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
         QueryBackendFault::Integrity => QueryExecutionError::BackendIntegrity,
         QueryBackendFault::LimitExceeded => QueryExecutionError::BackendLimitExceeded,
+        QueryBackendFault::HiddenWorkCeiling => QueryExecutionError::HiddenWorkCeiling,
     }
 }
 

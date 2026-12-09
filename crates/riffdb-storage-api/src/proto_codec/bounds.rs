@@ -978,6 +978,14 @@ pub fn command_write_set_upper_bound_with_audits_v1(
     let outcome_len = sum_proto_fields([
         message_field_len(1, outcome_len),
         bytes_field_len(2, pending.lineage_id().as_bytes().len()),
+        if let Some(cause) = pending
+            .causation()
+            .filter(|cause| cause.released_event_rank().is_some())
+        {
+            varint_field_len(3, cause.causing_event_id().event_ordinal())
+        } else {
+            Ok(0)
+        },
     ])?;
     let provenance_len = sizing_provenance_len(
         identity_len,

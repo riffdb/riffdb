@@ -1764,6 +1764,38 @@ pub struct CoordinateConsumerLeaseResultV1 {
     pub status: Option<CoordinatedConsumerStatusV1>,
 }
 
+/// Move-only, process-local lease preparation. It carries the exact expected
+/// consumer and transition, not a lease or permission to deliver a work item.
+#[doc(hidden)]
+pub struct PreparedEventConsumerLeaseV1 {
+    /// Consumer snapshot used to select the exact delivery.
+    pub expected: Option<EventConsumerSnapshotV1>,
+    /// Proposed atomic consumer and checkpoint changes.
+    pub transition: EventConsumerTransitionV1,
+    /// One selected delivery (the current contextual pull limit).
+    pub lease: CoordinatedConsumerLeaseV1,
+    /// Protected event/rank evidence to revalidate on the writer.
+    pub admission: Option<crate::EventPolicyAdmissionFenceV1>,
+    /// Writer view in which protected release positions were checked.
+    pub admission_head: Option<riffdb_types::CommitSequence>,
+}
+
+/// Exact hydration evidence joined to one prepared lease by the service.
+#[doc(hidden)]
+pub struct HydratedEventConsumerLeaseV1 {
+    /// The original, unpublished lease and its exact predecessor.
+    pub prepared: PreparedEventConsumerLeaseV1,
+    /// The common application view of every hydration for this trigger.
+    pub context_head: riffdb_types::CommitSequence,
+    /// Catalog binding under which every hydration executed.
+    pub catalog_hash: riffdb_types::ContractBundleHash,
+    /// Pinned reactive version which must still be inside the serving window.
+    pub serving_version: riffdb_types::ContractVersion,
+    /// The freshly authorized capability that will receive the lease.
+    pub capability_id: riffdb_types::CapabilityId,
+    /// Exact current capability revision.
+    pub capability_revision: std::num::NonZeroU64,
+}
 /// Inspects and projects one exact consumer without exposing durable rows.
 pub fn coordinate_consumer_status<R: EventConsumerRepository>(
     repository: &R,
@@ -1865,6 +1897,32 @@ pub fn evaluate_consumer_lease_validation(
 pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
     repository: &mut R,
     request: CoordinateConsumerLeaseV1,
+) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
+    coordinate_consumer_lease_inner(repository, request, None)
+}
+
+/// Plans a contextual lease without installing it. Empty scans and ordinary
+/// expiry recovery still commit through the existing repository path.
+#[doc(hidden)]
+pub fn prepare_contextual_consumer_lease<R: EventConsumerRepository>(
+    repository: &mut R,
+    request: CoordinateConsumerLeaseV1,
+) -> Result<
+    (
+        CoordinateConsumerLeaseResultV1,
+        Option<PreparedEventConsumerLeaseV1>,
+    ),
+    StorageError,
+> {
+    let mut prepared = None;
+    let result = coordinate_consumer_lease_inner(repository, request, Some(&mut prepared))?;
+    Ok((result, prepared))
+}
+
+fn coordinate_consumer_lease_inner<R: EventConsumerRepository>(
+    repository: &mut R,
+    request: CoordinateConsumerLeaseV1,
+    prepared: Option<&mut Option<PreparedEventConsumerLeaseV1>>,
 ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
     let identity_hash = request.identity.identity_hash();
     if request.history_incarnation == 0
@@ -2082,6 +2140,34 @@ pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
             }
         }
     };
+    if let Some(prepared) = prepared
+        && !leases.is_empty()
+    {
+        let [lease] = leases.as_slice() else {
+            return Err(invariant_error(
+                "contextual delivery must select exactly one lease",
+            ));
+        };
+        let evaluated = evaluate_event_consumer_transition(current.clone(), transition.clone())
+            .map_err(|_| invariant_error("invalid contextual lease preparation"))?;
+        let EvaluatedEventConsumerTransitionV1::Replace(replacement) = evaluated else {
+            return Err(invariant_error(
+                "contextual lease preparation did not replace state",
+            ));
+        };
+        *prepared = Some(PreparedEventConsumerLeaseV1 {
+            expected: current,
+            transition,
+            lease: *lease,
+            admission: None,
+            admission_head: None,
+        });
+        return Ok(CoordinateConsumerLeaseResultV1 {
+            transition: EventConsumerTransitionResultV1::Applied,
+            leases,
+            status: Some(status_from_snapshot(replacement.as_ref())),
+        });
+    }
     let outcome = repository.transition_event_consumer(transition)?;
     if outcome != EventConsumerTransitionResultV1::Applied {
         leases.clear();

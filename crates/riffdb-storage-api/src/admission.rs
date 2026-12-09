@@ -498,6 +498,18 @@ pub trait ExecutionFailureAdmissionRechecked: Sized {
 
 /// Consuming decision state after current values are available to the coordinator.
 pub trait ExecutionFailureAwaitingDecision: Sized {
+    /// Returns the active version when a protected trigger binding is retired
+    /// in the exact writer view used to terminalize this execution failure.
+    fn read_transaction_cause_catalog_mismatch(
+        &self,
+        _trigger_bundle: &crate::DurableKeySchemaBindingV1,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        Err(StorageError::new(
+            crate::StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+
     /// Reads policy evidence in the same transaction before disclosing a selected-row fault.
     fn read_transaction_current_policy(
         &self,

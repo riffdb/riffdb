@@ -1022,6 +1022,8 @@ pub enum CommandExecutionErrorKind {
     SagaStepSuperseded,
     /// Command snapshot or scan materialization exceeded a fixed storage resource limit.
     ResourceLimit,
+    /// Protected contextual causation reached its fixed hidden-work ceiling.
+    HiddenWorkCeiling,
     /// A descendant writer committed a schema value valid in `active_contract_version`
     /// that is unrepresentable in the executing predecessor plan.
     ContractMismatch {
@@ -1059,6 +1061,7 @@ impl CommandExecutionErrorKind {
             }
             Self::SagaStepSuperseded => "saga step was superseded before commit",
             Self::ResourceLimit => "command exceeded a fixed resource limit",
+            Self::HiddenWorkCeiling => "command exceeded its hidden work ceiling",
             Self::ContractMismatch { .. } => "command execution requires refreshing the contract",
             Self::StorageUnavailable => "command storage is unavailable",
             Self::StorageCapacity(_) => "command storage refused the write for capacity",
@@ -1238,6 +1241,21 @@ impl fmt::Display for CommandExecutionError {
 
 impl Error for CommandExecutionError {}
 
+#[derive(Clone, Copy)]
+pub(super) enum QueuedCommandRefusal {
+    Stopped,
+    Fenced(Option<riffdb_storage_api::StorageCapacityRefusal>),
+}
+
+impl QueuedCommandRefusal {
+    fn error(self) -> CommandExecutionError {
+        match self {
+            Self::Stopped => CommandExecutionError::coordinator_stopped(),
+            Self::Fenced(cause) => CommandExecutionError::coordinator_fenced_for(cause),
+        }
+    }
+}
+
 /// Process-local lifecycle publication used before uncertain-state resolution.
 pub(super) trait CommandExecutionLifecycle {
     /// Prevents every later authoritative submission while recovery remains uncertain.
@@ -1245,6 +1263,12 @@ pub(super) trait CommandExecutionLifecycle {
 
     /// Stops authoritative readiness after a proven internal integrity failure.
     fn stop(&self);
+
+    /// Refuses queued work after a terminal writer transition. Draining still
+    /// processes work that the coordinator already accepted.
+    fn queued_command_refusal(&self) -> Option<QueuedCommandRefusal> {
+        None
+    }
 
     /// The sole writer's observer of a wait for capacity (`ADR-0420`
     /// decision 8), if the lifecycle belongs to one.
@@ -1691,6 +1715,12 @@ where
     // that does not, and `serial_residual` carries the nested grouped work.
     let alternate_started = crate::writer_census::stage_start();
     for group in groups {
+        if let Some(refusal) = lifecycle.queued_command_refusal() {
+            for (index, _) in group.items {
+                results[index] = Some(Err(refusal.error()));
+            }
+            continue;
+        }
         if group.items.len() > 1 || all_groups_deferred_eligible {
             let grouped = drive_compatible_pending_group(
                 port,
@@ -4393,7 +4423,7 @@ where
                     CheckedStagedCommand::from_appended(storage, entries, *entry, durability_mode);
                 staged_indices.push(index);
             }
-            Ok(AppendEvaluatedOutcome::BatchFull { prior, retry }) => {
+            Ok(AppendEvaluatedOutcome::ClosePrefix { prior, retry }) => {
                 // Commit the already-staged prefix and carry over this command
                 // plus remaining items into the next batch instead of stopping
                 // the coordinator (F-71).
@@ -5344,7 +5374,7 @@ where
                     CheckedStagedCommand::from_appended(storage, entries, *entry, durability_mode);
                 staged_indices.push(index);
             }
-            Ok(AppendEvaluatedOutcome::BatchFull { prior, retry }) => {
+            Ok(AppendEvaluatedOutcome::ClosePrefix { prior, retry }) => {
                 staged = CheckedStagedCommand::from_parts(prior, entries, durability_mode);
                 carry_over.push((index, *retry));
                 carry_over.extend(evaluated.into_iter().map(|(index, attempt)| {
@@ -5628,6 +5658,7 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
         | CommandExecutionErrorKind::RequestConflict
         | CommandExecutionErrorKind::SagaStepSuperseded
         | CommandExecutionErrorKind::ResourceLimit
+        | CommandExecutionErrorKind::HiddenWorkCeiling
         | CommandExecutionErrorKind::ContractMismatch { .. }
         | CommandExecutionErrorKind::StorageUnavailable
         | CommandExecutionErrorKind::StorageCapacity(_) => None,
@@ -5706,6 +5737,12 @@ where
 {
     let mut results = Vec::with_capacity(pending.len());
     for (index, state) in pending {
+        // The previous prefix or pending attempt may have stopped or fenced the
+        // writer. Treat the remainder like queued work, not a new write epoch.
+        if let Some(refusal) = lifecycle.queued_command_refusal() {
+            results.push((index, Err(refusal.error())));
+            continue;
+        }
         results.push((
             index,
             drive_pending_command_attempts(
@@ -5961,6 +5998,10 @@ where
         }
         CheckedRowPolicyDecision::StorageFailure(error) => {
             return proven_storage_failure(error, lifecycle);
+        }
+        CheckedRowPolicyDecision::HiddenWorkCeiling => return hidden_work_ceiling(),
+        CheckedRowPolicyDecision::ContractMismatch(active_version) => {
+            return trigger_catalog_mismatch(active_version);
         }
         CheckedRowPolicyDecision::Integrity => return internal_defect(lifecycle),
     };
@@ -6295,6 +6336,10 @@ where
         CheckedRowPolicyDecision::StorageFailure(error) => {
             return Err(proven_storage_failure(error, lifecycle));
         }
+        CheckedRowPolicyDecision::HiddenWorkCeiling => return Err(hidden_work_ceiling()),
+        CheckedRowPolicyDecision::ContractMismatch(active_version) => {
+            return Err(trigger_catalog_mismatch(active_version));
+        }
         CheckedRowPolicyDecision::Integrity => return Err(internal_defect(lifecycle)),
     };
     let indexed = derive_checked_command_indexes(validated)
@@ -6451,6 +6496,10 @@ where
         CheckedRowPolicyDecision::StorageFailure(error) => {
             return Err(proven_storage_failure(error, lifecycle));
         }
+        CheckedRowPolicyDecision::HiddenWorkCeiling => return Err(hidden_work_ceiling()),
+        CheckedRowPolicyDecision::ContractMismatch(active_version) => {
+            return Err(trigger_catalog_mismatch(active_version));
+        }
         CheckedRowPolicyDecision::Integrity => return Err(internal_defect(lifecycle)),
     };
     let indexed = derive_checked_command_indexes(validated)
@@ -6488,7 +6537,7 @@ where
 
 enum AppendEvaluatedOutcome<B> {
     Appended(B, Box<CheckedStagedCommandEntry>),
-    BatchFull {
+    ClosePrefix {
         prior: B,
         retry: Box<PendingCommandAttempts>,
     },
@@ -6516,6 +6565,15 @@ where
     BatchCapacityReserved<B>: CommandCandidateCapacityReserved<Prior = B>,
     BatchSequenceAssigned<B>: CommandCandidateSequenceAssigned<Prior = B, Staged = B>,
 {
+    // A terminal cause refusal must not rely on predecessor writes which
+    // might roll back with this batch. Close the FIFO prefix before checking
+    // this candidate; carry it forward without spending an evaluation attempt.
+    if attempt.requires_durable_prefix() {
+        return Ok(AppendEvaluatedOutcome::ClosePrefix {
+            prior,
+            retry: Box::new(attempt.into_pending_uncounted_after_peer_rollback()),
+        });
+    }
     let append_phase = crate::writer_census::stage_start();
     let attempt = match attempt.authorize_after_evaluation() {
         Ok(attempt) => attempt,
@@ -6620,6 +6678,10 @@ where
         CheckedRowPolicyDecision::StorageFailure(error) => {
             return Err(proven_storage_failure(error, lifecycle));
         }
+        CheckedRowPolicyDecision::HiddenWorkCeiling => return Err(hidden_work_ceiling()),
+        CheckedRowPolicyDecision::ContractMismatch(active_version) => {
+            return Err(trigger_catalog_mismatch(active_version));
+        }
         CheckedRowPolicyDecision::Integrity => return Err(internal_defect(lifecycle)),
     };
     crate::writer_census::charge(crate::writer_census::APPEND_CURRENT, append_phase);
@@ -6648,7 +6710,7 @@ where
     let append_phase = crate::writer_census::stage_start();
     let reserved = match indexed.reserve_capacity() {
         CheckedReserveDecision::BatchFull { prior, retry } => {
-            return Ok(AppendEvaluatedOutcome::BatchFull { prior, retry });
+            return Ok(AppendEvaluatedOutcome::ClosePrefix { prior, retry });
         }
         other => resolve_checked_reserve_decision(other, lifecycle)?,
     };
@@ -6767,6 +6829,9 @@ where
                 PostEvaluationAuthorizationError::Denied,
                 lifecycle,
             );
+        }
+        ExecutionFailureCurrentDecision::ContractMismatch(active_version) => {
+            return trigger_catalog_mismatch(active_version);
         }
         ExecutionFailureCurrentDecision::Integrity => return internal_defect(lifecycle),
     };
@@ -6949,6 +7014,20 @@ fn proven_not_written_kind(write: &StorageError) -> CommandExecutionErrorKind {
 fn own_write_set_exceeds_cap() -> CommandDriverContinuation {
     CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
         CommandExecutionErrorKind::ResourceLimit,
+    ))
+}
+
+fn trigger_catalog_mismatch(active_contract_version: ContractVersion) -> CommandDriverContinuation {
+    CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
+        CommandExecutionErrorKind::ContractMismatch {
+            active_contract_version,
+        },
+    ))
+}
+
+fn hidden_work_ceiling() -> CommandDriverContinuation {
+    CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
+        CommandExecutionErrorKind::HiddenWorkCeiling,
     ))
 }
 

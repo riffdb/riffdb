@@ -18,6 +18,7 @@ impl From<crate::CommandExecutionErrorKind> for CommitExecutionFailureKind {
             | crate::CommandExecutionErrorKind::DuplicateTarget
             | crate::CommandExecutionErrorKind::RequestConflict
             | crate::CommandExecutionErrorKind::ResourceLimit
+            | crate::CommandExecutionErrorKind::HiddenWorkCeiling
             | crate::CommandExecutionErrorKind::ContractMismatch { .. } => {
                 Self::RetryBudgetExhausted
             }

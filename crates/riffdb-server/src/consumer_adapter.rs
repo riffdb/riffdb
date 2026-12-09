@@ -32,6 +32,41 @@ use riffdb_types::{DatabaseId, EVENT_HIDDEN_WORK_CEILING, EventId, Timestamp};
 use crate::port_driver::{BlockingPortDriver, BlockingPortExecutor};
 use crate::storage::SharedRedbOperationalPorts;
 
+#[cfg(feature = "test-fixtures")]
+static AFTER_PROTECTED_LEASE_VALIDATION: std::sync::OnceLock<Box<dyn Fn(EventId) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Observes a successful protected reaction lease validation in the fixture daemon.
+#[cfg(feature = "test-fixtures")]
+pub fn install_protected_lease_validation_probe(
+    probe: impl Fn(EventId) + Send + Sync + 'static,
+) -> bool {
+    AFTER_PROTECTED_LEASE_VALIDATION
+        .set(Box::new(probe))
+        .is_ok()
+}
+
+#[cfg(feature = "test-fixtures")]
+static CONTEXTUAL_LEASE_PREPARED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Observes a protected contextual candidate after preparation has released its writer.
+#[cfg(feature = "test-fixtures")]
+pub fn install_contextual_lease_prepared_probe(probe: impl Fn() + Send + Sync + 'static) -> bool {
+    CONTEXTUAL_LEASE_PREPARED.set(Box::new(probe)).is_ok()
+}
+#[cfg(feature = "test-fixtures")]
+static EXPIRE_HYDRATED_LEASE: std::sync::OnceLock<Box<dyn Fn(bool) -> bool + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Lets the daemon fixture observe the exact proposed lease deadline in the writer.
+#[cfg(feature = "test-fixtures")]
+pub fn install_hydrated_lease_expiry_probe(
+    probe: impl Fn(bool) -> bool + Send + Sync + 'static,
+) -> bool {
+    EXPIRE_HYDRATED_LEASE.set(Box::new(probe)).is_ok()
+}
+
 /// Bounded blocking adapter over the one activated storage bundle.
 pub(crate) struct ServerEventConsumerPort {
     executor: BlockingPortExecutor<
@@ -186,6 +221,10 @@ fn coordinate_request(
                 .map(|result| {
                     EventConsumerPortResponse::LeaseValidation(match result {
                         ProtectedEventConsumerLeaseValidationResultV1::Live(released) => {
+                            #[cfg(feature = "test-fixtures")]
+                            if let Some(probe) = AFTER_PROTECTED_LEASE_VALIDATION.get() {
+                                probe(released);
+                            }
                             EventConsumerLeaseValidation::ProtectedLive(released.event_ordinal())
                         }
                         ProtectedEventConsumerLeaseValidationResultV1::Validation(validation) => {
@@ -209,24 +248,29 @@ fn coordinate_request(
             tokens,
             batch_limit,
             in_flight_limit,
+            prepare_contextual,
         } => {
-            let result = coordinate_consumer_lease(
-                &mut storage,
-                CoordinateConsumerLeaseV1 {
-                    identity: storage_identity(database_id, identity),
-                    partition_hash,
-                    history_incarnation,
-                    observed_at,
-                    expires_at,
-                    selected_events,
-                    scanned_upper,
-                    tokens,
-                    batch_limit,
-                    in_flight_limit,
-                },
-            )
+            let request = CoordinateConsumerLeaseV1 {
+                identity: storage_identity(database_id, identity),
+                partition_hash,
+                history_incarnation,
+                observed_at,
+                expires_at,
+                selected_events,
+                scanned_upper,
+                tokens,
+                batch_limit,
+                in_flight_limit,
+            };
+            let (result, preparation) = if prepare_contextual {
+                riffdb_storage_api::prepare_contextual_consumer_lease(&mut storage, request)
+            } else {
+                coordinate_consumer_lease(&mut storage, request).map(|result| (result, None))
+            }
             .map_err(map_storage)?;
             Ok(EventConsumerPortResponse::Leased {
+                preparation: preparation
+                    .map(|plan| Box::new(plan) as Box<dyn std::any::Any + Send>),
                 result: mutation_result(result.transition),
                 hidden_candidates: 0,
                 progress: Default::default(),
@@ -259,6 +303,7 @@ fn coordinate_request(
             tokens,
             batch_limit,
             in_flight_limit,
+            prepare_contextual,
             policy,
         } => {
             let identity = storage_identity(database_id, identity);
@@ -287,6 +332,7 @@ fn coordinate_request(
                 .map_err(map_query_execution)?;
             let Some(admission) = admission else {
                 return Ok(EventConsumerPortResponse::Leased {
+                    preparation: None,
                     result: EventConsumerMutationResult::StateChanged,
                     leases: Vec::new(),
                     hidden_candidates: 0,
@@ -298,28 +344,40 @@ fn coordinate_request(
             let rank_prefix = progress.delivery;
             let progress = admission.progress;
             selected_events.truncate(admission.selected);
-            let result = storage
-                .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
-                    identity,
-                    expected_consumer: current,
-                    partition_hash,
-                    history_incarnation,
-                    observed_at,
-                    expires_at,
-                    selected_events: selected_events
-                        .into_iter()
-                        .map(|(event, _)| event)
-                        .collect(),
-                    scan_after,
-                    rank_prefix,
-                    scanned_upper,
-                    tokens,
-                    batch_limit,
-                    in_flight_limit,
-                    admission: admission.fence,
-                })
-                .map_err(map_storage)?;
+            let request = ProtectedEventConsumerLeaseV1 {
+                identity,
+                expected_consumer: current,
+                partition_hash,
+                history_incarnation,
+                observed_at,
+                expires_at,
+                selected_events: selected_events
+                    .into_iter()
+                    .map(|(event, _)| event)
+                    .collect(),
+                scan_after,
+                rank_prefix,
+                scanned_upper,
+                tokens,
+                batch_limit,
+                in_flight_limit,
+                admission: admission.fence,
+            };
+            let (result, preparation) = if prepare_contextual {
+                storage.prepare_protected_contextual_lease(request)
+            } else {
+                storage
+                    .coordinate_protected_event_consumer_lease(request)
+                    .map(|result| (result, None))
+            }
+            .map_err(map_storage)?;
+            #[cfg(feature = "test-fixtures")]
+            if let (Some(_), Some(probe)) = (&preparation, CONTEXTUAL_LEASE_PREPARED.get()) {
+                probe();
+            }
             Ok(EventConsumerPortResponse::Leased {
+                preparation: preparation
+                    .map(|plan| Box::new(plan) as Box<dyn std::any::Any + Send>),
                 result: mutation_result(result.transition),
                 hidden_candidates,
                 progress,
@@ -344,6 +402,52 @@ fn coordinate_request(
                     .collect::<Result<_, EventConsumerPortError>>()?,
                 status: result.status.map(service_status),
             })
+        }
+        EventConsumerPortRequest::CommitHydratedLease { identity, proof } => {
+            let prepared = proof
+                .prepared
+                .downcast::<riffdb_storage_api::PreparedEventConsumerLeaseV1>()
+                .map_err(|_| EventConsumerPortError::Integrity)?;
+            if prepared.lease.event_id != proof.hydrated_event_id
+                || prepared.lease.token != proof.hydrated_token
+            {
+                return Err(EventConsumerPortError::Integrity);
+            }
+            #[cfg(feature = "test-fixtures")]
+            let expires_at = prepared.lease.expires_at;
+            #[cfg(feature = "test-fixtures")]
+            let mut rechecking = false;
+            storage
+                .commit_hydrated_contextual_lease(
+                    storage_identity(database_id, identity),
+                    riffdb_storage_api::HydratedEventConsumerLeaseV1 {
+                        prepared: *prepared,
+                        context_head: proof.context_head,
+                        catalog_hash: proof.catalog_hash,
+                        serving_version: proof.serving_version,
+                        capability_id: proof.capability_id,
+                        capability_revision: proof.capability_revision,
+                    },
+                    || {
+                        #[cfg(feature = "test-fixtures")]
+                        if let Some(expire) = EXPIRE_HYDRATED_LEASE.get()
+                            && expire(std::mem::replace(&mut rechecking, true))
+                        {
+                            return Ok(expires_at);
+                        }
+                        administration_clock.now().map_err(|_| {
+                            riffdb_storage_api::StorageError::new(
+                                StorageErrorKind::Unavailable,
+                                None,
+                            )
+                        })
+                    },
+                )
+                .map(|result| EventConsumerPortResponse::HydratedLeaseCommitted {
+                    result: mutation_result(result.transition),
+                    status: result.status.map(service_status),
+                })
+                .map_err(map_storage)
         }
         EventConsumerPortRequest::ProtectedAcknowledge {
             identity,

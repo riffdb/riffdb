@@ -39,6 +39,36 @@ use crate::{
     canonical_record_bytes, framed_bytes,
 };
 
+/// Fills requested optional fields proved absent under the retained writer schema.
+#[doc(hidden)]
+pub fn fill_policy_projection_nulls_v1(
+    row: CanonicalRecord,
+    requested: &[riffdb_types::FieldId],
+    null_fill: &[riffdb_types::FieldId],
+) -> Result<CanonicalRecord, StorageValueError> {
+    if null_fill.is_empty() {
+        return Ok(row);
+    }
+    let missing = requested
+        .iter()
+        .copied()
+        .filter(|field| {
+            null_fill.binary_search(field).is_ok()
+                && row
+                    .fields()
+                    .binary_search_by_key(field, |(id, _)| *id)
+                    .is_err()
+        })
+        .collect::<Vec<_>>();
+    let mut fields = row.into_fields();
+    fields.extend(
+        missing
+            .into_iter()
+            .map(|field| (field, CanonicalValue::Null)),
+    );
+    CanonicalRecord::new(fields).map_err(|_| StorageValueError::InvalidShape)
+}
+
 /// One canonical record proved byte-identical to its own canonical encoding.
 ///
 /// [`Self::verify`] is the only constructor. It decodes the source bytes,
@@ -340,28 +370,7 @@ impl StoredEntityRecordV1 {
         requested: &[riffdb_types::FieldId],
         null_fill: &[riffdb_types::FieldId],
     ) -> Result<CanonicalRecord, StorageValueError> {
-        let row = self.project_fields(requested)?;
-        if null_fill.is_empty() {
-            return Ok(row);
-        }
-        let missing = requested
-            .iter()
-            .copied()
-            .filter(|field| {
-                null_fill.binary_search(field).is_ok()
-                    && row
-                        .fields()
-                        .binary_search_by_key(field, |(id, _)| *id)
-                        .is_err()
-            })
-            .collect::<Vec<_>>();
-        let mut fields = row.into_fields();
-        fields.extend(
-            missing
-                .into_iter()
-                .map(|field| (field, CanonicalValue::Null)),
-        );
-        CanonicalRecord::new(fields).map_err(|_| StorageValueError::InvalidShape)
+        fill_policy_projection_nulls_v1(self.project_fields(requested)?, requested, null_fill)
     }
 
     /// Materializes a field projection and encoded byte charge for `needed` sorted by `FieldId`.
@@ -614,13 +623,6 @@ impl StoredIndexEntryV2 {
     #[must_use]
     pub const fn partition_key(&self) -> &PartitionKey {
         &self.partition_key
-    }
-
-    pub(crate) fn into_policy_index_entry(self) -> crate::ProviderPolicyIndexEntryV1 {
-        crate::ProviderPolicyIndexEntryV1 {
-            key: self.key,
-            partition_key: self.partition_key,
-        }
     }
 
     pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
@@ -3031,6 +3033,7 @@ pub struct CommandWriteSetPlanV1(Arc<CommandWriteSetPlanInnerV1>);
 #[derive(Eq, PartialEq)]
 struct CommandWriteSetPlanInnerV1 {
     intent: CommitIntent,
+    outcome_causation: Option<crate::StoredCommandCausationV1>,
     affected_targets: AffectedIndexEpochTargets,
     affected_current: AffectedEpochCurrentState,
     index_entries: Vec<IndexEntryMutationV1>,
@@ -3109,6 +3112,7 @@ impl CommandWriteSetPlanV1 {
             semantic_classes: _,
         } = shape;
         Self(Arc::new(CommandWriteSetPlanInnerV1 {
+            outcome_causation: intent.pending().causation(),
             intent,
             affected_targets,
             affected_current,
@@ -3118,6 +3122,33 @@ impl CommandWriteSetPlanV1 {
             cascade_semantics,
             charge,
         }))
+    }
+
+    /// Freezes the writer-checked released rank without changing the original
+    /// admission. The original optional rank slot reserves the same work
+    /// whether the cause remains visible or is omitted from the response.
+    #[doc(hidden)]
+    pub fn with_checked_outcome_causation(
+        mut self,
+        cause: Option<crate::StoredCommandCausationV1>,
+    ) -> Result<Self, StorageValueError> {
+        let plan = Arc::get_mut(&mut self.0).ok_or(StorageValueError::InvalidShape)?;
+        let original = plan.intent.pending().causation();
+        let identity = crate::StoredCommandCausationV1::durable_identity;
+        let rank = crate::StoredCommandCausationV1::released_event_rank;
+        if original.map(identity) != cause.map(identity)
+            || (original.and_then(rank).is_none() && cause.and_then(rank).is_some())
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        plan.outcome_causation = cause;
+        Ok(self)
+    }
+
+    /// The exact causal identity and released rank authorized for the outcome.
+    #[must_use]
+    pub fn outcome_causation(&self) -> Option<crate::StoredCommandCausationV1> {
+        self.0.outcome_causation
     }
 
     /// Borrows the exact retained candidate intent used for every derivation.
@@ -3427,7 +3458,7 @@ impl AtomicCommandRecordSet {
             || expected_pending.actor() != stored_outcome.actor()
             || expected_pending.logical_time() != stored_outcome.logical_time()
             || expected_pending.provenance_claims() != stored_outcome.admitted_claims()
-            || expected_pending.causation() != stored_outcome.causation()
+            || write_plan.outcome_causation() != stored_outcome.causation()
             || expected_pending.service_values() != stored_outcome.service_values()
             || expected_pending.partition_key() != stored_outcome.partition_key()
             || hash_partition_key(expected_pending.partition_key().as_bytes())
@@ -4465,7 +4496,22 @@ fn atomic_semantic_breakdown(
         cascade.entities.charge(entity_bytes)?,
         cascade.index_entries.charge(index_bytes)?,
         cascade.index_epochs.charge(epoch_bytes)?,
-        outcome.semantic_bytes()?,
+        outcome
+            .semantic_bytes()?
+            .checked_add(
+                expected_pending
+                    .causation()
+                    .map_or(
+                        0,
+                        crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+                    )
+                    .checked_sub(outcome.causation().map_or(
+                        0,
+                        crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+                    ))
+                    .ok_or(StorageValueError::InvalidShape)?,
+            )
+            .ok_or(StorageValueError::SizeOverflow)?,
         event_bytes,
         outbox_bytes,
         cascade.provenance.charge(provenance.semantic_bytes()?)?,

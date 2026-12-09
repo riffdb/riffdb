@@ -1211,7 +1211,9 @@ async fn execute_event_read(
             || disposition == AuthoritativeEventReplayDisposition::BoundedProgress
             || reached_tail_limit
         {
-            let disposition = if reached_tail_limit && items.is_empty() {
+            // For protected replay only the lower scan can certify hidden
+            // progress and supply its continuation. Ordinary wakeups cannot.
+            let disposition = if !protected && reached_tail_limit && items.is_empty() {
                 AuthoritativeEventReplayDisposition::BoundedProgress
             } else {
                 disposition

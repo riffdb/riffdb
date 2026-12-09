@@ -28,6 +28,7 @@ mod command_preparation;
 mod command_records;
 mod command_selection_policy;
 mod command_validation;
+mod contextual_cause;
 mod control_authority;
 mod control_plane;
 mod control_registration;

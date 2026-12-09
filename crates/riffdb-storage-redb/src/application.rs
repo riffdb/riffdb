@@ -37,13 +37,13 @@ use riffdb_storage_api::{
     StorageValueError, StoredAdmissionStateV1, StoredCommandCapsuleV2, StoredCommandSegmentV1,
     StoredEventRouteV1, StoredExecutionFailedV1, StoredIndexEpochV1, StoredOutboxIntentV1,
     StoredOutcomeV1, StoredPendingAdmissionV1, StoredVectorEvidenceV1,
-    TransactionCurrentPolicyRequestV1, TransactionCurrentPolicyStateV1, TransactionCurrentState,
-    TransactionCurrentStateBuilder, TransactionCurrentVectorEvidenceV1,
-    TransactionLocalCommandBatch, UniqueIndexOccupancy, UniqueOccupancyKind,
-    UnpublishedAuditedBatchV1, ValidationReadRequest, VectorEvidenceIndexEntryV1,
-    VectorEvidenceIndexPageV1, VectorEvidenceIndexRepository, VectorEvidenceIndexScanRequestV1,
-    VectorEvidenceReadRequestV1, VectorHealthObservationV1, VectorObservationRepository,
-    VectorObservationTargetV1, encode_capsule_command_record_set_v1,
+    TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1,
+    TransactionCurrentPolicyStateV1, TransactionCurrentState, TransactionCurrentStateBuilder,
+    TransactionCurrentVectorEvidenceV1, TransactionLocalCommandBatch, UniqueIndexOccupancy,
+    UniqueOccupancyKind, UnpublishedAuditedBatchV1, ValidationReadRequest,
+    VectorEvidenceIndexEntryV1, VectorEvidenceIndexPageV1, VectorEvidenceIndexRepository,
+    VectorEvidenceIndexScanRequestV1, VectorEvidenceReadRequestV1, VectorHealthObservationV1,
+    VectorObservationRepository, VectorObservationTargetV1, encode_capsule_command_record_set_v1,
 };
 use riffdb_types::{CommitSequence, IndexEntryKey, ProvenanceId};
 
@@ -1842,6 +1842,13 @@ impl ExecutionFailureAdmissionRechecked for RedbExecutionFailureRechecked {
 }
 
 impl ExecutionFailureAwaitingDecision for RedbExecutionFailureAwaitingDecision {
+    fn read_transaction_cause_catalog_mismatch(
+        &self,
+        trigger: &riffdb_storage_api::DurableKeySchemaBindingV1,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        trigger_catalog_mismatch(&self.access, trigger)
+    }
+
     fn read_transaction_current_policy(
         &self,
         request: &TransactionCurrentPolicyRequestV1,
@@ -2089,6 +2096,75 @@ macro_rules! impl_candidate_chain {
         impl CommandCandidateAwaitingValidation for RedbCandidateAwaitingValidation<$prior> {
             type Prior = $prior;
             type AffectedEpochRead = RedbCandidateAffectedEpochRead<$prior>;
+
+            fn read_transaction_cause_catalog_mismatch(
+                &self,
+                trigger: &riffdb_storage_api::DurableKeySchemaBindingV1,
+            ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+                trigger_catalog_mismatch(&self.prior.core.access, trigger)
+            }
+
+            fn read_transaction_cause_commit(
+                &self,
+                partition: riffdb_types::PartitionKeyHash,
+                trigger: riffdb_types::EventId,
+            ) -> Result<Option<riffdb_storage_api::StoredCommitRecordV1>, StorageError> {
+                let access = &self.prior.core.access;
+                let key = encode_event_route_key(partition, trigger);
+                let commit = if let Some((located, _)) =
+                    access.command_derived_member(CommandDerivedIndexKindV1::EventRoute, &key)?
+                {
+                    Some(located.command().base().commit().clone())
+                } else if let Ok(direct) = access.transaction() {
+                    // Hardened can also have standalone historical commit rows.
+                    crate::consumer_view::ConsumerView::commit(direct, trigger.commit_sequence())?
+                } else {
+                    None
+                };
+                Ok(commit.filter(|record| {
+                    record.commit_sequence() == trigger.commit_sequence()
+                        && record.partition_hash() == partition
+                        && record
+                            .events()
+                            .get(trigger.event_ordinal() as usize)
+                            .is_some_and(|event| event.event_id() == trigger)
+                }))
+            }
+
+            fn read_transaction_cause_anchor(
+                &self,
+                target: &EntityTarget,
+            ) -> Result<Option<riffdb_storage_api::StoredEntityRecordV1>, StorageError> {
+                let access = &self.prior.core.access;
+                let observation = if let Ok(direct) = access.transaction() {
+                    let table = direct.open_table(ENTITIES)?;
+                    entity_observation_from_table(&table, target)?
+                } else {
+                    entity_observation_from_access(access, target)?.0
+                };
+                Ok(match observation {
+                    EntityObservation::Present(record) => Some(record),
+                    EntityObservation::Absent(_) => None,
+                })
+            }
+
+            fn read_transaction_cause_relationship(
+                &self,
+                lookup: &TransactionCurrentPolicyLookupV1,
+            ) -> Result<bool, StorageError> {
+                crate::consumer::event_relationship_exists_from_range(
+                    lookup.index_prefix(),
+                    lookup.partition(),
+                    |start, end, max| {
+                        self.prior.core.access.read_command_range(
+                            JournalTable::SecondaryIndexes,
+                            start,
+                            end,
+                            max,
+                        )
+                    },
+                )
+            }
 
             fn read_transaction_current_policy(
                 &self,
@@ -3542,8 +3618,10 @@ fn plan_bundle_exists(
     access: &RedbWriteAccess,
     plan: &riffdb_storage_api::ExecutablePlanRef,
 ) -> Result<bool, StorageError> {
-    let retirement_key =
-        crate::keys::encode_contract_write_retirement_key(plan.contract_bundle_hash());
+    let lineage = plan.contract_lineage();
+    let version = plan.contract_version();
+    let hash = plan.contract_bundle_hash();
+    let retirement_key = crate::keys::encode_contract_write_retirement_key(hash);
     let has_retirement_edge = if let Some(value) = access.read_checkpoint_byte_value(
         crate::layout::CONTRACT_WRITE_RETIREMENTS,
         retirement_key.as_slice(),
@@ -3551,37 +3629,85 @@ fn plan_bundle_exists(
         let retirement =
             riffdb_storage_api::proto_codec::decode_contract_write_retirement_v1(&value)
                 .map_err(crate::error::codec_error)?;
-        if retirement.value().artifacts().parent() != plan.contract_bundle_hash() {
+        if retirement.value().artifacts().parent() != hash {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
         true
     } else {
         false
     };
-    let floor_key = crate::keys::encode_catalog_serving_floor_key(plan.contract_lineage())
-        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    if let Some(floor_bytes) = access.read_checkpoint_byte_value(
-        crate::layout::CONTRACT_WRITE_RETIREMENTS,
-        floor_key.as_slice(),
-    )? {
-        let (floor_version, _) =
-            crate::keys::decode_catalog_serving_floor_value(plan.contract_lineage(), &floor_bytes)
-                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-        if plan.contract_version() < floor_version {
-            return Ok(false);
-        }
-    } else if has_retirement_edge {
+    if writer_serving_floor(access, lineage)?.map_or(has_retirement_edge, |floor| version < floor) {
         return Ok(false);
     }
-    let key = encode_contract_bundle_key(plan.contract_lineage(), plan.contract_version())
+    exact_bundle_exists(access, lineage, version, hash)
+}
+
+fn trigger_catalog_mismatch(
+    access: &RedbWriteAccess,
+    trigger: &riffdb_storage_api::DurableKeySchemaBindingV1,
+) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+    let encoded = access
+        .read_checkpoint_byte_value(
+            crate::layout::CATALOG_ACTIVE,
+            crate::layout::CATALOG_ACTIVE_KEY.as_slice(),
+        )?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    let active = decoded_value(crate::codec::decode_active_catalog_pointer_v1(&encoded)?);
+    let active_version = active.contract_version();
+    let served = trigger.lineage() == active.lineage()
+        && match trigger.contract_version().cmp(&active_version) {
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => trigger.bundle_hash() == active.bundle_hash(),
+            std::cmp::Ordering::Less => {
+                // Without a persisted window, only the active version is
+                // served. Retained bytes alone do not admit predecessor policy.
+                writer_serving_floor(access, trigger.lineage())?
+                    .is_some_and(|floor| floor <= trigger.contract_version())
+                    && exact_bundle_exists(
+                        access,
+                        trigger.lineage(),
+                        trigger.contract_version(),
+                        trigger.bundle_hash(),
+                    )?
+            }
+        };
+    Ok((!served).then_some(active_version))
+}
+
+fn writer_serving_floor(
+    access: &RedbWriteAccess,
+    lineage: &riffdb_types::ContractLineage,
+) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+    let floor_key = crate::keys::encode_catalog_serving_floor_key(lineage)
+        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+    access
+        .read_checkpoint_byte_value(
+            crate::layout::CONTRACT_WRITE_RETIREMENTS,
+            floor_key.as_slice(),
+        )?
+        .map(|bytes| {
+            crate::keys::decode_catalog_serving_floor_value(lineage, &bytes)
+                .map(|(version, _)| version)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))
+        })
+        .transpose()
+}
+
+fn exact_bundle_exists(
+    access: &RedbWriteAccess,
+    lineage: &riffdb_types::ContractLineage,
+    version: riffdb_types::ContractVersion,
+    hash: riffdb_types::ContractBundleHash,
+) -> Result<bool, StorageError> {
+    let key = encode_contract_bundle_key(lineage, version)
         .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
     let Some(value) = access.read_checkpoint_byte_value(CONTRACT_BUNDLES, key.as_slice())? else {
         return Ok(false);
     };
     let bundle = decoded_value(crate::codec::decode_contract_bundle_v1(&value)?);
-    Ok(bundle.lineage() == plan.contract_lineage()
-        && bundle.contract_version() == plan.contract_version()
-        && bundle.bundle_hash() == plan.contract_bundle_hash())
+    Ok(bundle.lineage() == lineage
+        && bundle.contract_version() == version
+        && bundle.bundle_hash() == hash)
 }
 
 fn plan_bundle_exists_from_tables(

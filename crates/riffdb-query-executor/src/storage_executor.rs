@@ -846,20 +846,28 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        requests
-            .iter()
-            .map(|request| {
-                let mut view =
-                    StorageQueryView::new(&snapshot, request.program(), request.parameters())?;
-                execute_policy_page_in_snapshot(
-                    request.program(),
-                    request.parameters(),
-                    None,
-                    &mut view,
-                    policy,
-                )
-            })
-            .collect()
+        let mut hidden_candidates = 0;
+        let mut snapshots = Vec::with_capacity(requests.len());
+        for request in requests {
+            let mut view =
+                StorageQueryView::new(&snapshot, request.program(), request.parameters())?;
+            view.hidden_candidates = hidden_candidates;
+            view.complete_page_required = true;
+            let result = execute_policy_page_in_snapshot(
+                request.program(),
+                request.parameters(),
+                None,
+                &mut view,
+                policy,
+            )?;
+            if result.is_bounded_progress() {
+                // A contextual response cannot resume partway through hydration.
+                return Err(QueryExecutionError::HiddenWorkCeiling);
+            }
+            hidden_candidates = view.hidden_candidates;
+            snapshots.push(result);
+        }
+        Ok(snapshots)
     }
 
     fn execute_operational_query_page(
@@ -1145,11 +1153,23 @@ pub(crate) fn inspect_vector_evidence_bounded_default<P: QueryExecutionPort + ?S
     Ok(pages)
 }
 
+enum StorageQueryViewError {
+    Storage(StorageError),
+    HiddenWorkCeiling,
+}
+
+impl From<StorageError> for StorageQueryViewError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 struct StorageQueryView<'a, H> {
     snapshot: &'a H,
     program: &'a QueryAccessProgramV1,
     head: u64,
     hidden_candidates: usize,
+    complete_page_required: bool,
     relationship_cache: BTreeMap<RelationshipLookupCacheKey, bool>,
     prepared: Arc<PreparedStorageProgramPlans>,
     materialize_plans: BTreeMap<String, Arc<RowMaterializePlan>>,
@@ -1180,6 +1200,7 @@ where
             program,
             head,
             hidden_candidates: 0,
+            complete_page_required: false,
             relationship_cache: BTreeMap::new(),
             prepared: prepared_storage_program_plans(program),
             materialize_plans: BTreeMap::new(),
@@ -1236,12 +1257,12 @@ where
         predicates: &[BoundPredicate],
         plan: &RowMaterializePlan,
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
-    ) -> Result<Option<QueryRow>, StorageError> {
+    ) -> Result<Option<QueryRow>, StorageQueryViewError> {
         let key_fields = match step.access() {
             QueryAccessKind::Point { key_fields }
             | QueryAccessKind::DependentPointBatch { key_fields, .. }
             | QueryAccessKind::CandidateRootHydration { key_fields, .. } => key_fields,
-            _ => return Err(invariant()),
+            _ => return Err(invariant().into()),
         };
         self.point_key_values_scratch.clear();
         let key_schema = step.internal_entity_key_schema();
@@ -1282,21 +1303,35 @@ where
             .encode_entity(&self.point_key_values_scratch)
             .map_err(|_| invariant())?;
         let target = EntityTarget::new(step.internal_entity_id(), key).map_err(|_| invariant())?;
-        let Some(record) = self.snapshot.read_entity(&target)? else {
-            return Ok(None);
-        };
-        let null_fill = plan.resolve_null_fill(&record)?;
-        if !allows_policy_record(
+        let admitted_binding = match admit_policy_target(
             self.snapshot,
             &mut self.relationship_cache,
             policy,
-            &record,
-            null_fill,
+            plan,
+            &target,
         )? {
-            return Ok(None);
-        }
+            PolicyTargetAdmission::Missing => return Ok(None),
+            PolicyTargetAdmission::Deny => {
+                self.hidden_candidates += 1;
+                if self.hidden_candidates >= MAX_QUERY_SCANNED_ROWS as usize {
+                    return Err(StorageQueryViewError::HiddenWorkCeiling);
+                }
+                return Ok(None);
+            }
+            PolicyTargetAdmission::Unprotected => None,
+            PolicyTargetAdmission::Allow(binding) => Some(binding),
+        };
+        let Some(record) = self.snapshot.read_entity(&target)? else {
+            // The pinned snapshot proved the row exists before admission.
+            return match admitted_binding {
+                Some(_) => Err(corrupt().into()),
+                None => Ok(None),
+            };
+        };
+        let null_fill = plan.resolve_admitted_null_fill(&record, admitted_binding.as_ref())?;
         plan.materialize_with_null_fill(&record, null_fill)
             .map(Some)
+            .map_err(Into::into)
     }
 
     fn read_range_rows(
@@ -1590,25 +1625,32 @@ where
                         .map_err(|_| corrupt())?;
                     let entity_target = EntityTarget::new(step.internal_entity_id(), entity_key)
                         .map_err(|_| corrupt())?;
+                    let admitted_binding = match admit_policy_target(
+                        self.snapshot,
+                        &mut self.relationship_cache,
+                        policy,
+                        &plan,
+                        &entity_target,
+                    )? {
+                        // An index entry naming no row is corruption, never a hidden row.
+                        PolicyTargetAdmission::Missing => return Err(corrupt()),
+                        PolicyTargetAdmission::Deny => {
+                            self.hidden_candidates += 1;
+                            if self.hidden_candidates >= scan_ceiling {
+                                hidden_progress = Some(entry.key().as_bytes().to_vec());
+                                break 'ranges;
+                            }
+                            continue;
+                        }
+                        PolicyTargetAdmission::Unprotected => None,
+                        PolicyTargetAdmission::Allow(binding) => Some(binding),
+                    };
                     let fetched = self
                         .snapshot
                         .read_entity(&entity_target)?
                         .ok_or_else(corrupt)?;
-                    let null_fill = plan.resolve_null_fill(&fetched)?;
-                    if !allows_policy_record(
-                        self.snapshot,
-                        &mut self.relationship_cache,
-                        policy,
-                        &fetched,
-                        null_fill,
-                    )? {
-                        self.hidden_candidates += 1;
-                        if self.hidden_candidates == scan_ceiling {
-                            hidden_progress = Some(entry.key().as_bytes().to_vec());
-                            break 'ranges;
-                        }
-                        continue;
-                    }
+                    let null_fill =
+                        plan.resolve_admitted_null_fill(&fetched, admitted_binding.as_ref())?;
                     eligible = eligible.checked_add(1).ok_or_else(limit_exceeded)?;
                     let row = plan.materialize_with_null_fill(&fetched, null_fill)?;
                     let row_verified = !plan.has_lossy_index_predicate
@@ -2362,10 +2404,13 @@ impl<H> QueryReadView for StorageQueryView<'_, H>
 where
     H: OwnedSnapshotHandle,
 {
-    type Error = StorageError;
+    type Error = StorageQueryViewError;
 
     fn fault(&self, error: &Self::Error) -> QueryBackendFault {
-        storage_fault(error)
+        match error {
+            StorageQueryViewError::Storage(error) => storage_fault(error),
+            StorageQueryViewError::HiddenWorkCeiling => QueryBackendFault::HiddenWorkCeiling,
+        }
     }
     fn application_head(&self) -> u64 {
         self.head
@@ -2390,7 +2435,7 @@ where
             QueryAccessKind::DependentPointBatch { .. }
                 | QueryAccessKind::CandidateRootHydration { .. }
         ) {
-            return Err(invariant());
+            return Err(invariant().into());
         }
         let plan = self.materialize_plan(step)?;
         predicates
@@ -2407,7 +2452,11 @@ where
         after_inclusive: bool,
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     ) -> Result<QueryScanPage, Self::Error> {
-        self.read_range_rows(step, predicates, limit, after, after_inclusive, policy)
+        let page = self.read_range_rows(step, predicates, limit, after, after_inclusive, policy)?;
+        if self.complete_page_required && page.bounded_progress {
+            return Err(StorageQueryViewError::HiddenWorkCeiling);
+        }
+        Ok(page)
     }
     fn scan_covered(
         &mut self,
@@ -2418,6 +2467,7 @@ where
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         self.read_covered_rows(step, predicates, limit, after, policy)
+            .map_err(Into::into)
     }
     fn scan_covered_rows(
         &mut self,
@@ -2429,6 +2479,7 @@ where
     ) -> Result<Option<Option<QueryScanPage>>, Self::Error> {
         self.read_covered_scan_page(step, predicates, limit, after, policy)
             .map(Some)
+            .map_err(Into::into)
     }
     fn nearest(
         &mut self,
@@ -2437,7 +2488,7 @@ where
         _k: u32,
         _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     ) -> Result<QueryNearestPage, Self::Error> {
-        Err(invariant())
+        Err(invariant().into())
     }
 }
 
@@ -2631,22 +2682,41 @@ fn vector_candidate(entry: &VectorEvidenceIndexEntryV1) -> VectorInspectionCandi
     )
 }
 
-fn allows_policy_record<H: OwnedSnapshotHandle>(
+enum PolicyTargetAdmission {
+    /// No policy protects the entity; the caller performs the ordinary read.
+    Unprotected,
+    /// The pinned snapshot has no row at the target.
+    Missing,
+    /// The policy denied the row from its projected policy fields alone.
+    Deny,
+    /// The policy admitted the row written under this binding.
+    Allow(riffdb_storage_api::DurableKeySchemaBindingV1),
+}
+
+/// Decides row policy from a borrowed projection of the policy fields, so a
+/// denied row is never materialized. Writer-lineage null fill applies before
+/// the decision, exactly as for a complete record.
+fn admit_policy_target<H: OwnedSnapshotHandle>(
     snapshot: &H,
     relationship_cache: &mut BTreeMap<RelationshipLookupCacheKey, bool>,
     policy: Option<&AuthorizedQueryRowPolicyContextV1>,
-    record: &riffdb_storage_api::StoredEntityRecordV1,
-    null_fill: &[FieldId],
-) -> Result<bool, StorageError> {
+    plan: &RowMaterializePlan,
+    target: &EntityTarget,
+) -> Result<PolicyTargetAdmission, StorageError> {
     let Some(policy) = policy else {
-        return Ok(true);
+        return Ok(PolicyTargetAdmission::Unprotected);
     };
-    let entity = record.target().entity_type_id();
+    let entity = target.entity_type_id();
     if !policy.protects(entity) {
-        return Ok(true);
+        return Ok(PolicyTargetAdmission::Unprotected);
     }
-    let row = record
-        .project_fields_with_null_fill(&policy.read_field_ids(entity), null_fill)
+    let requested = policy.read_field_ids(entity);
+    let Some((binding, projected)) = snapshot.read_entity_policy_fields_v1(target, &requested)?
+    else {
+        return Ok(PolicyTargetAdmission::Missing);
+    };
+    let null_fill = plan.resolve_null_fill_for_binding(&binding)?;
+    let row = riffdb_storage_api::fill_policy_projection_nulls_v1(projected, &requested, null_fill)
         .map_err(|_| corrupt())?;
     let lookups = policy
         .relationship_lookups(entity, &row)
@@ -2656,8 +2726,8 @@ fn allows_policy_record<H: OwnedSnapshotHandle>(
         .map(|lookup| cached_indexed_relationship_exists(snapshot, relationship_cache, lookup))
         .collect::<Result<Vec<_>, _>>()?;
     match policy.allows(entity, &row, &evidence) {
-        RowPolicyVerdictV1::Allow => Ok(true),
-        RowPolicyVerdictV1::Deny => Ok(false),
+        RowPolicyVerdictV1::Allow => Ok(PolicyTargetAdmission::Allow(binding)),
+        RowPolicyVerdictV1::Deny => Ok(PolicyTargetAdmission::Deny),
         RowPolicyVerdictV1::Integrity => Err(invariant()),
     }
 }
@@ -3351,11 +3421,23 @@ impl RowMaterializePlan {
         }
     }
 
-    fn resolve_null_fill<'a>(
+    /// Resolves null fill for a complete record. When policy admitted the row
+    /// from a projection, the record must carry the same writer binding.
+    fn resolve_admitted_null_fill<'a>(
         &'a self,
         record: &riffdb_storage_api::StoredEntityRecordV1,
+        admitted: Option<&riffdb_storage_api::DurableKeySchemaBindingV1>,
     ) -> Result<&'a [FieldId], StorageError> {
-        let binding = record.schema_binding();
+        if admitted.is_some_and(|admitted| admitted != record.schema_binding()) {
+            return Err(corrupt());
+        }
+        self.resolve_null_fill_for_binding(record.schema_binding())
+    }
+
+    fn resolve_null_fill_for_binding<'a>(
+        &'a self,
+        binding: &riffdb_storage_api::DurableKeySchemaBindingV1,
+    ) -> Result<&'a [FieldId], StorageError> {
         if binding.lineage() != &self.lineage {
             return Err(corrupt());
         }
@@ -3793,6 +3875,7 @@ fn map_storage_error(error: StorageError) -> QueryExecutionError {
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
         QueryBackendFault::Integrity => QueryExecutionError::BackendIntegrity,
         QueryBackendFault::LimitExceeded => QueryExecutionError::BackendLimitExceeded,
+        QueryBackendFault::HiddenWorkCeiling => QueryExecutionError::HiddenWorkCeiling,
     }
 }
 
@@ -3866,23 +3949,13 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
     let requested = policy.read_field_ids(entity);
     for key in candidates {
         let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
-        let Some(record) = snapshot.read_provider_entity_record_v1(&target, budget)? else {
+        let Some(row) = snapshot.read_provider_policy_fields_v1(&target, &requested, budget)?
+        else {
             admission
-                .observe(ProjectedPolicyCandidateObservationV1::missing(key.clone()))
+                .observe_fields(key.clone(), None)
                 .map_err(map_projected_admission_error)?;
             continue;
         };
-        let capacity = riffdb_types::inspect_canonical_projection_capacity_v1(
-            record.fields_encoded(),
-            &requested,
-        )
-        .map_err(|_| corrupt())?;
-        let _projection_work = (capacity != 0)
-            .then(|| budget.reserve(capacity))
-            .transpose()
-            .map_err(|_| unavailable())?;
-        let row = record.project_fields(&requested).map_err(|_| corrupt())?;
-        drop(record);
         let additional = policy
             .provider_work_bound_v1(
                 entity,
@@ -3917,11 +3990,7 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
             })
             .collect::<Result<Vec<_>, _>>()?;
         admission
-            .observe(ProjectedPolicyCandidateObservationV1::current(
-                key.clone(),
-                row,
-                evidence,
-            ))
+            .observe_fields(key.clone(), Some((&row, &evidence)))
             .map_err(map_projected_admission_error)?;
     }
     let proof = admission.finish();
@@ -3992,19 +4061,25 @@ mod provider_policy_admission_tests {
         encoded: Vec<u8>,
     }
     impl ProviderPolicySourceReaderV1 for Source {
-        fn read_provider_entity_record_v1(
+        fn read_provider_policy_fields_v1(
             &self,
             target: &EntityTarget,
+            requested: &[FieldId],
             budget: &ProviderBudget,
-        ) -> Result<Option<riffdb_storage_api::AdmittedProviderEntityRecordV1>, StorageError>
+        ) -> Result<Option<riffdb_storage_api::AdmittedProviderPolicyFieldsV1>, StorageError>
         {
             self.reads.fetch_add(1, Ordering::Relaxed);
             if target.key().as_bytes().last() == Some(&2) {
                 return Ok(None);
             }
-            riffdb_storage_api::decode_provider_entity_record_admitted_v1(&self.encoded, budget)
-                .map(Some)
-                .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))
+            riffdb_storage_api::decode_provider_policy_fields_admitted_v1(
+                &self.encoded,
+                target,
+                requested,
+                budget,
+            )
+            .map(Some)
+            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))
         }
         fn read_provider_policy_index_range_v1(
             &self,
@@ -4448,19 +4523,22 @@ contract TeamPolicy version 1 {
             allowed_index_entry: StoredIndexEntryV2,
         }
         impl ProviderPolicySourceReaderV1 for RelationshipCountingSource {
-            fn read_provider_entity_record_v1(
+            fn read_provider_policy_fields_v1(
                 &self,
                 target: &EntityTarget,
+                requested: &[FieldId],
                 budget: &ProviderBudget,
-            ) -> Result<Option<riffdb_storage_api::AdmittedProviderEntityRecordV1>, StorageError>
+            ) -> Result<Option<riffdb_storage_api::AdmittedProviderPolicyFieldsV1>, StorageError>
             {
                 self.entity_reads.fetch_add(1, Ordering::Relaxed);
                 let Some(encoded) = self.records.get(target.key()) else {
                     return Ok(None);
                 };
-                riffdb_storage_api::decode_provider_entity_record_admitted_v1(encoded, budget)
-                    .map(Some)
-                    .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))
+                riffdb_storage_api::decode_provider_policy_fields_admitted_v1(
+                    encoded, target, requested, budget,
+                )
+                .map(Some)
+                .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))
             }
             fn read_provider_policy_index_range_v1(
                 &self,

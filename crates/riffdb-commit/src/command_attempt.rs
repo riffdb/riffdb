@@ -78,6 +78,7 @@ pub(crate) struct PendingCommandCore {
     terminal_admission: bool,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
     /// Observation authority decisions of the current attempt (ADR-0424),
     /// retained for the transaction-current verifier.
     observation_decisions: crate::command_observation_policy::ObservationDecisions,
@@ -148,6 +149,7 @@ impl PendingCommandAttempts {
             lookup_candidates: retained_lookup_candidates,
             post_evaluation_authorizer,
             row_policy,
+            cause_policy,
         } = (*candidate).into_acquisition_parts();
         if lookup_candidates != retained_lookup_candidates {
             return Err(CommandAttemptError::Integrity);
@@ -201,6 +203,7 @@ impl PendingCommandAttempts {
                 terminal_admission,
                 post_evaluation_authorizer,
                 row_policy,
+                cause_policy,
                 observation_decisions: Default::default(),
                 observation_read: None,
                 selection_ceiling_reached: false,
@@ -290,6 +293,7 @@ impl PendingCommandAttempts {
         // it). Stage these commands against the preceding mutations in the
         // writer's transaction.
         self.has_audited_lifecycle()
+            && self.cause_policy.is_none()
             && !self.has_indexed_selection()
             && plan.delete_checks().is_empty()
             && !crate::command_observation_policy::plan_reads_relationship_evidence(
@@ -462,6 +466,9 @@ impl EvaluatedCommandAttempt {
         check_request_control(self.state.core.deadline, &self.state.core.cancellation)
     }
 
+    pub(super) const fn requires_durable_prefix(&self) -> bool {
+        self.state.core.cause_policy.is_some()
+    }
     pub(super) const fn commit_context(&self) -> &PreEvaluationCommitContext {
         &self.state.core.commit_context
     }
@@ -605,6 +612,7 @@ impl EvaluatedCommandAttempt {
         .map_err(|_| CommandAttemptError::Integrity)?;
         let bound = ProvenanceBoundCommandAttempt {
             attempt: self,
+            checked_causation: intent.pending().causation(),
             intent,
         };
         if !bound.has_exact_semantic_join() {
@@ -624,6 +632,7 @@ impl fmt::Debug for EvaluatedCommandAttempt {
 pub(super) struct ProvenanceBoundCommandAttempt {
     attempt: EvaluatedCommandAttempt,
     intent: CommitIntent,
+    checked_causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
 }
 
 /// Same-attempt evidence retained after the sole writer has privately applied
@@ -672,6 +681,22 @@ impl fmt::Debug for PostApplyCommandEvidence {
 }
 
 impl ProvenanceBoundCommandAttempt {
+    pub(super) fn cause_policy(&self) -> Option<&crate::command_preparation::ProtectedCausePolicy> {
+        self.attempt.state.core.cause_policy.as_ref()
+    }
+
+    pub(super) fn set_checked_causation(
+        &mut self,
+        cause: riffdb_storage_api::StoredCommandCausationV1,
+    ) {
+        self.checked_causation = Some(cause);
+    }
+
+    pub(super) const fn outcome_causation(
+        &self,
+    ) -> Option<riffdb_storage_api::StoredCommandCausationV1> {
+        self.checked_causation
+    }
     pub(super) const fn commit_intent(&self) -> &CommitIntent {
         &self.intent
     }
@@ -799,7 +824,9 @@ impl ProvenanceBoundCommandAttempt {
     /// Discards one unpersisted provenance attempt only after storage proved
     /// that its uncertain commit did not replace the exact Pending admission.
     pub(super) fn into_pending_after_proven_noncommit(self) -> PendingCommandAttempts {
-        let Self { attempt, intent } = self;
+        let Self {
+            attempt, intent, ..
+        } = self;
         drop(intent);
         let EvaluatedCommandAttempt {
             state,
@@ -822,7 +849,9 @@ impl ProvenanceBoundCommandAttempt {
         if !self.has_exact_semantic_join() {
             return Err(());
         }
-        let Self { attempt, intent } = self;
+        let Self {
+            attempt, intent, ..
+        } = self;
         let EvaluatedCommandAttempt {
             state,
             lease,
@@ -851,7 +880,9 @@ impl ProvenanceBoundCommandAttempt {
         intent_matches: bool,
         reason: CandidateValidationRejection,
     ) -> RolledBackCandidateDisposition {
-        let Self { attempt, intent } = self;
+        let Self {
+            attempt, intent, ..
+        } = self;
         drop(intent);
         let EvaluatedCommandAttempt {
             state,
@@ -1006,6 +1037,14 @@ impl ExecutionFaultAttempt {
     ) -> Result<Self, PostEvaluationAuthorizationError> {
         authorize_state_after_evaluation(self.state())?;
         Ok(self)
+    }
+
+    pub(super) fn trigger_bundle(&self) -> Option<&riffdb_storage_api::DurableKeySchemaBindingV1> {
+        self.state()
+            .core
+            .cause_policy
+            .as_ref()
+            .map(|cause| &cause.trigger_bundle)
     }
 
     /// Rechecks the selected preimage before a no-mutation execution fault is released.
@@ -2485,7 +2524,12 @@ fn outcome_matches_context(
         && outcome.partition_hash() == context.partition_hash()
         && outcome.conflict_hashes() == context.conflict_hashes()
         && outcome.admitted_claims() == pending.provenance_claims()
-        && outcome.causation() == pending.causation()
+        && outcome
+            .causation()
+            .map(riffdb_storage_api::StoredCommandCausationV1::durable_identity)
+            == pending
+                .causation()
+                .map(riffdb_storage_api::StoredCommandCausationV1::durable_identity)
         && outcome.lineage_id() == pending.lineage_id()
 }
 
@@ -2977,6 +3021,7 @@ contract AttemptMaterialization version {version} {{
                 terminal_admission: false,
                 post_evaluation_authorizer: None,
                 row_policy: None,
+                cause_policy: None,
                 completed_attempts: 0,
                 last_rejection: None,
             }),
@@ -3147,6 +3192,7 @@ contract AttemptMaterialization version {version} {{
                     terminal_admission: false,
                     post_evaluation_authorizer: None,
                     row_policy: None,
+                    cause_policy: None,
                     completed_attempts: 0,
                     last_rejection: None,
                 }),

@@ -10,6 +10,21 @@ parameters, and fixed delivery limits.
 
 One pull leases at most one event. RiffDB executes every hydration in one shared
 read snapshot whose application head is at least the event's commit sequence.
+
+For a protected pull, hidden reads across all hydration queries share the fixed
+query allowance, separate from the event scan's allowance. Hydration cannot be
+resumed independently: reaching its ceiling fails the pull with
+`ResourceLimit` (`hidden work ceiling`) rather than returning partial context.
+
+RiffDB prepares the delivery, hydrates it, and then rechecks the exact candidate
+and snapshot before committing its lease. A pull that fails during hydration
+never spends a delivery attempt or advances the checkpoint for that candidate.
+If the active contract changes while a pull is hydrating, the pull fails with
+retryable `StorageUnavailable` rather than hydrating again within the same
+request; the next pull hydrates the same candidate under the new contract.
+The work item is released only after the lease commits. If delivery is uncertain
+after that point, the usual lease-expiry and redelivery rules apply.
+
 The returned item contains:
 
 - the selected typed event and stable event ID;
@@ -58,6 +73,19 @@ reactive module hash, contextual operation hash, event ID, command ID, and
 declared reaction name. It replaces caller input at the service boundary. The
 command's mutations, outcome, events, causing event, inherited root request,
 provenance, and commit record are then atomic.
+
+For a protected reaction, the command writer computes the released cause rank
+from its ordered view immediately before staging the command. If the trigger
+is now hidden, the command may still commit, but its outcome does not release
+that position. If deciding the rank reaches the event hidden-work ceiling, the
+command does not commit and returns `ResourceLimit` (`hidden work ceiling`).
+Exact replay uses the durable cause identity and does not recompute the result.
+
+Before committing a new protected reaction or recording a terminal execution
+failure for it, the writer verifies that the exact contract bundle that
+authorized the trigger is still served. A compatible successor can leave that
+bundle served. If it has retired, the writer returns `ContractMismatch` without
+committing the reaction or recording it as terminal.
 
 The reaction operation and its nested command are separate audited service
 operations. RiffDB derives a deterministic child request ID for the nested

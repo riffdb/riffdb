@@ -4224,15 +4224,67 @@ fn read_complete_tokenized_partition(
         .internal_entity_key_schema()
         .encode_entity_prefix(std::slice::from_ref(&registration.partition_value))
         .map_err(|_| RebuildFailure::Integrity)?;
-    let limit = StorageScanLimit::new(REBUILD_PAGE_ROWS).ok_or(RebuildFailure::Integrity)?;
     let mut after = None;
     let mut hidden_candidates = 0_usize;
     let mut visible_candidates = 0_usize;
     let mut rows =
         BTreeMap::<riffdb_types::EntityKey, (Vec<(FieldId, String)>, CanonicalRecord)>::new();
+    let mut retain = |record: &riffdb_storage_api::StoredEntityRecordV1| {
+        let key = record.target().key();
+        let values = record.fields().fields();
+        if values
+            .iter()
+            .find(|(field, _)| *field == partition_field)
+            .map(|(_, value)| value)
+            != Some(&registration.partition_value)
+        {
+            return Err(RebuildFailure::Integrity);
+        }
+        row_work.reserve_row(
+            record.fields(),
+            text_fields.len(),
+            output_fields.len(),
+            record.target().key().as_bytes().len(),
+        )?;
+        let fields = values
+            .iter()
+            .filter(|(field, _)| text_fields.contains(field))
+            .filter_map(|(field, value)| match value {
+                CanonicalValue::String(value) => Some(Ok((*field, value.as_str().to_owned()))),
+                CanonicalValue::Null => None,
+                _ => Some(Err(RebuildFailure::Integrity)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let output = CanonicalRecord::new(
+            values
+                .iter()
+                .filter(|(field, _)| output_fields.contains(field))
+                .cloned()
+                .collect(),
+        )
+        .map_err(|_| RebuildFailure::Integrity)?;
+        if output.len() != output_fields.len()
+            || rows.insert(key.clone(), (fields, output)).is_some()
+        {
+            return Err(RebuildFailure::Integrity);
+        }
+        Ok(())
+    };
+    let budget = &runtime.ownership_graph.budget;
     loop {
         work.ensure_active()
             .map_err(|_| RebuildFailure::Transient)?;
+        // At most this many keys could all be denied, or all but the last be
+        // admitted within the visible allowance. Admission must not probe a
+        // key after this pull's final hidden candidate or after the one probe
+        // that detects visible overflow.
+        let page_rows = (MAX_PROJECTED_POLICY_CANDIDATES_V1 - hidden_candidates)
+            .min(MAX_PROJECTED_POLICY_CANDIDATES_V1 - visible_candidates + 1)
+            .min(usize::from(REBUILD_PAGE_ROWS));
+        let limit = u16::try_from(page_rows)
+            .ok()
+            .and_then(StorageScanLimit::new)
+            .ok_or(RebuildFailure::Integrity)?;
         let request = AuthoritativeEntityPartitionScanRequest::new(
             step.internal_entity_id(),
             prefix.clone(),
@@ -4240,91 +4292,67 @@ fn read_complete_tokenized_partition(
             limit,
         )
         .map_err(|_| RebuildFailure::Integrity)?;
-        let page = snapshot
-            .read_provider_entity_partition_records_v1(&request, &runtime.ownership_graph.budget)
-            .map_err(|_| RebuildFailure::Transient)?;
-        let admission = if let Some(policy) = registration.row_policy.as_deref() {
-            // Settle each page's proof against the same pinned frontier before
-            // retaining any text or output fields for the derived provider.
-            let mut page_work = SourceRowsWork::new(&runtime.ownership_graph.budget)?;
-            let keys = page
-                .records()
-                .iter()
-                .map(|source| source.value().target().key());
-            page_work.reserve_keys(keys.clone())?;
-            let keys = keys.cloned().collect::<Vec<_>>();
+        if let Some(policy) = registration.row_policy.as_deref() {
+            // Enumerate only keys. Policy evidence and admitted output are
+            // read from the same pinned frontier; denied payloads never become
+            // an owned source page or contribute to its byte limit.
+            let page = snapshot
+                .read_provider_entity_partition_keys_v1(&request, budget)
+                .map_err(|error| map_provider_policy_admission_error(error, generation))?;
+            let (keys, has_next) = &*page;
             let admission = authorize_provider_projected_candidates(
                 &snapshot,
                 work,
-                &runtime.ownership_graph.budget,
+                budget,
                 step.internal_entity_id(),
-                &keys,
+                keys,
                 policy,
             )
             .map_err(|error| map_provider_policy_admission_error(error, generation))?;
-            Some(admission)
-        } else {
-            None
-        };
-        for source in page.records() {
-            let record = source.value();
-            let key = record.target().key();
-            if admission
-                .as_ref()
-                .is_some_and(|admission| !admission.admits(key))
-            {
-                hidden_candidates += 1;
-                if hidden_candidates == MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+            for key in keys {
+                if !admission.admits(key) {
+                    hidden_candidates += 1;
+                    if hidden_candidates == MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+                        return Err(RebuildFailure::BoundExceeded(generation));
+                    }
+                    continue;
+                }
+                // An admitted key past the visible allowance is refused before
+                // its complete record is loaded.
+                if visible_candidates == MAX_PROJECTED_POLICY_CANDIDATES_V1 {
                     return Err(RebuildFailure::BoundExceeded(generation));
                 }
-                continue;
+                visible_candidates += 1;
+                work.ensure_active()
+                    .map_err(|_| RebuildFailure::Transient)?;
+                let target = EntityTarget::new(step.internal_entity_id(), key.clone())
+                    .map_err(|_| RebuildFailure::Integrity)?;
+                let record = snapshot
+                    .read_provider_entity_record_v1(&target, budget)
+                    .map_err(|error| map_provider_policy_admission_error(error, generation))?
+                    .ok_or(RebuildFailure::Integrity)?;
+                retain(&record)?;
             }
-            visible_candidates += 1;
-            if visible_candidates > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
-                return Err(RebuildFailure::BoundExceeded(generation));
+            if !has_next {
+                break;
             }
-            let values = record.fields().fields();
-            if values
-                .iter()
-                .find(|(field, _)| *field == partition_field)
-                .map(|(_, value)| value)
-                != Some(&registration.partition_value)
-            {
-                return Err(RebuildFailure::Integrity);
+            after = Some(keys.last().ok_or(RebuildFailure::Integrity)?.clone());
+        } else {
+            let page = snapshot
+                .read_provider_entity_partition_records_v1(&request, budget)
+                .map_err(|_| RebuildFailure::Transient)?;
+            for source in page.records() {
+                visible_candidates += 1;
+                if visible_candidates > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+                    return Err(RebuildFailure::BoundExceeded(generation));
+                }
+                retain(source.value())?;
             }
-            row_work.reserve_row(
-                record.fields(),
-                text_fields.len(),
-                output_fields.len(),
-                record.target().key().as_bytes().len(),
-            )?;
-            let fields = values
-                .iter()
-                .filter(|(field, _)| text_fields.contains(field))
-                .filter_map(|(field, value)| match value {
-                    CanonicalValue::String(value) => Some(Ok((*field, value.as_str().to_owned()))),
-                    CanonicalValue::Null => None,
-                    _ => Some(Err(RebuildFailure::Integrity)),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let output = CanonicalRecord::new(
-                values
-                    .iter()
-                    .filter(|(field, _)| output_fields.contains(field))
-                    .cloned()
-                    .collect(),
-            )
-            .map_err(|_| RebuildFailure::Integrity)?;
-            if output.len() != output_fields.len()
-                || rows.insert(key.clone(), (fields, output)).is_some()
-            {
-                return Err(RebuildFailure::Integrity);
-            }
+            let Some(next) = page.next_after().cloned() else {
+                break;
+            };
+            after = Some(next);
         }
-        let Some(next) = page.next_after().cloned() else {
-            break;
-        };
-        after = Some(next);
     }
     let mutations = rows
         .into_iter()
@@ -4858,12 +4886,13 @@ fn authorize_provider_projected_candidates(
         work: &'a crate::exact_provider_owner::ProviderPin,
     }
     impl riffdb_storage_api::ProviderPolicySourceReaderV1 for Source<'_> {
-        fn read_provider_entity_record_v1(
+        fn read_provider_policy_fields_v1(
             &self,
             target: &riffdb_storage_api::EntityTarget,
+            requested: &[FieldId],
             budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
         ) -> Result<
-            Option<riffdb_storage_api::AdmittedProviderEntityRecordV1>,
+            Option<riffdb_storage_api::AdmittedProviderPolicyFieldsV1>,
             riffdb_storage_api::StorageError,
         > {
             self.work.ensure_active().map_err(|_| {
@@ -4872,7 +4901,14 @@ fn authorize_provider_projected_candidates(
                     None,
                 )
             })?;
-            self.snapshot.read_provider_entity_record_v1(target, budget)
+            #[cfg(feature = "test-fixtures")]
+            let _pressure = crate::exact_text_probe::policy_read_reservation(budget, 0);
+            riffdb_storage_api::ProviderPolicySourceReaderV1::read_provider_policy_fields_v1(
+                self.snapshot,
+                target,
+                requested,
+                budget,
+            )
         }
         fn read_provider_policy_index_range_v1(
             &self,
@@ -4890,6 +4926,11 @@ fn authorize_provider_projected_candidates(
                     None,
                 )
             })?;
+            #[cfg(feature = "test-fixtures")]
+            let _pressure = crate::exact_text_probe::policy_read_reservation(
+                budget,
+                (u64::from(request.limit().get()) + 3) * 32 * 1024,
+            );
             riffdb_storage_api::ProviderPolicySourceReaderV1::read_provider_policy_index_range_v1(
                 self.snapshot,
                 request,

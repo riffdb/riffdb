@@ -19,6 +19,15 @@ use riffdb_types::{CommitSequence, FrontierPosition};
 
 use crate::runtime_support::RuntimeRoutingState;
 
+#[cfg(feature = "test-fixtures")]
+static BEFORE_NEXT: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Observes when a commit notification read is requested by the fixture daemon.
+#[cfg(feature = "test-fixtures")]
+pub fn install_commit_notification_read_probe(probe: impl Fn() + Send + Sync + 'static) -> bool {
+    BEFORE_NEXT.set(Box::new(probe)).is_ok()
+}
+
 const MAX_FIRST_COMMIT_SUBSCRIBERS: usize = 128;
 const FIRST_COMMIT_BUFFER_ITEMS: usize = 256;
 const _: () = assert!(MAX_FIRST_COMMIT_SUBSCRIBERS == MAX_LIVE_COMMIT_SUBSCRIBERS as usize);
@@ -559,6 +568,10 @@ struct FirstCommitNotificationSource {
 
 impl CommitNotificationSource for FirstCommitNotificationSource {
     fn next(&mut self) -> PortFuture<'_, AuthoritativeCommitNotification, AuthoritativeReadError> {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(probe) = BEFORE_NEXT.get() {
+            probe();
+        }
         let progress = Arc::clone(&self.progress);
         let cutover_drain = Arc::clone(&self.cutover_drain);
         let routing = self.routing.clone();

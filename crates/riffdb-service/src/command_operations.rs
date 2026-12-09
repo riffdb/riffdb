@@ -417,14 +417,15 @@ impl CheckedOutcomeCatalog {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TrustedCommandCausation {
     pub(crate) causing_event_id: riffdb_types::EventId,
-    pub(crate) released_rank: Option<u32>,
     pub(crate) root_request_id: riffdb_types::RequestId,
+    pub(crate) policy: Option<std::sync::Arc<riffdb_policy::AuthorizedQueryRowPolicyContextV1>>,
+    pub(crate) partition: riffdb_types::PartitionKeyHash,
+    pub(crate) observed_at: riffdb_types::Timestamp,
+    pub(crate) trigger_bundle: riffdb_catalog::ValidatedContractBundle,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommandInvocationMode {
     Ordinary,
     Contextual {
@@ -434,7 +435,7 @@ pub(crate) enum CommandInvocationMode {
 }
 
 impl CommandInvocationMode {
-    const fn admits_new(self) -> bool {
+    const fn admits_new(&self) -> bool {
         matches!(
             self,
             Self::Ordinary
@@ -476,7 +477,7 @@ pub(crate) async fn execute_command(
 
     match active.resolved.plan().execution_class() {
         ExecutionClass::ReadOnly => {
-            if mode == CommandInvocationMode::Ordinary {
+            if matches!(mode, CommandInvocationMode::Ordinary) {
                 execute_read_only(service, context, request, active, targets).await
             } else {
                 Err(crate::consumer_operations::invalid_consumer_request())
@@ -1136,26 +1137,32 @@ async fn execute_mutation(
         .and_then(|preparation| {
             preparation.with_post_evaluation_authorizer(Box::new(post_evaluation_authorizer))
         })
-        .and_then(|preparation| match mode {
+        .and_then(|preparation| match &mode {
             CommandInvocationMode::Ordinary => Ok(preparation),
             CommandInvocationMode::Contextual {
                 causation,
                 admit_new,
-            } => preparation
-                .with_causation_rank(
-                    causation.causing_event_id,
-                    causation.root_request_id,
-                    causation.released_rank,
-                )
-                .map(|preparation| {
-                    // A reaction without a live lease replays only: the
-                    // coordinator never resumes or starts its command.
-                    if admit_new {
-                        preparation
-                    } else {
-                        preparation.replay_only()
-                    }
-                }),
+            } => {
+                let preparation = match &causation.policy {
+                    Some(policy) if *admit_new => preparation.with_protected_cause(
+                        causation.causing_event_id,
+                        causation.root_request_id,
+                        causation.partition,
+                        causation.observed_at,
+                        policy.clone(),
+                        &causation.trigger_bundle,
+                    ),
+                    _ => preparation
+                        .with_causation(causation.causing_event_id, causation.root_request_id),
+                }?;
+                // A reaction without a live lease replays only; it cannot
+                // resume or start command execution or recompute a rank.
+                Ok(if *admit_new {
+                    preparation
+                } else {
+                    preparation.replay_only()
+                })
+            }
         }) {
             Ok(preparation) => preparation,
             Err(_) => {
@@ -3779,6 +3786,13 @@ fn map_command_execution(
                 ValidationCode::InvalidValue,
                 ValidationPath::root(),
             )))
+            .into(),
+            TerminalKind::Ordinary,
+        ),
+        CommandExecutionErrorKind::HiddenWorkCeiling => (
+            PublicError::execution_resource_limit(
+                riffdb_errors::ExecutionLimitResource::HiddenWorkCeiling,
+            )
             .into(),
             TerminalKind::Ordinary,
         ),

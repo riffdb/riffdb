@@ -1153,6 +1153,11 @@ where
                 return CheckedReserveDecision::Integrity;
             }
         };
+        let Ok(write_plan) =
+            write_plan.with_checked_outcome_causation(checked.attempt().outcome_causation())
+        else {
+            return CheckedReserveDecision::Integrity;
+        };
         let expected_write_plan = write_plan.clone();
         match checked.reserve_capacity(write_plan) {
             CheckedCapacityReservation::Reserved(checked)

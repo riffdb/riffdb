@@ -356,6 +356,10 @@ pub(super) enum CheckedRowPolicyDecision<C> {
     /// cause, or (with a dependency-change reason) an observation decision
     /// changed since evaluation and the attempt must reevaluate (ADR-0424).
     Denied(CheckedCandidateRejection<C>),
+    /// The exact protected trigger bundle is no longer served.
+    ContractMismatch(riffdb_types::ContractVersion),
+    /// The contextual cause cannot be released within its hidden-work allowance.
+    HiddenWorkCeiling,
     /// The write transaction could not load the complete policy evidence.
     StorageFailure(StorageError),
     /// Trusted policy and mutation structures disagreed.
@@ -443,7 +447,35 @@ where
     C: CommandCandidateAwaitingValidation,
 {
     /// Rechecks every protected mutation inside the authoritative write transaction.
-    pub(super) fn recheck_row_policy(self) -> CheckedRowPolicyDecision<C> {
+    pub(super) fn recheck_row_policy(mut self) -> CheckedRowPolicyDecision<C> {
+        use crate::contextual_cause::{CauseResolutionError, resolve};
+        self = match self.recheck_command_policy() {
+            CheckedRowPolicyDecision::Authorized(checked) => checked,
+            other => return other,
+        };
+        if let Some(policy) = self.attempt.cause_policy() {
+            let intent = self.attempt.commit_intent();
+            let Some(cause) = intent.pending().causation() else {
+                return CheckedRowPolicyDecision::Integrity;
+            };
+            match resolve(&self.candidate, cause, policy, intent.partition_hash()) {
+                Ok(cause) => self.attempt.set_checked_causation(cause),
+                Err(CauseResolutionError::Storage(error)) => {
+                    return CheckedRowPolicyDecision::StorageFailure(error);
+                }
+                Err(CauseResolutionError::HiddenWorkCeiling) => {
+                    return CheckedRowPolicyDecision::HiddenWorkCeiling;
+                }
+                Err(CauseResolutionError::ContractMismatch(active_version)) => {
+                    return CheckedRowPolicyDecision::ContractMismatch(active_version);
+                }
+                Err(CauseResolutionError::Integrity) => return CheckedRowPolicyDecision::Integrity,
+            }
+        }
+        CheckedRowPolicyDecision::Authorized(self)
+    }
+
+    fn recheck_command_policy(self) -> CheckedRowPolicyDecision<C> {
         use crate::command_observation_policy::{
             ObservationRecheck, ObservationRecheckError, recheck_observations,
         };

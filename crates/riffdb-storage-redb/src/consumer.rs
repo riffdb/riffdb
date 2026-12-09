@@ -13,9 +13,9 @@ use riffdb_storage_api::{
     IdempotencyIdentity, MAX_CONSUMER_BATCH_ITEMS, MAX_CONSUMER_DELIVERY_RECORDS,
     MAX_CONSUMER_IN_FLIGHT, MAX_EVENT_CONSUMERS, MAX_EVENT_POLICY_ADMISSION_OBSERVATIONS_V1,
     PartitionEventRouteReader, PolicyAuthorizedEventReplayItemV1, PreparedConsumerResolutionV1,
-    ProtectedEventReplayCutoffV1, ProtectedEventReplayWork, StorageError, StorageErrorKind,
-    StoredCommitRecordV1, StoredDurableEventV1, StoredEntityRecordV1,
-    StoredEventConsumerDeliveryV1, StoredEventConsumerV1, StoredOutcomeV1,
+    PreparedEventConsumerLeaseV1, ProtectedEventReplayCutoffV1, ProtectedEventReplayWork,
+    StorageError, StorageErrorKind, StoredCommitRecordV1, StoredDurableEventV1,
+    StoredEntityRecordV1, StoredEventConsumerDeliveryV1, StoredEventConsumerV1, StoredOutcomeV1,
     StoredProvenanceRecordV1, evaluate_consumer_lease_validation,
     evaluate_event_consumer_transition, normalize_consumer_recovery,
     prepare_consumer_acknowledgement_batch, prepare_consumer_resolution,
@@ -486,6 +486,32 @@ impl RedbOperationalPorts {
         &mut self,
         request: ProtectedEventConsumerLeaseV1,
     ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
+        self.coordinate_protected_event_consumer_lease_inner(request, None)
+    }
+
+    /// Retains the exact protected delivery transition without applying it.
+    #[doc(hidden)]
+    pub fn prepare_protected_contextual_lease(
+        &mut self,
+        request: ProtectedEventConsumerLeaseV1,
+    ) -> Result<
+        (
+            CoordinateConsumerLeaseResultV1,
+            Option<PreparedEventConsumerLeaseV1>,
+        ),
+        StorageError,
+    > {
+        let mut prepared = None;
+        let result =
+            self.coordinate_protected_event_consumer_lease_inner(request, Some(&mut prepared))?;
+        Ok((result, prepared))
+    }
+
+    fn coordinate_protected_event_consumer_lease_inner(
+        &mut self,
+        request: ProtectedEventConsumerLeaseV1,
+        prepared: Option<&mut Option<PreparedEventConsumerLeaseV1>>,
+    ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
         validate_protected_request(&request)?;
         let write = ConsumerWrite::begin(self)?;
         let view = write.view()?;
@@ -742,6 +768,10 @@ impl RedbOperationalPorts {
                 visible_events,
             }
         };
+        let proposed = prepared
+            .as_ref()
+            .filter(|_| !leases.is_empty())
+            .map(|_| transition.clone());
         let evaluated =
             evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;
         let replacement = match evaluated {
@@ -757,11 +787,154 @@ impl RedbOperationalPorts {
             }
             EvaluatedEventConsumerTransitionV1::Retire(_) => return Err(corrupt()),
         };
+        if let (Some(prepared), Some(transition)) = (prepared, proposed) {
+            let [lease] = leases.as_slice() else {
+                return Err(corrupt());
+            };
+            let admission_head = consumer_application_head(view)?.ok_or_else(corrupt)?;
+            write.abort()?;
+            *prepared = Some(PreparedEventConsumerLeaseV1 {
+                expected: current,
+                transition,
+                lease: *lease,
+                admission: Some(request.admission),
+                admission_head: Some(admission_head),
+            });
+            return Ok(CoordinateConsumerLeaseResultV1 {
+                transition: EventConsumerTransitionResultV1::Applied,
+                leases,
+                status: Some(status_from_snapshot(replacement.as_ref())),
+            });
+        }
         write.replace(current.as_ref(), replacement.as_ref())?;
         write.commit(TransitionLabel::Lease)?;
         Ok(CoordinateConsumerLeaseResultV1 {
             transition: EventConsumerTransitionResultV1::Applied,
             leases,
+            status: Some(status_from_snapshot(replacement.as_ref())),
+        })
+    }
+
+    /// Confirms a successfully hydrated lease in the current writer view.
+    #[doc(hidden)]
+    pub fn commit_hydrated_contextual_lease(
+        &mut self,
+        identity: EventConsumerIdentityV1,
+        proof: riffdb_storage_api::HydratedEventConsumerLeaseV1,
+        mut observe_time: impl FnMut() -> Result<Timestamp, StorageError>,
+    ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
+        let PreparedEventConsumerLeaseV1 {
+            expected,
+            transition,
+            lease,
+            admission,
+            admission_head,
+        } = proof.prepared;
+        let (consumer, candidates) = match &transition {
+            EventConsumerTransitionV1::CreateAndLease {
+                consumer,
+                candidates,
+            }
+            | EventConsumerTransitionV1::Lease {
+                replacement_consumer: consumer,
+                candidates,
+                ..
+            }
+            | EventConsumerTransitionV1::PolicySelect {
+                replacement_consumer: consumer,
+                candidates,
+                ..
+            } => (consumer, candidates),
+            _ => return Err(corrupt()),
+        };
+        let [candidate] = candidates.as_slice() else {
+            return Err(corrupt());
+        };
+        let leased = candidate.replacement();
+        if consumer.identity() != &identity
+            || leased.event_id() != lease.event_id
+            || leased.state()
+                != (ConsumerDeliveryStateV1::Leased {
+                    attempt: lease.attempt,
+                    token: lease.token,
+                    expires_at: lease.expires_at,
+                })
+            || proof.context_head < lease.event_id.commit_sequence()
+            || (matches!(transition, EventConsumerTransitionV1::PolicySelect { .. })
+                && admission.is_none())
+        {
+            return Err(corrupt());
+        }
+        let write = ConsumerWrite::begin(self)?;
+        let view = write.view()?;
+        let observed_at = observe_time()?;
+        let database_id = read_database_id(view)?;
+        if database_id != identity.database_id() {
+            return Err(corrupt());
+        }
+        let current = read_snapshot(view, database_id, identity.identity_hash())?;
+        let metadata = |key: &str| {
+            view.point(JournalTable::Meta, key.as_bytes())?
+                .ok_or_else(corrupt)
+        };
+        let incarnation = *crate::codec::decode_history_incarnation_v1(&metadata(
+            crate::layout::META_HISTORY_INCARNATION,
+        )?)?
+        .value();
+        let capability = view.capability(database_id, proof.capability_id)?;
+        let authorized = capability.as_ref().is_some_and(|capability| {
+            capability.revision() == proof.capability_revision
+                && matches!(capability.lifecycle(), CapabilityLifecycleV1::Active)
+                && admission
+                    .as_ref()
+                    .is_none_or(|fence| fence.capability() == capability)
+        });
+        let live_at = |time| {
+            time < lease.expires_at
+                && capability.as_ref().is_some_and(|capability| {
+                    capability.issued_at() <= time && time < capability.expires_at()
+                })
+        };
+        let state_changed = || CoordinateConsumerLeaseResultV1 {
+            transition: EventConsumerTransitionResultV1::StateChanged,
+            leases: Vec::new(),
+            status: current.as_ref().map(status_from_snapshot),
+        };
+        if current != expected
+            || incarnation != consumer.history_incarnation()
+            || !authorized
+            || !live_at(observed_at)
+            || admission_head.is_some_and(|head| head != proof.context_head)
+            || consumer_application_head(view)? != Some(proof.context_head)
+            || !view.serves_hydration_catalog(proof.catalog_hash, proof.serving_version)?
+            || !verify_empty_prefix_anchor(view, consumer.partition_hash(), lease.event_id)?
+            || match admission.as_ref() {
+                Some(fence) => {
+                    admission_decision(fence, lease.event_id) != Some(true)
+                        || !revalidate_event_policy_admission(view, database_id, fence)?
+                }
+                None => false,
+            }
+        {
+            write.abort()?;
+            return Ok(state_changed());
+        }
+        let evaluated =
+            evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;
+        let EvaluatedEventConsumerTransitionV1::Replace(replacement) = evaluated else {
+            return Err(corrupt());
+        };
+        // Bounded evidence work can cross the original lease or capability
+        // deadline. Sample again at the final writer safe point before staging.
+        if !live_at(observe_time()?) {
+            write.abort()?;
+            return Ok(state_changed());
+        }
+        write.replace(current.as_ref(), replacement.as_ref())?;
+        write.commit(TransitionLabel::Lease)?;
+        Ok(CoordinateConsumerLeaseResultV1 {
+            transition: EventConsumerTransitionResultV1::Applied,
+            leases: vec![lease],
             status: Some(status_from_snapshot(replacement.as_ref())),
         })
     }
@@ -1273,6 +1446,16 @@ fn indexed_relationship_exists(
     index_prefix: &[u8],
     partition: &riffdb_types::PartitionKey,
 ) -> Result<bool, StorageError> {
+    event_relationship_exists_from_range(index_prefix, partition, |start, end, max| {
+        view.range(JournalTable::SecondaryIndexes, start, Some(end), max)
+    })
+}
+
+pub(crate) fn event_relationship_exists_from_range<B: AsRef<[u8]>>(
+    index_prefix: &[u8],
+    partition: &riffdb_types::PartitionKey,
+    read_range: impl Fn(&[u8], &[u8], usize) -> Result<Vec<(B, B)>, StorageError>,
+) -> Result<bool, StorageError> {
     let upper = exclusive_prefix_end(index_prefix)
         .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
     let maximum =
@@ -1280,25 +1463,20 @@ fn indexed_relationship_exists(
     let mut inspected = 0usize;
     let mut start = index_prefix.to_vec();
     loop {
-        let rows = view.range(
-            JournalTable::SecondaryIndexes,
-            &start,
-            Some(&upper),
-            RELATIONSHIP_PAGE_ROWS,
-        )?;
+        let rows = read_range(&start, &upper, RELATIONSHIP_PAGE_ROWS)?;
         let complete = rows.len() < RELATIONSHIP_PAGE_ROWS;
         let Some((last, _)) = rows.last() else {
             return Ok(false);
         };
-        let mut next = last.clone();
+        let mut next = last.as_ref().to_vec();
         next.push(0);
         for (key, value) in rows {
             if inspected == maximum {
                 return Err(storage_error(StorageErrorKind::LimitExceeded));
             }
             inspected = inspected.saturating_add(1);
-            let key = decode_index_entry_key(&key).map_err(|_| corrupt())?;
-            let entry = decode_index_entry_v2(&value)?.into_parts().0;
+            let key = decode_index_entry_key(key.as_ref()).map_err(|_| corrupt())?;
+            let entry = decode_index_entry_v2(value.as_ref())?.into_parts().0;
             if entry.key() != &key {
                 return Err(corrupt());
             }
@@ -1479,6 +1657,19 @@ fn verify_empty_prefix_anchor(
         return Ok(false);
     }
     Err(state_error(ConsumerStateError::InvalidShape))
+}
+
+fn consumer_application_head(
+    view: &dyn ConsumerView,
+) -> Result<Option<CommitSequence>, StorageError> {
+    let row = view
+        .point(
+            JournalTable::Meta,
+            crate::layout::META_APPLICATION_SEQUENCE.as_bytes(),
+        )?
+        .ok_or_else(corrupt)?;
+    let allocator = *crate::codec::decode_application_sequence_allocator_v1(&row)?.value();
+    Ok(crate::reads::snapshot_head_from_allocator(allocator))
 }
 
 fn read_database_id(view: &dyn ConsumerView) -> Result<DatabaseId, StorageError> {

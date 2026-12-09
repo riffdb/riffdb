@@ -53,6 +53,37 @@ use crate::{
     ServiceResult, SubmittedFieldIdentity,
 };
 
+#[cfg(feature = "test-fixtures")]
+static BEFORE_PROTECTED_REACTION_COMMAND: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Observes a protected reaction after the consumer catalog recheck, before child resolution.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn install_before_protected_reaction_command_probe(
+    probe: impl Fn() + Send + Sync + 'static,
+) -> bool {
+    BEFORE_PROTECTED_REACTION_COMMAND
+        .set(Box::new(probe))
+        .is_ok()
+}
+
+#[cfg(feature = "test-fixtures")]
+static BEFORE_CONTEXTUAL_HYDRATION_EXECUTION: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Observes contextual hydration after its catalog refresh and program
+/// binding, immediately before the first query group executes.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn install_before_contextual_hydration_execution_probe(
+    probe: impl Fn() + Send + Sync + 'static,
+) -> bool {
+    BEFORE_CONTEXTUAL_HYDRATION_EXECUTION
+        .set(Box::new(probe))
+        .is_ok()
+}
+
 /// Maximum selected events retained while coordinating one consumer transition.
 ///
 /// One item beyond the maximum batch is retained so checkpoint advancement and
@@ -863,8 +894,8 @@ pub enum EventConsumerPortRequest {
         history_incarnation: u64,
         /// Canonical current time used for exclusive-expiry validation.
         observed_at: Timestamp,
-        /// Move-only current capability and compiled row-policy authority.
-        policy: AuthorizedQueryRowPolicyContextV1,
+        /// Shared server-resolved capability and compiled row-policy authority.
+        policy: std::sync::Arc<AuthorizedQueryRowPolicyContextV1>,
     },
     /// Lease a catalog-selected window.
     Lease {
@@ -888,6 +919,8 @@ pub enum EventConsumerPortRequest {
         batch_limit: u8,
         /// Maximum concurrent live leases for this consumer.
         in_flight_limit: u8,
+        /// Prepare a nonempty contextual delivery instead of committing its lease.
+        prepare_contextual: bool,
     },
     /// Atomically filter one compiler-anchored window and lease only events
     /// visible under transaction-current row policy.
@@ -918,8 +951,17 @@ pub enum EventConsumerPortRequest {
         batch_limit: u8,
         /// Maximum concurrent live leases for this consumer.
         in_flight_limit: u8,
+        /// Prepare a nonempty contextual delivery instead of committing its lease.
+        prepare_contextual: bool,
         /// Move-only current capability and compiled row-policy authority.
         policy: AuthorizedQueryRowPolicyContextV1,
+    },
+    /// Commit the exact candidate after successful shared-snapshot hydration.
+    CommitHydratedLease {
+        /// Exact immutable consumer identity.
+        identity: EventConsumerPortIdentity,
+        /// Move-only hydration and lease preparation evidence.
+        proof: Box<HydratedConsumerPortLease>,
     },
     /// Acknowledge only if the leased event remains visible under
     /// transaction-current capability and row-policy authority.
@@ -1043,6 +1085,7 @@ impl EventConsumerPortRequest {
             | Self::ProtectedValidateLease { identity, .. }
             | Self::Lease { identity, .. }
             | Self::ProtectedLease { identity, .. }
+            | Self::CommitHydratedLease { identity, .. }
             | Self::ProtectedAcknowledge { identity, .. }
             | Self::ProtectedNegativeAcknowledge { identity, .. }
             | Self::Acknowledge { identity, .. }
@@ -1058,6 +1101,27 @@ impl std::fmt::Debug for EventConsumerPortRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("EventConsumerPortRequest([REDACTED])")
     }
+}
+
+/// Service-owned proof of one candidate hydrated against a single view.
+#[doc(hidden)]
+pub struct HydratedConsumerPortLease {
+    /// Adapter-owned preparation, never decoded in the service.
+    pub prepared: Box<dyn std::any::Any + Send>,
+    /// Authoritative application head of the hydration view.
+    pub context_head: CommitSequence,
+    /// Active compiled contract binding for that view.
+    pub catalog_hash: riffdb_types::ContractBundleHash,
+    /// Pinned reactive version which must still be served.
+    pub serving_version: ContractVersion,
+    /// Fresh capability receiving the work item.
+    pub capability_id: riffdb_types::CapabilityId,
+    /// Exact revision of that capability.
+    pub capability_revision: std::num::NonZeroU64,
+    /// Stored event hydrated by this request.
+    pub hydrated_event_id: EventId,
+    /// Exact preparation token joined to the hydrated event.
+    pub hydrated_token: EventLeaseToken,
 }
 
 /// One payload-free lower-port lease.
@@ -1078,7 +1142,6 @@ pub struct EventConsumerPortLease {
 }
 
 /// Closed response from the consumer-owned lower port.
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EventConsumerPortResponse {
     /// Optional consumer status.
     Status(Option<EventConsumerStatus>),
@@ -1099,11 +1162,20 @@ pub enum EventConsumerPortResponse {
         result: EventConsumerMutationResult,
         /// Newly durable leases, without event payloads.
         leases: Vec<EventConsumerPortLease>,
+        /// An unpublished exact lease that still requires successful hydration and confirmation.
+        preparation: Option<Box<dyn std::any::Any + Send>>,
         /// Hidden candidates checked by an applied protected selection.
         hidden_candidates: u16,
         /// Last checked protected delivery and causal rank prefixes.
         progress: ProtectedEventDeliveryProgressV1,
         /// Post-operation consumer status when the consumer exists.
+        status: Option<EventConsumerStatus>,
+    },
+    /// Result at the writer safe point for a hydrated contextual lease.
+    HydratedLeaseCommitted {
+        /// Whether the exact lease became durable or its evidence changed.
+        result: EventConsumerMutationResult,
+        /// Status after the transition, only present for an existing consumer.
         status: Option<EventConsumerStatus>,
     },
     /// Mutation result.
@@ -1112,6 +1184,11 @@ pub enum EventConsumerPortResponse {
     Acknowledged(Vec<EventConsumerMutationResult>),
 }
 
+impl std::fmt::Debug for EventConsumerPortResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EventConsumerPortResponse([REDACTED])")
+    }
+}
 /// Closed public-service classification of exact lease validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventConsumerLeaseValidation {
@@ -2188,6 +2265,7 @@ async fn submit_protected_consumer_lease(
     tokens: Vec<EventLeaseToken>,
     batch_limit: u8,
     in_flight_limit: u8,
+    prepare_contextual: bool,
 ) -> ServiceResult<EventConsumerPortResponse> {
     let operation = begun.initial_authorization().operation();
     let port = service
@@ -2228,6 +2306,7 @@ async fn submit_protected_consumer_lease(
             tokens,
             batch_limit,
             in_flight_limit,
+            prepare_contextual,
             policy,
         })
         .map_err(map_admission)?;
@@ -2515,6 +2594,7 @@ async fn consume_dispatch(
                 &begun,
                 &mut prepared,
                 Vec::new(),
+                Vec::new(),
                 status,
                 EventConsumerPullDisposition::BoundedProgress,
                 protected_cursor_lookup.as_ref(),
@@ -2616,6 +2696,7 @@ async fn consume_dispatch(
                 tokens,
                 batch_limit,
                 in_flight_limit,
+                operation == ServiceOperationV1::ConsumeContextualSubscription,
             )
             .await
         } else {
@@ -2640,6 +2721,8 @@ async fn consume_dispatch(
                     tokens,
                     batch_limit,
                     in_flight_limit,
+                    prepare_contextual: operation
+                        == ServiceOperationV1::ConsumeContextualSubscription,
                 },
             )
             .await
@@ -2656,6 +2739,7 @@ async fn consume_dispatch(
             hidden_candidates,
             progress,
             status,
+            preparation,
         } = response
         else {
             let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
@@ -2706,7 +2790,37 @@ async fn consume_dispatch(
                 delivery
             });
         }
+        let (status, hydrated) = match preparation {
+            Some(preparation) if operation == ServiceOperationV1::ConsumeContextualSubscription => {
+                match hydrate_and_commit_contextual_lease(
+                    &service,
+                    &context,
+                    &begun,
+                    &mut prepared,
+                    preparation,
+                    std::mem::take(&mut consumed),
+                    protected_delivery,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(failure) => {
+                        return Err(finish_failure(&service, &context, &begun, failure).await);
+                    }
+                }
+            }
+            None if consumed.is_empty()
+                || operation != ServiceOperationV1::ConsumeContextualSubscription =>
+            {
+                (status, Vec::new())
+            }
+            _ => {
+                let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+                return Err(finish_failure(&service, &context, &begun, failure).await);
+            }
+        };
         if !consumed.is_empty()
+            || !hydrated.is_empty()
             || (protected_delivery && examined_hidden == MAX_PROTECTED_CONSUMER_CANDIDATES)
         {
             let bounded = examined_hidden == MAX_PROTECTED_CONSUMER_CANDIDATES;
@@ -2721,6 +2835,7 @@ async fn consume_dispatch(
                 &begun,
                 &mut prepared,
                 consumed,
+                hydrated,
                 status,
                 disposition,
                 protected_cursor_lookup.as_ref(),
@@ -2747,6 +2862,7 @@ async fn consume_dispatch(
                 &context,
                 &begun,
                 &mut prepared,
+                Vec::new(),
                 Vec::new(),
                 status,
                 EventConsumerPullDisposition::Ready,
@@ -2790,8 +2906,9 @@ async fn consume_dispatch(
                         &begun,
                         &mut prepared,
                         Vec::new(),
+                        Vec::new(),
                         status,
-                        notification_bound_disposition(protected_delivery),
+                        EventConsumerPullDisposition::Ready,
                         protected_cursor_lookup.as_ref(),
                         resume_progress,
                         operation,
@@ -2812,6 +2929,7 @@ async fn consume_dispatch(
                     &context,
                     &begun,
                     &mut prepared,
+                    Vec::new(),
                     Vec::new(),
                     status,
                     EventConsumerPullDisposition::WaitTimedOut,
@@ -2846,6 +2964,7 @@ async fn consume_dispatch(
                     &context,
                     &begun,
                     &mut prepared,
+                    Vec::new(),
                     Vec::new(),
                     status,
                     EventConsumerPullDisposition::WaitTimedOut,
@@ -2891,14 +3010,6 @@ async fn consume_dispatch(
     }
 }
 
-const fn notification_bound_disposition(protected_delivery: bool) -> EventConsumerPullDisposition {
-    if protected_delivery {
-        EventConsumerPullDisposition::BoundedProgress
-    } else {
-        EventConsumerPullDisposition::Ready
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn finalize_consumer_delivery(
     service: &RiffDbServiceInner,
@@ -2906,6 +3017,7 @@ async fn finalize_consumer_delivery(
     begun: &BegunInvocation,
     prepared: &mut PreparedConsumer,
     consumed: Vec<ConsumedEvent>,
+    hydrated: Vec<ContextualWorkItem>,
     status: EventConsumerStatus,
     disposition: EventConsumerPullDisposition,
     protected_cursor_lookup: Option<&EventConsumerProgressCursorLookup>,
@@ -2953,35 +3065,20 @@ async fn finalize_consumer_delivery(
         None => (EventConsumerPublicStatus::Exact(status), None),
     };
     if operation == ServiceOperationV1::ConsumeContextualSubscription {
-        if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
-            return Err(finish_failure(service, context, begun, failure).await);
-        }
-        let authorization = begun.reauthorize(service, context).await?;
-        ensure_consumer_authorization(service, &authorization, operation, prepared)?;
-        let result = hydrate_contextual_delivery(
-            service,
-            context,
-            prepared,
-            &authorization,
-            consumed,
-            public_status,
-            disposition,
-        )
-        .await;
-        let result = match result {
-            Ok(result) => result,
-            Err(failure) => return Err(finish_failure(service, context, begun, failure).await),
-        };
-        if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
-            return Err(finish_failure(service, context, begun, failure).await);
-        }
         let authorization = begun.reauthorize(service, context).await?;
         ensure_consumer_authorization(service, &authorization, operation, prepared)?;
         finish_success(service, context, begun).await?;
         if let Some(guard) = cursor_guard {
             guard.publish();
         }
-        Ok(ConsumerDispatchResult::Contextual(result))
+        Ok(ConsumerDispatchResult::Contextual(
+            ConsumeContextualSubscriptionResult::new(
+                hydrated,
+                public_status,
+                disposition,
+                prepared.pinned_bundle.enum_variant_names().clone(),
+            ),
+        ))
     } else {
         if let Err(failure) = refresh_consumer_catalog(service, context, prepared).await {
             return Err(finish_failure(service, context, begun, failure).await);
@@ -2996,15 +3093,85 @@ async fn finalize_consumer_delivery(
     }
 }
 
+async fn hydrate_and_commit_contextual_lease(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    begun: &BegunInvocation,
+    prepared: &mut PreparedConsumer,
+    preparation: Box<dyn std::any::Any + Send>,
+    deliveries: Vec<ConsumedEvent>,
+    protected: bool,
+) -> ServiceResult<(EventConsumerStatus, Vec<ContextualWorkItem>)> {
+    let operation = ServiceOperationV1::ConsumeContextualSubscription;
+    let invalid = || service.internal_failure(operation, InternalDefect::ProofMismatch);
+    let [delivery] = deliveries.as_slice() else {
+        return Err(invalid());
+    };
+    let hydrated_event_id = delivery.stored_id;
+    let hydrated_token = delivery.token();
+    refresh_consumer_catalog(service, context, prepared).await?;
+    let authorization = begun.reauthorize(service, context).await?;
+    ensure_consumer_authorization(service, &authorization, operation, prepared)?;
+    let items = hydrate_contextual_delivery(
+        service,
+        context,
+        prepared,
+        &authorization,
+        deliveries,
+        protected,
+    )
+    .await?;
+    let [item] = items.as_slice() else {
+        return Err(invalid());
+    };
+
+    let identity = prepared.port_identity_for(context, &authorization);
+    let proof = HydratedConsumerPortLease {
+        prepared: preparation,
+        context_head: item.context_head(),
+        catalog_hash: prepared.catalog.pointer().bundle_hash(),
+        serving_version: prepared.pinned_bundle.bundle().contract_version(),
+        capability_id: context.principal().capability_id(),
+        capability_revision: context.principal().capability_revision(),
+        hydrated_event_id,
+        hydrated_token,
+    };
+    let result = submit_consumer_mutation(
+        service,
+        context,
+        begun,
+        prepared,
+        EventConsumerPortRequest::CommitHydratedLease {
+            identity,
+            proof: Box::new(proof),
+        },
+    )
+    .await?;
+    match result {
+        EventConsumerPortResponse::HydratedLeaseCommitted {
+            result: EventConsumerMutationResult::Applied,
+            status: Some(status),
+        } => Ok((status, items)),
+        EventConsumerPortResponse::HydratedLeaseCommitted {
+            result: EventConsumerMutationResult::StateChanged,
+            ..
+        } => {
+            // No lease or cursor was committed. Do not restart a hydration in
+            // this request and silently replenish its hidden-work allowance.
+            Err(PublicError::storage_unavailable().into())
+        }
+        _ => Err(invalid()),
+    }
+}
+
 async fn hydrate_contextual_delivery(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     prepared: &mut PreparedConsumer,
     authorization: &AuthorizedOperation,
     consumed: Vec<ConsumedEvent>,
-    status: EventConsumerPublicStatus,
-    disposition: EventConsumerPullDisposition,
-) -> ServiceResult<ConsumeContextualSubscriptionResult> {
+    protected: bool,
+) -> ServiceResult<Vec<ContextualWorkItem>> {
     let compiled_operation = prepared.operation.clone();
     let riffdb_query_module::ReactiveOperationPlanV1::Subscription {
         hydrations,
@@ -3017,14 +3184,6 @@ async fn hydrate_contextual_delivery(
             InternalDefect::ProofMismatch,
         ));
     };
-    if consumed.is_empty() {
-        return Ok(ConsumeContextualSubscriptionResult::new(
-            Vec::new(),
-            status,
-            disposition,
-            prepared.pinned_bundle.enum_variant_names().clone(),
-        ));
-    }
     let query_modules = service.providers.query_modules.as_ref().ok_or_else(|| {
         service.internal_failure(
             ServiceOperationV1::ConsumeContextualSubscription,
@@ -3084,11 +3243,11 @@ async fn hydrate_contextual_delivery(
                     )
                 })?,
         );
-        compiled_hydrations.push((hydration, raw_program, program));
+        compiled_hydrations.push((hydration, program));
     }
     let mut hydration_entities = compiled_hydrations
         .iter()
-        .flat_map(|(_, _, program)| program.steps())
+        .flat_map(|(_, program)| program.steps())
         .map(riffdb_query_ir::QueryAccessStep::internal_entity_id)
         .collect::<Vec<_>>();
     hydration_entities.sort_unstable();
@@ -3124,7 +3283,7 @@ async fn hydrate_contextual_delivery(
             .collect::<BTreeMap<_, _>>();
         let parameters = compiled_hydrations
             .iter()
-            .map(|(hydration, _, _)| {
+            .map(|(hydration, _)| {
                 riffdb_query_module::bind_reactive_arguments(
                     hydration.arguments(),
                     &selection_parameters,
@@ -3140,50 +3299,48 @@ async fn hydrate_contextual_delivery(
                 })
             })
             .collect::<ServiceResult<Vec<_>>>()?;
-        let snapshots = loop {
-            let prior_pointer = prepared.catalog.pointer().clone();
-            let requests = compiled_hydrations
-                .iter()
-                .zip(&parameters)
-                .map(|((_, _, program), parameters)| {
-                    QueryExecutionRequest::new(program.as_ref(), parameters)
-                })
-                .collect::<Vec<_>>();
-            let executed = match row_policy.as_ref() {
-                Some(policy) => executor.execute_policy_query_group(&requests, policy),
-                None => executor.execute_query_group(&requests),
-            };
-            match executed {
-                Ok(snapshots) => break snapshots,
-                Err(riffdb_query_executor::QueryExecutionError::BackendIntegrity) => {
-                    refresh_consumer_catalog(service, context, prepared).await?;
-                    if prepared.catalog.pointer() != &prior_pointer {
-                        for (_, raw_program, program) in &mut compiled_hydrations {
-                            *program = riffdb_types::OwnedCapacitySharedV1::new(
-                                prepared
-                                    .catalog
-                                    .bind_query_program(raw_program)
-                                    .map_err(|_| {
-                                        service.internal_failure(
-                                            ServiceOperationV1::ConsumeContextualSubscription,
-                                            InternalDefect::ProofMismatch,
-                                        )
-                                    })?,
-                            );
-                        }
-                        continue;
-                    }
-                    return Err(service.internal_failure(
-                        ServiceOperationV1::ConsumeContextualSubscription,
-                        InternalDefect::ProofMismatch,
-                    ));
+        #[cfg(feature = "test-fixtures")]
+        if let Some(probe) = BEFORE_CONTEXTUAL_HYDRATION_EXECUTION.get() {
+            probe();
+        }
+        let prior_pointer = prepared.catalog.pointer().clone();
+        let requests = compiled_hydrations
+            .iter()
+            .zip(&parameters)
+            .map(|((_, program), parameters)| {
+                QueryExecutionRequest::new(program.as_ref(), parameters)
+            })
+            .collect::<Vec<_>>();
+        let executed = match row_policy.as_ref() {
+            Some(policy) => executor.execute_policy_query_group(&requests, policy),
+            None => executor.execute_query_group(&requests),
+        };
+        let snapshots = match executed {
+            Ok(snapshots) => snapshots,
+            Err(riffdb_query_executor::QueryExecutionError::HiddenWorkCeiling) => {
+                return Err(PublicError::execution_resource_limit(
+                    ExecutionLimitResource::HiddenWorkCeiling,
+                )
+                .into());
+            }
+            Err(riffdb_query_executor::QueryExecutionError::BackendIntegrity) => {
+                refresh_consumer_catalog(service, context, prepared).await?;
+                if prepared.catalog.pointer() != &prior_pointer {
+                    // No lease or cursor has been committed. Restarting here
+                    // would replenish this request's hidden-work allowance;
+                    // the next pull hydrates under the new catalog.
+                    return Err(PublicError::storage_unavailable().into());
                 }
-                Err(_) => {
-                    return Err(service.internal_failure(
-                        ServiceOperationV1::ConsumeContextualSubscription,
-                        InternalDefect::ProofMismatch,
-                    ));
-                }
+                return Err(service.internal_failure(
+                    ServiceOperationV1::ConsumeContextualSubscription,
+                    InternalDefect::ProofMismatch,
+                ));
+            }
+            Err(_) => {
+                return Err(service.internal_failure(
+                    ServiceOperationV1::ConsumeContextualSubscription,
+                    InternalDefect::ProofMismatch,
+                ));
             }
         };
         let context_head =
@@ -3202,7 +3359,7 @@ async fn hydrate_contextual_delivery(
         let hydrated = compiled_hydrations
             .iter()
             .zip(snapshots)
-            .map(|((dependency, _, _), snapshot)| {
+            .map(|((dependency, _), snapshot)| {
                 let outcome = snapshot.outcome().to_owned();
                 let fields = snapshot.into_fields();
                 if needs_enum_check
@@ -3241,12 +3398,7 @@ async fn hydrate_contextual_delivery(
             })
             .collect::<ServiceResult<Vec<_>>>()?;
         let available_reactions = filter_contextual_reactions(
-            service,
-            context,
-            prepared,
-            &delivery,
-            reactions,
-            matches!(&status, EventConsumerPublicStatus::Protected(_)),
+            service, context, prepared, &delivery, reactions, protected,
         )?;
         items.push(ContextualWorkItem::new(
             delivery,
@@ -3255,12 +3407,7 @@ async fn hydrate_contextual_delivery(
             available_reactions,
         ));
     }
-    Ok(ConsumeContextualSubscriptionResult::new(
-        items,
-        status,
-        disposition,
-        prepared.pinned_bundle.enum_variant_names().clone(),
-    ))
+    Ok(items)
 }
 
 fn validate_contextual_snapshot_head(
@@ -3604,7 +3751,8 @@ pub(crate) async fn execute_contextual_reaction_operation(
         })?
         .now()
         .map_err(|_| PublicError::storage_unavailable())?;
-    let validation_request = match row_policy {
+    let row_policy = row_policy.map(std::sync::Arc::new);
+    let validation_request = match row_policy.clone() {
         Some(policy) => EventConsumerPortRequest::ProtectedValidateLease {
             identity: prepared.port_identity_for(&context, &authorization),
             partition_hash: prepared.partition_hash,
@@ -3655,10 +3803,6 @@ pub(crate) async fn execute_contextual_reaction_operation(
         validation,
         EventConsumerLeaseValidation::Live | EventConsumerLeaseValidation::ProtectedLive(_)
     ) && observed_at < claims.expires_at();
-    let released_rank = match validation {
-        EventConsumerLeaseValidation::ProtectedLive(rank) if admit_new => Some(rank),
-        _ => None,
-    };
     if let Err(failure) = refresh_consumer_catalog(&service, &context, &mut prepared).await {
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }
@@ -3669,11 +3813,21 @@ pub(crate) async fn execute_contextual_reaction_operation(
         ServiceOperationV1::ExecuteContextualReaction,
         &prepared,
     )?;
+    #[cfg(feature = "test-fixtures")]
+    if admit_new
+        && row_policy.is_some()
+        && let Some(probe) = BEFORE_PROTECTED_REACTION_COMMAND.get()
+    {
+        probe();
+    }
     let mode = crate::command_operations::CommandInvocationMode::Contextual {
         causation: crate::command_operations::TrustedCommandCausation {
             causing_event_id: claims.event_id(),
-            released_rank,
+            policy: row_policy,
+            partition: prepared.partition_hash,
+            observed_at,
             root_request_id: claims.root_request_id(),
+            trigger_bundle: prepared.pinned_bundle,
         },
         admit_new,
     };
@@ -4960,26 +5114,5 @@ impl std::fmt::Debug for AuthoritativeReactiveEventWindow {
             .field("items", &self.events.len())
             .field("payload", &"[REDACTED]")
             .finish()
-    }
-}
-
-#[cfg(test)]
-mod notification_bound_tests {
-    use super::{EventConsumerPullDisposition, notification_bound_disposition};
-
-    #[test]
-    fn exact_consumer_closes_notification_bound_as_an_empty_ready_pull() {
-        assert_eq!(
-            notification_bound_disposition(false),
-            EventConsumerPullDisposition::Ready
-        );
-    }
-
-    #[test]
-    fn protected_consumer_closes_notification_bound_without_inference() {
-        assert_eq!(
-            notification_bound_disposition(true),
-            EventConsumerPullDisposition::BoundedProgress
-        );
     }
 }

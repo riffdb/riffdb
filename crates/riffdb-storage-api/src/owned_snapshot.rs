@@ -311,12 +311,13 @@ where
 /// preserve ordinary point and range validation and never reopen a newer view.
 #[doc(hidden)]
 pub trait ProviderPolicySourceReaderV1 {
-    /// Decode an entity only after admitting its input and native workspace.
-    fn read_provider_entity_record_v1(
+    /// Validate one borrowed entity and own only its requested policy fields.
+    fn read_provider_policy_fields_v1(
         &self,
         target: &crate::EntityTarget,
+        requested: &[riffdb_types::FieldId],
         budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
-    ) -> Result<Option<crate::AdmittedProviderEntityRecordV1>, StorageError>;
+    ) -> Result<Option<crate::AdmittedProviderPolicyFieldsV1>, StorageError>;
 
     /// Verify a forward relationship range without materializing covered fields.
     fn read_provider_policy_index_range_v1(

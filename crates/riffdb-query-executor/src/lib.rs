@@ -1353,6 +1353,8 @@ pub enum QueryBackendFault {
     Integrity,
     /// A backend resource or semantic ceiling was exceeded.
     LimitExceeded,
+    /// A protected read reached the hidden-work ceiling without a continuation.
+    HiddenWorkCeiling,
 }
 
 /// One executed nearest-neighbor step: ranked rows plus honest scan work.
@@ -1473,6 +1475,7 @@ fn map_view_error<V: QueryReadView>(view: &V, error: &V::Error) -> QueryExecutio
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
         QueryBackendFault::Integrity => QueryExecutionError::BackendIntegrity,
         QueryBackendFault::LimitExceeded => QueryExecutionError::BackendLimitExceeded,
+        QueryBackendFault::HiddenWorkCeiling => QueryExecutionError::HiddenWorkCeiling,
     }
 }
 

@@ -139,15 +139,39 @@ pub(super) fn entity_to_proto(value: &StoredEntityRecordV1) -> wire::StoredEntit
 }
 
 pub(super) fn entity_from_proto(
-    value: wire::StoredEntityRecordV1,
+    mut value: wire::StoredEntityRecordV1,
 ) -> Result<StoredEntityRecordV1, DurableCodecError> {
+    let (target, version, contract, binding) = entity_identity_from_proto(&mut value)?;
     storage_result(StoredEntityRecordV1::from_encoded_fields(
-        entity_target_from_proto(require(value.target)?)?,
-        EntityVersion::new(value.entity_version).ok_or_else(DurableCodecError::corrupt)?,
-        ContractVersion::new(value.written_by_contract).ok_or_else(DurableCodecError::corrupt)?,
-        binding_from_proto(require(value.schema_binding)?)?,
+        target,
+        version,
+        contract,
+        binding,
         value.canonical_fields,
     ))
+}
+
+pub(super) fn entity_identity_from_proto(
+    value: &mut wire::StoredEntityRecordV1,
+) -> Result<
+    (
+        crate::EntityTarget,
+        EntityVersion,
+        ContractVersion,
+        crate::DurableKeySchemaBindingV1,
+    ),
+    DurableCodecError,
+> {
+    let target = entity_target_from_proto(require(value.target.take())?)?;
+    let version =
+        EntityVersion::new(value.entity_version).ok_or_else(DurableCodecError::corrupt)?;
+    let contract =
+        ContractVersion::new(value.written_by_contract).ok_or_else(DurableCodecError::corrupt)?;
+    let binding = binding_from_proto(require(value.schema_binding.take())?)?;
+    if contract != binding.contract_version() {
+        return Err(DurableCodecError::corrupt());
+    }
+    Ok((target, version, contract, binding))
 }
 
 pub(super) fn index_entry_to_proto(value: &StoredIndexEntryV2) -> wire::StoredIndexEntryV2 {
@@ -178,6 +202,31 @@ fn legacy_index_entry_from_proto(
         binding_from_proto(require(value.schema_binding)?)?,
         canonical_record_from_bytes(&value.canonical_covered_values)?,
     ))
+}
+
+pub(super) fn policy_index_entry_from_proto(
+    value: wire::StoredIndexEntryV2,
+    cover: &[u8],
+) -> Result<crate::ProviderPolicyIndexEntryV1, DurableCodecError> {
+    let key = IndexEntryKey::from_bytes(value.index_entry_key)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let partition_key =
+        PartitionKey::from_bytes(value.partition_key).map_err(|_| DurableCodecError::corrupt())?;
+    match (value.schema_binding, value.index_schema_binding) {
+        (None, Some(index_binding)) => {
+            if super::common::index_binding_from_proto(index_binding)?.index_id() != key.index_id()
+            {
+                return Err(DurableCodecError::corrupt());
+            }
+        }
+        (Some(legacy_binding), None) => {
+            binding_from_proto(legacy_binding)?;
+        }
+        _ => return Err(DurableCodecError::corrupt()),
+    }
+    riffdb_types::validate_canonical_record_encoding_v1(cover)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    Ok(crate::ProviderPolicyIndexEntryV1 { key, partition_key })
 }
 
 pub(super) fn index_entry_from_proto(

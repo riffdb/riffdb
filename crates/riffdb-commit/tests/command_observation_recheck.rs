@@ -78,6 +78,9 @@ use riffdb_types::{
     TenantScope, Timestamp,
 };
 
+#[path = "command_observation_recheck/cause_prefix.rs"]
+mod cause_prefix;
+
 const ENVIRONMENT: &str = "observation-recheck-test";
 /// The test principal. `principal.id` is a uuid in the row policy.
 const PRINCIPAL: &str = "018f0000-0000-7000-8000-000000000202";
@@ -1119,6 +1122,26 @@ impl RecheckDatabase {
         fields: Vec<(&'static str, CanonicalValue)>,
         capability_seed: u8,
     ) -> CommandExecutionPreparation {
+        self.prepare_with_authorizer(
+            inspector,
+            command,
+            key_text,
+            fields,
+            capability_seed,
+            |authorizer| Box::new(authorizer),
+        )
+        .await
+    }
+
+    async fn prepare_with_authorizer(
+        &self,
+        inspector: &CommandIdempotencyInspector,
+        command: &'static str,
+        key_text: String,
+        fields: Vec<(&'static str, CanonicalValue)>,
+        capability_seed: u8,
+        wrap: impl FnOnce(CommandAuthorizer) -> Box<dyn PostEvaluationCommandAuthorizer>,
+    ) -> CommandExecutionPreparation {
         let resolved = &self.plans[command];
         let plan = resolved.plan();
         let reference = resolved.reference();
@@ -1182,7 +1205,7 @@ impl RecheckDatabase {
                 .capability_id(),
         )))
         .expect("audited lifecycle")
-        .with_post_evaluation_authorizer(Box::new(authorize))
+        .with_post_evaluation_authorizer(wrap(authorize))
         .expect("post-evaluation authorizer")
     }
 }
@@ -1613,6 +1636,7 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
         .map(|plan| CapabilityPermissionV1::InvokeCommand(lineage.clone(), plan.command_id()))
         .collect::<Vec<_>>();
     permissions.push(CapabilityPermissionV1::ApplicationRoleIdentity(role));
+    permissions.push(cause_prefix::permission(lineage.clone()));
     permissions.push(
         CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::AdministerCapabilities)
             .expect("administer permission"),

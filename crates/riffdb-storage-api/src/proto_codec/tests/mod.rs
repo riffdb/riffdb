@@ -1429,6 +1429,72 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
+// req: OQ-040, RAP-007
+#[test]
+fn provider_policy_projection_validates_both_frames_without_owning_unselected_fields() {
+    use riffdb_types::exact_provider_budget_v1::{EXACT_PROVIDER_BUDGET_BYTES, ProviderBudget};
+    use riffdb_types::{CanonicalRecord, CanonicalValue, FieldId};
+    let version = riffdb_types::ContractVersion::new(1).unwrap();
+    let evidence = FieldId::new(1).unwrap();
+    let unrelated = FieldId::new(2).unwrap();
+    let record = crate::StoredEntityRecordV1::new(
+        sample::entity_target(),
+        riffdb_types::EntityVersion::new(1).unwrap(),
+        version,
+        crate::DurableKeySchemaBindingV1::new(
+            riffdb_types::ContractLineage::new("example").unwrap(),
+            version,
+            riffdb_types::ContractBundleHash::from_bytes([1; 32]),
+        ),
+        CanonicalRecord::new(vec![
+            (evidence, CanonicalValue::Bool(true)),
+            (
+                unrelated,
+                CanonicalValue::string("x".repeat(65_536)).unwrap(),
+            ),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut malformed = super::application::entity_to_proto(&record);
+    malformed.canonical_fields.push(0);
+    let mut version_mismatch = super::application::entity_to_proto(&record);
+    version_mismatch.written_by_contract = version.get() + 1;
+    let valid = encode_entity_record_v1(&record).unwrap();
+    let bad_fields = encode_message(ENTITY, &malformed).unwrap();
+    let bad_identity = encode_message(ENTITY, &version_mismatch).unwrap();
+    let budget = ProviderBudget::new();
+    let _pressure = budget
+        .reserve(
+            EXACT_PROVIDER_BUDGET_BYTES
+                - budget.observation().unwrap().fixed_owner_bytes
+                - 512 * 1024,
+        )
+        .unwrap();
+    for (encoded, valid) in [(valid, true), (bad_fields, false), (bad_identity, false)] {
+        let compact = transcode_durable_record_to_v2(encoded.as_bytes()).unwrap();
+        for bytes in [encoded.as_bytes(), compact.as_bytes()] {
+            let result = decode_provider_policy_fields_admitted_v1(
+                bytes,
+                record.target(),
+                &[evidence],
+                &budget,
+            );
+            if valid {
+                let projected = result.unwrap();
+                assert_eq!(
+                    projected.fields(),
+                    &[(evidence, CanonicalValue::Bool(true))]
+                );
+                assert!(projected.owned_bytes() < 8 * 1024);
+            } else {
+                assert!(matches!(result, Err(ProviderRecordDecodeErrorV1::Codec(_))));
+            }
+        }
+    }
+    assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+}
+
 // req: OQ-040
 #[test]
 fn admitted_provider_entity_decode_keeps_shared_fields_charged_after_record_clone() {
@@ -1575,6 +1641,51 @@ fn admitted_provider_index_semantic_failure_and_pressure_release_all_work() {
     assert_eq!(budget.observation().unwrap().reservations, 1);
     drop(occupied);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
+}
+
+// req: OQ-040, RAP-007
+#[test]
+fn provider_policy_index_metadata_checks_cover_and_binding_in_both_frames() {
+    use riffdb_types::exact_provider_budget_v1::{EXACT_PROVIDER_BUDGET_BYTES, ProviderBudget};
+    use riffdb_types::{CanonicalRecord, CanonicalValue, FieldId};
+    let (record, _) = sample::index_records();
+    let mut message = super::application::index_entry_to_proto(&record);
+    message.canonical_covered_values = riffdb_types::encode_canonical_record(
+        &CanonicalRecord::new(vec![(
+            FieldId::new(1).unwrap(),
+            CanonicalValue::string("x".repeat(65_536)).unwrap(),
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut bad_cover = message.clone();
+    bad_cover.canonical_covered_values.push(0);
+    let mut bad_binding = message.clone();
+    let binding = bad_binding.index_schema_binding.as_mut().unwrap();
+    binding.index_id += 1;
+    let budget = ProviderBudget::new();
+    let fixed = budget.observation().unwrap().fixed_owner_bytes;
+    let _pressure = budget
+        .reserve(EXACT_PROVIDER_BUDGET_BYTES - fixed - 256 * 1024)
+        .unwrap();
+    for (message, valid) in [(message, true), (bad_cover, false), (bad_binding, false)] {
+        let legacy = encode_message(INDEX_ENTRY, &message).unwrap();
+        let compact = transcode_durable_record_to_v2(legacy.as_bytes()).unwrap();
+        for encoded in [legacy.as_bytes(), compact.as_bytes()] {
+            let result = decode_provider_policy_index_entry_admitted_v1(encoded, &budget);
+            if valid {
+                let decoded = result.unwrap();
+                assert_eq!(decoded.key(), record.key());
+                assert_eq!(decoded.partition_key(), record.partition_key());
+            } else {
+                assert!(
+                    matches!(result, Err(ProviderRecordDecodeErrorV1::Codec(error))
+                    if error.kind() == DurableCodecErrorKind::CorruptData)
+                );
+            }
+            assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+        }
+    }
 }
 
 // req: OQ-040

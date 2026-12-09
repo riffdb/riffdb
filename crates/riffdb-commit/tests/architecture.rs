@@ -1275,6 +1275,9 @@ fn command_driver_public_surface_is_closed_and_has_no_storage_or_transport_autho
             // ADR-0378 decision 3: non-terminal refusal of one saga step.
             "SagaStepSuperseded",
             "ResourceLimit",
+            // ADR-0427 decision 7: service releases ResourceLimit naming the
+            // fixed allowance, with no storage detail or mutable bound.
+            "HiddenWorkCeiling",
             "ContractMismatch",
             "StorageUnavailable",
             // ADR-0420 decision 8: a typed storage capacity refusal.

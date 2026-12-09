@@ -106,6 +106,8 @@ pub(super) enum ExecutionFailureCurrentDecision<A> {
     StorageFailure(StorageError),
     /// Current selected-row policy denied disclosure; storage was rolled back.
     PolicyDenied,
+    /// The protected trigger bundle is retired; no new terminal record is allowed.
+    ContractMismatch(riffdb_types::ContractVersion),
     /// Current evidence was malformed or contradicted the retained attempt.
     Integrity,
 }
@@ -167,6 +169,19 @@ where
             Err(error) => {
                 awaiting.abandon();
                 return ExecutionFailureCurrentDecision::StorageFailure(error);
+            }
+        }
+        if let Some(trigger) = attempt.trigger_bundle() {
+            match awaiting.read_transaction_cause_catalog_mismatch(trigger) {
+                Ok(None) => {}
+                Ok(Some(active_version)) => {
+                    awaiting.abandon();
+                    return ExecutionFailureCurrentDecision::ContractMismatch(active_version);
+                }
+                Err(error) => {
+                    awaiting.abandon();
+                    return ExecutionFailureCurrentDecision::StorageFailure(error);
+                }
             }
         }
         match attempt.recheck_equal_transaction_current(current) {
@@ -390,6 +405,7 @@ impl<A> fmt::Debug for ExecutionFailureCurrentDecision<A> {
                 "ExecutionFailureCurrentDecision::StorageFailure([REDACTED])"
             }
             Self::PolicyDenied => "ExecutionFailureCurrentDecision::PolicyDenied",
+            Self::ContractMismatch(_) => "ExecutionFailureCurrentDecision::ContractMismatch",
             Self::Integrity => "ExecutionFailureCurrentDecision::Integrity",
         })
     }

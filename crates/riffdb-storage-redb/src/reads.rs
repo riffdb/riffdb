@@ -1441,7 +1441,7 @@ fn derive_snapshot_head(access: &RedbReadAccess) -> Result<Option<CommitSequence
     Ok(head)
 }
 
-const fn snapshot_head_from_allocator(
+pub(crate) const fn snapshot_head_from_allocator(
     allocator: ApplicationSequenceAllocator,
 ) -> Option<CommitSequence> {
     match allocator {

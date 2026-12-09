@@ -63,7 +63,7 @@ use crate::{
     command_execution::{
         CommandEvaluationPool, CommandExecutionError, CommandExecutionLifecycle,
         CommandExecutionResult, CommandGroupDriveResult, CoordinatorDurability,
-        RepeatableCommandBatchPort, drive_command_execution,
+        QueuedCommandRefusal, RepeatableCommandBatchPort, drive_command_execution,
     },
     control_plane::{
         CapabilityBootstrapExecutionResult, CapabilityBootstrapPreparation,
@@ -3994,6 +3994,16 @@ impl CommandExecutionLifecycle for ActorLifecyclePublisher {
             }
         }
         self.submission_gate.close();
+    }
+
+    fn queued_command_refusal(&self) -> Option<QueuedCommandRefusal> {
+        match lifecycle_state(&self.lifecycle) {
+            CoordinatorLifecycleState::Stopped => Some(QueuedCommandRefusal::Stopped),
+            CoordinatorLifecycleState::Fenced => Some(QueuedCommandRefusal::Fenced(
+                lifecycle_capacity_fence(&self.lifecycle),
+            )),
+            CoordinatorLifecycleState::Accepting | CoordinatorLifecycleState::Draining => None,
+        }
     }
 
     fn write_admission_observer(

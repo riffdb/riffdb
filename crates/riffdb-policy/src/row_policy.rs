@@ -1059,16 +1059,30 @@ impl ProjectedCandidateAdmission<'_> {
         &mut self,
         observation: ProjectedPolicyCandidateObservationV1,
     ) -> Result<bool, QueryRowPolicyContextErrorV1> {
+        self.observe_fields(
+            observation.key,
+            observation
+                .current
+                .as_ref()
+                .map(|(row, evidence)| (row, evidence.as_slice())),
+        )
+    }
+
+    /// Adds borrowed policy fields without retaining them beyond the decision.
+    #[doc(hidden)]
+    pub fn observe_fields(
+        &mut self,
+        key: EntityKey,
+        current: Option<(&CanonicalRecord, &[bool])>,
+    ) -> Result<bool, QueryRowPolicyContextErrorV1> {
         let entity = self.admitted.entity;
         let candidates = &mut self.admitted.candidates;
-        if observation.key.entity_type_id() != entity
-            || candidates
-                .last()
-                .is_some_and(|(prior, _)| prior >= &observation.key)
+        if key.entity_type_id() != entity
+            || candidates.last().is_some_and(|(prior, _)| prior >= &key)
         {
             return Err(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet);
         }
-        let allowed = match observation.current.as_ref() {
+        let allowed = match current {
             None => false,
             Some((row, evidence)) => match self.policy.allows(entity, row, evidence) {
                 RowPolicyVerdictV1::Allow => true,
@@ -1086,7 +1100,7 @@ impl ProjectedCandidateAdmission<'_> {
             return Err(QueryRowPolicyContextErrorV1::ProjectedAdmissionLimit);
         }
         self.admitted.admitted_count += usize::from(allowed);
-        candidates.push((observation.key, allowed));
+        candidates.push((key, allowed));
         Ok(allowed)
     }
 

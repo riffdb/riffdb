@@ -342,13 +342,60 @@ impl SnapshotFenceReader for RedbOwnedSnapshot {
     }
 }
 
+#[cfg(feature = "test-fixtures")]
+type EntityMaterializationProbe =
+    dyn Fn(&EntityTarget, Option<&[riffdb_types::FieldId]>) + Send + Sync;
+
+#[cfg(feature = "test-fixtures")]
+static ENTITY_MATERIALIZATION_PROBE: std::sync::OnceLock<Box<EntityMaterializationProbe>> =
+    std::sync::OnceLock::new();
+
+/// Observe fixture snapshot reads before entity materialization.
+#[cfg(feature = "test-fixtures")]
+pub fn install_entity_materialization_probe(
+    probe: impl Fn(&EntityTarget, Option<&[riffdb_types::FieldId]>) + Send + Sync + 'static,
+) -> bool {
+    ENTITY_MATERIALIZATION_PROBE.set(Box::new(probe)).is_ok()
+}
+
+#[cfg(feature = "test-fixtures")]
+pub(super) fn observe_entity_materialization(
+    target: &EntityTarget,
+    projection: Option<&[riffdb_types::FieldId]>,
+) {
+    if let Some(probe) = ENTITY_MATERIALIZATION_PROBE.get() {
+        probe(target, projection);
+    }
+}
+
 impl AuthoritativePointReader for RedbOwnedSnapshot {
     fn read_entity(
         &self,
         target: &EntityTarget,
     ) -> Result<Option<StoredEntityRecordV1>, StorageError> {
         self.verify_snapshot_custody()?;
+        #[cfg(feature = "test-fixtures")]
+        observe_entity_materialization(target, None);
         read_entity_record_access(&self.access, target)
+    }
+
+    fn read_entity_policy_fields_v1(
+        &self,
+        target: &EntityTarget,
+        requested: &[riffdb_types::FieldId],
+    ) -> Result<
+        Option<(
+            riffdb_storage_api::DurableKeySchemaBindingV1,
+            riffdb_types::CanonicalRecord,
+        )>,
+        StorageError,
+    > {
+        self.with_borrowed_entity_v1(target, |encoded| {
+            #[cfg(feature = "test-fixtures")]
+            observe_entity_materialization(target, Some(requested));
+            riffdb_storage_api::decode_entity_policy_fields_v1(encoded, target, requested)
+                .map_err(crate::error::codec_error)
+        })
     }
 
     fn read_stored_outcome(

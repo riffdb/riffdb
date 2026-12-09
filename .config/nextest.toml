@@ -65,6 +65,14 @@ priority = 100
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.overrides]]
+# This daemon proof seeds 25,004 single-command hidden provenance candidates
+# under Group durability. Alone it takes about 75s; reserve the runner so
+# contention cannot push it past the ordinary limit.
+filter = 'binary_id(=riffdb-server::hidden_row_noninterference) & test(=principal_filtered_provenance_export_charges_hidden_candidates_only)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.ci.overrides]]
 # This campaign performs several complete bootstrap/recovery cycles and restarts
 # durable daemons with temporary TCP port release. Reserve the runner while
 # exercising the bounded lifecycle waits.
