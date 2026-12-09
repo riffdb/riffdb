@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-05
 accepted: "2026-12-05"
-acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment"); Amendment 3 accepted in session, 2026-12-08 ("yes") and its revised text accepted in session, 2026-12-08 ("i accept")'
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment"); Amendment 3 accepted in session, 2026-12-08 ("yes") and its revised text accepted in session, 2026-12-08 ("i accept"); its exceptions sentence accepted in session, 2026-12-08 ("yes")'
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.
@@ -228,7 +228,9 @@ resumes past the hidden root candidates counted before the first root row; when 
 the ceiling is reached within that one root row's reads and the request is refused with
 `ResourceLimit`, as for an aggregate. Accepted inference 5(c) extends to the root row whose
 dependent reads hold the ceiling-th hidden candidate under this counting. Aggregates, unpaged
-queries and contextual hydration keep their refusal.
+queries and contextual hydration keep their refusal. A dependent read whose source is another
+dependent read, and a page whose root is a partition-set or candidate-root scan, are not evaluated
+again: when their reads reach the ceiling, the request is refused with `ResourceLimit`.
 
 ## Options considered
 
