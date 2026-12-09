@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-05
 accepted: "2026-12-05"
-acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment"); Amendment 3 accepted in session, 2026-12-08 ("yes")'
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment"); Amendment 3 accepted in session, 2026-12-08 ("yes") and its revised text accepted in session, 2026-12-08 ("i accept")'
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.
@@ -218,16 +218,17 @@ reevaluation within the existing three-evaluation budget.
 
 In a cursor-paged query, the steps that read from the page's rows after its root scan (dependent
 point reads, expansions and binding-dependent index scans) are charged to the request's hidden-work
-ceiling, counted after the root scan's candidates, step by step and, within a step, in root-row
-order. When one of them reaches the ceiling, the request answers `bounded_progress` holding the
-root rows before the first root row whose dependent reads did not complete, each with its complete
-dependent results. Its server-held cursor resumes at that root row, inclusive, and its bytes encode
-no position. A page that keeps no rows still advances past the hidden root candidates already
-counted. When the ceiling is reached within one root row's dependent reads, counting from that same
-row, no partial answer exists and the request is refused with `ResourceLimit`, as for an aggregate.
-Accepted inference 5(c) extends to the root row whose dependent reads hold the ceiling-th hidden
-candidate under this counting order. Aggregates, unpaged queries and contextual hydration keep
-their refusal.
+ceiling after the root scan's candidates, step by step and, within a step, in root-row order. When
+one of them reaches the ceiling, the page is evaluated again with the hidden work counted from the
+request's resume point, its root scan ending at the last root row kept so far without looking past
+it, until every kept root row's dependent reads complete. The request answers `bounded_progress`
+holding those root rows with their complete dependent results; its server-held cursor resumes at
+the first root row not kept, and its bytes encode no position. When no root row is kept, the cursor
+resumes past the hidden root candidates counted before the first root row; when there are none,
+the ceiling is reached within that one root row's reads and the request is refused with
+`ResourceLimit`, as for an aggregate. Accepted inference 5(c) extends to the root row whose
+dependent reads hold the ceiling-th hidden candidate under this counting. Aggregates, unpaged
+queries and contextual hydration keep their refusal.
 
 ## Options considered
 
