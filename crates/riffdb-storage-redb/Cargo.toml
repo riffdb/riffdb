@@ -33,7 +33,8 @@ riffdb-outbox = { version = "0.2.5", path = "../riffdb-outbox", default-features
 riffdb-storage-redb = { version = "0.2.5", path = ".", default-features = false, features = ["test-fixtures"] }
 riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler", default-features = false }
 riffdb-query-compiler = { version = "0.2.5", path = "../riffdb-query-compiler", default-features = false }
-riffdb-policy = { version = "0.2.5", path = "../riffdb-policy", default-features = false }
+riffdb-auth = { version = "0.2.5", path = "../riffdb-auth", default-features = false }
+riffdb-policy = { version = "0.2.5", path = "../riffdb-policy", default-features = false, features = ["test-fixtures"] }
 riffdb-query-executor = { version = "0.2.5", path = "../riffdb-query-executor", default-features = false, features = ["test-fixtures"] }
 riffdb-projection = { version = "0.2.5", path = "../riffdb-projection", default-features = false }
 riffdb-query-ir = { version = "0.2.5", path = "../riffdb-query-ir", default-features = false }

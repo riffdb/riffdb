@@ -84,6 +84,20 @@ pub fn install_before_contextual_hydration_execution_probe(
         .is_ok()
 }
 
+#[cfg(feature = "test-fixtures")]
+static BEFORE_HYDRATED_LEASE_COMMIT: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Observes a hydrated contextual delivery after its snapshot was read,
+/// immediately before the writer is asked to commit its lease.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn install_before_hydrated_lease_commit_probe(
+    probe: impl Fn() + Send + Sync + 'static,
+) -> bool {
+    BEFORE_HYDRATED_LEASE_COMMIT.set(Box::new(probe)).is_ok()
+}
+
 /// Maximum selected events retained while coordinating one consumer transition.
 ///
 /// One item beyond the maximum batch is retained so checkpoint advancement and
@@ -1122,6 +1136,10 @@ pub struct HydratedConsumerPortLease {
     pub hydrated_event_id: EventId,
     /// Exact preparation token joined to the hydrated event.
     pub hydrated_token: EventLeaseToken,
+    /// Entity scopes read by the hydration: a type, optionally narrowed to an
+    /// encoded partition key prefix. The writer refuses the lease if a later
+    /// command changed any key inside them.
+    pub read_scopes: Vec<(riffdb_types::EntityTypeId, Option<Vec<u8>>)>,
 }
 
 /// One payload-free lower-port lease.
@@ -3112,7 +3130,7 @@ async fn hydrate_and_commit_contextual_lease(
     refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
-    let items = hydrate_contextual_delivery(
+    let (items, read_scopes) = hydrate_contextual_delivery(
         service,
         context,
         prepared,
@@ -3125,6 +3143,10 @@ async fn hydrate_and_commit_contextual_lease(
         return Err(invalid());
     };
 
+    #[cfg(feature = "test-fixtures")]
+    if let Some(probe) = BEFORE_HYDRATED_LEASE_COMMIT.get() {
+        probe();
+    }
     let identity = prepared.port_identity_for(context, &authorization);
     let proof = HydratedConsumerPortLease {
         prepared: preparation,
@@ -3135,6 +3157,7 @@ async fn hydrate_and_commit_contextual_lease(
         capability_revision: context.principal().capability_revision(),
         hydrated_event_id,
         hydrated_token,
+        read_scopes,
     };
     let result = submit_consumer_mutation(
         service,
@@ -3164,6 +3187,50 @@ async fn hydrate_and_commit_contextual_lease(
     }
 }
 
+/// Adds the entity scopes one hydration program reads.
+///
+/// A step is narrowed to its partition only when its partition predicate binds
+/// the program's partition parameter to the entity's leading primary-key
+/// field; the key then begins with that encoded value. Every other step is
+/// read as its whole entity type, which can only over-refuse.
+fn hydration_read_scopes(
+    schema: &riffdb_contract_ir::SchemaIr,
+    program: &riffdb_query_ir::QueryAccessProgramV1,
+    parameters: &QueryParameters,
+    scopes: &mut Vec<(riffdb_types::EntityTypeId, Option<Vec<u8>>)>,
+) {
+    let partition = program.partition_parameter();
+    for step in program.steps() {
+        let entity = step.internal_entity_id();
+        let prefix = step
+            .predicates()
+            .iter()
+            .find(|predicate| {
+                predicate.operator() == riffdb_query_ir::QueryPredicateOperator::Equal
+                    && matches!(
+                        predicate.value(),
+                        riffdb_query_ir::QueryPredicateValue::Parameter(name) if name == partition
+                    )
+            })
+            .and_then(|predicate| {
+                let field = program
+                    .internal_entity_access(step.entity())?
+                    .internal_field_id(predicate.field())?;
+                let leading = schema.entity(entity)?.primary_key_fields().first().copied();
+                (leading == Some(field)).then_some(())?;
+                let value = riffdb_query_executor::coerce_point_key_component_value(
+                    step.internal_entity_key_schema(),
+                    0,
+                    parameters.get(partition)?.clone(),
+                )?;
+                step.internal_entity_key_schema()
+                    .encode_entity_prefix(std::slice::from_ref(&value))
+                    .ok()
+            });
+        scopes.push((entity, prefix));
+    }
+}
+
 async fn hydrate_contextual_delivery(
     service: &RiffDbServiceInner,
     context: &RequestContext,
@@ -3171,7 +3238,10 @@ async fn hydrate_contextual_delivery(
     authorization: &AuthorizedOperation,
     consumed: Vec<ConsumedEvent>,
     protected: bool,
-) -> ServiceResult<Vec<ContextualWorkItem>> {
+) -> ServiceResult<(
+    Vec<ContextualWorkItem>,
+    Vec<(riffdb_types::EntityTypeId, Option<Vec<u8>>)>,
+)> {
     let compiled_operation = prepared.operation.clone();
     let riffdb_query_module::ReactiveOperationPlanV1::Subscription {
         hydrations,
@@ -3273,6 +3343,17 @@ async fn hydrate_contextual_delivery(
         .iter()
         .map(|(name, value)| (name.to_owned(), value.clone()))
         .collect::<BTreeMap<_, _>>();
+    // A policy's relationship evidence can change membership through another
+    // entity type in any partition, so those types are read whole.
+    let mut read_scopes = row_policy
+        .iter()
+        .flat_map(|policy| {
+            hydration_entities
+                .iter()
+                .flat_map(|entity| policy.internal_relationship_entities(*entity))
+        })
+        .map(|entity| (entity, None))
+        .collect::<Vec<_>>();
     let mut items = Vec::with_capacity(consumed.len());
     for delivery in consumed {
         let event_fields = delivery
@@ -3343,6 +3424,14 @@ async fn hydrate_contextual_delivery(
                 ));
             }
         };
+        for ((_, program), parameters) in compiled_hydrations.iter().zip(&parameters) {
+            hydration_read_scopes(
+                prepared.pinned_bundle.bundle().schema(),
+                program.as_ref(),
+                parameters,
+                &mut read_scopes,
+            );
+        }
         let context_head =
             validate_contextual_snapshot_head(&snapshots, delivery.event().event_id()).ok_or_else(
                 || {
@@ -3407,7 +3496,7 @@ async fn hydrate_contextual_delivery(
             available_reactions,
         ));
     }
-    Ok(items)
+    Ok((items, read_scopes))
 }
 
 fn validate_contextual_snapshot_head(

@@ -46797,11 +46797,13 @@ work_packages:
       writer probe batching, complete capsule reservations and durable
       witness retention at the ordinary write-size limit. Daemon regressions
       failed on the unfixed code and pass now for policy-field-only hydration
-      of denied rows and for refusing a catalog change during hydration; the
-      protected text payload proof fails against the old full-page read. All
-      31 steps of WP-1026 acceptance passed on 2026-12-08, including 9,315
-      nextest cases, check-generated and container startup. The writer stays
-      at 8.
+      of denied rows, refusing a catalog change during hydration, a hydrated
+      lease refused only by commits inside its read set, and OBL-0427-7's
+      cursor page cut by dependent hidden work; the protected text payload
+      proof fails against the old full-page read, and a redb-port unit
+      regression proves protected pages use the storage executor. All 31 steps
+      of WP-1026 acceptance passed on 2026-12-08, including 9,319 nextest
+      cases, check-generated and container startup. The writer stays at 8.
     decisions_taken:
     - Use the accepted independent hidden-work ceilings and opaque continuations.
     - Release per-caller ranks and preserve canonical stored event positions.
@@ -46812,6 +46814,13 @@ work_packages:
     - Cap each protected text rebuild page by the remaining hidden and visible allowances, with one probe key for visible overflow (maintainer, in session, 2026-12-08, without a boundary regression).
     - Refuse a contextual pull with retryable StorageUnavailable when the catalog changes during hydration instead of restarting it with a fresh hidden-work allowance (maintainer, in session, 2026-12-08).
     - Size the protected text payload fixture's free window to hold provider snapshot and source-pin ownership of recent writes (maintainer, in session, 2026-12-08).
+    - Charge denied point reads, dependent points included, to the query hidden-work ceiling as ADR-0427 decision 7 requires, and answer a cursor page whose dependent reads reach it under revised Amendment 3 by evaluating the page again without root lookahead (maintainer, in session, 2026-12-08); only ordinary index roots are cut, and chained dependents and partition-set or candidate-root pages keep the refusal.
+    - Restore the request's hidden work before each adaptive or cut evaluation of a page, so a discarded evaluation's hidden work is never charged again.
+    - Prepare a contextual lease, hydrate it, and commit it only after the hydration succeeds (maintainer-approved hydration before durability); a failed hydration spends no delivery attempt.
+    - Answer a protected notification-bound pull with Ready instead of withholding it, and decide a protected reaction's cause rank in the writer, refusing with ContractMismatch when the trigger's bundle has retired (maintainer-approved exact trigger-catalog fence).
+    - Wait for text provider selections in the protected text proofs, and record a lost policy-read squeeze for the proof to report instead of ending the daemon.
+    - Route every protected query page on the redb port through the storage executor, removing a second protected read path that loaded hidden rows and had no hidden-work ceiling (maintainer, in session, 2026-12-08).
+    - Validate a hydrated contextual lease against the entity scopes its hydration read, narrowed to the bound partition when it is the entity's leading key field, instead of requiring an unchanged database head; refuse past 64 later commits or any commit without exact entity transitions (maintainer, in session, 2026-12-08).
     hazards: >-
       Protected operations with continuations may answer bounded_progress.
       Consumers should use the returned opaque continuation and the ranks
@@ -46820,7 +46829,7 @@ work_packages:
       cutoff has no boundary regression, because a protected tokenized rebuild
       of a 100,001-row partition fails as transient about every 1.8 seconds and
       restarts indefinitely instead of reporting a capacity failure, so the
-      visible bound is unreachable at the boundary. Provider snapshot and
+      visible bound is unreachable at the boundary; WP-1033 owns both. Provider snapshot and
       source-pin ownership of uncheckpointed writes, hidden payloads included,
       counts against the protected rebuild budget; whether hidden write volume
       may cause a protected refusal is an open storage-ownership design
@@ -47314,4 +47323,67 @@ work_packages:
   standing_design_tests:
     interface_safety: No new public request field, option or wire hint is added; role refusals precede storage lookup, and non-visible sagas are indistinguishable from absent ones.
     scale: Two fixed-bound identifiers per stored saga row and two fields in the per-partition in-memory admission key; input comparison remains one linear pass over canonical fields.
+  human_review_triggers: *id001
+- id: WP-1033
+  name: A text-index rebuild that cannot fit the provider budget refuses instead of retrying forever
+  tier: internal
+  depends_on: [WP-1026]
+  objective: A protected or unprotected tokenized text-index rebuild whose own row reservations
+    fail is reported as RebuildFailure::Transient and restarts from the first row about every 1.8
+    seconds without end, so a partition the provider budget can never hold answers
+    FreshnessUnsatisfied forever instead of the typed lifecycle refusal FTS-007 requires.
+    Distinguish a rebuild whose own requirement exceeds the whole provider budget, which must make
+    the slot Unavailable and answer QueryUnavailable, from a reservation that fails only while other
+    provider work holds budget, which stays retryable with bounded backoff.
+  requirements: [FTS-007]
+  required_adrs: [ADR-0173]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/riffdb-server/**
+  - crates/riffdb-types/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - "A daemon RED under Group durability: a tokenized text index over one partition whose rebuild cannot fit the provider budget answers QueryUnavailable within a bounded number of attempts, rather than FreshnessUnsatisfied indefinitely."
+  - "A daemon regression that a rebuild refused only by other provider work holding budget still completes once that work releases it."
+  - "SourceRowsWork and read_complete_tokenized_partition classify a reservation failure against the whole provider budget, not the currently free budget, and the worker backs off between transient attempts."
+  - "The WP-1026 protected text visible-cutoff boundary regression, unreachable until this lands, written and run RED against the pre-WP-1026 page cap."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1033
+  exit_gate: Through a real riffdbd under Group durability, an over-budget tokenized partition
+    answers QueryUnavailable within a bounded number of rebuild attempts, a transiently refused
+    rebuild completes after other provider work releases its budget, and the protected text
+    visible-cutoff regression passes.
+  standing_design_tests:
+    interface_safety: No request, contract or configuration surface is added; the only public change replaces an indefinite FreshnessUnsatisfied with the existing typed QueryUnavailable refusal.
+    scale: Rebuild attempts per head are bounded, and classification compares one rebuild's admitted requirement against the fixed provider budget without scanning other providers.
+  human_review_triggers: *id001
+- id: WP-1034
+  name: A promotion refused by an ADR-0387 control plane is answered with its typed refusal under load
+  tier: internal
+  depends_on: [WP-1025]
+  objective: Under full CI-profile contention, failover::a_fork_designee_promotes_after_its_primary_dies
+    once received DetailsFree(EmergencyInternal) instead of AuthorizationDenied when a manual
+    PromoteFollower reached a follower whose promotion a control plane owns (tests/replication_control_plane/failover.rs
+    line 1005). It passed five of five runs alone. Find the race that turns the expected typed refusal
+    into an internal error and make the refusal deterministic, without changing promotion ordering or
+    fencing.
+  requirements: [REP-005]
+  required_adrs: [ADR-0387]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/riffdb-replication/**
+  - crates/riffdb-server/**
+  - crates/riffdb-service/**
+  - tests/**
+  deliverables:
+  - "A deterministic reproduction, using explicit hooks or barriers rather than load, of the schedule that answers EmergencyInternal for a control-plane-owned manual promotion."
+  - "The fix, with the reproduction run RED then GREEN, and the refusal shown to be AuthorizationDenied on every schedule the reproduction covers."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1034
+  exit_gate: The deterministic reproduction passes, and failover::a_fork_designee_promotes_after_its_primary_dies
+    passes repeatedly under the CI profile alongside the full riffdb-server suite.
+  standing_design_tests:
+    interface_safety: No request, option or configuration is added; an internal error becomes the existing typed refusal.
+    scale: The fix adds no per-request work beyond the existing control-plane ownership check.
   human_review_triggers: *id001

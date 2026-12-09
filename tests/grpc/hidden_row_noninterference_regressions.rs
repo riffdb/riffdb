@@ -355,6 +355,44 @@ pub(super) async fn ordinary_commit_wakeups_do_not_report_hidden_progress() -> T
 }
 
 const TEXT_REBUILD_FIXTURE: &str = "text-rebuild-payload";
+const POLICY_PRESSURE_UNAVAILABLE_MARKER: &str = "policy-pressure-unavailable";
+const TEXT_SELECTION_SOCKET: &str = "text-selected.sock";
+
+/// Runs a text query until its provider is fresh, waiting for each provider
+/// selection the daemon signals instead of polling a wall clock.
+async fn query_after_text_selection(
+    h: &mut Harness,
+    selections: &tokio::net::UnixListener,
+    query: &NamedQuery,
+    caller: &CallMetadata,
+) -> TestResult<riffdb_client_rust::NamedQueryResult> {
+    for _ in 0..64 {
+        match h.stable.execute_named_query(query.clone(), caller).await {
+            Err(error)
+                if error.semantic_error().is_some_and(|error| {
+                    error.code() == riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied
+                }) =>
+            {
+                tokio::time::timeout(Duration::from_secs(60), selections.accept())
+                    .await
+                    .map_err(|_| "no text provider selection within 60 seconds")??;
+            }
+            result => {
+                if h.temp
+                    .path
+                    .join(POLICY_PRESSURE_UNAVAILABLE_MARKER)
+                    .exists()
+                {
+                    return Err(
+                        "a protected policy read could not hold its fixture pressure".into(),
+                    );
+                }
+                return Ok(result?);
+            }
+        }
+    }
+    Err("the text provider never became fresh".into())
+}
 
 pub(super) fn reserve_fixture_provider_work()
 -> TestResult<Option<riffdb_types::exact_provider_budget_v1::Reservation>> {
@@ -368,34 +406,56 @@ pub(super) fn reserve_fixture_provider_work()
         return Ok(None);
     }
     use riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES;
+    let lifecycle = PathBuf::from(std::env::var_os(LIFECYCLE_PROBE_ENV).ok_or("lifecycle")?);
+    let unavailable = lifecycle.with_file_name(POLICY_PRESSURE_UNAVAILABLE_MARKER);
     assert!(
         riffdb_server::test_fixtures::install_exact_provider_policy_read_probe(
-            |budget, page_allowance| {
-                let census = budget.observation().expect("fixture budget census");
-                budget
-                    .reserve(
-                        EXACT_PROVIDER_BUDGET_BYTES
-                            .saturating_sub(census.fixed_owner_bytes)
-                            .saturating_sub(census.reserved_bytes)
-                            .saturating_sub(census.owned_bytes)
-                            .saturating_sub(
-                                page_allowance
-                                    + if page_allowance == 0 {
-                                        1024 * 1024
-                                    } else {
-                                        512 * 1024
-                                    },
-                            ),
-                    )
-                    .expect("fixture policy read pressure")
+            move |budget, page_allowance| {
+                // A read whose pressure cannot be held is recorded for the
+                // test to report, rather than ending the daemon.
+                let pressure = budget.observation().ok().and_then(|census| {
+                    budget
+                        .reserve(
+                            EXACT_PROVIDER_BUDGET_BYTES
+                                .saturating_sub(census.fixed_owner_bytes)
+                                .saturating_sub(census.reserved_bytes)
+                                .saturating_sub(census.owned_bytes)
+                                .saturating_sub(
+                                    page_allowance
+                                        + if page_allowance == 0 {
+                                            1024 * 1024
+                                        } else {
+                                            512 * 1024
+                                        },
+                                ),
+                        )
+                        .ok()
+                });
+                if pressure.is_none() {
+                    let _ = fs::write(&unavailable, b"unavailable");
+                }
+                pressure
             },
         )
     );
+    let selected = lifecycle.with_file_name(TEXT_SELECTION_SOCKET);
+    assert!(riffdb_server::test_fixtures::install_exact_provider_probe(
+        move |point, _, _| {
+            use std::io::Write;
+            if point == riffdb_server::test_fixtures::ExactProviderTestPoint::AfterSelection
+                && let Ok(mut signal) = std::os::unix::net::UnixStream::connect(&selected)
+            {
+                let _ = signal.write_all(&[1]);
+            }
+        }
+    ));
     // The free window must also hold the worker's snapshot and source-pin
     // ownership of recent uncheckpointed writes, 60-80 MB here. It stays too
     // small for a full page of 64 KiB hidden records: owning that page before
     // policy admission leaves the rebuild unable to settle. Each protected
-    // policy read is still squeezed to its own margin above.
+    // policy read is still squeezed to its own margin above. The window
+    // depends on that ownership, an open question recorded in WP-1026's
+    // hazards; a read that loses its squeeze fails this proof by name.
     Ok(Some(
         riffdb_server::test_fixtures::reserve_exact_provider_fixture_work(
             EXACT_PROVIDER_BUDGET_BYTES - 128 * 1024 * 1024,
@@ -406,6 +466,7 @@ pub(super) fn reserve_fixture_provider_work()
 
 pub(super) async fn protected_text_rebuild_ignores_hidden_payload_size() -> TestResult<()> {
     let mut h = Harness::boot(TEXT_REBUILD_FIXTURE).await?;
+    let selections = tokio::net::UnixListener::bind(h.temp.path.join(TEXT_SELECTION_SOCKET))?;
     let caller = h.issue_capability(CALLER_C, 0x21, true, 10).await?;
     let writer = h
         .issue_capability(OTHER_PRINCIPAL, 0x22, true, 65_535)
@@ -490,30 +551,15 @@ pub(super) async fn protected_text_rebuild_ignores_hidden_payload_size() -> Test
                 .read_after_commit(head)
                 .with_maximum_attempts(one_attempt()),
         )?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let result =
-            loop {
-                match h.stable.execute_named_query(query.clone(), &caller).await {
-                    Err(error)
-                        if std::time::Instant::now() < deadline
-                            && error.semantic_error().is_some_and(|error| {
-                                error.code()
-                                    == riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied
-                            }) =>
-                    {
-                        tokio::task::yield_now().await
-                    }
-                    result => break result.map_err(|error| {
-                        let stderr = riffdb_testkit_server::process::stderr_log_tail(
-                            &h.temp.path.join("daemon.stderr"),
-                            20,
-                        );
-                        format!(
-                            "rebuild with hidden payload size {payload_size}: {error:?}\n{stderr}"
-                        )
-                    })?,
-                }
-            };
+        let result = query_after_text_selection(&mut h, &selections, &query, &caller)
+            .await
+            .map_err(|error| {
+                let stderr = riffdb_testkit_server::process::stderr_log_tail(
+                    &h.temp.path.join("daemon.stderr"),
+                    20,
+                );
+                format!("rebuild with hidden payload size {payload_size}: {error}\n{stderr}")
+            })?;
         let rows = result
             .fields
             .get("items")
@@ -538,6 +584,7 @@ pub(super) async fn protected_text_rebuild_ignores_hidden_payload_size() -> Test
 
 pub(super) async fn protected_text_relationship_ignores_unrelated_cover() -> TestResult<()> {
     let mut h = Harness::boot("text-rebuild-payload-relationship").await?;
+    let selections = tokio::net::UnixListener::bind(h.temp.path.join(TEXT_SELECTION_SOCKET))?;
     let caller = h.issue_capability(CALLER_C, 0x21, true, 10).await?;
     let writer = h
         .issue_capability(OTHER_PRINCIPAL, 0x22, true, 65_535)
@@ -621,24 +668,9 @@ pub(super) async fn protected_text_relationship_ignores_unrelated_cover() -> Tes
                 .read_after_commit(head.ok_or("missing grant commit")?)
                 .with_maximum_attempts(one_attempt()),
         )?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let result = loop {
-            match h.stable.execute_named_query(query.clone(), &caller).await {
-                Err(error)
-                    if std::time::Instant::now() < deadline
-                        && error.semantic_error().is_some_and(|error| {
-                            error.code()
-                                == riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied
-                        }) =>
-                {
-                    tokio::task::yield_now().await
-                }
-                result => {
-                    break result
-                        .map_err(|error| format!("relationship cover size {size}: {error:?}"))?;
-                }
-            }
-        };
+        let result = query_after_text_selection(&mut h, &selections, &query, &caller)
+            .await
+            .map_err(|error| format!("relationship cover size {size}: {error}"))?;
         let rows = &result
             .fields
             .get("items")
@@ -664,6 +696,157 @@ const CONTEXTUAL_PREPARATION_SOCKET: &str = "prepared.sock";
 const REACTION_CATALOG_SOCKET: &str = "reaction-catalog.sock";
 const EXPIRE_HYDRATED_LEASE_MARKER: &str = "expire-hydrated-lease";
 const HYDRATION_EXECUTION_SOCKET: &str = "hydration-execution.sock";
+const HYDRATED_COMMIT_SOCKET: &str = "hydrated-commit.sock";
+
+#[derive(Clone, Copy, Debug)]
+enum ConcurrentCommit {
+    OtherEntityType,
+    OtherPartition,
+    SamePartitionWrite,
+    SamePartitionDelete,
+}
+
+// req: CTX-002
+pub(super) async fn a_hydrated_lease_refuses_only_commits_inside_its_read_set() -> TestResult<()> {
+    let mut mismatches = Vec::new();
+    for (case, refused) in [
+        (ConcurrentCommit::OtherEntityType, false),
+        (ConcurrentCommit::OtherPartition, false),
+        (ConcurrentCommit::SamePartitionWrite, true),
+        (ConcurrentCommit::SamePartitionDelete, true),
+    ] {
+        if let Err(error) = check_concurrent_commit_during_hydration(case, refused).await {
+            mismatches.push(format!("{case:?}: {error}"));
+        }
+    }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(mismatches.join("\n").into())
+    }
+}
+
+async fn check_concurrent_commit_during_hydration(
+    case: ConcurrentCommit,
+    refused: bool,
+) -> TestResult<()> {
+    use riffdb_errors::PublicErrorKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Unix socket paths are bounded; keep each case's scratch label short.
+    let label = match case {
+        ConcurrentCommit::OtherEntityType => "rs-type",
+        ConcurrentCommit::OtherPartition => "rs-part",
+        ConcurrentCommit::SamePartitionWrite => "rs-write",
+        ConcurrentCommit::SamePartitionDelete => "rs-delete",
+    };
+    let mut h = Harness::boot(label).await?;
+    let caller = h.issue_capability(CALLER_C, 0x21, true, 10).await?;
+    let org = 267;
+    h.write_event_docs(
+        "SeedHydrationDocs",
+        &caller,
+        "read-set-docs",
+        org,
+        &[(2, CALLER_C, 42)],
+    )
+    .await?;
+    let trigger = h
+        .record_events(&caller, "read-set-trigger", org, &[(1, CALLER_C, 1)])
+        .await?;
+    let consumer = ApplicationEventConsumer::new(
+        ApplicationReactiveOperation::new(
+            h.reactive_module_hash,
+            "HydrationScansAndPoint",
+            BTreeMap::from([("org_id".to_owned(), ApplicationValue::Uuid(org_uuid(org)))]),
+        )?,
+        "read-set-worker",
+    )?;
+    let listener = tokio::net::UnixListener::bind(h.temp.path.join(HYDRATED_COMMIT_SOCKET))?;
+    let mut stable = h.stable.clone();
+    let pull = stable.consume_contextual_subscription(&consumer, 0, &caller);
+    let commit_concurrently = async {
+        let (mut pipe, _) =
+            tokio::time::timeout(Duration::from_secs(6), listener.accept()).await??;
+        tokio::time::timeout(Duration::from_secs(6), pipe.read_u8()).await??;
+        match case {
+            ConcurrentCommit::OtherEntityType => {
+                h.seed_items_range(&caller, "read-set-item", org, CALLER_C, 1, 1, "t", "x", 0)
+                    .await?;
+            }
+            ConcurrentCommit::OtherPartition => {
+                h.write_event_docs(
+                    "SeedHydrationDocs",
+                    &caller,
+                    "read-set-elsewhere",
+                    org + 1,
+                    &[(2, CALLER_C, 7)],
+                )
+                .await?;
+            }
+            ConcurrentCommit::SamePartitionWrite => {
+                h.write_event_docs(
+                    "SeedHydrationDocs",
+                    &caller,
+                    "read-set-same",
+                    org,
+                    &[(3, CALLER_C, 7)],
+                )
+                .await?;
+            }
+            ConcurrentCommit::SamePartitionDelete => {
+                let delete = ApplicationCommand::new(
+                    "DeleteEventDoc",
+                    Some(1),
+                    BTreeMap::from([
+                        (
+                            "request_key".to_owned(),
+                            ApplicationValue::String("read-set-delete".to_owned()),
+                        ),
+                        ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid(org))),
+                        ("doc_id".to_owned(), ApplicationValue::U64(2)),
+                    ]),
+                )?;
+                h.stable
+                    .execute_command(delete, three_attempts(), &caller)
+                    .await
+                    .map_err(|error| format!("delete hydrated row: {error:?}"))?;
+            }
+        }
+        pipe.write_all(&[1]).await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    let (result, committed) = tokio::join!(pull, commit_concurrently);
+    committed?;
+    match (refused, result) {
+        (false, Ok(batch)) => {
+            let [item] = batch.items.as_slice() else {
+                return Err("expected the hydrated trigger".into());
+            };
+            if item.delivery.attempt != 1 || item.delivery.event.id.commit_sequence != trigger {
+                return Err(format!("unexpected delivery {:?}", item.delivery).into());
+            }
+        }
+        (true, Err(ApplicationClientError::Client(ClientError::Public(error))))
+            if error.kind() == PublicErrorKind::StorageUnavailable =>
+        {
+            let retry = h
+                .stable
+                .consume_contextual_subscription(&consumer, 0, &caller)
+                .await?;
+            if !matches!(retry.items.as_slice(), [item]
+                if item.delivery.attempt == 1
+                    && item.delivery.event.id.commit_sequence == trigger)
+            {
+                return Err("a refused hydration must leave the trigger at attempt 1".into());
+            }
+        }
+        (refused, other) => {
+            return Err(format!("expected refused={refused}, got {other:?}").into());
+        }
+    }
+    h.shutdown().await
+}
 pub(super) const HYDRATION_CATALOG_FIXTURE: &str = "hydration-catalog-retry";
 
 // req: RAP-007, CTX-002
@@ -847,6 +1030,9 @@ pub(super) fn install_child_contextual_preparation_probe() {
                 one_shot_socket_pause(path.with_file_name(HYDRATION_EXECUTION_SOCKET)),
             )
         );
+        assert!(riffdb_service::install_before_hydrated_lease_commit_probe(
+            one_shot_socket_pause(path.with_file_name(HYDRATED_COMMIT_SOCKET)),
+        ));
         let marker = path.with_file_name(EXPIRE_HYDRATED_LEASE_MARKER);
         let traces = path.with_file_name(HYDRATION_TRACE_DIRECTORY);
         if traces.is_dir() {
@@ -1437,4 +1623,446 @@ fn reassign_anchor(
             ),
         ]),
     )?)
+}
+
+async fn seed_item_tags(
+    h: &mut Harness,
+    caller: &CallMetadata,
+    org: u16,
+    tags: &[(&str, &str)],
+) -> TestResult<u64> {
+    let command = ApplicationCommand::new(
+        "SeedItemTags",
+        Some(1),
+        BTreeMap::from([
+            (
+                "request_key".to_owned(),
+                ApplicationValue::String(format!("item-tags-{org}")),
+            ),
+            ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid(org))),
+            (
+                "tags".to_owned(),
+                ApplicationValue::List(
+                    tags.iter()
+                        .map(|(tag, viewer)| {
+                            Ok(ApplicationValue::Record(BTreeMap::from([
+                                (
+                                    "tag".to_owned(),
+                                    ApplicationValue::String((*tag).to_owned()),
+                                ),
+                                (
+                                    "viewer_id".to_owned(),
+                                    ApplicationValue::Uuid(ApplicationUuid::from_text(*viewer)?),
+                                ),
+                            ])))
+                        })
+                        .collect::<TestResult<Vec<_>>>()?,
+                ),
+            ),
+        ]),
+    )?;
+    h.stable
+        .execute_command(command, three_attempts(), caller)
+        .await?
+        .commit_sequence
+        .ok_or_else(|| "missing tag commit".into())
+}
+
+/// Seeds `(row_id, note_id, viewer)` notes in batches of at most 1,024.
+async fn seed_item_notes(
+    h: &mut Harness,
+    caller: &CallMetadata,
+    key_prefix: &str,
+    org: u16,
+    notes: &[(u64, u64, &str)],
+) -> TestResult<u64> {
+    let mut head = 0;
+    for (batch, chunk) in notes.chunks(1_024).enumerate() {
+        let entries = chunk
+            .iter()
+            .map(|(row_id, note_id, viewer)| {
+                Ok(ApplicationValue::Record(BTreeMap::from([
+                    ("note_id".to_owned(), ApplicationValue::U64(*note_id)),
+                    ("row_id".to_owned(), ApplicationValue::U64(*row_id)),
+                    (
+                        "viewer_id".to_owned(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_text(*viewer)?),
+                    ),
+                ])))
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let command = ApplicationCommand::new(
+            "SeedItemNotes",
+            Some(1),
+            BTreeMap::from([
+                (
+                    "request_key".to_owned(),
+                    ApplicationValue::String(format!("{key_prefix}-{batch}")),
+                ),
+                ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid(org))),
+                ("notes".to_owned(), ApplicationValue::List(entries)),
+            ]),
+        )?;
+        head = h
+            .stable
+            .execute_command(command, three_attempts(), caller)
+            .await?
+            .commit_sequence
+            .ok_or("missing note commit")?;
+    }
+    Ok(head)
+}
+
+type DependentPage = (String, Vec<(u64, Vec<String>)>, Vec<String>);
+
+/// Pages `query` to exhaustion: each page's disposition, its root rows with
+/// their nested note ids, and its flat tag list.
+async fn page_items_with_dependents(
+    h: &mut Harness,
+    caller: &CallMetadata,
+    query_name: &str,
+    org: u16,
+    head: u64,
+) -> Result<Vec<DependentPage>, ApplicationClientError> {
+    let mut cursor: Option<String> = None;
+    let mut pages = Vec::new();
+    for page in 0..8 {
+        let mut options = QueryOptions::new().with_maximum_attempts(one_attempt());
+        if page == 0 {
+            options = options.read_after_commit(head);
+        }
+        if let Some(cursor) = cursor.take() {
+            options = options.after(cursor);
+        }
+        let query = NamedQuery::new(
+            ApplicationContract::Active,
+            query_name.to_owned(),
+            Some(h.query_module_hash),
+            BTreeMap::from([
+                ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid(org))),
+                ("limit".to_owned(), ApplicationValue::U64(10)),
+            ]),
+            None,
+        )
+        .expect("fixture query")
+        .with_options(options)
+        .expect("fixture query options");
+        let result = h.stable.execute_named_query(query, caller).await?;
+        let text = |value: Option<&ApplicationValue>| match value {
+            Some(ApplicationValue::U64(id)) => id.to_string(),
+            Some(ApplicationValue::String(text)) => text.clone(),
+            other => format!("{other:?}"),
+        };
+        let rows = result
+            .fields
+            .get("items")
+            .map(|items| {
+                items
+                    .records
+                    .iter()
+                    .map(|row| {
+                        let Some(ApplicationValue::U64(id)) = row.fields.get("row_id") else {
+                            return (0, Vec::new());
+                        };
+                        let notes = match row.fields.get("notes") {
+                            Some(ApplicationValue::List(notes)) => notes
+                                .iter()
+                                .map(|note| match note {
+                                    ApplicationValue::Record(note) => text(note.get("note_id")),
+                                    other => format!("{other:?}"),
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        (*id, notes)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tags = result
+            .fields
+            .get("tags")
+            .map(|tags| {
+                tags.records
+                    .iter()
+                    .map(|tag| text(tag.fields.get("tag")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        pages.push((result.disposition.as_str().to_owned(), rows, tags));
+        match result.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(pages)
+}
+
+// req: RAP-006, RAP-007
+pub(super) async fn a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row()
+-> TestResult<()> {
+    let mut h = Harness::boot("obl-0427-7").await?;
+    let caller = h.issue_capability(CALLER_C, 0x31, true, 65_535).await?;
+    let writer = h
+        .issue_capability(OTHER_PRINCIPAL, 0x32, true, 65_535)
+        .await?;
+    let hidden = QUERY_HIDDEN_CEILING - 2;
+    // Both populations hold the same visible root rows and the same
+    // QUERY_HIDDEN_CEILING - 2 hidden root rows, placed before V1 (A) or split
+    // around it (B). The root scan therefore ends below the ceiling, and in
+    // root-row order the third and fourth hidden dependent reads belong to
+    // V3 and V4: V4's reaches the ceiling, so each page keeps V1..V3.
+    let visible = [100_000_u64, 200_000, 200_001, 200_002, 200_003];
+    let mut heads = Vec::new();
+    for (org, split) in [(271_u16, None), (272, Some(100_u64))] {
+        for (index, row) in visible.iter().enumerate() {
+            h.seed_items_range(
+                &caller,
+                &format!("dependent-visible-{org}-{index}"),
+                org,
+                CALLER_C,
+                *row,
+                1,
+                "visible",
+                ["t1", "t2", "z3", "a4", "t5"][index],
+                0,
+            )
+            .await?;
+        }
+        match split {
+            None => {
+                h.seed_items_range(
+                    &writer,
+                    "dependent-hidden",
+                    org,
+                    OTHER_PRINCIPAL,
+                    1,
+                    hidden,
+                    "h",
+                    "h",
+                    0,
+                )
+                .await?;
+            }
+            Some(before) => {
+                h.seed_items_range(
+                    &writer,
+                    "dependent-before",
+                    org,
+                    OTHER_PRINCIPAL,
+                    1,
+                    before,
+                    "h",
+                    "h",
+                    0,
+                )
+                .await?;
+                h.seed_items_range(
+                    &writer,
+                    "dependent-between",
+                    org,
+                    OTHER_PRINCIPAL,
+                    100_001,
+                    hidden - before,
+                    "h",
+                    "h",
+                    0,
+                )
+                .await?;
+            }
+        }
+        seed_item_tags(
+            &mut h,
+            &caller,
+            org,
+            &[
+                ("t1", CALLER_C),
+                ("t2", CALLER_C),
+                ("z3", OTHER_PRINCIPAL),
+                ("a4", OTHER_PRINCIPAL),
+                ("t5", OTHER_PRINCIPAL),
+            ],
+        )
+        .await?;
+        let notes = visible
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (*row, 1, if index < 2 { CALLER_C } else { OTHER_PRINCIPAL }))
+            .collect::<Vec<_>>();
+        heads.push(seed_item_notes(&mut h, &caller, &format!("notes-{org}"), org, &notes).await?);
+    }
+    // One root row whose expansion alone reaches the ceiling, with no hidden
+    // root candidate before it, has no partial answer.
+    let refusal_org = 273_u16;
+    h.seed_items_range(
+        &caller,
+        "refusal-visible",
+        refusal_org,
+        CALLER_C,
+        1,
+        1,
+        "v",
+        "t1",
+        0,
+    )
+    .await?;
+    let refusal_notes = (1..=QUERY_HIDDEN_CEILING)
+        .map(|note| (1, note, OTHER_PRINCIPAL))
+        .collect::<Vec<_>>();
+    let refusal_head = seed_item_notes(
+        &mut h,
+        &writer,
+        "refusal-notes",
+        refusal_org,
+        &refusal_notes,
+    )
+    .await?;
+
+    // V1 followed by a full ceiling of hidden root rows: the root scan
+    // reaches the ceiling after V1, which leaves V1's dependents no work
+    // until the page is evaluated again without looking past V1.
+    let lookahead_org = 274_u16;
+    h.seed_items_range(
+        &caller,
+        "lookahead-visible",
+        lookahead_org,
+        CALLER_C,
+        1,
+        1,
+        "v",
+        "t1",
+        0,
+    )
+    .await?;
+    h.seed_items_range(
+        &writer,
+        "lookahead-hidden",
+        lookahead_org,
+        OTHER_PRINCIPAL,
+        2,
+        QUERY_HIDDEN_CEILING,
+        "h",
+        "h",
+        0,
+    )
+    .await?;
+    seed_item_tags(&mut h, &caller, lookahead_org, &[("t1", CALLER_C)]).await?;
+    let lookahead_head = seed_item_notes(
+        &mut h,
+        &caller,
+        "lookahead-notes",
+        lookahead_org,
+        &[(1, 1, CALLER_C)],
+    )
+    .await?;
+
+    let first = visible[..3].iter().copied();
+    let rest = visible[3..].iter().copied();
+    let expected_tags = vec![
+        (
+            "bounded_progress".to_owned(),
+            first
+                .clone()
+                .map(|row| (row, Vec::new()))
+                .collect::<Vec<_>>(),
+            vec!["t1".to_owned(), "t2".to_owned()],
+        ),
+        (
+            "page".to_owned(),
+            rest.clone().map(|row| (row, Vec::new())).collect(),
+            Vec::new(),
+        ),
+    ];
+    let expected_notes = vec![
+        (
+            "bounded_progress".to_owned(),
+            first
+                .enumerate()
+                .map(|(index, row)| {
+                    (
+                        row,
+                        if index < 2 {
+                            vec!["1".to_owned()]
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+            Vec::new(),
+        ),
+        (
+            "page".to_owned(),
+            rest.map(|row| (row, Vec::new())).collect(),
+            Vec::new(),
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for ((org, head), label) in [271_u16, 272].into_iter().zip(heads).zip(["A", "B"]) {
+        for (query, expected) in [
+            ("PageItemsWithTags", &expected_tags),
+            ("PageItemsWithNotes", &expected_notes),
+        ] {
+            match page_items_with_dependents(&mut h, &caller, query, org, head).await {
+                Ok(pages) if &pages == expected => {}
+                Ok(pages) => mismatches.push(format!(
+                    "{query} population {label}: expected {expected:?}, got {pages:?}"
+                )),
+                Err(error) => mismatches.push(format!("{query} population {label}: {error:?}")),
+            }
+        }
+    }
+    // V1's tag lookup is visible and needs no hidden work, so the root's own
+    // cursor already skips the hidden rows. V1's notes need a scan, so the page
+    // is evaluated again ending at V1, and the hidden rows get their own page.
+    let tags_after_ceiling = vec![
+        (
+            "bounded_progress".to_owned(),
+            vec![(1, Vec::new())],
+            vec!["t1".to_owned()],
+        ),
+        ("page".to_owned(), Vec::new(), Vec::new()),
+    ];
+    let notes_after_ceiling = vec![
+        (
+            "bounded_progress".to_owned(),
+            vec![(1, vec!["1".to_owned()])],
+            Vec::new(),
+        ),
+        ("bounded_progress".to_owned(), Vec::new(), Vec::new()),
+        ("page".to_owned(), Vec::new(), Vec::new()),
+    ];
+    for (query, expected) in [
+        ("PageItemsWithTags", tags_after_ceiling),
+        ("PageItemsWithNotes", notes_after_ceiling),
+    ] {
+        match page_items_with_dependents(&mut h, &caller, query, lookahead_org, lookahead_head)
+            .await
+        {
+            Ok(pages) if pages == expected => {}
+            other => mismatches.push(format!(
+                "{query} after a root ceiling: expected {expected:?}, got {other:?}"
+            )),
+        }
+    }
+    match page_items_with_dependents(
+        &mut h,
+        &caller,
+        "PageItemsWithNotes",
+        refusal_org,
+        refusal_head,
+    )
+    .await
+    {
+        Err(error) if error_mentions_hidden_work_ceiling(&error) => {}
+        other => mismatches.push(format!(
+            "one root row's reads alone must refuse with the hidden work ceiling, got {other:?}"
+        )),
+    }
+    h.shutdown().await?;
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(mismatches.join("\n").into())
+    }
 }

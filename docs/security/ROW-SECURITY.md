@@ -89,6 +89,17 @@ continuation return `ResourceLimit` for the `hidden work ceiling` resource.
 Projected admission keeps its existing refusal. A live query refuses at
 establishment or closes on reevaluation if the scan hits the ceiling.
 
+Reads that depend on a cursor page's rows, such as dependent key lookups and
+`for each` expansions, share the same ceiling. Their hidden reads are counted
+after the page's own scan, in page-row order. If they reach the ceiling, the
+response is `bounded_progress` holding the page rows whose dependent results
+are complete, and the continuation resumes at the first row left out. A
+response may hold no rows yet still advance past hidden page rows. When a
+single page row's dependent reads alone reach the ceiling, the request
+returns `ResourceLimit` because no partial answer exists. These shapes still
+return `ResourceLimit` at the ceiling: a dependent read whose source is
+another dependent read, and a partition-set or candidate-root page.
+
 Indexed selection counts hidden candidates across discovery and verification
 within one evaluation. A writer rejection for changed read or policy evidence
 starts a new evaluation within the existing three-evaluation retry budget.

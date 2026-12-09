@@ -22,6 +22,13 @@ never spends a delivery attempt or advances the checkpoint for that candidate.
 If the active contract changes while a pull is hydrating, the pull fails with
 retryable `StorageUnavailable` rather than hydrating again within the same
 request; the next pull hydrates the same candidate under the new contract.
+Commits made while a pull hydrates refuse it the same way only when they could
+change what it read: a create, update, or delete of an entity type a hydration
+query reads, within the partition that query is bound to, or of an entity type
+the caller's row policy checks through a relationship. A query not bound to
+its entity's leading key field is treated as reading that whole entity type.
+The pull is also refused when more than 64 commits arrive before its lease
+commits. Commits to other partitions and other entity types do not refuse it.
 The work item is released only after the lease commits. If delivery is uncertain
 after that point, the usual lease-expiry and redelivery rules apply.
 

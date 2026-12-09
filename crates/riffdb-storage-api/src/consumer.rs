@@ -1780,6 +1780,49 @@ pub struct PreparedEventConsumerLeaseV1 {
     pub admission_head: Option<riffdb_types::CommitSequence>,
 }
 
+/// Maximum distinct entity scopes one hydration may declare as its read set.
+pub const MAX_HYDRATION_READ_SCOPES_V1: usize = 256;
+
+/// Conservative entity scopes read by one contextual hydration.
+///
+/// A scope is an entity type, optionally narrowed to keys that begin with an
+/// exact encoded partition prefix. A later change to any key inside a scope
+/// invalidates the hydrated view.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HydrationReadSetV1 {
+    scopes: Vec<(riffdb_types::EntityTypeId, Option<Vec<u8>>)>,
+}
+
+impl HydrationReadSetV1 {
+    /// Canonicalizes scopes; a whole-type scope subsumes that type's prefixes.
+    /// Returns `None` above [`MAX_HYDRATION_READ_SCOPES_V1`].
+    #[must_use]
+    pub fn new(mut scopes: Vec<(riffdb_types::EntityTypeId, Option<Vec<u8>>)>) -> Option<Self> {
+        scopes.sort_unstable();
+        scopes.dedup();
+        let whole = scopes
+            .iter()
+            .filter(|(_, prefix)| prefix.is_none())
+            .map(|(entity, _)| *entity)
+            .collect::<std::collections::BTreeSet<_>>();
+        scopes.retain(|(entity, prefix)| prefix.is_none() || !whole.contains(entity));
+        (scopes.len() <= MAX_HYDRATION_READ_SCOPES_V1).then_some(Self { scopes })
+    }
+
+    /// Whether a change to `target` may alter what the hydration read.
+    #[must_use]
+    pub fn covers(&self, target: &crate::EntityTarget) -> bool {
+        let key = target.key().as_bytes();
+        self.scopes.iter().any(|(entity, prefix)| {
+            *entity == target.entity_type_id()
+                && prefix
+                    .as_deref()
+                    .is_none_or(|prefix| key.starts_with(prefix))
+        })
+    }
+}
+
 /// Exact hydration evidence joined to one prepared lease by the service.
 #[doc(hidden)]
 pub struct HydratedEventConsumerLeaseV1 {
@@ -1795,6 +1838,8 @@ pub struct HydratedEventConsumerLeaseV1 {
     pub capability_id: riffdb_types::CapabilityId,
     /// Exact current capability revision.
     pub capability_revision: std::num::NonZeroU64,
+    /// Entity scopes the hydration read at `context_head`.
+    pub read_set: HydrationReadSetV1,
 }
 /// Inspects and projects one exact consumer without exposing durable rows.
 pub fn coordinate_consumer_status<R: EventConsumerRepository>(
@@ -2599,6 +2644,57 @@ fn invariant_error(_safe_context: &'static str) -> StorageError {
 mod tests {
     use super::*;
     use riffdb_types::{CommitSequence, EventDeliveryAttempt};
+
+    fn read_set_target(entity: u32, partition: u64, row: u64) -> crate::EntityTarget {
+        let entity = riffdb_types::EntityTypeId::new(entity).unwrap();
+        let mut key = riffdb_types::EntityKeyBuilder::new(entity);
+        key.push_u64(partition).unwrap().push_u64(row).unwrap();
+        crate::EntityTarget::new(entity, key.finish().unwrap()).unwrap()
+    }
+
+    fn read_set_prefix(entity: u32, partition: u64) -> Vec<u8> {
+        let mut key =
+            riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::new(entity).unwrap());
+        key.push_u64(partition).unwrap();
+        key.as_bytes().to_vec()
+    }
+
+    // req: CTX-002
+    #[test]
+    fn hydration_read_set_covers_exact_scopes_and_whole_types() {
+        let entity = |id| riffdb_types::EntityTypeId::new(id).unwrap();
+        let read_set = HydrationReadSetV1::new(vec![
+            (entity(7), Some(read_set_prefix(7, 1))),
+            (entity(9), None),
+        ])
+        .unwrap();
+        assert!(read_set.covers(&read_set_target(7, 1, 4)));
+        assert!(
+            !read_set.covers(&read_set_target(7, 2, 4)),
+            "another partition"
+        );
+        assert!(
+            !read_set.covers(&read_set_target(8, 1, 4)),
+            "another entity type"
+        );
+        assert!(
+            read_set.covers(&read_set_target(9, 2, 4)),
+            "a whole-type scope"
+        );
+
+        // A whole-type scope subsumes the same type's prefixes.
+        let widened = HydrationReadSetV1::new(vec![
+            (entity(7), Some(read_set_prefix(7, 1))),
+            (entity(7), None),
+        ])
+        .unwrap();
+        assert!(widened.covers(&read_set_target(7, 2, 4)));
+
+        let over_bound = (0..=u32::try_from(MAX_HYDRATION_READ_SCOPES_V1).unwrap())
+            .map(|id| (entity(id + 1), None))
+            .collect();
+        assert!(HydrationReadSetV1::new(over_bound).is_none());
+    }
 
     struct TestRepository {
         snapshots: Vec<EventConsumerSnapshotV1>,

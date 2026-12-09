@@ -24,9 +24,7 @@ use riffdb_query_executor::{
     QueryExecutionRequest, QueryNearestPage, QueryOwnedSnapshot, QueryParameters, QueryReadView,
     QueryRow, QueryScanPage, VectorInspectionCandidateV1, VectorInspectionSnapshotV1,
     VectorInspectionTargetV1, covered_row_matches_predicates_v1, execute_in_snapshot,
-    execute_page_in_snapshot, execute_policy_operational_page_in_snapshot,
-    execute_policy_page_in_snapshot, execute_policy_provider_page_in_snapshot,
-    execute_provider_page_in_snapshot, validate_query_execution_group,
+    execute_page_in_snapshot, execute_provider_page_in_snapshot, validate_query_execution_group,
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, QueryAccessKind, QueryAccessProgramV1, QueryAccessStep,
@@ -461,16 +459,12 @@ impl QueryExecutionPort for RedbOperationalPorts {
         prior: Option<&QueryContinuation>,
         policy: &AuthorizedQueryRowPolicyContextV1,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        let transaction = self
-            .begin_composite_read()
-            .map_err(map_storage_query_error)?;
-        note_query_table_open(QueryTableKind::Commits);
-        let head = transaction
-            .application_frontier()
-            .map_err(map_storage_query_error)?
-            .map_or(0, riffdb_types::CommitSequence::get);
-        let mut view = RedbQueryView::new(&transaction, head, program, parameters, None);
-        execute_policy_page_in_snapshot(program, parameters, prior, &mut view, policy)
+        // One protected read path: the storage executor admits policy from
+        // policy fields alone and charges the fixed hidden-work ceilings.
+        riffdb_query_executor::StorageQueryExecutor::new(Self {
+            shared: Arc::clone(&self.shared),
+        })
+        .execute_policy_query_page(program, parameters, prior, policy)
     }
 
     fn execute_policy_operational_query_page(
@@ -481,18 +475,12 @@ impl QueryExecutionPort for RedbOperationalPorts {
         prior: Option<&QueryContinuation>,
         policy: &AuthorizedQueryRowPolicyContextV1,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        let transaction = self
-            .begin_composite_read()
-            .map_err(map_storage_query_error)?;
-        note_query_table_open(QueryTableKind::Commits);
-        let head = transaction
-            .application_frontier()
-            .map_err(map_storage_query_error)?
-            .map_or(0, riffdb_types::CommitSequence::get);
-        let mut view = RedbQueryView::new(&transaction, head, program, parameters, None);
-        execute_policy_operational_page_in_snapshot(
-            program, aggregates, parameters, prior, &mut view, policy,
-        )
+        // One protected read path: the storage executor admits policy from
+        // policy fields alone and charges the fixed hidden-work ceilings.
+        riffdb_query_executor::StorageQueryExecutor::new(Self {
+            shared: Arc::clone(&self.shared),
+        })
+        .execute_policy_operational_query_page(program, aggregates, parameters, prior, policy)
     }
 
     fn execute_provider_query_page(
@@ -534,20 +522,15 @@ impl QueryExecutionPort for RedbOperationalPorts {
         proof: &riffdb_projection::ResultSetEpochProofV1,
         batches: &[LongPatternCandidateBatch],
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        let transaction = self
-            .begin_composite_read()
-            .map_err(map_storage_query_error)?;
-        note_query_table_open(QueryTableKind::Commits);
-        let head = transaction
-            .application_frontier()
-            .map_err(map_storage_query_error)?
-            .map_or(0, riffdb_types::CommitSequence::get);
-        let mut view = RedbQueryView::new(&transaction, head, program, parameters, None);
-        execute_policy_provider_page_in_snapshot(
+        // One protected read path: the storage executor admits policy from
+        // policy fields alone and charges the fixed hidden-work ceilings.
+        riffdb_query_executor::StorageQueryExecutor::new(Self {
+            shared: Arc::clone(&self.shared),
+        })
+        .execute_policy_provider_query_page(
             program,
             parameters,
             prior,
-            &mut view,
             policy,
             policy_shape,
             proof,
@@ -1945,6 +1928,8 @@ const fn corrupt() -> StorageError {
 
 #[cfg(test)]
 mod tests {
+    mod policy_delegation;
+
     use std::path::PathBuf;
     use std::sync::Arc;
 

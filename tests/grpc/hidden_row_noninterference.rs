@@ -85,6 +85,27 @@ contract HiddenRowNoninterference version 1 {
     conflict_key (row_id)
   }
 
+  entity SeedItemTag {
+    key (tag: string<16>)
+    field viewer_id: uuid
+  }
+  aggregate SeedItemTagInput {
+    root SeedItemTag
+    partition_by tag
+    conflict_key (tag)
+  }
+
+  entity SeedItemNote {
+    key (note_id: u64)
+    field row_id: u64
+    field viewer_id: uuid
+  }
+  aggregate SeedItemNoteInput {
+    root SeedItemNote
+    partition_by note_id
+    conflict_key (note_id)
+  }
+
   entity SeedPublicItem {
     key (row_id: u64)
     field score: i64
@@ -142,6 +163,39 @@ contract HiddenRowNoninterference version 1 {
     allow read when owner_id == principal.id
     allow create when true
     allow update when owner_id == principal.id
+  }
+
+  entity ItemTag {
+    key (org_id: uuid, tag: string<16>)
+    field viewer_id: uuid
+  }
+
+  aggregate ItemTags {
+    root ItemTag
+    partition_by org_id
+    conflict_key (org_id)
+  }
+
+  row policy ItemTagAccess on ItemTag {
+    allow read when viewer_id == principal.id
+    allow create when true
+  }
+
+  entity ItemNote {
+    key (org_id: uuid, row_id: u64, note_id: u64)
+    field viewer_id: uuid
+    index by_item (org_id, row_id, note_id)
+  }
+
+  aggregate ItemNotes {
+    root ItemNote
+    partition_by org_id
+    conflict_key (org_id)
+  }
+
+  row policy ItemNoteAccess on ItemNote {
+    allow read when viewer_id == principal.id
+    allow create when true
   }
 
   entity TextPayloadDoc {
@@ -236,6 +290,7 @@ contract HiddenRowNoninterference version 1 {
     field owner_id: uuid
     field amount: i64
     index by_doc (org_id, doc_id)
+    delete_policy no_inbound
   }
 
   aggregate EventDocs {
@@ -248,6 +303,7 @@ contract HiddenRowNoninterference version 1 {
     allow read when owner_id == principal.id
     allow create when true
     allow update when true
+    allow delete when true
   }
 
   event DocRecorded {
@@ -300,6 +356,30 @@ contract HiddenRowNoninterference version 1 {
       set stored.title = item.title
       set stored.tag = item.tag
       set stored.score = item.score
+    }
+    return Seeded {}
+  }
+
+  bulk command SeedItemTags {
+    input request_key: string<128>
+    input org_id: uuid
+    input tags: list<SeedItemTag, 1..64>
+    idempotency_key request_key
+    for entry in tags {
+      create ItemTag(org_id, entry.tag) as stored else Exists {}
+      set stored.viewer_id = entry.viewer_id
+    }
+    return Seeded {}
+  }
+
+  bulk command SeedItemNotes {
+    input request_key: string<128>
+    input org_id: uuid
+    input notes: list<SeedItemNote, 1..1024> aggregate_bytes <= 1048576
+    idempotency_key request_key
+    for entry in notes {
+      create ItemNote(org_id, entry.row_id, entry.note_id) as stored else Exists {}
+      set stored.viewer_id = entry.viewer_id
     }
     return Seeded {}
   }
@@ -409,6 +489,15 @@ contract HiddenRowNoninterference version 1 {
       set doc.amount = entry.amount
     }
     return SeededDocs {}
+  }
+
+  command DeleteEventDoc {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: u64
+    idempotency_key request_key
+    delete EventDoc(org_id, doc_id) as doc else DocMissing {}
+    return DocDeleted {}
   }
 
   bulk command RecordEventBatch {
@@ -521,6 +610,62 @@ query PageItems(
         items: items {
             row_id
             score
+        }
+    }
+    outcomes Found
+}
+"#;
+
+const QUERY_PAGE_ITEMS_WITH_TAGS: &str = r#"
+query PageItemsWithTags(
+    $org_id: Item.org_id,
+    $limit: Limit<50>,
+    $after: Cursor?,
+) {
+    many items from Item
+        where org_id == $org_id
+        order by row_id asc
+        take $limit after $after
+
+    many tags from ItemTag
+        where org_id == $org_id && tag in distinct(items.tag)
+        take 50
+
+    return Found {
+        items: items {
+            row_id
+        }
+        tags: tags {
+            tag
+        }
+    }
+    outcomes Found
+}
+"#;
+
+const QUERY_PAGE_ITEMS_WITH_NOTES: &str = r#"
+query PageItemsWithNotes(
+    $org_id: Item.org_id,
+    $limit: Limit<50>,
+    $after: Cursor?,
+) {
+    many items from Item
+        where org_id == $org_id
+        order by row_id asc
+        take $limit after $after
+
+    many notes from ItemNote
+        for each item in items
+        where org_id == $org_id && row_id == item.row_id
+        order by note_id asc
+        take 4 per item
+
+    return Found {
+        items: items {
+            row_id
+            notes: notes {
+                note_id
+            }
         }
     }
     outcomes Found
@@ -924,13 +1069,15 @@ fn main() -> ExitCode {
     }
 }
 
-const PROOFS: [&str; 27] = [
+const PROOFS: [&str; 29] = [
     "a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress",
     "hidden_candidates_charge_no_visible_bound",
     "protected_event_pulls_charge_hidden_and_visible_work_separately",
     "contextual_hydration_has_one_hidden_work_allowance",
     "contextual_hydration_only_materializes_admitted_rows",
     "a_catalog_change_during_hydration_does_not_restart_its_hidden_allowance",
+    "a_hydrated_lease_refuses_only_commits_inside_its_read_set",
+    "a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row",
     "contextual_preparation_cannot_outlive_its_rank_view",
     "an_expired_hydrated_lease_does_not_spend_an_attempt",
     "a_new_protected_reaction_cannot_use_a_retired_trigger_bundle",
@@ -1004,6 +1151,32 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
                 .await
         {
             failures.push(format!("hydration catalog retry: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "a_hydrated_lease_refuses_only_commits_inside_its_read_set",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            regressions::a_hydrated_lease_refuses_only_commits_inside_its_read_set().await
+        {
+            failures.push(format!("hydrated lease read set: {err}"));
+        }
+    }
+
+    if should_run(
+        filter,
+        "a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            regressions::a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row().await
+        {
+            failures.push(format!(
+                "OBL-0427-7 (a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row): {err}"
+            ));
         }
     }
 
@@ -1543,6 +1716,14 @@ impl Harness {
                             source: QUERY_PAGE_ITEMS.to_owned(),
                         },
                         app_v1::NamedQuerySource {
+                            name: "PageItemsWithNotes".to_owned(),
+                            source: QUERY_PAGE_ITEMS_WITH_NOTES.to_owned(),
+                        },
+                        app_v1::NamedQuerySource {
+                            name: "PageItemsWithTags".to_owned(),
+                            source: QUERY_PAGE_ITEMS_WITH_TAGS.to_owned(),
+                        },
+                        app_v1::NamedQuerySource {
                             name: "PagePublicItems".to_owned(),
                             source: QUERY_PUBLIC_PAGE.to_owned(),
                         },
@@ -1690,6 +1871,8 @@ impl Harness {
         }
         for query_name in [
             "PageItems",
+            "PageItemsWithTags",
+            "PageItemsWithNotes",
             "CountItems",
             "CandidateSortItems",
             "LiveItems",
@@ -1772,13 +1955,25 @@ impl Harness {
             .get();
 
         let row_policy = if protected {
-            use v1::CapabilityRowPolicyOperation::{Create, Read, Update};
+            use v1::CapabilityRowPolicyOperation::{Create, Delete, Read, Update};
             let mut policies = vec![
                 v1::CapabilityRowPolicyBinding {
                     contract_lineage: lineage.clone(),
                     policy_name: "ItemAccess".to_owned(),
                     entity_type_id: entity_id("Item"),
                     operations: vec![Read as i32, Create as i32, Update as i32],
+                },
+                v1::CapabilityRowPolicyBinding {
+                    contract_lineage: lineage.clone(),
+                    policy_name: "ItemTagAccess".to_owned(),
+                    entity_type_id: entity_id("ItemTag"),
+                    operations: vec![Read as i32, Create as i32],
+                },
+                v1::CapabilityRowPolicyBinding {
+                    contract_lineage: lineage.clone(),
+                    policy_name: "ItemNoteAccess".to_owned(),
+                    entity_type_id: entity_id("ItemNote"),
+                    operations: vec![Read as i32, Create as i32],
                 },
                 v1::CapabilityRowPolicyBinding {
                     contract_lineage: lineage.clone(),
@@ -1796,7 +1991,7 @@ impl Harness {
                     contract_lineage: lineage.clone(),
                     policy_name: "EventDocAccess".to_owned(),
                     entity_type_id: entity_id("EventDoc"),
-                    operations: vec![Read as i32, Create as i32, Update as i32],
+                    operations: vec![Read as i32, Create as i32, Update as i32, Delete as i32],
                 },
                 v1::CapabilityRowPolicyBinding {
                     contract_lineage: lineage.clone(),

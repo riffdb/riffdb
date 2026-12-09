@@ -413,6 +413,8 @@ fn coordinate_request(
             {
                 return Err(EventConsumerPortError::Integrity);
             }
+            let read_set = riffdb_storage_api::HydrationReadSetV1::new(proof.read_scopes)
+                .ok_or(EventConsumerPortError::Integrity)?;
             #[cfg(feature = "test-fixtures")]
             let expires_at = prepared.lease.expires_at;
             #[cfg(feature = "test-fixtures")]
@@ -427,6 +429,7 @@ fn coordinate_request(
                         serving_version: proof.serving_version,
                         capability_id: proof.capability_id,
                         capability_revision: proof.capability_revision,
+                        read_set,
                     },
                     || {
                         #[cfg(feature = "test-fixtures")]

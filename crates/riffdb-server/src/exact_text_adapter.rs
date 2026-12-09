@@ -3449,6 +3449,9 @@ fn refresh_registered_tokenized_slots(
                 }
                 epochs.source_pin = next_pin;
                 *state = TokenizedTextSlotState::Ready(epochs);
+                drop(state);
+                #[cfg(feature = "test-fixtures")]
+                observe_test_point(TestPoint::AfterSelection, &slot.checkpoint, Some(head));
             }
             Ok(None) | Err(RebuildFailure::Transient) => {}
             Err(RebuildFailure::BoundExceeded(prior_generation)) => {

@@ -65,6 +65,14 @@ priority = 100
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.overrides]]
+# This daemon proof seeds four full hidden-work ceilings of root rows and
+# notes under Group durability. Reserve the runner as for OBL-0427-1.
+filter = 'binary_id(=riffdb-server::hidden_row_noninterference) & test(=a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row)'
+threads-required = "num-test-threads"
+priority = 100
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.ci.overrides]]
 # This daemon proof seeds 25,004 single-command hidden provenance candidates
 # under Group durability. Alone it takes about 75s; reserve the runner so
 # contention cannot push it past the ordinary limit.

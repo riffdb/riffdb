@@ -905,7 +905,7 @@ impl RedbOperationalPorts {
             || !authorized
             || !live_at(observed_at)
             || admission_head.is_some_and(|head| head != proof.context_head)
-            || consumer_application_head(view)? != Some(proof.context_head)
+            || !hydrated_reads_unchanged(view, proof.context_head, &proof.read_set)?
             || !view.serves_hydration_catalog(proof.catalog_hash, proof.serving_version)?
             || !verify_empty_prefix_anchor(view, consumer.partition_hash(), lease.event_id)?
             || match admission.as_ref() {
@@ -1657,6 +1657,49 @@ fn verify_empty_prefix_anchor(
         return Ok(false);
     }
     Err(state_error(ConsumerStateError::InvalidShape))
+}
+
+/// Maximum later commits a hydrated lease may validate instead of refusing.
+const MAX_HYDRATED_LEASE_VALIDATION_COMMITS: u64 = 64;
+
+/// Whether no command after the hydration view changed an entity it read.
+///
+/// Every command in `(context_head, head]` must carry exact entity
+/// transitions, which include deletes. Anything that cannot be decided within
+/// the bound, including a non-command sequence or a legacy capsule without
+/// transitions, answers `false` so the pull refuses and is retried.
+fn hydrated_reads_unchanged(
+    view: &dyn ConsumerView,
+    context_head: CommitSequence,
+    read_set: &riffdb_storage_api::HydrationReadSetV1,
+) -> Result<bool, StorageError> {
+    let head = consumer_application_head(view)?.ok_or_else(corrupt)?;
+    if head < context_head {
+        return Err(corrupt());
+    }
+    if head.get() - context_head.get() > MAX_HYDRATED_LEASE_VALIDATION_COMMITS {
+        return Ok(false);
+    }
+    for raw in context_head.get() + 1..=head.get() {
+        let sequence = CommitSequence::new(raw).ok_or_else(corrupt)?;
+        let Some(CommandAuthorityMember::CapsuleV2(command)) = view.command_member(sequence)?
+        else {
+            return Ok(false);
+        };
+        if command.entity_transitions().is_empty()
+            && !command.base().commit().entity_references().is_empty()
+        {
+            return Ok(false);
+        }
+        if command
+            .entity_transitions()
+            .iter()
+            .any(|transition| read_set.covers(transition.target()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn consumer_application_head(

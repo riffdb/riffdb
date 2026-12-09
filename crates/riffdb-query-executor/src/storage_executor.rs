@@ -1251,6 +1251,21 @@ where
         CoveredScanPlan::for_step(self.program, step).map(|plan| plan.map(Arc::new))
     }
 
+    /// A protected read with no hidden-work allowance left cannot tell a
+    /// visible row from a hidden one without exceeding the ceiling.
+    fn refuse_exhausted_hidden_work(
+        &self,
+        step: &QueryAccessStep,
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<(), StorageQueryViewError> {
+        if policy.is_some_and(|policy| policy.protects(step.internal_entity_id()))
+            && self.hidden_candidates >= MAX_QUERY_SCANNED_ROWS as usize
+        {
+            return Err(StorageQueryViewError::HiddenWorkCeiling);
+        }
+        Ok(())
+    }
+
     fn point_with_plan(
         &mut self,
         step: &QueryAccessStep,
@@ -1334,6 +1349,7 @@ where
             .map_err(Into::into)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_range_rows(
         &mut self,
         step: &QueryAccessStep,
@@ -1342,7 +1358,8 @@ where
         after: Option<&[u8]>,
         after_inclusive: bool,
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
-    ) -> Result<QueryScanPage, StorageError> {
+        without_lookahead: bool,
+    ) -> Result<(QueryScanPage, bool), StorageError> {
         let plan = self.materialize_plan(step)?;
         let page_limit = usize::try_from(limit).map_err(|_| limit_exceeded())?;
         let plan_ptr = Arc::as_ptr(&plan) as usize;
@@ -1435,7 +1452,7 @@ where
                         cached_target,
                         cached_epoch,
                     ));
-                    return Ok(hit);
+                    return Ok((hit, false));
                 }
                 prefetched_first_page = Some(page);
             }
@@ -1499,6 +1516,9 @@ where
         let mut rows = Vec::<QueryRow>::new();
         let mut last_page_key: Option<Vec<u8>> = None;
         let mut hidden_progress = None;
+        // ADR-0427 Amendment 3: a re-evaluated page ends at its last kept row.
+        let mut stopped_at_limit = false;
+        let mut last_hidden_before_rows = None;
         let mut physical = 0usize;
         let mut eligible = 0usize;
 
@@ -1572,7 +1592,7 @@ where
                                 )
                             })
                     }) {
-                        return Ok(hit);
+                        return Ok((hit, false));
                     }
                     if let Some(shared_entry) = lookup_shared_range_scan_rows(
                         probe_hash,
@@ -1596,7 +1616,7 @@ where
                                 guard.insert(shared_entry);
                             }
                         });
-                        return Ok(hit);
+                        return Ok((hit, false));
                     }
                     single_page_pin = Some((request, page.clone(), entries_ptr, entries_len));
                 }
@@ -1640,6 +1660,9 @@ where
                                 hidden_progress = Some(entry.key().as_bytes().to_vec());
                                 break 'ranges;
                             }
+                            if rows.is_empty() {
+                                last_hidden_before_rows = Some(entry.key().as_bytes().to_vec());
+                            }
                             continue;
                         }
                         PolicyTargetAdmission::Unprotected => None,
@@ -1673,9 +1696,19 @@ where
                         }
                         page_bytes = page_bytes.saturating_add(row_bytes);
                     }
+                    if without_lookahead && rows.len() >= effective_page_limit {
+                        stopped_at_limit = true;
+                        break 'ranges;
+                    }
                     rows.push(row);
                     if rows.len() <= effective_page_limit {
                         last_page_key = Some(entry.key().as_bytes().to_vec());
+                    }
+                    // End at the last kept row: hidden candidates after it
+                    // belong to the next page's count.
+                    if without_lookahead && rows.len() >= effective_page_limit {
+                        stopped_at_limit = true;
+                        break 'ranges;
                     }
                     if rows.len() > effective_page_limit {
                         break 'ranges;
@@ -1694,14 +1727,33 @@ where
         if effective_page_limit < page_limit {
             single_page_pin = None;
         }
-        let continuation = if has_more { last_page_key } else { None };
         let scanned_rows = u64::try_from(eligible).map_err(|_| limit_exceeded())?;
         if let Some(continuation) = hidden_progress {
             let mut page = QueryScanPage::bounded_progress(rows, epoch, scanned_rows, continuation)
                 .ok_or_else(invariant)?;
             page.predicates_verified = all_predicates_verified;
-            return Ok(page);
+            return Ok((page, false));
         }
+        if stopped_at_limit {
+            // Resume at the first row not kept: after the last kept row, or
+            // after the hidden candidates before it when none is kept.
+            let resume = if rows.is_empty() {
+                last_hidden_before_rows
+            } else {
+                last_page_key
+            };
+            let Some(resume) = resume else {
+                let mut page = QueryScanPage::policy_exact_end(rows, epoch, scanned_rows)
+                    .ok_or_else(invariant)?;
+                page.predicates_verified = all_predicates_verified;
+                return Ok((page, true));
+            };
+            let mut page = QueryScanPage::bounded_progress(rows, epoch, scanned_rows, resume)
+                .ok_or_else(invariant)?;
+            page.predicates_verified = all_predicates_verified;
+            return Ok((page, false));
+        }
+        let continuation = if has_more { last_page_key } else { None };
         if all_predicates_verified
             && let Some((request, page_pin, entries_ptr, entries_len)) = single_page_pin
         {
@@ -1747,7 +1799,7 @@ where
                     guard.insert(entry);
                 }
             });
-            return Ok(scan_page);
+            return Ok((scan_page, false));
         }
         let mut scan_page = match continuation {
             Some(continuation) => {
@@ -1759,7 +1811,7 @@ where
             }
         };
         scan_page.predicates_verified = all_predicates_verified;
-        Ok(scan_page)
+        Ok((scan_page, false))
     }
 
     fn read_covered_rows(
@@ -2452,11 +2504,103 @@ where
         after_inclusive: bool,
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     ) -> Result<QueryScanPage, Self::Error> {
-        let page = self.read_range_rows(step, predicates, limit, after, after_inclusive, policy)?;
+        self.refuse_exhausted_hidden_work(step, policy)?;
+        let (page, _) = self.read_range_rows(
+            step,
+            predicates,
+            limit,
+            after,
+            after_inclusive,
+            policy,
+            false,
+        )?;
         if self.complete_page_required && page.bounded_progress {
             return Err(StorageQueryViewError::HiddenWorkCeiling);
         }
         Ok(page)
+    }
+    fn scan_page_without_lookahead(
+        &mut self,
+        step: &QueryAccessStep,
+        predicates: &[BoundPredicate],
+        limit: u64,
+        after: Option<&[u8]>,
+        after_inclusive: bool,
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<QueryScanPage, Self::Error> {
+        self.refuse_exhausted_hidden_work(step, policy)?;
+        let (page, no_progress) = self.read_range_rows(
+            step,
+            predicates,
+            limit,
+            after,
+            after_inclusive,
+            policy,
+            true,
+        )?;
+        // The page keeps no row and passed no hidden candidate: its first
+        // row's reads alone reach the ceiling (ADR-0427 Amendment 3).
+        if no_progress || (self.complete_page_required && page.bounded_progress) {
+            return Err(StorageQueryViewError::HiddenWorkCeiling);
+        }
+        Ok(page)
+    }
+    fn observe_index_epoch(
+        &mut self,
+        step: &QueryAccessStep,
+        predicates: &[BoundPredicate],
+    ) -> Result<Option<u64>, Self::Error> {
+        let plan = self.materialize_plan(step)?;
+        let partition_value = partition_value_at(
+            self.program,
+            step,
+            predicates,
+            plan.partition_predicate_index,
+        )?;
+        let index_id = step.internal_index_id().ok_or_else(invariant)?;
+        let coerced = coerce_point_key_component_value(
+            step.internal_partition_key_schema(),
+            0,
+            partition_value.clone(),
+        )
+        .ok_or_else(invariant)?;
+        let partition = step
+            .internal_partition_key_schema()
+            .encode_partition(std::slice::from_ref(&coerced))
+            .map_err(|_| invariant())?;
+        Ok(Some(self.snapshot.index_epoch(
+            &PartitionIndexTarget::new(partition, index_id),
+        )?))
+    }
+    fn hidden_work_mark(&self) -> usize {
+        self.hidden_candidates
+    }
+    fn restore_hidden_work(&mut self, mark: usize) {
+        self.hidden_candidates = mark;
+    }
+    fn dependent_point_batch_until_hidden_ceiling(
+        &mut self,
+        step: &QueryAccessStep,
+        predicates: &[Vec<BoundPredicate>],
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<(Vec<Option<QueryRow>>, bool), Self::Error> {
+        if !matches!(
+            step.access(),
+            QueryAccessKind::DependentPointBatch { .. }
+                | QueryAccessKind::CandidateRootHydration { .. }
+        ) {
+            return Err(invariant().into());
+        }
+        let plan = self.materialize_plan(step)?;
+        let mut observations = Vec::with_capacity(predicates.len());
+        for predicates in predicates {
+            match self.point_with_plan(step, predicates, &plan, policy) {
+                Ok(observation) => observations.push(observation),
+                Err(StorageQueryViewError::HiddenWorkCeiling) => return Ok((observations, true)),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((observations, false))
     }
     fn scan_covered(
         &mut self,
