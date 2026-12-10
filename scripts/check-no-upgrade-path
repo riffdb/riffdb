@@ -45,6 +45,9 @@ from lib.rust_production_source import gated_lines, gated_modules, source_views,
 
 ROOT = Path(__file__).resolve().parent.parent
 SELF = "scripts/check-no-upgrade-path"
+# Its retired-artifact list names what ADR-0399 decision 8 deleted, so that
+# a record naming one as history is not a missing artifact. It keeps none.
+RETIRED_ARTIFACT_REGISTRY = "scripts/check-named-artifacts"
 
 SCANNED_PREFIXES = (
     "crates/",
@@ -165,7 +168,7 @@ def reserved_catalog_readers(root: Path, names: list[str]) -> list[str]:
 
 
 def scanned(name: str) -> bool:
-    if name == SELF:
+    if name in (SELF, RETIRED_ARTIFACT_REGISTRY):
         return False
     if Path(name).suffix not in TEXT_SUFFIXES:
         return False
@@ -235,6 +238,7 @@ def self_test() -> None:
             "fixtures/compatibility/release-pairs-v1.json": clean_pairs,
             "docs/architecture/history.md": "riffdbd --convert-storage was removed\n",
             "crates/c/src/lib.rs": "fn readable_format_upgrade_receipt_versions() {}\n",
+            RETIRED_ARTIFACT_REGISTRY: '  "scripts/build-previous-binaries",\n',
         }
         files.update(extra)
         for name, body in files.items():
