@@ -47302,3 +47302,33 @@ work_packages:
     interface_safety: No request, option or configuration is added; an internal error becomes the existing typed refusal.
     scale: The fix adds no per-request work beyond the existing control-plane ownership check.
   human_review_triggers: *id001
+- id: WP-1036
+  name: The online cutover hold-deadline proof counts proposal attempts deterministically under load
+  tier: internal
+  depends_on: [WP-1031]
+  objective: Under full CI-profile contention, online_migration_cutover_matrix
+    hold_deadline::attempts_ending_before_proposed_pause_with_the_cause_in_status failed its
+    "exactly ten attempts were made before the pause" assertion
+    (tests/storage_recovery/online_cutover_hold_deadline.rs line 1097) after 329 seconds, against
+    about 275 seconds in passing runs. It passed three of three runs alone. Find whether the
+    deadline, the attempt counting or the barrier files depend on wall-clock progress under load,
+    and make the attempt count deterministic without changing the cutover's hold, proposal or
+    withdrawal behavior.
+  requirements: [MIG-022]
+  required_adrs: [ADR-0380]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/riffdb-server/**
+  - crates/riffdb-service/**
+  - tests/**
+  deliverables:
+  - "A deterministic reproduction of the schedule that ends the proof with an attempt count other than ten, using explicit hooks or barriers rather than load."
+  - "The fix, with the reproduction run RED then GREEN, and the proof's attempt count shown to be exact on every schedule it covers."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1036
+  exit_gate: The deterministic reproduction passes, and the hold-deadline proof passes repeatedly
+    under the CI profile alongside the full riffdb-server suite.
+  standing_design_tests:
+    interface_safety: No request, option or configuration is added; only test determinism and, if needed, a fixture-only hook change.
+    scale: The fix adds no work to the cutover's production path.
+  human_review_triggers: *id001
