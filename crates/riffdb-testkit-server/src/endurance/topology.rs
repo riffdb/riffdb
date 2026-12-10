@@ -849,7 +849,7 @@ fn line_topology(text: &str, out: &mut Vec<Finding>) {
 /// extension or encoding. Gzip and zlib are decompressed, UTF-16 is
 /// decoded, base64 is decoded as a whole file and as any JSON string value,
 /// and a JSON document held in a string is parsed, each to
-/// [`MAX_DECODE_DEPTH`] and [`DECODE_BUDGET`] in all. Every topology-shaped
+/// `MAX_DECODE_DEPTH` and `DECODE_BUDGET` in all. Every topology-shaped
 /// value the text holds is found by content at any depth (a JSON document,
 /// JSON lines, a JSON object embedded in other text), as is a whole object
 /// or a fragment (a machine, a disk, a placement); a YAML- or TOML-keyed
