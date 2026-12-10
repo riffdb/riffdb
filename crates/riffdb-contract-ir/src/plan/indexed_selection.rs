@@ -7,7 +7,7 @@ use super::*;
 pub const MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1: usize = 16;
 
 /// Server-owned inspection ceiling per indexed selection walk (`ADR-0425` decision 3).
-pub const MAX_SELECTION_POLICY_INSPECTIONS_V1: usize = 256;
+pub use riffdb_types::MAX_SELECTION_POLICY_INSPECTIONS_V1;
 
 /// Closed selector mode for an indexed `mutate` binding (`ADR-0264`, `ADR-0333`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

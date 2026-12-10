@@ -16,8 +16,8 @@ use riffdb_query_executor::QueryResultValue;
 use riffdb_types::{
     ActorId, CapabilityId, CommandId, CommitSequence, DatabaseId, DigestKeyId, EventConsumerName,
     EventDeliveryAttempt, EventId, EventLeaseToken, HashDomain, KeyedHashDomain,
-    QueryParameterHash, ReactiveModuleHash, ReactiveOperationHash, ReactiveOperationName,
-    RequestId, Timestamp, hash, keyed_hash_secret,
+    MAX_COMMAND_EVENT_INTENTS_V1, QueryParameterHash, ReactiveModuleHash, ReactiveOperationHash,
+    ReactiveOperationName, RequestId, Timestamp, hash, keyed_hash_secret,
 };
 
 use crate::{
@@ -482,6 +482,8 @@ pub const MAX_CONTEXTUAL_CAUSATION_TOKEN_BYTES: usize = 1_024;
 /// Version 2 binds the capability that pulled the item by its identity as
 /// well as its revision (ADR-0080 amendment); version 1 tokens are refused.
 const CAUSATION_VERSION_V2: u8 = 2;
+// Version 3 carries a public rank and authenticates the stored ordinal separately.
+const CAUSATION_VERSION_V3: u8 = 3;
 const CAUSATION_KEY_ID: u32 = 1;
 const CAUSATION_MAC_BYTES: usize = 32;
 
@@ -496,6 +498,7 @@ pub struct ContextualCausationClaimsV2 {
     parameter_hash: QueryParameterHash,
     consumer_name: EventConsumerName,
     event_id: EventId,
+    released_event_id: Option<EventId>,
     attempt: EventDeliveryAttempt,
     lease_token: EventLeaseToken,
     principal_id: ActorId,
@@ -539,6 +542,7 @@ impl ContextualCausationClaimsV2 {
             parameter_hash,
             consumer_name,
             event_id,
+            released_event_id: None,
             attempt,
             lease_token,
             principal_id,
@@ -548,6 +552,21 @@ impl ContextualCausationClaimsV2 {
             expires_at,
             root_request_id,
         })
+    }
+
+    /// Binds the caller-visible coordinate using the same durable event identity.
+    pub(crate) fn with_released_event_id(
+        mut self,
+        released: EventId,
+    ) -> Result<Self, ContextualCausationError> {
+        if self.event_id.commit_sequence() != released.commit_sequence()
+            || released.event_ordinal() > self.event_id.event_ordinal()
+            || self.event_id.event_ordinal() as usize >= MAX_COMMAND_EVENT_INTENTS_V1
+        {
+            return Err(ContextualCausationError);
+        }
+        self.released_event_id = Some(released);
+        Ok(self)
     }
 
     /// Exact database identity.
@@ -726,6 +745,11 @@ impl ContextualCausationTokenCodec {
         claims: &ContextualCausationClaimsV2,
     ) -> Result<ContextualCausationToken, ContextualCausationError> {
         let mut bytes = encode_claims(claims)?;
+        if claims.released_event_id.is_some() {
+            let mut ordinal_input = stored_ordinal_mac_input(&bytes);
+            ordinal_input.extend_from_slice(&claims.event_id.event_ordinal().to_be_bytes());
+            bytes.extend_from_slice(&self.0.seal_mac(&ordinal_input));
+        }
         let mac = self.0.seal_mac(&bytes);
         bytes.extend_from_slice(&mac);
         ContextualCausationToken::checked(bytes)
@@ -764,8 +788,51 @@ impl ContextualCausationTokenCodec {
         if !self.0.verifies_mac(payload, supplied) {
             return Err(ContextualCausationError);
         }
-        decode_claims(payload)
+        match payload.first() {
+            Some(&CAUSATION_VERSION_V2) => decode_claims(payload, CAUSATION_VERSION_V2),
+            Some(&CAUSATION_VERSION_V3) => self.open_protected(payload),
+            _ => Err(ContextualCausationError),
+        }
     }
+
+    fn open_protected(
+        &self,
+        payload: &[u8],
+    ) -> Result<ContextualCausationClaimsV2, ContextualCausationError> {
+        let split = payload
+            .len()
+            .checked_sub(CAUSATION_MAC_BYTES)
+            .ok_or(ContextualCausationError)?;
+        let (claims_bytes, ordinal_mac) = payload.split_at(split);
+        let ordinal_mac: &[u8; 32] = ordinal_mac
+            .try_into()
+            .map_err(|_| ContextualCausationError)?;
+        let mut claims = decode_claims(claims_bytes, CAUSATION_VERSION_V3)?;
+        let released = claims.event_id;
+        let limit =
+            u32::try_from(MAX_COMMAND_EVENT_INTENTS_V1).map_err(|_| ContextualCausationError)?;
+        // The outer MAC has already authenticated this token. Recover the
+        // physical ordinal only within the maximum event count of one command.
+        let mut input = stored_ordinal_mac_input(claims_bytes);
+        let ordinal_offset = input.len();
+        for ordinal in released.event_ordinal()..limit {
+            input.truncate(ordinal_offset);
+            input.extend_from_slice(&ordinal.to_be_bytes());
+            if self.0.verifies_mac(&input, ordinal_mac) {
+                claims.event_id = EventId::new(released.commit_sequence(), ordinal);
+                return claims.with_released_event_id(released);
+            }
+        }
+        Err(ContextualCausationError)
+    }
+}
+
+fn stored_ordinal_mac_input(claims_bytes: &[u8]) -> Vec<u8> {
+    let domain = b"riffdb.contextual-causation.v3.stored-ordinal\0";
+    let mut input = Vec::with_capacity(domain.len() + claims_bytes.len() + size_of::<u32>());
+    input.extend_from_slice(domain);
+    input.extend_from_slice(claims_bytes);
+    input
 }
 
 /// Generated idempotency value for the command's direct supported input.
@@ -896,7 +963,12 @@ fn encode_claims(
     claims: &ContextualCausationClaimsV2,
 ) -> Result<Vec<u8>, ContextualCausationError> {
     let mut bytes = Vec::new();
-    bytes.push(CAUSATION_VERSION_V2);
+    let (version, position) = claims
+        .released_event_id
+        .map_or((CAUSATION_VERSION_V2, claims.event_id), |released| {
+            (CAUSATION_VERSION_V3, released)
+        });
+    bytes.push(version);
     bytes.extend_from_slice(claims.database_id.as_bytes());
     bytes.extend_from_slice(&claims.history_incarnation.to_be_bytes());
     bytes.extend_from_slice(claims.module_hash.as_bytes());
@@ -904,8 +976,8 @@ fn encode_claims(
     push_bytes(&mut bytes, claims.operation_name.as_str().as_bytes())?;
     bytes.extend_from_slice(claims.parameter_hash.as_bytes());
     push_bytes(&mut bytes, claims.consumer_name.as_bytes())?;
-    bytes.extend_from_slice(&claims.event_id.commit_sequence().get().to_be_bytes());
-    bytes.extend_from_slice(&claims.event_id.event_ordinal().to_be_bytes());
+    bytes.extend_from_slice(&position.commit_sequence().get().to_be_bytes());
+    bytes.extend_from_slice(&position.event_ordinal().to_be_bytes());
     bytes.push(claims.attempt.get());
     bytes.extend_from_slice(claims.lease_token.as_bytes());
     push_bytes(&mut bytes, claims.principal_id.as_str().as_bytes())?;
@@ -915,14 +987,15 @@ fn encode_claims(
     bytes.extend_from_slice(&claims.expires_at.seconds().to_be_bytes());
     bytes.extend_from_slice(&claims.expires_at.nanoseconds().to_be_bytes());
     bytes.extend_from_slice(claims.root_request_id.as_bytes());
-    (bytes.len() + CAUSATION_MAC_BYTES <= MAX_CONTEXTUAL_CAUSATION_TOKEN_BYTES)
-        .then_some(bytes)
-        .ok_or(ContextualCausationError)
+    Ok(bytes)
 }
 
-fn decode_claims(payload: &[u8]) -> Result<ContextualCausationClaimsV2, ContextualCausationError> {
+fn decode_claims(
+    payload: &[u8],
+    version: u8,
+) -> Result<ContextualCausationClaimsV2, ContextualCausationError> {
     let mut cursor = Decoder::new(payload);
-    if cursor.u8()? != CAUSATION_VERSION_V2 {
+    if cursor.u8()? != version {
         return Err(ContextualCausationError);
     }
     let database_id =
@@ -1060,6 +1133,22 @@ mod tests {
         let claims = claims();
         let sealed = codec.seal(&claims).expect("sealed token");
         assert_eq!(codec.open(&sealed), Ok(claims.clone()), "version 2 opens");
+
+        let released = EventId::new(claims.event_id().commit_sequence(), 0);
+        let protected_claims = claims
+            .clone()
+            .with_released_event_id(released)
+            .expect("protected claims");
+        let protected = codec.seal(&protected_claims).expect("protected token");
+        assert_eq!(protected.as_bytes()[0], CAUSATION_VERSION_V3);
+        assert_eq!(codec.open(&protected), Ok(protected_claims));
+        let mut forged = protected.as_bytes().to_vec();
+        let proof_byte = forged.len() - 2 * CAUSATION_MAC_BYTES;
+        forged[proof_byte] ^= 1;
+        assert_eq!(
+            codec.open(&ContextualCausationToken::checked(forged).expect("bounded")),
+            Err(ContextualCausationError),
+        );
 
         // The version-1 layout: no capability identity, sealed with the
         // current key, so only its version separates it from a valid token.

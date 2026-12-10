@@ -25,6 +25,8 @@ mod auth_adapters;
 mod clocks;
 mod cluster_administration;
 mod columnar_adapter;
+#[cfg(feature = "test-fixtures")]
+mod columnar_lifecycle_probe;
 mod columnar_worker;
 mod config;
 mod connection_auth;
@@ -129,7 +131,26 @@ pub mod test_fixtures {
     }
 
     pub use crate::archive_worker::install_archive_progress_probe;
+    pub use crate::columnar_lifecycle_probe::{
+        install_columnar_lifecycle_probe, install_projection_status_probe,
+    };
+    pub use crate::consumer_adapter::{
+        install_contextual_lease_prepared_probe, install_hydrated_lease_expiry_probe,
+        install_protected_lease_validation_probe,
+    };
+    pub use crate::exact_text_probe::install_exact_provider_policy_read_probe;
     pub use crate::exact_text_probe::{ExactProviderTestPoint, install_exact_provider_probe};
+
+    /// Holds unrelated provider work in a process fixture without allocating its payload.
+    pub fn reserve_exact_provider_fixture_work(
+        bytes: u64,
+    ) -> Result<
+        riffdb_types::exact_provider_budget_v1::Reservation,
+        riffdb_types::exact_provider_budget_v1::BudgetUnavailable,
+    > {
+        crate::exact_provider_graph::process_budget().reserve(bytes)
+    }
+
     pub use crate::follower_online_migration::{
         FollowerBackfillTestPoint, install_follower_backfill_probe,
     };
@@ -137,6 +158,7 @@ pub mod test_fixtures {
     pub use crate::maintenance_status_probe::{
         MaintenanceStatusTestPoint, install_maintenance_status_probe, set_terminal_release_wait,
     };
+    pub use crate::notifications::install_commit_notification_read_probe;
     pub use crate::online_cutover_probe::{
         OnlineCutoverTestPoint, credit_cutover_park, install_online_cutover_probe,
     };

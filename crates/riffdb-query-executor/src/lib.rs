@@ -5,6 +5,7 @@
 mod event_candidate_prefix;
 mod exact_result_set;
 mod page_budget;
+mod query_scan_page;
 mod stddev_u256;
 mod storage_executor;
 #[doc(hidden)]
@@ -17,6 +18,7 @@ use stddev_u256::{
 
 pub use exact_result_set::*;
 pub use page_budget::*;
+pub use query_scan_page::QueryScanPage;
 pub use storage_executor::*;
 pub use tokenized_text::*;
 
@@ -1192,30 +1194,6 @@ impl QueryStepRows {
     }
 }
 
-/// Owned result of one bounded index access inside the current read view.
-#[derive(Clone, Debug)]
-pub struct QueryScanPage {
-    rows: Vec<QueryRow>,
-    pub(crate) shared_rows: Option<Arc<[QueryRow]>>,
-    epoch: u64,
-    scanned_rows: u64,
-    point_reads: u64,
-    continuation: Option<Vec<u8>>,
-    pub(crate) predicates_verified: bool,
-}
-
-impl PartialEq for QueryScanPage {
-    fn eq(&self, other: &Self) -> bool {
-        self.rows_slice() == other.rows_slice()
-            && self.epoch == other.epoch
-            && self.scanned_rows == other.scanned_rows
-            && self.point_reads == other.point_reads
-            && self.continuation == other.continuation
-    }
-}
-
-impl Eq for QueryScanPage {}
-
 /// One complete, policy-filtered long-pattern candidate population observed at an exact epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LongPatternCandidateBatch {
@@ -1364,147 +1342,6 @@ impl LongPatternCandidateBatch {
     }
 }
 
-impl QueryScanPage {
-    #[inline]
-    pub(crate) fn rows_slice(&self) -> &[QueryRow] {
-        match &self.shared_rows {
-            Some(shared) => shared,
-            None => &self.rows,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn rows_len(&self) -> usize {
-        self.rows_slice().len()
-    }
-
-    #[inline]
-    pub(crate) fn into_step_rows(self) -> QueryStepRows {
-        match self.shared_rows {
-            Some(shared) => QueryStepRows::Shared(shared),
-            None => QueryStepRows::Owned(self.rows),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn into_rows_vec(self) -> Vec<QueryRow> {
-        match self.shared_rows {
-            Some(shared) => shared.as_ref().to_vec(),
-            None => self.rows,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn shared_verified(
-        shared_rows: Arc<[QueryRow]>,
-        epoch: u64,
-        scanned_rows: u64,
-        point_reads: u64,
-        continuation: Option<Vec<u8>>,
-    ) -> Option<Self> {
-        (continuation
-            .as_ref()
-            .is_none_or(|value| !value.is_empty() && value.len() <= MAX_QUERY_CONTINUATION_BYTES)
-            && (continuation.is_none() || scanned_rows > 0))
-            .then_some(Self {
-                rows: Vec::new(),
-                shared_rows: Some(shared_rows),
-                epoch,
-                scanned_rows,
-                point_reads,
-                continuation,
-                predicates_verified: true,
-            })
-    }
-
-    /// Constructs an exact-end page.
-    #[must_use]
-    pub fn exact_end(rows: Vec<QueryRow>, epoch: u64) -> Self {
-        let work = rows.len() as u64;
-        Self {
-            scanned_rows: work,
-            point_reads: work,
-            rows,
-            shared_rows: None,
-            epoch,
-            continuation: None,
-            predicates_verified: false,
-        }
-    }
-
-    /// Constructs an exact-end policy-filtered page while retaining physical
-    /// candidate work. Denied rows never enter `rows`, but they remain charged
-    /// to the compiler-bounded scan ceiling.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn policy_exact_end(rows: Vec<QueryRow>, epoch: u64, scanned_rows: u64) -> Option<Self> {
-        let point_reads = rows.len() as u64;
-        (scanned_rows >= point_reads).then_some(Self {
-            rows,
-            shared_rows: None,
-            epoch,
-            scanned_rows,
-            point_reads,
-            continuation: None,
-            predicates_verified: false,
-        })
-    }
-
-    /// Constructs a non-final page with explicit physical progress.
-    ///
-    /// Construction does not enforce `MAX_QUERY_SCANNED_ROWS`; the closed
-    /// executor classifies an over-scan as [`QueryExecutionError::BoundExceeded`]
-    /// so adapters never map a knowable page bound into an integrity fault.
-    pub fn continued(
-        rows: Vec<QueryRow>,
-        epoch: u64,
-        scanned_rows: u64,
-        continuation: Vec<u8>,
-    ) -> Option<Self> {
-        let point_reads = rows.len() as u64;
-        (!continuation.is_empty()
-            && continuation.len() <= MAX_QUERY_CONTINUATION_BYTES
-            && scanned_rows > 0)
-            .then_some(Self {
-                rows,
-                shared_rows: None,
-                epoch,
-                scanned_rows,
-                point_reads,
-                continuation: Some(continuation),
-                predicates_verified: false,
-            })
-    }
-
-    /// Constructs one backend-reported page for conformance and fault tests.
-    ///
-    /// The executor independently reconciles these counts with the returned
-    /// rows and the plan fuel; this constructor intentionally performs only
-    /// structural bounds checks (not the scan ceiling).
-    #[doc(hidden)]
-    pub fn reported(
-        rows: Vec<QueryRow>,
-        epoch: u64,
-        scanned_rows: u64,
-        point_reads: u64,
-        continuation: Option<Vec<u8>>,
-    ) -> Option<Self> {
-        (continuation
-            .as_ref()
-            .is_none_or(|value| !value.is_empty() && value.len() <= MAX_QUERY_CONTINUATION_BYTES)
-            && (continuation.is_none() || scanned_rows > 0))
-            .then_some(Self {
-                rows,
-                shared_rows: None,
-                epoch,
-                scanned_rows,
-                point_reads,
-                continuation,
-                predicates_verified: false,
-            })
-    }
-}
-
 pub use page_budget::QueryExecutionFuel;
 
 /// Closed backend fault classification retained below the safe public boundary.
@@ -1516,6 +1353,8 @@ pub enum QueryBackendFault {
     Integrity,
     /// A backend resource or semantic ceiling was exceeded.
     LimitExceeded,
+    /// A protected read reached the hidden-work ceiling without a continuation.
+    HiddenWorkCeiling,
 }
 
 /// One executed nearest-neighbor step: ranked rows plus honest scan work.
@@ -1582,6 +1421,44 @@ pub trait QueryReadView {
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     ) -> Result<QueryScanPage, Self::Error>;
 
+    // ADR-0427 Amendment 3 hooks; see `dependent_cut` for their contract.
+    #[doc(hidden)]
+    fn hidden_work_mark(&self) -> usize {
+        0
+    }
+    #[doc(hidden)]
+    fn restore_hidden_work(&mut self, _mark: usize) {}
+    #[doc(hidden)]
+    fn observe_index_epoch(
+        &mut self,
+        _step: &QueryAccessStep,
+        _predicates: &[BoundPredicate],
+    ) -> Result<Option<u64>, Self::Error> {
+        Ok(None)
+    }
+    #[doc(hidden)]
+    fn dependent_point_batch_until_hidden_ceiling(
+        &mut self,
+        step: &QueryAccessStep,
+        predicates: &[Vec<BoundPredicate>],
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<(Vec<Option<QueryRow>>, bool), Self::Error> {
+        self.dependent_point_batch(step, predicates, policy)
+            .map(|rows| (rows, false))
+    }
+    #[doc(hidden)]
+    fn scan_page_without_lookahead(
+        &mut self,
+        step: &QueryAccessStep,
+        predicates: &[BoundPredicate],
+        limit: u64,
+        after: Option<&[u8]>,
+        after_inclusive: bool,
+        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    ) -> Result<QueryScanPage, Self::Error> {
+        self.scan(step, predicates, limit, after, after_inclusive, policy)
+    }
+
     /// Executes one compiler-sealed covered positional index step.
     ///
     /// `None` means this adapter cannot prove the exact cover. The executor
@@ -1636,6 +1513,7 @@ fn map_view_error<V: QueryReadView>(view: &V, error: &V::Error) -> QueryExecutio
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
         QueryBackendFault::Integrity => QueryExecutionError::BackendIntegrity,
         QueryBackendFault::LimitExceeded => QueryExecutionError::BackendLimitExceeded,
+        QueryBackendFault::HiddenWorkCeiling => QueryExecutionError::HiddenWorkCeiling,
     }
 }
 
@@ -2115,6 +1993,7 @@ pub struct QueryOwnedSnapshot {
     covered_result: Option<CoveredQueryResultV1>,
     continuation_binding: Option<String>,
     continuation: Option<Vec<u8>>,
+    bounded_progress: bool,
     cache_pinned: bool,
 }
 
@@ -2127,6 +2006,7 @@ impl PartialEq for QueryOwnedSnapshot {
             && self.covered_result == other.covered_result
             && self.continuation_binding == other.continuation_binding
             && self.continuation == other.continuation
+            && self.bounded_progress == other.bounded_progress
     }
 }
 
@@ -2183,6 +2063,12 @@ impl QueryOwnedSnapshot {
         self.continuation.as_deref()
     }
 
+    /// Whether the snapshot stopped at the protected scan's hidden-work ceiling.
+    #[must_use]
+    pub const fn is_bounded_progress(&self) -> bool {
+        self.bounded_progress
+    }
+
     /// Binding whose ordered access produced the continuation.
     #[must_use]
     pub fn continuation_binding(&self) -> Option<&str> {
@@ -2228,6 +2114,8 @@ impl QueryOwnedSnapshot {
 /// Closed, safe executor failure classification.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryExecutionError {
+    /// A protected scan reached its hidden-work ceiling without a resumable answer.
+    HiddenWorkCeiling,
     /// Required submitted parameter is absent.
     MissingParameter {
         /// Safe parameter name.
@@ -2509,444 +2397,522 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
             .steps()
             .iter()
             .any(|step| matches!(step.access(), QueryAccessKind::LongPatternCandidate { .. }));
-    page_budget::run_adaptive_paged_execution(can_adaptive_shrink, |paged_row_cap| {
-        let prepared_plan = prepared_executor_program_plan(program);
-        let mut fuel = QueryExecutionFuel::from_cost(program.cost());
-        let mut bindings = BTreeMap::<String, QueryStepRows>::new();
-        let mut result_fields = BTreeMap::new();
-        let mut index_epochs = BTreeMap::new();
-        let mut continuation_binding = None;
-        let mut continuation = None;
-        let mut paged_bindings = BTreeSet::<String>::new();
-        let mut provider_history_incarnation = None;
-        let mut paged_rows_produced = 0usize;
-        let mut independent_sibling_bytes = 0usize;
-        let default_outcome = program
-            .surface()
-            .schemas()
-            .results()
-            .first()
-            .map(|branch| branch.name())
-            .unwrap_or("Result");
+    // ADR-0427 Amendment 3: every evaluation counts hidden work from the
+    // request's resume point; only an ordinary index root can be cut.
+    let hidden_mark = view.hidden_work_mark();
+    let dependent_cut = std::cell::Cell::new(None::<page_budget::DependentHiddenCut>);
+    let paged_binding = dependent_cut::cut_binding(program, paged_step_idx);
+    page_budget::run_adaptive_paged_execution(
+        can_adaptive_shrink,
+        dependent_cut::dependent_steps(&step_order, paged_step_idx),
+        &dependent_cut,
+        |paged_row_cap, without_lookahead| {
+            view.restore_hidden_work(hidden_mark);
+            let prepared_plan = prepared_executor_program_plan(program);
+            let mut fuel = QueryExecutionFuel::from_cost(program.cost());
+            let mut bindings = BTreeMap::<String, QueryStepRows>::new();
+            let mut result_fields = BTreeMap::new();
+            let mut index_epochs = BTreeMap::new();
+            let mut continuation_binding = None;
+            let mut continuation = None;
+            let mut bounded_progress = false;
+            let mut paged_bindings = BTreeSet::<String>::new();
+            let mut provider_history_incarnation = None;
+            let mut paged_rows_produced = 0usize;
+            let mut independent_sibling_bytes = 0usize;
+            let default_outcome = program
+                .surface()
+                .schemas()
+                .results()
+                .first()
+                .map(|branch| branch.name())
+                .unwrap_or("Result");
 
-        for &step_index in &step_order {
-            let step = &program.steps()[step_index];
-            let _sibling_budget_guard = (Some(step_index) == paged_step_idx).then(|| {
-                let sibling_bytes = estimated_result_fields_mcp_bytes_v1(&result_fields);
-                independent_sibling_bytes = sibling_bytes;
-                enter_materialized_sibling_mcp_bytes_v1(sibling_bytes)
-            });
-            fuel.step()?;
-            let mut limit = resolve_row_limit(step, parameters)?;
-            if Some(step_index) == paged_step_idx
-                && let Some(cap) = paged_row_cap
-            {
-                limit = limit.min(cap);
-            }
-            let after = prior
-                .filter(|cursor| cursor.binding == step.binding())
-                .map(|cursor| cursor.lower.as_slice());
-            let prepared_step = prepared_plan.steps.get(step_index);
-            let fallback_selected_names;
-            let selected_names: &[Arc<str>] = if let Some(prepared_step) = prepared_step {
-                &prepared_step.selected_names
-            } else {
-                fallback_selected_names = step
-                    .selected_fields()
-                    .iter()
-                    .map(|name| Arc::<str>::from(name.as_str()))
-                    .collect::<Vec<_>>();
-                &fallback_selected_names
-            };
-            if matches!(step.access(), QueryAccessKind::ExpansionIndex { .. }) {
-                execute_expansion_step(
-                    program,
-                    &prepared_plan,
-                    prepared_step,
-                    aggregates,
-                    step,
-                    parameters,
-                    after,
-                    limit,
-                    view,
-                    policy,
-                    &mut fuel,
-                    &bindings,
-                    &mut result_fields,
-                    &mut index_epochs,
-                    selected_names,
-                )?;
-                continue;
-            }
-            let (mut rows, scalar_predicates, predicates_must_match) = match step.access() {
-                riffdb_query_ir::QueryAccessKind::ExpansionIndex { .. } => {
-                    return Err(QueryExecutionError::InvalidProgram);
+            for &step_index in &step_order {
+                let step = &program.steps()[step_index];
+                let _sibling_budget_guard = (Some(step_index) == paged_step_idx).then(|| {
+                    let sibling_bytes = estimated_result_fields_mcp_bytes_v1(&result_fields);
+                    independent_sibling_bytes = sibling_bytes;
+                    enter_materialized_sibling_mcp_bytes_v1(sibling_bytes)
+                });
+                fuel.step()?;
+                let mut limit = resolve_row_limit(step, parameters)?;
+                if Some(step_index) == paged_step_idx
+                    && let Some(cap) = paged_row_cap
+                {
+                    limit = limit.min(cap);
                 }
-                riffdb_query_ir::QueryAccessKind::Point { key_fields } => {
-                    let predicates = bind_predicates(
+                let after = prior
+                    .filter(|cursor| cursor.binding == step.binding())
+                    .map(|cursor| cursor.lower.as_slice());
+                let prepared_step = prepared_plan.steps.get(step_index);
+                let fallback_selected_names;
+                let selected_names: &[Arc<str>] = if let Some(prepared_step) = prepared_step {
+                    &prepared_step.selected_names
+                } else {
+                    fallback_selected_names = step
+                        .selected_fields()
+                        .iter()
+                        .map(|name| Arc::<str>::from(name.as_str()))
+                        .collect::<Vec<_>>();
+                    &fallback_selected_names
+                };
+                if matches!(step.access(), QueryAccessKind::ExpansionIndex { .. }) {
+                    execute_expansion_step(
+                        program,
+                        &prepared_plan,
+                        prepared_step,
+                        aggregates,
                         step,
                         parameters,
+                        after,
+                        limit,
+                        view,
+                        policy,
+                        &mut fuel,
                         &bindings,
-                        program.surface().candidates(),
+                        &mut result_fields,
+                        &mut index_epochs,
+                        selected_names,
+                        paged_binding
+                            .as_deref()
+                            .map(|binding| (binding, paged_rows_produced, &dependent_cut)),
                     )?;
-                    if let Some(in_idx) = predicates
-                        .iter()
-                        .position(|predicate| predicate.operator == QueryPredicateOperator::In)
-                    {
-                        if after.is_some()
-                            || step.cardinality() != Cardinality::Many
-                            || predicates[in_idx + 1..]
-                                .iter()
-                                .any(|predicate| predicate.operator == QueryPredicateOperator::In)
+                    continue;
+                }
+                let (mut rows, scalar_predicates, predicates_must_match) = match step.access() {
+                    riffdb_query_ir::QueryAccessKind::ExpansionIndex { .. } => {
+                        return Err(QueryExecutionError::InvalidProgram);
+                    }
+                    riffdb_query_ir::QueryAccessKind::Point { key_fields } => {
+                        let predicates = bind_predicates(
+                            step,
+                            parameters,
+                            &bindings,
+                            program.surface().candidates(),
+                        )?;
+                        if let Some(in_idx) = predicates
+                            .iter()
+                            .position(|predicate| predicate.operator == QueryPredicateOperator::In)
                         {
-                            return Err(QueryExecutionError::InvalidProgram);
-                        }
-                        let CanonicalValue::List(values) = &predicates[in_idx].value else {
-                            return Err(QueryExecutionError::InvalidProgram);
-                        };
-                        let mut candidate_predicates = Vec::with_capacity(values.values().len());
-                        for item in values.values() {
-                            if matches!(
-                                item,
-                                CanonicalValue::Null
-                                    | CanonicalValue::List(_)
-                                    | CanonicalValue::Record(_)
-                                    | CanonicalValue::Vector(_)
-                            ) {
+                            if after.is_some()
+                                || step.cardinality() != Cardinality::Many
+                                || predicates[in_idx + 1..].iter().any(|predicate| {
+                                    predicate.operator == QueryPredicateOperator::In
+                                })
+                            {
                                 return Err(QueryExecutionError::InvalidProgram);
                             }
-                            let mut point_predicates = predicates.clone();
-                            point_predicates[in_idx] = BoundPredicate {
-                                field: predicates[in_idx].field.clone(),
-                                operator: QueryPredicateOperator::Equal,
-                                value: item.clone(),
+                            let CanonicalValue::List(values) = &predicates[in_idx].value else {
+                                return Err(QueryExecutionError::InvalidProgram);
                             };
-                            let mut key_values = Vec::with_capacity(key_fields.len());
-                            let mut impossible_key = false;
-                            for (position, field) in key_fields.iter().enumerate() {
-                                let raw_value = point_predicates
-                                    .iter()
-                                    .find(|predicate| {
-                                        predicate.field() == field
-                                            && predicate.operator() == QueryPredicateOperator::Equal
-                                    })
-                                    .map(|predicate| predicate.value().clone())
-                                    .ok_or(QueryExecutionError::InvalidProgram)?;
-                                if let Some(coerced) = coerce_point_key_component_value(
-                                    step.internal_entity_key_schema(),
-                                    position,
-                                    raw_value,
+                            let mut candidate_predicates =
+                                Vec::with_capacity(values.values().len());
+                            for item in values.values() {
+                                if matches!(
+                                    item,
+                                    CanonicalValue::Null
+                                        | CanonicalValue::List(_)
+                                        | CanonicalValue::Record(_)
+                                        | CanonicalValue::Vector(_)
                                 ) {
-                                    key_values.push(coerced);
-                                } else {
-                                    impossible_key = true;
-                                    break;
-                                }
-                            }
-                            if impossible_key {
-                                continue;
-                            }
-                            let encoded_key = step
-                                .internal_entity_key_schema()
-                                .encode_entity(&key_values)
-                                .map_err(|_| QueryExecutionError::InvalidProgram)?;
-                            candidate_predicates.push((encoded_key, point_predicates));
-                        }
-                        candidate_predicates
-                            .sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-                        let limit_usize = usize::try_from(limit)
-                            .map_err(|_| QueryExecutionError::BoundExceeded)?;
-                        let pred_positions =
-                            prepared_step.and_then(|s| s.predicate_positions.as_deref());
-                        let mut matched_rows =
-                            Vec::with_capacity(candidate_predicates.len().min(limit_usize));
-                        for (_, point_predicates) in &candidate_predicates {
-                            if matched_rows.len() == limit_usize {
-                                break;
-                            }
-                            if let Some(row) = view
-                                .point(step, point_predicates, policy)
-                                .map_err(|error| map_view_error(view, &error))?
-                            {
-                                if row.entity() != step.entity() {
                                     return Err(QueryExecutionError::InvalidProgram);
                                 }
-                                if predicates_match_at_positions(
-                                    &row,
-                                    point_predicates,
-                                    pred_positions,
-                                )? {
-                                    fuel.points(1)?;
-                                    matched_rows.push(row);
+                                let mut point_predicates = predicates.clone();
+                                point_predicates[in_idx] = BoundPredicate {
+                                    field: predicates[in_idx].field.clone(),
+                                    operator: QueryPredicateOperator::Equal,
+                                    value: item.clone(),
+                                };
+                                let mut key_values = Vec::with_capacity(key_fields.len());
+                                let mut impossible_key = false;
+                                for (position, field) in key_fields.iter().enumerate() {
+                                    let raw_value = point_predicates
+                                        .iter()
+                                        .find(|predicate| {
+                                            predicate.field() == field
+                                                && predicate.operator()
+                                                    == QueryPredicateOperator::Equal
+                                        })
+                                        .map(|predicate| predicate.value().clone())
+                                        .ok_or(QueryExecutionError::InvalidProgram)?;
+                                    if let Some(coerced) = coerce_point_key_component_value(
+                                        step.internal_entity_key_schema(),
+                                        position,
+                                        raw_value,
+                                    ) {
+                                        key_values.push(coerced);
+                                    } else {
+                                        impossible_key = true;
+                                        break;
+                                    }
+                                }
+                                if impossible_key {
+                                    continue;
+                                }
+                                let encoded_key = step
+                                    .internal_entity_key_schema()
+                                    .encode_entity(&key_values)
+                                    .map_err(|_| QueryExecutionError::InvalidProgram)?;
+                                candidate_predicates.push((encoded_key, point_predicates));
+                            }
+                            candidate_predicates
+                                .sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+                            let limit_usize = usize::try_from(limit)
+                                .map_err(|_| QueryExecutionError::BoundExceeded)?;
+                            let pred_positions =
+                                prepared_step.and_then(|s| s.predicate_positions.as_deref());
+                            let mut matched_rows =
+                                Vec::with_capacity(candidate_predicates.len().min(limit_usize));
+                            for (_, point_predicates) in &candidate_predicates {
+                                if matched_rows.len() == limit_usize {
+                                    break;
+                                }
+                                if let Some(row) = view
+                                    .point(step, point_predicates, policy)
+                                    .map_err(|error| map_view_error(view, &error))?
+                                {
+                                    if row.entity() != step.entity() {
+                                        return Err(QueryExecutionError::InvalidProgram);
+                                    }
+                                    if predicates_match_at_positions(
+                                        &row,
+                                        point_predicates,
+                                        pred_positions,
+                                    )? {
+                                        fuel.points(1)?;
+                                        matched_rows.push(row);
+                                    }
                                 }
                             }
+                            (QueryStepRows::Owned(matched_rows), None, false)
+                        } else {
+                            fuel.points(1)?;
+                            (
+                                QueryStepRows::Owned(
+                                    view.point(step, &predicates, policy)
+                                        .map_err(|error| map_view_error(view, &error))?
+                                        .into_iter()
+                                        .collect::<Vec<_>>(),
+                                ),
+                                Some(predicates),
+                                false,
+                            )
                         }
-                        (QueryStepRows::Owned(matched_rows), None, false)
-                    } else {
-                        fuel.points(1)?;
-                        (
-                            QueryStepRows::Owned(
-                                view.point(step, &predicates, policy)
-                                    .map_err(|error| map_view_error(view, &error))?
-                                    .into_iter()
-                                    .collect::<Vec<_>>(),
-                            ),
-                            Some(predicates),
-                            false,
-                        )
                     }
-                }
-                riffdb_query_ir::QueryAccessKind::DependentPointBatch {
-                    source_binding,
-                    source_field,
-                    ..
-                } => {
-                    if after.is_some() {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                    let predicates = bind_dependent_point_batch(
-                        step,
-                        parameters,
-                        &bindings,
+                    riffdb_query_ir::QueryAccessKind::DependentPointBatch {
                         source_binding,
                         source_field,
-                        limit,
-                    )?;
-                    let key_count = u64::try_from(predicates.len())
-                        .map_err(|_| QueryExecutionError::BoundExceeded)?;
-                    fuel.dependent_keys(key_count)?;
-                    let observations = view
-                        .dependent_point_batch(step, &predicates, policy)
-                        .map_err(|error| map_view_error(view, &error))?;
-                    if observations.len() != predicates.len() {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                    fuel.points(
-                        u64::try_from(observations.len())
-                            .map_err(|_| QueryExecutionError::BoundExceeded)?,
-                    )?;
-                    if observations.iter().any(Option::is_none) {
-                        if let Some(outcome) = step.absence_outcome() {
-                            let outcome = outcome.to_owned();
-                            return finish_snapshot(
-                                &mut fuel,
-                                QueryOwnedSnapshot {
-                                    application_head: view.application_head(),
-                                    index_epochs,
-                                    outcome,
-                                    fields: Arc::new(BTreeMap::new()),
-                                    covered_result: None,
-                                    continuation_binding: None,
-                                    continuation: None,
-                                    cache_pinned: false,
-                                },
-                            )
-                            .map(|snapshot| (snapshot, 0, independent_sibling_bytes));
-                        }
-                        if !step.distinct_dependent_keys() {
+                        ..
+                    } => {
+                        if after.is_some() {
                             return Err(QueryExecutionError::InvalidProgram);
                         }
-                    }
-                    let pred_positions =
-                        prepared_step.and_then(|s| s.predicate_positions.as_deref());
-                    let rows = observations
-                        .into_iter()
-                        .zip(&predicates)
-                        .filter_map(|(row, predicates)| row.map(|row| (row, predicates)))
-                        .map(|(row, predicates)| {
-                            if row.entity() != step.entity()
-                                || !predicates_match_at_positions(&row, predicates, pred_positions)?
-                            {
+                        let (predicates, key_values) = bind_dependent_point_batch(
+                            step,
+                            parameters,
+                            &bindings,
+                            source_binding,
+                            source_field,
+                            limit,
+                        )?;
+                        let key_count = u64::try_from(predicates.len())
+                            .map_err(|_| QueryExecutionError::BoundExceeded)?;
+                        fuel.dependent_keys(key_count)?;
+                        let observations = if policy.is_some()
+                            && paged_binding.as_deref() == Some(source_binding.as_str())
+                        {
+                            dependent_cut::read_dependent_points_in_root_order(
+                                view,
+                                step,
+                                &predicates,
+                                &key_values,
+                                bindings
+                                    .get(source_binding)
+                                    .ok_or(QueryExecutionError::InvalidProgram)?,
+                                source_field,
+                                policy,
+                                paged_rows_produced,
+                                &dependent_cut,
+                            )?
+                        } else {
+                            view.dependent_point_batch(step, &predicates, policy)
+                                .map_err(|error| map_view_error(view, &error))?
+                        };
+                        if observations.len() != predicates.len() {
+                            return Err(QueryExecutionError::InvalidProgram);
+                        }
+                        fuel.points(
+                            u64::try_from(observations.len())
+                                .map_err(|_| QueryExecutionError::BoundExceeded)?,
+                        )?;
+                        if observations.iter().any(Option::is_none) {
+                            if let Some(outcome) = step.absence_outcome() {
+                                let outcome = outcome.to_owned();
+                                return finish_snapshot(
+                                    &mut fuel,
+                                    QueryOwnedSnapshot {
+                                        application_head: view.application_head(),
+                                        index_epochs,
+                                        outcome,
+                                        fields: Arc::new(BTreeMap::new()),
+                                        covered_result: None,
+                                        continuation_binding: None,
+                                        continuation: None,
+                                        bounded_progress: false,
+                                        cache_pinned: false,
+                                    },
+                                )
+                                .map(|snapshot| (snapshot, 0, independent_sibling_bytes));
+                            }
+                            if !step.distinct_dependent_keys() {
                                 return Err(QueryExecutionError::InvalidProgram);
                             }
-                            Ok(row)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    (QueryStepRows::Owned(rows), None, false)
-                }
-                riffdb_query_ir::QueryAccessKind::Index { index, .. }
-                    if program.partition_route().is_finite_set()
-                        && matches!(step.row_limit(), QueryRowLimit::CandidateComplete { .. }) =>
-                {
-                    if after.is_some() || step.covered_result_layout().is_some() {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                    if step_has_inactive_optional_parameter_v1(step, program, parameters) {
-                        continue;
-                    }
-                    refuse_unservable_optional_presence(step, program, parameters)?;
-                    let predicates = bind_active_index_predicates(
-                        step,
-                        program,
-                        parameters,
-                        &bindings,
-                        program.surface().candidates(),
-                    )?;
-                    let routes = partition_set_routes(program, parameters)?;
-                    let pred_positions =
-                        prepared_step.and_then(|s| s.predicate_positions.as_deref());
-                    let mut rows = Vec::new();
-                    let mut observations = Vec::new();
-                    for route in routes {
-                        let local = partition_local_predicates(
-                            step,
-                            &predicates,
-                            Some(program.partition_parameter()),
-                            route,
-                        )?;
-                        let page = view
-                            .scan(step, &local, limit, None, false, policy)
-                            .map_err(|error| map_view_error(view, &error))?;
-                        if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
-                            || page.rows_len() as u64 > limit
-                            || page.point_reads != page.rows_len() as u64
-                            || page.rows_len() as u64 > page.scanned_rows
-                            || page.continuation.is_some()
-                            || page.rows_slice().iter().any(|row| {
-                                row.entity() != step.entity()
-                                    || predicates_match_at_positions(row, &local, pred_positions)
-                                        != Ok(true)
-                            })
-                        {
-                            return Err(QueryExecutionError::BoundExceeded);
                         }
-                        fuel.scans(page.scanned_rows)?;
-                        fuel.points(page.point_reads)?;
-                        append_partition_observation(&mut observations, route, page.epoch)?;
-                        rows.extend(page.into_rows_vec());
-                        if rows.len() as u64 > limit {
-                            return Err(QueryExecutionError::BoundExceeded);
-                        }
-                    }
-                    insert_partition_set_observation(
-                        &mut index_epochs,
-                        step.entity(),
-                        index,
-                        &observations,
-                    )?;
-                    (QueryStepRows::Owned(rows), Some(predicates), true)
-                }
-                riffdb_query_ir::QueryAccessKind::Index { index, .. } => {
-                    if step_has_inactive_optional_parameter_v1(step, program, parameters) {
-                        if !matches!(step.row_limit(), QueryRowLimit::CandidateComplete { .. }) {
-                            let retain_for_dependents = prepared_step.map_or_else(
-                                || binding_referenced_later(program, step_index, step.binding()),
-                                |s| s.retained_later,
-                            );
-                            if retain_for_dependents {
-                                bindings.insert(
-                                    step.binding().to_owned(),
-                                    QueryStepRows::Owned(Vec::new()),
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    refuse_unservable_optional_presence(step, program, parameters)?;
-                    let predicates = bind_active_index_predicates(
-                        step,
-                        program,
-                        parameters,
-                        &bindings,
-                        program.surface().candidates(),
-                    )?;
-                    let (mut page, covered_scan) =
-                        if let Some(expected_layout) = step.covered_result_layout() {
-                            if let Some(covered_page) = view
-                                .scan_covered_rows(step, &predicates, limit, after, policy)
-                                .map_err(|error| map_view_error(view, &error))?
-                            {
-                                let page =
-                                    covered_page.ok_or(QueryExecutionError::BackendIntegrity)?;
-                                (page, true)
-                            } else {
-                                let batch = view
-                                    .scan_covered(step, &predicates, limit, after, policy)
-                                    .map_err(|error| map_view_error(view, &error))?
-                                    .ok_or(QueryExecutionError::BackendIntegrity)?;
-                                if &batch.layout != expected_layout
-                                    || batch.rows.len() as u64 > limit
-                                    || batch.scanned_rows > MAX_QUERY_SCANNED_ROWS
-                                    || batch.point_reads != 0
-                                    || batch.continuation.as_ref().is_some_and(|value| {
-                                        value.len() > MAX_QUERY_CONTINUATION_BYTES
-                                    })
+                        let pred_positions =
+                            prepared_step.and_then(|s| s.predicate_positions.as_deref());
+                        let rows = observations
+                            .into_iter()
+                            .zip(&predicates)
+                            .filter_map(|(row, predicates)| row.map(|row| (row, predicates)))
+                            .map(|(row, predicates)| {
+                                if row.entity() != step.entity()
+                                    || !predicates_match_at_positions(
+                                        &row,
+                                        predicates,
+                                        pred_positions,
+                                    )?
                                 {
                                     return Err(QueryExecutionError::InvalidProgram);
                                 }
-                                let entity = Arc::<str>::from(expected_layout.entity());
-                                let field_names: Vec<Arc<str>> = expected_layout
-                                    .fields()
-                                    .iter()
-                                    .map(|field| Arc::<str>::from(field.name()))
-                                    .collect();
-                                let rows = batch
-                                    .rows
-                                    .into_iter()
-                                    .map(|values| {
-                                        if values.len() != field_names.len() {
-                                            return Err(QueryExecutionError::InvalidProgram);
-                                        }
-                                        let fields = field_names
-                                            .iter()
-                                            .zip(values)
-                                            .map(|(name, value)| (Arc::clone(name), value))
-                                            .collect::<BTreeMap<_, _>>();
-                                        QueryRow::from_shared(Arc::clone(&entity), fields)
-                                            .ok_or(QueryExecutionError::InvalidProgram)
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                (
-                                    QueryScanPage {
-                                        rows,
-                                        shared_rows: None,
-                                        epoch: batch.epoch,
-                                        scanned_rows: batch.scanned_rows,
-                                        point_reads: batch.point_reads,
-                                        continuation: batch.continuation,
-                                        predicates_verified: true,
-                                    },
-                                    true,
-                                )
-                            }
-                        } else {
-                            (
-                                view.scan(step, &predicates, limit, after, false, policy)
-                                    .map_err(|error| map_view_error(view, &error))?,
-                                false,
-                            )
-                        };
-                    let complete_candidate_source =
-                        matches!(step.row_limit(), QueryRowLimit::CandidateComplete { .. });
-                    let page_rows_len = page.rows_len();
-                    if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
-                        || page_rows_len as u64 > limit
-                        || page.point_reads
-                            != if covered_scan {
-                                0
-                            } else {
-                                page_rows_len as u64
-                            }
-                        || page_rows_len as u64 > page.scanned_rows
-                        || page
-                            .continuation
-                            .as_ref()
-                            .is_some_and(|value| value.len() > MAX_QUERY_CONTINUATION_BYTES)
+                                Ok(row)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        (QueryStepRows::Owned(rows), None, false)
+                    }
+                    riffdb_query_ir::QueryAccessKind::Index { index, .. }
+                        if program.partition_route().is_finite_set()
+                            && matches!(
+                                step.row_limit(),
+                                QueryRowLimit::CandidateComplete { .. }
+                            ) =>
                     {
-                        return Err(QueryExecutionError::BoundExceeded);
+                        if after.is_some() || step.covered_result_layout().is_some() {
+                            return Err(QueryExecutionError::InvalidProgram);
+                        }
+                        if step_has_inactive_optional_parameter_v1(step, program, parameters) {
+                            continue;
+                        }
+                        refuse_unservable_optional_presence(step, program, parameters)?;
+                        let predicates = bind_active_index_predicates(
+                            step,
+                            program,
+                            parameters,
+                            &bindings,
+                            program.surface().candidates(),
+                        )?;
+                        let routes = partition_set_routes(program, parameters)?;
+                        let pred_positions =
+                            prepared_step.and_then(|s| s.predicate_positions.as_deref());
+                        let mut rows = Vec::new();
+                        let mut observations = Vec::new();
+                        for route in routes {
+                            let local = partition_local_predicates(
+                                step,
+                                &predicates,
+                                Some(program.partition_parameter()),
+                                route,
+                            )?;
+                            let page = view
+                                .scan(step, &local, limit, None, false, policy)
+                                .map_err(|error| map_view_error(view, &error))?;
+                            if page.bounded_progress {
+                                return Err(QueryExecutionError::HiddenWorkCeiling);
+                            }
+                            if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
+                                || page.rows_len() as u64 > limit
+                                || page.point_reads != page.rows_len() as u64
+                                || page.rows_len() as u64 > page.scanned_rows
+                                || page.continuation.is_some()
+                                || page.rows_slice().iter().any(|row| {
+                                    row.entity() != step.entity()
+                                        || predicates_match_at_positions(
+                                            row,
+                                            &local,
+                                            pred_positions,
+                                        ) != Ok(true)
+                                })
+                            {
+                                return Err(QueryExecutionError::BoundExceeded);
+                            }
+                            fuel.scans(page.scanned_rows)?;
+                            fuel.points(page.point_reads)?;
+                            append_partition_observation(&mut observations, route, page.epoch)?;
+                            rows.extend(page.into_rows_vec());
+                            if rows.len() as u64 > limit {
+                                return Err(QueryExecutionError::BoundExceeded);
+                            }
+                        }
+                        insert_partition_set_observation(
+                            &mut index_epochs,
+                            step.entity(),
+                            index,
+                            &observations,
+                        )?;
+                        (QueryStepRows::Owned(rows), Some(predicates), true)
                     }
-                    if complete_candidate_source && page.continuation.is_some() {
-                        return Err(QueryExecutionError::BoundExceeded);
-                    }
-                    if step.cardinality() != Cardinality::Many && page.continuation.is_some() {
-                        return Err(QueryExecutionError::UnexpectedCardinality {
-                            binding: step.binding().to_owned(),
-                        });
-                    }
-                    fuel.scans(page.scanned_rows)?;
-                    fuel.points(page.point_reads)?;
-                    let epoch_key =
-                        if let Some(key) = prepared_step.and_then(|s| s.index_epoch_key.as_ref()) {
+                    riffdb_query_ir::QueryAccessKind::Index { index, .. } => {
+                        if step_has_inactive_optional_parameter_v1(step, program, parameters) {
+                            if !matches!(step.row_limit(), QueryRowLimit::CandidateComplete { .. })
+                            {
+                                let retain_for_dependents = prepared_step.map_or_else(
+                                    || {
+                                        binding_referenced_later(
+                                            program,
+                                            step_index,
+                                            step.binding(),
+                                        )
+                                    },
+                                    |s| s.retained_later,
+                                );
+                                if retain_for_dependents {
+                                    bindings.insert(
+                                        step.binding().to_owned(),
+                                        QueryStepRows::Owned(Vec::new()),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        refuse_unservable_optional_presence(step, program, parameters)?;
+                        let predicates = bind_active_index_predicates(
+                            step,
+                            program,
+                            parameters,
+                            &bindings,
+                            program.surface().candidates(),
+                        )?;
+                        let (mut page, covered_scan) =
+                            if let Some(expected_layout) = step.covered_result_layout() {
+                                if let Some(covered_page) = view
+                                    .scan_covered_rows(step, &predicates, limit, after, policy)
+                                    .map_err(|error| map_view_error(view, &error))?
+                                {
+                                    let page = covered_page
+                                        .ok_or(QueryExecutionError::BackendIntegrity)?;
+                                    (page, true)
+                                } else {
+                                    let batch = view
+                                        .scan_covered(step, &predicates, limit, after, policy)
+                                        .map_err(|error| map_view_error(view, &error))?
+                                        .ok_or(QueryExecutionError::BackendIntegrity)?;
+                                    if &batch.layout != expected_layout
+                                        || batch.rows.len() as u64 > limit
+                                        || batch.scanned_rows > MAX_QUERY_SCANNED_ROWS
+                                        || batch.point_reads != 0
+                                        || batch.continuation.as_ref().is_some_and(|value| {
+                                            value.len() > MAX_QUERY_CONTINUATION_BYTES
+                                        })
+                                    {
+                                        return Err(QueryExecutionError::InvalidProgram);
+                                    }
+                                    let entity = Arc::<str>::from(expected_layout.entity());
+                                    let field_names: Vec<Arc<str>> = expected_layout
+                                        .fields()
+                                        .iter()
+                                        .map(|field| Arc::<str>::from(field.name()))
+                                        .collect();
+                                    let rows = batch
+                                        .rows
+                                        .into_iter()
+                                        .map(|values| {
+                                            if values.len() != field_names.len() {
+                                                return Err(QueryExecutionError::InvalidProgram);
+                                            }
+                                            let fields = field_names
+                                                .iter()
+                                                .zip(values)
+                                                .map(|(name, value)| (Arc::clone(name), value))
+                                                .collect::<BTreeMap<_, _>>();
+                                            QueryRow::from_shared(Arc::clone(&entity), fields)
+                                                .ok_or(QueryExecutionError::InvalidProgram)
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    (
+                                        QueryScanPage {
+                                            rows,
+                                            shared_rows: None,
+                                            epoch: batch.epoch,
+                                            scanned_rows: batch.scanned_rows,
+                                            point_reads: batch.point_reads,
+                                            continuation: batch.continuation,
+                                            predicates_verified: true,
+                                            bounded_progress: false,
+                                        },
+                                        true,
+                                    )
+                                }
+                            } else if without_lookahead && Some(step_index) == paged_step_idx {
+                                (
+                                    view.scan_page_without_lookahead(
+                                        step,
+                                        &predicates,
+                                        limit,
+                                        after,
+                                        false,
+                                        policy,
+                                    )
+                                    .map_err(|error| map_view_error(view, &error))?,
+                                    false,
+                                )
+                            } else {
+                                (
+                                    view.scan(step, &predicates, limit, after, false, policy)
+                                        .map_err(|error| map_view_error(view, &error))?,
+                                    false,
+                                )
+                            };
+                        let complete_candidate_source =
+                            matches!(step.row_limit(), QueryRowLimit::CandidateComplete { .. });
+                        let page_rows_len = page.rows_len();
+                        if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
+                            || page_rows_len as u64 > limit
+                            || page.point_reads
+                                != if covered_scan {
+                                    0
+                                } else {
+                                    page_rows_len as u64
+                                }
+                            || page_rows_len as u64 > page.scanned_rows
+                            || page
+                                .continuation
+                                .as_ref()
+                                .is_some_and(|value| value.len() > MAX_QUERY_CONTINUATION_BYTES)
+                        {
+                            return Err(QueryExecutionError::BoundExceeded);
+                        }
+                        if page.bounded_progress {
+                            if step.cursor_parameter().is_none()
+                                || Some(step_index) != paged_step_idx
+                                || !program.surface().aggregates().is_empty()
+                            {
+                                return Err(QueryExecutionError::HiddenWorkCeiling);
+                            }
+                            bounded_progress = true;
+                        }
+                        if complete_candidate_source && page.continuation.is_some() {
+                            return Err(QueryExecutionError::BoundExceeded);
+                        }
+                        if step.cardinality() != Cardinality::Many && page.continuation.is_some() {
+                            return Err(QueryExecutionError::UnexpectedCardinality {
+                                binding: step.binding().to_owned(),
+                            });
+                        }
+                        fuel.scans(page.scanned_rows)?;
+                        fuel.points(page.point_reads)?;
+                        let epoch_key = if let Some(key) =
+                            prepared_step.and_then(|s| s.index_epoch_key.as_ref())
+                        {
                             key.clone()
                         } else {
                             let mut epoch_key =
@@ -2956,101 +2922,78 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                             epoch_key.push_str(index);
                             epoch_key
                         };
-                    index_epochs.insert(epoch_key, page.epoch);
-                    if page.continuation.is_some() && !complete_candidate_source {
-                        paged_bindings.insert(step.binding().to_owned());
-                        let is_unpaged_helper = step.result_names().is_empty()
-                            && step.cursor_parameter().is_none()
-                            && program
-                                .steps()
-                                .iter()
-                                .any(|other| !other.result_names().is_empty());
-                        if !is_unpaged_helper {
-                            if continuation.is_some() {
-                                return Err(QueryExecutionError::InvalidProgram);
+                        index_epochs.insert(epoch_key, page.epoch);
+                        if page.continuation.is_some() && !complete_candidate_source {
+                            paged_bindings.insert(step.binding().to_owned());
+                            let is_unpaged_helper = step.result_names().is_empty()
+                                && step.cursor_parameter().is_none()
+                                && program
+                                    .steps()
+                                    .iter()
+                                    .any(|other| !other.result_names().is_empty());
+                            if !is_unpaged_helper {
+                                if continuation.is_some() {
+                                    return Err(QueryExecutionError::InvalidProgram);
+                                }
+                                continuation_binding = Some(step.binding().to_owned());
+                                continuation = page.continuation.take();
                             }
-                            continuation_binding = Some(step.binding().to_owned());
-                            continuation = page.continuation.take();
                         }
+                        let predicates_verified = page.predicates_verified;
+                        (
+                            page.into_step_rows(),
+                            (!covered_scan && !predicates_verified).then_some(predicates),
+                            true,
+                        )
                     }
-                    let predicates_verified = page.predicates_verified;
-                    (
-                        page.into_step_rows(),
-                        (!covered_scan && !predicates_verified).then_some(predicates),
-                        true,
-                    )
-                }
-                riffdb_query_ir::QueryAccessKind::PartitionSetIndex {
-                    index,
-                    fields,
-                    direction,
-                    order,
-                    scan_ceiling,
-                    key_fields,
-                } => {
-                    if step.covered_result_layout().is_some() || fields.len() < 2 {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                    let predicates = bind_predicates(
-                        step,
-                        parameters,
-                        &bindings,
-                        program.surface().candidates(),
-                    )?;
-                    let (route_field, route_parameter, routes) =
-                        partition_set_step_routes(program, step, fields, parameters, &predicates)?;
-                    let prior_marker = after
-                        .map(|lower| {
-                            storage_executor::decode_partition_set_marker(
-                                lower,
-                                order.len() + 1 + key_fields.len(),
-                            )
-                        })
-                        .transpose()?;
-                    let merge_limit =
-                        usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
-                    let (_, mixed_order) = storage_executor::partition_set_stream_flags(
-                        step, fields, order, *direction,
-                    );
-                    let uniform_order = !mixed_order;
-                    let (mut merged, observations, mut has_more) = if uniform_order {
-                        execute_partition_set_uniform_merge(
-                            view,
-                            &mut fuel,
+                    riffdb_query_ir::QueryAccessKind::PartitionSetIndex {
+                        index,
+                        fields,
+                        direction,
+                        order,
+                        scan_ceiling,
+                        key_fields,
+                    } => {
+                        if step.covered_result_layout().is_some() || fields.len() < 2 {
+                            return Err(QueryExecutionError::InvalidProgram);
+                        }
+                        let predicates = bind_predicates(
                             step,
-                            prepared_step,
-                            &predicates,
-                            route_field,
-                            route_parameter,
-                            routes,
+                            parameters,
+                            &bindings,
+                            program.surface().candidates(),
+                        )?;
+                        let (route_field, route_parameter, routes) = partition_set_step_routes(
+                            program,
+                            step,
                             fields,
-                            order,
-                            key_fields,
-                            *direction,
-                            *scan_ceiling,
-                            limit,
-                            prior_marker.as_deref(),
-                            policy,
-                        )?
-                    } else {
-                        let mut streams = Vec::with_capacity(routes.len());
-                        let mut has_more = false;
-                        let mut observations = Vec::new();
-                        for route in routes {
-                            let local_predicates = partition_local_predicates(
-                                step,
-                                &predicates,
-                                route_parameter,
-                                route,
-                            )?;
-                            let (stream, epoch, stream_has_more) = execute_partition_set_stream(
+                            parameters,
+                            &predicates,
+                        )?;
+                        let prior_marker = after
+                            .map(|lower| {
+                                storage_executor::decode_partition_set_marker(
+                                    lower,
+                                    order.len() + 1 + key_fields.len(),
+                                )
+                            })
+                            .transpose()?;
+                        let merge_limit = usize::try_from(limit)
+                            .map_err(|_| QueryExecutionError::BoundExceeded)?;
+                        let (_, mixed_order) = storage_executor::partition_set_stream_flags(
+                            step, fields, order, *direction,
+                        );
+                        let uniform_order = !mixed_order;
+                        let (mut merged, observations, mut has_more) = if uniform_order {
+                            execute_partition_set_uniform_merge(
                                 view,
                                 &mut fuel,
                                 step,
                                 prepared_step,
-                                &local_predicates,
+                                &predicates,
                                 route_field,
-                                route,
+                                route_parameter,
+                                routes,
                                 fields,
                                 order,
                                 key_fields,
@@ -3059,570 +3002,618 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                                 limit,
                                 prior_marker.as_deref(),
                                 policy,
+                            )?
+                        } else {
+                            let mut streams = Vec::with_capacity(routes.len());
+                            let mut has_more = false;
+                            let mut observations = Vec::new();
+                            for route in routes {
+                                let local_predicates = partition_local_predicates(
+                                    step,
+                                    &predicates,
+                                    route_parameter,
+                                    route,
+                                )?;
+                                let (stream, epoch, stream_has_more) =
+                                    execute_partition_set_stream(
+                                        view,
+                                        &mut fuel,
+                                        step,
+                                        prepared_step,
+                                        &local_predicates,
+                                        route_field,
+                                        route,
+                                        fields,
+                                        order,
+                                        key_fields,
+                                        *direction,
+                                        *scan_ceiling,
+                                        limit,
+                                        prior_marker.as_deref(),
+                                        policy,
+                                    )?;
+                                append_partition_observation(&mut observations, route, epoch)?;
+                                has_more |= stream_has_more;
+                                streams.push(stream);
+                            }
+                            let (merged, discarded) = merge_partition_runs(
+                                streams,
+                                merge_limit,
+                                route_field,
+                                order,
+                                key_fields,
                             )?;
-                            append_partition_observation(&mut observations, route, epoch)?;
-                            has_more |= stream_has_more;
-                            streams.push(stream);
-                        }
-                        let (merged, discarded) = merge_partition_runs(
-                            streams,
-                            merge_limit,
-                            route_field,
-                            order,
-                            key_fields,
-                        )?;
-                        has_more |= discarded;
-                        (merged, observations, has_more)
-                    };
-                    if let Some(byte_budget) = step_page_byte_budget_v1(step) {
-                        let mut accumulated = 0usize;
-                        let mut keep_len = merged.len();
-                        for (idx, row) in merged.iter().enumerate() {
-                            let row_bytes = estimated_query_row_result_bytes_v1(step, row);
-                            if idx > 0 && accumulated.saturating_add(row_bytes) > byte_budget {
-                                keep_len = idx;
-                                break;
-                            }
-                            accumulated = accumulated.saturating_add(row_bytes);
-                        }
-                        if keep_len < merged.len() {
-                            merged.truncate(keep_len);
-                            has_more = true;
-                        }
-                    }
-                    insert_partition_set_observation(
-                        &mut index_epochs,
-                        step.entity(),
-                        index,
-                        &observations,
-                    )?;
-                    if has_more {
-                        let lower = merged
-                            .last()
-                            .ok_or(QueryExecutionError::InvalidProgram)
-                            .and_then(|row| {
-                                partition_set_marker(row, route_field, order, key_fields)
-                            })?;
-                        if lower.len() > MAX_QUERY_CONTINUATION_BYTES || continuation.is_some() {
-                            return Err(QueryExecutionError::BoundExceeded);
-                        }
-                        continuation_binding = Some(step.binding().to_owned());
-                        continuation = Some(lower);
-                    }
-                    (QueryStepRows::Owned(merged), Some(predicates), true)
-                }
-                riffdb_query_ir::QueryAccessKind::LongPatternCandidate { provider, pattern } => {
-                    if after.is_some() {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                    let route_count = if program.partition_route().is_finite_set() {
-                        u64::try_from(partition_set_routes(program, parameters)?.len())
-                            .map_err(|_| QueryExecutionError::BoundExceeded)?
-                    } else {
-                        1
-                    };
-                    if route_count == 0 {
-                        (QueryStepRows::Owned(Vec::new()), None, false)
-                    } else {
-                        let CanonicalValue::String(source_pattern) = parameters
-                            .get(pattern.pattern_parameter())
-                            .ok_or_else(|| QueryExecutionError::MissingParameter {
-                                parameter: pattern.pattern_parameter().to_owned(),
-                            })?
-                        else {
-                            return Err(QueryExecutionError::InvalidParameter {
-                                parameter: pattern.pattern_parameter().to_owned(),
-                            });
+                            has_more |= discarded;
+                            (merged, observations, has_more)
                         };
-                        let compiled = CompiledLongPatternV1::compile_bounded(
-                            pattern.operator(),
-                            pattern.profile(),
-                            source_pattern.as_str(),
-                            pattern.bounds(),
-                        )
-                        .map_err(|_| {
-                            QueryExecutionError::InvalidParameter {
-                                parameter: pattern.pattern_parameter().to_owned(),
+                        if let Some(byte_budget) = step_page_byte_budget_v1(step) {
+                            let mut accumulated = 0usize;
+                            let mut keep_len = merged.len();
+                            for (idx, row) in merged.iter().enumerate() {
+                                let row_bytes = estimated_query_row_result_bytes_v1(step, row);
+                                if idx > 0 && accumulated.saturating_add(row_bytes) > byte_budget {
+                                    keep_len = idx;
+                                    break;
+                                }
+                                accumulated = accumulated.saturating_add(row_bytes);
                             }
-                        })?;
+                            if keep_len < merged.len() {
+                                merged.truncate(keep_len);
+                                has_more = true;
+                            }
+                        }
+                        insert_partition_set_observation(
+                            &mut index_epochs,
+                            step.entity(),
+                            index,
+                            &observations,
+                        )?;
+                        if has_more {
+                            let lower = merged
+                                .last()
+                                .ok_or(QueryExecutionError::InvalidProgram)
+                                .and_then(|row| {
+                                    partition_set_marker(row, route_field, order, key_fields)
+                                })?;
+                            if lower.len() > MAX_QUERY_CONTINUATION_BYTES || continuation.is_some()
+                            {
+                                return Err(QueryExecutionError::BoundExceeded);
+                            }
+                            continuation_binding = Some(step.binding().to_owned());
+                            continuation = Some(lower);
+                        }
+                        (QueryStepRows::Owned(merged), Some(predicates), true)
+                    }
+                    riffdb_query_ir::QueryAccessKind::LongPatternCandidate {
+                        provider,
+                        pattern,
+                    } => {
+                        if after.is_some() {
+                            return Err(QueryExecutionError::InvalidProgram);
+                        }
+                        let route_count = if program.partition_route().is_finite_set() {
+                            u64::try_from(partition_set_routes(program, parameters)?.len())
+                                .map_err(|_| QueryExecutionError::BoundExceeded)?
+                        } else {
+                            1
+                        };
+                        if route_count == 0 {
+                            (QueryStepRows::Owned(Vec::new()), None, false)
+                        } else {
+                            let CanonicalValue::String(source_pattern) = parameters
+                                .get(pattern.pattern_parameter())
+                                .ok_or_else(|| QueryExecutionError::MissingParameter {
+                                    parameter: pattern.pattern_parameter().to_owned(),
+                                })?
+                            else {
+                                return Err(QueryExecutionError::InvalidParameter {
+                                    parameter: pattern.pattern_parameter().to_owned(),
+                                });
+                            };
+                            let compiled = CompiledLongPatternV1::compile_bounded(
+                                pattern.operator(),
+                                pattern.profile(),
+                                source_pattern.as_str(),
+                                pattern.bounds(),
+                            )
+                            .map_err(|_| {
+                                QueryExecutionError::InvalidParameter {
+                                    parameter: pattern.pattern_parameter().to_owned(),
+                                }
+                            })?;
+                            let predicates = bind_predicates(
+                                step,
+                                parameters,
+                                &bindings,
+                                program.surface().candidates(),
+                            )?;
+                            let batch = providers
+                                .as_deref_mut()
+                                .ok_or(QueryExecutionError::BackendUnavailable)?
+                                .batch(step, pattern.descriptor().digest())?;
+                            let head = view.application_head();
+                            let bounds = pattern.bounds();
+                            if batch.descriptor != pattern.descriptor().digest()
+                                || batch.state_schema_hash
+                                    != pattern.descriptor().state_identity().schema_hash()
+                                || batch.floor.get() > head
+                                || batch.ceiling.get() < head
+                                || batch.rows.len() as u64 > limit
+                                || batch.rows.len() as u32 > bounds.candidates()
+                                || batch.scanned_rows
+                                    > u64::from(bounds.rows())
+                                        .checked_mul(route_count)
+                                        .ok_or(QueryExecutionError::BoundExceeded)?
+                                || batch.verification_bytes
+                                    > bounds
+                                        .verification_bytes()
+                                        .checked_mul(route_count)
+                                        .ok_or(QueryExecutionError::BoundExceeded)?
+                                || batch.rows.iter().any(|row| {
+                                    row.entity() != step.entity()
+                                        || predicates_match(row, &predicates) != Ok(true)
+                                        || row
+                                            .field(pattern.field())
+                                            .and_then(|value| match value {
+                                                CanonicalValue::String(value) => {
+                                                    Some(value.as_str())
+                                                }
+                                                _ => None,
+                                            })
+                                            .is_none_or(|value| !compiled.matches_source(value))
+                                })
+                            {
+                                return Err(QueryExecutionError::BoundExceeded);
+                            }
+                            match provider_history_incarnation {
+                                None => {
+                                    provider_history_incarnation = Some(batch.history_incarnation)
+                                }
+                                Some(existing) if existing == batch.history_incarnation => {}
+                                Some(_) => return Err(QueryExecutionError::StaleCursor),
+                            }
+                            fuel.scans(batch.scanned_rows)?;
+                            fuel.points(batch.rows.len() as u64)?;
+                            let epoch_key = format!(
+                                "provider.{}.{}.{}",
+                                step.entity(),
+                                provider,
+                                batch.generation.get()
+                            );
+                            index_epochs.insert(epoch_key, head);
+                            (QueryStepRows::Owned(batch.rows), None, false)
+                        }
+                    }
+                    riffdb_query_ir::QueryAccessKind::Nearest { .. } => {
+                        // WP-593: exact KNN execution path. The adapter applies the
+                        // bound predicates BEFORE ranking (filter-before-rank is
+                        // enforced structurally in the columnar engine), then runs
+                        // exact KNN. Scan work is charged against the same fuel the
+                        // plan cost vector funded (the static charge is the
+                        // partition-scan ceiling, not K). Parameterized K is resolved
+                        // and bounded before this backend call.
+                        let runtime_k =
+                            u32::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
                         let predicates = bind_predicates(
                             step,
                             parameters,
                             &bindings,
                             program.surface().candidates(),
                         )?;
-                        let batch = providers
-                            .as_deref_mut()
-                            .ok_or(QueryExecutionError::BackendUnavailable)?
-                            .batch(step, pattern.descriptor().digest())?;
-                        let head = view.application_head();
-                        let bounds = pattern.bounds();
-                        if batch.descriptor != pattern.descriptor().digest()
-                            || batch.state_schema_hash
-                                != pattern.descriptor().state_identity().schema_hash()
-                            || batch.floor.get() > head
-                            || batch.ceiling.get() < head
-                            || batch.rows.len() as u64 > limit
-                            || batch.rows.len() as u32 > bounds.candidates()
-                            || batch.scanned_rows
-                                > u64::from(bounds.rows())
-                                    .checked_mul(route_count)
-                                    .ok_or(QueryExecutionError::BoundExceeded)?
-                            || batch.verification_bytes
-                                > bounds
-                                    .verification_bytes()
-                                    .checked_mul(route_count)
-                                    .ok_or(QueryExecutionError::BoundExceeded)?
-                            || batch.rows.iter().any(|row| {
-                                row.entity() != step.entity()
-                                    || predicates_match(row, &predicates) != Ok(true)
-                                    || row
-                                        .field(pattern.field())
-                                        .and_then(|value| match value {
-                                            CanonicalValue::String(value) => Some(value.as_str()),
-                                            _ => None,
-                                        })
-                                        .is_none_or(|value| !compiled.matches_source(value))
-                            })
+                        let page = view
+                            .nearest(step, &predicates, runtime_k, policy)
+                            .map_err(|error| map_view_error(&*view, &error))?;
+                        if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
+                            || page.rows.len() as u64 > limit
+                            || page.rows.len() as u64 > page.scanned_rows
                         {
                             return Err(QueryExecutionError::BoundExceeded);
                         }
-                        match provider_history_incarnation {
-                            None => provider_history_incarnation = Some(batch.history_incarnation),
-                            Some(existing) if existing == batch.history_incarnation => {}
-                            Some(_) => return Err(QueryExecutionError::StaleCursor),
-                        }
-                        fuel.scans(batch.scanned_rows)?;
-                        fuel.points(batch.rows.len() as u64)?;
-                        let epoch_key = format!(
-                            "provider.{}.{}.{}",
-                            step.entity(),
-                            provider,
-                            batch.generation.get()
-                        );
-                        index_epochs.insert(epoch_key, head);
-                        (QueryStepRows::Owned(batch.rows), None, false)
+                        fuel.scans(page.scanned_rows)?;
+                        (QueryStepRows::Owned(page.rows), Some(predicates), false)
                     }
-                }
-                riffdb_query_ir::QueryAccessKind::Nearest { .. } => {
-                    // WP-593: exact KNN execution path. The adapter applies the
-                    // bound predicates BEFORE ranking (filter-before-rank is
-                    // enforced structurally in the columnar engine), then runs
-                    // exact KNN. Scan work is charged against the same fuel the
-                    // plan cost vector funded (the static charge is the
-                    // partition-scan ceiling, not K). Parameterized K is resolved
-                    // and bounded before this backend call.
-                    let runtime_k =
-                        u32::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
-                    let predicates = bind_predicates(
-                        step,
-                        parameters,
-                        &bindings,
-                        program.surface().candidates(),
-                    )?;
-                    let page = view
-                        .nearest(step, &predicates, runtime_k, policy)
-                        .map_err(|error| map_view_error(&*view, &error))?;
-                    if page.scanned_rows > MAX_QUERY_SCANNED_ROWS
-                        || page.rows.len() as u64 > limit
-                        || page.rows.len() as u64 > page.scanned_rows
-                    {
-                        return Err(QueryExecutionError::BoundExceeded);
-                    }
-                    fuel.scans(page.scanned_rows)?;
-                    (QueryStepRows::Owned(page.rows), Some(predicates), false)
-                }
-                riffdb_query_ir::QueryAccessKind::CandidateRootHydration {
-                    candidate,
-                    maximum_candidates,
-                    key_fields,
-                    order,
-                } => {
-                    let predicates = bind_candidate_root_hydrations(
-                        step,
-                        program,
-                        parameters,
-                        &bindings,
-                        program.surface().candidates(),
+                    riffdb_query_ir::QueryAccessKind::CandidateRootHydration {
                         candidate,
-                    )?;
-                    if predicates.len() > usize::from(*maximum_candidates) {
-                        return Err(QueryExecutionError::BoundExceeded);
-                    }
-                    let key_count = u64::try_from(predicates.len())
-                        .map_err(|_| QueryExecutionError::BoundExceeded)?;
-                    fuel.dependent_keys(key_count)?;
-                    let observations = view
-                        .dependent_point_batch(step, &predicates, policy)
-                        .map_err(|error| map_view_error(view, &error))?;
-                    if observations.len() != predicates.len() {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                    let points_count = u64::try_from(observations.len())
-                        .map_err(|_| QueryExecutionError::BoundExceeded)?;
-                    fuel.points(points_count)?;
-                    let pred_positions =
-                        prepared_step.and_then(|s| s.predicate_positions.as_deref());
-                    let pred_is_key = prepared_step.and_then(|s| s.predicate_is_key.as_deref());
-                    let order_positions = prepared_step.and_then(|s| s.order_positions.as_deref());
-                    let key_positions = prepared_step.and_then(|s| s.key_positions.as_deref());
-                    let mut hydrated = Vec::with_capacity(observations.len());
-                    for (row, predicates) in observations
-                        .into_iter()
-                        .zip(&predicates)
-                        .filter_map(|(row, predicates)| row.map(|row| (row, predicates)))
-                    {
-                        if row.entity() != step.entity() {
-                            return Err(QueryExecutionError::InvalidProgram);
-                        }
-                        let mut all_match = true;
-                        for (pred_idx, predicate) in predicates.iter().enumerate() {
-                            let pos = pred_positions.and_then(|p| p.get(pred_idx).copied());
-                            let is_key = pred_is_key
-                                .and_then(|flags| flags.get(pred_idx).copied())
-                                .unwrap_or_else(|| {
-                                    key_fields.iter().any(|key| key == predicate.field())
-                                });
-                            if !is_key
-                                && matches!(predicate.value(), CanonicalValue::Null)
-                                && step.predicates().get(pred_idx).is_some_and(
-                                    |source| match source.value() {
-                                        QueryPredicateValue::Parameter(name) => {
-                                            program_parameter_is_optional_v1(program, name)
-                                        }
-                                        _ => false,
-                                    },
-                                )
-                            {
-                                continue;
-                            }
-                            let matched = predicate_values_match(
-                                step.entity(),
-                                std::slice::from_ref(predicate),
-                                |field| row.field_at(pos, field),
-                            );
-                            if is_key {
-                                if matched != Ok(true) {
-                                    return Err(QueryExecutionError::InvalidProgram);
-                                }
-                            } else if !matched? {
-                                all_match = false;
-                            }
-                        }
-                        if all_match {
-                            hydrated.push(row);
-                        }
-                    }
-                    let intermediates_count = u64::try_from(hydrated.len())
-                        .map_err(|_| QueryExecutionError::BoundExceeded)?;
-                    fuel.intermediates(intermediates_count)?;
-                    let partition_field = candidate_root_partition_field(step, program)?;
-                    let partition_pos = partition_field
-                        .and_then(|pf| hydrated.first().and_then(|row| row.field_pos(pf)));
-                    let joined_order_lookups =
-                        build_joined_order_lookups(order, key_fields, &bindings, &paged_bindings)?;
-                    let joined_lookups_ref = joined_order_lookups.as_deref();
-                    hydrated.sort_by(|left, right| {
-                        candidate_root_row_order_at_positions(
-                            left,
-                            right,
-                            order,
-                            partition_field,
-                            key_fields,
-                            order_positions,
-                            partition_pos,
-                            key_positions,
-                            joined_lookups_ref,
-                        )
-                    });
-                    if let Some(lower) = after {
-                        let position = hydrated
-                            .iter()
-                            .position(|row| {
-                                candidate_root_marker_at_positions(
-                                    row,
-                                    partition_field,
-                                    key_fields,
-                                    partition_pos,
-                                    key_positions,
-                                )
-                                .is_ok_and(|marker| marker == lower)
-                            })
-                            .ok_or(QueryExecutionError::InvalidContinuation)?;
-                        hydrated.drain(..=position);
-                    }
-                    let limit_usize =
-                        usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
-                    let mut take_count = hydrated.len().min(limit_usize);
-                    if let Some(byte_budget) = step_page_byte_budget_v1(step) {
-                        let mut accumulated = 0usize;
-                        for (idx, row) in hydrated.iter().take(take_count).enumerate() {
-                            let row_bytes = estimated_query_row_result_bytes_v1(step, row);
-                            if idx > 0 && accumulated.saturating_add(row_bytes) > byte_budget {
-                                take_count = idx;
-                                break;
-                            }
-                            accumulated = accumulated.saturating_add(row_bytes);
-                        }
-                    }
-                    if hydrated.len() > take_count {
-                        hydrated.truncate(take_count);
-                        let lower = hydrated
-                            .last()
-                            .ok_or(QueryExecutionError::InvalidProgram)
-                            .and_then(|row| {
-                                candidate_root_marker_at_positions(
-                                    row,
-                                    partition_field,
-                                    key_fields,
-                                    partition_pos,
-                                    key_positions,
-                                )
-                            })?;
-                        if lower.len() > MAX_QUERY_CONTINUATION_BYTES || continuation.is_some() {
+                        maximum_candidates,
+                        key_fields,
+                        order,
+                    } => {
+                        let predicates = bind_candidate_root_hydrations(
+                            step,
+                            program,
+                            parameters,
+                            &bindings,
+                            program.surface().candidates(),
+                            candidate,
+                        )?;
+                        if predicates.len() > usize::from(*maximum_candidates) {
                             return Err(QueryExecutionError::BoundExceeded);
                         }
-                        let binding_owned = step.binding().to_owned();
-                        continuation_binding = Some(binding_owned);
-                        continuation = Some(lower);
-                    }
-                    (QueryStepRows::Owned(hydrated), None, false)
-                }
-            };
-            // A step that resumed after a cursor or stopped with a continuation
-            // holds a page, not its complete population (ADR-0174 section 2).
-            if after.is_some() || continuation_binding.as_deref() == Some(step.binding()) {
-                paged_bindings.insert(step.binding().to_owned());
-            }
-            fuel.intermediates(
-                u64::try_from(rows.len()).map_err(|_| QueryExecutionError::BoundExceeded)?,
-            )?;
-            if !rows.first().is_some_and(|row| row.selected_prevalidated)
-                && rows.iter().any(|row| row.entity() != step.entity())
-            {
-                return Err(QueryExecutionError::InvalidProgram);
-            }
-            if let Some(predicates) = &scalar_predicates {
-                let pred_positions = prepared_step.and_then(|s| s.predicate_positions.as_deref());
-                if predicates_must_match {
-                    if rows.iter().any(|row| {
-                        predicates_match_at_positions(row, predicates, pred_positions) != Ok(true)
-                    }) {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                } else {
-                    rows.retain_owned(|row| {
-                        predicates_match_at_positions(row, predicates, pred_positions)
-                            .unwrap_or(false)
-                    });
-                }
-            }
-            if rows.len() as u64 > step.maximum_rows() {
-                return Err(QueryExecutionError::BoundExceeded);
-            }
-            if Some(step_index) == paged_step_idx {
-                paged_rows_produced = rows.len();
-            }
-            if matches!(step.cardinality(), Cardinality::One | Cardinality::Maybe) && rows.len() > 1
-            {
-                return Err(QueryExecutionError::UnexpectedCardinality {
-                    binding: step.binding().to_owned(),
-                });
-            }
-            if step.cardinality() == Cardinality::One && rows.is_empty() {
-                let outcome = step
-                    .absence_outcome()
-                    .ok_or(QueryExecutionError::InvalidProgram)?
-                    .to_owned();
-                return finish_snapshot(
-                    &mut fuel,
-                    QueryOwnedSnapshot {
-                        application_head: view.application_head(),
-                        index_epochs,
-                        outcome,
-                        fields: Arc::new(BTreeMap::new()),
-                        covered_result: None,
-                        continuation_binding: None,
-                        continuation: None,
-                        cache_pinned: false,
-                    },
-                )
-                .map(|snapshot| (snapshot, 0, independent_sibling_bytes));
-            }
-            for (agg_idx, aggregate) in aggregates.iter().enumerate() {
-                if aggregate.source_binding() != step.binding()
-                    || aggregate.parent_binding().is_some()
-                {
-                    continue;
-                }
-                let prepared_agg = prepared_plan
-                    .aggregates
-                    .get(agg_idx)
-                    .and_then(Option::as_ref);
-                let fallback_selected;
-                let selected = if let Some(agg_plan) = prepared_agg {
-                    &agg_plan.selected
-                } else {
-                    fallback_selected = selected_aggregate_fields(program, aggregate)?;
-                    &fallback_selected
-                };
-                if selected.is_empty() {
-                    continue;
-                }
-                let agg_rows = evaluate_operational_aggregate(
-                    program,
-                    Some(&prepared_plan),
-                    aggregate,
-                    selected,
-                    prepared_agg,
-                    &rows,
-                    rows.shared_arc(),
-                    parameters,
-                    &bindings,
-                    None,
-                )?;
-                let groups = agg_rows.len();
-                let value = if aggregate.group_keys().is_empty() {
-                    QueryResultValue::AggregateOne(
-                        agg_rows
+                        let key_count = u64::try_from(predicates.len())
+                            .map_err(|_| QueryExecutionError::BoundExceeded)?;
+                        fuel.dependent_keys(key_count)?;
+                        let observations = view
+                            .dependent_point_batch(step, &predicates, policy)
+                            .map_err(|error| map_view_error(view, &error))?;
+                        if observations.len() != predicates.len() {
+                            return Err(QueryExecutionError::InvalidProgram);
+                        }
+                        let points_count = u64::try_from(observations.len())
+                            .map_err(|_| QueryExecutionError::BoundExceeded)?;
+                        fuel.points(points_count)?;
+                        let pred_positions =
+                            prepared_step.and_then(|s| s.predicate_positions.as_deref());
+                        let pred_is_key = prepared_step.and_then(|s| s.predicate_is_key.as_deref());
+                        let order_positions =
+                            prepared_step.and_then(|s| s.order_positions.as_deref());
+                        let key_positions = prepared_step.and_then(|s| s.key_positions.as_deref());
+                        let mut hydrated = Vec::with_capacity(observations.len());
+                        for (row, predicates) in observations
                             .into_iter()
-                            .next()
-                            .ok_or(QueryExecutionError::InvalidProgram)?,
-                    )
-                } else {
-                    QueryResultValue::AggregateMany(agg_rows)
+                            .zip(&predicates)
+                            .filter_map(|(row, predicates)| row.map(|row| (row, predicates)))
+                        {
+                            if row.entity() != step.entity() {
+                                return Err(QueryExecutionError::InvalidProgram);
+                            }
+                            let mut all_match = true;
+                            for (pred_idx, predicate) in predicates.iter().enumerate() {
+                                let pos = pred_positions.and_then(|p| p.get(pred_idx).copied());
+                                let is_key = pred_is_key
+                                    .and_then(|flags| flags.get(pred_idx).copied())
+                                    .unwrap_or_else(|| {
+                                        key_fields.iter().any(|key| key == predicate.field())
+                                    });
+                                if !is_key
+                                    && matches!(predicate.value(), CanonicalValue::Null)
+                                    && step.predicates().get(pred_idx).is_some_and(|source| {
+                                        match source.value() {
+                                            QueryPredicateValue::Parameter(name) => {
+                                                program_parameter_is_optional_v1(program, name)
+                                            }
+                                            _ => false,
+                                        }
+                                    })
+                                {
+                                    continue;
+                                }
+                                let matched = predicate_values_match(
+                                    step.entity(),
+                                    std::slice::from_ref(predicate),
+                                    |field| row.field_at(pos, field),
+                                );
+                                if is_key {
+                                    if matched != Ok(true) {
+                                        return Err(QueryExecutionError::InvalidProgram);
+                                    }
+                                } else if !matched? {
+                                    all_match = false;
+                                }
+                            }
+                            if all_match {
+                                hydrated.push(row);
+                            }
+                        }
+                        let intermediates_count = u64::try_from(hydrated.len())
+                            .map_err(|_| QueryExecutionError::BoundExceeded)?;
+                        fuel.intermediates(intermediates_count)?;
+                        let partition_field = candidate_root_partition_field(step, program)?;
+                        let partition_pos = partition_field
+                            .and_then(|pf| hydrated.first().and_then(|row| row.field_pos(pf)));
+                        let joined_order_lookups = build_joined_order_lookups(
+                            order,
+                            key_fields,
+                            &bindings,
+                            &paged_bindings,
+                        )?;
+                        let joined_lookups_ref = joined_order_lookups.as_deref();
+                        hydrated.sort_by(|left, right| {
+                            candidate_root_row_order_at_positions(
+                                left,
+                                right,
+                                order,
+                                partition_field,
+                                key_fields,
+                                order_positions,
+                                partition_pos,
+                                key_positions,
+                                joined_lookups_ref,
+                            )
+                        });
+                        if let Some(lower) = after {
+                            let position = hydrated
+                                .iter()
+                                .position(|row| {
+                                    candidate_root_marker_at_positions(
+                                        row,
+                                        partition_field,
+                                        key_fields,
+                                        partition_pos,
+                                        key_positions,
+                                    )
+                                    .is_ok_and(|marker| marker == lower)
+                                })
+                                .ok_or(QueryExecutionError::InvalidContinuation)?;
+                            hydrated.drain(..=position);
+                        }
+                        let limit_usize = usize::try_from(limit)
+                            .map_err(|_| QueryExecutionError::BoundExceeded)?;
+                        let mut take_count = hydrated.len().min(limit_usize);
+                        if let Some(byte_budget) = step_page_byte_budget_v1(step) {
+                            let mut accumulated = 0usize;
+                            for (idx, row) in hydrated.iter().take(take_count).enumerate() {
+                                let row_bytes = estimated_query_row_result_bytes_v1(step, row);
+                                if idx > 0 && accumulated.saturating_add(row_bytes) > byte_budget {
+                                    take_count = idx;
+                                    break;
+                                }
+                                accumulated = accumulated.saturating_add(row_bytes);
+                            }
+                        }
+                        if hydrated.len() > take_count {
+                            hydrated.truncate(take_count);
+                            let lower = hydrated
+                                .last()
+                                .ok_or(QueryExecutionError::InvalidProgram)
+                                .and_then(|row| {
+                                    candidate_root_marker_at_positions(
+                                        row,
+                                        partition_field,
+                                        key_fields,
+                                        partition_pos,
+                                        key_positions,
+                                    )
+                                })?;
+                            if lower.len() > MAX_QUERY_CONTINUATION_BYTES || continuation.is_some()
+                            {
+                                return Err(QueryExecutionError::BoundExceeded);
+                            }
+                            let binding_owned = step.binding().to_owned();
+                            continuation_binding = Some(binding_owned);
+                            continuation = Some(lower);
+                        }
+                        (QueryStepRows::Owned(hydrated), None, false)
+                    }
                 };
-                let projected = u64::try_from(groups)
-                    .ok()
-                    .and_then(|groups| groups.checked_mul(selected.len() as u64))
-                    .ok_or(QueryExecutionError::BoundExceeded)?;
-                fuel.projected_values(projected)?;
-                if result_fields
-                    .insert(aggregate.name().to_owned(), value)
-                    .is_some()
+                // A step that resumed after a cursor or stopped with a continuation
+                // holds a page, not its complete population (ADR-0174 section 2).
+                if after.is_some() || continuation_binding.as_deref() == Some(step.binding()) {
+                    paged_bindings.insert(step.binding().to_owned());
+                }
+                fuel.intermediates(
+                    u64::try_from(rows.len()).map_err(|_| QueryExecutionError::BoundExceeded)?,
+                )?;
+                if !rows.first().is_some_and(|row| row.selected_prevalidated)
+                    && rows.iter().any(|row| row.entity() != step.entity())
                 {
                     return Err(QueryExecutionError::InvalidProgram);
                 }
-            }
-            let retain_for_dependents = prepared_step.map_or_else(
-                || binding_referenced_later(program, step_index, step.binding()),
-                |s| s.retained_later,
-            );
-            if step.result_names().is_empty() {
-                if !rows.first().is_some_and(|row| row.selected_prevalidated) {
+                if let Some(predicates) = &scalar_predicates {
+                    let pred_positions =
+                        prepared_step.and_then(|s| s.predicate_positions.as_deref());
+                    if predicates_must_match {
+                        if rows.iter().any(|row| {
+                            predicates_match_at_positions(row, predicates, pred_positions)
+                                != Ok(true)
+                        }) {
+                            return Err(QueryExecutionError::InvalidProgram);
+                        }
+                    } else {
+                        rows.retain_owned(|row| {
+                            predicates_match_at_positions(row, predicates, pred_positions)
+                                .unwrap_or(false)
+                        });
+                    }
+                }
+                if rows.len() as u64 > step.maximum_rows() {
+                    return Err(QueryExecutionError::BoundExceeded);
+                }
+                if Some(step_index) == paged_step_idx {
+                    paged_rows_produced = rows.len();
+                }
+                if matches!(step.cardinality(), Cardinality::One | Cardinality::Maybe)
+                    && rows.len() > 1
+                {
+                    return Err(QueryExecutionError::UnexpectedCardinality {
+                        binding: step.binding().to_owned(),
+                    });
+                }
+                if step.cardinality() == Cardinality::One && rows.is_empty() {
+                    let outcome = step
+                        .absence_outcome()
+                        .ok_or(QueryExecutionError::InvalidProgram)?
+                        .to_owned();
+                    return finish_snapshot(
+                        &mut fuel,
+                        QueryOwnedSnapshot {
+                            application_head: view.application_head(),
+                            index_epochs,
+                            outcome,
+                            fields: Arc::new(BTreeMap::new()),
+                            covered_result: None,
+                            continuation_binding: None,
+                            continuation: None,
+                            bounded_progress: false,
+                            cache_pinned: false,
+                        },
+                    )
+                    .map(|snapshot| (snapshot, 0, independent_sibling_bytes));
+                }
+                for (agg_idx, aggregate) in aggregates.iter().enumerate() {
+                    if aggregate.source_binding() != step.binding()
+                        || aggregate.parent_binding().is_some()
+                    {
+                        continue;
+                    }
+                    let prepared_agg = prepared_plan
+                        .aggregates
+                        .get(agg_idx)
+                        .and_then(Option::as_ref);
+                    let fallback_selected;
+                    let selected = if let Some(agg_plan) = prepared_agg {
+                        &agg_plan.selected
+                    } else {
+                        fallback_selected = selected_aggregate_fields(program, aggregate)?;
+                        &fallback_selected
+                    };
+                    if selected.is_empty() {
+                        continue;
+                    }
+                    let agg_rows = evaluate_operational_aggregate(
+                        program,
+                        Some(&prepared_plan),
+                        aggregate,
+                        selected,
+                        prepared_agg,
+                        &rows,
+                        rows.shared_arc(),
+                        parameters,
+                        &bindings,
+                        None,
+                    )?;
+                    let groups = agg_rows.len();
+                    let value = if aggregate.group_keys().is_empty() {
+                        QueryResultValue::AggregateOne(
+                            agg_rows
+                                .into_iter()
+                                .next()
+                                .ok_or(QueryExecutionError::InvalidProgram)?,
+                        )
+                    } else {
+                        QueryResultValue::AggregateMany(agg_rows)
+                    };
+                    let projected = u64::try_from(groups)
+                        .ok()
+                        .and_then(|groups| groups.checked_mul(selected.len() as u64))
+                        .ok_or(QueryExecutionError::BoundExceeded)?;
+                    fuel.projected_values(projected)?;
+                    if result_fields
+                        .insert(aggregate.name().to_owned(), value)
+                        .is_some()
+                    {
+                        return Err(QueryExecutionError::InvalidProgram);
+                    }
+                }
+                let retain_for_dependents = prepared_step.map_or_else(
+                    || binding_referenced_later(program, step_index, step.binding()),
+                    |s| s.retained_later,
+                );
+                if step.result_names().is_empty() {
+                    if !rows.first().is_some_and(|row| row.selected_prevalidated) {
+                        for row in &rows {
+                            row.validate_selected(selected_names)?;
+                        }
+                    }
+                    let _ = u64::try_from(rows.len())
+                        .ok()
+                        .and_then(|rows| rows.checked_mul(step.selected_fields().len() as u64))
+                        .ok_or(QueryExecutionError::BoundExceeded)?;
+                    fuel.projected_values(0)?;
+                    if step.cardinality() == Cardinality::One && rows.is_empty() {
+                        return Err(QueryExecutionError::InvalidProgram);
+                    }
+                    if retain_for_dependents {
+                        bindings.insert(step.binding().to_owned(), rows);
+                    }
+                    continue;
+                }
+                let output_names = prepared_step
+                    .and_then(|s| s.output_selected_names.as_deref())
+                    .unwrap_or(selected_names);
+                if output_names.len() != selected_names.len()
+                    && !rows.first().is_some_and(|row| row.selected_prevalidated)
+                {
                     for row in &rows {
                         row.validate_selected(selected_names)?;
                     }
                 }
-                let _ = u64::try_from(rows.len())
+                let projected = match (&rows, retain_for_dependents) {
+                    (_, true) | (QueryStepRows::Shared(_), false) => rows
+                        .iter()
+                        .map(|row| row.project_clone(output_names))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    (QueryStepRows::Owned(_), false) => {
+                        let QueryStepRows::Owned(mut owned) =
+                            std::mem::replace(&mut rows, QueryStepRows::Owned(Vec::new()))
+                        else {
+                            unreachable!()
+                        };
+                        for row in &mut owned {
+                            row.project_in_place(output_names)?;
+                        }
+                        owned
+                    }
+                };
+                let projected_count = u64::try_from(projected.len())
                     .ok()
                     .and_then(|rows| rows.checked_mul(step.selected_fields().len() as u64))
+                    .and_then(|values| values.checked_mul(step.result_names().len() as u64))
                     .ok_or(QueryExecutionError::BoundExceeded)?;
-                fuel.projected_values(0)?;
-                if step.cardinality() == Cardinality::One && rows.is_empty() {
-                    return Err(QueryExecutionError::InvalidProgram);
+                fuel.projected_values(projected_count)?;
+                let value = match step.cardinality() {
+                    Cardinality::One => QueryResultValue::One(
+                        projected
+                            .into_iter()
+                            .next()
+                            .ok_or(QueryExecutionError::InvalidProgram)?,
+                    ),
+                    Cardinality::Maybe => QueryResultValue::Maybe(projected.into_iter().next()),
+                    Cardinality::Many => QueryResultValue::Many(projected),
+                };
+                // result_names is almost always one entry; move into the last slot.
+                let mut result_names = step.result_names().iter();
+                if let Some(first) = result_names.next() {
+                    for name in result_names {
+                        if result_fields.insert(name.clone(), value.clone()).is_some() {
+                            return Err(QueryExecutionError::InvalidProgram);
+                        }
+                    }
+                    if result_fields.insert(first.clone(), value).is_some() {
+                        return Err(QueryExecutionError::InvalidProgram);
+                    }
                 }
                 if retain_for_dependents {
                     bindings.insert(step.binding().to_owned(), rows);
                 }
-                continue;
             }
-            let output_names = prepared_step
-                .and_then(|s| s.output_selected_names.as_deref())
-                .unwrap_or(selected_names);
-            if output_names.len() != selected_names.len()
-                && !rows.first().is_some_and(|row| row.selected_prevalidated)
-            {
-                for row in &rows {
-                    row.validate_selected(selected_names)?;
-                }
-            }
-            let projected = match (&rows, retain_for_dependents) {
-                (_, true) | (QueryStepRows::Shared(_), false) => rows
-                    .iter()
-                    .map(|row| row.project_clone(output_names))
-                    .collect::<Result<Vec<_>, _>>()?,
-                (QueryStepRows::Owned(_), false) => {
-                    let QueryStepRows::Owned(mut owned) =
-                        std::mem::replace(&mut rows, QueryStepRows::Owned(Vec::new()))
-                    else {
-                        unreachable!()
-                    };
-                    for row in &mut owned {
-                        row.project_in_place(output_names)?;
-                    }
-                    owned
-                }
-            };
-            let projected_count = u64::try_from(projected.len())
-                .ok()
-                .and_then(|rows| rows.checked_mul(step.selected_fields().len() as u64))
-                .and_then(|values| values.checked_mul(step.result_names().len() as u64))
-                .ok_or(QueryExecutionError::BoundExceeded)?;
-            fuel.projected_values(projected_count)?;
-            let value = match step.cardinality() {
-                Cardinality::One => QueryResultValue::One(
-                    projected
-                        .into_iter()
-                        .next()
-                        .ok_or(QueryExecutionError::InvalidProgram)?,
-                ),
-                Cardinality::Maybe => QueryResultValue::Maybe(projected.into_iter().next()),
-                Cardinality::Many => QueryResultValue::Many(projected),
-            };
-            // result_names is almost always one entry; move into the last slot.
-            let mut result_names = step.result_names().iter();
-            if let Some(first) = result_names.next() {
-                for name in result_names {
-                    if result_fields.insert(name.clone(), value.clone()).is_some() {
-                        return Err(QueryExecutionError::InvalidProgram);
-                    }
-                }
-                if result_fields.insert(first.clone(), value).is_some() {
-                    return Err(QueryExecutionError::InvalidProgram);
-                }
-            }
-            if retain_for_dependents {
-                bindings.insert(step.binding().to_owned(), rows);
-            }
-        }
 
-        if providers
-            .as_deref()
-            .is_some_and(|providers| !providers.is_complete())
-        {
-            return Err(QueryExecutionError::InvalidProgram);
-        }
-        if let Some(prior) = prior {
-            if !program
-                .steps()
-                .iter()
-                .any(|step| step.binding() == prior.binding && step.cursor_parameter().is_some())
+            if providers
+                .as_deref()
+                .is_some_and(|providers| !providers.is_complete())
             {
-                return Err(QueryExecutionError::InvalidContinuation);
+                return Err(QueryExecutionError::InvalidProgram);
             }
-            if prior.index_epochs != index_epochs {
-                return Err(QueryExecutionError::StaleCursor);
+            if let Some(prior) = prior {
+                if !program.steps().iter().any(|step| {
+                    step.binding() == prior.binding && step.cursor_parameter().is_some()
+                }) {
+                    return Err(QueryExecutionError::InvalidContinuation);
+                }
+                if prior.index_epochs != index_epochs {
+                    return Err(QueryExecutionError::StaleCursor);
+                }
             }
-        }
 
-        let snapshot = finish_snapshot(
-            &mut fuel,
-            QueryOwnedSnapshot {
-                application_head: view.application_head(),
-                index_epochs,
-                outcome: default_outcome.to_owned(),
-                fields: Arc::new(result_fields),
-                covered_result: None,
-                continuation_binding,
-                continuation,
-                cache_pinned: false,
-            },
-        )?;
-        Ok((snapshot, paged_rows_produced, independent_sibling_bytes))
-    })
+            let snapshot = finish_snapshot(
+                &mut fuel,
+                QueryOwnedSnapshot {
+                    application_head: view.application_head(),
+                    index_epochs,
+                    outcome: default_outcome.to_owned(),
+                    fields: Arc::new(result_fields),
+                    covered_result: None,
+                    continuation_binding,
+                    continuation,
+                    bounded_progress,
+                    cache_pinned: false,
+                },
+            )?;
+            Ok((snapshot, paged_rows_produced, independent_sibling_bytes))
+        },
+    )
 }
 
+mod dependent_cut;
 mod projected_table;
 pub use projected_table::{
     ProjectedTablePage, execute_projected_table_page_rows, execute_projected_table_rows,
@@ -3759,6 +3750,7 @@ fn execute_covered_page_in_snapshot<V: QueryReadView>(
             }),
             continuation_binding,
             continuation,
+            bounded_progress: false,
             cache_pinned: false,
         },
     )
@@ -5988,6 +5980,11 @@ fn execute_expansion_step<V: QueryReadView>(
     result_fields: &mut BTreeMap<String, QueryResultValue>,
     index_epochs: &mut BTreeMap<String, u64>,
     selected_names: &[Arc<str>],
+    paged: Option<(
+        &str,
+        usize,
+        &std::cell::Cell<Option<page_budget::DependentHiddenCut>>,
+    )>,
 ) -> Result<(), QueryExecutionError> {
     let QueryAccessKind::ExpansionIndex {
         index,
@@ -6035,18 +6032,14 @@ fn execute_expansion_step<V: QueryReadView>(
         return Err(QueryExecutionError::BoundExceeded);
     }
 
-    let (template_predicates, driver_slots) = if drivers.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        bind_driver_template_predicates(
-            step,
-            parameters,
-            bindings,
-            program.surface().candidates(),
-            driver_binding,
-            drivers.first(),
-        )?
-    };
+    let (template_predicates, driver_slots) = bind_driver_template_predicates(
+        step,
+        parameters,
+        bindings,
+        program.surface().candidates(),
+        driver_binding,
+        drivers.first(),
+    )?;
     let driver_step = program
         .steps()
         .iter()
@@ -6058,21 +6051,22 @@ fn execute_expansion_step<V: QueryReadView>(
     let mut groups = Vec::with_capacity(drivers.len());
     let mut per_driver_aggregates = Vec::with_capacity(drivers.len());
     let mut total_rows = 0_u64;
-    let mut observed_epoch = None;
+    let mut observed_epoch =
+        dependent_cut::empty_driver_epoch(view, step, &template_predicates, drivers.is_empty())?;
     let pred_positions = prepared_step.and_then(|s| s.predicate_positions.as_deref());
     let mut predicates = template_predicates;
     let mut agg_scratch = AggregateScratch::default();
+    let paged_driver = dependent_cut::PagedDriver::new(paged, policy, driver_binding);
     let loop_result = (|| -> Result<(), QueryExecutionError> {
-        for driver in drivers {
+        for (driver_index, driver) in drivers.iter().enumerate() {
             for &(slot_index, driver_field, field_pos) in &driver_slots {
                 predicates[slot_index].value = driver
                     .field_at(field_pos, driver_field)
                     .cloned()
                     .unwrap_or(CanonicalValue::Null);
             }
-            let mut page = view
-                .scan(step, &predicates, limit, None, false, policy)
-                .map_err(|error| map_view_error(view, &error))?;
+            let mut page =
+                paged_driver.scan(view, step, &predicates, limit, policy, driver_index)?;
             let page_rows_len = page.rows_len() as u64;
             if page_rows_len > limit
                 || page.scanned_rows > MAX_QUERY_SCANNED_ROWS
@@ -9457,7 +9451,7 @@ fn bind_dependent_point_batch(
     source_binding: &str,
     source_field: &str,
     limit: u64,
-) -> Result<Vec<Vec<BoundPredicate>>, QueryExecutionError> {
+) -> Result<(Vec<Vec<BoundPredicate>>, Vec<CanonicalValue>), QueryExecutionError> {
     let source_rows = bindings
         .get(source_binding)
         .ok_or(QueryExecutionError::InvalidProgram)?;
@@ -9589,7 +9583,7 @@ fn bind_dependent_point_batch(
     };
 
     if values.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), values));
     }
     let first_dependent_value = &values[0];
     let mut template_predicates = Vec::with_capacity(step.predicates().len());
@@ -9661,7 +9655,7 @@ fn bind_dependent_point_batch(
         }
         result.push(predicates);
     }
-    Ok(result)
+    Ok((result, values))
 }
 
 fn validate_canonical_set(value: &CanonicalValue) -> Result<(), ()> {

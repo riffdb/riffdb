@@ -1153,8 +1153,9 @@ fn build_single_query_mcp_tool(
                     "additionalProperties": false,
                     "properties": {
                         "next_cursor": mcp_nullable_cursor_schema(),
+                        "disposition": {"type": "string", "enum": ["page", "bounded_progress"]},
                     },
-                    "required": ["next_cursor"],
+                    "required": ["next_cursor", "disposition"],
                 },
             },
             "required": ["result", "page"],
@@ -4978,6 +4979,7 @@ export type ApplicationRecoveryAction = typeof APPLICATION_ERROR_REGISTRY[Applic
 export type ApplicationFixCode = typeof APPLICATION_ERROR_REGISTRY[ApplicationErrorCode][3][number];
 export type AuthorizationDiagnosticCode = "missing_permission" | "scan_budget_exceeded" | "tenant_scope_mismatch" | "partition_scope_mismatch" | "field_visibility_denied" | "row_policy_denied" | "approval_required" | "delegation_exceeds_authority" | "inactive_or_stale_capability";
 export type IdempotencyDiagnosticCode = "key_held_by_another_capability";
+export type ExecutionLimitResource = "hidden work ceiling";
 
 export interface ApplicationErrorDetails {
   readonly type: "application";
@@ -4992,6 +4994,7 @@ export interface ApplicationErrorDetails {
   readonly symbolPath: ReadonlyArray<string>;
   readonly authorizationDiagnostic?: AuthorizationDiagnosticCode;
   readonly idempotencyDiagnostic?: IdempotencyDiagnosticCode;
+  readonly resource?: ExecutionLimitResource;
   readonly sourceSpan?: { readonly start: number; readonly end: number };
   readonly fixes: ReadonlyArray<ApplicationFixCode>;
   readonly traceId?: string;
@@ -5028,7 +5031,10 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
   const code = input.code;
   if (typeof code !== "string" || !(code in APPLICATION_ERROR_REGISTRY)) throw new Error("invalid RiffDB application error");
   const rule = APPLICATION_ERROR_REGISTRY[code as ApplicationErrorCode];
-  if (input.type !== "application" || input.message !== rule[0] || input.category !== rule[1]
+  const resource = input.resource;
+  if (resource !== undefined && (code !== "RDB-COMMAND-0102" || resource !== "hidden work ceiling")) throw new Error("invalid RiffDB application error");
+  const message = resource === undefined ? rule[0] : "hidden work ceiling reached";
+  if (input.type !== "application" || input.message !== message || input.category !== rule[1]
       || input.recoveryAction !== rule[2] || typeof input.operation !== "string"
       || !APPLICATION_OPERATIONS.has(input.operation)) throw new Error("invalid RiffDB application error");
   if (!Array.isArray(input.fixes) || input.fixes.length !== rule[3].length
@@ -5057,10 +5063,11 @@ export function decodeApplicationError(value: unknown): RiffDbApplicationError {
     if (input[key] !== undefined && (typeof input[key] !== "string" || !UUID_V7.test(input[key]))) throw new Error("invalid RiffDB application error");
   }
   return new RiffDbApplicationError({
-    type: "application", code: code as ApplicationErrorCode, message: rule[0],
+    type: "application", code: code as ApplicationErrorCode, message,
     category: rule[1], recoveryAction: rule[2], operation: input.operation as ApplicationOperation,
     symbolPath: symbolPath as ReadonlyArray<string>,
     fixes: rule[3],
+    ...(resource === undefined ? {} : { resource }),
     ...(input.authorizationDiagnostic === undefined ? {} : { authorizationDiagnostic: input.authorizationDiagnostic as AuthorizationDiagnosticCode }),
     ...(input.idempotencyDiagnostic === undefined ? {} : { idempotencyDiagnostic: input.idempotencyDiagnostic as IdempotencyDiagnosticCode }),
     ...(input.contractLineage === undefined ? {} : { contractLineage: input.contractLineage as string }),
@@ -6422,8 +6429,12 @@ mod tests {
                             "maxLength": 22,
                         }, {"type": "null"}],
                     },
+                    "disposition": {
+                        "type": "string",
+                        "enum": ["page", "bounded_progress"],
+                    },
                 },
-                "required": ["next_cursor"],
+                "required": ["next_cursor", "disposition"],
             })
         );
         assert!(tool.input_schema.len() <= 65_536);
@@ -6432,16 +6443,22 @@ mod tests {
         let business = serde_json::to_string(&json!({"outcome":"Found"})).expect("business");
         let with_cursor = serde_json::to_string(&json!({
             "result": {"outcome":"Found"},
-            "page": {"next_cursor":"AAAAAAAAAAAAAAAAAAAAAA"},
+            "page": {"next_cursor":"AAAAAAAAAAAAAAAAAAAAAA", "disposition":"page"},
         }))
         .expect("cursor envelope");
         let final_page = serde_json::to_string(&json!({
             "result": {"outcome":"Found"},
-            "page": {"next_cursor": null},
+            "page": {"next_cursor": null, "disposition":"page"},
         }))
         .expect("final envelope");
-        assert_eq!(with_cursor.len(), business.len() + 59);
-        assert_eq!(final_page.len(), business.len() + 39);
+        let bounded_progress = serde_json::to_string(&json!({
+            "result": {"outcome":"Found"},
+            "page": {"next_cursor":"AAAAAAAAAAAAAAAAAAAAAA", "disposition":"bounded_progress"},
+        }))
+        .expect("bounded progress envelope");
+        assert_eq!(with_cursor.len(), business.len() + 80);
+        assert_eq!(final_page.len(), business.len() + 60);
+        assert_eq!(bounded_progress.len(), business.len() + 92);
     }
 
     // req: OQ-031, SAFE-001

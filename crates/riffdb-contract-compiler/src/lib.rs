@@ -3,6 +3,7 @@
 //! Total compiler from the source-oriented grammar-v1 AST to checked executable IR.
 
 pub mod diagnostic;
+pub mod policy_index_alignment;
 
 mod bundle_lowering;
 mod command_analysis;

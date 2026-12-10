@@ -10,6 +10,27 @@ use riffdb_storage_api::{
 use riffdb_types::exact_provider_budget_v1::ProviderBudget;
 
 impl RedbCompositeReadView {
+    pub(crate) fn visit_provider_range_v1(
+        &self,
+        table: CompositeTableV1,
+        range: (&[u8], &[u8]),
+        max_rows: usize,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        let base = self
+            .root
+            .journal_byte_table(journal_table(table))
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
+            .map_err(table_error)?;
+        crate::store::visit_provider_range_v1(
+            base,
+            Some((&self.overlay, table)),
+            range,
+            max_rows,
+            visit,
+        )
+    }
+
     pub(crate) fn resolve_provider_value_v1(
         &self,
         table: CompositeTableV1,

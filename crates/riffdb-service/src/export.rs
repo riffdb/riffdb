@@ -402,6 +402,7 @@ pub struct ApplicationExportPageV1 {
     class_complete: bool,
     operation_complete: bool,
     page_hash: ApplicationExportPageHash,
+    bounded_progress: bool,
 }
 
 impl ApplicationExportPageV1 {
@@ -452,7 +453,23 @@ impl ApplicationExportPageV1 {
             class_complete,
             operation_complete,
             page_hash: hash_application_export_page(&preimage),
+            bounded_progress: false,
         })
+    }
+
+    /// Marks a protected page stopped by the hidden-work ceiling.
+    pub fn with_bounded_progress(mut self) -> Result<Self, ServiceDtoError> {
+        if self.class_complete || self.next_cursor.is_none() {
+            return Err(ServiceDtoError::InvalidShape);
+        }
+        self.bounded_progress = true;
+        Ok(self)
+    }
+
+    /// Whether the protected scan stopped at its hidden-work ceiling.
+    #[must_use]
+    pub const fn bounded_progress(&self) -> bool {
+        self.bounded_progress
     }
 
     /// Caller-stable operation identity.

@@ -87,7 +87,7 @@ pub(crate) fn application_export_evidence_in_physical_row_access(
         .and_then(|encoded| {
             crate::codec::decode_database_identity_v1(&encoded).map(|value| *value.value())
         })?;
-    let evidence = match riffdb_storage_api::decode_command_segment_v1(encoded) {
+    let evidence = match crate::history_stub::decode_segment_value(encoded) {
         Ok(segment) => {
             let segment = segment.into_parts().0;
             let history = access

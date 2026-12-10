@@ -62,6 +62,9 @@ use crate::reads::{
 use crate::shared_ports::RedbSharedPorts;
 use crate::store::{RedbOperationalPorts, RedbReadAccess};
 
+type EventCommandCache =
+    std::sync::Arc<std::sync::Mutex<Option<(CommitSequence, Option<CommandAuthorityMember>)>>>;
+
 /// One immutable redb view. Clones retain the same root; no transaction or iterator escapes.
 #[derive(Clone)]
 pub struct RedbOwnedSnapshot {
@@ -78,6 +81,7 @@ pub struct RedbOwnedSnapshot {
     // Provider admission follows every immutable snapshot alias and source pin.
     provider_ownership:
         Option<riffdb_types::OwnedCapacitySharedV1<provider_ownership::ProviderSnapshotOwnership>>,
+    event_command: Option<EventCommandCache>,
 }
 
 impl RedbOwnedSnapshot {
@@ -109,6 +113,35 @@ impl RedbOwnedSnapshot {
         Ok(Some((command, locator)))
     }
 
+    fn capsule_event(
+        &self,
+        event_id: EventId,
+    ) -> Result<Option<StoredDurableEventV1>, StorageError> {
+        let sequence = event_id.commit_sequence();
+        let find = |member: Option<&CommandAuthorityMember>| {
+            let Some(CommandAuthorityMember::CapsuleV2(capsule)) = member else {
+                return Ok(None);
+            };
+            let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
+            let event = capsule.events().get(ordinal).ok_or_else(corrupt)?;
+            if event.event_id() != event_id {
+                return Err(corrupt());
+            }
+            Ok(Some(event.clone()))
+        };
+        let Some(cache) = &self.event_command else {
+            return find(command_member_at_access(&self.access, sequence)?.as_ref());
+        };
+        let mut cached = cache
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        if cached.as_ref().is_none_or(|(prior, _)| *prior != sequence) {
+            drop(cached.take());
+            *cached = Some((sequence, command_member_at_access(&self.access, sequence)?));
+        }
+        find(cached.as_ref().and_then(|(_, member)| member.as_ref()))
+    }
+
     fn verify_snapshot_custody(&self) -> Result<(), StorageError> {
         match &self.validated_custody {
             Some(custody) => custody.verify(),
@@ -126,6 +159,7 @@ impl RedbOwnedSnapshot {
             shared: None,
             validated_custody: None,
             provider_ownership: None,
+            event_command: None,
         }
     }
 
@@ -217,6 +251,7 @@ impl OwnedSnapshotReader for RedbOperationalPorts {
             shared: Some(std::sync::Arc::downgrade(&self.shared)),
             validated_custody: None,
             provider_ownership: None,
+            event_command: None,
         })
     }
 }
@@ -226,6 +261,12 @@ impl OwnedSnapshotReader for RedbSharedPorts {
 
     fn open_owned_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
         self.operational().open_owned_snapshot()
+    }
+
+    fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        let mut snapshot = self.open_owned_snapshot()?;
+        snapshot.event_command = Some(Default::default());
+        Ok(snapshot)
     }
 }
 
@@ -301,13 +342,60 @@ impl SnapshotFenceReader for RedbOwnedSnapshot {
     }
 }
 
+#[cfg(feature = "test-fixtures")]
+type EntityMaterializationProbe =
+    dyn Fn(&EntityTarget, Option<&[riffdb_types::FieldId]>) + Send + Sync;
+
+#[cfg(feature = "test-fixtures")]
+static ENTITY_MATERIALIZATION_PROBE: std::sync::OnceLock<Box<EntityMaterializationProbe>> =
+    std::sync::OnceLock::new();
+
+/// Observe fixture snapshot reads before entity materialization.
+#[cfg(feature = "test-fixtures")]
+pub fn install_entity_materialization_probe(
+    probe: impl Fn(&EntityTarget, Option<&[riffdb_types::FieldId]>) + Send + Sync + 'static,
+) -> bool {
+    ENTITY_MATERIALIZATION_PROBE.set(Box::new(probe)).is_ok()
+}
+
+#[cfg(feature = "test-fixtures")]
+pub(super) fn observe_entity_materialization(
+    target: &EntityTarget,
+    projection: Option<&[riffdb_types::FieldId]>,
+) {
+    if let Some(probe) = ENTITY_MATERIALIZATION_PROBE.get() {
+        probe(target, projection);
+    }
+}
+
 impl AuthoritativePointReader for RedbOwnedSnapshot {
     fn read_entity(
         &self,
         target: &EntityTarget,
     ) -> Result<Option<StoredEntityRecordV1>, StorageError> {
         self.verify_snapshot_custody()?;
+        #[cfg(feature = "test-fixtures")]
+        observe_entity_materialization(target, None);
         read_entity_record_access(&self.access, target)
+    }
+
+    fn read_entity_policy_fields_v1(
+        &self,
+        target: &EntityTarget,
+        requested: &[riffdb_types::FieldId],
+    ) -> Result<
+        Option<(
+            riffdb_storage_api::DurableKeySchemaBindingV1,
+            riffdb_types::CanonicalRecord,
+        )>,
+        StorageError,
+    > {
+        self.with_borrowed_entity_v1(target, |encoded| {
+            #[cfg(feature = "test-fixtures")]
+            observe_entity_materialization(target, Some(requested));
+            riffdb_storage_api::decode_entity_policy_fields_v1(encoded, target, requested)
+                .map_err(crate::error::codec_error)
+        })
     }
 
     fn read_stored_outcome(
@@ -412,15 +500,8 @@ impl AuthoritativePointReader for RedbOwnedSnapshot {
         event_id: EventId,
     ) -> Result<Option<StoredDurableEventV1>, StorageError> {
         self.verify_snapshot_custody()?;
-        if let Some(CommandAuthorityMember::CapsuleV2(capsule)) =
-            command_member_at_access(&self.access, event_id.commit_sequence())?
-        {
-            let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
-            let event = capsule.events().get(ordinal).ok_or_else(corrupt)?;
-            if event.event_id() != event_id {
-                return Err(corrupt());
-            }
-            return Ok(Some(event.clone()));
+        if let Some(event) = self.capsule_event(event_id)? {
+            return Ok(Some(event));
         }
         let key = encode_event_key(event_id);
         let Some(encoded) = self.access.read_value(JournalTable::Events, &key)? else {

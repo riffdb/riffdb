@@ -153,6 +153,7 @@ pub fn execute_projected_table_page_rows(
                 covered_result: None,
                 continuation_binding: None,
                 continuation: None,
+                bounded_progress: false,
                 cache_pinned: false,
             },
         )
@@ -293,6 +294,7 @@ pub fn execute_projected_table_page_rows(
             covered_result: None,
             continuation_binding: None,
             continuation: None,
+            bounded_progress: false,
             cache_pinned: false,
         },
     )

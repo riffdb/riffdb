@@ -162,18 +162,21 @@ fn decode_selection_index_entry(
     physical_key: &[u8],
     encoded: &[u8],
     expected_partition: &riffdb_types::PartitionKey,
-) -> Result<IndexRangeEntry, StorageError> {
+) -> Result<riffdb_storage_api::StoredIndexEntryV2, StorageError> {
     let key = decode_index_entry_key(physical_key).map_err(|_| corrupt())?;
     let decoded = decode_and_verify_index_entry(&key, encoded)?;
     if decoded.value().partition_key() != expected_partition {
         return Err(corrupt());
     }
-    IndexRangeEntry::new(
-        key.index_id(),
-        key,
-        decoded.value().covered_values().clone(),
-    )
-    .map_err(corrupt_value)
+    Ok(decoded.into_parts().0)
+}
+
+/// Materializes the covering values of a selected index entry.
+pub(crate) fn materialize_selection_entry(
+    row: riffdb_storage_api::StoredIndexEntryV2,
+) -> Result<IndexRangeEntry, StorageError> {
+    let key = row.key().clone();
+    IndexRangeEntry::new(key.index_id(), key, row.into_covered_values()).map_err(corrupt_value)
 }
 
 fn read_indexed_selection_snapshot_from_access(
@@ -193,21 +196,26 @@ fn read_indexed_selection_snapshot_from_access(
         .as_ref()
         .is_some_and(|decider| decider.filters_indexed_selection());
 
+    let ceiling = decider.as_ref().map_or(
+        riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1,
+        |decider| decider.remaining_selection_hidden_work(),
+    );
+
     if selection.is_candidate_window() {
         let resolved = request
             .resolve_candidate_window()
             .map_err(materialization_value)?;
         let entry_limit = riffdb_storage_api::MAX_MUTATE_ANY_CANDIDATE_WINDOW_V1;
-        let ceiling = riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1;
         let mut admitted = Vec::new();
-        let mut inspected = 0usize;
+        let mut passed_over = Vec::new();
+        let mut hidden = 0usize;
         let mut start = prefix.to_vec();
         while admitted.len() < entry_limit
-            && inspected < ceiling
+            && hidden < ceiling
             && start.as_slice() < upper.as_slice()
         {
             let read_limit = if filtered {
-                (ceiling - inspected).min(entry_limit)
+                (ceiling - hidden).min(entry_limit)
             } else {
                 entry_limit - admitted.len()
             };
@@ -218,42 +226,63 @@ fn read_indexed_selection_snapshot_from_access(
             for (physical_key, encoded) in entries {
                 let cand_entry =
                     decode_selection_index_entry(&physical_key, &encoded, expected_partition)?;
-                inspected += 1;
                 if filtered {
                     let cand_target = selection
-                        .selected_target(&cand_entry)
+                        .selected_target_from_index_key(cand_entry.key())
                         .map_err(corrupt_value)?;
                     let obs = read_entity_observation_access(access, &cand_target)?;
-                    selection
-                        .validate_record(&cand_entry, &obs)
-                        .map_err(corrupt_value)?;
                     let EntityObservation::Present(record) = &obs else {
                         return Err(corrupt());
                     };
                     let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
-                    if decider_ref.decide_selection_candidate(record, false, evidence)?
+                    if decider_ref.decide_selection_candidate(record, true, evidence)?
                         == SnapshotRowVisibility::Visible
                     {
-                        admitted.push(cand_entry);
+                        let entry = materialize_selection_entry(cand_entry)?;
+                        selection
+                            .validate_record(&entry, &obs)
+                            .map_err(corrupt_value)?;
+                        admitted.push(entry);
+                    } else {
+                        hidden += 1;
+                        passed_over.push((cand_target, record.entity_version()));
                     }
                 } else {
-                    admitted.push(cand_entry);
+                    admitted.push(materialize_selection_entry(cand_entry)?);
                 }
-                if admitted.len() == entry_limit || inspected == ceiling {
+                if admitted.len() == entry_limit || hidden == ceiling {
                     break;
                 }
             }
-            if count < read_limit || admitted.len() == entry_limit || inspected == ceiling {
+            if count < read_limit || admitted.len() == entry_limit || hidden == ceiling {
                 break;
             }
             start = last_key.ok_or_else(corrupt)?;
             start.push(0);
         }
+        if hidden == ceiling {
+            admitted.clear();
+        }
         if let Some(decider) = decider.as_mut() {
+            decider.charge_selection_hidden_work(hidden);
+            if !admitted.is_empty() {
+                passed_over.clear();
+                decider.discard_passed_over_selection_candidates();
+            }
             decider.begin(&resolved, evidence)?;
         }
         let mut snapshot =
             ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+        if filtered {
+            selection
+                .reserve_protected_dependencies(&mut snapshot)
+                .map_err(materialization_value)?;
+        }
+        for (target, version) in passed_over {
+            snapshot
+                .push_passed_over_selection_candidate(target, version)
+                .map_err(materialization_value)?;
+        }
         let mut range = snapshot
             .begin_range(target, epoch)
             .map_err(materialization_value)?;
@@ -269,8 +298,15 @@ fn read_indexed_selection_snapshot_from_access(
 
     let mut preloaded_selected: Option<EntityObservation> = None;
     let mut passed_over: Vec<(EntityTarget, riffdb_types::EntityVersion)> = Vec::new();
-    let ceiling = riffdb_storage_api::MAX_SELECTION_POLICY_INSPECTIONS_V1;
-    let entry = if let Some(pinned) = selection.pinned_candidate() {
+    let empty = decider
+        .as_mut()
+        .and_then(|decider| decider.reuse_empty_selection(&target, epoch, observed_through));
+    let entry = if let Some(hidden) = empty {
+        passed_over = hidden;
+        None
+    } else if ceiling == 0 {
+        None
+    } else if let Some(pinned) = selection.pinned_candidate() {
         let entries = access.read_range(
             JournalTable::SecondaryIndexes,
             pinned.key().as_bytes(),
@@ -284,39 +320,43 @@ fn read_indexed_selection_snapshot_from_access(
                 decode_selection_index_entry(&physical_key, &encoded, expected_partition)
             })
             .transpose()?;
-        if found.as_ref() != Some(pinned) {
-            found = None;
-        }
+        found = found.filter(|entry| entry.key() == pinned.key());
         if found.is_some() && filtered {
             let cand_target = selection.selected_target(pinned).map_err(corrupt_value)?;
             let obs = read_entity_observation_access(access, &cand_target)?;
-            selection
-                .validate_record(pinned, &obs)
-                .map_err(corrupt_value)?;
             let EntityObservation::Present(record) = &obs else {
                 return Err(corrupt());
             };
             let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
-            if decider_ref.decide_selection_candidate(record, false, evidence)?
+            if decider_ref.decide_selection_candidate(record, true, evidence)?
                 == SnapshotRowVisibility::Visible
             {
                 preloaded_selected = Some(obs);
             } else {
+                decider_ref.charge_selection_hidden_work(1);
+                passed_over.push((cand_target, record.entity_version()));
                 found = None;
             }
+        }
+        let found = found.map(materialize_selection_entry).transpose()?;
+        let found = found.filter(|entry| entry == pinned);
+        if let (Some(found), Some(obs)) = (&found, &preloaded_selected) {
+            selection
+                .validate_record(found, obs)
+                .map_err(corrupt_value)?;
         }
         found
     } else if filtered {
         let mut selected = None;
-        let mut inspected = 0usize;
+        let mut hidden = 0usize;
         let mut start = prefix.to_vec();
         let mut first_batch = true;
-        while inspected < ceiling && start.as_slice() < upper.as_slice() {
+        while hidden < ceiling && start.as_slice() < upper.as_slice() {
             let read_limit = if first_batch {
                 first_batch = false;
                 1
             } else {
-                (ceiling - inspected).min(16)
+                (ceiling - hidden).min(16)
             };
             let entries =
                 access.read_range(JournalTable::SecondaryIndexes, &start, &upper, read_limit)?;
@@ -326,43 +366,42 @@ fn read_indexed_selection_snapshot_from_access(
                 let cand_entry =
                     decode_selection_index_entry(&physical_key, &encoded, expected_partition)?;
                 let cand_target = selection
-                    .selected_target(&cand_entry)
+                    .selected_target_from_index_key(cand_entry.key())
                     .map_err(corrupt_value)?;
                 let obs = read_entity_observation_access(access, &cand_target)?;
-                selection
-                    .validate_record(&cand_entry, &obs)
-                    .map_err(corrupt_value)?;
                 let EntityObservation::Present(record) = &obs else {
                     return Err(corrupt());
                 };
-                inspected += 1;
                 let version = record.entity_version();
                 let decider_ref = decider.as_mut().ok_or_else(corrupt)?;
                 if decider_ref.decide_selection_candidate(record, true, evidence)?
                     == SnapshotRowVisibility::Visible
                 {
-                    selected = Some(cand_entry);
+                    let entry = materialize_selection_entry(cand_entry)?;
+                    selection
+                        .validate_record(&entry, &obs)
+                        .map_err(corrupt_value)?;
+                    selected = Some(entry);
                     preloaded_selected = Some(obs);
                     break;
                 }
+                hidden += 1;
                 drop(obs);
                 passed_over.push((cand_target, version));
-                if inspected == ceiling {
+                if hidden == ceiling {
                     break;
                 }
             }
-            if selected.is_some() || count < read_limit || inspected == ceiling {
+            if selected.is_some() || count < read_limit || hidden == ceiling {
                 break;
             }
             start = last_key.ok_or_else(corrupt)?;
             start.push(0);
         }
-        if selected.is_none() && inspected == ceiling {
-            decider
-                .as_mut()
-                .ok_or_else(corrupt)?
-                .note_selection_ceiling_reached();
-        }
+        decider
+            .as_mut()
+            .ok_or_else(corrupt)?
+            .charge_selection_hidden_work(hidden);
         if selected.is_some() && !selection.retains_passed_over_on_selection() {
             passed_over.clear();
             decider
@@ -379,6 +418,8 @@ fn read_indexed_selection_snapshot_from_access(
             .map(|(physical_key, encoded)| {
                 decode_selection_index_entry(&physical_key, &encoded, expected_partition)
             })
+            .transpose()?
+            .map(materialize_selection_entry)
             .transpose()?
     };
 
@@ -400,6 +441,11 @@ fn read_indexed_selection_snapshot_from_access(
     }
     let mut snapshot =
         ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
+    if filtered {
+        selection
+            .reserve_protected_dependencies(&mut snapshot)
+            .map_err(materialization_value)?;
+    }
     for (index, target) in resolved.binding_targets().iter().enumerate() {
         let observation = match preloaded_selected.take() {
             Some(obs) if obs.target() == target => obs,
@@ -1395,7 +1441,7 @@ fn derive_snapshot_head(access: &RedbReadAccess) -> Result<Option<CommitSequence
     Ok(head)
 }
 
-const fn snapshot_head_from_allocator(
+pub(crate) const fn snapshot_head_from_allocator(
     allocator: ApplicationSequenceAllocator,
 ) -> Option<CommitSequence> {
     match allocator {
@@ -2416,6 +2462,17 @@ mod tests {
             let mut table = write.open_table(SECONDARY_INDEXES).unwrap();
             for i in 1..=6 {
                 let record = filtered_row(i, 1, "budget");
+                let record = StoredIndexEntryV2::new(
+                    record.key().clone(),
+                    record.schema_binding().clone(),
+                    CanonicalRecord::new(vec![(
+                        riffdb_types::FieldId::new(1).unwrap(),
+                        riffdb_types::CanonicalValue::string("unrelated cover").unwrap(),
+                    )])
+                    .unwrap(),
+                    record.partition_key().clone(),
+                )
+                .unwrap();
                 let encoded = encode_index_entry_v2(&record).unwrap();
                 table
                     .insert(record.key().as_bytes(), encoded.as_bytes())
@@ -2456,7 +2513,20 @@ mod tests {
             let page = pinned
                 .read_provider_policy_index_range_v1(&request, &budget)
                 .unwrap();
-            assert!(*page == ordinary);
+            assert_eq!(page.next_after(), ordinary.next_after());
+            assert_eq!(page.entries().len(), ordinary.entries().len());
+            for (metadata, complete) in page.entries().iter().zip(ordinary.entries()) {
+                assert_eq!(metadata.value().key(), complete.value().key());
+                assert_eq!(
+                    metadata.value().partition_key(),
+                    complete.value().partition_key()
+                );
+                assert_eq!(
+                    metadata.encoded_content_charge(),
+                    complete.encoded_content_charge()
+                );
+                assert!(!complete.value().test_has_materialized_cover());
+            }
             keys.extend(
                 page.entries()
                     .iter()

@@ -16,6 +16,27 @@ pub const MAX_APPLICATION_QUERY_PAGE_ROWS_BOUNDED_LIMIT_V1: u64 = 499;
 /// Existing exact-vector provider partition ceiling, independent from page rows.
 pub const MAX_EXACT_VECTOR_PARTITION_ROWS_V1: u64 = 500;
 
+/// Completion of a bounded query page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QueryPageDisposition {
+    /// A normal page, which may be the last page.
+    #[default]
+    Page,
+    /// The hidden-work ceiling stopped the scan and the cursor resumes it.
+    BoundedProgress,
+}
+
+impl QueryPageDisposition {
+    /// Stable application wire and presentation spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::BoundedProgress => "bounded_progress",
+        }
+    }
+}
+
 /// Canonical compiler-derived maximum work for one complete query request.
 ///
 /// This value is part of the query-plan hash input. It is deliberately a

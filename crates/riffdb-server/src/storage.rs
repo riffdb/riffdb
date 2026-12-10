@@ -386,6 +386,30 @@ impl SharedRedbOperationalPorts {
         self.with_consumer(|ports| ports.coordinate_protected_event_consumer_lease(request))
     }
 
+    pub(crate) fn prepare_protected_contextual_lease(
+        &self,
+        request: riffdb_storage_redb::ProtectedEventConsumerLeaseV1,
+    ) -> Result<
+        (
+            riffdb_storage_api::CoordinateConsumerLeaseResultV1,
+            Option<riffdb_storage_api::PreparedEventConsumerLeaseV1>,
+        ),
+        StorageError,
+    > {
+        self.with_consumer(|ports| ports.prepare_protected_contextual_lease(request))
+    }
+
+    pub(crate) fn commit_hydrated_contextual_lease(
+        &self,
+        identity: riffdb_storage_api::EventConsumerIdentityV1,
+        proof: riffdb_storage_api::HydratedEventConsumerLeaseV1,
+        observe_time: impl FnMut() -> Result<riffdb_types::Timestamp, StorageError>,
+    ) -> Result<riffdb_storage_api::CoordinateConsumerLeaseResultV1, StorageError> {
+        self.with_consumer(|ports| {
+            ports.commit_hydrated_contextual_lease(identity, proof, observe_time)
+        })
+    }
+
     /// Validates one reaction lease together with current trigger-event row
     /// authority in one redb mutation fence.
     pub(crate) fn validate_protected_event_consumer_lease(

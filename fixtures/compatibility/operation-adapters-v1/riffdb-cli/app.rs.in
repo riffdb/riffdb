@@ -1007,6 +1007,12 @@ pub async fn run() -> ExitCode {
             } else {
                 check_application(Path::new(source))
             };
+            if let Ok(status) = &result {
+                let mut stderr = io::stderr().lock();
+                for warning in status.policy_warnings() {
+                    let _ = writeln!(stderr, "{warning}");
+                }
+            }
             return match result {
                 Ok(status @ ApplicationCheckStatus::ExactLock { .. }) => {
                     if *refusals {
@@ -8584,6 +8590,7 @@ fn render_export_page(page: &v1::ApplicationExportPage, output: &Path) -> Termin
             "class_complete": page.class_complete,
             "operation_complete": page.operation_complete,
             "next_cursor": (!page.next_cursor.is_empty()).then(|| STANDARD.encode(&page.next_cursor)),
+            "bounded_progress": page.bounded_progress,
         }),
     )
 }
@@ -8881,6 +8888,7 @@ async fn reimport_command(
                 class_complete,
                 operation_complete,
                 page_hash,
+                bounded_progress: false,
             };
             match client
                 .apply_application_reimport_page_with_retry(campaign_id, &page, attempts, &metadata)
@@ -16378,6 +16386,7 @@ fn query_result_value_json(value: &v1::Value) -> Option<serde_json::Value> {
 
 fn query_execution_json(response: &app_v1::ExecuteQueryResponse) -> Option<serde_json::Value> {
     let identity = response.identity.as_ref()?;
+    let disposition = riffdb_client_rust::query_page_disposition(response).ok()?;
     let fields = response
         .fields
         .iter()
@@ -16428,6 +16437,7 @@ fn query_execution_json(response: &app_v1::ExecuteQueryResponse) -> Option<serde
         "application_head": response.application_head.to_string(),
         "fields": fields,
         "next_cursor": response.next_cursor,
+        "disposition": disposition.as_str(),
     }))
 }
 
@@ -18808,6 +18818,7 @@ mod tests {
             class_complete: false,
             operation_complete: false,
             page_hash: vec![7; 32],
+            bounded_progress: false,
         };
         write_export_page(&path, &page).expect("write page");
         assert_eq!(
@@ -19204,6 +19215,7 @@ mod tests {
     #[test]
     fn named_query_json_preserves_the_exact_returned_module_identity() {
         let response = app_v1::ExecuteQueryResponse {
+            disposition: 0,
             identity: Some(app_v1::QueryIdentity {
                 contract_lineage: "SafeApplication".to_owned(),
                 contract_version: 1,

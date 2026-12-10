@@ -687,6 +687,15 @@ impl QueryAccessStep {
         &self.predicates
     }
 
+    /// Whether the checked access binds a field with an equality predicate.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_equality_predicate(&self, field: &str) -> bool {
+        self.predicates.iter().any(|predicate| {
+            predicate.field() == field && predicate.operator() == QueryPredicateOperator::Equal
+        })
+    }
+
     /// Fields read while evaluating predicates.
     #[must_use]
     pub fn predicate_fields(&self) -> &[String] {

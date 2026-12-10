@@ -109,7 +109,10 @@ impl StoredCommandCapsuleV1 {
             || !affected_entities_match
             || !event_ids_match
             || provenance.admitted_claims() != outcome.admitted_claims()
-            || provenance.causation() != outcome.causation()
+            || provenance.causation()
+                != outcome
+                    .causation()
+                    .map(crate::StoredCommandCausationV1::durable_identity)
             || !common_audit
             || started_audit.administration_sequence() >= terminal_audit.administration_sequence()
             || started_audit.phase() != ServiceAuditPhaseV1::Started

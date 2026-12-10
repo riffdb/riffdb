@@ -7,7 +7,7 @@ use crate::{
     StoredPendingAdmissionV1, StoredServiceAuditRecordV1, TransactionCurrentState,
     ValidationReadRequest,
 };
-use riffdb_types::ExecutionFailureCode;
+use riffdb_types::{ExecutionFailureCode, ExecutionLimitResource};
 
 /// A bounded newest-first set of digest-key candidate identities for one caller key.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -338,6 +338,7 @@ pub struct ExecutionFailureTransitionRequestV1 {
     validation_request: ValidationReadRequest,
     read_dependencies: ReadDependencies,
     code: ExecutionFailureCode,
+    resource: Option<ExecutionLimitResource>,
     /// In-memory only (`ADR-0378`): never part of the terminal record.
     saga_step_fence: Option<riffdb_types::SagaStepFence>,
 }
@@ -358,6 +359,7 @@ impl ExecutionFailureTransitionRequestV1 {
             validation_request: snapshot.validation_request(),
             read_dependencies: snapshot.read_dependencies().clone(),
             code,
+            resource: None,
             saga_step_fence: None,
         })
     }
@@ -424,10 +426,27 @@ impl ExecutionFailureTransitionRequestV1 {
         self.code
     }
 
+    /// Refines a deterministic resource limit with its closed resource identity.
+    pub fn with_execution_resource(
+        mut self,
+        resource: ExecutionLimitResource,
+    ) -> Result<Self, StorageValueError> {
+        if self.code != ExecutionFailureCode::ResourceLimit {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.resource = Some(resource);
+        Ok(self)
+    }
+
     /// Constructs the only terminal record this request may write.
     #[must_use]
     pub fn terminal_record(&self) -> StoredExecutionFailedV1 {
-        StoredExecutionFailedV1::new(self.expected_pending.clone(), self.code)
+        match self.resource {
+            Some(resource) => {
+                StoredExecutionFailedV1::new_resource(self.expected_pending.clone(), resource)
+            }
+            None => StoredExecutionFailedV1::new(self.expected_pending.clone(), self.code),
+        }
     }
 }
 
@@ -479,6 +498,18 @@ pub trait ExecutionFailureAdmissionRechecked: Sized {
 
 /// Consuming decision state after current values are available to the coordinator.
 pub trait ExecutionFailureAwaitingDecision: Sized {
+    /// Returns the active version when a protected trigger binding is retired
+    /// in the exact writer view used to terminalize this execution failure.
+    fn read_transaction_cause_catalog_mismatch(
+        &self,
+        _trigger_bundle: &crate::DurableKeySchemaBindingV1,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        Err(StorageError::new(
+            crate::StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+
     /// Reads policy evidence in the same transaction before disclosing a selected-row fault.
     fn read_transaction_current_policy(
         &self,

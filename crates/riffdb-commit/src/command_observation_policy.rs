@@ -14,19 +14,23 @@
 
 use riffdb_catalog::{CommandPolicyObservationV1, CommandPolicyPositions, ResolvedExecutablePlan};
 use riffdb_contract_ir::{
-    BindingMode, DeleteCheckModeV1, RowPolicyExpressionNodeV1, RowPolicyOperandV1,
-    RowPolicyOperationV1, RowPolicyValueSourceV1,
+    BindingMode, DeleteCheckModeV1, RowPolicyExpressionNodeV1, RowPolicyOperationV1,
 };
 use riffdb_policy::{
     AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1, RowPolicyVerdictV1,
 };
 use riffdb_storage_api::{
-    EntityObservationPosition, IndexRangeTarget, SnapshotCascadeCutOff, SnapshotCascadeDecision,
-    SnapshotObservationDecider, SnapshotPolicyEvidence, SnapshotRequest, SnapshotRowVisibility,
-    StorageError, StorageErrorKind, StoredEntityRecordV1, TransactionCurrentPolicyLookupV1,
-    TransactionCurrentPolicyRequestV1, TransactionCurrentPolicyStateV1,
+    EntityObservationPosition, EntityTarget, ExpectedEntityState, IndexEpochPosition,
+    IndexRangeTarget, MAX_SELECTION_POLICY_INSPECTIONS_V1, ReadSnapshot, SnapshotCascadeCutOff,
+    SnapshotCascadeDecision, SnapshotObservationDecider, SnapshotPolicyEvidence, SnapshotRequest,
+    SnapshotRowVisibility, StorageError, StorageErrorKind, StoredEntityRecordV1,
+    TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1,
+    TransactionCurrentPolicyStateV1,
 };
-use riffdb_types::{CanonicalRecord, CapabilityRowPolicyOperationV1, EntityTypeId, PartitionKey};
+use riffdb_types::{
+    CanonicalRecord, CapabilityRowPolicyOperationV1, CommitSequence, EntityTypeId, EntityVersion,
+    PartitionKey,
+};
 
 use crate::command_validation::{capability_matches_policy_context, entity_is_policy_protected};
 
@@ -59,6 +63,7 @@ enum ObservationOutcome {
 }
 
 /// One protected present observation and the decision taken for it.
+#[derive(Clone)]
 struct ObservationEntry {
     entity: EntityTypeId,
     operation: RowPolicyOperationV1,
@@ -283,50 +288,17 @@ fn select_entry(
         entity: observation.entity_type(),
         operation,
         answer,
-        fields: policy_fields(resolved, observation.entity_type(), observation.fields())?,
+        fields: observation.into_fields(),
         outcome: ObservationOutcome::Visible,
     }))
 }
 
-/// The row restricted to the fields the entity's row policy reads, which is
-/// all a decision (and its recheck) evaluates. The retained bytes per entry
-/// are therefore bounded by the declared sizes of the policy's operand
-/// fields, never by the rest of the row.
+/// Sorted union of the selected policy's row operands.
 fn policy_fields(
-    resolved: &ResolvedExecutablePlan,
+    context: Option<&AuthorizedCommandRowPolicyContextV1>,
     entity: EntityTypeId,
-    row: &CanonicalRecord,
-) -> Result<CanonicalRecord, ()> {
-    let mut referenced = Vec::new();
-    for policy in resolved
-        .bundle()
-        .bundle()
-        .row_policies()
-        .policies()
-        .iter()
-        .filter(|policy| policy.entity() == entity)
-    {
-        for node in policy.rules().iter().flat_map(|rule| rule.nodes()) {
-            let operands: &[RowPolicyOperandV1] = match node {
-                RowPolicyExpressionNodeV1::Operand(operand) => std::slice::from_ref(operand),
-                RowPolicyExpressionNodeV1::IndexedExists { arguments, .. } => arguments,
-                _ => &[],
-            };
-            for operand in operands {
-                if let RowPolicyValueSourceV1::RowField(field) = operand.source() {
-                    referenced.push(*field);
-                }
-            }
-        }
-    }
-    CanonicalRecord::new(
-        row.fields()
-            .iter()
-            .filter(|(field, _)| referenced.contains(field))
-            .cloned()
-            .collect(),
-    )
-    .map_err(|_| ())
+) -> Vec<riffdb_types::FieldId> {
+    context.map_or_else(Vec::new, |context| context.row_field_ids(entity))
 }
 
 type EntryLookupPair = (
@@ -379,12 +351,12 @@ fn entry_lookups(
     Ok((primary, read))
 }
 
-/// The closed deduplicated policy request for every entry, plus the positional
+/// The deduplicated policy lookups for every entry, plus the positional
 /// map back to each entry's lookups.
-fn deduplicated_policy_request(
+fn deduplicated_policy_lookups(
     context: &AuthorizedCommandRowPolicyContextV1,
     entries: &[ObservationEntry],
-) -> Result<(TransactionCurrentPolicyRequestV1, Vec<usize>), ()> {
+) -> Result<(Vec<TransactionCurrentPolicyLookupV1>, Vec<usize>), ()> {
     let mut unique = Vec::new();
     let mut positions = Vec::new();
     for entry in entries {
@@ -405,15 +377,7 @@ fn deduplicated_policy_request(
             positions.push(index);
         }
     }
-    let request = TransactionCurrentPolicyRequestV1::new(
-        context
-            .internal_authority()
-            .internal_principal()
-            .capability_id(),
-        unique,
-    )
-    .map_err(|_| ())?;
-    Ok((request, positions))
+    Ok((unique, positions))
 }
 
 /// The closed policy request for every entry, in entry order.
@@ -515,7 +479,9 @@ pub(crate) struct ObservationDecider<'a> {
     cascade: Vec<CascadeGroupState>,
     positions: Option<CommandPolicyPositions>,
     selection_entries: Vec<ObservationEntry>,
-    selection_ceiling_reached: bool,
+    selection_hidden_work: usize,
+    empty_selection: Option<&'a EmptySelectionWitness>,
+    selection_view_changed: bool,
     probe_memo: Vec<(TransactionCurrentPolicyLookupV1, Option<bool>)>,
     entries: Vec<ObservationEntry>,
     unread_ranges: Vec<IndexRangeTarget>,
@@ -543,9 +509,64 @@ pub(crate) struct ObservationRead {
     /// the attempt answers as a changed decision (ADR-0424 decision 4) by
     /// evaluating again.
     pub(crate) discovery_changed: bool,
-    /// Whether indexed selection inspected `MAX_SELECTION_POLICY_INSPECTIONS_V1`
-    /// hidden candidates with no admitted candidate (`ADR-0425` decision 3).
-    pub(crate) selection_ceiling_reached: bool,
+    /// Hidden candidates examined over all selection scans of this request.
+    pub(crate) selection_hidden_work: usize,
+    /// An exhausted empty window no longer describes the verification view.
+    pub(crate) selection_view_changed: bool,
+}
+
+impl ObservationRead {
+    pub(crate) fn selection_ceiling_reached(&self) -> bool {
+        self.selection_hidden_work == MAX_SELECTION_POLICY_INSPECTIONS_V1
+    }
+}
+
+/// A completed empty candidate window, sealed to the exact application read view.
+pub(crate) struct EmptySelectionWitness {
+    target: IndexRangeTarget,
+    epoch: IndexEpochPosition,
+    observed_through: Option<CommitSequence>,
+    hidden: Vec<(EntityTarget, EntityVersion)>,
+    decisions: Vec<ObservationEntry>,
+}
+
+impl EmptySelectionWitness {
+    pub(crate) fn new(snapshot: &ReadSnapshot, read: ObservationRead) -> Option<Self> {
+        let [range] = snapshot.ranges() else {
+            return None;
+        };
+        let ObservationVerdict::Proceed(decisions) = read.verdict else {
+            return None;
+        };
+        if !range.entries().is_empty() || !decisions.binds_protected {
+            return None;
+        }
+        let hidden = snapshot
+            .passed_over_selection_targets()
+            .iter()
+            .map(
+                |target| match snapshot.read_dependencies().entity_expectation(target) {
+                    Some(ExpectedEntityState::Present(version)) => Some((target.clone(), version)),
+                    _ => None,
+                },
+            )
+            .collect::<Option<Vec<_>>>()?;
+        let decisions = decisions
+            .entries
+            .into_iter()
+            .filter(|entry| entry.outcome == ObservationOutcome::Hidden)
+            .collect::<Vec<_>>();
+        if decisions.len() != hidden.len() {
+            return None;
+        }
+        Some(Self {
+            target: range.target().clone(),
+            epoch: range.epoch(),
+            observed_through: snapshot.observed_through(),
+            hidden,
+            decisions,
+        })
+    }
 }
 
 impl<'a> ObservationDecider<'a> {
@@ -607,7 +628,9 @@ impl<'a> ObservationDecider<'a> {
             cascade: Vec::new(),
             positions: None,
             selection_entries: Vec::new(),
-            selection_ceiling_reached: false,
+            selection_hidden_work: 0,
+            empty_selection: None,
+            selection_view_changed: false,
             probe_memo: Vec::new(),
             entries: Vec::new(),
             unread_ranges: Vec::new(),
@@ -615,6 +638,16 @@ impl<'a> ObservationDecider<'a> {
             refused: false,
             discovery_changed: false,
         }
+    }
+
+    pub(crate) fn with_selection_state(
+        mut self,
+        hidden_work: usize,
+        empty_selection: Option<&'a EmptySelectionWitness>,
+    ) -> Self {
+        self.selection_hidden_work = hidden_work;
+        self.empty_selection = empty_selection;
+        self
     }
 
     /// Whether reads need this decider at all: the plan binds a protected
@@ -650,7 +683,8 @@ impl<'a> ObservationDecider<'a> {
             verdict,
             shown_deletes: self.shown_now,
             discovery_changed: self.discovery_changed,
-            selection_ceiling_reached: self.selection_ceiling_reached,
+            selection_hidden_work: self.selection_hidden_work,
+            selection_view_changed: self.selection_view_changed,
         }
     }
 
@@ -826,6 +860,7 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
                 self.positions.as_ref().ok_or_else(invariant)?,
                 position,
                 record,
+                &policy_fields(self.context, record.target().entity_type_id()),
             )
             .map_err(|_| invariant())?;
         let plan_index = observation.plan_index();
@@ -906,10 +941,13 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
                 Some(_) => {
                     let observation = self
                         .resolved
-                        .command_policy_cascade_observation(index, record)
+                        .command_policy_cascade_observation(
+                            index,
+                            record,
+                            &policy_fields(self.context, entity),
+                        )
                         .map_err(|_| invariant())?;
-                    let fields = policy_fields(self.resolved, entity, observation.fields())
-                        .map_err(|()| invariant())?;
+                    let fields = observation.into_fields();
                     let mut read = ObservationEntry {
                         entity,
                         operation: RowPolicyOperationV1::Read,
@@ -999,16 +1037,16 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         }
         let observation = self
             .resolved
-            .command_policy_cascade_observation(0, record)
+            .command_policy_cascade_observation(
+                0,
+                record,
+                &policy_fields(self.context, record.target().entity_type_id()),
+            )
             .map_err(|_| invariant())?;
-        let fields = policy_fields(
-            self.resolved,
-            observation.entity_type(),
-            observation.fields(),
-        )
-        .map_err(|()| invariant())?;
+        let entity = observation.entity_type();
+        let fields = observation.into_fields();
         let mut entry = ObservationEntry {
-            entity: observation.entity_type(),
+            entity,
             operation: RowPolicyOperationV1::Update,
             // ADR-0425 decision 1: eligibility is Update alone; a readable
             // candidate the principal may not update is passed over, never refused.
@@ -1036,8 +1074,33 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
             .retain(|entry| entry.outcome == ObservationOutcome::Visible);
     }
 
-    fn note_selection_ceiling_reached(&mut self) {
-        self.selection_ceiling_reached = true;
+    fn remaining_selection_hidden_work(&self) -> usize {
+        MAX_SELECTION_POLICY_INSPECTIONS_V1 - self.selection_hidden_work
+    }
+
+    fn charge_selection_hidden_work(&mut self, count: usize) {
+        self.selection_hidden_work = self
+            .selection_hidden_work
+            .saturating_add(count)
+            .min(MAX_SELECTION_POLICY_INSPECTIONS_V1);
+    }
+
+    fn reuse_empty_selection(
+        &mut self,
+        target: &IndexRangeTarget,
+        epoch: IndexEpochPosition,
+        observed_through: Option<CommitSequence>,
+    ) -> Option<Vec<(EntityTarget, EntityVersion)>> {
+        let witness = self.empty_selection?;
+        if &witness.target != target
+            || witness.epoch != epoch
+            || witness.observed_through != observed_through
+        {
+            self.selection_view_changed = self.remaining_selection_hidden_work() == 0;
+            return None;
+        }
+        self.selection_entries.clone_from(&witness.decisions);
+        Some(witness.hidden.clone())
     }
 
     fn finish(&mut self, _evidence: &mut dyn SnapshotPolicyEvidence) -> Result<(), StorageError> {
@@ -1102,32 +1165,50 @@ pub(crate) fn recheck_observations(
     let Some(context) = context else {
         return Ok(ObservationRecheck::Denied);
     };
-    let (request, positions) = deduplicated_policy_request(context, &decisions.entries)
+    let capability_id = context
+        .internal_authority()
+        .internal_principal()
+        .capability_id();
+    let (lookups, positions) = deduplicated_policy_lookups(context, &decisions.entries)
         .map_err(|()| ObservationRecheckError::Integrity)?;
-    let (state, whole) = match read(&request) {
-        Ok(state) => (state, true),
-        // One probe matches more entries than the evidence bound. Read the
-        // capability alone and each entry's evidence alone, deciding the
-        // over-wide entry exactly as the read view did.
-        Err(error) if error.kind() == StorageErrorKind::LimitExceeded => (
-            read(&policy_request(context, &[]).map_err(|()| ObservationRecheckError::Integrity)?)
-                .map_err(ObservationRecheckError::Storage)?,
-            false,
-        ),
-        Err(error) => return Err(ObservationRecheckError::Storage(error)),
+    let has_current_authority = |state: &TransactionCurrentPolicyStateV1| {
+        state
+            .capability()
+            .is_some_and(|capability| capability_matches_policy_context(context, capability))
     };
-    if !state
-        .capability()
-        .is_some_and(|capability| capability_matches_policy_context(context, capability))
-    {
-        return Ok(ObservationRecheck::Denied);
+    let mut relationships = Vec::with_capacity(lookups.len());
+    let mut whole = true;
+    // Hidden selection witnesses have their own ceiling. Keep each storage
+    // request within its existing bound and recheck all batches in this same
+    // transaction. Even a policy with no probes rechecks the capability.
+    let batches = lookups
+        .chunks(riffdb_storage_api::MAX_VALIDATION_TARGETS)
+        .chain(lookups.is_empty().then_some(&[][..]));
+    for batch in batches {
+        let request = TransactionCurrentPolicyRequestV1::new(capability_id, batch.to_vec())
+            .map_err(|_| ObservationRecheckError::Integrity)?;
+        match read(&request) {
+            Ok(state) => {
+                if !has_current_authority(&state) {
+                    return Ok(ObservationRecheck::Denied);
+                }
+                if state.relationship_exists().len() != batch.len() {
+                    return Err(ObservationRecheckError::Integrity);
+                }
+                relationships.extend_from_slice(state.relationship_exists());
+            }
+            Err(error) if error.kind() == StorageErrorKind::LimitExceeded => {
+                whole = false;
+                break;
+            }
+            Err(error) => return Err(ObservationRecheckError::Storage(error)),
+        }
     }
     let outcomes = if whole {
         let mut expanded = Vec::with_capacity(positions.len());
         for index in positions {
             expanded.push(
-                *state
-                    .relationship_exists()
+                *relationships
                     .get(index)
                     .ok_or(ObservationRecheckError::Integrity)?,
             );
@@ -1135,6 +1216,14 @@ pub(crate) fn recheck_observations(
         decide(context, &decisions.entries, &expanded)
             .map_err(|()| ObservationRecheckError::Integrity)?
     } else {
+        // An over-wide relationship probe is decided like it was in the
+        // read view. Reload the capability and evaluate each entry separately.
+        let request =
+            policy_request(context, &[]).map_err(|()| ObservationRecheckError::Integrity)?;
+        let state = read(&request).map_err(ObservationRecheckError::Storage)?;
+        if !has_current_authority(&state) {
+            return Ok(ObservationRecheck::Denied);
+        }
         let mut outcomes = Vec::with_capacity(decisions.entries.len());
         for entry in &decisions.entries {
             let entries = std::slice::from_ref(entry);

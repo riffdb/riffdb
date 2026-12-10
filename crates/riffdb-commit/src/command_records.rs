@@ -1143,7 +1143,7 @@ fn build_atomic_command_record_set(
         pending.provenance_claims().clone(),
         intent.provenance_id(),
         durability_mode,
-        pending.causation(),
+        write_plan.outcome_causation(),
     )?
     .with_service_values(pending.service_values().clone())?
     .with_lineage_id(pending.lineage_id());
@@ -1166,7 +1166,9 @@ fn build_atomic_command_record_set(
         affected_entities,
         event_ids.clone(),
         pending.provenance_claims().clone(),
-        pending.causation(),
+        pending
+            .causation()
+            .map(riffdb_storage_api::StoredCommandCausationV1::durable_identity),
     )?;
     let entity_references = match input.prepared_capsule.as_ref() {
         Some(prepared) => prepared.entity_references().to_vec(),

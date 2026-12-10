@@ -76,6 +76,13 @@ pub(crate) trait ConsumerView {
         database_id: DatabaseId,
         capability_id: CapabilityId,
     ) -> Result<Option<StoredCapabilityRecordV1>, StorageError>;
+
+    /// Whether this exact writer view still serves the hydration's catalog binding.
+    fn serves_hydration_catalog(
+        &self,
+        hash: riffdb_types::ContractBundleHash,
+        version: riffdb_types::ContractVersion,
+    ) -> Result<bool, StorageError>;
 }
 
 impl ConsumerView for RedbReadAccess {
@@ -127,6 +134,46 @@ impl ConsumerView for RedbReadAccess {
             capability_id,
         )
     }
+
+    fn serves_hydration_catalog(
+        &self,
+        hash: riffdb_types::ContractBundleHash,
+        version: riffdb_types::ContractVersion,
+    ) -> Result<bool, StorageError> {
+        serves_hydration_catalog_from_tables(
+            &self
+                .open_table(crate::layout::CATALOG_ACTIVE)
+                .map_err(table_error)?,
+            &self
+                .open_table(crate::layout::CONTRACT_WRITE_RETIREMENTS)
+                .map_err(table_error)?,
+            hash,
+            version,
+        )
+    }
+}
+
+fn serves_hydration_catalog_from_tables(
+    active_table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    retirements: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    hash: riffdb_types::ContractBundleHash,
+    version: riffdb_types::ContractVersion,
+) -> Result<bool, StorageError> {
+    let Some(active) = active_table
+        .get(crate::layout::CATALOG_ACTIVE_KEY.as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Ok(false);
+    };
+    let pointer = crate::codec::decode_active_catalog_pointer_v1(active.value())?
+        .into_parts()
+        .0;
+    if pointer.bundle_hash() != hash || version > pointer.contract_version() {
+        return Ok(false);
+    }
+    let floor =
+        crate::administration::read_serving_floor_from_table(retirements, pointer.lineage())?;
+    Ok(floor.is_none_or(|(first, _)| first <= version))
 }
 
 fn byte_table(
@@ -194,6 +241,23 @@ impl ConsumerView for OperationalWriteTransaction {
             &lookups,
             database_id,
             capability_id,
+        )
+    }
+
+    fn serves_hydration_catalog(
+        &self,
+        hash: riffdb_types::ContractBundleHash,
+        version: riffdb_types::ContractVersion,
+    ) -> Result<bool, StorageError> {
+        serves_hydration_catalog_from_tables(
+            &self
+                .open_table(crate::layout::CATALOG_ACTIVE)
+                .map_err(table_error)?,
+            &self
+                .open_table(crate::layout::CONTRACT_WRITE_RETIREMENTS)
+                .map_err(table_error)?,
+            hash,
+            version,
         )
     }
 }

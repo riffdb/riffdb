@@ -6,16 +6,18 @@ use std::sync::Arc;
 use crate::StoredEventPolicyAnchorV1;
 use riffdb_types::{
     AdmittedActorContext, ApprovalId, CanonicalInputHash, CanonicalRecord, ConflictKeyHash,
-    ContractVersion, EntityVersion, EventTypeId, ExecutionFailureCode, FieldId, IndexEntryKey,
-    LogicalTime, MAX_COMMIT_INTENT_SEMANTIC_BYTES, MAX_EVALUATED_COMMAND_SEMANTIC_BYTES, OutcomeId,
-    PartitionKey, PartitionKeyHash, ProvenanceId, ProvenanceReason, RequestId, SagaStepFence,
-    SourceCommit, SourceRepository, encode_canonical_record, hash_partition_key,
+    ContractVersion, EntityVersion, EventTypeId, ExecutionFailureCode, ExecutionLimitResource,
+    FieldId, IndexEntryKey, LogicalTime, MAX_COMMIT_INTENT_SEMANTIC_BYTES,
+    MAX_EVALUATED_COMMAND_SEMANTIC_BYTES, OutcomeId, PartitionKey, PartitionKeyHash, ProvenanceId,
+    ProvenanceReason, RequestId, SagaStepFence, SourceCommit, SourceRepository,
+    encode_canonical_record, hash_partition_key,
 };
 
 /// Server-validated causal context retained across admission and recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoredCommandCausationV1 {
     causing_event_id: riffdb_types::EventId,
+    released_event_rank: Option<u32>,
     root_request_id: RequestId,
 }
 
@@ -25,6 +27,7 @@ impl StoredCommandCausationV1 {
     pub const fn new(causing_event_id: riffdb_types::EventId, root_request_id: RequestId) -> Self {
         Self {
             causing_event_id,
+            released_event_rank: None,
             root_request_id,
         }
     }
@@ -33,6 +36,54 @@ impl StoredCommandCausationV1 {
     pub const fn causing_event_id(self) -> riffdb_types::EventId {
         self.causing_event_id
     }
+    /// Position released to the committing lineage when the cause was recorded.
+    #[must_use]
+    pub const fn released_event_id(self) -> Option<riffdb_types::EventId> {
+        match self.released_event_rank {
+            Some(rank) => Some(riffdb_types::EventId::new(
+                self.causing_event_id.commit_sequence(),
+                rank,
+            )),
+            None => None,
+        }
+    }
+    /// Caller-visible ordinal stored with this outcome, when applicable.
+    #[must_use]
+    pub const fn released_event_rank(self) -> Option<u32> {
+        self.released_event_rank
+    }
+
+    /// Attaches the rank proven for the committing capability lineage.
+    pub fn with_released_event_rank(mut self, rank: u32) -> Result<Self, StorageValueError> {
+        if self.released_event_rank.is_some()
+            || rank > self.causing_event_id.event_ordinal()
+            || self.causing_event_id.event_ordinal() as usize >= MAX_EVENT_INTENTS
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.released_event_rank = Some(rank);
+        Ok(self)
+    }
+
+    /// Raw identity used for provenance and exact reaction identity comparisons.
+    #[must_use]
+    pub const fn durable_identity(mut self) -> Self {
+        self.released_event_rank = None;
+        self
+    }
+
+    pub(crate) const fn semantic_bytes(self) -> usize {
+        STORED_COMMAND_CAUSATION_SEMANTIC_BYTES + self.released_rank_semantic_bytes()
+    }
+
+    pub(crate) const fn released_rank_semantic_bytes(self) -> usize {
+        if self.released_event_rank.is_some() {
+            4
+        } else {
+            0
+        }
+    }
+
     /// Inherited root request correlation.
     #[must_use]
     pub const fn root_request_id(self) -> RequestId {
@@ -386,6 +437,15 @@ impl StoredPendingAdmissionV1 {
         self.lineage_explicit
     }
 
+    pub(crate) fn with_causal_rank(mut self, rank: u32) -> Result<Self, StorageValueError> {
+        self.causation = Some(
+            self.causation
+                .ok_or(StorageValueError::InvalidShape)?
+                .with_released_event_rank(rank)?,
+        );
+        Ok(self)
+    }
+
     /// Binds the committing capability lineage (`ADR-0429` decision 2).
     #[must_use]
     pub const fn with_lineage_id(mut self, lineage_id: riffdb_types::CapabilityId) -> Self {
@@ -455,11 +515,10 @@ impl StoredPendingAdmissionV1 {
         total = total
             .checked_add(self.provenance_claims.semantic_bytes()?)
             .ok_or(StorageValueError::SizeOverflow)?
-            .checked_add(if self.causation.is_some() {
-                STORED_COMMAND_CAUSATION_SEMANTIC_BYTES
-            } else {
-                0
-            })
+            .checked_add(
+                self.causation
+                    .map_or(0, StoredCommandCausationV1::semantic_bytes),
+            )
             .ok_or(StorageValueError::SizeOverflow)?;
         if !self.service_values.is_empty() {
             total = total
@@ -589,13 +648,31 @@ impl PreEvaluationCommitContext {
 pub struct StoredExecutionFailedV1 {
     pending: StoredPendingAdmissionV1,
     code: ExecutionFailureCode,
+    resource: Option<ExecutionLimitResource>,
 }
 
 impl StoredExecutionFailedV1 {
     /// Retains the exact pending admission with the closed deterministic fault.
     #[must_use]
     pub const fn new(pending: StoredPendingAdmissionV1, code: ExecutionFailureCode) -> Self {
-        Self { pending, code }
+        Self {
+            pending,
+            code,
+            resource: None,
+        }
+    }
+
+    /// Retains a deterministic refusal of one named execution resource.
+    #[must_use]
+    pub const fn new_resource(
+        pending: StoredPendingAdmissionV1,
+        resource: ExecutionLimitResource,
+    ) -> Self {
+        Self {
+            pending,
+            code: ExecutionFailureCode::ResourceLimit,
+            resource: Some(resource),
+        }
     }
 
     /// Borrows the exact admission consumed by this terminal state.
@@ -608,6 +685,12 @@ impl StoredExecutionFailedV1 {
     #[must_use]
     pub const fn code(&self) -> ExecutionFailureCode {
         self.code
+    }
+
+    /// Returns the original named limit when the failure refused one.
+    #[must_use]
+    pub const fn execution_resource(&self) -> Option<ExecutionLimitResource> {
+        self.resource
     }
 }
 
@@ -1713,27 +1796,17 @@ fn evaluated_fixed_semantic_bytes(
             })
             .ok_or(StorageValueError::SizeOverflow)?
     };
-    if !request.passed_over_selection_targets().is_empty() {
-        let explicit = request
-            .binding_targets()
-            .iter()
-            .chain(request.root_validation_targets())
-            .chain(request.cascade_targets())
-            .collect::<std::collections::BTreeSet<_>>();
-        for target in request.passed_over_selection_targets() {
-            if !explicit.contains(target)
-                && let Some(expected) = dependencies.entity_expectation(target)
-            {
-                withheld = withheld
-                    .checked_add(
-                        crate::ReadDependency::EntityObservation {
-                            target: target.clone(),
-                            expected,
-                        }
-                        .semantic_bytes()?,
-                    )
-                    .ok_or(StorageValueError::SizeOverflow)?;
-            }
+    for target in request.selection_only_targets() {
+        if let Some(expected) = dependencies.entity_expectation(target) {
+            withheld = withheld
+                .checked_add(
+                    crate::ReadDependency::EntityObservation {
+                        target: target.clone(),
+                        expected,
+                    }
+                    .semantic_bytes()?,
+                )
+                .ok_or(StorageValueError::SizeOverflow)?;
         }
     }
     plan.semantic_bytes()
@@ -1793,11 +1866,16 @@ fn validate_evaluated_snapshot_budget(
         .checked_add(validation_request.root_validation_targets().len())
         .and_then(|value| value.checked_add(cascade_count))
         .and_then(|value| value.checked_add(validation_request.range_targets().len()))
-        .and_then(|value| {
-            value.checked_add(validation_request.passed_over_selection_targets().len())
-        })
         .ok_or(StorageValueError::SizeOverflow)?;
-    let dependencies = snapshot.read_dependencies().as_slice().len();
+    // Hidden selection witnesses have a sealed, independent bound. A
+    // witness already represented by an ordinary target adds no dependency.
+    let selection_only = validation_request.selection_only_targets().len();
+    let dependencies = snapshot
+        .read_dependencies()
+        .as_slice()
+        .len()
+        .checked_sub(selection_only)
+        .ok_or(StorageValueError::IdentityMismatch)?;
     let dependency_count = if reserve == 0 {
         dependencies
     } else {

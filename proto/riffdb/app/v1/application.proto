@@ -4,6 +4,7 @@ package riffdb.app.v1;
 
 import "riffdb/v1/value.proto";
 import "riffdb/v1/common.proto";
+import "riffdb/v1/error.proto";
 
 // Exact contract selection. An absent selector requests the active contract.
 message ContractSelector {
@@ -136,6 +137,7 @@ message ApplicationError {
   optional bytes incident_id = 13;
   optional string authorization_diagnostic = 14;
   optional string idempotency_diagnostic = 15;
+  riffdb.v1.ExecutionLimitResource execution_limit_resource = 16;
 }
 
 // Bounded, redaction-safe symbolic compiler diagnostic.
@@ -268,6 +270,12 @@ message PackedResultField {
   repeated PackedColumn columns = 6;
 }
 
+enum QueryPageDisposition {
+  QUERY_PAGE_DISPOSITION_UNSPECIFIED = 0;
+  QUERY_PAGE_DISPOSITION_PAGE = 1;
+  QUERY_PAGE_DISPOSITION_BOUNDED_PROGRESS = 2;
+}
+
 message ExecuteQueryResponse {
   QueryIdentity identity = 1;
   string outcome = 2;
@@ -277,6 +285,7 @@ message ExecuteQueryResponse {
   NamedResultEncoding selected_result_encoding = 6;
   optional CompactResultField compact_result = 7;
   optional PackedResultField packed_result = 8;
+  QueryPageDisposition disposition = 9;
 }
 
 message DescribeContractRequest {

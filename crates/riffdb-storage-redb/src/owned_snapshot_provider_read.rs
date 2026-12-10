@@ -90,6 +90,8 @@ impl RedbOwnedSnapshot {
         budget: &ProviderBudget,
     ) -> Result<Option<riffdb_storage_api::AdmittedProviderEntityRecordV1>, StorageError> {
         self.verify_snapshot_custody()?;
+        #[cfg(feature = "test-fixtures")]
+        crate::owned_snapshot::observe_entity_materialization(target, None);
         let Some(bytes) = self.read_provider_entity_bytes_v1(target, budget)? else {
             return Ok(None);
         };
@@ -198,6 +200,65 @@ impl RedbOwnedSnapshot {
     }
 }
 
+/// One budget-owned page of candidate keys; no entity payload is copied.
+#[doc(hidden)]
+type ProviderEntityKeyPageV1 = riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<(
+    Vec<riffdb_types::EntityKey>,
+    bool,
+)>;
+
+impl RedbOwnedSnapshot {
+    /// Enumerates only bounded entity keys on the same captured root used for
+    /// authority evaluation. The boolean indicates another key after the page.
+    #[doc(hidden)]
+    pub fn read_provider_entity_partition_keys_v1(
+        &self,
+        request: &riffdb_storage_api::AuthoritativeEntityPartitionScanRequest,
+        budget: &ProviderBudget,
+    ) -> Result<ProviderEntityKeyPageV1, StorageError> {
+        self.verify_snapshot_custody()?;
+        use riffdb_storage_api::StorageErrorKind;
+        use riffdb_types::EntityKey;
+        let unavailable = || super::storage_error(StorageErrorKind::Unavailable);
+        let wanted = usize::from(request.limit().get());
+        let per_key = 2 * riffdb_types::MAX_KEY_BYTES + std::mem::size_of::<EntityKey>() + 128;
+        let allowance = (wanted * per_key + 32 * 1024) as u64;
+        let work = budget.reserve(allowance).map_err(|_| unavailable())?;
+        let upper = super::exclusive_prefix_end(request.prefix()).ok_or_else(super::corrupt)?;
+        let after = request.after().map(EntityKey::as_bytes);
+        let mut keys = Vec::with_capacity(wanted);
+        let mut has_next = false;
+        self.access.visit_provider_range_v1(
+            JournalTable::Entities,
+            (after.unwrap_or(request.prefix()), &upper),
+            wanted + 2,
+            |physical, _| {
+                if after == Some(physical) {
+                    return Ok(true);
+                }
+                if keys.len() == wanted {
+                    has_next = true;
+                    return Ok(false);
+                }
+                if physical.len() > riffdb_types::MAX_KEY_BYTES
+                    || !physical.starts_with(request.prefix())
+                {
+                    return Err(super::corrupt());
+                }
+                let key = EntityKey::from_bytes(physical.to_vec()).map_err(|_| super::corrupt())?;
+                if key.entity_type_id() != request.entity() {
+                    return Err(super::corrupt());
+                }
+                keys.push(key);
+                Ok(true)
+            },
+        )?;
+        drop(upper);
+        work.commit_value((keys, has_next))
+            .map_err(|_| unavailable())
+    }
+}
+
 pub(super) fn provider_decode_error(
     error: riffdb_storage_api::ProviderRecordDecodeErrorV1,
 ) -> StorageError {
@@ -211,14 +272,53 @@ pub(super) fn provider_decode_error(
     }
 }
 
-impl riffdb_storage_api::ProviderPolicySourceReaderV1 for RedbOwnedSnapshot {
-    fn read_provider_entity_record_v1(
+impl RedbOwnedSnapshot {
+    pub(super) fn with_borrowed_entity_v1<T>(
         &self,
         target: &EntityTarget,
-        budget: &ProviderBudget,
-    ) -> Result<Option<riffdb_storage_api::AdmittedProviderEntityRecordV1>, StorageError> {
+        decode: impl FnOnce(&[u8]) -> Result<T, StorageError>,
+    ) -> Result<Option<T>, StorageError> {
         self.verify_snapshot_custody()?;
-        RedbOwnedSnapshot::read_provider_entity_record_v1(self, target, budget)
+        let key = target.key().as_bytes();
+        // The exact single-key interval in the pinned checkpoint/overlay view.
+        let mut upper = key.to_vec();
+        upper.push(0);
+        let mut result = None;
+        let mut decode = Some(decode);
+        self.access.visit_provider_range_v1(
+            JournalTable::Entities,
+            (key, &upper),
+            1,
+            |physical, encoded| {
+                if physical != key {
+                    return Err(super::corrupt());
+                }
+                result = Some(decode.take().ok_or_else(super::corrupt)?(encoded)?);
+                Ok(false)
+            },
+        )?;
+        Ok(result)
+    }
+}
+
+impl riffdb_storage_api::ProviderPolicySourceReaderV1 for RedbOwnedSnapshot {
+    fn read_provider_policy_fields_v1(
+        &self,
+        target: &EntityTarget,
+        requested: &[riffdb_types::FieldId],
+        budget: &ProviderBudget,
+    ) -> Result<Option<riffdb_storage_api::AdmittedProviderPolicyFieldsV1>, StorageError> {
+        let _work = budget
+            .reserve(16 * 1024)
+            .map_err(|_| super::storage_error(riffdb_storage_api::StorageErrorKind::Unavailable))?;
+        self.with_borrowed_entity_v1(target, |encoded| {
+            #[cfg(feature = "test-fixtures")]
+            crate::owned_snapshot::observe_entity_materialization(target, Some(requested));
+            riffdb_storage_api::decode_provider_policy_fields_admitted_v1(
+                encoded, target, requested, budget,
+            )
+            .map_err(provider_decode_error)
+        })
     }
 
     fn read_provider_policy_index_range_v1(
@@ -227,14 +327,14 @@ impl riffdb_storage_api::ProviderPolicySourceReaderV1 for RedbOwnedSnapshot {
         budget: &ProviderBudget,
     ) -> Result<
         riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<
-            riffdb_storage_api::SnapshotIndexRangePageV1,
+            riffdb_storage_api::ProviderPolicyIndexRangePageV1,
         >,
         StorageError,
     > {
         self.verify_snapshot_custody()?;
         use riffdb_storage_api::{
-            EncodedContentCharge, EncodedPageItem, SnapshotIndexDirectionV1,
-            SnapshotIndexRangePageV1,
+            EncodedContentCharge, EncodedPageItem, MAX_SCAN_PAGE_BYTES,
+            ProviderPolicyIndexRangePageV1, SnapshotIndexDirectionV1,
         };
         // This private policy primitive has only forward callers. Refuse any
         // unsupported direction before reading or allocating.
@@ -256,39 +356,46 @@ impl riffdb_storage_api::ProviderPolicySourceReaderV1 for RedbOwnedSnapshot {
         if request.upper_inclusive() {
             upper.push(0);
         }
-        let raw = self.access.read_provider_range_v1(
+        let mut entries = Vec::with_capacity(wanted);
+        let mut encoded_bytes = 0usize;
+        let mut has_more = false;
+        self.access.visit_provider_range_v1(
             JournalTable::SecondaryIndexes,
             (request.after().unwrap_or(request.lower()), &upper),
             wanted + 2,
-            budget,
+            |physical, encoded| {
+                if request.after() == Some(physical)
+                    || (!request.lower_inclusive() && physical == request.lower())
+                    || (!request.upper_inclusive() && physical == request.upper())
+                {
+                    return Ok(true);
+                }
+                let decoded = riffdb_storage_api::decode_provider_policy_index_entry_admitted_v1(
+                    encoded, budget,
+                )
+                .map_err(provider_decode_error)?;
+                if decoded.key().as_bytes() != physical {
+                    return Err(super::corrupt());
+                }
+                let next_bytes = encoded_bytes
+                    .checked_add(encoded.len())
+                    .ok_or_else(super::corrupt)?;
+                if entries.len() == wanted || next_bytes > MAX_SCAN_PAGE_BYTES {
+                    if entries.is_empty() {
+                        return Err(super::storage_error(
+                            riffdb_storage_api::StorageErrorKind::LimitExceeded,
+                        ));
+                    }
+                    has_more = true;
+                    return Ok(false);
+                }
+                let charge = EncodedContentCharge::new(encoded.len()).ok_or_else(super::corrupt)?;
+                entries.push(EncodedPageItem::new((*decoded).clone(), charge));
+                encoded_bytes = next_bytes;
+                Ok(true)
+            },
         )?;
-        let mut entries = Vec::with_capacity(wanted);
-        let mut has_more = false;
-        for row in raw.iter() {
-            let (physical, encoded) = &**row;
-            if request
-                .after()
-                .is_some_and(|after| after == physical.as_ref())
-                || (!request.lower_inclusive() && physical.as_ref() == request.lower())
-                || (!request.upper_inclusive() && physical.as_ref() == request.upper())
-            {
-                continue;
-            }
-            let decoded =
-                riffdb_storage_api::decode_provider_index_record_admitted_v1(encoded, budget)
-                    .map_err(provider_decode_error)?;
-            if decoded.key().as_bytes() != physical.as_ref() {
-                return Err(super::corrupt());
-            }
-            if entries.len() == wanted {
-                has_more = true;
-                break;
-            }
-            let charge = EncodedContentCharge::new(encoded.len()).ok_or_else(super::corrupt)?;
-            entries.push(EncodedPageItem::new((*decoded).clone(), charge));
-        }
-        drop(raw);
-        let page = SnapshotIndexRangePageV1::new(request, entries, has_more)
+        let page = ProviderPolicyIndexRangePageV1::new_policy(request, entries, has_more)
             .map_err(super::value_error)?;
         work.commit_value(page)
             .map_err(|_| super::storage_error(riffdb_storage_api::StorageErrorKind::Unavailable))

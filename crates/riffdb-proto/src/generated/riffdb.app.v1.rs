@@ -54,6 +54,8 @@ pub struct ApplicationError {
     pub authorization_diagnostic: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "15")]
     pub idempotency_diagnostic: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(enumeration = "super::super::v1::ExecutionLimitResource", tag = "16")]
+    pub execution_limit_resource: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Diagnostic {
@@ -240,6 +242,8 @@ pub struct ExecuteQueryResponse {
     pub compact_result: ::core::option::Option<CompactResultField>,
     #[prost(message, optional, tag = "8")]
     pub packed_result: ::core::option::Option<PackedResultField>,
+    #[prost(enumeration = "QueryPageDisposition", tag = "9")]
+    pub disposition: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DescribeContractRequest {
@@ -1274,6 +1278,35 @@ impl NamedResultEncoding {
             "NAMED_RESULT_ENCODING_LEGACY_RECORDS" => Some(Self::LegacyRecords),
             "NAMED_RESULT_ENCODING_COMPACT_V1" => Some(Self::CompactV1),
             "NAMED_RESULT_ENCODING_PACKED_V1" => Some(Self::PackedV1),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum QueryPageDisposition {
+    Unspecified = 0,
+    Page = 1,
+    BoundedProgress = 2,
+}
+impl QueryPageDisposition {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "QUERY_PAGE_DISPOSITION_UNSPECIFIED",
+            Self::Page => "QUERY_PAGE_DISPOSITION_PAGE",
+            Self::BoundedProgress => "QUERY_PAGE_DISPOSITION_BOUNDED_PROGRESS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "QUERY_PAGE_DISPOSITION_UNSPECIFIED" => Some(Self::Unspecified),
+            "QUERY_PAGE_DISPOSITION_PAGE" => Some(Self::Page),
+            "QUERY_PAGE_DISPOSITION_BOUNDED_PROGRESS" => Some(Self::BoundedProgress),
             _ => None,
         }
     }

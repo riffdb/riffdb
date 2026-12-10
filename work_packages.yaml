@@ -46783,6 +46783,64 @@ work_packages:
     interface_safety: No request field, flag, tool argument, option or contract construct can raise a hidden-work ceiling, opt out of per-caller ranks, or learn a hidden row's count, position or key beyond decision 5.
     scale: Hidden work per request is bounded by a fixed ceiling per surface and per-commit rank mapping by MAX_EVENT_INTENTS; nothing scales with hidden population.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-09'
+    requirements_satisfied: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
+    evidence: >-
+      The six ADR-0427 obligation proofs failed on the unfixed code and passed
+      on the accepted implementation. Real daemon proofs cover hidden work,
+      continuation, caller-relative positions, protected exports and consumer
+      acknowledgement under Group durability. Compiler and transport proofs
+      cover the alignment warning and bounded_progress parity. Public Group
+      regressions prove relationship coverage, multi-aggregate selection,
+      writer probe batching, complete capsule reservations and durable
+      witness retention at the ordinary write-size limit. Daemon regressions
+      failed on the unfixed code and pass now for policy-field-only hydration
+      of denied rows, refusing a catalog change during hydration, a hydrated
+      lease refused only by commits inside its read set, and OBL-0427-7's
+      cursor page cut by dependent hidden work; the protected text payload
+      proof fails against the old full-page read, and a redb-port unit
+      regression proves protected pages use the storage executor; OBL-0427-7
+      also proves an absent and a hidden dependent row give one answer, and
+      the read-set proof covers a relationship entity and a commit before the
+      hydration snapshot. All 31 steps of WP-1026 acceptance passed in one
+      run on 2026-12-09, including every nextest case, check-generated and
+      container startup. The writer stays at 8.
+    decisions_taken:
+    - Use the accepted independent hidden-work ceilings and opaque continuations.
+    - Release per-caller ranks and preserve canonical stored event positions.
+    - Retain exact protected selection witnesses and reserve physical frame space independently of hidden population.
+    - Materialize only policy operands until admission and verify unrelated encoded bodies without reconstructing their values.
+    - Warn about policy alignment without changing compiled bundle identity.
+    - Decide query row policy from a borrowed projection of the policy fields; load a complete row only after Allow on the same snapshot.
+    - Cap each protected text rebuild page by the remaining hidden and visible allowances, with one probe key for visible overflow (maintainer, in session, 2026-12-08, without a boundary regression).
+    - Refuse a contextual pull with retryable StorageUnavailable when the catalog changes during hydration instead of restarting it with a fresh hidden-work allowance (maintainer, in session, 2026-12-08).
+    - Size the protected text payload fixture's free window to hold provider snapshot and source-pin ownership of recent writes (maintainer, in session, 2026-12-08).
+    - Charge denied point reads, dependent points included, to the query hidden-work ceiling as ADR-0427 decision 7 requires, and answer a cursor page whose dependent reads reach it under revised Amendment 3 by evaluating the page again without root lookahead (maintainer, in session, 2026-12-09); only ordinary index roots are cut, and chained dependents and partition-set or candidate-root pages keep the refusal.
+    - Restore the request's hidden work before each adaptive or cut evaluation of a page, so a discarded evaluation's hidden work is never charged again.
+    - Prepare a contextual lease, hydrate it, and commit it only after the hydration succeeds (maintainer-approved hydration before durability); a failed hydration spends no delivery attempt.
+    - Answer a protected notification-bound pull with Ready instead of withholding it, and decide a protected reaction's cause rank in the writer, refusing with ContractMismatch when the trigger's bundle has retired (maintainer-approved exact trigger-catalog fence).
+    - Wait for text provider selections in the protected text proofs, and record a lost policy-read squeeze for the proof to report instead of ending the daemon.
+    - Refuse a protected dependent point read once the hidden-work allowance is spent, so a hidden dependent row and an absent one give one answer (ADR-0427 decision 7).
+    - Leave the prepare-to-hydration rank-view check exact and document that a commit before the hydration snapshot refuses a protected pull (maintainer, in session, 2026-12-09).
+    - Evaluate the final one-row adaptive page through the same cut handling, bound cut evaluations by the dependent step count, and treat a non-shrinking cut or an exceeded bound as an integrity failure (maintainer, in session, 2026-12-09).
+    - Refuse chained dependent reads and partition-set or candidate-root pages at the ceiling, as Amendment 3's accepted exceptions sentence states (maintainer, in session, 2026-12-09).
+    - Route every protected query page on the redb port through the storage executor, removing a second protected read path that loaded hidden rows and had no hidden-work ceiling (maintainer, in session, 2026-12-09).
+    - Validate a hydrated contextual lease against the entity scopes its hydration read, narrowed to the bound partition when it is the entity's leading key field, instead of requiring an unchanged database head; refuse past 64 later commits or any commit without exact entity transitions (maintainer, in session, 2026-12-09).
+    hazards: >-
+      Protected operations with continuations may answer bounded_progress.
+      Consumers should use the returned opaque continuation and the ranks
+      issued to their authorized context. The threat model lists accepted
+      inferences and alignment guidance. Follow-ups: the protected text visible
+      cutoff has no boundary regression, because a protected tokenized rebuild
+      of a 100,001-row partition fails as transient about every 1.8 seconds and
+      restarts indefinitely instead of reporting a capacity failure, so the
+      visible bound is unreachable at the boundary; WP-1033 owns both. Provider snapshot and
+      source-pin ownership of uncheckpointed writes, hidden payloads included,
+      counts against the protected rebuild budget; whether hidden write volume
+      may cause a protected refusal is an open storage-ownership design
+      question, owned by WP-1035.
 - id: WP-1029
   name: Stored outcomes are released only to the committing capability lineage
   tier: guarantee
@@ -47273,6 +47331,40 @@ work_packages:
     interface_safety: No new public request field, option or wire hint is added; role refusals precede storage lookup, and non-visible sagas are indistinguishable from absent ones.
     scale: Two fixed-bound identifiers per stored saga row and two fields in the per-partition in-memory admission key; input comparison remains one linear pass over canonical fields.
   human_review_triggers: *id001
+- id: WP-1033
+  name: A text-index rebuild that cannot fit the provider budget refuses instead of retrying forever
+  tier: internal
+  depends_on: [WP-1026]
+  objective: A protected or unprotected tokenized text-index rebuild whose own row reservations
+    fail is reported as RebuildFailure::Transient and restarts from the first row about every 1.8
+    seconds without end, so a partition the provider budget can never hold answers
+    FreshnessUnsatisfied forever instead of the typed lifecycle refusal FTS-007 requires.
+    Distinguish a rebuild whose own requirement exceeds the whole provider budget, which must make
+    the slot Unavailable and answer QueryUnavailable, from a reservation that fails only while other
+    provider work holds budget, which stays retryable with bounded backoff.
+  requirements: [FTS-007]
+  required_adrs: [ADR-0173]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/riffdb-server/**
+  - crates/riffdb-types/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - "A daemon RED under Group durability: a tokenized text index over one partition whose rebuild cannot fit the provider budget answers QueryUnavailable within a bounded number of attempts, rather than FreshnessUnsatisfied indefinitely."
+  - "A daemon regression that a rebuild refused only by other provider work holding budget still completes once that work releases it."
+  - "SourceRowsWork and read_complete_tokenized_partition classify a reservation failure against the whole provider budget, not the currently free budget, and the worker backs off between transient attempts."
+  - "The WP-1026 protected text visible-cutoff boundary regression, unreachable until this lands, written and run RED against the pre-WP-1026 page cap."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1033
+  exit_gate: Through a real riffdbd under Group durability, an over-budget tokenized partition
+    answers QueryUnavailable within a bounded number of rebuild attempts, a transiently refused
+    rebuild completes after other provider work releases its budget, and the protected text
+    visible-cutoff regression passes.
+  standing_design_tests:
+    interface_safety: No request, contract or configuration surface is added; the only public change replaces an indefinite FreshnessUnsatisfied with the existing typed QueryUnavailable refusal.
+    scale: Rebuild attempts per head are bounded, and classification compares one rebuild's admitted requirement against the fixed provider budget without scanning other providers.
+  human_review_triggers: *id001
 - id: WP-1034
   name: A promotion refused by an ADR-0387 control plane is answered with its typed refusal under load
   tier: internal
@@ -47301,4 +47393,37 @@ work_packages:
   standing_design_tests:
     interface_safety: No request, option or configuration is added; an internal error becomes the existing typed refusal.
     scale: The fix adds no per-request work beyond the existing control-plane ownership check.
+- id: WP-1035
+  name: Decide whether hidden write volume may make a protected derived rebuild refuse
+  tier: guarantee
+  depends_on: [WP-1026]
+  objective: A protected text-index rebuild's provider budget also holds snapshot and source-pin
+    ownership of uncheckpointed writes, which grows with recent write volume including writes hidden
+    from the caller. Enough hidden write volume can therefore turn a protected rebuild into a refusal
+    (WP-1026 measured 60 to 80 MB of such ownership for 500 hidden 64 KiB rows). Propose an ADR that
+    either closes this channel, by charging that ownership outside the protected rebuild's budget or
+    capping it independently of hidden volume, or admits it as an accepted inference in
+    docs/security/ROW-SECURITY.md, then implement the accepted decision.
+  requirements: [RAP-006, RAP-007, FTS-007]
+  required_adrs: [ADR-0427, ADR-0173]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/**
+  - crates/riffdb-server/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-types/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - "A proposed ADR, accepted by the maintainer before implementation, deciding whether provider snapshot and source-pin ownership of uncheckpointed writes counts against a protected derived rebuild, and if so whether the resulting refusal is an accepted inference."
+  - "Under a closing decision, a daemon proof under Group durability that a protected tokenized rebuild gives the same answer with and without a large volume of recent hidden writes, and the protected text payload fixture's free window no longer sized for that ownership."
+  - "Under an admitting decision, the accepted inference added to docs/security/ROW-SECURITY.md and to ADR-0427's record of inferences, with a proof that the refusal names no hidden field, count or key."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1035
+  exit_gate: The accepted ADR is implemented, and its proof passes through a real riffdbd under Group
+    durability.
+  standing_design_tests:
+    interface_safety: No request, contract or configuration surface lets a caller or author choose the budget or opt out of the decision.
+    scale: Any ownership charged elsewhere or capped stays bounded by the existing provider budget and per-partition bounds.
   human_review_triggers: *id001

@@ -49,6 +49,20 @@ response for workers that keep one gRPC stream open. TypeScript and Python
 additionally expose generated async iterators; reconnecting an iterator uses
 the same durable consumer identity.
 
+A protected pull can report `bounded_progress` with a batch of visible items.
+Handle those leases normally and pass the returned progress cursor when
+continuing the scan.
+The internal notification limit can instead return an empty `ready` batch:
+ordinary commit wakeups are not hidden-work progress.
+
+Protected replay and tail can also return a progress cursor before the first
+visible event. Such a page can have no `observed_upper`. Use the cursor on the
+next request to continue the same scan, including a paused causal lookup.
+
+A protected consumer can seek after a previously
+released event position using its caller-visible rank in that commit.
+The server remaps the rank using current row authority.
+
 Acknowledge a whole pull in one request. Every generated client offers a batch
 acknowledgement beside the single one: Rust `ack_<stream>_batch`, TypeScript
 `ack<Stream>Batch`, Python `ack_<stream>_batch`, and Go `AckBatch` on the

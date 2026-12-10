@@ -52,6 +52,23 @@ impl TryFrom<u32> for ExecutionFailureCode {
     }
 }
 
+/// The named resource of a deterministic execution limit.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ExecutionLimitResource {
+    /// Fixed protected-scan work allowed by ADR-0427.
+    HiddenWorkCeiling,
+}
+
+impl ExecutionLimitResource {
+    /// Stable resource name carried by public errors.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HiddenWorkCeiling => "hidden work ceiling",
+        }
+    }
+}
+
 /// A safe failure to decode a closed execution-failure code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutionFailureCodeError {

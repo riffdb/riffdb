@@ -34,12 +34,13 @@ use riffdb_errors::{
 };
 use riffdb_policy::{
     ApplicationQueryAccessRequirement, ApplicationQueryTarget, AuthorizedQueryRowPolicyContextV1,
-    MAX_PROJECTED_POLICY_CANDIDATES_V1, OperationRequest, OperationTenantScope,
+    MAX_PROJECTED_POLICY_OBSERVATIONS_V1, OperationRequest, OperationTenantScope,
     resolve_authorized_query_row_policy_context,
 };
 use riffdb_types::{
-    CanonicalValue, CommitToken, EntityKey, FieldId, FreshnessPolicy, ProjectionFrontier,
-    QueryCostVectorV1, QueryPlanHash, RequestId, ServiceOperationV1, hash_query_plan,
+    CanonicalValue, CommitToken, EntityKey, FieldId, FreshnessPolicy, FrontierPosition,
+    ProjectionFrontier, QueryCostVectorV1, QueryPlanHash, RequestId, ServiceOperationV1,
+    hash_query_plan,
 };
 
 use crate::columnar_notification::ColumnarWake;
@@ -720,14 +721,41 @@ async fn execute_projected_query(
     };
 
     match outcome {
-        Ok(result) => {
+        Ok(mut result) => {
             if let Err(failure) =
                 ensure_projected_enum_variants_representable(&result, service, &context, &bundle)
             {
                 return Err(finish_failure(service, &context, &begun, failure).await);
             }
             // Read safe point 3 (pre-release).
-            begun.reauthorize_read(service, &context).await?;
+            let authorization = begun.reauthorize_read(service, &context).await?;
+            if authorization.internal_row_policy_authority().is_some() {
+                match &mut result {
+                    ExecuteProjectedQueryResult::Building {
+                        applied_through, ..
+                    } => {
+                        *applied_through = ProjectionFrontier::new_scoped(
+                            service.identity.database_id(),
+                            applied_through.history_incarnation(),
+                            FrontierPosition::BeforeFirst,
+                        );
+                    }
+                    ExecuteProjectedQueryResult::Rebuilding {
+                        progress_applied,
+                        progress_total,
+                        ..
+                    } => {
+                        *progress_applied = 0;
+                        *progress_total = 0;
+                    }
+                    ExecuteProjectedQueryResult::Degraded { reason, .. }
+                        if *reason == DegradedReason::MaintenanceBacklog =>
+                    {
+                        *reason = DegradedReason::ApplyLagSlo;
+                    }
+                    _ => {}
+                }
+            }
             finish_success(service, &context, &begun).await?;
             Ok(result)
         }
@@ -1069,6 +1097,24 @@ fn lifecycle_outcome(observation: &ColumnarObservation) -> Option<ExecuteProject
     }
 }
 
+pub(crate) fn projected_admission_failure(
+    service: &RiffDbServiceInner,
+    operation: ServiceOperationV1,
+    error: riffdb_query_executor::QueryExecutionError,
+) -> ServiceFailure {
+    if matches!(
+        error,
+        riffdb_query_executor::QueryExecutionError::BoundExceeded
+            | riffdb_query_executor::QueryExecutionError::BackendLimitExceeded
+    ) {
+        return application_validation_failure(
+            ValidationCode::InvalidValue,
+            ApplicationErrorCode::QueryUnavailable,
+        );
+    }
+    crate::symbolic_query::execution_failure(service, operation, error)
+}
+
 fn query_ready(
     service: &RiffDbServiceInner,
     definition: &riffdb_columnar::RegisteredDefinition,
@@ -1090,7 +1136,7 @@ fn query_ready(
             let org = OrgKey::from_value(&engine_request.org_scope)
                 .map_err(|_| map_query_error(service, QueryError::InvalidOrgScope))?;
             let merged = snapshot
-                .merged_org_bounded(&org, MAX_PROJECTED_POLICY_CANDIDATES_V1)
+                .merged_org_bounded(&org, MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
                 .ok_or_else(|| {
                     application_validation_failure(
                         ValidationCode::InvalidValue,
@@ -1117,7 +1163,7 @@ fn query_ready(
             let admission = executor
                 .authorize_projected_candidates(definition.entity_type_id(), &candidates, policy)
                 .map_err(|error| {
-                    crate::symbolic_query::execution_failure(
+                    projected_admission_failure(
                         service,
                         ServiceOperationV1::ExecuteProjectedQuery,
                         error,

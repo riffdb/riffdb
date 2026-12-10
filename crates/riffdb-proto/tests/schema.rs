@@ -185,7 +185,7 @@ fn exact_value_execute_error_and_envelope_fields_are_frozen() {
         ),
         (
             "riffdb.v1.CommandExecutionFailureDetails",
-            vec![("code", 1)],
+            vec![("code", 1), ("resource", 2)],
         ),
         (
             "riffdb.storage.v1.StoredEnvelope",

@@ -461,8 +461,11 @@ fn pagination_page_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "properties": {"next_cursor": nullable_application_cursor_schema()},
-        "required": ["next_cursor"],
+        "properties": {
+            "next_cursor": nullable_application_cursor_schema(),
+            "disposition": {"type": "string", "enum": ["page", "bounded_progress"]},
+        },
+        "required": ["next_cursor", "disposition"],
     })
 }
 

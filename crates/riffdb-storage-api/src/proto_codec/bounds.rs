@@ -718,31 +718,36 @@ struct ReservedChild {
 impl ReservedChild {
     fn new(relationship: &CascadeDeleteReserveV1) -> Self {
         use riffdb_proto::storage::v1 as wire;
-        use wire::expected_entity_state_v1::State;
-        use wire::stored_read_dependency_v1::Dependency;
         let target = wire::EntityTargetV1 {
             entity_type_id: relationship.entity_type.get(),
             entity_key: vec![0; relationship.key_bytes],
         };
         let target_len = target.encoded_len();
-        let dependency_len = wire::StoredReadDependenciesV1 {
-            dependencies: vec![wire::StoredReadDependencyV1 {
-                dependency: Some(Dependency::EntityObservation(
-                    wire::EntityReadDependencyV1 {
-                        target: Some(target),
-                        expected: Some(wire::ExpectedEntityStateV1 {
-                            state: Some(State::PresentEntityVersion(MAXIMUM_WIDTH_U64)),
-                        }),
-                    },
-                )),
-            }],
-        }
-        .encoded_len();
+        let dependency_len = sizing_present_dependency_len(target);
         Self {
             target_len,
             dependency_len,
         }
     }
+}
+
+fn sizing_present_dependency_len(target: riffdb_proto::storage::v1::EntityTargetV1) -> usize {
+    use riffdb_proto::storage::v1 as wire;
+    use wire::expected_entity_state_v1::State;
+    use wire::stored_read_dependency_v1::Dependency;
+    wire::StoredReadDependenciesV1 {
+        dependencies: vec![wire::StoredReadDependencyV1 {
+            dependency: Some(Dependency::EntityObservation(
+                wire::EntityReadDependencyV1 {
+                    target: Some(target),
+                    expected: Some(wire::ExpectedEntityStateV1 {
+                        state: Some(State::PresentEntityVersion(MAXIMUM_WIDTH_U64)),
+                    }),
+                },
+            )),
+        }],
+    }
+    .encoded_len()
 }
 
 fn repeat_reserved(
@@ -893,10 +898,16 @@ pub fn command_write_set_upper_bound_with_audits_v1(
     let claims_len = claims_to_proto(pending.provenance_claims()).encoded_len();
     let declared_outcome_len = sizing_declared_outcome_len(evaluated.outcome())?;
     let mut read_dependencies_wire = dependencies_to_proto(&read_dependencies);
-    if !reserve.is_empty() {
+    let validation = evaluated.validation_request();
+    let selection_reserve = validation.selection_dependency_reserve();
+    let selection_targets = selection_reserve
+        .map(|_| validation.selection_only_targets())
+        .unwrap_or_default();
+    if !reserve.is_empty() || !selection_targets.is_empty() {
         use riffdb_proto::storage::v1::stored_read_dependency_v1::Dependency;
         let withheld_targets: std::collections::BTreeSet<(u32, &[u8])> =
             withheld_mutation_targets(intent, &withheld.mutations)
+                .chain(selection_targets)
                 .map(|target| (target.entity_type_id().get(), target.key().as_bytes()))
                 .collect();
         read_dependencies_wire.dependencies.retain(|dependency| {
@@ -916,6 +927,22 @@ pub fn command_write_set_upper_bound_with_audits_v1(
                 Ok(ReservedChild::new(relationship).dependency_len)
             })),
     )?;
+    let selection_dependency_bytes = selection_reserve
+        .map(|reserve| {
+            let dependency =
+                sizing_present_dependency_len(riffdb_proto::storage::v1::EntityTargetV1 {
+                    entity_type_id: reserve.entity.get(),
+                    entity_key: vec![0; reserve.maximum_key_bytes],
+                });
+            dependency
+                .checked_mul(crate::MAX_SELECTION_POLICY_INSPECTIONS_V1)
+                // Includes growth of the enclosing dependency list and
+                // commit payload length varints at their maximum widths.
+                .and_then(|bytes| bytes.checked_add(32))
+                .ok_or_else(DurableCodecError::invariant)
+        })
+        .transpose()?
+        .unwrap_or_default();
     let admission_request_id_len = pending.admission_request_id().as_bytes().len();
     let canonical_input_hash_len = pending.canonical_input_hash().as_bytes().len();
     let partition_hash_len = intent.partition_hash().as_bytes().len();
@@ -951,6 +978,14 @@ pub fn command_write_set_upper_bound_with_audits_v1(
     let outcome_len = sum_proto_fields([
         message_field_len(1, outcome_len),
         bytes_field_len(2, pending.lineage_id().as_bytes().len()),
+        if let Some(cause) = pending
+            .causation()
+            .filter(|cause| cause.released_event_rank().is_some())
+        {
+            varint_field_len(3, cause.causing_event_id().event_ordinal())
+        } else {
+            Ok(0)
+        },
     ])?;
     let provenance_len = sizing_provenance_len(
         identity_len,
@@ -1063,6 +1098,23 @@ pub fn command_write_set_upper_bound_with_audits_v1(
         reserve,
     );
     let epoch_binding_len = binding_to_proto(evaluated.post_image_schema_binding()).encoded_len();
+    let charged_epoch_payloads = || {
+        index_epochs
+            .iter()
+            .zip(&withheld.epochs)
+            .filter(|(_, withheld)| !**withheld)
+            .map(|(value, _)| sizing_index_epoch_len(value.post_image()))
+            .chain(reserve.iter().flat_map(|relationship| {
+                relationship.index_epochs.iter().map(|target| {
+                    sum_proto_fields([
+                        bytes_field_len(1, target.partition_key().as_bytes().len()),
+                        varint_field_len(2, target.index_id().get()),
+                        message_field_len(3, epoch_binding_len),
+                        varint_field_len(4, MAXIMUM_WIDTH_U64),
+                    ])
+                })
+            }))
+    };
     let mut raw = RawWriteClassBreakdownV1 {
         allocator: sizing_charge_len(
             super::metadata::APPLICATION,
@@ -1077,7 +1129,8 @@ pub fn command_write_set_upper_bound_with_audits_v1(
         }))?
         .checked_add(sum_sizes(charged_mutations().map(|mutation| {
             sizing_chain_head_charge(
-                entity_target_to_proto(mutation.post_image().target()).encoded_len(),
+                entity_target_to_proto(mutation.target()).encoded_len(),
+                post_image_version(mutation),
             )
         }))?)
         .ok_or_else(DurableCodecError::invariant)?
@@ -1091,7 +1144,7 @@ pub fn command_write_set_upper_bound_with_audits_v1(
                 bytes_field_len(5, 0),
             ])?;
             sizing_charge_len(ENTITY, entity)?
-                .checked_add(sizing_chain_head_charge(target_len)?)
+                .checked_add(sizing_chain_head_charge(target_len, None)?)
                 .ok_or_else(DurableCodecError::invariant)
         }))?)
         .ok_or_else(DurableCodecError::invariant)?
@@ -1141,25 +1194,7 @@ pub fn command_write_set_upper_bound_with_audits_v1(
             ),
         }))?,
         index_epochs: sum_sizes(
-            index_epochs
-                .iter()
-                .zip(&withheld.epochs)
-                .filter(|(_, withheld)| !**withheld)
-                .map(|(value, _)| {
-                    sizing_index_epoch_len(value.post_image())
-                        .and_then(|len| sizing_charge_len(INDEX_EPOCH, len))
-                })
-                .chain(reserve.iter().flat_map(|relationship| {
-                    relationship.index_epochs.iter().map(|target| {
-                        sum_proto_fields([
-                            bytes_field_len(1, target.partition_key().as_bytes().len()),
-                            varint_field_len(2, target.index_id().get()),
-                            message_field_len(3, epoch_binding_len),
-                            varint_field_len(4, MAXIMUM_WIDTH_U64),
-                        ])
-                        .and_then(|len| sizing_charge_len(INDEX_EPOCH, len))
-                    })
-                })),
+            charged_epoch_payloads().map(|payload| sizing_charge_len(INDEX_EPOCH, payload?)),
         )?,
         outcome: sizing_charge_len(OUTCOME_V4, outcome_len)?,
         events: event_charge
@@ -1192,11 +1227,41 @@ pub fn command_write_set_upper_bound_with_audits_v1(
         .commit
         .checked_add(bytes_field_len(6, prefix)?)
         .ok_or_else(DurableCodecError::invariant)?;
+    // The capsule separately contains the logical transitions. Neither a
+    // physical post-image nor the command-prefix copy includes these messages.
+    let capsule_transition_bytes = sum_sizes(
+        charged_mutations()
+            .map(|mutation| {
+                sizing_capsule_entity_transition(
+                    entity_target_to_proto(mutation.target()).encoded_len(),
+                    mutation
+                        .expected_version()
+                        .map(riffdb_types::EntityVersion::get),
+                    post_image_version(mutation),
+                )
+            })
+            .chain(repeat_reserved(reserve, |relationship| {
+                sizing_capsule_entity_transition(
+                    ReservedChild::new(relationship).target_len,
+                    Some(MAXIMUM_WIDTH_U64),
+                    None,
+                )
+            }))
+            .chain(charged_epoch_payloads().map(|payload| {
+                let transition = sum_proto_fields([
+                    message_field_len(1, payload?),
+                    varint_field_len(2, MAXIMUM_WIDTH_U64),
+                ])?;
+                message_field_len(3, transition)
+            })),
+    )?;
     finish_upper_bound(
         raw,
         FrameInputs {
             prefix_items: items,
             prefix_key_bytes: key_bytes,
+            capsule_transition_bytes,
+            selection_dependency_bytes,
             events: intent.evaluated().event_intents().len(),
             audit_bytes: audits.bytes(),
         },
@@ -1216,6 +1281,9 @@ struct PrefixBound {
 struct FrameInputs {
     prefix_items: usize,
     prefix_key_bytes: usize,
+    capsule_transition_bytes: usize,
+    /// Fixed durable space for a protected selector's private witnesses.
+    selection_dependency_bytes: usize,
     events: usize,
     /// The started and terminal service-audit records' charge (ADR-0039
     /// Amendment 3 item 6).
@@ -1225,7 +1293,7 @@ struct FrameInputs {
 /// One command's frame bound by construction (ADR-0039 Amendment 2
 /// decision 2): one journal mutation per command-prefix item plus its
 /// segment row; and the encoded bound plus every physical key with its
-/// framing, the capsule framing, the manifest entries (six per command and
+/// framing, the capsule framing and transitions, the manifest entries (six per command and
 /// two per event) and the started and terminal service-audit records at
 /// their charge (ADR-0039 Amendment 3 item 6).
 fn command_frame_bound(
@@ -1249,6 +1317,7 @@ fn command_frame_bound(
             .checked_mul(PHYSICAL_KEY_FRAMING_BOUND_BYTES)
             .ok_or_else(DurableCodecError::invariant),
         Ok(COMMAND_CAPSULE_FRAMING_BOUND_BYTES),
+        Ok(inputs.capsule_transition_bytes),
         manifest_entries
             .checked_mul(COMMAND_MANIFEST_ENTRY_BOUND_BYTES)
             .ok_or_else(DurableCodecError::invariant),
@@ -1257,12 +1326,55 @@ fn command_frame_bound(
     CommandFrameBoundV1::new(journal_mutations, payload).map_err(|_| DurableCodecError::invariant())
 }
 
-fn sizing_chain_head_charge(target_len: usize) -> Result<usize, DurableCodecError> {
-    let state = sum_proto_fields([
-        varint_field_len(1, 2_u32),
-        varint_field_len(2, MAXIMUM_WIDTH_U64),
-        bytes_field_len(3, 32),
+fn post_image_version(mutation: &EntityMutation) -> Option<u64> {
+    match mutation {
+        EntityMutation::Create(_) => Some(riffdb_types::EntityVersion::first().get()),
+        EntityMutation::Replace {
+            expected_version, ..
+        } => Some(expected_version.get().saturating_add(1)),
+        EntityMutation::Delete { .. } => None,
+    }
+}
+
+fn sizing_chain_state_len(version: Option<u64>) -> Result<usize, DurableCodecError> {
+    match version {
+        Some(version) => sum_proto_fields([
+            varint_field_len(1, 2_u32),
+            varint_field_len(2, version),
+            bytes_field_len(3, SIZING_ENTITY_RECORD_HASH.len()),
+        ]),
+        // A deleted or never-existing state carries only its one-byte enum.
+        None => varint_field_len(1, 3_u32),
+    }
+}
+
+fn sizing_capsule_entity_transition(
+    target_len: usize,
+    prior_version: Option<u64>,
+    next_version: Option<u64>,
+) -> Result<usize, DurableCodecError> {
+    let ordinal = u64::try_from(crate::MAX_ENTITY_MUTATIONS - 1)
+        .map_err(|_| DurableCodecError::invariant())?;
+    let transition = sum_proto_fields([
+        varint_field_len(1, MAXIMUM_WIDTH_U64),
+        varint_field_len(2, ordinal),
+        message_field_len(3, target_len),
+        message_field_len(4, sizing_chain_state_len(prior_version)?),
+        // A create can reuse a deleted identity with a prior chain revision
+        // and hash, even though there is no prior live entity version.
+        varint_field_len(5, MAXIMUM_WIDTH_U64),
+        bytes_field_len(6, 32),
+        message_field_len(7, sizing_chain_state_len(next_version)?),
+        bytes_field_len(8, 32),
     ])?;
+    message_field_len(5, transition)
+}
+
+fn sizing_chain_head_charge(
+    target_len: usize,
+    version: Option<u64>,
+) -> Result<usize, DurableCodecError> {
+    let state = sizing_chain_state_len(version)?;
     let payload = sum_proto_fields([
         message_field_len(1, target_len),
         varint_field_len(2, MAXIMUM_WIDTH_U64),
@@ -1477,7 +1589,7 @@ fn maintained_vector_rows<'a>(
 }
 
 fn finish_upper_bound(
-    raw: RawWriteClassBreakdownV1,
+    mut raw: RawWriteClassBreakdownV1,
     frame: FrameInputs,
 ) -> Result<EncodedWriteSetUpperBoundResultV1, DurableCodecError> {
     let total = raw.total()?;
@@ -1488,10 +1600,22 @@ fn finish_upper_bound(
             ),
         );
     }
+    // Durable witnesses stay in the commit envelope. Reserve their physical
+    // bytes separately from the command's ordinary encoded write cap.
+    raw.commit = raw
+        .commit
+        .checked_add(frame.selection_dependency_bytes)
+        .ok_or_else(DurableCodecError::invariant)?;
     let classes = raw.checked()?;
-    let bound =
-        EncodedWriteSetUpperBound::new_with_frame(classes, command_frame_bound(total, frame)?)
-            .map_err(|_| DurableCodecError::invariant())?;
+    let physical_total = total
+        .checked_add(frame.selection_dependency_bytes)
+        .ok_or_else(DurableCodecError::invariant)?;
+    let bound = EncodedWriteSetUpperBound::new_with_frame_and_selection_reserve(
+        classes,
+        command_frame_bound(physical_total, frame)?,
+        frame.selection_dependency_bytes,
+    )
+    .map_err(|_| DurableCodecError::invariant())?;
     Ok(EncodedWriteSetUpperBoundResultV1::Fits(bound))
 }
 
@@ -2145,6 +2269,8 @@ mod aggregate_classification_tests {
     const FRAME: FrameInputs = FrameInputs {
         prefix_items: 3,
         prefix_key_bytes: 60,
+        capsule_transition_bytes: 300,
+        selection_dependency_bytes: 0,
         events: 1,
         audit_bytes: 2 * MAX_SERVICE_AUDIT_BYTES,
     };
@@ -2161,6 +2287,7 @@ mod aggregate_classification_tests {
                     && bound.frame().payload_bytes()
                         == MAX_COMMAND_WRITE_BYTES + 60 + 3 * PHYSICAL_KEY_FRAMING_BOUND_BYTES
                             + COMMAND_CAPSULE_FRAMING_BOUND_BYTES
+                            + FRAME.capsule_transition_bytes
                             + 8 * COMMAND_MANIFEST_ENTRY_BOUND_BYTES
                             + 2 * MAX_SERVICE_AUDIT_BYTES
         ));

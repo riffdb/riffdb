@@ -298,3 +298,9 @@ name = "indexed_selection_policy"
 path = "../../tests/grpc/indexed_selection_policy.rs"
 harness = false
 required-features = ["test-fixtures"]
+
+[[test]]
+name = "hidden_row_noninterference"
+path = "../../tests/grpc/hidden_row_noninterference.rs"
+harness = false
+required-features = ["test-fixtures"]

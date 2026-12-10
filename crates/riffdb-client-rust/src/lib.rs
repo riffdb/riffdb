@@ -27,6 +27,9 @@ mod tls;
 /// Boundaries implemented by contract-generated ergonomic modules.
 pub mod generated;
 
+#[doc(hidden)]
+#[doc(hidden)]
+pub use application::query_page_disposition;
 /// Exact symbolic application wire types used by the typed transport client.
 pub use riffdb_proto::app::v1 as app_v1;
 /// Exact public wire types used by the typed transport client.
@@ -38,7 +41,6 @@ pub use riffdb_proto::v1;
 pub use riffdb_proto::{
     canonical_value_from_proto, canonical_value_to_proto, canonicalize_capability_permissions,
 };
-#[doc(hidden)]
 pub use riffdb_types::{CanonicalValue, decode_canonical_value};
 
 pub use application::{
@@ -113,7 +115,9 @@ pub use reactive::{
 };
 pub use reimport::StartApplicationReimport;
 /// Freshness policy and commit token types used by projected queries.
-pub use riffdb_types::{CanonicalVector, CommitToken, FreshnessPolicy, ProjectionFrontier};
+pub use riffdb_types::{
+    CanonicalVector, CommitToken, FreshnessPolicy, ProjectionFrontier, QueryPageDisposition,
+};
 pub use saga::{
     ClientCommittedSagaStep, ClientSagaDisposition, ClientSagaInstanceView, ClientSagaStatus,
     ClientStartSagaResult, decode_saga_command_result,

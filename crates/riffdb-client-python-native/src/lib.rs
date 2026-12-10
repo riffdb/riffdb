@@ -266,6 +266,7 @@ async fn execute_socket_named_query(
             value,
             application_head,
             cursor,
+            disposition,
             ..
         } => {
             let value_json = driver_record_with_outcome_to_python_json(value)?;
@@ -274,6 +275,7 @@ async fn execute_socket_named_query(
                 "identity": identity,
                 "application_head": application_head.unwrap_or(0),
                 "next_cursor": cursor,
+                "disposition": disposition.as_deref().unwrap_or("page"),
             }))
         }
         _ => Err(native_error("protocol_error", None)),
@@ -1651,6 +1653,7 @@ fn render_query_result(result: NamedQueryResult) -> PyResult<String> {
         },
         "application_head": result.application_head,
         "next_cursor": result.next_cursor,
+        "disposition": result.disposition.as_str(),
     }))
 }
 

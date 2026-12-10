@@ -40,6 +40,7 @@ message CapabilityRecordV9 {
 message StoredPendingAdmissionV4 {
   StoredPendingAdmissionV3 base = 1;
   bytes lineage_id = 2;
+  optional uint32 released_causing_event_rank = 3;
 }
 
 // Terminal deterministic execution failure carrying the committing capability
@@ -47,6 +48,12 @@ message StoredPendingAdmissionV4 {
 message StoredExecutionFailedV4 {
   StoredPendingAdmissionV4 pending = 1;
   ExecutionFailureCodeV1 code = 2;
+  optional StoredExecutionResourceV1 resource = 3;
+}
+
+enum StoredExecutionResourceV1 {
+  STORED_EXECUTION_RESOURCE_V1_UNSPECIFIED = 0;
+  STORED_EXECUTION_RESOURCE_V1_HIDDEN_WORK_CEILING = 1;
 }
 
 // Terminal idempotency outcome row carrying the committing capability lineage
@@ -54,6 +61,7 @@ message StoredExecutionFailedV4 {
 message StoredOutcomeV4 {
   StoredOutcomeV3 base = 1;
   bytes lineage_id = 2;
+  optional uint32 released_causing_event_rank = 3;
 }
 
 // Authoritative command capsule carrying an explicit committing capability
@@ -68,6 +76,7 @@ message StoredCommandCapsuleV9 {
   bytes command_prefix_evidence = 6;
   SagaCompensationAuditTargetV1 saga_compensation = 7;
   bytes lineage_id = 8;
+  optional uint32 released_causing_event_rank = 9;
 }
 
 message StoredCommandSegmentBodyV8 {

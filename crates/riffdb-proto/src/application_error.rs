@@ -10,14 +10,14 @@ use riffdb_errors::{
     ApplicationErrorContext as DomainContext, ApplicationFixCode as DomainFix,
     ApplicationOperation as DomainOperation, ApplicationRecoveryAction as DomainRecovery,
     ApplicationSourceSpan as DomainSpan,
-    AuthorizationDiagnosticCode as DomainAuthorizationDiagnosticCode,
+    AuthorizationDiagnosticCode as DomainAuthorizationDiagnosticCode, ExecutionLimitResource,
     IdempotencyDiagnosticCode as DomainIdempotencyDiagnosticCode, MAX_APPLICATION_ERROR_BYTES,
     MAX_APPLICATION_FIXES, MAX_APPLICATION_SYMBOL_PATH_SEGMENTS,
 };
 use riffdb_types::{ContractLineage, ContractVersion, IncidentId, RequestId};
 
-use crate::app::v1 as app_v1;
 use crate::wire::{self, Cursor, PreflightError};
+use crate::{app::v1 as app_v1, v1};
 
 /// Encodes one checked application error.
 #[must_use]
@@ -61,6 +61,12 @@ pub fn application_error_to_proto(error: &DomainApplicationError) -> app_v1::App
             .context()
             .idempotency_diagnostic()
             .map(|diagnostic| diagnostic.as_str().to_owned()),
+        execution_limit_resource: match error.execution_resource() {
+            Some(ExecutionLimitResource::HiddenWorkCeiling) => {
+                v1::ExecutionLimitResource::HiddenWorkCeiling as i32
+            }
+            None => 0,
+        },
     }
 }
 
@@ -168,12 +174,14 @@ pub fn application_error_from_proto(
     if code == DomainCode::InternalDefect && incident_id.is_none() {
         return Err(ApplicationErrorWireError::MissingInternalIncident);
     }
-    Ok(DomainApplicationError::new(
-        code,
-        operation,
-        context,
-        incident_id,
-    ))
+    let error = DomainApplicationError::new(code, operation, context, incident_id);
+    match v1::ExecutionLimitResource::try_from(wire.execution_limit_resource) {
+        Ok(v1::ExecutionLimitResource::Unspecified) => Ok(error),
+        Ok(v1::ExecutionLimitResource::HiddenWorkCeiling) => error
+            .with_execution_resource(ExecutionLimitResource::HiddenWorkCeiling)
+            .ok_or(ApplicationErrorWireError::InvalidContext),
+        Err(_) => Err(ApplicationErrorWireError::InvalidContext),
+    }
 }
 
 fn preflight(input: &[u8]) -> Result<(), ApplicationErrorWireError> {
@@ -187,7 +195,7 @@ fn preflight(input: &[u8]) -> Result<(), ApplicationErrorWireError> {
         }
     }
     let mut cursor = Cursor::new(input);
-    let mut seen = [false; 16];
+    let mut seen = [false; 17];
     let mut symbol_count = 0usize;
     let mut fix_count = 0usize;
     while let Some(field) = cursor
@@ -196,7 +204,7 @@ fn preflight(input: &[u8]) -> Result<(), ApplicationErrorWireError> {
     {
         let index =
             usize::try_from(field.number).map_err(|_| ApplicationErrorWireError::UnknownField)?;
-        if !(1..=15).contains(&index) {
+        if !(1..=16).contains(&index) {
             return Err(ApplicationErrorWireError::UnknownField);
         }
         if field.number == 9 {
@@ -569,6 +577,32 @@ mod tests {
         assert_eq!(
             decode_application_error(&bytes),
             Err(ApplicationErrorWireError::UnknownField)
+        );
+    }
+
+    #[test]
+    fn the_hidden_work_resource_is_bound_to_a_deterministic_execution_failure() {
+        let error = DomainApplicationError::new(
+            DomainCode::CommandExecutionFailed,
+            DomainOperation::ExecuteQuery,
+            DomainContext::empty(),
+            None,
+        )
+        .with_execution_resource(ExecutionLimitResource::HiddenWorkCeiling)
+        .expect("execution failure accepts a named resource");
+        let bytes = encode_application_error(&error);
+        assert_eq!(decode_application_error(&bytes), Ok(error));
+
+        let mut other = application_error_to_proto(&DomainApplicationError::new(
+            DomainCode::InputInvalid,
+            DomainOperation::ExecuteQuery,
+            DomainContext::empty(),
+            None,
+        ));
+        other.execution_limit_resource = v1::ExecutionLimitResource::HiddenWorkCeiling as i32;
+        assert_eq!(
+            application_error_from_proto(&other),
+            Err(ApplicationErrorWireError::InvalidContext)
         );
     }
 

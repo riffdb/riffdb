@@ -12,6 +12,9 @@ use crate::{StorageError, StorageErrorKind};
 
 /// Maximum sparse terminal resolutions retained beyond the contiguous checkpoint.
 pub const MAX_CONSUMER_SPARSE_RESOLUTIONS: usize = 64;
+/// Maximum ordered policy observations in a protected selected-event window.
+pub const MAX_PROTECTED_CONSUMER_WINDOW_ITEMS: usize =
+    riffdb_types::EVENT_HIDDEN_WORK_CEILING as usize + MAX_CONSUMER_SPARSE_RESOLUTIONS + 1;
 /// Maximum durable delivery rows retained by one consumer, including dead letters.
 pub const MAX_CONSUMER_DELIVERY_RECORDS: usize = 4_096;
 /// Maximum durable consumers admitted to one database inventory.
@@ -515,6 +518,40 @@ impl EventConsumerSnapshotV1 {
     #[must_use]
     pub fn deliveries(&self) -> &[StoredEventConsumerDeliveryV1] {
         &self.deliveries
+    }
+
+    /// Returns the exact delivery precondition for an eligible first or retry lease.
+    #[must_use]
+    pub fn eligible_lease(
+        &self,
+        event_id: EventId,
+        observed_at: Timestamp,
+    ) -> Option<ExpectedConsumerDeliveryV1> {
+        if !self.consumer.checkpoint().precedes(event_id)
+            || self
+                .consumer
+                .sparse_resolutions()
+                .iter()
+                .any(|row| row.event_id() == event_id)
+        {
+            return None;
+        }
+        match self
+            .deliveries
+            .binary_search_by_key(&event_id, |row| row.event_id())
+        {
+            Err(_) => Some(ExpectedConsumerDeliveryV1::Absent),
+            Ok(index) => match self.deliveries[index].state() {
+                ConsumerDeliveryStateV1::Retry {
+                    failed_attempts,
+                    eligible_at,
+                } if eligible_at <= observed_at => Some(ExpectedConsumerDeliveryV1::Retry {
+                    failed_attempts,
+                    eligible_at,
+                }),
+                _ => None,
+            },
+        }
     }
 }
 
@@ -1599,6 +1636,8 @@ pub struct CoordinateConsumerLeaseV1 {
 pub struct CoordinatedConsumerLeaseV1 {
     /// Authoritative selected event.
     pub event_id: EventId,
+    /// Caller-visible identity of the same event in the pinned policy view.
+    pub released_id: EventId,
     /// Durable delivery attempt.
     pub attempt: EventDeliveryAttempt,
     /// Attempt-specific opaque token.
@@ -1725,6 +1764,83 @@ pub struct CoordinateConsumerLeaseResultV1 {
     pub status: Option<CoordinatedConsumerStatusV1>,
 }
 
+/// Move-only, process-local lease preparation. It carries the exact expected
+/// consumer and transition, not a lease or permission to deliver a work item.
+#[doc(hidden)]
+pub struct PreparedEventConsumerLeaseV1 {
+    /// Consumer snapshot used to select the exact delivery.
+    pub expected: Option<EventConsumerSnapshotV1>,
+    /// Proposed atomic consumer and checkpoint changes.
+    pub transition: EventConsumerTransitionV1,
+    /// One selected delivery (the current contextual pull limit).
+    pub lease: CoordinatedConsumerLeaseV1,
+    /// Protected event/rank evidence to revalidate on the writer.
+    pub admission: Option<crate::EventPolicyAdmissionFenceV1>,
+    /// Writer view in which protected release positions were checked.
+    pub admission_head: Option<riffdb_types::CommitSequence>,
+}
+
+/// Maximum distinct entity scopes one hydration may declare as its read set.
+pub const MAX_HYDRATION_READ_SCOPES_V1: usize = 256;
+
+/// Conservative entity scopes read by one contextual hydration.
+///
+/// A scope is an entity type, optionally narrowed to keys that begin with an
+/// exact encoded partition prefix. A later change to any key inside a scope
+/// invalidates the hydrated view.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HydrationReadSetV1 {
+    scopes: Vec<(riffdb_types::EntityTypeId, Option<Vec<u8>>)>,
+}
+
+impl HydrationReadSetV1 {
+    /// Canonicalizes scopes; a whole-type scope subsumes that type's prefixes.
+    /// Returns `None` above [`MAX_HYDRATION_READ_SCOPES_V1`].
+    #[must_use]
+    pub fn new(mut scopes: Vec<(riffdb_types::EntityTypeId, Option<Vec<u8>>)>) -> Option<Self> {
+        scopes.sort_unstable();
+        scopes.dedup();
+        let whole = scopes
+            .iter()
+            .filter(|(_, prefix)| prefix.is_none())
+            .map(|(entity, _)| *entity)
+            .collect::<std::collections::BTreeSet<_>>();
+        scopes.retain(|(entity, prefix)| prefix.is_none() || !whole.contains(entity));
+        (scopes.len() <= MAX_HYDRATION_READ_SCOPES_V1).then_some(Self { scopes })
+    }
+
+    /// Whether a change to `target` may alter what the hydration read.
+    #[must_use]
+    pub fn covers(&self, target: &crate::EntityTarget) -> bool {
+        let key = target.key().as_bytes();
+        self.scopes.iter().any(|(entity, prefix)| {
+            *entity == target.entity_type_id()
+                && prefix
+                    .as_deref()
+                    .is_none_or(|prefix| key.starts_with(prefix))
+        })
+    }
+}
+
+/// Exact hydration evidence joined to one prepared lease by the service.
+#[doc(hidden)]
+pub struct HydratedEventConsumerLeaseV1 {
+    /// The original, unpublished lease and its exact predecessor.
+    pub prepared: PreparedEventConsumerLeaseV1,
+    /// The common application view of every hydration for this trigger.
+    pub context_head: riffdb_types::CommitSequence,
+    /// Catalog binding under which every hydration executed.
+    pub catalog_hash: riffdb_types::ContractBundleHash,
+    /// Pinned reactive version which must still be inside the serving window.
+    pub serving_version: riffdb_types::ContractVersion,
+    /// The freshly authorized capability that will receive the lease.
+    pub capability_id: riffdb_types::CapabilityId,
+    /// Exact current capability revision.
+    pub capability_revision: std::num::NonZeroU64,
+    /// Entity scopes the hydration read at `context_head`.
+    pub read_set: HydrationReadSetV1,
+}
 /// Inspects and projects one exact consumer without exposing durable rows.
 pub fn coordinate_consumer_status<R: EventConsumerRepository>(
     repository: &R,
@@ -1826,6 +1942,32 @@ pub fn evaluate_consumer_lease_validation(
 pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
     repository: &mut R,
     request: CoordinateConsumerLeaseV1,
+) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
+    coordinate_consumer_lease_inner(repository, request, None)
+}
+
+/// Plans a contextual lease without installing it. Empty scans and ordinary
+/// expiry recovery still commit through the existing repository path.
+#[doc(hidden)]
+pub fn prepare_contextual_consumer_lease<R: EventConsumerRepository>(
+    repository: &mut R,
+    request: CoordinateConsumerLeaseV1,
+) -> Result<
+    (
+        CoordinateConsumerLeaseResultV1,
+        Option<PreparedEventConsumerLeaseV1>,
+    ),
+    StorageError,
+> {
+    let mut prepared = None;
+    let result = coordinate_consumer_lease_inner(repository, request, Some(&mut prepared))?;
+    Ok((result, prepared))
+}
+
+fn coordinate_consumer_lease_inner<R: EventConsumerRepository>(
+    repository: &mut R,
+    request: CoordinateConsumerLeaseV1,
+    prepared: Option<&mut Option<PreparedEventConsumerLeaseV1>>,
 ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
     let identity_hash = request.identity.identity_hash();
     if request.history_incarnation == 0
@@ -1958,6 +2100,7 @@ pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
         );
         leases.push(CoordinatedConsumerLeaseV1 {
             event_id,
+            released_id: event_id,
             attempt,
             token,
             expires_at: request.expires_at,
@@ -2042,6 +2185,34 @@ pub fn coordinate_consumer_lease<R: EventConsumerRepository>(
             }
         }
     };
+    if let Some(prepared) = prepared
+        && !leases.is_empty()
+    {
+        let [lease] = leases.as_slice() else {
+            return Err(invariant_error(
+                "contextual delivery must select exactly one lease",
+            ));
+        };
+        let evaluated = evaluate_event_consumer_transition(current.clone(), transition.clone())
+            .map_err(|_| invariant_error("invalid contextual lease preparation"))?;
+        let EvaluatedEventConsumerTransitionV1::Replace(replacement) = evaluated else {
+            return Err(invariant_error(
+                "contextual lease preparation did not replace state",
+            ));
+        };
+        *prepared = Some(PreparedEventConsumerLeaseV1 {
+            expected: current,
+            transition,
+            lease: *lease,
+            admission: None,
+            admission_head: None,
+        });
+        return Ok(CoordinateConsumerLeaseResultV1 {
+            transition: EventConsumerTransitionResultV1::Applied,
+            leases,
+            status: Some(status_from_snapshot(replacement.as_ref())),
+        });
+    }
     let outcome = repository.transition_event_consumer(transition)?;
     if outcome != EventConsumerTransitionResultV1::Applied {
         leases.clear();
@@ -2430,16 +2601,17 @@ fn ordered_subset(complete: &[EventId], subset: &[EventId]) -> bool {
     expected.is_none()
 }
 
-/// Computes the exact terminal state after resolving every examined event
-/// absent from the policy-visible subset. Hidden events use the existing
-/// terminal disposition internally; no disposition is exposed publicly.
+/// Advances through the observed hidden or already-resolved prefix. Hidden
+/// rows beyond an unresolved visible event are evaluated again on later reads;
+/// only actual sparse resolutions consume the durable sparse table bound.
 #[doc(hidden)]
 pub fn resolve_policy_hidden_state(
     consumer: &StoredEventConsumerV1,
     examined_events: &[EventId],
     visible_events: &[EventId],
 ) -> Result<(ConsumerCheckpointV1, Vec<SparseConsumerResolutionV1>), ConsumerStateError> {
-    if examined_events.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS + 1
+    if examined_events.len() > MAX_PROTECTED_CONSUMER_WINDOW_ITEMS
+        || visible_events.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS + 1
         || !strict_event_order(examined_events)
         || !strict_event_order(visible_events)
         || !ordered_subset(examined_events, visible_events)
@@ -2447,34 +2619,19 @@ pub fn resolve_policy_hidden_state(
         return Err(ConsumerStateError::InvalidShape);
     }
     let mut terminal = consumer.sparse_resolutions().to_vec();
-    for event_id in examined_events {
-        if visible_events.binary_search(event_id).is_ok()
-            || !consumer.checkpoint().precedes(*event_id)
-        {
-            continue;
-        }
-        match terminal.binary_search_by_key(event_id, |resolution| resolution.event_id()) {
-            Ok(_) => {}
-            Err(index) => terminal.insert(
-                index,
-                SparseConsumerResolutionV1::new(*event_id, SparseResolutionKindV1::Acknowledged),
-            ),
-        }
-    }
     let mut checkpoint = consumer.checkpoint();
     for event_id in examined_events {
         if !checkpoint.precedes(*event_id) {
             continue;
         }
-        let Ok(index) = terminal.binary_search_by_key(event_id, |resolution| resolution.event_id())
-        else {
-            break;
-        };
+        match terminal.binary_search_by_key(event_id, |resolution| resolution.event_id()) {
+            Ok(index) => {
+                terminal.remove(index);
+            }
+            Err(_) if visible_events.binary_search(event_id).is_err() => {}
+            Err(_) => break,
+        }
         checkpoint = ConsumerCheckpointV1::After(*event_id);
-        terminal.remove(index);
-    }
-    if terminal.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS {
-        return Err(ConsumerStateError::LimitExceeded);
     }
     Ok((checkpoint, terminal))
 }
@@ -2487,6 +2644,57 @@ fn invariant_error(_safe_context: &'static str) -> StorageError {
 mod tests {
     use super::*;
     use riffdb_types::{CommitSequence, EventDeliveryAttempt};
+
+    fn read_set_target(entity: u32, partition: u64, row: u64) -> crate::EntityTarget {
+        let entity = riffdb_types::EntityTypeId::new(entity).unwrap();
+        let mut key = riffdb_types::EntityKeyBuilder::new(entity);
+        key.push_u64(partition).unwrap().push_u64(row).unwrap();
+        crate::EntityTarget::new(entity, key.finish().unwrap()).unwrap()
+    }
+
+    fn read_set_prefix(entity: u32, partition: u64) -> Vec<u8> {
+        let mut key =
+            riffdb_types::EntityKeyBuilder::new(riffdb_types::EntityTypeId::new(entity).unwrap());
+        key.push_u64(partition).unwrap();
+        key.as_bytes().to_vec()
+    }
+
+    // req: CTX-002
+    #[test]
+    fn hydration_read_set_covers_exact_scopes_and_whole_types() {
+        let entity = |id| riffdb_types::EntityTypeId::new(id).unwrap();
+        let read_set = HydrationReadSetV1::new(vec![
+            (entity(7), Some(read_set_prefix(7, 1))),
+            (entity(9), None),
+        ])
+        .unwrap();
+        assert!(read_set.covers(&read_set_target(7, 1, 4)));
+        assert!(
+            !read_set.covers(&read_set_target(7, 2, 4)),
+            "another partition"
+        );
+        assert!(
+            !read_set.covers(&read_set_target(8, 1, 4)),
+            "another entity type"
+        );
+        assert!(
+            read_set.covers(&read_set_target(9, 2, 4)),
+            "a whole-type scope"
+        );
+
+        // A whole-type scope subsumes the same type's prefixes.
+        let widened = HydrationReadSetV1::new(vec![
+            (entity(7), Some(read_set_prefix(7, 1))),
+            (entity(7), None),
+        ])
+        .unwrap();
+        assert!(widened.covers(&read_set_target(7, 2, 4)));
+
+        let over_bound = (0..=u32::try_from(MAX_HYDRATION_READ_SCOPES_V1).unwrap())
+            .map(|id| (entity(id + 1), None))
+            .collect();
+        assert!(HydrationReadSetV1::new(over_bound).is_none());
+    }
 
     struct TestRepository {
         snapshots: Vec<EventConsumerSnapshotV1>,

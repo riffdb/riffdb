@@ -518,9 +518,8 @@ pub use changelog_v3_cursor::progress::FollowerRetireAssessmentV3;
 #[doc(hidden)]
 pub use consumer::{
     EventConsumerAcknowledgementBatchV1, EventConsumerAcknowledgementEvaluationV1,
-    MAX_PROTECTED_EVENT_REPLAY_CANDIDATES, ProtectedEventConsumerLeaseV1,
-    ProtectedEventConsumerLeaseValidationResultV1, ProtectedEventConsumerLeaseValidationV1,
-    ProtectedEventConsumerResolutionV1, ProtectedEventReplayCandidateLimitV1,
+    ProtectedEventConsumerLeaseV1, ProtectedEventConsumerLeaseValidationResultV1,
+    ProtectedEventConsumerLeaseValidationV1, ProtectedEventConsumerResolutionV1,
     ProtectedEventReplayDispositionV1, ProtectedEventReplayPageV1, ProtectedEventReplayResultV1,
     ProtectedEventReplayV1,
 };
@@ -662,6 +661,8 @@ pub use administration::{
 };
 pub use compaction::{MAX_COMPACTION_PASSES, RedbOfflineCompaction, StorageCompactionResultV1};
 pub use owned_snapshot::RedbOwnedSnapshot;
+#[cfg(feature = "test-fixtures")]
+pub use owned_snapshot::install_entity_materialization_probe;
 
 #[path = "store/source_native_numerical_pool.rs"]
 mod source_native_numerical_pool;

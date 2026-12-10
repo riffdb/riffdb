@@ -90,8 +90,7 @@ use riffdb_query_ir::{
     QUERY_IR_VERSION_PARTITION_SET_EXACT_PREFIX_V1, QUERY_IR_VERSION_PARTITION_SET_V1,
     QUERY_IR_VERSION_PROJECTED_VECTOR_V1, QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1,
     QUERY_IR_VERSION_SECRET_OUTPUT_V1, QUERY_IR_VERSION_TOKENIZED_TEXT_V1, QUERY_IR_VERSION_V1,
-    QueryAccessProgramV1, QuerySourceMap, SecretOutputRequirement, SourceSymbolKind,
-    SymbolicCatalog,
+    QuerySourceMap, SecretOutputRequirement, SourceSymbolKind, SymbolicCatalog,
 };
 use riffdb_riffql_syntax::{
     Document, MAX_IDENTIFIER_BYTES, MAX_SOURCE_BYTES, ParseDiagnostics, RIFFQL_LANGUAGE_VERSION,
@@ -111,8 +110,8 @@ use std::fmt;
 
 pub use riffdb_query_ir::{
     CompiledReactiveOperationV1, ProjectionResultSetPlanV1, ProjectionResultSetPlanV2,
-    QueryRowLimit, ReactiveModulePlanV1, ReactiveOperationPlanV1, ReactivePredicateNodeV1,
-    ResultSetOutputShapeV1, ResultSetWindowBoundsV2, ResultSetWindowV1,
+    QueryAccessProgramV1, QueryRowLimit, ReactiveModulePlanV1, ReactiveOperationPlanV1,
+    ReactivePredicateNodeV1, ResultSetOutputShapeV1, ResultSetWindowBoundsV2, ResultSetWindowV1,
 };
 pub use riffdb_types::{QueryModuleName, QueryModuleVersion};
 

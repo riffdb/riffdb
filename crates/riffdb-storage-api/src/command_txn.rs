@@ -817,10 +817,58 @@ pub trait CommandCandidateStateRead: Sized {
 
 /// Candidate state after influential current values exist but before validation.
 pub trait CommandCandidateAwaitingValidation: Sized {
+    /// Returns the active version if the exact protected trigger bundle is no
+    /// longer served in the ordered writer view. `None` proves it is still served.
+    fn read_transaction_cause_catalog_mismatch(
+        &self,
+        _trigger_bundle: &crate::DurableKeySchemaBindingV1,
+    ) -> Result<Option<riffdb_types::ContractVersion>, StorageError> {
+        Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+
+    /// Reads the single commit containing the contextual trigger from this writer's
+    /// view. The partition and exact trigger must match before events are returned.
+    fn read_transaction_cause_commit(
+        &self,
+        _partition: riffdb_types::PartitionKeyHash,
+        _trigger: riffdb_types::EventId,
+    ) -> Result<Option<crate::StoredCommitRecordV1>, StorageError> {
+        Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+
+    /// Reads the current entity anchoring an event in the trigger's prefix.
+    fn read_transaction_cause_anchor(
+        &self,
+        _target: &crate::EntityTarget,
+    ) -> Result<Option<crate::StoredEntityRecordV1>, StorageError> {
+        Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
     /// Exact prior empty or nonempty batch class.
     type Prior;
     /// State that reads mutation-derived epoch positions in the same transaction.
     type AffectedEpochRead: CommandCandidateAffectedEpochRead<Prior = Self::Prior>;
+
+    /// Tests a compiler-bound event relationship in the writer's exact view.
+    /// An existence witness stops the search; ordinary command scan fanout
+    /// limits must not reject a completed event witness.
+    fn read_transaction_cause_relationship(
+        &self,
+        _lookup: &TransactionCurrentPolicyLookupV1,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
 
     /// Reads capability revision and compiler-derived relationship evidence
     /// from this exact authoritative write transaction.

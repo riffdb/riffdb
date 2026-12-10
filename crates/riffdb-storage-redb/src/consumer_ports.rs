@@ -51,6 +51,33 @@ impl RedbEventConsumerPorts {
             .coordinate_protected_event_consumer_lease(request)
     }
 
+    /// Plans a contextual selection without installing a visible lease.
+    #[doc(hidden)]
+    pub fn prepare_protected_contextual_lease(
+        &mut self,
+        request: ProtectedEventConsumerLeaseV1,
+    ) -> Result<
+        (
+            CoordinateConsumerLeaseResultV1,
+            Option<riffdb_storage_api::PreparedEventConsumerLeaseV1>,
+        ),
+        StorageError,
+    > {
+        self.ports.prepare_protected_contextual_lease(request)
+    }
+
+    /// Installs a hydrated contextual lease only in its proven writer view.
+    #[doc(hidden)]
+    pub fn commit_hydrated_contextual_lease(
+        &mut self,
+        identity: riffdb_storage_api::EventConsumerIdentityV1,
+        proof: riffdb_storage_api::HydratedEventConsumerLeaseV1,
+        observe_time: impl FnMut() -> Result<riffdb_types::Timestamp, StorageError>,
+    ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
+        self.ports
+            .commit_hydrated_contextual_lease(identity, proof, observe_time)
+    }
+
     /// Revalidates current lease and authority inside the existing writer fence.
     pub fn validate_protected_event_consumer_lease(
         &mut self,

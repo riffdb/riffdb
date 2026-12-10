@@ -704,6 +704,24 @@ pub trait AuthoritativePointReader {
         target: &EntityTarget,
     ) -> Result<Option<StoredEntityRecordV1>, StorageError>;
 
+    /// Validates a point record and owns only its requested policy fields and
+    /// writer binding. Backends without this capability refuse the read rather
+    /// than loading the whole record before policy admission.
+    #[doc(hidden)]
+    fn read_entity_policy_fields_v1(
+        &self,
+        _target: &EntityTarget,
+        _requested: &[riffdb_types::FieldId],
+    ) -> Result<
+        Option<(
+            crate::DurableKeySchemaBindingV1,
+            riffdb_types::CanonicalRecord,
+        )>,
+        StorageError,
+    > {
+        Err(StorageError::new(StorageErrorKind::Unavailable, None))
+    }
+
     /// Gets one terminal equal-input outcome; absence is ordinary data.
     fn read_stored_outcome(
         &self,

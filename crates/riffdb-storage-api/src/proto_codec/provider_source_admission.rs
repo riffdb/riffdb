@@ -103,6 +103,67 @@ pub fn decode_provider_entity_record_admitted_v1(
     work.commit_value(record).map_err(Into::into)
 }
 
+/// Only the policy's selected fields and their admitted ownership.
+#[doc(hidden)]
+pub type AdmittedProviderPolicyFieldsV1 = ProviderAllocationOwner<riffdb_types::CanonicalRecord>;
+
+/// Validate a borrowed entity and project only fields needed by the policy.
+/// Skipped fields are validated without owning their payloads.
+#[doc(hidden)]
+pub fn decode_provider_policy_fields_admitted_v1(
+    encoded: &[u8],
+    expected: &crate::EntityTarget,
+    requested: &[riffdb_types::FieldId],
+    budget: &ProviderBudget,
+) -> Result<AdmittedProviderPolicyFieldsV1, ProviderRecordDecodeErrorV1> {
+    // The codec admits a generated header of at most 8 KiB. Its decoded
+    // metadata, exact encoding, key reconstruction and envelope scratch all
+    // retire here; no reservation depends on the whole encoded row's length.
+    let header_work = budget.reserve(128 * 1024)?;
+    let (_, fields) = inspect_policy_entity_v1(encoded, expected)?;
+    drop(header_work);
+    let projected = riffdb_types::inspect_canonical_projection_capacity_v1(fields, requested)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let work = budget.reserve(projected.checked_add(4096).ok_or(BudgetUnavailable)?)?;
+    let record = riffdb_types::decode_canonical_record_projection_v1(fields, requested)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    work.commit_value(record).map_err(Into::into)
+}
+
+fn inspect_policy_entity_v1<'a>(
+    encoded: &'a [u8],
+    expected: &crate::EntityTarget,
+) -> Result<(crate::DurableKeySchemaBindingV1, &'a [u8]), DurableCodecError> {
+    let (mut header, fields) =
+        riffdb_proto::envelope::inspect_provider_entity_projection_v1(encoded)
+            .map_err(DurableCodecError::from_decode_envelope)?;
+    let (target, _, _, binding) = super::application::entity_identity_from_proto(&mut header)?;
+    if &target != expected {
+        return Err(DurableCodecError::corrupt());
+    }
+    Ok((binding, fields))
+}
+
+/// Validates a borrowed point record and decodes only the selected fields,
+/// retaining the writer binding for lineage validation.
+#[doc(hidden)]
+pub fn decode_entity_policy_fields_v1(
+    encoded: &[u8],
+    expected: &crate::EntityTarget,
+    requested: &[riffdb_types::FieldId],
+) -> Result<
+    (
+        crate::DurableKeySchemaBindingV1,
+        riffdb_types::CanonicalRecord,
+    ),
+    DurableCodecError,
+> {
+    let (binding, fields) = inspect_policy_entity_v1(encoded, expected)?;
+    let record = riffdb_types::decode_canonical_record_projection_v1(fields, requested)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    Ok((binding, record))
+}
+
 /// Immutable metadata and deep covered-value ownership for an ordinary index page.
 #[doc(hidden)]
 pub type AdmittedProviderIndexPageV1 = ProviderAllocationOwner<crate::AuthoritativeIndexScanPage>;
@@ -141,6 +202,26 @@ pub fn decode_provider_index_record_admitted_v1(
     drop(message);
     drop(scratch);
     work.commit_value(record).map_err(Into::into)
+}
+
+/// Verify a relationship row in place and retain only its key and partition.
+#[doc(hidden)]
+pub fn decode_provider_policy_index_entry_admitted_v1(
+    encoded: &[u8],
+    budget: &ProviderBudget,
+) -> Result<ProviderAllocationOwner<crate::ProviderPolicyIndexEntryV1>, ProviderRecordDecodeErrorV1>
+{
+    // Both framing variants and the generated metadata are checked without
+    // reconstructing the potentially large, unrelated canonical cover.
+    let work = budget.reserve(160 * 1024)?;
+    let (header, cover) =
+        riffdb_proto::envelope::inspect_provider_policy_index_metadata_v1(encoded)
+            .map_err(DurableCodecError::from_decode_envelope)?;
+    let entry = super::application::policy_index_entry_from_proto(header, cover)?;
+    let retained = (entry.key().as_bytes().len() + entry.partition_key().as_bytes().len()) as u64;
+    work.retain(2 * retained + 2048)?
+        .commit_value(entry)
+        .map_err(Into::into)
 }
 
 /// Decode index-generation source metadata with the ordinary target/binding

@@ -10,9 +10,9 @@ use prost::Message;
 use riffdb_proto::storage::v1 as wire;
 use riffdb_types::{
     CanonicalInputHash, CommitSequence, ConflictKeyHash, ContractVersion, EntityRecordHash,
-    EntityVersion, EventHash, EventTypeId, IndexEntryKey, IndexEpoch, IndexId, MAX_KEY_BYTES,
-    OutcomeId, PartitionKey, PartitionKeyHash, ProvenanceId, RequestId, RowPolicyName,
-    encode_canonical_record,
+    EntityVersion, EventHash, EventTypeId, ExecutionFailureCode, ExecutionLimitResource,
+    IndexEntryKey, IndexEpoch, IndexId, MAX_KEY_BYTES, OutcomeId, PartitionKey, PartitionKeyHash,
+    ProvenanceId, RequestId, RowPolicyName, encode_canonical_record,
 };
 
 use crate::{
@@ -34,7 +34,6 @@ use super::{
     event_id_to_proto, expected_from_proto, expected_to_proto, fixed, identity_from_proto,
     identity_to_proto, logical_time_from_proto, plan_from_proto, plan_to_proto, require,
     storage_result, structural_prefix_from_bytes, timestamp_to_proto,
-    verified_canonical_record_from_bytes,
 };
 
 pub(super) const ENTITY: &str = "riffdb.storage.v1.StoredEntityRecordV1";
@@ -140,15 +139,39 @@ pub(super) fn entity_to_proto(value: &StoredEntityRecordV1) -> wire::StoredEntit
 }
 
 pub(super) fn entity_from_proto(
-    value: wire::StoredEntityRecordV1,
+    mut value: wire::StoredEntityRecordV1,
 ) -> Result<StoredEntityRecordV1, DurableCodecError> {
-    storage_result(StoredEntityRecordV1::from_verified_canonical_fields(
-        entity_target_from_proto(require(value.target)?)?,
-        EntityVersion::new(value.entity_version).ok_or_else(DurableCodecError::corrupt)?,
-        ContractVersion::new(value.written_by_contract).ok_or_else(DurableCodecError::corrupt)?,
-        binding_from_proto(require(value.schema_binding)?)?,
-        verified_canonical_record_from_bytes(&value.canonical_fields)?,
+    let (target, version, contract, binding) = entity_identity_from_proto(&mut value)?;
+    storage_result(StoredEntityRecordV1::from_encoded_fields(
+        target,
+        version,
+        contract,
+        binding,
+        value.canonical_fields,
     ))
+}
+
+pub(super) fn entity_identity_from_proto(
+    value: &mut wire::StoredEntityRecordV1,
+) -> Result<
+    (
+        crate::EntityTarget,
+        EntityVersion,
+        ContractVersion,
+        crate::DurableKeySchemaBindingV1,
+    ),
+    DurableCodecError,
+> {
+    let target = entity_target_from_proto(require(value.target.take())?)?;
+    let version =
+        EntityVersion::new(value.entity_version).ok_or_else(DurableCodecError::corrupt)?;
+    let contract =
+        ContractVersion::new(value.written_by_contract).ok_or_else(DurableCodecError::corrupt)?;
+    let binding = binding_from_proto(require(value.schema_binding.take())?)?;
+    if contract != binding.contract_version() {
+        return Err(DurableCodecError::corrupt());
+    }
+    Ok((target, version, contract, binding))
 }
 
 pub(super) fn index_entry_to_proto(value: &StoredIndexEntryV2) -> wire::StoredIndexEntryV2 {
@@ -181,31 +204,53 @@ fn legacy_index_entry_from_proto(
     ))
 }
 
+pub(super) fn policy_index_entry_from_proto(
+    value: wire::StoredIndexEntryV2,
+    cover: &[u8],
+) -> Result<crate::ProviderPolicyIndexEntryV1, DurableCodecError> {
+    let key = IndexEntryKey::from_bytes(value.index_entry_key)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let partition_key =
+        PartitionKey::from_bytes(value.partition_key).map_err(|_| DurableCodecError::corrupt())?;
+    match (value.schema_binding, value.index_schema_binding) {
+        (None, Some(index_binding)) => {
+            if super::common::index_binding_from_proto(index_binding)?.index_id() != key.index_id()
+            {
+                return Err(DurableCodecError::corrupt());
+            }
+        }
+        (Some(legacy_binding), None) => {
+            binding_from_proto(legacy_binding)?;
+        }
+        _ => return Err(DurableCodecError::corrupt()),
+    }
+    riffdb_types::validate_canonical_record_encoding_v1(cover)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    Ok(crate::ProviderPolicyIndexEntryV1 { key, partition_key })
+}
+
 pub(super) fn index_entry_from_proto(
     value: wire::StoredIndexEntryV2,
 ) -> Result<StoredIndexEntryV2, DurableCodecError> {
     let key = IndexEntryKey::from_bytes(value.index_entry_key)
         .map_err(|_| DurableCodecError::corrupt())?;
-    let covered = verified_canonical_record_from_bytes(&value.canonical_covered_values)?;
     let partition =
         PartitionKey::from_bytes(value.partition_key).map_err(|_| DurableCodecError::corrupt())?;
     match (value.schema_binding, value.index_schema_binding) {
-        (None, Some(index_binding)) => {
-            storage_result(StoredIndexEntryV2::from_verified_canonical_covered_values(
+        (None, Some(index_binding)) => storage_result(StoredIndexEntryV2::from_encoded_cover(
+            key,
+            super::common::index_binding_from_proto(index_binding)?,
+            value.canonical_covered_values,
+            partition,
+        )),
+        (Some(legacy_binding), None) => {
+            storage_result(StoredIndexEntryV2::from_legacy_encoded_cover(
                 key,
-                super::common::index_binding_from_proto(index_binding)?,
-                covered,
+                binding_from_proto(legacy_binding)?,
+                value.canonical_covered_values,
                 partition,
             ))
         }
-        (Some(legacy_binding), None) => storage_result(
-            StoredIndexEntryV2::from_legacy_verified_canonical_covered_values(
-                key,
-                binding_from_proto(legacy_binding)?,
-                covered,
-                partition,
-            ),
-        ),
         (None, None) | (Some(_), Some(_)) => Err(DurableCodecError::corrupt()),
     }
 }
@@ -319,6 +364,9 @@ fn pending_v4_to_proto(value: &StoredPendingAdmissionV1) -> wire::StoredPendingA
     wire::StoredPendingAdmissionV4 {
         base: Some(pending_v3_to_proto(value)),
         lineage_id: value.lineage_id().as_bytes().to_vec(),
+        released_causing_event_rank: value
+            .causation()
+            .and_then(StoredCommandCausationV1::released_event_rank),
     }
 }
 
@@ -327,8 +375,11 @@ fn pending_v4_from_proto(
 ) -> Result<StoredPendingAdmissionV1, DurableCodecError> {
     let lineage_id = riffdb_types::CapabilityId::from_bytes(fixed(value.lineage_id)?)
         .map_err(|_| DurableCodecError::corrupt())?;
-    let base = pending_v3_from_proto(require(value.base)?)?;
-    Ok(base.with_lineage_id(lineage_id))
+    let base = pending_v3_from_proto(require(value.base)?)?.with_lineage_id(lineage_id);
+    match value.released_causing_event_rank {
+        Some(rank) => storage_result(base.with_causal_rank(rank)),
+        None => Ok(base),
+    }
 }
 
 pub(super) fn causation_to_proto(
@@ -379,10 +430,10 @@ pub(super) fn event_to_proto(value: &StoredDurableEventV1) -> wire::StoredDurabl
 pub(super) fn event_from_proto(
     value: wire::StoredDurableEventV1,
 ) -> Result<StoredDurableEventV1, DurableCodecError> {
-    storage_result(StoredDurableEventV1::new(
+    storage_result(StoredDurableEventV1::from_encoded_payload(
         event_id_from_proto(require(value.event_id)?)?,
         EventTypeId::new(value.event_type_id).ok_or_else(DurableCodecError::corrupt)?,
-        canonical_record_from_bytes(&value.canonical_payload)?,
+        value.canonical_payload,
         EventHash::from_bytes(fixed(value.event_hash)?),
     ))
 }
@@ -422,10 +473,10 @@ fn event_v2_to_proto(value: &StoredDurableEventV2) -> wire::StoredDurableEventV2
 pub(super) fn event_v2_from_proto(
     value: wire::StoredDurableEventV2,
 ) -> Result<StoredDurableEventV2, DurableCodecError> {
-    storage_result(StoredDurableEventV2::new(
+    storage_result(StoredDurableEventV2::from_encoded_payload(
         event_id_from_proto(require(value.event_id)?)?,
         EventTypeId::new(value.event_type_id).ok_or_else(DurableCodecError::corrupt)?,
-        canonical_record_from_bytes(&value.canonical_payload)?,
+        value.canonical_payload,
         EventHash::from_bytes(fixed(value.event_hash)?),
         event_policy_anchor_from_proto(require(value.policy_anchor)?)?,
     ))
@@ -794,6 +845,11 @@ pub fn encode_execution_failed_v1(
         &wire::StoredExecutionFailedV4 {
             pending: Some(pending_v4_to_proto(value.pending())),
             code: execution_code_to_proto(value.code()),
+            resource: value.execution_resource().map(|resource| match resource {
+                ExecutionLimitResource::HiddenWorkCeiling => {
+                    wire::StoredExecutionResourceV1::HiddenWorkCeiling as i32
+                }
+            }),
         },
     )
 }
@@ -828,10 +884,22 @@ pub fn decode_execution_failed_v1(
             EXECUTION_FAILED_V4,
             encoded,
             |value| {
-                Ok(StoredExecutionFailedV1::new(
-                    pending_v4_from_proto(require(value.pending)?)?,
-                    execution_code_from_proto(value.code)?,
-                ))
+                let pending = pending_v4_from_proto(require(value.pending)?)?;
+                let code = execution_code_from_proto(value.code)?;
+                match value.resource {
+                    None => Ok(StoredExecutionFailedV1::new(pending, code)),
+                    Some(raw) => match wire::StoredExecutionResourceV1::try_from(raw) {
+                        Ok(wire::StoredExecutionResourceV1::HiddenWorkCeiling)
+                            if code == ExecutionFailureCode::ResourceLimit =>
+                        {
+                            Ok(StoredExecutionFailedV1::new_resource(
+                                pending,
+                                ExecutionLimitResource::HiddenWorkCeiling,
+                            ))
+                        }
+                        _ => Err(DurableCodecError::corrupt()),
+                    },
+                }
             },
         ),
         1 => decode_message::<wire::StoredExecutionFailedV3, _, _>(
@@ -884,6 +952,9 @@ pub fn encode_stored_outcome_v1(
                     .expect("checked canonical service values must encode"),
             }),
             lineage_id: value.lineage_id().as_bytes().to_vec(),
+            released_causing_event_rank: value
+                .causation()
+                .and_then(StoredCommandCausationV1::released_event_rank),
         },
     )
 }
@@ -957,7 +1028,11 @@ pub fn decode_stored_outcome_v1(
         0 => decode_message::<wire::StoredOutcomeV4, _, _>(OUTCOME_V4, encoded, |value| {
             let lineage_id = riffdb_types::CapabilityId::from_bytes(fixed(value.lineage_id)?)
                 .map_err(|_| DurableCodecError::corrupt())?;
-            Ok(outcome_v3(require(value.base)?)?.with_lineage_id(lineage_id))
+            let outcome = outcome_v3(require(value.base)?)?.with_lineage_id(lineage_id);
+            match value.released_causing_event_rank {
+                Some(rank) => storage_result(outcome.with_causal_rank(rank)),
+                None => Ok(outcome),
+            }
         }),
         1 => decode_message::<wire::StoredOutcomeV3, _, _>(OUTCOME_V3, encoded, outcome_v3),
         2 => decode_message::<wire::StoredOutcomeV2, _, _>(OUTCOME_V2, encoded, |value| {

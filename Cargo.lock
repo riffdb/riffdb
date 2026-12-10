@@ -2545,6 +2545,7 @@ version = "0.2.5"
 dependencies = [
  "cap-std",
  "redb",
+ "riffdb-auth",
  "riffdb-bench-root",
  "riffdb-catalog",
  "riffdb-columnar",

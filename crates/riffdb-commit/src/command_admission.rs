@@ -210,6 +210,7 @@ pub(crate) struct CommandExecutionCandidate {
     lookup_candidates: IdempotencyLookupCandidatesV1,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
 }
 
 pub(crate) struct CommandExecutionCandidateParts {
@@ -227,6 +228,7 @@ pub(crate) struct CommandExecutionCandidateParts {
     pub(crate) lookup_candidates: IdempotencyLookupCandidatesV1,
     pub(crate) post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     pub(crate) row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    pub(crate) cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
 }
 
 impl CommandExecutionCandidate {
@@ -250,6 +252,7 @@ impl CommandExecutionCandidate {
             lookup_candidates: self.lookup_candidates,
             post_evaluation_authorizer: self.post_evaluation_authorizer,
             row_policy: self.row_policy,
+            cause_policy: self.cause_policy,
         }
     }
 
@@ -279,6 +282,7 @@ struct LoweredPreparation {
     audited_lifecycle: Option<AuditedCommandLifecycle>,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
     causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
 }
 
@@ -293,6 +297,7 @@ struct AdmissionPreparationParts {
     audited_lifecycle: Option<AuditedCommandLifecycle>,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
     causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
 }
 
@@ -478,6 +483,7 @@ fn prepare_command_admission_with_hash(
         input_facts,
         authorization,
         row_policy,
+        cause_policy,
         request_id,
         deadline,
         cancellation,
@@ -492,6 +498,7 @@ fn prepare_command_admission_with_hash(
         input_facts,
         authorization,
         row_policy,
+        cause_policy,
         request_id,
         deadline,
         cancellation,
@@ -521,7 +528,8 @@ fn prepare_command_admission_with_hash(
         if partition != parts.input_facts.partition_key() {
             return Err(CommandAdmissionError::Integrity);
         }
-        if causation != parts.causation {
+        let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
+        if causation.map(durable_identity) != parts.causation.map(durable_identity) {
             return Ok(PreparedCommandAdmission::Complete(Box::new(
                 PreparedCompleteAdmission {
                     result: CommandAdmissionResult::InputMismatch,
@@ -801,6 +809,7 @@ fn lower_preparation(
         audited_lifecycle: parts.audited_lifecycle,
         post_evaluation_authorizer: parts.post_evaluation_authorizer,
         row_policy: parts.row_policy,
+        cause_policy: parts.cause_policy,
         causation: parts.causation,
     })
 }
@@ -826,6 +835,7 @@ fn candidate(
         lookup_candidates,
         post_evaluation_authorizer: lowered.post_evaluation_authorizer,
         row_policy: lowered.row_policy,
+        cause_policy: lowered.cause_policy,
     }
 }
 
@@ -844,7 +854,12 @@ fn outcome_matches_context(
         && outcome.partition_hash() == context.partition_hash()
         && outcome.conflict_hashes() == context.conflict_hashes()
         && outcome.admitted_claims() == pending.provenance_claims()
-        && outcome.causation() == pending.causation()
+        && outcome
+            .causation()
+            .map(riffdb_storage_api::StoredCommandCausationV1::durable_identity)
+            == pending
+                .causation()
+                .map(riffdb_storage_api::StoredCommandCausationV1::durable_identity)
         && outcome.service_values() == pending.service_values()
         && outcome.lineage_id() == pending.lineage_id()
 }

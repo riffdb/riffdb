@@ -388,6 +388,7 @@ fn decode_cached_execute_query_response(
             hook(wire_hash, wire_cache_id);
         }
         let carrier_response = crate::app::v1::ExecuteQueryResponse {
+            disposition: 0,
             identity: response.identity.clone(),
             outcome: response.outcome.clone(),
             application_head: response.application_head,

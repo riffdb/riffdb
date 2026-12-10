@@ -38,12 +38,12 @@
     {
       "kind": "go",
       "path": "fixtures/driver/conformance-app/generated/go/client.go",
-      "sha256": "d971330cc20e6314030b48ec42f1f7b2f2da9d3f0f2d5cdf4f9ad149b2ed0185"
+      "sha256": "0ffdfffd48d830f37eb64b9c476dbe8e8d96601cb76523c4640ad5cb2c7cd97d"
     },
     {
       "kind": "mcp",
       "path": "fixtures/driver/conformance-app/generated/mcp/tools.json",
-      "sha256": "6bf63c9e4fa34c2ffc5aa25040fe8c3e5ab06bc5fc1090ab3c5449a3213d135b"
+      "sha256": "75b0c053d054b580ba1f218aa80b5eef886e8b721fbfc510830a2e8432cb8f00"
     },
     {
       "kind": "python",
@@ -58,7 +58,7 @@
     {
       "kind": "typescript",
       "path": "fixtures/driver/conformance-app/generated/typescript/client.ts",
-      "sha256": "a5a7c94a45c824910a7bc992970f0306c69681a7f1b5f204ee73b8a4dd67be6e"
+      "sha256": "f50c3ac8b26be3e49d62e313396e571d4d4f685868ae5af35f46b2ffe3aa4e72"
     }
   ],
   "observation": {
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "9dbc572f6b263bf0274d09155b4a547d17cf9eae2ca6dbdd9e63b89269b0265a"
+    "sha256": "9ee78aacd18bbbc3dbfb806d419ecd4f52d2d1f14189f93f9d82ac037a1a56a1"
   },
   "status": "passed",
   "verified_semantics": {

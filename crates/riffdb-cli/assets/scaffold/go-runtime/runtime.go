@@ -948,12 +948,21 @@ func PackedEnum(value []byte) (uint32, uint32, error) {
 	return typeID, variantID, nil
 }
 
+// QueryPageDisposition describes why a query page ended.
+type QueryPageDisposition string
+
+const (
+	QueryPage            QueryPageDisposition = "page"
+	QueryBoundedProgress QueryPageDisposition = "bounded_progress"
+)
+
 type Result struct {
 	Value           Value
 	Compact         *CompactQueryResult
 	Packed          *PackedQueryResult
 	ApplicationHead *uint64
 	Cursor          string
+	Disposition     QueryPageDisposition
 	Replayed        bool
 }
 type BatchSuccess struct {
@@ -973,6 +982,11 @@ type BatchResult struct {
 	Total      uint32
 }
 
+// ExecutionLimitResource identifies a server-owned deterministic execution limit.
+type ExecutionLimitResource string
+
+const HiddenWorkCeiling ExecutionLimitResource = "hidden work ceiling"
+
 type ErrorDetails struct {
 	Code                    string
 	Category                string
@@ -980,6 +994,7 @@ type ErrorDetails struct {
 	SymbolPath              []string
 	AuthorizationDiagnostic string
 	IdempotencyDiagnostic   string
+	Resource                ExecutionLimitResource `json:",omitempty"`
 	ContractLineage         string
 	ContractVersion         *uint64
 	TraceID                 string
@@ -1579,12 +1594,13 @@ type cancelRequest struct {
 	TargetRequestID string `json:"target_request_id"`
 }
 type resultResponse struct {
-	Type            string  `json:"type"`
-	RequestID       string  `json:"request_id"`
-	Value           Value   `json:"value"`
-	ApplicationHead *uint64 `json:"application_head"`
-	Cursor          *string `json:"cursor"`
-	Replayed        bool    `json:"replayed"`
+	Type            string               `json:"type"`
+	RequestID       string               `json:"request_id"`
+	Value           Value                `json:"value"`
+	ApplicationHead *uint64              `json:"application_head"`
+	Cursor          *string              `json:"cursor"`
+	Disposition     QueryPageDisposition `json:"disposition"`
+	Replayed        bool                 `json:"replayed"`
 }
 type compactQueryResultResponse struct {
 	Type            string    `json:"type"`
@@ -1623,21 +1639,22 @@ type batchResponse struct {
 	Total      uint32 `json:"total"`
 }
 type errorResponse struct {
-	Type                    string   `json:"type"`
-	Code                    string   `json:"code"`
-	Category                string   `json:"category"`
-	Operation               *string  `json:"operation"`
-	SymbolPath              []string `json:"symbol_path"`
-	AuthorizationDiagnostic *string  `json:"authorization_diagnostic"`
-	IdempotencyDiagnostic   *string  `json:"idempotency_diagnostic"`
-	ContractLineage         *string  `json:"contract_lineage"`
-	ContractVersion         *uint64  `json:"contract_version"`
-	TraceID                 *string  `json:"trace_id"`
-	IncidentID              *string  `json:"incident_id"`
-	Message                 string   `json:"message"`
-	Retryability            *string  `json:"retryability"`
-	RecoveryAction          string   `json:"recovery_action"`
-	OutcomeUncertain        bool     `json:"outcome_uncertain"`
+	Type                    string                  `json:"type"`
+	Code                    string                  `json:"code"`
+	Category                string                  `json:"category"`
+	Operation               *string                 `json:"operation"`
+	SymbolPath              []string                `json:"symbol_path"`
+	AuthorizationDiagnostic *string                 `json:"authorization_diagnostic"`
+	IdempotencyDiagnostic   *string                 `json:"idempotency_diagnostic"`
+	Resource                *ExecutionLimitResource `json:"resource"`
+	ContractLineage         *string                 `json:"contract_lineage"`
+	ContractVersion         *uint64                 `json:"contract_version"`
+	TraceID                 *string                 `json:"trace_id"`
+	IncidentID              *string                 `json:"incident_id"`
+	Message                 string                  `json:"message"`
+	Retryability            *string                 `json:"retryability"`
+	RecoveryAction          string                  `json:"recovery_action"`
+	OutcomeUncertain        bool                    `json:"outcome_uncertain"`
 }
 
 func decodeEnvelope(body []byte) ([]byte, error) {
@@ -1684,7 +1701,7 @@ func decodeResult(body []byte) (Result, error) {
 			}
 		}
 		compact := &CompactQueryResult{Outcome: response.Outcome, ResultName: response.ResultName, Entity: response.Entity, Fields: response.Fields, Rows: response.Rows}
-		result := Result{Compact: compact, ApplicationHead: &response.ApplicationHead}
+		result := Result{Compact: compact, ApplicationHead: &response.ApplicationHead, Disposition: QueryPage}
 		if response.Cursor != nil {
 			result.Cursor = *response.Cursor
 		}
@@ -1713,7 +1730,7 @@ func decodeResult(body []byte) (Result, error) {
 			columns[index] = PackedColumn{Data: column.Data, Offsets: column.Offsets}
 		}
 		packed := &PackedQueryResult{Outcome: response.Outcome, ResultName: response.ResultName, Entity: response.Entity, Fields: response.Fields, RowCount: response.RowCount, Columns: columns}
-		result := Result{Packed: packed, ApplicationHead: &response.ApplicationHead}
+		result := Result{Packed: packed, ApplicationHead: &response.ApplicationHead, Disposition: QueryPage}
 		if response.Cursor != nil {
 			result.Cursor = *response.Cursor
 		}
@@ -1723,7 +1740,14 @@ func decodeResult(body []byte) (Result, error) {
 	if json.Unmarshal(body, &response) != nil || response.Type != "result" || validateValueWithListBound(response.Value, 0, maxResponseRows) != nil || (response.Cursor != nil && len(*response.Cursor) > 16_384) {
 		return Result{}, errors.New("RiffDB driver returned an invalid result")
 	}
-	result := Result{Value: response.Value, ApplicationHead: response.ApplicationHead, Replayed: response.Replayed}
+	disposition := response.Disposition
+	if disposition == "" {
+		disposition = QueryPage
+	}
+	if disposition != QueryPage && (disposition != QueryBoundedProgress || response.Cursor == nil || *response.Cursor == "") {
+		return Result{}, errors.New("RiffDB driver returned an invalid query page disposition")
+	}
+	result := Result{Value: response.Value, ApplicationHead: response.ApplicationHead, Replayed: response.Replayed, Disposition: disposition}
 	if response.Cursor != nil {
 		result.Cursor = *response.Cursor
 	}
@@ -1827,6 +1851,9 @@ func decodeApplicationError(body []byte) (*ApplicationError, error) {
 	if response.IdempotencyDiagnostic != nil && (response.Code != "RDB-COMMAND-0101" || !isValidIdempotencyDiagnostic(*response.IdempotencyDiagnostic)) {
 		return nil, errors.New("RiffDB driver returned an invalid error")
 	}
+	if response.Resource != nil && (response.Code != "RDB-COMMAND-0102" || *response.Resource != HiddenWorkCeiling) {
+		return nil, errors.New("RiffDB driver returned an invalid error")
+	}
 	if (response.ContractLineage == nil) != (response.ContractVersion == nil) {
 		return nil, errors.New("RiffDB driver returned an invalid error")
 	}
@@ -1840,6 +1867,9 @@ func decodeApplicationError(body []byte) (*ApplicationError, error) {
 	}
 	if response.IdempotencyDiagnostic != nil {
 		details.IdempotencyDiagnostic = *response.IdempotencyDiagnostic
+	}
+	if response.Resource != nil {
+		details.Resource = *response.Resource
 	}
 	if response.Operation != nil {
 		details.Operation = *response.Operation

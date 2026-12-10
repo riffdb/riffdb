@@ -10,6 +10,31 @@ parameters, and fixed delivery limits.
 
 One pull leases at most one event. RiffDB executes every hydration in one shared
 read snapshot whose application head is at least the event's commit sequence.
+
+For a protected pull, hidden reads across all hydration queries share the fixed
+query allowance, separate from the event scan's allowance. Hydration cannot be
+resumed independently: reaching its ceiling fails the pull with
+`ResourceLimit` (`hidden work ceiling`) rather than returning partial context.
+
+RiffDB prepares the delivery, hydrates it, and then rechecks the exact candidate
+and snapshot before committing its lease. A pull that fails during hydration
+never spends a delivery attempt or advances the checkpoint for that candidate.
+If the active contract changes while a pull is hydrating, the pull fails with
+retryable `StorageUnavailable` rather than hydrating again within the same
+request; the next pull hydrates the same candidate under the new contract.
+Commits made while a pull hydrates refuse it the same way only when they could
+change what it read: a create, update, or delete of an entity type a hydration
+query reads, within the partition that query is bound to, or of an entity type
+the caller's row policy checks through a relationship. A query not bound to
+its entity's leading key field is treated as reading that whole entity type.
+The pull is also refused when more than 64 commits arrive before its lease
+commits. Once the hydration snapshot is taken, commits to other partitions and
+other entity types do not refuse it. A protected pull is also refused by any
+commit made between selecting its event and taking that snapshot, because its
+event ranks were decided against the earlier view.
+The work item is released only after the lease commits. If delivery is uncertain
+after that point, the usual lease-expiry and redelivery rules apply.
+
 The returned item contains:
 
 - the selected typed event and stable event ID;
@@ -40,6 +65,10 @@ itself to receive its own token. Revoking the pulling capability makes every
 token it holds unusable; the item is redelivered when its lease expires.
 Tokens issued before this binding are refused: pull the item again.
 
+A protected subscription's token carries the trigger's caller-visible rank.
+The server authenticates the durable event identity for lease validation and
+uses that identity for reaction retries.
+
 For a protected role, lease truth alone is insufficient. Immediately before a
 reaction command begins, the storage safe point also reloads the exact current
 capability revision, the trigger event's compiler-owned policy anchor, its
@@ -54,6 +83,19 @@ reactive module hash, contextual operation hash, event ID, command ID, and
 declared reaction name. It replaces caller input at the service boundary. The
 command's mutations, outcome, events, causing event, inherited root request,
 provenance, and commit record are then atomic.
+
+For a protected reaction, the command writer computes the released cause rank
+from its ordered view immediately before staging the command. If the trigger
+is now hidden, the command may still commit, but its outcome does not release
+that position. If deciding the rank reaches the event hidden-work ceiling, the
+command does not commit and returns `ResourceLimit` (`hidden work ceiling`).
+Exact replay uses the durable cause identity and does not recompute the result.
+
+Before committing a new protected reaction or recording a terminal execution
+failure for it, the writer verifies that the exact contract bundle that
+authorized the trigger is still served. A compatible successor can leave that
+bundle served. If it has retired, the writer returns `ContractMismatch` without
+committing the reaction or recording it as terminal.
 
 The reaction operation and its nested command are separate audited service
 operations. RiffDB derives a deterministic child request ID for the nested
@@ -93,8 +135,9 @@ lease evidence and the durable consumer resumes from its restored checkpoint.
 ## Public surfaces
 
 The five API-neutral operations are consume, acknowledge, negative
-acknowledge, status, and execute reaction. gRPC exposes them as bounded unary
-methods. Generated Rust, Go, TypeScript, Python, and MCP artifacts bind the exact
+acknowledge, status, and execute reaction. A consume call leases at most one
+work item, even when the subscription declares a larger batch bound. gRPC
+exposes these operations as bounded unary methods. Generated Rust, Go, TypeScript, Python, and MCP artifacts bind the exact
 reactive identity. MCP fixed tools use underscore-only names:
 
 - `riffdb_contextual_next`

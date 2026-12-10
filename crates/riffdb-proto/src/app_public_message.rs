@@ -1206,6 +1206,7 @@ mod tests {
             module_hash: Some(vec![0x33; 32]),
         };
         let mut response = app_v1::ExecuteQueryResponse {
+            disposition: 0,
             identity: Some(identity),
             outcome: "Found".to_owned(),
             application_head: 9,
@@ -1279,6 +1280,7 @@ mod tests {
         )
         .expect("title");
         let mut response = app_v1::ExecuteQueryResponse {
+            disposition: 0,
             identity: Some(app_v1::QueryIdentity {
                 contract_lineage: "ReactiveBoundary".to_owned(),
                 contract_version: 1,

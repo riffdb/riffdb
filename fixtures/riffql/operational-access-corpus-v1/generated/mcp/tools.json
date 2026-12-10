@@ -53,6 +53,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -68,7 +75,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -188,6 +196,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -203,7 +218,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -328,6 +344,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -343,7 +366,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -468,6 +492,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -483,7 +514,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -608,6 +640,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -623,7 +662,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -747,6 +787,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -762,7 +809,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -886,6 +934,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -901,7 +956,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -1021,6 +1077,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -1036,7 +1099,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },
@@ -1156,6 +1220,13 @@
           "page": {
             "additionalProperties": false,
             "properties": {
+              "disposition": {
+                "enum": [
+                  "page",
+                  "bounded_progress"
+                ],
+                "type": "string"
+              },
               "next_cursor": {
                 "anyOf": [
                   {
@@ -1171,7 +1242,8 @@
               }
             },
             "required": [
-              "next_cursor"
+              "next_cursor",
+              "disposition"
             ],
             "type": "object"
           },

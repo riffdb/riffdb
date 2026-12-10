@@ -35,3 +35,26 @@ pub(crate) fn observe(point: ExactProviderTestPoint, path: &Path, head: Option<C
         probe(point, path, head);
     }
 }
+
+use riffdb_types::exact_provider_budget_v1::{ProviderBudget, Reservation};
+
+type PolicyReadProbe = dyn Fn(&ProviderBudget, u64) -> Option<Reservation> + Send + Sync;
+static POLICY_READ_PROBE: OnceLock<Box<PolicyReadProbe>> = OnceLock::new();
+
+/// Holds test-owned budget pressure only during a protected policy point read.
+/// A probe that cannot reserve its pressure returns `None` and reports that
+/// to its test; the read then proceeds without pressure.
+pub fn install_exact_provider_policy_read_probe(
+    probe: impl Fn(&ProviderBudget, u64) -> Option<Reservation> + Send + Sync + 'static,
+) -> bool {
+    POLICY_READ_PROBE.set(Box::new(probe)).is_ok()
+}
+
+pub(crate) fn policy_read_reservation(
+    budget: &ProviderBudget,
+    page_allowance: u64,
+) -> Option<Reservation> {
+    POLICY_READ_PROBE
+        .get()
+        .and_then(|probe| probe(budget, page_allowance))
+}

@@ -28,7 +28,8 @@ use riffdb_storage_api::{
     StoredAdmissionStateV1, StoredExecutionFailedV1, StoredOutcomeV1, TransactionCurrentState,
 };
 use riffdb_types::{
-    CanonicalRecord, ConflictKey, ContractVersion, ExecutionFailureCode, ProvenanceId, RequestId,
+    CanonicalRecord, ConflictKey, ContractVersion, ExecutionFailureCode, ExecutionLimitResource,
+    ProvenanceId, RequestId,
 };
 
 use crate::command_admission::{CommandExecutionCandidate, CommandExecutionCandidateParts};
@@ -77,12 +78,16 @@ pub(crate) struct PendingCommandCore {
     terminal_admission: bool,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
     /// Observation authority decisions of the current attempt (ADR-0424),
     /// retained for the transaction-current verifier.
     observation_decisions: crate::command_observation_policy::ObservationDecisions,
     /// Decisions of the latest decided snapshot read, consumed by evaluation.
     observation_read: Option<crate::command_observation_policy::ObservationRead>,
     selection_ceiling_reached: bool,
+    selection_hidden_work: usize,
+    selection_view_changed: bool,
+    empty_selection: Option<crate::command_observation_policy::EmptySelectionWitness>,
     completed_attempts: usize,
     last_rejection: Option<CandidateValidationRejection>,
 }
@@ -144,6 +149,7 @@ impl PendingCommandAttempts {
             lookup_candidates: retained_lookup_candidates,
             post_evaluation_authorizer,
             row_policy,
+            cause_policy,
         } = (*candidate).into_acquisition_parts();
         if lookup_candidates != retained_lookup_candidates {
             return Err(CommandAttemptError::Integrity);
@@ -197,13 +203,24 @@ impl PendingCommandAttempts {
                 terminal_admission,
                 post_evaluation_authorizer,
                 row_policy,
+                cause_policy,
                 observation_decisions: Default::default(),
                 observation_read: None,
                 selection_ceiling_reached: false,
+                selection_hidden_work: 0,
+                selection_view_changed: false,
+                empty_selection: None,
                 completed_attempts: 0,
                 last_rejection: None,
             }),
         })
+    }
+
+    fn reset_selection_after_dependency_change(&mut self) {
+        self.selection_hidden_work = 0;
+        self.selection_view_changed = false;
+        self.empty_selection = None;
+        self.selection_ceiling_reached = false;
     }
 
     pub(crate) const fn attempt_budget_error(&self) -> CommandAttemptError {
@@ -276,6 +293,7 @@ impl PendingCommandAttempts {
         // it). Stage these commands against the preceding mutations in the
         // writer's transaction.
         self.has_audited_lifecycle()
+            && self.cause_policy.is_none()
             && !self.has_indexed_selection()
             && plan.delete_checks().is_empty()
             && !crate::command_observation_policy::plan_reads_relationship_evidence(
@@ -448,6 +466,9 @@ impl EvaluatedCommandAttempt {
         check_request_control(self.state.core.deadline, &self.state.core.cancellation)
     }
 
+    pub(super) const fn requires_durable_prefix(&self) -> bool {
+        self.state.core.cause_policy.is_some()
+    }
     pub(super) const fn commit_context(&self) -> &PreEvaluationCommitContext {
         &self.state.core.commit_context
     }
@@ -591,6 +612,7 @@ impl EvaluatedCommandAttempt {
         .map_err(|_| CommandAttemptError::Integrity)?;
         let bound = ProvenanceBoundCommandAttempt {
             attempt: self,
+            checked_causation: intent.pending().causation(),
             intent,
         };
         if !bound.has_exact_semantic_join() {
@@ -610,6 +632,7 @@ impl fmt::Debug for EvaluatedCommandAttempt {
 pub(super) struct ProvenanceBoundCommandAttempt {
     attempt: EvaluatedCommandAttempt,
     intent: CommitIntent,
+    checked_causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
 }
 
 /// Same-attempt evidence retained after the sole writer has privately applied
@@ -658,6 +681,22 @@ impl fmt::Debug for PostApplyCommandEvidence {
 }
 
 impl ProvenanceBoundCommandAttempt {
+    pub(super) fn cause_policy(&self) -> Option<&crate::command_preparation::ProtectedCausePolicy> {
+        self.attempt.state.core.cause_policy.as_ref()
+    }
+
+    pub(super) fn set_checked_causation(
+        &mut self,
+        cause: riffdb_storage_api::StoredCommandCausationV1,
+    ) {
+        self.checked_causation = Some(cause);
+    }
+
+    pub(super) const fn outcome_causation(
+        &self,
+    ) -> Option<riffdb_storage_api::StoredCommandCausationV1> {
+        self.checked_causation
+    }
     pub(super) const fn commit_intent(&self) -> &CommitIntent {
         &self.intent
     }
@@ -785,7 +824,9 @@ impl ProvenanceBoundCommandAttempt {
     /// Discards one unpersisted provenance attempt only after storage proved
     /// that its uncertain commit did not replace the exact Pending admission.
     pub(super) fn into_pending_after_proven_noncommit(self) -> PendingCommandAttempts {
-        let Self { attempt, intent } = self;
+        let Self {
+            attempt, intent, ..
+        } = self;
         drop(intent);
         let EvaluatedCommandAttempt {
             state,
@@ -808,7 +849,9 @@ impl ProvenanceBoundCommandAttempt {
         if !self.has_exact_semantic_join() {
             return Err(());
         }
-        let Self { attempt, intent } = self;
+        let Self {
+            attempt, intent, ..
+        } = self;
         let EvaluatedCommandAttempt {
             state,
             lease,
@@ -837,7 +880,9 @@ impl ProvenanceBoundCommandAttempt {
         intent_matches: bool,
         reason: CandidateValidationRejection,
     ) -> RolledBackCandidateDisposition {
-        let Self { attempt, intent } = self;
+        let Self {
+            attempt, intent, ..
+        } = self;
         drop(intent);
         let EvaluatedCommandAttempt {
             state,
@@ -880,6 +925,9 @@ impl ProvenanceBoundCommandAttempt {
                 drop(snapshot);
                 drop(lease);
                 let mut state = state;
+                if reason == CandidateValidationRejection::DependencyChanged {
+                    state.reset_selection_after_dependency_change();
+                }
                 state.last_rejection = Some(reason);
                 RolledBackCandidateDisposition::Retry {
                     state: Box::new(state),
@@ -991,6 +1039,14 @@ impl ExecutionFaultAttempt {
         Ok(self)
     }
 
+    pub(super) fn trigger_bundle(&self) -> Option<&riffdb_storage_api::DurableKeySchemaBindingV1> {
+        self.state()
+            .core
+            .cause_policy
+            .as_ref()
+            .map(|cause| &cause.trigger_bundle)
+    }
+
     /// Rechecks the selected preimage before a no-mutation execution fault is released.
     pub(super) fn recheck_selected_fault_policy<
         A: riffdb_storage_api::ExecutionFailureAwaitingDecision,
@@ -1005,6 +1061,12 @@ impl ExecutionFaultAttempt {
         // ADR-0424 decision 4: every observation decision is re-proven before
         // an execution failure is persisted; a changed decision reevaluates.
         let state = self.state();
+        // Exhaustion proved in a different discovery view cannot certify a
+        // fault in the verification view. Roll back under the writer and
+        // reevaluate the changed dependency with a fresh selection budget.
+        if state.selection_view_changed {
+            return Ok(ObservationRecheck::Changed);
+        }
         let observed = recheck_observations(
             state.row_policy.as_ref(),
             &state.observation_decisions,
@@ -1074,7 +1136,7 @@ impl ExecutionFaultAttempt {
         };
         let state = self.state();
         let pending = state.commit_context.pending().clone();
-        if state.terminal_admission {
+        let request = if state.terminal_admission {
             ExecutionFailureTransitionRequestV1::new_for_vacant_terminal_admission(
                 pending,
                 state.lookup_candidates.clone(),
@@ -1085,7 +1147,21 @@ impl ExecutionFaultAttempt {
             ExecutionFailureTransitionRequestV1::new(pending, snapshot, code)
         }
         .map(|request| request.with_saga_step_fence(state.commit_context.saga_step_fence()))
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+        if state.selection_ceiling_reached
+            && matches!(
+                self,
+                Self::ResourceLimit {
+                    evidence: ResourceLimitFaultEvidence::Runtime(_),
+                    ..
+                }
+            )
+        {
+            return request
+                .with_execution_resource(ExecutionLimitResource::HiddenWorkCeiling)
+                .map_err(|_| ());
+        }
+        Ok(request)
     }
 
     /// Borrows the exact lookup identities retained by the admitted attempt.
@@ -1160,6 +1236,13 @@ impl ExecutionFaultAttempt {
                 Err(_) => ExecutionFaultCurrentRecheck::Integrity,
             },
         }
+    }
+
+    /// Opens a fresh selection evaluation after the writer found changed evidence.
+    pub(super) fn recover_pending_after_dependency_change(self) -> PendingCommandAttempts {
+        let mut state = self.recover_pending_after_proven_rollback();
+        state.reset_selection_after_dependency_change();
+        state
     }
 
     /// Releases fault evidence and capability after storage proved rollback.
@@ -1507,6 +1590,7 @@ impl AcquiredCommandAttempt {
             .map(crate::command_observation_policy::ObservationDecider::into_read)
             .collect::<Vec<_>>();
         for (attempt, read) in attempts.iter_mut().zip(reads) {
+            attempt.state.selection_hidden_work = read.selection_hidden_work;
             attempt.state.observation_read = Some(read);
         }
         result
@@ -1527,6 +1611,7 @@ fn observation_decider<'a>(
         cascade_groups,
         state.input_facts.binding_plan_indices(),
     )
+    .with_selection_state(state.selection_hidden_work, state.empty_selection.as_ref())
 }
 
 /// Reads one snapshot through `read`, handing it this attempt's decider when
@@ -1557,6 +1642,7 @@ where
         read(None)
     };
     let observation = decider.into_read();
+    state.selection_hidden_work = observation.selection_hidden_work;
     state.observation_read = Some(observation);
     snapshot
 }
@@ -1828,15 +1914,20 @@ fn observation_authority(state: &mut PendingCommandAttempts) -> Result<(), Comma
     use crate::command_validation::entity_is_policy_protected;
     state.observation_decisions = Default::default();
     state.selection_ceiling_reached = false;
+    state.selection_view_changed = false;
     match state.observation_read.take() {
-        Some(read) => match read.verdict {
-            ObservationVerdict::Refused => Err(CommandAttemptError::PolicyDenied),
-            ObservationVerdict::Proceed(decisions) => {
-                state.observation_decisions = decisions;
-                state.selection_ceiling_reached = read.selection_ceiling_reached;
-                Ok(())
+        Some(read) => {
+            let selection_ceiling_reached = read.selection_ceiling_reached();
+            match read.verdict {
+                ObservationVerdict::Refused => Err(CommandAttemptError::PolicyDenied),
+                ObservationVerdict::Proceed(decisions) => {
+                    state.observation_decisions = decisions;
+                    state.selection_ceiling_reached = selection_ceiling_reached;
+                    state.selection_view_changed = read.selection_view_changed;
+                    Ok(())
+                }
             }
-        },
+        }
         None => {
             // Every snapshot read of a protected plan or protected cascade
             // predecessor is decided; a snapshot without its decisions is a
@@ -2203,10 +2294,13 @@ async fn evaluate_mutate_any_command_attempt(
             .candidate_window_request()
             .map_err(|_| CommandAttemptError::Integrity)?;
         let window_snapshot = read_published(&mut state, snapshots, window_request, None)?;
-        if matches!(
-            state.observation_read.take().map(|read| read.verdict),
-            Some(crate::command_observation_policy::ObservationVerdict::Refused)
-        ) {
+        let window_read = state.observation_read.take();
+        if window_read.as_ref().is_some_and(|read| {
+            matches!(
+                read.verdict,
+                crate::command_observation_policy::ObservationVerdict::Refused
+            )
+        }) {
             return Err(CommandAttemptError::PolicyDenied);
         }
         let candidates = window_snapshot
@@ -2216,6 +2310,12 @@ async fn evaluate_mutate_any_command_attempt(
             .entries();
 
         if candidates.is_empty() {
+            state.empty_selection = window_read.and_then(|read| {
+                crate::command_observation_policy::EmptySelectionWitness::new(
+                    &window_snapshot,
+                    read,
+                )
+            });
             let acquired = acquire_command_attempt(state, conflicts).await?;
             let durable = admission
                 .lookup_admission(acquired.lookup_candidates().clone())
@@ -2228,6 +2328,7 @@ async fn evaluate_mutate_any_command_attempt(
             check_request_control(state.deadline, &state.cancellation)?;
             let request = state.snapshot_request.clone();
             let empty_check = read_published(&mut state, snapshots, request, None)?;
+            state.empty_selection = None;
             if empty_check
                 .ranges()
                 .first()
@@ -2288,6 +2389,11 @@ async fn evaluate_mutate_any_command_attempt(
                 .with_pinned_candidate(entry.clone())
                 .map_err(|_| CommandAttemptError::Integrity)?;
             let pinned_snapshot = read_published(&mut state, snapshots, pinned_request, None)?;
+            if state.observation_read.as_ref().is_some_and(
+                crate::command_observation_policy::ObservationRead::selection_ceiling_reached,
+            ) {
+                return finish_acquired_evaluation(state, lease, pinned_snapshot);
+            }
             if pinned_snapshot
                 .ranges()
                 .first()
@@ -2418,7 +2524,12 @@ fn outcome_matches_context(
         && outcome.partition_hash() == context.partition_hash()
         && outcome.conflict_hashes() == context.conflict_hashes()
         && outcome.admitted_claims() == pending.provenance_claims()
-        && outcome.causation() == pending.causation()
+        && outcome
+            .causation()
+            .map(riffdb_storage_api::StoredCommandCausationV1::durable_identity)
+            == pending
+                .causation()
+                .map(riffdb_storage_api::StoredCommandCausationV1::durable_identity)
         && outcome.lineage_id() == pending.lineage_id()
 }
 
@@ -2435,6 +2546,7 @@ fn terminal_invocation_mismatch(
     found: &StoredAdmissionStateV1,
 ) -> bool {
     let pending = state.commit_context.pending();
+    let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
     let (plan, input_hash, causation, matches_input_facts) = match found {
         StoredAdmissionStateV1::StoredOutcome(outcome) => (
             outcome.plan(),
@@ -2458,7 +2570,8 @@ fn terminal_invocation_mismatch(
     state.lookup_candidates.contains(found.identity())
         && plan == pending.plan()
         && (input_hash != pending.canonical_input_hash()
-            || (matches_input_facts && causation != pending.causation()))
+            || (matches_input_facts
+                && causation.map(durable_identity) != pending.causation().map(durable_identity)))
 }
 
 fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttempts) -> bool {
@@ -2466,13 +2579,14 @@ fn outcome_matches_state(outcome: &StoredOutcomeV1, state: &PendingCommandAttemp
         return outcome_matches_context(outcome, &state.commit_context);
     }
     let pending = state.commit_context.pending();
+    let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
     state.lookup_candidates.contains(outcome.identity())
         && outcome.plan() == pending.plan()
         && outcome.canonical_input_hash() == pending.canonical_input_hash()
         && outcome.partition_key() == pending.partition_key()
         && outcome.partition_hash() == state.commit_context.partition_hash()
         && outcome.conflict_hashes() == state.commit_context.conflict_hashes()
-        && outcome.causation() == pending.causation()
+        && outcome.causation().map(durable_identity) == pending.causation().map(durable_identity)
         && outcome.lineage_id() == pending.lineage_id()
 }
 
@@ -2484,13 +2598,15 @@ fn failure_matches_state(
         return failure.pending() == state.commit_context.pending();
     }
     let pending = state.commit_context.pending();
+    let durable_identity = riffdb_storage_api::StoredCommandCausationV1::durable_identity;
     state
         .lookup_candidates
         .contains(failure.pending().identity())
         && failure.pending().plan() == pending.plan()
         && failure.pending().canonical_input_hash() == pending.canonical_input_hash()
         && failure.pending().partition_key() == pending.partition_key()
-        && failure.pending().causation() == pending.causation()
+        && failure.pending().causation().map(durable_identity)
+            == pending.causation().map(durable_identity)
         && failure.pending().lineage_id() == pending.lineage_id()
 }
 
@@ -2888,6 +3004,9 @@ contract AttemptMaterialization version {version} {{
                 observation_decisions: Default::default(),
                 observation_read: None,
                 selection_ceiling_reached: false,
+                selection_hidden_work: 0,
+                selection_view_changed: false,
+                empty_selection: None,
                 commit_context,
                 raw_conflict_keys,
                 discovery_request: snapshot_request.clone(),
@@ -2902,6 +3021,7 @@ contract AttemptMaterialization version {version} {{
                 terminal_admission: false,
                 post_evaluation_authorizer: None,
                 row_policy: None,
+                cause_policy: None,
                 completed_attempts: 0,
                 last_rejection: None,
             }),
@@ -3055,6 +3175,9 @@ contract AttemptMaterialization version {version} {{
                     observation_decisions: Default::default(),
                     observation_read: None,
                     selection_ceiling_reached: false,
+                    selection_hidden_work: 0,
+                    selection_view_changed: false,
+                    empty_selection: None,
                     commit_context,
                     raw_conflict_keys,
                     discovery_request: snapshot_request.clone(),
@@ -3069,6 +3192,7 @@ contract AttemptMaterialization version {version} {{
                     terminal_admission: false,
                     post_evaluation_authorizer: None,
                     row_policy: None,
+                    cause_policy: None,
                     completed_attempts: 0,
                     last_rejection: None,
                 }),

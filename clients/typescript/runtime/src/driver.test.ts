@@ -1688,6 +1688,38 @@ test("driver error decoder enforces closed authorization_diagnostic enum and RDB
   }
 });
 
+// req: RAP-007
+test("driver error keeps the closed execution resource", async () => {
+  let code = "RDB-COMMAND-0102";
+  let resource = "hidden work ceiling";
+  const fixture = await DriverFixture.start((request) => {
+    if (request.type !== "invoke") return undefined;
+    return {
+      type: "error", request_id: request.request_id, code, resource,
+      category: "execution", operation: "ExecuteQuery", symbol_path: [],
+      message: "hidden work ceiling reached", retryability: "not_retryable",
+      recovery_action: "correct_request", outcome_uncertain: false,
+    };
+  });
+  const transport = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+  try {
+    const operation = { name: "ticketdesk_get_ticket", inputSchemaHash: HASH };
+    await assert.rejects(transport.invoke(operation, {}), (error: unknown) => {
+      assert.ok(error instanceof DriverApplicationError);
+      assert.equal(Reflect.get(error.details, "resource"), "hidden work ceiling");
+      return true;
+    });
+    resource = "unregistered";
+    await assert.rejects(transport.invoke(operation, {}), /invalid error context/u);
+    resource = "hidden work ceiling";
+    code = "RDB-INPUT-0101";
+    await assert.rejects(transport.invoke(operation, {}), /invalid error context/u);
+  } finally {
+    await transport.shutdown();
+    await fixture.close();
+  }
+});
+
 async function compileTicketDeskClient(root: string): Promise<string> {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");

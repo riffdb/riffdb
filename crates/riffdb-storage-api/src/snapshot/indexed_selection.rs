@@ -24,7 +24,7 @@ pub struct IndexedSelectionRequest {
 }
 
 impl IndexedSelectionRequest {
-    /// Lowers a checked selector with its input-derived prefix and partition.
+    /// Lowers a checked selector with its input-derived prefix and partition route.
     pub fn from_plan(
         plan: &CommandPlan,
         schema: &SchemaIr,
@@ -40,6 +40,18 @@ impl IndexedSelectionRequest {
         let entity = schema
             .entity(binding.entity_type())
             .ok_or(StorageValueError::IdentityMismatch)?;
+        // A companion binding can supply the command's locality aggregate.
+        // The selector's entries and epoch are namespaced by its own aggregate.
+        let owner = schema
+            .aggregate_for_entity(entity.id())
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        let partition = if partition.aggregate_type_id() == owner.id() {
+            partition
+        } else {
+            schema
+                .rebind_partition_key(&partition, owner.id())
+                .ok_or(StorageValueError::IdentityMismatch)?
+        };
         let index = entity
             .indexes()
             .iter()
@@ -80,6 +92,25 @@ impl IndexedSelectionRequest {
             pinned_candidate: None,
             candidate_window: false,
         })
+    }
+
+    /// Fixes the private write reservation for a protected selector before
+    /// retaining its witnesses, even if the window contains no hidden rows.
+    pub fn reserve_protected_dependencies(
+        &self,
+        snapshot: &mut ReadSnapshotBuilder<'_>,
+    ) -> Result<(), StorageValueError> {
+        if snapshot.request.plan.command_plan_hash() != self.plan_hash
+            || snapshot.selection_dependency_reserve.is_some()
+            || !snapshot.passed_over_selection_targets.is_empty()
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        snapshot.selection_dependency_reserve = Some(SelectionDependencyReserve {
+            entity: self.entity.id(),
+            maximum_key_bytes: self.entity.primary_key().maximum_encoded_bytes(),
+        });
+        Ok(())
     }
 
     /// Whether this request discovers a bounded `mutate any` candidate window (`ADR-0333`, `ADR-0425`).
@@ -133,17 +164,22 @@ impl IndexedSelectionRequest {
         &self,
         entry: &IndexRangeEntry,
     ) -> Result<EntityTarget, StorageValueError> {
-        if !entry
-            .key()
-            .as_bytes()
-            .starts_with(self.range.prefix().as_bytes())
-        {
+        self.selected_target_from_index_key(entry.key())
+    }
+
+    /// Derives the authoritative row target without decoding covering values.
+    #[doc(hidden)]
+    pub fn selected_target_from_index_key(
+        &self,
+        key: &riffdb_types::IndexEntryKey,
+    ) -> Result<EntityTarget, StorageValueError> {
+        if !key.as_bytes().starts_with(self.range.prefix().as_bytes()) {
             return Err(StorageValueError::IdentityMismatch);
         }
         let key = self
             .index
             .key_schema()
-            .decode_index_entity_key(entry.key())
+            .decode_index_entity_key(key)
             .map_err(|_| StorageValueError::IdentityMismatch)?;
         self.entity
             .primary_key()
@@ -168,6 +204,18 @@ impl IndexedSelectionRequest {
         if record.target() != &target {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let mut required = self
+            .entity
+            .primary_key_fields()
+            .iter()
+            .chain(self.index.fields())
+            .chain(self.index.cover_fields())
+            .copied()
+            .collect::<Vec<_>>();
+        required.sort_unstable();
+        required.dedup();
+        let projected = record.project_fields(&required)?;
+        let mut fields = projected.fields().to_vec();
         // Stored records include key fields; reject a key/record disagreement too.
         let keys = self
             .entity
@@ -175,8 +223,7 @@ impl IndexedSelectionRequest {
             .decode_entity(target.key())
             .map_err(|_| StorageValueError::IdentityMismatch)?;
         for (field, expected) in self.entity.primary_key_fields().iter().zip(keys) {
-            if record
-                .fields()
+            if projected
                 .fields()
                 .iter()
                 .find(|(id, _)| id == field)
@@ -186,49 +233,34 @@ impl IndexedSelectionRequest {
                 return Err(StorageValueError::IdentityMismatch);
             }
         }
-        let missing: std::collections::BTreeSet<_> = self
-            .index
-            .fields()
-            .iter()
-            .chain(self.index.cover_fields())
-            .filter(|field| {
-                record
-                    .fields()
-                    .fields()
-                    .binary_search_by_key(field, |(id, _)| id)
-                    .is_err()
-            })
-            .copied()
-            .collect();
-        let logical = if missing.is_empty() {
-            None
-        } else {
-            let mut fields = record.fields().fields().to_vec();
-            for field in missing {
-                if !self
-                    .entity
-                    .record()
-                    .field(field)
-                    .is_some_and(|field| field.value_type().is_optional())
-                {
-                    return Err(StorageValueError::IdentityMismatch);
-                }
-                fields.push((field, CanonicalValue::Null));
+        for field in required {
+            if projected
+                .fields()
+                .binary_search_by_key(&field, |(id, _)| *id)
+                .is_ok()
+            {
+                continue;
             }
-            Some(
-                riffdb_types::CanonicalRecord::new(fields)
-                    .map_err(|_| StorageValueError::IdentityMismatch)?,
-            )
-        };
-        let fields = logical.as_ref().unwrap_or(record.fields());
-        let values = encode_operational_index_values_v1(&self.index, fields)
+            if !self
+                .entity
+                .record()
+                .field(field)
+                .is_some_and(|field| field.value_type().is_optional())
+            {
+                return Err(StorageValueError::IdentityMismatch);
+            }
+            fields.push((field, CanonicalValue::Null));
+        }
+        let fields = riffdb_types::CanonicalRecord::new(fields)
+            .map_err(|_| StorageValueError::IdentityMismatch)?;
+        let values = encode_operational_index_values_v1(&self.index, &fields)
             .map_err(|_| StorageValueError::IdentityMismatch)?;
         let key = self
             .index
             .key_schema()
             .encode_index(&values, target.key().clone())
             .map_err(|_| StorageValueError::IdentityMismatch)?;
-        let cover = encode_operational_index_cover_v1(&self.index, fields)
+        let cover = encode_operational_index_cover_v1(&self.index, &fields)
             .map_err(|_| StorageValueError::IdentityMismatch)?;
         if &key != entry.key() || &cover != entry.covered_values() {
             return Err(StorageValueError::IdentityMismatch);

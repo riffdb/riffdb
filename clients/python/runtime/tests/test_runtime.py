@@ -388,6 +388,29 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(translated.details.code, ApplicationErrorCode.STORAGE_UNAVAILABLE)
         self.assertEqual(translated.details.recovery_action, "retry")
 
+    # req: RAP-007
+    def test_native_error_preserves_the_closed_execution_resource(self) -> None:
+        envelope = {
+            "code": "RDB-COMMAND-0102",
+            "message": "hidden work ceiling reached",
+            "category": "execution",
+            "recovery_action": "correct_request",
+            "operation": "ExecuteQuery",
+            "symbol_path": [],
+            "fixes": [],
+            "resource": "hidden work ceiling",
+        }
+        translated = _translate_native(_native.NativeError("application", json.dumps(envelope)))
+        self.assertIsInstance(translated, RiffDbApplicationError)
+        assert isinstance(translated, RiffDbApplicationError)
+        self.assertEqual(getattr(translated.details, "resource", None), "hidden work ceiling")
+        for invalid in (
+            dict(envelope, resource="unregistered"),
+            dict(envelope, code="RDB-INPUT-0101"),
+        ):
+            translated = _translate_native(_native.NativeError("application", json.dumps(invalid)))
+            self.assertIsInstance(translated, ProtocolError)
+
     # req: DRV-001, DRV-012, DRV-015, PYD-002
     def test_every_registry_application_error_code_translates_as_typed_application_error(
         self,

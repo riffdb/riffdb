@@ -78,6 +78,9 @@ use riffdb_types::{
     TenantScope, Timestamp,
 };
 
+#[path = "command_observation_recheck/cause_prefix.rs"]
+mod cause_prefix;
+
 const ENVIRONMENT: &str = "observation-recheck-test";
 /// The test principal. `principal.id` is a uuid in the row policy.
 const PRINCIPAL: &str = "018f0000-0000-7000-8000-000000000202";
@@ -1119,6 +1122,26 @@ impl RecheckDatabase {
         fields: Vec<(&'static str, CanonicalValue)>,
         capability_seed: u8,
     ) -> CommandExecutionPreparation {
+        self.prepare_with_authorizer(
+            inspector,
+            command,
+            key_text,
+            fields,
+            capability_seed,
+            |authorizer| Box::new(authorizer),
+        )
+        .await
+    }
+
+    async fn prepare_with_authorizer(
+        &self,
+        inspector: &CommandIdempotencyInspector,
+        command: &'static str,
+        key_text: String,
+        fields: Vec<(&'static str, CanonicalValue)>,
+        capability_seed: u8,
+        wrap: impl FnOnce(CommandAuthorizer) -> Box<dyn PostEvaluationCommandAuthorizer>,
+    ) -> CommandExecutionPreparation {
         let resolved = &self.plans[command];
         let plan = resolved.plan();
         let reference = resolved.reference();
@@ -1182,7 +1205,7 @@ impl RecheckDatabase {
                 .capability_id(),
         )))
         .expect("audited lifecycle")
-        .with_post_evaluation_authorizer(Box::new(authorize))
+        .with_post_evaluation_authorizer(wrap(authorize))
         .expect("post-evaluation authorizer")
     }
 }
@@ -1613,6 +1636,7 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
         .map(|plan| CapabilityPermissionV1::InvokeCommand(lineage.clone(), plan.command_id()))
         .collect::<Vec<_>>();
     permissions.push(CapabilityPermissionV1::ApplicationRoleIdentity(role));
+    permissions.push(cause_prefix::permission(lineage.clone()));
     permissions.push(
         CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::AdministerCapabilities)
             .expect("administer permission"),
@@ -1694,6 +1718,8 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
     let selection_slots: Vec<_> = [
         ("FirstSlot", "FirstSlotAccess"),
         ("AnySlot", "AnySlotAccess"),
+        ("PolicyBudgetRow", "PolicyBudgetAccess"),
+        ("LongSlot", "LongSlotAccess"),
     ]
     .into_iter()
     .filter_map(|(entity_name, policy_name)| {
@@ -4853,6 +4879,496 @@ fn selection_slot_uuid(ordinal: u16) -> [u8; 16] {
     bytes[14] = be[0];
     bytes[15] = be[1];
     bytes
+}
+
+// req: RAP-011
+#[test]
+fn provider_relationship_pages_continue_past_unrelated_cover_bytes() {
+    use riffdb_storage_api::{
+        IndexRangePrefixBuilder, OwnedSnapshotReader, ProviderPolicySourceReaderV1,
+        SnapshotIndexDirectionV1, SnapshotIndexRangeRequestV1, StorageScanLimit,
+    };
+    use riffdb_types::exact_provider_budget_v1::ProviderBudget;
+    use riffdb_types::{EntityKeyBuilder, IndexEntryKeyBuilder};
+
+    let mut harness = Harness::with_generated(
+        "provider-relationship-cover",
+        0x88,
+        "CreateCoveredEvidence",
+        r#"
+  entity CoveredEvidence {
+    key (org_id: uuid, row_id: u64)
+    field body: string<700000>
+    index by_org_row (org_id, row_id) cover (body)
+  }
+  aggregate CoveredEvidenceRows {
+    root CoveredEvidence
+    partition_by org_id
+    conflict_key (org_id, row_id)
+  }
+  command CreateCoveredEvidence {
+    input request_key: string<128>
+    input org_id: uuid
+    input row_id: u64
+    input body: string<700000>
+    idempotency_key request_key
+    create CoveredEvidence(org_id, row_id) as row else EvidenceExists {}
+    set row.body = body
+    return EvidenceCreated {}
+  }
+"#,
+    );
+    let entity = harness
+        .database
+        .checked_bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "CoveredEvidence")
+        .unwrap();
+    let index = entity.indexes()[0].id();
+    let body = CanonicalValue::string("a".repeat(700_000)).unwrap();
+    let mut expected = Vec::new();
+    for id in 1..=7 {
+        harness.expect_outcome(
+            "CreateCoveredEvidence",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("row_id", CanonicalValue::U64(id)),
+                ("body", body.clone()),
+            ],
+            "EvidenceCreated",
+        );
+        let mut entity_key = EntityKeyBuilder::new(entity.id());
+        entity_key.push_uuid(&ORG).unwrap().push_u64(id).unwrap();
+        let mut index_key = IndexEntryKeyBuilder::new(index);
+        index_key.push_uuid(&ORG).unwrap().push_u64(id).unwrap();
+        expected.push(index_key.finish(entity_key.finish().unwrap()).unwrap());
+    }
+    harness.coordinator.take().unwrap().shutdown().unwrap();
+    let ports = open_operational(RedbStore::open(&harness.database.path).unwrap());
+    let snapshot = ports.open_owned_snapshot().unwrap();
+    let budget = ProviderBudget::new();
+    let mut prefix = IndexRangePrefixBuilder::new(index);
+    prefix.push_uuid(&ORG).unwrap();
+    let lower = prefix.finish().as_bytes().to_vec();
+    let mut upper = lower.clone();
+    *upper.last_mut().unwrap() += 1;
+    let mut seen = Vec::new();
+    let mut after = None;
+    for _ in 0..2 {
+        let request = SnapshotIndexRangeRequestV1::new(
+            lower.clone(),
+            true,
+            upper.clone(),
+            false,
+            SnapshotIndexDirectionV1::Forward,
+            after.take(),
+            StorageScanLimit::new(7).unwrap(),
+        )
+        .unwrap();
+        let page = snapshot
+            .read_provider_policy_index_range_v1(&request, &budget)
+            .expect("unrelated cover bytes must not refuse relationship evidence");
+        seen.extend(
+            page.entries()
+                .iter()
+                .map(|entry| entry.value().key().clone()),
+        );
+        after = page.next_after().map(|key| key.as_bytes().to_vec());
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, expected);
+    assert!(after.is_none());
+    assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+}
+
+// req: RAP-007, RAP-011, PERF-005
+#[test]
+fn a_selector_uses_its_own_aggregate_partition_beside_an_input_addressed_binding() {
+    let additions = format!(
+        "{SELECTION_RECHECK_ADDITIONS}{}",
+        r#"
+  command AllocateBesideBig {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input big_id: uuid
+    idempotency_key request_key
+    mutate Big(org_id, big_id) as big else BigMissing {}
+    mutate first FirstSlot.by_available(org_id, pool_id, true) as slot else NoCapacity {}
+    require free: slot.available else NoCapacity {}
+    set slot.available = false checked_by free
+    overwrite big.body = "allocated"
+    return Allocated {}
+  }
+"#,
+    );
+    let harness = Harness::with_database(RecheckDatabase::create_in(
+        "selection-owning-partition",
+        0x89,
+        &["SeedFirstSlots", "GrantFirstSlot", "AllocateBesideBig"],
+        Some(&additions),
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+    ));
+    let org = CanonicalValue::Uuid(ORG);
+    let pool = CanonicalValue::Uuid([0x52; 16]);
+    let big = CanonicalValue::Uuid([0x53; 16]);
+    let slot = CanonicalValue::Uuid(selection_slot_uuid(1));
+    harness.expect_outcome(
+        "CreateBig",
+        vec![
+            ("org_id", org.clone()),
+            ("big_id", big.clone()),
+            ("body", CanonicalValue::string("initial").unwrap()),
+        ],
+        "BigCreated",
+    );
+    harness.expect_outcome(
+        "SeedFirstSlots",
+        vec![
+            ("org_id", org.clone()),
+            ("pool_id", pool.clone()),
+            (
+                "slot_ids",
+                CanonicalValue::list(vec![slot.clone()]).unwrap(),
+            ),
+            ("secret", CanonicalValue::string("slot").unwrap()),
+        ],
+        "SeededFirst",
+    );
+    harness.expect_outcome(
+        "GrantFirstSlot",
+        vec![
+            ("org_id", org.clone()),
+            ("pool_id", pool.clone()),
+            ("slot_id", slot),
+            ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
+        ],
+        "SlotGranted",
+    );
+    harness.expect_outcome(
+        "AllocateBesideBig",
+        vec![("org_id", org), ("pool_id", pool), ("big_id", big)],
+        "Allocated",
+    );
+}
+
+// req: RAP-007, RAP-011
+#[test]
+fn hidden_selection_witnesses_spend_no_ordinary_write_bytes() {
+    use riffdb_storage_api::AuthoritativePointReader;
+
+    let mut harness = Harness::with_database(RecheckDatabase::create_in(
+        "selection-write-budget",
+        0x8a,
+        &["SeedLongSlots", "AllocateLargePayload"],
+        Some(
+            r#"
+  entity LongSlot {
+    key (org_id: uuid, pool_id: uuid, slot_id: string<3000>)
+    field available: bool
+    field owner_id: uuid
+    index by_available (org_id, pool_id, available)
+  }
+  aggregate LongSlots {
+    root LongSlot
+    partition_by org_id
+    conflict_key (org_id, pool_id)
+  }
+  row policy LongSlotAccess on LongSlot {
+    allow read when owner_id == principal.id
+    allow create when available == true
+    allow update when owner_id == principal.id
+  }
+  bulk command SeedLongSlots {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input owner_id: uuid
+    input slots: list<string<3000>, 1..50>
+    idempotency_key request_key
+    for slot_id in slots {
+      create LongSlot(org_id, pool_id, slot_id) as slot else SlotExists {}
+      set slot.available = true
+      set slot.owner_id = owner_id
+    }
+    return SlotsSeeded {}
+  }
+  event SelectionPayload {
+    partition_by (org_id)
+    org_id: uuid
+    pad: string<1000000>
+  }
+  command AllocateLargePayload {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input pad: string<1000000>
+    idempotency_key request_key
+    mutate first LongSlot.by_available(org_id, pool_id, true) as slot else NoCapacity {}
+    require free: slot.available else NoCapacity {}
+    set slot.available = false checked_by free
+    emit SelectionPayload { org_id: org_id, pad: pad }
+    emit SelectionPayload { org_id: org_id, pad: pad }
+    emit SelectionPayload { org_id: org_id, pad: pad }
+    emit SelectionPayload { org_id: org_id, pad: pad }
+    return Allocated {}
+  }
+"#,
+        ),
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+    ));
+    let pad = CanonicalValue::string("x".repeat(333_500)).unwrap();
+    let mut sequences = Vec::new();
+    for (pool, hidden) in [(0xb3, 0), (0xb4, 100)] {
+        let pool = CanonicalValue::Uuid([pool; 16]);
+        let seed = |owner, slots| {
+            harness.expect_outcome(
+                "SeedLongSlots",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("pool_id", pool.clone()),
+                    ("owner_id", CanonicalValue::Uuid(owner)),
+                    ("slots", CanonicalValue::list(slots).unwrap()),
+                ],
+                "SlotsSeeded",
+            );
+        };
+        seed(
+            PRINCIPAL_UUID,
+            vec![CanonicalValue::string(format!("z000{}", "a".repeat(2990))).unwrap()],
+        );
+        for batch in 0..hidden / 50 {
+            seed(
+                [0xb5; 16],
+                (0..50)
+                    .map(|index| {
+                        CanonicalValue::string(format!(
+                            "a{:03}{}",
+                            50 * batch + index,
+                            "a".repeat(2990),
+                        ))
+                        .unwrap()
+                    })
+                    .collect(),
+            );
+        }
+        let result = harness
+            .execute(harness.prepare(
+                "AllocateLargePayload",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("pool_id", pool),
+                    ("pad", pad.clone()),
+                ],
+            ))
+            .unwrap_or_else(|error| panic!("allocation with {hidden} hidden witnesses: {error:?}"));
+        assert_eq!(
+            harness
+                .database
+                .outcome_name("AllocateLargePayload", &result),
+            "Allocated",
+        );
+        sequences.push(committed_sequence(&result));
+    }
+    harness.coordinator.take().unwrap().shutdown().unwrap();
+    let ports = open_operational(RedbStore::open(&harness.database.path).unwrap());
+    let dependency_count = |sequence| {
+        ports
+            .read_commit(sequence)
+            .unwrap()
+            .unwrap()
+            .read_dependencies()
+            .as_slice()
+            .len()
+    };
+    assert_eq!(
+        dependency_count(sequences[1]),
+        dependency_count(sequences[0]) + 100
+    );
+}
+
+// req: RAP-007, RAP-011
+#[test]
+fn hidden_selection_witnesses_fit_beside_the_full_writer_policy_budget() {
+    use std::fmt::Write as _;
+
+    const ROWS: usize = riffdb_storage_api::MAX_VALIDATION_TARGETS / 2 - 32;
+    const FINAL_SLOT: u16 = 67;
+    let selection = SELECTION_RECHECK_ADDITIONS.replace(
+        "    child FirstSlotGrant\n",
+        "    child FirstSlotGrant\n    child PolicyBudgetRow\n    child PolicyBudgetGrant\n",
+    );
+    let mut additions = format!(
+        "{selection}{}",
+        r#"
+  entity PolicyBudgetRow {
+    key (org_id: uuid, pool_id: uuid, slot_id: uuid, row_id: u64)
+  }
+  entity PolicyBudgetGrant {
+    key (org_id: uuid, pool_id: uuid, slot_id: uuid, row_id: u64, subject_id: uuid)
+    index by_row_subject (org_id, pool_id, slot_id, row_id, subject_id)
+  }
+  row policy PolicyBudgetAccess on PolicyBudgetRow {
+    allow create when org_id == org_id
+    allow read when exists PolicyBudgetGrant.by_row_subject(org_id, pool_id, slot_id, row_id, principal.id)
+    allow update when exists PolicyBudgetGrant.by_row_subject(org_id, pool_id, slot_id, row_id, org_id)
+  }
+  bulk command SeedPolicyBudget {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input root_id: uuid
+    input subject_id: uuid
+    input rows: list<u64, 1..256>
+    idempotency_key request_key
+    for row_id in rows {
+      create PolicyBudgetRow(org_id, pool_id, root_id, row_id) as row else DuplicateBudgetRow {}
+      create PolicyBudgetGrant(org_id, pool_id, root_id, row_id, subject_id) as reader else DuplicateBudgetReader {}
+      create PolicyBudgetGrant(org_id, pool_id, root_id, row_id, org_id) as updater else DuplicateBudgetUpdater {}
+    }
+    return BudgetSeeded {}
+  }
+  command AllocateBesidePolicyBudget {
+    input request_key: string<128>
+    input org_id: uuid
+    input pool_id: uuid
+    input root_id: uuid
+    input allocate: bool
+    idempotency_key request_key
+    mutate first FirstSlot.by_available(org_id, pool_id, true) as slot else NoCapacity {}
+"#,
+    );
+    for id in 1..=ROWS {
+        writeln!(
+            additions,
+            "    mutate PolicyBudgetRow(org_id, pool_id, root_id, {id}) as checked{id} else BudgetRowMissing {{}}"
+        )
+        .unwrap();
+    }
+    additions.push_str(
+        r#"
+    require should_allocate: allocate else Checked {}
+    require free: slot.available else NoCapacity {}
+    set slot.available = false checked_by free
+    return Allocated { slot_id: slot.slot_id }
+  }
+"#,
+    );
+    let harness = Harness::with_database(RecheckDatabase::create_in(
+        "selection-policy-budget",
+        0x87,
+        &[
+            "SeedPolicyBudget",
+            "SeedFirstSlots",
+            "GrantFirstSlot",
+            "AllocateFirst",
+            "AllocateBesidePolicyBudget",
+        ],
+        Some(&additions),
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+    ));
+    let ids = (1..=u64::try_from(ROWS).unwrap())
+        .map(CanonicalValue::U64)
+        .collect::<Vec<_>>();
+    let pool = CanonicalValue::Uuid([0xb1; 16]);
+    let root = CanonicalValue::Uuid(selection_slot_uuid(1));
+    let seed = |slots: std::ops::RangeInclusive<u16>| {
+        harness.expect_outcome(
+            "SeedFirstSlots",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("pool_id", pool.clone()),
+                ("secret", CanonicalValue::string("slot").unwrap()),
+                (
+                    "slot_ids",
+                    CanonicalValue::list(
+                        slots
+                            .map(|id| CanonicalValue::Uuid(selection_slot_uuid(id)))
+                            .collect(),
+                    )
+                    .unwrap(),
+                ),
+            ],
+            "SeededFirst",
+        );
+    };
+    seed(1..=1);
+    for batch in ids.chunks(256) {
+        harness.expect_outcome(
+            "SeedPolicyBudget",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("pool_id", pool.clone()),
+                ("root_id", root.clone()),
+                ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
+                ("rows", CanonicalValue::list(batch.to_vec()).unwrap()),
+            ],
+            "BudgetSeeded",
+        );
+    }
+
+    // The ordinary Write/Read probes and one selected witness fit. The next
+    // window also rechecks 65 hidden witnesses in the same logical partition.
+    for selected in [1, FINAL_SLOT] {
+        if selected == FINAL_SLOT {
+            seed(2..=FINAL_SLOT);
+        }
+        harness.expect_outcome(
+            "GrantFirstSlot",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("pool_id", pool.clone()),
+                (
+                    "slot_id",
+                    CanonicalValue::Uuid(selection_slot_uuid(selected)),
+                ),
+                ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
+            ],
+            "SlotGranted",
+        );
+        let result = harness
+            .execute(harness.prepare(
+                "AllocateBesidePolicyBudget",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("pool_id", pool.clone()),
+                    ("root_id", root.clone()),
+                    ("allocate", CanonicalValue::Bool(false)),
+                ],
+            ))
+            .unwrap_or_else(|error| panic!("allocation through slot {selected}: {error:?}"));
+        assert_eq!(
+            harness
+                .database
+                .outcome_name("AllocateBesidePolicyBudget", &result),
+            "Checked",
+        );
+        if selected == 1 {
+            harness.expect_outcome(
+                "AllocateFirst",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("pool_id", pool.clone()),
+                ],
+                "Allocated",
+            );
+        }
+    }
+    harness.expect_outcome(
+        "AllocateBesidePolicyBudget",
+        vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            ("pool_id", pool),
+            ("root_id", root),
+            ("allocate", CanonicalValue::Bool(true)),
+        ],
+        "Allocated",
+    );
 }
 
 /// ADR-0425 decision 4, OBL-0425-5: At the commit crate's public boundary, with

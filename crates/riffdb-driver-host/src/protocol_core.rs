@@ -96,6 +96,7 @@ pub fn classify_driver_error_response(response: &DriverResponse) -> BindingError
         symbol_path,
         authorization_diagnostic,
         idempotency_diagnostic,
+        resource,
         contract_lineage,
         contract_version,
         trace_id,
@@ -134,11 +135,21 @@ pub fn classify_driver_error_response(response: &DriverResponse) -> BindingError
         }) {
             return binding_error("protocol_error", None);
         }
-        return binding_error(
-            "application",
-            Some(json!({
+        if !crate::protocol::valid_execution_resource(code, resource.as_deref()) {
+            return binding_error("protocol_error", None);
+        }
+        let message = resource.as_ref().map_or_else(
+            || app_code.safe_message(),
+            |_| {
+                PublicError::execution_resource_limit(
+                    riffdb_errors::ExecutionLimitResource::HiddenWorkCeiling,
+                )
+                .rendered_message()
+            },
+        );
+        let mut details = json!({
                 "code": app_code.as_str(),
-                "message": app_code.safe_message(),
+                "message": message,
                 "category": app_code.category().as_str(),
                 "recovery_action": app_code.recovery_action().as_str(),
                 "operation": operation
@@ -155,8 +166,11 @@ pub fn classify_driver_error_response(response: &DriverResponse) -> BindingError
                 "fixes": app_code.fixes().iter().map(|fix| fix.as_str()).collect::<Vec<_>>(),
                 "trace_id": trace_id,
                 "incident_id": incident_id,
-            })),
-        );
+        });
+        if let Some(resource) = resource {
+            details["resource"] = Value::String(resource.clone());
+        }
+        return binding_error("application", Some(details));
     }
     if category == "transport" {
         return binding_error("connection_failure", None);
@@ -211,7 +225,7 @@ pub(crate) fn public_application_message(
     code: ApplicationErrorCode,
     error: &PublicError,
 ) -> &'static str {
-    if error.has_no_active_contract() {
+    if error.has_no_active_contract() || error.execution_resource().is_some() {
         error.rendered_message()
     } else {
         code.safe_message()
@@ -230,7 +244,7 @@ fn public_application_error_json(error: &PublicError) -> Value {
         .then(|| error.idempotency_diagnostic())
         .flatten()
         .map(|diagnostic| diagnostic.as_str());
-    json!({
+    let mut value = json!({
         "code": code.as_str(),
         "message": public_application_message(code, error),
         "category": code.category().as_str(),
@@ -246,13 +260,17 @@ fn public_application_error_json(error: &PublicError) -> Value {
         "fixes": code.fixes().iter().map(|fix| fix.as_str()).collect::<Vec<_>>(),
         "trace_id": Value::Null,
         "incident_id": error.incident_id().map(ToString::to_string),
-    })
+    });
+    if let Some(resource) = error.execution_resource() {
+        value["resource"] = Value::String(resource.as_str().to_owned());
+    }
+    value
 }
 
 fn application_error_json(error: &riffdb_client_rust::ApplicationError) -> Value {
     let context = error.context();
     let contract = context.contract();
-    json!({
+    let mut value = json!({
         "code": error.code().as_str(),
         "message": error.safe_message(),
         "category": error.category().as_str(),
@@ -268,7 +286,11 @@ fn application_error_json(error: &riffdb_client_rust::ApplicationError) -> Value
         "fixes": error.fixes().iter().map(|fix| fix.as_str()).collect::<Vec<_>>(),
         "trace_id": context.trace_id().map(|value| value.to_string()),
         "incident_id": error.incident_id().map(ToString::to_string),
-    })
+    });
+    if let Some(resource) = error.execution_resource() {
+        value["resource"] = Value::String(resource.as_str().to_owned());
+    }
+    value
 }
 
 impl fmt::Display for ProtocolCoreError {
@@ -1497,6 +1519,7 @@ mod socket_client_tests {
                     )])),
                     application_head: Some(7),
                     cursor: None,
+                    disposition: None,
                     replayed: false,
                 },
             )
@@ -1601,6 +1624,7 @@ mod socket_client_tests {
             symbol_path: Vec::new(),
             authorization_diagnostic: None,
             idempotency_diagnostic: None,
+            resource: None,
             contract_lineage: None,
             contract_version: None,
             trace_id: None,
@@ -1621,6 +1645,7 @@ mod socket_client_tests {
             )])),
             application_head: Some(7),
             cursor: None,
+            disposition: None,
             replayed: false,
         }
     }

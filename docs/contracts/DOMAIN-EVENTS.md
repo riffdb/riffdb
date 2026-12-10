@@ -157,10 +157,13 @@ those hidden events again.
 Tail performs a race-free catch-up before waiting for a commit wakeup and then
 replays authoritative routes again. It waits for at most 30 seconds and reports
 `wait_timed_out: true` when that interval expires without a selected event.
-If unrelated commits exhaust the bounded work for one call, tail returns an
-empty `bounded_progress` page. If the page has a replay cursor, use it to
-finish scanning the captured window through replay. Otherwise, use the page's
-`observed_upper` as the starting position for another tail call.
+A protected tail that reaches its internal routing limit on ordinary wakeups
+returns an ordinary page, even if no item was selected. `bounded_progress` on
+a protected tail means the hidden-work ceiling was reached and includes a
+replay cursor. An unprotected tail retains its existing bounded-work response.
+If the page has a cursor, use it to finish scanning the captured window through
+replay. Otherwise, use `observed_upper` as the starting position for another
+tail call.
 
 ```bash
 riffdb --database ticketdesk event tail TicketCreated \

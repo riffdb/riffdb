@@ -1105,6 +1105,8 @@ pub struct ApplicationExportPage {
     pub operation_complete: bool,
     #[prost(bytes = "vec", tag = "8")]
     pub page_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "9")]
+    pub bounded_progress: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetApplicationExportPageResponse {
@@ -5158,6 +5160,8 @@ pub struct ContractMismatchDetails {
 pub struct CommandExecutionFailureDetails {
     #[prost(enumeration = "ExecutionFailureCode", tag = "1")]
     pub code: i32,
+    #[prost(enumeration = "ExecutionLimitResource", tag = "2")]
+    pub resource: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -5370,6 +5374,34 @@ impl ExecutionFailureCode {
             "EXECUTION_FAILURE_CODE_ARITHMETIC_FAULT" => Some(Self::ArithmeticFault),
             "EXECUTION_FAILURE_CODE_RESOURCE_LIMIT" => Some(Self::ResourceLimit),
             "EXECUTION_FAILURE_CODE_UNIQUE_CONFLICT" => Some(Self::UniqueConflict),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExecutionLimitResource {
+    Unspecified = 0,
+    HiddenWorkCeiling = 1,
+}
+impl ExecutionLimitResource {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "EXECUTION_LIMIT_RESOURCE_UNSPECIFIED",
+            Self::HiddenWorkCeiling => "EXECUTION_LIMIT_RESOURCE_HIDDEN_WORK_CEILING",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "EXECUTION_LIMIT_RESOURCE_UNSPECIFIED" => Some(Self::Unspecified),
+            "EXECUTION_LIMIT_RESOURCE_HIDDEN_WORK_CEILING" => {
+                Some(Self::HiddenWorkCeiling)
+            }
             _ => None,
         }
     }

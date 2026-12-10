@@ -14,15 +14,16 @@ use provider_index_bytes::ProviderIndexEncodedCaptureV1;
 
 use std::error::Error;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use riffdb_types::{
     AdmittedActorContext, CanonicalInputHash, CanonicalRecord, CanonicalValue, CommitSequence,
     ConflictKeyHash, ContractVersion, EntityRecordHash, EntityVersion, EventHash, EventId,
     EventTypeId, IndexEntryKey, IndexEpoch, LogicalTime, MAX_CANONICAL_DOCUMENT_BYTES,
     MAX_COMMIT_INTENT_SEMANTIC_BYTES, OutcomeId, PartitionKey, PartitionKeyHash, ProvenanceId,
-    RequestId, RowPolicyName, canonical_value_encoded_len, decode_canonical_value,
-    encode_canonical_record, hash_entity_record, hash_event, hash_partition_key,
+    RequestId, RowPolicyName, canonical_value_encoded_len, decode_canonical_record_projection_v1,
+    decode_canonical_value, encode_canonical_record, hash_entity_record, hash_event,
+    hash_partition_key, validate_canonical_record_encoding_v1,
 };
 
 use crate::{
@@ -38,17 +39,43 @@ use crate::{
     canonical_record_bytes, framed_bytes,
 };
 
+/// Fills requested optional fields proved absent under the retained writer schema.
+#[doc(hidden)]
+pub fn fill_policy_projection_nulls_v1(
+    row: CanonicalRecord,
+    requested: &[riffdb_types::FieldId],
+    null_fill: &[riffdb_types::FieldId],
+) -> Result<CanonicalRecord, StorageValueError> {
+    if null_fill.is_empty() {
+        return Ok(row);
+    }
+    let missing = requested
+        .iter()
+        .copied()
+        .filter(|field| {
+            null_fill.binary_search(field).is_ok()
+                && row
+                    .fields()
+                    .binary_search_by_key(field, |(id, _)| *id)
+                    .is_err()
+        })
+        .collect::<Vec<_>>();
+    let mut fields = row.into_fields();
+    fields.extend(
+        missing
+            .into_iter()
+            .map(|field| (field, CanonicalValue::Null)),
+    );
+    CanonicalRecord::new(fields).map_err(|_| StorageValueError::InvalidShape)
+}
+
 /// One canonical record proved byte-identical to its own canonical encoding.
 ///
 /// [`Self::verify`] is the only constructor. It decodes the source bytes,
 /// re-encodes the decoded record, and rejects unless the re-encode is
-/// byte-identical — exactly the check a decoding caller performs today — then
-/// retains that proved buffer instead of discarding it. Callers can therefore
-/// never pair a record with detached bytes, and a stored row built from one of
-/// these values does not have to encode the same record a second time.
+/// byte-identical.
 pub(crate) struct VerifiedCanonicalRecordV1 {
     record: CanonicalRecord,
-    encoded: Vec<u8>,
 }
 
 /// One closed reason a byte string is not an exact canonical record document.
@@ -67,17 +94,12 @@ impl VerifiedCanonicalRecordV1 {
         if encoded != bytes {
             return Err(NotCanonicalRecordError);
         }
-        Ok(Self { record, encoded })
+        Ok(Self { record })
     }
 
     /// Consumes the proof and returns only the decoded record.
     pub(crate) fn into_record(self) -> CanonicalRecord {
         self.record
-    }
-
-    /// Consumes the proof and returns the record with its proved encoding.
-    pub(crate) fn into_parts(self) -> (CanonicalRecord, Vec<u8>) {
-        (self.record, self.encoded)
     }
 }
 
@@ -103,6 +125,98 @@ pub type ProjectedEntityFieldsV1 = (
     u64,
 );
 
+#[derive(Clone)]
+enum RecordFields {
+    Owned(CanonicalRecord),
+    Materialized(Arc<CanonicalRecord>),
+    Deferred(Arc<OnceLock<CanonicalRecord>>),
+}
+
+#[derive(Clone)]
+struct CanonicalRecordBody {
+    fields: RecordFields,
+    encoded: Arc<[u8]>,
+}
+
+impl PartialEq for CanonicalRecordBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.encoded == other.encoded
+    }
+}
+
+impl Eq for CanonicalRecordBody {}
+
+impl CanonicalRecordBody {
+    fn from_record(fields: CanonicalRecord) -> Result<Self, StorageValueError> {
+        let encoded = encode_canonical_record(&fields)
+            .map_err(|error| canonical_codec_storage_error(&error))?;
+        Ok(Self::from_shared(Arc::new(fields), Arc::from(encoded)))
+    }
+
+    fn from_shared(fields: Arc<CanonicalRecord>, encoded: Arc<[u8]>) -> Self {
+        Self {
+            fields: RecordFields::Materialized(fields),
+            encoded,
+        }
+    }
+
+    fn from_encoded(encoded: Vec<u8>) -> Result<Self, StorageValueError> {
+        validate_canonical_record_encoding_v1(&encoded)
+            .map_err(|_| StorageValueError::InvalidShape)?;
+        Ok(Self {
+            fields: RecordFields::Deferred(Arc::new(OnceLock::new())),
+            encoded: Arc::from(encoded),
+        })
+    }
+
+    fn fields(&self) -> &CanonicalRecord {
+        match &self.fields {
+            RecordFields::Owned(fields) => fields,
+            RecordFields::Materialized(fields) => fields,
+            RecordFields::Deferred(fields) => {
+                fields.get_or_init(|| decode_verified_record(&self.encoded))
+            }
+        }
+    }
+
+    fn into_owned_parts(self) -> (CanonicalRecord, Arc<[u8]>) {
+        let fields = match self.fields {
+            RecordFields::Owned(fields) => fields,
+            RecordFields::Materialized(fields) => Arc::unwrap_or_clone(fields),
+            RecordFields::Deferred(fields) => match Arc::try_unwrap(fields) {
+                Ok(fields) => fields
+                    .into_inner()
+                    .unwrap_or_else(|| decode_verified_record(&self.encoded)),
+                Err(fields) => fields
+                    .get_or_init(|| decode_verified_record(&self.encoded))
+                    .clone(),
+            },
+        };
+        (fields, self.encoded)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn is_materialized(&self) -> bool {
+        match &self.fields {
+            RecordFields::Owned(_) | RecordFields::Materialized(_) => true,
+            RecordFields::Deferred(fields) => fields.get().is_some(),
+        }
+    }
+}
+
+#[expect(
+    clippy::unreachable,
+    reason = "immutable record bytes passed the shared strict canonical validator before admission"
+)]
+fn decode_verified_record(encoded: &[u8]) -> CanonicalRecord {
+    // The constructor checks the immutable bytes with the same canonical
+    // bounds, value rules, and record tag before the body can be constructed.
+    let Ok(CanonicalValue::Record(record)) = decode_canonical_value(encoded) else {
+        unreachable!("verified canonical record failed to decode");
+    };
+    record
+}
+
 /// One authoritative canonical entity row.
 #[derive(Clone)]
 pub struct StoredEntityRecordV1 {
@@ -110,8 +224,7 @@ pub struct StoredEntityRecordV1 {
     entity_version: EntityVersion,
     written_by_contract: ContractVersion,
     schema_binding: DurableKeySchemaBindingV1,
-    fields: Arc<CanonicalRecord>,
-    fields_encoded: Arc<[u8]>,
+    body: CanonicalRecordBody,
     // Last: field data is destroyed before its provider ownership capture.
     provider_fields: ProviderEntityFieldCaptureV1,
 }
@@ -122,8 +235,7 @@ impl PartialEq for StoredEntityRecordV1 {
             && self.entity_version == other.entity_version
             && self.written_by_contract == other.written_by_contract
             && self.schema_binding == other.schema_binding
-            && self.fields == other.fields
-            && self.fields_encoded == other.fields_encoded
+            && self.body == other.body
             && self.provider_fields == other.provider_fields
     }
 }
@@ -139,11 +251,7 @@ impl StoredEntityRecordV1 {
         schema_binding: DurableKeySchemaBindingV1,
         fields: CanonicalRecord,
     ) -> Result<Self, StorageValueError> {
-        let fields_encoded = encode_canonical_record(&fields)
-            .map_err(|error| canonical_codec_storage_error(&error))?;
-        if fields_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
-            return Err(StorageValueError::LimitExceeded);
-        }
+        let body = CanonicalRecordBody::from_record(fields)?;
         if written_by_contract != schema_binding.contract_version() {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -152,31 +260,20 @@ impl StoredEntityRecordV1 {
             entity_version,
             written_by_contract,
             schema_binding,
-            fields: Arc::new(fields),
-            fields_encoded: Arc::from(fields_encoded),
+            body,
             provider_fields: ProviderEntityFieldCaptureV1::default(),
         })
     }
 
-    /// Constructs a complete bounded entity row from already proved canonical
-    /// fields.
-    ///
-    /// Identical to [`Self::new`] except that the canonical encoding is the
-    /// exact buffer [`VerifiedCanonicalRecordV1::verify`] already proved
-    /// byte-identical to the stored bytes, so the same record is not encoded a
-    /// second time. Every check [`Self::new`] performs is preserved; the encode
-    /// failure it maps cannot occur here because the encode already succeeded.
-    pub(crate) fn from_verified_canonical_fields(
+    /// Verifies the exact durable bytes without materializing the field map.
+    pub(crate) fn from_encoded_fields(
         target: EntityTarget,
         entity_version: EntityVersion,
         written_by_contract: ContractVersion,
         schema_binding: DurableKeySchemaBindingV1,
-        fields: VerifiedCanonicalRecordV1,
+        fields_encoded: Vec<u8>,
     ) -> Result<Self, StorageValueError> {
-        let (fields, fields_encoded) = fields.into_parts();
-        if fields_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
-            return Err(StorageValueError::LimitExceeded);
-        }
+        let body = CanonicalRecordBody::from_encoded(fields_encoded)?;
         if written_by_contract != schema_binding.contract_version() {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -185,8 +282,7 @@ impl StoredEntityRecordV1 {
             entity_version,
             written_by_contract,
             schema_binding,
-            fields: Arc::new(fields),
-            fields_encoded: Arc::from(fields_encoded),
+            body,
             provider_fields: ProviderEntityFieldCaptureV1::default(),
         })
     }
@@ -213,8 +309,7 @@ impl StoredEntityRecordV1 {
             entity_version,
             written_by_contract: post_image.written_by_contract(),
             schema_binding,
-            fields,
-            fields_encoded,
+            body: CanonicalRecordBody::from_shared(fields, fields_encoded),
             provider_fields: ProviderEntityFieldCaptureV1::default(),
         })
     }
@@ -243,10 +338,39 @@ impl StoredEntityRecordV1 {
         &self.schema_binding
     }
 
+    /// Whether all durable fields have been materialized.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn test_has_materialized_fields(&self) -> bool {
+        self.body.is_materialized()
+    }
+
     /// Borrows all canonical fields, including compatible unknown fields.
     #[must_use]
     pub fn fields(&self) -> &CanonicalRecord {
-        &self.fields
+        self.body.fields()
+    }
+
+    /// Materializes exactly the requested fields, preserving canonical order.
+    /// A field absent from the stored record is absent from the projection.
+    #[doc(hidden)]
+    pub fn project_fields(
+        &self,
+        requested: &[riffdb_types::FieldId],
+    ) -> Result<CanonicalRecord, StorageValueError> {
+        decode_canonical_record_projection_v1(self.fields_encoded(), requested)
+            .map_err(|error| canonical_codec_storage_error(&error))
+    }
+
+    /// Projects the requested fields with optional null fills proved separately
+    /// by the retained schema lineage.
+    #[doc(hidden)]
+    pub fn project_fields_with_null_fill(
+        &self,
+        requested: &[riffdb_types::FieldId],
+        null_fill: &[riffdb_types::FieldId],
+    ) -> Result<CanonicalRecord, StorageValueError> {
+        fill_policy_projection_nulls_v1(self.project_fields(requested)?, requested, null_fill)
     }
 
     /// Materializes a field projection and encoded byte charge for `needed` sorted by `FieldId`.
@@ -265,7 +389,7 @@ impl StoredEntityRecordV1 {
         &self,
         needed: &Arc<[(riffdb_types::FieldId, Arc<str>)]>,
     ) -> Option<(ProjectedFieldMapV1, Arc<[CanonicalValue]>, u64)> {
-        let record_fields = self.fields.fields();
+        let record_fields = self.fields().fields();
         let mut fields = std::collections::BTreeMap::new();
         let mut fields_bytes = 0u64;
         let mut cursor = 0usize;
@@ -293,21 +417,17 @@ impl StoredEntityRecordV1 {
     /// Returns the checked canonical encoding length retained at construction.
     #[must_use]
     pub fn fields_encoded_len(&self) -> usize {
-        self.fields_encoded.len()
+        self.body.encoded.len()
     }
 
     /// Borrows the canonical bytes sealed with the semantic record.
     #[must_use]
     pub fn fields_encoded(&self) -> &[u8] {
-        &self.fields_encoded
+        &self.body.encoded
     }
 
     pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
-        stored_entity_semantic_bytes(
-            &self.target,
-            &self.schema_binding,
-            self.fields_encoded.len(),
-        )
+        stored_entity_semantic_bytes(&self.target, &self.schema_binding, self.body.encoded.len())
     }
 }
 
@@ -364,8 +484,7 @@ pub struct StoredIndexEntryV2 {
     key: IndexEntryKey,
     schema_binding: crate::DurableIndexSchemaBindingV1,
     legacy_key_binding: Option<DurableKeySchemaBindingV1>,
-    covered_values: CanonicalRecord,
-    covered_values_encoded: Arc<[u8]>,
+    covered: CanonicalRecordBody,
     partition_key: PartitionKey,
     // Last: shared encoded bytes die before their provider ownership capture.
     provider_encoded: ProviderIndexEncodedCaptureV1,
@@ -379,82 +498,71 @@ impl StoredIndexEntryV2 {
         covered_values: CanonicalRecord,
         partition_key: PartitionKey,
     ) -> Result<Self, StorageValueError> {
-        if schema_binding.index_id() != key.index_id() {
-            return Err(StorageValueError::IdentityMismatch);
-        }
-        let covered_values_encoded = encode_canonical_record(&covered_values)
+        let encoded = encode_canonical_record(&covered_values)
             .map_err(|error| canonical_codec_storage_error(&error))?;
-        if covered_values_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
-            return Err(StorageValueError::LimitExceeded);
-        }
-        let record = Self {
+        Self::from_body(
             key,
             schema_binding,
-            legacy_key_binding: None,
-            covered_values,
-            covered_values_encoded: Arc::from(covered_values_encoded),
+            None,
+            CanonicalRecordBody {
+                fields: RecordFields::Owned(covered_values),
+                encoded: Arc::from(encoded),
+            },
             partition_key,
-            provider_encoded: ProviderIndexEncodedCaptureV1::default(),
-        };
-        let _ = record.semantic_bytes()?;
-        Ok(record)
+        )
     }
 
-    /// Constructs a bounded canonical current index-entry record from already
-    /// proved canonical covered values.
-    ///
-    /// Identical to [`Self::new`] except that the canonical encoding is the
-    /// exact buffer [`VerifiedCanonicalRecordV1::verify`] already proved
-    /// byte-identical to the stored bytes, so the same record is not encoded a
-    /// second time. Every check [`Self::new`] performs is preserved.
-    pub(crate) fn from_verified_canonical_covered_values(
+    pub(crate) fn from_encoded_cover(
         key: IndexEntryKey,
         schema_binding: crate::DurableIndexSchemaBindingV1,
-        covered_values: VerifiedCanonicalRecordV1,
+        covered: Vec<u8>,
         partition_key: PartitionKey,
     ) -> Result<Self, StorageValueError> {
-        if schema_binding.index_id() != key.index_id() {
-            return Err(StorageValueError::IdentityMismatch);
-        }
-        let (covered_values, covered_values_encoded) = covered_values.into_parts();
-        if covered_values_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
-            return Err(StorageValueError::LimitExceeded);
-        }
-        let record = Self {
+        Self::from_body(
             key,
             schema_binding,
-            legacy_key_binding: None,
-            covered_values,
-            covered_values_encoded: Arc::from(covered_values_encoded),
+            None,
+            CanonicalRecordBody::from_encoded(covered)?,
             partition_key,
-            provider_encoded: ProviderIndexEncodedCaptureV1::default(),
-        };
-        let _ = record.semantic_bytes()?;
-        Ok(record)
+        )
     }
 
-    pub(crate) fn from_legacy_verified_canonical_covered_values(
+    pub(crate) fn from_legacy_encoded_cover(
         key: IndexEntryKey,
         legacy_key_binding: DurableKeySchemaBindingV1,
-        covered_values: VerifiedCanonicalRecordV1,
+        covered: Vec<u8>,
         partition_key: PartitionKey,
     ) -> Result<Self, StorageValueError> {
-        let (covered_values, covered_values_encoded) = covered_values.into_parts();
-        if covered_values_encoded.len() > MAX_CANONICAL_DOCUMENT_BYTES {
-            return Err(StorageValueError::LimitExceeded);
-        }
         let schema_binding = crate::DurableIndexSchemaBindingV1::new(
             legacy_key_binding.lineage().clone(),
             riffdb_types::EntityTypeId::new(1).expect("non-zero placeholder entity id"),
             key.index_id(),
             crate::IndexLayoutEpoch::new(std::num::NonZeroU64::MIN),
         );
+        Self::from_body(
+            key,
+            schema_binding,
+            Some(legacy_key_binding),
+            CanonicalRecordBody::from_encoded(covered)?,
+            partition_key,
+        )
+    }
+
+    fn from_body(
+        key: IndexEntryKey,
+        schema_binding: crate::DurableIndexSchemaBindingV1,
+        legacy_key_binding: Option<DurableKeySchemaBindingV1>,
+        covered: CanonicalRecordBody,
+        partition_key: PartitionKey,
+    ) -> Result<Self, StorageValueError> {
+        if schema_binding.index_id() != key.index_id() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         let record = Self {
             key,
             schema_binding,
-            legacy_key_binding: Some(legacy_key_binding),
-            covered_values,
-            covered_values_encoded: Arc::from(covered_values_encoded),
+            legacy_key_binding,
+            covered,
             partition_key,
             provider_encoded: ProviderIndexEncodedCaptureV1::default(),
         };
@@ -480,28 +588,35 @@ impl StoredIndexEntryV2 {
         self.legacy_key_binding.as_ref()
     }
 
+    /// Whether the durable covering values have been materialized.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn test_has_materialized_cover(&self) -> bool {
+        self.covered.is_materialized()
+    }
+
     /// Borrows the complete canonical covered-value record.
     #[must_use]
-    pub const fn covered_values(&self) -> &CanonicalRecord {
-        &self.covered_values
+    pub fn covered_values(&self) -> &CanonicalRecord {
+        self.covered.fields()
     }
 
     /// Consumes the checked entry and moves out its canonical covered values.
     #[must_use]
     pub fn into_covered_values(self) -> CanonicalRecord {
-        self.covered_values
+        self.covered.into_owned_parts().0
     }
 
     /// Returns the checked canonical encoding length retained at construction.
     #[must_use]
     pub fn covered_values_encoded_len(&self) -> usize {
-        self.covered_values_encoded.len()
+        self.covered.encoded.len()
     }
 
     /// Borrows the canonical bytes sealed with the semantic record.
     #[must_use]
     pub fn covered_values_encoded(&self) -> &[u8] {
-        &self.covered_values_encoded
+        &self.covered.encoded
     }
 
     /// Borrows the exact canonical logical partition stored with this row.
@@ -511,7 +626,7 @@ impl StoredIndexEntryV2 {
     }
 
     pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
-        let covered_bytes = framed_bytes(self.covered_values_encoded.len())?;
+        let covered_bytes = framed_bytes(self.covered.encoded.len())?;
         let binding_bytes = match &self.legacy_key_binding {
             Some(legacy) => legacy.semantic_bytes()?,
             None => self.schema_binding.semantic_bytes()?,
@@ -1104,6 +1219,15 @@ impl StoredOutcomeV1 {
         self
     }
 
+    pub(crate) fn with_causal_rank(mut self, rank: u32) -> Result<Self, StorageValueError> {
+        self.causation = Some(
+            self.causation
+                .ok_or(StorageValueError::InvalidShape)?
+                .with_released_event_rank(rank)?,
+        );
+        Ok(self)
+    }
+
     /// Upgrades one decoded V1 base into its V2 causal successor.
     pub fn with_causation(
         mut self,
@@ -1138,7 +1262,12 @@ impl StoredOutcomeV1 {
             &self.conflict_hashes,
             &self.declared_outcome,
             &self.admitted_claims,
-        )?;
+        )?
+        .checked_add(self.causation.map_or(
+            0,
+            crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+        ))
+        .ok_or(StorageValueError::SizeOverflow)?;
         if self.service_values.is_empty() {
             return Ok(base);
         }
@@ -1156,8 +1285,7 @@ impl StoredOutcomeV1 {
 pub struct StoredDurableEventV1 {
     event_id: EventId,
     event_type_id: EventTypeId,
-    payload: Arc<CanonicalRecord>,
-    payload_encoded: Arc<[u8]>,
+    payload: CanonicalRecordBody,
     event_hash: EventHash,
     policy_anchor: Option<StoredEventPolicyAnchorV1>,
 }
@@ -1229,8 +1357,7 @@ impl StoredEventPolicyAnchorV1 {
 pub struct StoredDurableEventV2 {
     event_id: EventId,
     event_type_id: EventTypeId,
-    payload: Arc<CanonicalRecord>,
-    payload_encoded: Arc<[u8]>,
+    payload: CanonicalRecordBody,
     event_hash: EventHash,
     policy_anchor: StoredEventPolicyAnchorV1,
 }
@@ -1244,19 +1371,51 @@ impl StoredDurableEventV2 {
         event_hash: EventHash,
         policy_anchor: StoredEventPolicyAnchorV1,
     ) -> Result<Self, StorageValueError> {
-        if policy_anchor.event_type_id() != event_type_id {
-            return Err(StorageValueError::IdentityMismatch);
-        }
-        let payload_encoded = encode_canonical_record(&payload)
-            .map_err(|error| canonical_codec_storage_error(&error))?;
-        if derive_event_hash_v2(event_id, event_type_id, &payload, &policy_anchor)? != event_hash {
+        Self::from_payload(
+            event_id,
+            event_type_id,
+            CanonicalRecordBody::from_record(payload)?,
+            event_hash,
+            policy_anchor,
+        )
+    }
+
+    pub(crate) fn from_encoded_payload(
+        event_id: EventId,
+        event_type_id: EventTypeId,
+        payload: Vec<u8>,
+        event_hash: EventHash,
+        policy_anchor: StoredEventPolicyAnchorV1,
+    ) -> Result<Self, StorageValueError> {
+        Self::from_payload(
+            event_id,
+            event_type_id,
+            CanonicalRecordBody::from_encoded(payload)?,
+            event_hash,
+            policy_anchor,
+        )
+    }
+
+    fn from_payload(
+        event_id: EventId,
+        event_type_id: EventTypeId,
+        payload: CanonicalRecordBody,
+        event_hash: EventHash,
+        policy_anchor: StoredEventPolicyAnchorV1,
+    ) -> Result<Self, StorageValueError> {
+        if hash_event(&canonical_event_preimage_encoded_v2(
+            event_id,
+            event_type_id,
+            &payload.encoded,
+            &policy_anchor,
+        )?) != event_hash
+        {
             return Err(StorageValueError::IdentityMismatch);
         }
         let value = Self {
             event_id,
             event_type_id,
-            payload: Arc::new(payload),
-            payload_encoded: Arc::from(payload_encoded),
+            payload,
             event_hash,
             policy_anchor,
         };
@@ -1279,13 +1438,13 @@ impl StoredDurableEventV2 {
     /// Complete canonical event payload.
     #[must_use]
     pub fn payload(&self) -> &CanonicalRecord {
-        &self.payload
+        self.payload.fields()
     }
 
     /// Canonical payload bytes retained at construction.
     #[must_use]
     pub fn payload_encoded(&self) -> &[u8] {
-        &self.payload_encoded
+        &self.payload.encoded
     }
 
     /// Domain-separated hash binding payload and policy anchor.
@@ -1302,19 +1461,19 @@ impl StoredDurableEventV2 {
 
     /// Converts the version-specific wire semantic into the common command graph.
     pub fn into_common(self) -> Result<StoredDurableEventV1, StorageValueError> {
-        StoredDurableEventV1::new_anchored(
-            self.event_id,
-            self.event_type_id,
-            (*self.payload).clone(),
-            self.event_hash,
-            self.policy_anchor,
-        )
+        Ok(StoredDurableEventV1 {
+            event_id: self.event_id,
+            event_type_id: self.event_type_id,
+            payload: self.payload,
+            event_hash: self.event_hash,
+            policy_anchor: Some(self.policy_anchor),
+        })
     }
 
     fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
         stored_event_semantic_bytes(
             self.event_type_id,
-            self.payload_encoded.len(),
+            self.payload.encoded.len(),
             Some(&self.policy_anchor),
         )
     }
@@ -1524,16 +1683,46 @@ impl StoredDurableEventV1 {
         payload: CanonicalRecord,
         event_hash: EventHash,
     ) -> Result<Self, StorageValueError> {
-        let payload_encoded = encode_canonical_record(&payload)
-            .map_err(|error| canonical_codec_storage_error(&error))?;
-        if derive_event_hash_v1(event_id, event_type_id, &payload)? != event_hash {
+        Self::from_payload(
+            event_id,
+            event_type_id,
+            CanonicalRecordBody::from_record(payload)?,
+            event_hash,
+        )
+    }
+
+    pub(crate) fn from_encoded_payload(
+        event_id: EventId,
+        event_type_id: EventTypeId,
+        payload: Vec<u8>,
+        event_hash: EventHash,
+    ) -> Result<Self, StorageValueError> {
+        Self::from_payload(
+            event_id,
+            event_type_id,
+            CanonicalRecordBody::from_encoded(payload)?,
+            event_hash,
+        )
+    }
+
+    fn from_payload(
+        event_id: EventId,
+        event_type_id: EventTypeId,
+        payload: CanonicalRecordBody,
+        event_hash: EventHash,
+    ) -> Result<Self, StorageValueError> {
+        if hash_event(&canonical_event_preimage_encoded_v1(
+            event_id,
+            event_type_id,
+            &payload.encoded,
+        )?) != event_hash
+        {
             return Err(StorageValueError::IdentityMismatch);
         }
         Ok(Self {
             event_id,
             event_type_id,
-            payload: Arc::new(payload),
-            payload_encoded: Arc::from(payload_encoded),
+            payload,
             event_hash,
             policy_anchor: None,
         })
@@ -1548,24 +1737,8 @@ impl StoredDurableEventV1 {
         event_hash: EventHash,
         policy_anchor: StoredEventPolicyAnchorV1,
     ) -> Result<Self, StorageValueError> {
-        if policy_anchor.event_type_id() != event_type_id
-            || derive_event_hash_v2(event_id, event_type_id, &payload, &policy_anchor)?
-                != event_hash
-        {
-            return Err(StorageValueError::IdentityMismatch);
-        }
-        let payload_encoded = encode_canonical_record(&payload)
-            .map_err(|error| canonical_codec_storage_error(&error))?;
-        let value = Self {
-            event_id,
-            event_type_id,
-            payload: Arc::new(payload),
-            payload_encoded: Arc::from(payload_encoded),
-            event_hash,
-            policy_anchor: Some(policy_anchor),
-        };
-        value.semantic_bytes()?;
-        Ok(value)
+        StoredDurableEventV2::new(event_id, event_type_id, payload, event_hash, policy_anchor)?
+            .into_common()
     }
 
     /// Returns the stable commit-sequence and ordinal identity.
@@ -1580,22 +1753,29 @@ impl StoredDurableEventV1 {
         self.event_type_id
     }
 
+    /// Whether the durable event's business payload was materialized.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn test_has_materialized_payload(&self) -> bool {
+        self.payload.is_materialized()
+    }
+
     /// Borrows the complete canonical event payload.
     #[must_use]
     pub fn payload(&self) -> &CanonicalRecord {
-        &self.payload
+        self.payload.fields()
     }
 
     /// Returns the checked canonical encoding length retained at construction.
     #[must_use]
     pub fn payload_encoded_len(&self) -> usize {
-        self.payload_encoded.len()
+        self.payload.encoded.len()
     }
 
     /// Borrows the canonical bytes sealed with the semantic record.
     #[must_use]
     pub fn payload_encoded(&self) -> &[u8] {
-        &self.payload_encoded
+        &self.payload.encoded
     }
 
     /// Returns the domain-separated canonical event hash.
@@ -1610,10 +1790,22 @@ impl StoredDurableEventV1 {
         self.policy_anchor.as_ref()
     }
 
+    /// Borrows the verified payload into the anchored wire semantic.
+    #[doc(hidden)]
+    pub fn to_anchored(&self) -> Option<StoredDurableEventV2> {
+        Some(StoredDurableEventV2 {
+            event_id: self.event_id,
+            event_type_id: self.event_type_id,
+            payload: self.payload.clone(),
+            event_hash: self.event_hash,
+            policy_anchor: self.policy_anchor.clone()?,
+        })
+    }
+
     fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
         stored_event_semantic_bytes(
             self.event_type_id,
-            self.payload_encoded.len(),
+            self.payload.encoded.len(),
             self.policy_anchor.as_ref(),
         )
     }
@@ -1643,6 +1835,14 @@ fn canonical_event_preimage_v1(
 ) -> Result<Vec<u8>, StorageValueError> {
     let payload_bytes =
         encode_canonical_record(payload).map_err(|error| canonical_codec_storage_error(&error))?;
+    canonical_event_preimage_encoded_v1(event_id, event_type_id, &payload_bytes)
+}
+
+fn canonical_event_preimage_encoded_v1(
+    event_id: EventId,
+    event_type_id: EventTypeId,
+    payload_bytes: &[u8],
+) -> Result<Vec<u8>, StorageValueError> {
     let payload_length =
         u32::try_from(payload_bytes.len()).map_err(|_| StorageValueError::LimitExceeded)?;
     let preimage_capacity = 12usize
@@ -1654,7 +1854,7 @@ fn canonical_event_preimage_v1(
     preimage.extend_from_slice(&event_id.to_be_bytes());
     preimage.extend_from_slice(&event_type_id.to_be_bytes());
     preimage.extend_from_slice(&payload_length.to_be_bytes());
-    preimage.extend_from_slice(&payload_bytes);
+    preimage.extend_from_slice(payload_bytes);
     Ok(preimage)
 }
 
@@ -1679,11 +1879,20 @@ fn canonical_event_preimage_v2(
     payload: &CanonicalRecord,
     policy_anchor: &StoredEventPolicyAnchorV1,
 ) -> Result<Vec<u8>, StorageValueError> {
+    let payload_bytes =
+        encode_canonical_record(payload).map_err(|error| canonical_codec_storage_error(&error))?;
+    canonical_event_preimage_encoded_v2(event_id, event_type_id, &payload_bytes, policy_anchor)
+}
+
+fn canonical_event_preimage_encoded_v2(
+    event_id: EventId,
+    event_type_id: EventTypeId,
+    payload_bytes: &[u8],
+    policy_anchor: &StoredEventPolicyAnchorV1,
+) -> Result<Vec<u8>, StorageValueError> {
     if policy_anchor.event_type_id() != event_type_id {
         return Err(StorageValueError::IdentityMismatch);
     }
-    let payload_bytes =
-        encode_canonical_record(payload).map_err(|error| canonical_codec_storage_error(&error))?;
     let payload_length =
         u32::try_from(payload_bytes.len()).map_err(|_| StorageValueError::LimitExceeded)?;
     let lineage = policy_anchor.contract().lineage().as_bytes();
@@ -1706,7 +1915,7 @@ fn canonical_event_preimage_v2(
     preimage.extend_from_slice(&event_id.to_be_bytes());
     preimage.extend_from_slice(&event_type_id.to_be_bytes());
     preimage.extend_from_slice(&payload_length.to_be_bytes());
-    preimage.extend_from_slice(&payload_bytes);
+    preimage.extend_from_slice(payload_bytes);
     preimage.extend_from_slice(&lineage_length.to_be_bytes());
     preimage.extend_from_slice(lineage);
     preimage.extend_from_slice(
@@ -2504,8 +2713,20 @@ impl EncodedWriteSetUpperBound {
         classes: CommandWriteClassBreakdownV1,
         frame: CommandFrameBoundV1,
     ) -> Result<Self, StorageValueError> {
+        Self::new_with_frame_and_selection_reserve(classes, frame, 0)
+    }
+
+    pub(crate) fn new_with_frame_and_selection_reserve(
+        classes: CommandWriteClassBreakdownV1,
+        frame: CommandFrameBoundV1,
+        selection_reserve: usize,
+    ) -> Result<Self, StorageValueError> {
         let total = classes.total()?;
-        if total == 0 || total > MAX_COMMAND_WRITE_BYTES || frame.payload_bytes() < total {
+        if total == 0
+            || classes.commit() < selection_reserve
+            || total - selection_reserve > MAX_COMMAND_WRITE_BYTES
+            || frame.payload_bytes() < total
+        {
             return Err(StorageValueError::LimitExceeded);
         }
         Ok(Self {
@@ -2812,6 +3033,7 @@ pub struct CommandWriteSetPlanV1(Arc<CommandWriteSetPlanInnerV1>);
 #[derive(Eq, PartialEq)]
 struct CommandWriteSetPlanInnerV1 {
     intent: CommitIntent,
+    outcome_causation: Option<crate::StoredCommandCausationV1>,
     affected_targets: AffectedIndexEpochTargets,
     affected_current: AffectedEpochCurrentState,
     index_entries: Vec<IndexEntryMutationV1>,
@@ -2890,6 +3112,7 @@ impl CommandWriteSetPlanV1 {
             semantic_classes: _,
         } = shape;
         Self(Arc::new(CommandWriteSetPlanInnerV1 {
+            outcome_causation: intent.pending().causation(),
             intent,
             affected_targets,
             affected_current,
@@ -2899,6 +3122,33 @@ impl CommandWriteSetPlanV1 {
             cascade_semantics,
             charge,
         }))
+    }
+
+    /// Freezes the writer-checked released rank without changing the original
+    /// admission. The original optional rank slot reserves the same work
+    /// whether the cause remains visible or is omitted from the response.
+    #[doc(hidden)]
+    pub fn with_checked_outcome_causation(
+        mut self,
+        cause: Option<crate::StoredCommandCausationV1>,
+    ) -> Result<Self, StorageValueError> {
+        let plan = Arc::get_mut(&mut self.0).ok_or(StorageValueError::InvalidShape)?;
+        let original = plan.intent.pending().causation();
+        let identity = crate::StoredCommandCausationV1::durable_identity;
+        let rank = crate::StoredCommandCausationV1::released_event_rank;
+        if original.map(identity) != cause.map(identity)
+            || (original.and_then(rank).is_none() && cause.and_then(rank).is_some())
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        plan.outcome_causation = cause;
+        Ok(self)
+    }
+
+    /// The exact causal identity and released rank authorized for the outcome.
+    #[must_use]
+    pub fn outcome_causation(&self) -> Option<crate::StoredCommandCausationV1> {
+        self.0.outcome_causation
     }
 
     /// Borrows the exact retained candidate intent used for every derivation.
@@ -3208,7 +3458,7 @@ impl AtomicCommandRecordSet {
             || expected_pending.actor() != stored_outcome.actor()
             || expected_pending.logical_time() != stored_outcome.logical_time()
             || expected_pending.provenance_claims() != stored_outcome.admitted_claims()
-            || expected_pending.causation() != stored_outcome.causation()
+            || write_plan.outcome_causation() != stored_outcome.causation()
             || expected_pending.service_values() != stored_outcome.service_values()
             || expected_pending.partition_key() != stored_outcome.partition_key()
             || hash_partition_key(expected_pending.partition_key().as_bytes())
@@ -3246,7 +3496,10 @@ impl AtomicCommandRecordSet {
             || provenance.conflict_hashes() != commit.conflict_hashes()
             || provenance.outcome_id() != commit.declared_outcome().outcome_id()
             || provenance.admitted_claims() != stored_outcome.admitted_claims()
-            || provenance.causation() != stored_outcome.causation()
+            || provenance.causation()
+                != stored_outcome
+                    .causation()
+                    .map(crate::StoredCommandCausationV1::durable_identity)
             || stored_outcome.provenance_id() != write_plan.intent().provenance_id()
             || stored_outcome.partition_hash() != write_plan.intent().partition_hash()
             || stored_outcome.conflict_hashes() != write_plan.intent().conflict_hashes()
@@ -4071,7 +4324,12 @@ fn projected_atomic_semantic_breakdown(
         intent.conflict_hashes(),
         evaluated.outcome(),
         pending.provenance_claims(),
-    )?;
+    )?
+    .checked_add(pending.causation().map_or(
+        0,
+        crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+    ))
+    .ok_or(StorageValueError::SizeOverflow)?;
     if !pending.service_values().is_empty() {
         outcome_bytes = outcome_bytes
             .checked_add(framed_bytes(
@@ -4238,7 +4496,22 @@ fn atomic_semantic_breakdown(
         cascade.entities.charge(entity_bytes)?,
         cascade.index_entries.charge(index_bytes)?,
         cascade.index_epochs.charge(epoch_bytes)?,
-        outcome.semantic_bytes()?,
+        outcome
+            .semantic_bytes()?
+            .checked_add(
+                expected_pending
+                    .causation()
+                    .map_or(
+                        0,
+                        crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+                    )
+                    .checked_sub(outcome.causation().map_or(
+                        0,
+                        crate::StoredCommandCausationV1::released_rank_semantic_bytes,
+                    ))
+                    .ok_or(StorageValueError::InvalidShape)?,
+            )
+            .ok_or(StorageValueError::SizeOverflow)?,
         event_bytes,
         outbox_bytes,
         cascade.provenance.charge(provenance.semantic_bytes()?)?,
@@ -4246,8 +4519,8 @@ fn atomic_semantic_breakdown(
     )
 }
 
-/// One semantic class's held hidden cascade bytes, withheld, and its
-/// relationships' reserve, charged in their place (ADR-0424 Amendment 7).
+/// One semantic class's hidden bytes withheld and any fixed cascade reserve
+/// charged in their place (ADR-0424 Amendment 7, ADR-0427 decision 7).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct WithheldClassCharge {
     withheld: usize,
@@ -4280,9 +4553,8 @@ impl WithheldClassCharge {
     }
 }
 
-/// A command's semantic charge for its held hidden cascade children: what
-/// each class withholds and what each relationship's reserve charges in its
-/// place, fixed before any sequence so the staged charge equals it.
+/// Hidden evidence withheld from the semantic write classes and the fixed
+/// cascade charges. Staging uses the same adjustments as presequence sizing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct CascadeSemanticChargeV1 {
     entities: WithheldClassCharge,
@@ -4301,6 +4573,20 @@ impl CascadeSemanticChargeV1 {
         withholding: &crate::CascadeWithholdingV1,
     ) -> Result<Self, StorageValueError> {
         let mut charge = Self::default();
+        let evaluated = intent.evaluated();
+        let validation = evaluated.validation_request();
+        if validation.selection_dependency_reserve().is_some() {
+            for target in validation.selection_only_targets() {
+                let expected = evaluated
+                    .read_dependencies()
+                    .entity_expectation(target)
+                    .ok_or(StorageValueError::IdentityMismatch)?;
+                charge.commit.withhold(read_dependency_semantic_bytes(
+                    target.key().as_bytes().len(),
+                    matches!(expected, ExpectedEntityState::Present(_)),
+                )?)?;
+            }
+        }
         let reserve = withholding.reserve();
         if reserve.is_empty() {
             return Ok(charge);
@@ -4312,9 +4598,8 @@ impl CascadeSemanticChargeV1 {
             vector_evidence,
             withholding,
         )?;
-        let evaluated = intent.evaluated();
         let binding = evaluated.post_image_schema_binding();
-        let hidden = evaluated.validation_request().hidden_cascade_targets();
+        let hidden = validation.hidden_cascade_targets();
         for (mutation, _) in evaluated
             .mutations()
             .iter()

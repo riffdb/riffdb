@@ -1130,8 +1130,8 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
         .count();
     assert_eq!(
         (event_resolutions, contextual_resolutions),
-        (4, 1),
-        "expected four event row-policy resolution sites and one contextual hydration resolution site"
+        (5, 1),
+        "expected five event row-policy resolution sites, including position mapping, and one contextual hydration resolution site"
     );
     for marker in [
         "resolve_authorized_event_row_policy_context(",
@@ -1225,10 +1225,15 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
         .split_once("self.authorized_now()?")
         .expect("execute_current revalidates authorization after query execution")
         .0;
+    let recheck = err_arm
+        .find("self.current_definition_matches().await?")
+        .expect("execution error retests the live query definition");
+    let map_error = err_arm
+        .find("return Err(match error {")
+        .expect("execution error maps to a typed live query closure");
     assert!(
-        err_arm.find("self.current_definition_matches().await?")
-            < err_arm.find("map_live_execution(error)"),
-        "execute_current error path must recheck current_definition_matches before map_live_execution"
+        recheck < map_error,
+        "the definition check precedes the closure"
     );
 
     let event_tail = EVENT_SOURCE

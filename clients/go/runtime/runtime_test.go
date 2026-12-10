@@ -891,6 +891,30 @@ func TestDecodeApplicationErrorEnforcesClosedIdempotencyDiagnostic(t *testing.T)
 	}
 }
 
+// req: RAP-007
+func TestDriverErrorKeepsClosedExecutionResource(t *testing.T) {
+	body := []byte(`{"type":"error","code":"RDB-COMMAND-0102","category":"execution","operation":"ExecuteQuery","symbol_path":[],"resource":"hidden work ceiling","message":"hidden work ceiling reached","retryability":"not_retryable","recovery_action":"correct_request","outcome_uncertain":false}`)
+	appError, err := decodeApplicationError(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	details, err := json.Marshal(appError.Details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(details), `"Resource":"hidden work ceiling"`) {
+		t.Fatalf("decoded details dropped the closed resource: %s", details)
+	}
+	for _, invalid := range [][]byte{
+		[]byte(strings.Replace(string(body), `"resource":"hidden work ceiling"`, `"resource":"unregistered"`, 1)),
+		[]byte(strings.Replace(string(body), "RDB-COMMAND-0102", "RDB-INPUT-0101", 1)),
+	} {
+		if _, err := decodeApplicationError(invalid); err == nil {
+			t.Fatal("accepted an invalid execution resource")
+		}
+	}
+}
+
 // req: GEN-005, DRV-007
 func TestApplicationUUIDIsAnyCanonicalLowercaseText(t *testing.T) {
 	operation := Operation{Name: "op", InputSchemaHash: testHash}

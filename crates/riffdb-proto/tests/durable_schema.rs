@@ -718,7 +718,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.enum_type.len())
             .sum::<usize>(),
-        32
+        33
     );
     assert!(
         descriptors
@@ -1734,14 +1734,18 @@ fn semantic_optional_wire_presence_is_exact() {
         "StoredColumnarProjectionGenerationV1.snapshot_frontier",
         "StoredCommittedEntityTransitionV1.prior_transition_hash",
         "StoredCommandAuditInvocationV1.approval_id",
+        "StoredCommandCapsuleV9.released_causing_event_rank",
         "StoredContractMigrationJournalV1.exclusive_cursor",
         "StoredContractMigrationJournalV1.frozen_application_frontier",
         "StoredContractMigrationJournalV1.previous_journal_hash",
         "StoredContractMigrationRecordV1.approval_id",
         "StoredContractMigrationRecordV1.predecessor_application_frontier",
         "StoredContractMigrationRecordV1.successor_application_frontier",
+        "StoredExecutionFailedV4.resource",
         "StoredHistoryTombstoneV1.previous_tombstone_hash",
         "StoredIndexGenerationTransitionV1.prior_generation",
+        "StoredOutcomeV4.released_causing_event_rank",
+        "StoredPendingAdmissionV4.released_causing_event_rank",
         "StoredProjectionControlV1.published_apply_mode",
         "StoredQueryModuleAdministrationV1.approval_id",
         "StoredPrimaryFenceAdministrationV1.approval_id",
@@ -2062,6 +2066,7 @@ fn closed_oneof_and_enum_registries_are_exact() {
             ("ServiceOperationV1", "SERVICE_OPERATION_UNSPECIFIED=0,SERVICE_OPERATION_VALIDATE_CONTRACT=1,SERVICE_OPERATION_EXPLAIN_COMMAND=2,SERVICE_OPERATION_DEPLOY_CONTRACT=3,SERVICE_OPERATION_GET_ACTIVE_CONTRACT=4,SERVICE_OPERATION_GET_CONTRACT_VERSION=5,SERVICE_OPERATION_EXECUTE_COMMAND=6,SERVICE_OPERATION_RESOLVE_COMMAND_OUTCOME=7,SERVICE_OPERATION_GET_ENTITY=8,SERVICE_OPERATION_SCAN_INDEX=9,SERVICE_OPERATION_QUERY_PROJECTION=10,SERVICE_OPERATION_GET_PROJECTION_STATUS=11,SERVICE_OPERATION_GET_COMMIT=12,SERVICE_OPERATION_SCAN_COMMITS=13,SERVICE_OPERATION_SUBSCRIBE_TO_COMMITS=14,SERVICE_OPERATION_TRACE_PROVENANCE=15,SERVICE_OPERATION_GET_HEALTH=16,SERVICE_OPERATION_GET_STATISTICS=17,SERVICE_OPERATION_CREATE_CAPABILITY=18,SERVICE_OPERATION_REVOKE_CAPABILITY=19,SERVICE_OPERATION_LIST_PENDING_OUTBOX_DELIVERIES=20,SERVICE_OPERATION_DISCOVER_COMMAND_TOOLS=21,SERVICE_OPERATION_DISCOVER_RESOURCES=22,SERVICE_OPERATION_DESCRIBE_CONTRACT=23,SERVICE_OPERATION_CHECK_QUERY=24,SERVICE_OPERATION_EXPLAIN_QUERY=25,SERVICE_OPERATION_EXECUTE_QUERY=26,SERVICE_OPERATION_DEPLOY_QUERY_MODULE=27"),
             ("StoredCleanCloseLifecycleStateV1", "STORED_CLEAN_CLOSE_LIFECYCLE_STATE_V1_UNSPECIFIED=0,STORED_CLEAN_CLOSE_LIFECYCLE_STATE_V1_DIRTY=1,STORED_CLEAN_CLOSE_LIFECYCLE_STATE_V1_CLEAN=2"),
             ("StoredCommandAuditMemberV1", "STORED_COMMAND_AUDIT_MEMBER_UNSPECIFIED=0,STORED_COMMAND_AUDIT_MEMBER_STARTED=1,STORED_COMMAND_AUDIT_MEMBER_TERMINAL=2"),
+            ("StoredExecutionResourceV1", "STORED_EXECUTION_RESOURCE_V1_UNSPECIFIED=0,STORED_EXECUTION_RESOURCE_V1_HIDDEN_WORK_CEILING=1"),
             ("StoredVectorProjectionLifecycleV1", "STORED_VECTOR_PROJECTION_LIFECYCLE_V1_UNSPECIFIED=0,STORED_VECTOR_PROJECTION_LIFECYCLE_V1_BUILDING=1,STORED_VECTOR_PROJECTION_LIFECYCLE_V1_READY=2,STORED_VECTOR_PROJECTION_LIFECYCLE_V1_REBUILD_REQUIRED=3,STORED_VECTOR_PROJECTION_LIFECYCLE_V1_REBUILDING=4,STORED_VECTOR_PROJECTION_LIFECYCLE_V1_INVALID=5"),
             ("StoredVectorProjectionRebuildReasonV1", "STORED_VECTOR_PROJECTION_REBUILD_REASON_V1_UNSPECIFIED=0,STORED_VECTOR_PROJECTION_REBUILD_REASON_V1_REPLAY_AGE=1,STORED_VECTOR_PROJECTION_REBUILD_REASON_V1_REPLAY_BYTES=2,STORED_VECTOR_PROJECTION_REBUILD_REASON_V1_REPLAY_BACKLOG=3,STORED_VECTOR_PROJECTION_REBUILD_REASON_V1_DEFINITION_CHANGED=4"),
         ]

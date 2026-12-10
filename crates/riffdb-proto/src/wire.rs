@@ -84,6 +84,10 @@ impl<'a> Cursor<'a> {
         self.position == self.input.len()
     }
 
+    pub(crate) const fn position(&self) -> usize {
+        self.position
+    }
+
     pub(crate) fn next(&mut self) -> Result<Option<Field<'a>>, PreflightError> {
         if self.position == self.input.len() {
             return Ok(None);

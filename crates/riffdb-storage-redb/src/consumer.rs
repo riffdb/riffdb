@@ -8,13 +8,14 @@ use riffdb_storage_api::{
     CoordinatedConsumerLeaseV1, EntityTarget, EvaluatedEventConsumerTransitionV1,
     EventConsumerIdentityV1, EventConsumerRepository, EventConsumerSnapshotV1,
     EventConsumerTransitionResultV1, EventConsumerTransitionV1, EventPolicyAdmissionFenceV1,
-    EventRouteContinuationV1, EventRoutePageLimit, EventRouteScanRequestV1, EventRouteScanV1,
-    EventRouteUpperFenceV1, ExpectedConsumerDeliveryV1, IdempotencyIdentity,
-    MAX_CONSUMER_BATCH_ITEMS, MAX_CONSUMER_DELIVERY_RECORDS, MAX_CONSUMER_IN_FLIGHT,
-    MAX_CONSUMER_SPARSE_RESOLUTIONS, MAX_EVENT_CONSUMERS, PartitionEventRouteReader,
-    PolicyAuthorizedEventReplayItemV1, PreparedConsumerResolutionV1, StorageError,
-    StorageErrorKind, StoredCommitRecordV1, StoredDurableEventV1, StoredEntityRecordV1,
-    StoredEventConsumerDeliveryV1, StoredEventConsumerV1, StoredOutcomeV1,
+    EventPolicyAdmissionObservationV1, EventRouteContinuationV1, EventRoutePageLimit,
+    EventRouteScanRequestV1, EventRouteScanV1, EventRouteUpperFenceV1, ExpectedConsumerDeliveryV1,
+    IdempotencyIdentity, MAX_CONSUMER_BATCH_ITEMS, MAX_CONSUMER_DELIVERY_RECORDS,
+    MAX_CONSUMER_IN_FLIGHT, MAX_EVENT_CONSUMERS, MAX_EVENT_POLICY_ADMISSION_OBSERVATIONS_V1,
+    PartitionEventRouteReader, PolicyAuthorizedEventReplayItemV1, PreparedConsumerResolutionV1,
+    PreparedEventConsumerLeaseV1, ProtectedEventReplayCutoffV1, ProtectedEventReplayWork,
+    StorageError, StorageErrorKind, StoredCommitRecordV1, StoredDurableEventV1,
+    StoredEntityRecordV1, StoredEventConsumerDeliveryV1, StoredEventConsumerV1, StoredOutcomeV1,
     StoredProvenanceRecordV1, evaluate_consumer_lease_validation,
     evaluate_event_consumer_transition, normalize_consumer_recovery,
     prepare_consumer_acknowledgement_batch, prepare_consumer_resolution,
@@ -22,7 +23,7 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     CommitSequence, DatabaseId, EventConsumerIdentityHash, EventDeliveryAttempt, EventId,
-    EventLeaseToken, EventTypeId, PartitionKeyHash, ProvenanceId, Timestamp,
+    EventLeaseToken, EventRankPrefixV1, PartitionKeyHash, ProvenanceId, Timestamp,
 };
 
 use crate::codec::{
@@ -43,52 +44,22 @@ use crate::keys::{
 use crate::layout::META_DATABASE_ID;
 use crate::store::RedbOperationalPorts;
 
-/// Maximum raw partition-route candidates examined by one protected replay:
-/// the fixed 1,024-candidate work ceiling of the domain-events contract.
-pub const MAX_PROTECTED_EVENT_REPLAY_CANDIDATES: u16 = 1024;
-
-/// The raw route candidates one protected replay may examine.
-///
-/// This is a work ceiling, not a storage scan page: the candidates are read in
-/// route pages within the generic scan page bound, up to this many in all.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProtectedEventReplayCandidateLimitV1(std::num::NonZeroU16);
-
-impl ProtectedEventReplayCandidateLimitV1 {
-    /// The fixed ceiling, [`MAX_PROTECTED_EVENT_REPLAY_CANDIDATES`].
-    #[must_use]
-    pub const fn maximum() -> Self {
-        match std::num::NonZeroU16::new(MAX_PROTECTED_EVENT_REPLAY_CANDIDATES) {
-            Some(value) => Self(value),
-            // The ceiling is a nonzero constant; the smallest bound is the
-            // safe answer if it were ever edited to zero.
-            None => Self(std::num::NonZeroU16::MIN),
-        }
-    }
-
-    /// The checked candidate count.
-    #[must_use]
-    pub const fn get(self) -> std::num::NonZeroU16 {
-        self.0
-    }
-}
-
 /// Move-only protected replay request evaluated at one redb safe point.
 pub struct ProtectedEventReplayV1 {
     /// Exact first or continuing storage route selected by the catalog.
     pub scan_request: EventRouteScanRequestV1,
-    /// Stable event type selected by the catalog-resolved symbolic operation.
-    pub event_type_id: EventTypeId,
+    /// Exact work state used to authorize the same scan prefix.
+    pub work: ProtectedEventReplayWork,
+    /// Checked extent of the route scan and its shared causal work.
+    pub cutoff: ProtectedEventReplayCutoffV1,
     /// Maximum visible events returned.
     pub return_limit: EventRoutePageLimit,
-    /// Maximum raw route candidates examined.
-    pub candidate_limit: ProtectedEventReplayCandidateLimitV1,
     /// Current durable history incarnation.
     pub history_incarnation: u64,
     /// Service-owned authorization instant.
     pub observed_at: Timestamp,
     /// Executor-produced neutral observations rechecked at the release safe point.
-    pub admission: EventPolicyAdmissionFenceV1,
+    pub admission: std::sync::Arc<EventPolicyAdmissionFenceV1>,
     /// Optional upper fence captured during the initial candidate scan so
     /// concurrent appends cannot cause a false integrity failure.
     pub candidate_upper_fence: Option<EventRouteUpperFenceV1>,
@@ -99,16 +70,18 @@ pub struct ProtectedEventReplayV1 {
 pub enum ProtectedEventReplayDispositionV1 {
     /// Visible limit or the frozen route end was reached normally.
     Page,
-    /// The raw candidate ceiling was reached before a visible result or end.
+    /// The fixed hidden work ceiling was reached.
     BoundedProgress,
 }
 
 /// Policy-filtered symbolic page and its inference-safe work disposition.
 pub struct ProtectedEventReplayPageV1 {
     items: Vec<PolicyAuthorizedEventReplayItemV1>,
+    released_ids: Vec<EventId>,
     continuation: Option<EventRouteContinuationV1>,
     inclusive_upper: EventRouteUpperFenceV1,
     disposition: ProtectedEventReplayDispositionV1,
+    hidden_work: u16,
 }
 
 /// Closed transaction-current protected replay outcome.
@@ -126,15 +99,19 @@ impl ProtectedEventReplayPageV1 {
         self,
     ) -> (
         Vec<PolicyAuthorizedEventReplayItemV1>,
+        Vec<EventId>,
         Option<EventRouteContinuationV1>,
         EventRouteUpperFenceV1,
         ProtectedEventReplayDispositionV1,
+        u16,
     ) {
         (
             self.items,
+            self.released_ids,
             self.continuation,
             self.inclusive_upper,
             self.disposition,
+            self.hidden_work,
         )
     }
 }
@@ -150,6 +127,8 @@ impl std::fmt::Debug for ProtectedEventReplayV1 {
 pub struct ProtectedEventConsumerLeaseV1 {
     /// Complete exact durable consumer identity.
     pub identity: EventConsumerIdentityV1,
+    /// Exact consumer snapshot used to determine the lease and scan bounds.
+    pub expected_consumer: Option<EventConsumerSnapshotV1>,
     /// Catalog-proven selected partition.
     pub partition_hash: PartitionKeyHash,
     /// Current durable history incarnation.
@@ -160,6 +139,10 @@ pub struct ProtectedEventConsumerLeaseV1 {
     pub expires_at: Timestamp,
     /// Complete catalog-selected event window in exact order.
     pub selected_events: Vec<EventId>,
+    /// Actual exclusive scan position, including an opaque continuation.
+    pub scan_after: Option<EventId>,
+    /// Rank prefix retained from the same opaque resume position.
+    pub rank_prefix: Option<EventRankPrefixV1>,
     /// Verified upper bound of an empty scanned prefix for bounded progress (F-123).
     pub scanned_upper: Option<EventId>,
     /// Fresh opaque tokens for every possible visible lease.
@@ -195,6 +178,8 @@ pub struct ProtectedEventConsumerLeaseValidationV1 {
 /// Inference-safe protected reaction-lease validation result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProtectedEventConsumerLeaseValidationResultV1 {
+    /// Exact live lease with the cause's currently releasable event rank.
+    Live(EventId),
     /// Current event authority passed and the exact lease state was evaluated.
     Validation(riffdb_storage_api::CoordinatedConsumerLeaseValidationV1),
     /// Capability or current-row authority no longer permits the event.
@@ -303,23 +288,28 @@ impl RedbOperationalPorts {
             view: &access,
             routes: &*self,
         };
-        let one = EventRoutePageLimit::new(std::num::NonZeroU16::new(1).ok_or_else(corrupt)?)
-            .map_err(|_| corrupt())?;
         let maximum_visible = usize::from(request.return_limit.get().get());
-        let maximum_candidates = usize::from(request.candidate_limit.get().get());
+        let mut work = request.work;
         let partition_hash = request.scan_request.partition_hash();
         let mut scan_request = request.scan_request;
         let mut visible = Vec::with_capacity(maximum_visible);
+        let mut released_ids = Vec::with_capacity(maximum_visible);
         let mut continuation = None;
         let mut inclusive_upper = None;
-        let mut disposition = ProtectedEventReplayDispositionV1::Page;
+        let disposition = if request.cutoff.bounded {
+            ProtectedEventReplayDispositionV1::BoundedProgress
+        } else {
+            ProtectedEventReplayDispositionV1::Page
+        };
         if let Some(EventRouteUpperFenceV1::BeforeFirst) = request.candidate_upper_fence {
             return Ok(ProtectedEventReplayResultV1::Page(
                 ProtectedEventReplayPageV1 {
                     items: visible,
+                    released_ids,
                     continuation: None,
                     inclusive_upper: EventRouteUpperFenceV1::BeforeFirst,
                     disposition: ProtectedEventReplayDispositionV1::Page,
+                    hidden_work: 0,
                 },
             ));
         }
@@ -328,8 +318,22 @@ impl RedbOperationalPorts {
             _ => None,
         };
 
-        for examined in 0..maximum_candidates {
+        if let Some(upper) = candidate_upper {
+            scan_request = scan_request.freeze_upper(upper).map_err(|_| corrupt())?;
+        }
+
+        let mut remaining = MAX_EVENT_POLICY_ADMISSION_OBSERVATIONS_V1;
+        let stop_after = request.cutoff.scanned_through;
+        let mut reached = stop_after.is_none();
+        'scan: while remaining != 0 && !reached {
+            let batch = u16::try_from(remaining.min(riffdb_storage_api::MAX_SCAN_PAGE_ENTRIES))
+                .ok()
+                .and_then(std::num::NonZeroU16::new)
+                .ok_or_else(corrupt)?;
+            let batch = EventRoutePageLimit::new(batch).map_err(|_| corrupt())?;
+            scan_request = scan_request.with_limit(batch);
             let page = reader.scan_partition_event_routes(scan_request)?;
+            remaining -= page.items().len();
             if inclusive_upper
                 .replace(page.inclusive_upper())
                 .is_some_and(|prior| prior != page.inclusive_upper())
@@ -337,47 +341,72 @@ impl RedbOperationalPorts {
                 return Err(corrupt());
             }
             continuation = page.continuation();
-            let mut reached_candidate_upper = false;
             for encoded_route in page.items() {
                 let route = *encoded_route.value();
-                if candidate_upper.is_some_and(|upper| route.event_id() > upper) {
-                    reached_candidate_upper = true;
-                    continuation = None;
-                    break;
+                if Some(route.event_id()) > stop_after {
+                    return Err(corrupt());
                 }
-                if route.event_type_id() != request.event_type_id {
-                    continue;
-                }
-                let event = reader
-                    .read_durable_event(route.event_id())?
+                // Revalidation already matched the observation to its event in this view.
+                let observation = admission_observation(&request.admission, route.event_id())
                     .ok_or_else(corrupt)?;
-                if !admission_decision(&request.admission, event.event_id()).ok_or_else(corrupt)? {
-                    continue;
+                let event = observation.event();
+                if event.event_type_id() != route.event_type_id()
+                    || event.event_hash() != route.event_hash()
+                {
+                    return Err(corrupt());
                 }
-                let commit = reader
-                    .read_commit(route.event_id().commit_sequence())?
-                    .ok_or_else(corrupt)?;
-                let provenance = commit_provenance(&access, &reader, &commit)?;
-                visible.push(
-                    PolicyAuthorizedEventReplayItemV1::new(
-                        partition_hash,
-                        route,
-                        event,
-                        commit,
-                        provenance,
-                    )
-                    .map_err(|_| corrupt())?,
-                );
+                let (complete, released) = work.charge(observation);
+                if let Some(released_id) = released {
+                    released_ids.push(released_id);
+                    let commit = reader
+                        .read_commit(route.event_id().commit_sequence())?
+                        .ok_or_else(corrupt)?;
+                    let provenance = commit_provenance(&access, &reader, &commit)?;
+                    visible.push(
+                        PolicyAuthorizedEventReplayItemV1::new(
+                            partition_hash,
+                            route,
+                            event.clone(),
+                            commit,
+                            provenance,
+                        )
+                        .map_err(|_| corrupt())?,
+                    );
+                }
+                if Some(route.event_id()) == stop_after {
+                    reached = true;
+                    continuation = if request.cutoff.bounded
+                        || page.inclusive_upper()
+                            != EventRouteUpperFenceV1::Inclusive(route.event_id())
+                    {
+                        Some(
+                            page.resume_after(scan_request, route.event_id())
+                                .map_err(|_| corrupt())?,
+                        )
+                    } else {
+                        None
+                    };
+                    break 'scan;
+                }
+                if complete {
+                    return Err(corrupt());
+                }
             }
-            if reached_candidate_upper || visible.len() == maximum_visible || continuation.is_none()
-            {
+            let Some(next) = continuation else {
                 break;
-            }
-            scan_request =
-                EventRouteScanRequestV1::continuing(continuation.ok_or_else(corrupt)?, one);
-            if examined.saturating_add(1) == maximum_candidates {
-                disposition = ProtectedEventReplayDispositionV1::BoundedProgress;
-            }
+            };
+            scan_request = EventRouteScanRequestV1::continuing(next, batch);
+        }
+
+        if !reached {
+            return Err(corrupt());
+        }
+        if stop_after.is_none()
+            && let Some(before) = request.cutoff.paused_before
+        {
+            continuation = Some(
+                EventRouteContinuationV1::paused(scan_request, before).map_err(|_| corrupt())?,
+            );
         }
 
         let inclusive_upper = match (candidate_upper, inclusive_upper) {
@@ -385,12 +414,22 @@ impl RedbOperationalPorts {
             (None, Some(upper)) => upper,
             (None, None) => EventRouteUpperFenceV1::BeforeFirst,
         };
+        let (visible_rank, pending_seek) = work.position();
         Ok(ProtectedEventReplayResultV1::Page(
             ProtectedEventReplayPageV1 {
                 items: visible,
-                continuation,
+                released_ids,
+                continuation: continuation
+                    .map(|value| {
+                        value
+                            .with_pending_cause(request.cutoff.pending_cause)
+                            .with_visible_prefix(visible_rank, pending_seek)
+                    })
+                    .transpose()
+                    .map_err(|_| corrupt())?,
                 inclusive_upper,
                 disposition,
+                hidden_work: request.cutoff.hidden_work,
             },
         ))
     }
@@ -412,12 +451,17 @@ impl RedbOperationalPorts {
         }
         let snapshot = read_snapshot(&access, database_id, request.identity.identity_hash())?;
         if request.admission.observed_at() != request.observed_at
-            || !admission_covers_exact(&request.admission, &[request.event_id])
             || !revalidate_event_policy_admission(&access, database_id, &request.admission)?
-            || admission_decision(&request.admission, request.event_id) != Some(true)
         {
             return Ok(ProtectedEventConsumerLeaseValidationResultV1::Denied);
         }
+        let Some(released) = request
+            .admission
+            .release_position_from(request.event_id, None)
+            .ok_or_else(corrupt)?
+        else {
+            return Ok(ProtectedEventConsumerLeaseValidationResultV1::Denied);
+        };
         let validation = evaluate_consumer_lease_validation(
             snapshot.as_ref(),
             &request.identity,
@@ -428,9 +472,12 @@ impl RedbOperationalPorts {
             request.history_incarnation,
             request.observed_at,
         )?;
-        Ok(ProtectedEventConsumerLeaseValidationResultV1::Validation(
-            validation,
-        ))
+        Ok(match validation {
+            riffdb_storage_api::CoordinatedConsumerLeaseValidationV1::Live => {
+                ProtectedEventConsumerLeaseValidationResultV1::Live(released)
+            }
+            other => ProtectedEventConsumerLeaseValidationResultV1::Validation(other),
+        })
     }
 
     /// Evaluates current event authority and publishes hidden resolutions plus
@@ -438,6 +485,32 @@ impl RedbOperationalPorts {
     pub fn coordinate_protected_event_consumer_lease(
         &mut self,
         request: ProtectedEventConsumerLeaseV1,
+    ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
+        self.coordinate_protected_event_consumer_lease_inner(request, None)
+    }
+
+    /// Retains the exact protected delivery transition without applying it.
+    #[doc(hidden)]
+    pub fn prepare_protected_contextual_lease(
+        &mut self,
+        request: ProtectedEventConsumerLeaseV1,
+    ) -> Result<
+        (
+            CoordinateConsumerLeaseResultV1,
+            Option<PreparedEventConsumerLeaseV1>,
+        ),
+        StorageError,
+    > {
+        let mut prepared = None;
+        let result =
+            self.coordinate_protected_event_consumer_lease_inner(request, Some(&mut prepared))?;
+        Ok((result, prepared))
+    }
+
+    fn coordinate_protected_event_consumer_lease_inner(
+        &mut self,
+        request: ProtectedEventConsumerLeaseV1,
+        prepared: Option<&mut Option<PreparedEventConsumerLeaseV1>>,
     ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
         validate_protected_request(&request)?;
         let write = ConsumerWrite::begin(self)?;
@@ -454,6 +527,15 @@ impl RedbOperationalPorts {
                 || snapshot.consumer().history_incarnation() != request.history_incarnation)
         {
             return Err(corrupt());
+        }
+
+        if current != request.expected_consumer {
+            write.abort()?;
+            return Ok(CoordinateConsumerLeaseResultV1 {
+                transition: EventConsumerTransitionResultV1::StateChanged,
+                leases: Vec::new(),
+                status: current.as_ref().map(status_from_snapshot),
+            });
         }
 
         if current.as_ref().is_some_and(|snapshot| {
@@ -498,7 +580,10 @@ impl RedbOperationalPorts {
         }
 
         if request.admission.observed_at() != request.observed_at
-            || !admission_covers_exact(&request.admission, &request.selected_events)
+            || request
+                .selected_events
+                .iter()
+                .any(|id| admission_observation(&request.admission, *id).is_none())
             || !revalidate_event_policy_admission(view, database_id, &request.admission)?
         {
             write.abort()?;
@@ -509,7 +594,12 @@ impl RedbOperationalPorts {
             });
         }
 
-        let visible_events = request.admission.admitted_event_ids().collect::<Vec<_>>();
+        let visible_events = request
+            .selected_events
+            .iter()
+            .copied()
+            .filter(|id| admission_decision(&request.admission, *id) == Some(true))
+            .collect::<Vec<_>>();
         let live = current.as_ref().map_or(0, |snapshot| {
             snapshot
                 .deliveries()
@@ -525,33 +615,20 @@ impl RedbOperationalPorts {
             if candidates.len() == available {
                 break;
             }
-            let expected = current.as_ref().and_then(|snapshot| {
-                snapshot
-                    .deliveries()
-                    .iter()
-                    .find(|row| row.event_id() == *event_id)
-                    .map(StoredEventConsumerDeliveryV1::state)
-            });
-            let attempt = match expected {
-                None => EventDeliveryAttempt::first(),
-                Some(ConsumerDeliveryStateV1::Retry {
-                    failed_attempts,
-                    eligible_at,
-                }) if eligible_at <= request.observed_at => {
-                    failed_attempts.checked_next().ok_or_else(corrupt)?
-                }
-                Some(_) => continue,
-            };
-            if current.as_ref().is_some_and(|snapshot| {
-                !snapshot.consumer().checkpoint().precedes(*event_id)
-                    || snapshot
-                        .consumer()
-                        .sparse_resolutions()
-                        .iter()
-                        .any(|resolution| resolution.event_id() == *event_id)
-            }) {
+            let Some(expected) = current
+                .as_ref()
+                .map_or(Some(ExpectedConsumerDeliveryV1::Absent), |snapshot| {
+                    snapshot.eligible_lease(*event_id, request.observed_at)
+                })
+            else {
                 continue;
-            }
+            };
+            let attempt = match expected {
+                ExpectedConsumerDeliveryV1::Absent => EventDeliveryAttempt::first(),
+                ExpectedConsumerDeliveryV1::Retry {
+                    failed_attempts, ..
+                } => failed_attempts.checked_next().ok_or_else(corrupt)?,
+            };
             let token = request.tokens[candidates.len()];
             let replacement = StoredEventConsumerDeliveryV1::new(
                 identity_hash,
@@ -564,21 +641,15 @@ impl RedbOperationalPorts {
                 },
             )
             .map_err(state_error)?;
-            let expected = match expected {
-                None => ExpectedConsumerDeliveryV1::Absent,
-                Some(ConsumerDeliveryStateV1::Retry {
-                    failed_attempts,
-                    eligible_at,
-                }) => ExpectedConsumerDeliveryV1::Retry {
-                    failed_attempts,
-                    eligible_at,
-                },
-                Some(_) => continue,
-            };
             candidates
                 .push(ConsumerLeaseCandidateV1::new(expected, replacement).map_err(state_error)?);
             leases.push(CoordinatedConsumerLeaseV1 {
                 event_id: *event_id,
+                released_id: request
+                    .admission
+                    .release_position_from(*event_id, request.rank_prefix)
+                    .flatten()
+                    .ok_or_else(corrupt)?,
                 attempt,
                 token,
                 expires_at: request.expires_at,
@@ -594,23 +665,27 @@ impl RedbOperationalPorts {
             )
             .map_err(state_error)?,
         };
-        let empty_prefix_target = if candidates.is_empty() && request.selected_events.is_empty() {
-            request.scanned_upper.filter(|&upper| {
-                current.as_ref().is_none_or(|snapshot| {
-                    snapshot.consumer().checkpoint().precedes(upper)
-                        && !snapshot.deliveries().iter().any(|row| {
-                            row.event_id() <= upper
-                                && matches!(
-                                    row.state(),
-                                    ConsumerDeliveryStateV1::Leased { .. }
-                                        | ConsumerDeliveryStateV1::Retry { .. }
-                                )
-                        })
+        let covers_checkpoint = request
+            .scan_after
+            .is_none_or(|after| !base.checkpoint().precedes(after));
+        let empty_prefix_target =
+            if covers_checkpoint && candidates.is_empty() && request.selected_events.is_empty() {
+                request.scanned_upper.filter(|&upper| {
+                    current.as_ref().is_none_or(|snapshot| {
+                        snapshot.consumer().checkpoint().precedes(upper)
+                            && !snapshot.deliveries().iter().any(|row| {
+                                row.event_id() <= upper
+                                    && matches!(
+                                        row.state(),
+                                        ConsumerDeliveryStateV1::Leased { .. }
+                                            | ConsumerDeliveryStateV1::Retry { .. }
+                                    )
+                            })
+                    })
                 })
-            })
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         if let Some(upper) = empty_prefix_target
             && !verify_empty_prefix_anchor(view, request.partition_hash, upper)?
         {
@@ -633,9 +708,11 @@ impl RedbOperationalPorts {
                 riffdb_storage_api::ConsumerCheckpointV1::After(upper),
                 retained,
             )
-        } else {
+        } else if covers_checkpoint {
             resolve_policy_hidden_state(&base, &request.selected_events, &visible_events)
                 .map_err(state_error)?
+        } else {
+            (base.checkpoint(), base.sparse_resolutions().to_vec())
         };
         if current.is_some()
             && candidates.is_empty()
@@ -664,7 +741,9 @@ impl RedbOperationalPorts {
             )
             .map_err(state_error)?,
         };
-        let transition = if empty_prefix_target.is_some() {
+        // The resumed scan can lease later events while an earlier lease is
+        // unresolved. It cannot advance the durable checkpoint across the gap.
+        let transition = if empty_prefix_target.is_some() || !covers_checkpoint {
             match current.as_ref() {
                 None => EventConsumerTransitionV1::CreateAndLease {
                     consumer: replacement_consumer,
@@ -689,6 +768,10 @@ impl RedbOperationalPorts {
                 visible_events,
             }
         };
+        let proposed = prepared
+            .as_ref()
+            .filter(|_| !leases.is_empty())
+            .map(|_| transition.clone());
         let evaluated =
             evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;
         let replacement = match evaluated {
@@ -704,6 +787,25 @@ impl RedbOperationalPorts {
             }
             EvaluatedEventConsumerTransitionV1::Retire(_) => return Err(corrupt()),
         };
+        if let (Some(prepared), Some(transition)) = (prepared, proposed) {
+            let [lease] = leases.as_slice() else {
+                return Err(corrupt());
+            };
+            let admission_head = consumer_application_head(view)?.ok_or_else(corrupt)?;
+            write.abort()?;
+            *prepared = Some(PreparedEventConsumerLeaseV1 {
+                expected: current,
+                transition,
+                lease: *lease,
+                admission: Some(request.admission),
+                admission_head: Some(admission_head),
+            });
+            return Ok(CoordinateConsumerLeaseResultV1 {
+                transition: EventConsumerTransitionResultV1::Applied,
+                leases,
+                status: Some(status_from_snapshot(replacement.as_ref())),
+            });
+        }
         write.replace(current.as_ref(), replacement.as_ref())?;
         write.commit(TransitionLabel::Lease)?;
         Ok(CoordinateConsumerLeaseResultV1 {
@@ -713,10 +815,134 @@ impl RedbOperationalPorts {
         })
     }
 
+    /// Confirms a successfully hydrated lease in the current writer view.
+    #[doc(hidden)]
+    pub fn commit_hydrated_contextual_lease(
+        &mut self,
+        identity: EventConsumerIdentityV1,
+        proof: riffdb_storage_api::HydratedEventConsumerLeaseV1,
+        mut observe_time: impl FnMut() -> Result<Timestamp, StorageError>,
+    ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
+        let PreparedEventConsumerLeaseV1 {
+            expected,
+            transition,
+            lease,
+            admission,
+            admission_head,
+        } = proof.prepared;
+        let (consumer, candidates) = match &transition {
+            EventConsumerTransitionV1::CreateAndLease {
+                consumer,
+                candidates,
+            }
+            | EventConsumerTransitionV1::Lease {
+                replacement_consumer: consumer,
+                candidates,
+                ..
+            }
+            | EventConsumerTransitionV1::PolicySelect {
+                replacement_consumer: consumer,
+                candidates,
+                ..
+            } => (consumer, candidates),
+            _ => return Err(corrupt()),
+        };
+        let [candidate] = candidates.as_slice() else {
+            return Err(corrupt());
+        };
+        let leased = candidate.replacement();
+        if consumer.identity() != &identity
+            || leased.event_id() != lease.event_id
+            || leased.state()
+                != (ConsumerDeliveryStateV1::Leased {
+                    attempt: lease.attempt,
+                    token: lease.token,
+                    expires_at: lease.expires_at,
+                })
+            || proof.context_head < lease.event_id.commit_sequence()
+            || (matches!(transition, EventConsumerTransitionV1::PolicySelect { .. })
+                && admission.is_none())
+        {
+            return Err(corrupt());
+        }
+        let write = ConsumerWrite::begin(self)?;
+        let view = write.view()?;
+        let observed_at = observe_time()?;
+        let database_id = read_database_id(view)?;
+        if database_id != identity.database_id() {
+            return Err(corrupt());
+        }
+        let current = read_snapshot(view, database_id, identity.identity_hash())?;
+        let metadata = |key: &str| {
+            view.point(JournalTable::Meta, key.as_bytes())?
+                .ok_or_else(corrupt)
+        };
+        let incarnation = *crate::codec::decode_history_incarnation_v1(&metadata(
+            crate::layout::META_HISTORY_INCARNATION,
+        )?)?
+        .value();
+        let capability = view.capability(database_id, proof.capability_id)?;
+        let authorized = capability.as_ref().is_some_and(|capability| {
+            capability.revision() == proof.capability_revision
+                && matches!(capability.lifecycle(), CapabilityLifecycleV1::Active)
+                && admission
+                    .as_ref()
+                    .is_none_or(|fence| fence.capability() == capability)
+        });
+        let live_at = |time| {
+            time < lease.expires_at
+                && capability.as_ref().is_some_and(|capability| {
+                    capability.issued_at() <= time && time < capability.expires_at()
+                })
+        };
+        let state_changed = || CoordinateConsumerLeaseResultV1 {
+            transition: EventConsumerTransitionResultV1::StateChanged,
+            leases: Vec::new(),
+            status: current.as_ref().map(status_from_snapshot),
+        };
+        if current != expected
+            || incarnation != consumer.history_incarnation()
+            || !authorized
+            || !live_at(observed_at)
+            || admission_head.is_some_and(|head| head != proof.context_head)
+            || !hydrated_reads_unchanged(view, proof.context_head, &proof.read_set)?
+            || !view.serves_hydration_catalog(proof.catalog_hash, proof.serving_version)?
+            || !verify_empty_prefix_anchor(view, consumer.partition_hash(), lease.event_id)?
+            || match admission.as_ref() {
+                Some(fence) => {
+                    admission_decision(fence, lease.event_id) != Some(true)
+                        || !revalidate_event_policy_admission(view, database_id, fence)?
+                }
+                None => false,
+            }
+        {
+            write.abort()?;
+            return Ok(state_changed());
+        }
+        let evaluated =
+            evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;
+        let EvaluatedEventConsumerTransitionV1::Replace(replacement) = evaluated else {
+            return Err(corrupt());
+        };
+        // Bounded evidence work can cross the original lease or capability
+        // deadline. Sample again at the final writer safe point before staging.
+        if !live_at(observe_time()?) {
+            write.abort()?;
+            return Ok(state_changed());
+        }
+        write.replace(current.as_ref(), replacement.as_ref())?;
+        write.commit(TransitionLabel::Lease)?;
+        Ok(CoordinateConsumerLeaseResultV1 {
+            transition: EventConsumerTransitionResultV1::Applied,
+            leases: vec![lease],
+            status: Some(status_from_snapshot(replacement.as_ref())),
+        })
+    }
+
     /// Revalidates current event authority and resolves one lease atomically.
     pub fn coordinate_protected_event_consumer_resolution(
         &mut self,
-        request: ProtectedEventConsumerResolutionV1,
+        mut request: ProtectedEventConsumerResolutionV1,
     ) -> Result<EventConsumerTransitionResultV1, StorageError> {
         let write = ConsumerWrite::begin(self)?;
         let view = write.view()?;
@@ -731,7 +957,9 @@ impl RedbOperationalPorts {
             return Ok(EventConsumerTransitionResultV1::NotFound);
         };
         if request.admission.observed_at() != request.acknowledgement.observed_at
-            || !admission_covers_exact(&request.admission, &[request.acknowledgement.event_id])
+            || !request
+                .admission
+                .covers(&request.acknowledgement.selected_prefix)
             || !revalidate_event_policy_admission(view, database_id, &request.admission)?
             || admission_decision(&request.admission, request.acknowledgement.event_id)
                 != Some(true)
@@ -739,6 +967,11 @@ impl RedbOperationalPorts {
             write.abort()?;
             return Ok(EventConsumerTransitionResultV1::StateChanged);
         }
+        retain_checkpoint_members(
+            &mut request.acknowledgement.selected_prefix,
+            snapshot,
+            &request.admission,
+        );
         let transition = match prepare_consumer_resolution(
             snapshot,
             &request.acknowledgement,
@@ -773,7 +1006,7 @@ impl RedbOperationalPorts {
     /// 5). Returns one answer per lease in request order.
     pub fn coordinate_event_consumer_acknowledgement_batch(
         &mut self,
-        request: EventConsumerAcknowledgementBatchV1,
+        mut request: EventConsumerAcknowledgementBatchV1,
     ) -> Result<Vec<EventConsumerTransitionResultV1>, StorageError> {
         let leases = request.acknowledgement.leases.len();
         if leases == 0 || leases > riffdb_storage_api::MAX_CONSUMER_BATCH_ITEMS {
@@ -840,7 +1073,7 @@ impl RedbOperationalPorts {
                         .filter(|event_id| request.acknowledgement.prefix_after.precedes(*event_id))
                         .collect::<Vec<_>>();
                     admission.observed_at() != request.acknowledgement.observed_at
-                        || !admission_covers_exact(admission, &above)
+                        || !admission.covers(&request.acknowledgement.selected_prefix)
                         || !revalidate_event_policy_admission(view, database_id, admission)?
                         || above
                             .iter()
@@ -868,6 +1101,13 @@ impl RedbOperationalPorts {
                 audits,
             )?;
             return Ok(vec![EventConsumerTransitionResultV1::StateChanged; leases]);
+        }
+        if let Some(admission) = admission.as_deref() {
+            retain_checkpoint_members(
+                &mut request.acknowledgement.selected_prefix,
+                snapshot,
+                admission,
+            );
         }
         let prepared = prepare_consumer_acknowledgement_batch(snapshot, &request.acknowledgement)?;
         if admission.is_none()
@@ -911,6 +1151,25 @@ impl RedbOperationalPorts {
     }
 }
 
+fn retain_checkpoint_members(
+    selected: &mut Vec<EventId>,
+    snapshot: &EventConsumerSnapshotV1,
+    admission: &EventPolicyAdmissionFenceV1,
+) {
+    selected.retain(|event_id| {
+        admission_decision(admission, *event_id) == Some(true)
+            || snapshot
+                .deliveries()
+                .binary_search_by_key(event_id, StoredEventConsumerDeliveryV1::event_id)
+                .is_ok()
+            || snapshot
+                .consumer()
+                .sparse_resolutions()
+                .binary_search_by_key(event_id, |resolution| resolution.event_id())
+                .is_ok()
+    });
+}
+
 fn validate_protected_request(request: &ProtectedEventConsumerLeaseV1) -> Result<(), StorageError> {
     if request.history_incarnation == 0
         || request.observed_at >= request.expires_at
@@ -918,9 +1177,12 @@ fn validate_protected_request(request: &ProtectedEventConsumerLeaseV1) -> Result
         || usize::from(request.batch_limit) > MAX_CONSUMER_BATCH_ITEMS
         || request.in_flight_limit == 0
         || usize::from(request.in_flight_limit) > MAX_CONSUMER_IN_FLIGHT
-        || request.selected_events.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS + 1
+        || request.selected_events.len() > riffdb_storage_api::MAX_PROTECTED_CONSUMER_WINDOW_ITEMS
         || request.tokens.len() < usize::from(request.batch_limit)
         || !strict_event_order(&request.selected_events)
+        || request
+            .rank_prefix
+            .is_some_and(|prefix| Some(prefix.after()) != request.scan_after)
     {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
@@ -1086,20 +1348,19 @@ fn retention_watermark(view: &dyn ConsumerView) -> Result<u64, StorageError> {
     )
 }
 
-fn admission_covers_exact(admission: &EventPolicyAdmissionFenceV1, event_ids: &[EventId]) -> bool {
-    admission
-        .observations()
-        .iter()
-        .map(|observation| observation.event().event_id())
-        .eq(event_ids.iter().copied())
+fn admission_decision(admission: &EventPolicyAdmissionFenceV1, event_id: EventId) -> Option<bool> {
+    admission_observation(admission, event_id).map(EventPolicyAdmissionObservationV1::admitted)
 }
 
-fn admission_decision(admission: &EventPolicyAdmissionFenceV1, event_id: EventId) -> Option<bool> {
+fn admission_observation(
+    admission: &EventPolicyAdmissionFenceV1,
+    event_id: EventId,
+) -> Option<&EventPolicyAdmissionObservationV1> {
     admission
         .observations()
         .binary_search_by_key(&event_id, |observation| observation.event().event_id())
         .ok()
-        .map(|index| admission.observations()[index].admitted())
+        .map(|index| &admission.observations()[index])
 }
 
 fn revalidate_event_policy_admission(
@@ -1123,9 +1384,17 @@ fn revalidate_event_policy_admission(
         return Ok(false);
     }
 
+    // Observations are in event order. Reuse the decoded command capsule
+    // for consecutive members without retaining a second commit in memory.
+    let mut command = None;
     for observation in admission.observations() {
         let event_id = observation.event().event_id();
-        let current_event = match view.command_member(event_id.commit_sequence())? {
+        let sequence = event_id.commit_sequence();
+        if command.as_ref().is_none_or(|(prior, _)| *prior != sequence) {
+            drop(command.take());
+            command = Some((sequence, view.command_member(sequence)?));
+        }
+        let current_event = match command.as_ref().and_then(|(_, member)| member.as_ref()) {
             Some(CommandAuthorityMember::CapsuleV2(capsule)) => {
                 let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
                 capsule.events().get(ordinal).cloned().ok_or_else(corrupt)?
@@ -1177,6 +1446,16 @@ fn indexed_relationship_exists(
     index_prefix: &[u8],
     partition: &riffdb_types::PartitionKey,
 ) -> Result<bool, StorageError> {
+    event_relationship_exists_from_range(index_prefix, partition, |start, end, max| {
+        view.range(JournalTable::SecondaryIndexes, start, Some(end), max)
+    })
+}
+
+pub(crate) fn event_relationship_exists_from_range<B: AsRef<[u8]>>(
+    index_prefix: &[u8],
+    partition: &riffdb_types::PartitionKey,
+    read_range: impl Fn(&[u8], &[u8], usize) -> Result<Vec<(B, B)>, StorageError>,
+) -> Result<bool, StorageError> {
     let upper = exclusive_prefix_end(index_prefix)
         .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
     let maximum =
@@ -1184,25 +1463,20 @@ fn indexed_relationship_exists(
     let mut inspected = 0usize;
     let mut start = index_prefix.to_vec();
     loop {
-        let rows = view.range(
-            JournalTable::SecondaryIndexes,
-            &start,
-            Some(&upper),
-            RELATIONSHIP_PAGE_ROWS,
-        )?;
+        let rows = read_range(&start, &upper, RELATIONSHIP_PAGE_ROWS)?;
         let complete = rows.len() < RELATIONSHIP_PAGE_ROWS;
         let Some((last, _)) = rows.last() else {
             return Ok(false);
         };
-        let mut next = last.clone();
+        let mut next = last.as_ref().to_vec();
         next.push(0);
         for (key, value) in rows {
             if inspected == maximum {
                 return Err(storage_error(StorageErrorKind::LimitExceeded));
             }
             inspected = inspected.saturating_add(1);
-            let key = decode_index_entry_key(&key).map_err(|_| corrupt())?;
-            let entry = decode_index_entry_v2(&value)?.into_parts().0;
+            let key = decode_index_entry_key(key.as_ref()).map_err(|_| corrupt())?;
+            let entry = decode_index_entry_v2(value.as_ref())?.into_parts().0;
             if entry.key() != &key {
                 return Err(corrupt());
             }
@@ -1385,6 +1659,62 @@ fn verify_empty_prefix_anchor(
     Err(state_error(ConsumerStateError::InvalidShape))
 }
 
+/// Maximum later commits a hydrated lease may validate instead of refusing.
+const MAX_HYDRATED_LEASE_VALIDATION_COMMITS: u64 = 64;
+
+/// Whether no command after the hydration view changed an entity it read.
+///
+/// Every command in `(context_head, head]` must carry exact entity
+/// transitions, which include deletes. Anything that cannot be decided within
+/// the bound, including a non-command sequence or a legacy capsule without
+/// transitions, answers `false` so the pull refuses and is retried.
+fn hydrated_reads_unchanged(
+    view: &dyn ConsumerView,
+    context_head: CommitSequence,
+    read_set: &riffdb_storage_api::HydrationReadSetV1,
+) -> Result<bool, StorageError> {
+    let head = consumer_application_head(view)?.ok_or_else(corrupt)?;
+    if head < context_head {
+        return Err(corrupt());
+    }
+    if head.get() - context_head.get() > MAX_HYDRATED_LEASE_VALIDATION_COMMITS {
+        return Ok(false);
+    }
+    for raw in context_head.get() + 1..=head.get() {
+        let sequence = CommitSequence::new(raw).ok_or_else(corrupt)?;
+        let Some(CommandAuthorityMember::CapsuleV2(command)) = view.command_member(sequence)?
+        else {
+            return Ok(false);
+        };
+        if command.entity_transitions().is_empty()
+            && !command.base().commit().entity_references().is_empty()
+        {
+            return Ok(false);
+        }
+        if command
+            .entity_transitions()
+            .iter()
+            .any(|transition| read_set.covers(transition.target()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn consumer_application_head(
+    view: &dyn ConsumerView,
+) -> Result<Option<CommitSequence>, StorageError> {
+    let row = view
+        .point(
+            JournalTable::Meta,
+            crate::layout::META_APPLICATION_SEQUENCE.as_bytes(),
+        )?
+        .ok_or_else(corrupt)?;
+    let allocator = *crate::codec::decode_application_sequence_allocator_v1(&row)?.value();
+    Ok(crate::reads::snapshot_head_from_allocator(allocator))
+}
+
 fn read_database_id(view: &dyn ConsumerView) -> Result<DatabaseId, StorageError> {
     let row = view
         .point(JournalTable::Meta, META_DATABASE_ID.as_bytes())?
@@ -1489,6 +1819,146 @@ mod tests {
         EventConsumerName, QueryParameterHash, ReactiveModuleHash, ReactiveOperationName,
     };
     use std::path::PathBuf;
+
+    /// A writer view with only an application head. The flag forbids reading
+    /// command members, to prove a refusal precedes them; `commands` serves
+    /// commands that change no entity.
+    struct HeadOnlyView(CommitSequence, bool);
+
+    struct UnrelatedCommandsView(CommitSequence);
+
+    impl ConsumerView for HeadOnlyView {
+        fn point(&self, table: JournalTable, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            assert!(
+                table == JournalTable::Meta
+                    && key == crate::layout::META_APPLICATION_SEQUENCE.as_bytes()
+            );
+            let next = self.0.checked_next().expect("next sequence");
+            Ok(Some(
+                crate::codec::encode_application_sequence_allocator_v1(
+                    riffdb_storage_api::ApplicationSequenceAllocator::Next(next),
+                )
+                .expect("allocator")
+                .as_bytes()
+                .to_vec(),
+            ))
+        }
+        fn range(
+            &self,
+            _: JournalTable,
+            _: &[u8],
+            _: Option<&[u8]>,
+            _: usize,
+        ) -> Result<Vec<crate::consumer_view::ViewRow>, StorageError> {
+            unreachable!("read-set validation reads no ranges")
+        }
+        fn command_member(
+            &self,
+            _: CommitSequence,
+        ) -> Result<Option<CommandAuthorityMember>, StorageError> {
+            assert!(self.1, "a refusal must precede reading command members");
+            Ok(None)
+        }
+        fn commit(
+            &self,
+            _: CommitSequence,
+        ) -> Result<Option<riffdb_storage_api::StoredCommitRecordV1>, StorageError> {
+            unreachable!("read-set validation reads command members")
+        }
+        fn capability(
+            &self,
+            _: DatabaseId,
+            _: riffdb_types::CapabilityId,
+        ) -> Result<Option<riffdb_storage_api::StoredCapabilityRecordV1>, StorageError> {
+            unreachable!("read-set validation reads no capability")
+        }
+        fn serves_hydration_catalog(
+            &self,
+            _: riffdb_types::ContractBundleHash,
+            _: riffdb_types::ContractVersion,
+        ) -> Result<bool, StorageError> {
+            unreachable!("read-set validation reads no catalog")
+        }
+    }
+
+    impl ConsumerView for UnrelatedCommandsView {
+        fn point(&self, table: JournalTable, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            HeadOnlyView(self.0, false).point(table, key)
+        }
+        fn range(
+            &self,
+            _: JournalTable,
+            _: &[u8],
+            _: Option<&[u8]>,
+            _: usize,
+        ) -> Result<Vec<crate::consumer_view::ViewRow>, StorageError> {
+            unreachable!("read-set validation reads no ranges")
+        }
+        fn command_member(
+            &self,
+            sequence: CommitSequence,
+        ) -> Result<Option<CommandAuthorityMember>, StorageError> {
+            Ok(Some(CommandAuthorityMember::CapsuleV2(
+                crate::derived::follower_indexes::capsule(sequence),
+            )))
+        }
+        fn commit(
+            &self,
+            _: CommitSequence,
+        ) -> Result<Option<riffdb_storage_api::StoredCommitRecordV1>, StorageError> {
+            unreachable!("read-set validation reads command members")
+        }
+        fn capability(
+            &self,
+            _: DatabaseId,
+            _: riffdb_types::CapabilityId,
+        ) -> Result<Option<riffdb_storage_api::StoredCapabilityRecordV1>, StorageError> {
+            unreachable!("read-set validation reads no capability")
+        }
+        fn serves_hydration_catalog(
+            &self,
+            _: riffdb_types::ContractBundleHash,
+            _: riffdb_types::ContractVersion,
+        ) -> Result<bool, StorageError> {
+            unreachable!("read-set validation reads no catalog")
+        }
+    }
+
+    fn nothing_read() -> riffdb_storage_api::HydrationReadSetV1 {
+        riffdb_storage_api::HydrationReadSetV1::new(Vec::new()).expect("empty read set")
+    }
+
+    // req: CTX-002
+    #[test]
+    fn a_hydrated_lease_refuses_more_than_64_later_commits_and_any_non_command() {
+        let at = |raw| CommitSequence::new(raw).expect("sequence");
+        // No later commit: nothing to validate.
+        assert!(
+            hydrated_reads_unchanged(&HeadOnlyView(at(10), false), at(10), &nothing_read())
+                .unwrap()
+        );
+        // 65 later commits refuse before any member is read, even if none
+        // touched the read set.
+        assert!(
+            !hydrated_reads_unchanged(&HeadOnlyView(at(75), false), at(10), &nothing_read())
+                .unwrap()
+        );
+        // A later sequence with no command member cannot be validated.
+        assert!(
+            !hydrated_reads_unchanged(&HeadOnlyView(at(11), true), at(10), &nothing_read())
+                .unwrap()
+        );
+        // Exactly 64 later commands that change no entity are validated and
+        // accepted; the 65th refuses above.
+        assert!(
+            hydrated_reads_unchanged(&UnrelatedCommandsView(at(74)), at(10), &nothing_read())
+                .unwrap()
+        );
+        // A head behind the hydration view is corruption.
+        assert!(
+            hydrated_reads_unchanged(&HeadOnlyView(at(9), false), at(10), &nothing_read()).is_err()
+        );
+    }
 
     struct TestDatabasePath(
         PathBuf,

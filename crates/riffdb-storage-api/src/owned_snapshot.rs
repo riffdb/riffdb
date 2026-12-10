@@ -5,7 +5,7 @@
 //! and authoritative fences. Query programs, policy contexts, executor values,
 //! and public cursors never cross this boundary.
 
-use riffdb_types::{CommitSequence, IndexEntryKey, MAX_KEY_BYTES};
+use riffdb_types::{CommitSequence, IndexEntryKey, MAX_KEY_BYTES, PartitionKey};
 
 use crate::{
     AuthoritativePointReader, AuthoritativeScanReader, EncodedPageItem,
@@ -130,8 +130,8 @@ pub type CoveredProjectionBorrowV1<'a> = (
 
 /// One bounded semantic page from an immutable index range.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SnapshotIndexRangePageV1 {
-    entries: std::sync::Arc<[EncodedPageItem<StoredIndexEntryV2>]>,
+pub struct SnapshotIndexRangePageV1<T = StoredIndexEntryV2> {
+    entries: std::sync::Arc<[EncodedPageItem<T>]>,
     next_after: Option<IndexEntryKey>,
 }
 
@@ -142,13 +142,61 @@ impl SnapshotIndexRangePageV1 {
         entries: Vec<EncodedPageItem<StoredIndexEntryV2>>,
         has_more: bool,
     ) -> Result<Self, StorageValueError> {
+        Self::with_key(request, entries, has_more, StoredIndexEntryV2::key)
+    }
+}
+
+/// The verified portion of an index row used by a policy relationship probe.
+#[doc(hidden)]
+#[derive(Clone, Eq, PartialEq)]
+pub struct ProviderPolicyIndexEntryV1 {
+    pub(crate) key: IndexEntryKey,
+    pub(crate) partition_key: PartitionKey,
+}
+
+impl ProviderPolicyIndexEntryV1 {
+    /// Complete canonical index key.
+    #[must_use]
+    pub const fn key(&self) -> &IndexEntryKey {
+        &self.key
+    }
+
+    /// Exact partition of the verified index entry.
+    #[must_use]
+    pub const fn partition_key(&self) -> &PartitionKey {
+        &self.partition_key
+    }
+}
+
+/// A range page containing only verified relationship metadata.
+#[doc(hidden)]
+pub type ProviderPolicyIndexRangePageV1 = SnapshotIndexRangePageV1<ProviderPolicyIndexEntryV1>;
+
+impl ProviderPolicyIndexRangePageV1 {
+    /// Checks the same range, order, continuation and bounds as a full page.
+    pub fn new_policy(
+        request: &SnapshotIndexRangeRequestV1,
+        entries: Vec<EncodedPageItem<ProviderPolicyIndexEntryV1>>,
+        has_more: bool,
+    ) -> Result<Self, StorageValueError> {
+        Self::with_key(request, entries, has_more, ProviderPolicyIndexEntryV1::key)
+    }
+}
+
+impl<T> SnapshotIndexRangePageV1<T> {
+    fn with_key(
+        request: &SnapshotIndexRangeRequestV1,
+        entries: Vec<EncodedPageItem<T>>,
+        has_more: bool,
+        entry_key: impl Fn(&T) -> &IndexEntryKey,
+    ) -> Result<Self, StorageValueError> {
         if entries.len() > usize::from(request.limit().get()) {
             return Err(StorageValueError::LimitExceeded);
         }
         checked_encoded_page_content(&entries, MAX_SCAN_PAGE_BYTES)?;
         let mut prior = request.after();
         for entry in &entries {
-            let key = entry.value().key().as_bytes();
+            let key = entry_key(entry.value()).as_bytes();
             let lower_ok =
                 key > request.lower() || (request.lower_inclusive() && key == request.lower());
             let upper_ok =
@@ -163,14 +211,8 @@ impl SnapshotIndexRangePageV1 {
             prior = Some(key);
         }
         let next_after = if has_more {
-            Some(
-                entries
-                    .last()
-                    .ok_or(StorageValueError::InvalidShape)?
-                    .value()
-                    .key()
-                    .clone(),
-            )
+            let last = entries.last().ok_or(StorageValueError::InvalidShape)?;
+            Some(entry_key(last.value()).clone())
         } else {
             None
         };
@@ -180,9 +222,9 @@ impl SnapshotIndexRangePageV1 {
         })
     }
 
-    /// Complete semantic current-index rows in selected physical order.
+    /// Checked index rows or relationship metadata in selected physical order.
     #[must_use]
-    pub fn entries(&self) -> &[EncodedPageItem<StoredIndexEntryV2>] {
+    pub fn entries(&self) -> &[EncodedPageItem<T>] {
         &self.entries
     }
     /// Exclusive continuation when more rows remain in this exact range.
@@ -239,6 +281,12 @@ pub trait OwnedSnapshotReader {
 
     /// Pins one view for one complete executor page or bounded group.
     fn open_owned_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError>;
+
+    /// Pins an ordinary read view for an ordered batch of event observations.
+    /// The backend may reuse decoded command data inside that captured view.
+    fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        self.open_owned_snapshot()
+    }
 }
 
 impl<T> OwnedSnapshotReader for &T
@@ -253,26 +301,33 @@ where
     fn open_owned_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
         T::open_owned_snapshot(*self)
     }
+
+    fn open_event_admission_snapshot(&self) -> Result<Self::Snapshot<'_>, StorageError> {
+        T::open_event_admission_snapshot(*self)
+    }
 }
 
 /// First-party admitted reads from one captured provider source. Implementations
 /// preserve ordinary point and range validation and never reopen a newer view.
 #[doc(hidden)]
 pub trait ProviderPolicySourceReaderV1 {
-    /// Decode an entity only after admitting its input and native workspace.
-    fn read_provider_entity_record_v1(
+    /// Validate one borrowed entity and own only its requested policy fields.
+    fn read_provider_policy_fields_v1(
         &self,
         target: &crate::EntityTarget,
+        requested: &[riffdb_types::FieldId],
         budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
-    ) -> Result<Option<crate::AdmittedProviderEntityRecordV1>, StorageError>;
+    ) -> Result<Option<crate::AdmittedProviderPolicyFieldsV1>, StorageError>;
 
-    /// Decode a forward relationship range under the ordinary page ceilings.
+    /// Verify a forward relationship range without materializing covered fields.
     fn read_provider_policy_index_range_v1(
         &self,
         request: &SnapshotIndexRangeRequestV1,
         budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     ) -> Result<
-        riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<SnapshotIndexRangePageV1>,
+        riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<
+            ProviderPolicyIndexRangePageV1,
+        >,
         StorageError,
     >;
 }

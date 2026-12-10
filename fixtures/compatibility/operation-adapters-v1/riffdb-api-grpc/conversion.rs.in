@@ -829,6 +829,11 @@ fn name_symbolic_enum_values(
 pub fn execute_symbolic_query_result_to_proto(
     result: ExecuteSymbolicQueryResult,
 ) -> Result<app_v1::ExecuteQueryResponse, Status> {
+    let disposition = if result.is_bounded_progress() {
+        app_v1::QueryPageDisposition::BoundedProgress
+    } else {
+        app_v1::QueryPageDisposition::Unspecified
+    };
     let (
         identity,
         outcome,
@@ -868,6 +873,7 @@ pub fn execute_symbolic_query_result_to_proto(
         selected_result_encoding: selected_result_encoding as i32,
         compact_result,
         packed_result,
+        disposition: disposition as i32,
     })
 }
 
@@ -5008,6 +5014,7 @@ pub fn application_export_page_to_proto(
                 .next_cursor()
                 .map_or_else(Vec::new, |cursor| cursor.as_bytes().to_vec()),
             class_complete: page.class_complete(),
+            bounded_progress: page.bounded_progress(),
             operation_complete: page.operation_complete(),
             page_hash: page.page_hash().into_bytes().to_vec(),
         }),

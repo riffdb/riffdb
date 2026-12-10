@@ -2551,6 +2551,7 @@ impl OperationRequest {
             OperationKind::ConsumeEventStream { target, .. }
             | OperationKind::AcknowledgeEventStream { target }
             | OperationKind::NegativeAcknowledgeEventStream { target }
+            | OperationKind::SeekEventStreamConsumer { target }
             | OperationKind::ConsumeContextualSubscription { target, .. }
             | OperationKind::AcknowledgeContextualSubscription { target }
             | OperationKind::NegativeAcknowledgeContextualSubscription { target }

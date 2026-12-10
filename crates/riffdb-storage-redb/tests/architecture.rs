@@ -3163,3 +3163,25 @@ fn capability_table_writes_are_confined_to_creation_rotation_and_revocation() {
     }
     assert_eq!((bootstrap, create, revoke), (1, 1, 1));
 }
+
+// req: RAP-004, RAP-006
+#[test]
+fn every_protected_query_page_on_the_redb_port_uses_the_storage_executor() {
+    let source = production_source("src/query.rs");
+    for method in [
+        "execute_policy_query_group",
+        "execute_policy_query_page",
+        "execute_policy_operational_query_page",
+        "execute_policy_provider_query_page",
+    ] {
+        let body = compact_function(&source, method);
+        assert!(
+            body.contains("StorageQueryExecutor::new(") && body.contains(&format!(".{method}(")),
+            "{method} must delegate to the storage executor"
+        );
+        assert!(
+            !body.contains("RedbQueryView::new"),
+            "{method} must not evaluate row policy on the redb view"
+        );
+    }
+}

@@ -32,8 +32,10 @@ pub enum QueryRowPolicyContextErrorV1 {
     /// The compiler-declared relationship plan is unavailable or cannot be
     /// applied to the row it is asked to probe: a plan or row defect.
     InvalidRelationshipPlan,
-    /// A projected candidate set was malformed, incomplete, or exceeded its fixed ceiling.
+    /// A projected candidate set was malformed or incomplete.
     InvalidProjectedCandidateSet,
+    /// Projected admission exhausted its hidden or visible work bound.
+    ProjectedAdmissionLimit,
 }
 
 /// Fixed server-owned ceiling for one projected row-policy admission pass.
@@ -42,6 +44,8 @@ pub enum QueryRowPolicyContextErrorV1 {
 /// rows cannot consume or alter that budget, while authoritative admission
 /// itself remains bounded.
 pub const MAX_PROJECTED_POLICY_CANDIDATES_V1: usize = 100_000;
+/// Combined storage inspection bound for the independent projected limits.
+pub const MAX_PROJECTED_POLICY_OBSERVATIONS_V1: usize = MAX_PROJECTED_POLICY_CANDIDATES_V1 * 2 - 1;
 
 /// One authoritative observation for a projection candidate.
 ///
@@ -113,7 +117,8 @@ impl AuthorizedProjectedRowAdmissionV1 {
     ) -> Option<Self> {
         let candidates = candidates.into_iter().collect::<BTreeSet<_>>();
         let admitted = admitted.into_iter().collect::<BTreeSet<_>>();
-        (candidates.len() <= MAX_PROJECTED_POLICY_CANDIDATES_V1
+        (admitted.len() <= MAX_PROJECTED_POLICY_CANDIDATES_V1
+            && candidates.len().saturating_sub(admitted.len()) < MAX_PROJECTED_POLICY_CANDIDATES_V1
             && candidates
                 .iter()
                 .all(|candidate| candidate.entity_type_id() == entity)
@@ -329,6 +334,20 @@ impl AuthorizedCommandRowPolicyContextV1 {
     #[must_use]
     pub fn protects(&self, entity: EntityTypeId) -> bool {
         self.policies.contains_key(&entity)
+    }
+
+    /// Sorted field union of the policy selected for this command's entity.
+    #[doc(hidden)]
+    pub fn row_field_ids(&self, entity: EntityTypeId) -> Vec<FieldId> {
+        let mut fields = self
+            .policies
+            .get(&entity)
+            .into_iter()
+            .flat_map(|policy| operand_fields(policy, None))
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        fields.dedup();
+        fields
     }
 
     /// Derives every exact relationship lookup needed for current and successor rows.
@@ -689,6 +708,32 @@ impl AuthorizedQueryRowPolicyContextV1 {
         Some(bytes)
     }
 
+    /// Sorted field union of the selected Read policy.
+    #[doc(hidden)]
+    pub fn read_field_ids(&self, entity: EntityTypeId) -> Vec<FieldId> {
+        let mut fields = self
+            .policies
+            .get(&entity)
+            .into_iter()
+            .flat_map(|policy| operand_fields(policy, Some(RowPolicyOperationV1::Read)))
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        fields.dedup();
+        fields
+    }
+
+    /// Read operands and key components required to verify a durable event anchor.
+    #[doc(hidden)]
+    pub fn event_anchor_field_ids(&self, entity: EntityTypeId) -> Vec<FieldId> {
+        let mut fields = self.read_field_ids(entity);
+        if let Some(policy) = self.policies.get(&entity) {
+            fields.extend_from_slice(&policy.primary_key_fields);
+            fields.sort_unstable();
+            fields.dedup();
+        }
+        fields
+    }
+
     /// Derives the complete bounded relationship lookups required for a row.
     #[doc(hidden)]
     pub fn relationship_lookups(
@@ -974,39 +1019,95 @@ impl AuthorizedQueryRowPolicyContextV1 {
         entity: EntityTypeId,
         observations: Vec<ProjectedPolicyCandidateObservationV1>,
     ) -> Result<AuthorizedProjectedRowAdmissionV1, QueryRowPolicyContextErrorV1> {
-        if observations.len() > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+        if observations.len() > MAX_PROJECTED_POLICY_OBSERVATIONS_V1 {
+            return Err(QueryRowPolicyContextErrorV1::ProjectedAdmissionLimit);
+        }
+        let mut admission = self.begin_projected_candidate_admission(entity);
+        for observation in observations {
+            admission.observe(observation)?;
+        }
+        Ok(admission.finish())
+    }
+
+    /// Starts an ordered policy walk over observations from one pinned view.
+    #[doc(hidden)]
+    pub const fn begin_projected_candidate_admission(
+        &self,
+        entity: EntityTypeId,
+    ) -> ProjectedCandidateAdmission<'_> {
+        ProjectedCandidateAdmission {
+            policy: self,
+            admitted: AuthorizedProjectedRowAdmissionV1 {
+                entity,
+                candidates: Vec::new(),
+                admitted_count: 0,
+            },
+        }
+    }
+}
+
+/// Builds a bounded candidate proof using one decision for each observed key.
+#[doc(hidden)]
+pub struct ProjectedCandidateAdmission<'a> {
+    policy: &'a AuthorizedQueryRowPolicyContextV1,
+    admitted: AuthorizedProjectedRowAdmissionV1,
+}
+
+impl ProjectedCandidateAdmission<'_> {
+    /// Adds one authoritative observation in canonical-key order.
+    pub fn observe(
+        &mut self,
+        observation: ProjectedPolicyCandidateObservationV1,
+    ) -> Result<bool, QueryRowPolicyContextErrorV1> {
+        self.observe_fields(
+            observation.key,
+            observation
+                .current
+                .as_ref()
+                .map(|(row, evidence)| (row, evidence.as_slice())),
+        )
+    }
+
+    /// Adds borrowed policy fields without retaining them beyond the decision.
+    #[doc(hidden)]
+    pub fn observe_fields(
+        &mut self,
+        key: EntityKey,
+        current: Option<(&CanonicalRecord, &[bool])>,
+    ) -> Result<bool, QueryRowPolicyContextErrorV1> {
+        let entity = self.admitted.entity;
+        let candidates = &mut self.admitted.candidates;
+        if key.entity_type_id() != entity
+            || candidates.last().is_some_and(|(prior, _)| prior >= &key)
+        {
             return Err(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet);
         }
-        let mut candidates = Vec::<(EntityKey, bool)>::with_capacity(observations.len());
-        let mut admitted_count = 0;
-        for observation in observations {
-            if observation.key.entity_type_id() != entity
-                || candidates
-                    .last()
-                    .is_some_and(|(prior, _)| prior >= &observation.key)
-            {
-                return Err(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet);
-            }
-            let allowed = match observation.current.as_ref() {
-                None => false,
-                Some((row, evidence)) => match self.allows(entity, row, evidence) {
-                    RowPolicyVerdictV1::Allow => true,
-                    RowPolicyVerdictV1::Deny => false,
-                    // A candidate whose row or evidence does not fit the plan
-                    // makes the candidate set malformed, never a hidden row.
-                    RowPolicyVerdictV1::Integrity => {
-                        return Err(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet);
-                    }
-                },
-            };
-            admitted_count += usize::from(allowed);
-            candidates.push((observation.key, allowed));
+        let allowed = match current {
+            None => false,
+            Some((row, evidence)) => match self.policy.allows(entity, row, evidence) {
+                RowPolicyVerdictV1::Allow => true,
+                RowPolicyVerdictV1::Deny => false,
+                RowPolicyVerdictV1::Integrity => {
+                    return Err(QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet);
+                }
+            },
+        };
+        let visible = self.admitted.admitted_count;
+        let hidden = candidates.len() - visible;
+        if (allowed && visible == MAX_PROJECTED_POLICY_CANDIDATES_V1)
+            || (!allowed && hidden + 1 == MAX_PROJECTED_POLICY_CANDIDATES_V1)
+        {
+            return Err(QueryRowPolicyContextErrorV1::ProjectedAdmissionLimit);
         }
-        Ok(AuthorizedProjectedRowAdmissionV1 {
-            entity,
-            candidates,
-            admitted_count,
-        })
+        self.admitted.admitted_count += usize::from(allowed);
+        candidates.push((key, allowed));
+        Ok(allowed)
+    }
+
+    /// Seals the complete observed key prefix without retaining row values.
+    #[must_use]
+    pub fn finish(self) -> AuthorizedProjectedRowAdmissionV1 {
+        self.admitted
     }
 }
 
@@ -1085,6 +1186,27 @@ fn pair_evidence(
             .map(|(probe, exists)| probe.into_evidence(*exists))
             .collect()
     })
+}
+
+fn operand_fields(
+    policy: &AuthorizedEntityPolicyV1,
+    operation: Option<RowPolicyOperationV1>,
+) -> impl Iterator<Item = FieldId> + '_ {
+    policy
+        .policy
+        .rules()
+        .iter()
+        .filter(move |rule| operation.is_none_or(|operation| rule.operation() == operation))
+        .flat_map(|rule| rule.nodes())
+        .flat_map(|node| match node {
+            RowPolicyExpressionNodeV1::Operand(operand) => std::slice::from_ref(operand),
+            RowPolicyExpressionNodeV1::IndexedExists { arguments, .. } => arguments.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|operand| match operand.source() {
+            RowPolicyValueSourceV1::RowField(field) => Some(*field),
+            _ => None,
+        })
 }
 
 fn row_entity_key(selected: &AuthorizedEntityPolicyV1, row: &CanonicalRecord) -> Option<EntityKey> {
@@ -1390,7 +1512,7 @@ pub fn resolve_authorized_event_row_policy_context(
     let Some(authority) = authorization.internal_row_policy_authority() else {
         return Ok(None);
     };
-    let policies = resolve_read_policies(authority, bundle, entities.iter().copied())?;
+    let policies = resolve_event_read_policies(authority, bundle, entities)?;
     Ok(Some(AuthorizedQueryRowPolicyContextV1 {
         ownership_lifecycle: Default::default(),
         bundle: Some(bundle.bundle_hash()),
@@ -1426,7 +1548,7 @@ pub fn resolve_authorized_event_replay_row_policy_context(
     let Some(authority) = authorization.internal_row_policy_authority() else {
         return Ok(None);
     };
-    let policies = resolve_read_policies(authority, bundle, entities.iter().copied())?;
+    let policies = resolve_event_read_policies(authority, bundle, entities)?;
     Ok(Some(AuthorizedQueryRowPolicyContextV1 {
         ownership_lifecycle: Default::default(),
         bundle: Some(bundle.bundle_hash()),
@@ -1434,6 +1556,37 @@ pub fn resolve_authorized_event_replay_row_policy_context(
         principal: authority.internal_principal().clone(),
         policies,
     }))
+}
+
+fn resolve_event_read_policies(
+    authority: &AuthorizedRowPolicyAuthority,
+    bundle: &ContractBundle,
+    entities: &[EntityTypeId],
+) -> Result<BTreeMap<EntityTypeId, AuthorizedEntityPolicyV1>, QueryRowPolicyContextErrorV1> {
+    let mut policies = resolve_read_policies(authority, bundle, entities.iter().copied())?;
+    // The same partition can also contain other event types. Admit their
+    // source rows only where this capability has the corresponding Read binding.
+    let other_read_entities = authority
+        .internal_grant()
+        .bindings()
+        .iter()
+        .filter_map(|binding| {
+            let entity = binding.entity_type();
+            (binding.lineage() == bundle.lineage()
+                && binding
+                    .operations()
+                    .contains(&CapabilityRowPolicyOperationV1::Read)
+                && !policies.contains_key(&entity)
+                && bundle.schema().events().iter().any(|event| {
+                    event
+                        .policy_anchor()
+                        .is_some_and(|anchor| anchor.source_entity() == entity)
+                }))
+            .then_some(entity)
+        });
+    let additional = resolve_read_policies(authority, bundle, other_read_entities)?;
+    policies.extend(additional);
+    Ok(policies)
 }
 
 fn resolve_read_policies(

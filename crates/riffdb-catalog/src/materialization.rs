@@ -12,7 +12,7 @@ use std::fmt;
 
 use riffdb_contract_ir::{
     BindingMode, DeleteCheckModeV1, EntitySchema, KeySchema, MAX_DECLARATIONS_PER_KIND,
-    RecordSchema, SchemaIr, ValueType,
+    RecordSchema, SchemaIr, ValueType, ValueTypeTag,
 };
 use riffdb_invariant::derive_input_command_facts;
 use riffdb_storage_api::{
@@ -20,8 +20,9 @@ use riffdb_storage_api::{
     ReadSnapshot, StorageValueError, StoredEntityRecordV1, TransactionCurrentState,
 };
 use riffdb_types::{
-    CanonicalRecord, CanonicalValue, ContractVersion, EntityKey, MAX_CANONICAL_DOCUMENT_BYTES,
-    MAX_RECORD_FIELDS, encode_canonical_record,
+    CanonicalEncodedValueV1, CanonicalRecord, CanonicalValue, CanonicalValueShapeV1,
+    ContractVersion, DecimalSpec, EntityKey, FieldId, MAX_CANONICAL_DOCUMENT_BYTES,
+    MAX_DECIMAL_PRECISION, MAX_RECORD_FIELDS, borrow_canonical_record_fields_v1,
 };
 
 use crate::ResolvedExecutablePlan;
@@ -331,6 +332,7 @@ impl ResolvedExecutablePlan {
         &self,
         index: usize,
         record: &StoredEntityRecordV1,
+        requested: &[FieldId],
     ) -> Result<CommandPolicyObservationV1, CommandSnapshotMaterializationError> {
         let entity = self
             .bundle()
@@ -338,13 +340,12 @@ impl ResolvedExecutablePlan {
             .schema()
             .entity(record.target().entity_type_id())
             .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
-        let analysis = analyze_record_fields(self, entity, record)?;
         validate_entity_record_key(entity, record)?;
         Ok(CommandPolicyObservationV1 {
             position: EntityObservationPosition::CascadePredecessor(index),
             plan_index: index,
             entity_type: entity.id(),
-            fields: masked_policy_fields(entity, record, analysis.mask.as_ref())?,
+            fields: projected_policy_fields(self, entity, record, requested)?,
         })
     }
 
@@ -359,8 +360,9 @@ impl ResolvedExecutablePlan {
         positions: &CommandPolicyPositions,
         position: EntityObservationPosition,
         record: &StoredEntityRecordV1,
+        requested: &[FieldId],
     ) -> Result<CommandPolicyObservationV1, CommandSnapshotMaterializationError> {
-        policy_observation(self, &positions.positions, position, record)
+        policy_observation(self, &positions.positions, position, record, requested)
     }
 
     /// Validates and normalizes a mutation snapshot using its exact input-derived
@@ -451,10 +453,10 @@ impl CommandPolicyObservationV1 {
         self.entity_type
     }
 
-    /// Lineage-normalized record fields.
+    /// Consumes the observation to return its lineage-normalized policy fields.
     #[must_use]
-    pub const fn fields(&self) -> &CanonicalRecord {
-        &self.fields
+    pub fn into_fields(self) -> CanonicalRecord {
+        self.fields
     }
 }
 
@@ -474,6 +476,7 @@ fn policy_observation(
     positions: &SnapshotPositionMap,
     position: EntityObservationPosition,
     record: &StoredEntityRecordV1,
+    requested: &[FieldId],
 ) -> Result<CommandPolicyObservationV1, CommandSnapshotMaterializationError> {
     if matches!(position, EntityObservationPosition::CascadePredecessor(_)) {
         return Err(CommandSnapshotMaterializationError::integrity());
@@ -482,24 +485,29 @@ fn policy_observation(
     if record.target().entity_type_id() != entity.id() {
         return Err(CommandSnapshotMaterializationError::integrity());
     }
-    let analysis = analyze_record(resolved, positions, position, entity, record)?;
+    validate_record_key(resolved, positions, position, entity, record)?;
     Ok(CommandPolicyObservationV1 {
         position,
         plan_index: positions.plan_index(position)?,
         entity_type: entity.id(),
-        fields: masked_policy_fields(entity, record, analysis.mask.as_ref())?,
+        fields: projected_policy_fields(resolved, entity, record, requested)?,
     })
 }
 
-fn masked_policy_fields(
+fn projected_policy_fields(
+    resolved: &ResolvedExecutablePlan,
     entity: &EntitySchema,
     record: &StoredEntityRecordV1,
-    mask: Option<&InsertedNullMask>,
+    requested: &[FieldId],
 ) -> Result<CanonicalRecord, CommandSnapshotMaterializationError> {
-    let mut fields = record.fields().fields().to_vec();
-    if let Some(mask) = mask {
-        for (field_position, field) in entity.record().fields().iter().enumerate() {
-            if mask.contains(field_position) {
+    let analysis = analyze_record_fields(resolved, entity, record)?;
+    let mut fields = record
+        .project_fields(requested)
+        .map_err(|_| CommandSnapshotMaterializationError::integrity())?
+        .into_fields();
+    if let Some(mask) = analysis.mask {
+        for (position, field) in entity.record().fields().iter().enumerate() {
+            if mask.contains(position) && requested.binary_search(&field.id()).is_ok() {
                 fields.push((field.id(), CanonicalValue::Null));
             }
         }
@@ -1184,6 +1192,8 @@ fn analyze_record_fields_at(
     record: &StoredEntityRecordV1,
 ) -> Result<RecordAnalysis, CommandSnapshotMaterializationError> {
     let schema = entity.record();
+    let fields = borrow_canonical_record_fields_v1(record.fields_encoded())
+        .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
     let owner = RecordOwnerV1::Entity(record.target().entity_type_id());
     let (relation, eligibility) = lineage
         .writer_materialization(owner, record.schema_binding(), ordinal)
@@ -1211,12 +1221,10 @@ fn analyze_record_fields_at(
 
     let mut missing = Vec::new();
     for (position, field) in schema.fields().iter().enumerate() {
-        let value = record
-            .fields()
-            .fields()
+        let value = fields
             .binary_search_by_key(&field.id(), |(id, _)| *id)
             .ok()
-            .map(|index| &record.fields().fields()[index].1);
+            .map(|index| fields[index].1);
         let eligible = eligibility
             .as_ref()
             .is_some_and(|mask| mask.allows(position));
@@ -1229,19 +1237,19 @@ fn analyze_record_fields_at(
                     .record()
                     .field(field.id())
                     .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
-                validate_static_value(
+                validate_static_encoded_value(
                     writer_bundle.bundle().schema(),
                     writer_field.value_type(),
                     value,
                 )?;
-                validate_static_value(bundle.bundle().schema(), field.value_type(), value)
+                validate_static_encoded_value(bundle.bundle().schema(), field.value_type(), value)
                     .map_err(|_| {
                         CommandSnapshotMaterializationError::contract_mismatch(
                             lineage.terminal().contract_version(),
                         )
                     })?;
             } else {
-                validate_static_value(bundle.bundle().schema(), field.value_type(), value)?;
+                validate_static_encoded_value(bundle.bundle().schema(), field.value_type(), value)?;
             }
         } else {
             if relation != WriterRelation::Ancestor
@@ -1270,14 +1278,11 @@ fn analyze_record_fields_at(
         .len()
         .checked_mul(CANONICAL_NULL_FIELD_BYTES_V1)
         .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
-    let canonical_bytes = encode_canonical_record(record.fields())
-        .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
-    let expanded_bytes = canonical_bytes
-        .len()
+    let expanded_bytes = record
+        .fields_encoded_len()
         .checked_add(inserted_bytes)
         .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
-    let expanded_fields = record
-        .fields()
+    let expanded_fields = fields
         .len()
         .checked_add(missing.len())
         .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
@@ -1391,6 +1396,70 @@ pub(crate) fn validate_static_value(
     Ok(())
 }
 
+fn validate_static_encoded_value(
+    schema: &SchemaIr,
+    value_type: &ValueType,
+    value: CanonicalEncodedValueV1<'_>,
+) -> Result<(), CommandSnapshotMaterializationError> {
+    use CanonicalValueShapeV1 as Shape;
+    let shape = value
+        .shape()
+        .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
+    if matches!(shape, Shape::Null) {
+        return validate_static_value(schema, value_type, &CanonicalValue::Null);
+    }
+    let value_type = value_type.optional_inner().unwrap_or(value_type);
+    let valid = match (value_type.tag(), shape) {
+        (ValueTypeTag::Bool, Shape::Bool)
+        | (ValueTypeTag::I64, Shape::I64)
+        | (ValueTypeTag::U64, Shape::U64)
+        | (ValueTypeTag::Timestamp, Shape::Timestamp)
+        | (ValueTypeTag::Date, Shape::Date)
+        | (ValueTypeTag::Uuid, Shape::Uuid)
+        | (ValueTypeTag::Record, Shape::Record) => true,
+        (ValueTypeTag::Decimal, Shape::Decimal(spec)) => value_type.decimal_spec() == Some(spec),
+        (ValueTypeTag::Money, Shape::Money(currency, spec)) => {
+            value_type.currency() == Some(currency)
+                && DecimalSpec::new(MAX_DECIMAL_PRECISION, 2).ok() == Some(spec)
+        }
+        (ValueTypeTag::String, Shape::String(bytes))
+        | (ValueTypeTag::Bytes, Shape::Bytes(bytes)) => {
+            value_type.byte_bound().is_some_and(|bound| bytes <= bound)
+        }
+        (ValueTypeTag::Enum, Shape::Enum(id, variant)) => {
+            value_type.enum_type_id() == Some(id)
+                && schema
+                    .enumeration(id)
+                    .is_some_and(|enumeration| enumeration.contains_variant(variant))
+        }
+        (ValueTypeTag::List, Shape::List(values)) => {
+            let (element, maximum) = value_type
+                .list_parts()
+                .ok_or_else(CommandSnapshotMaterializationError::integrity)?;
+            if values.len() > maximum {
+                return Err(CommandSnapshotMaterializationError::integrity());
+            }
+            for value in values {
+                validate_static_encoded_value(
+                    schema,
+                    element,
+                    value.map_err(|_| CommandSnapshotMaterializationError::integrity())?,
+                )?;
+            }
+            true
+        }
+        (ValueTypeTag::Vector, Shape::Vector(dim)) => value_type
+            .vector_dimension()
+            .is_some_and(|expected| expected.get() == dim),
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(CommandSnapshotMaterializationError::integrity())
+    }
+}
+
 fn validate_record_key(
     resolved: &ResolvedExecutablePlan,
     positions: &SnapshotPositionMap,
@@ -1421,14 +1490,17 @@ pub(crate) fn validate_entity_record_key(
     if values.len() != entity.primary_key_fields().len() {
         return Err(CommandSnapshotMaterializationError::integrity());
     }
+    let fields = borrow_canonical_record_fields_v1(record.fields_encoded())
+        .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
     for (field_id, expected) in entity.primary_key_fields().iter().zip(values) {
-        let actual = record
-            .fields()
-            .fields()
+        let index = fields
             .binary_search_by_key(field_id, |(id, _)| *id)
-            .ok()
-            .map(|index| &record.fields().fields()[index].1);
-        if actual != Some(&expected) {
+            .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
+        if !fields[index]
+            .1
+            .matches_value(&expected)
+            .map_err(|_| CommandSnapshotMaterializationError::integrity())?
+        {
             return Err(CommandSnapshotMaterializationError::integrity());
         }
     }

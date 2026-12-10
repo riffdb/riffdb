@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-05
 accepted: "2026-12-05"
-acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment")'
+acceptance: 'maintainer, in session, 2026-12-05: exact text accepted as it stands at 74b94d8ac; Amendments 1 and 2 accepted in session, 2026-12-07 ("Approve exact amendment"); Amendment 3 accepted in session, 2026-12-09 ("yes") and its revised text accepted in session, 2026-12-09 ("i accept"); its exceptions sentence accepted in session, 2026-12-09 ("yes")'
 # Cites accepted text that may sit on unmerged branches: ADR-0424 Amendments 3 to 7 (WP-1022),
 # the ADR-0116 and ADR-0080 amendments (rowpolicy-followups), ADR-0391 Amendment 1
 # (auth-before-readiness). WP-1026 depends on WP-1022, WP-1023 and those branches landing.
@@ -21,14 +21,35 @@ amends:
 supersedes: []
 requirements: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
 packages: [WP-1026]
-obligations: []
-# Each obligation below is declared by WP-1026 when its proof lands, as ADR-0424 and ADR-0425 do; the accepted text is unchanged.
-# OBL-0427-1 (owner WP-1026, proof a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress): Through a real riffdbd, a cursor-paged query, an aggregate, a sort-complete pipeline, a live query and an unprotected caller over populations that place every ceiling-th hidden candidate, counted from each resume point, between the same pair of visible rows give decision 7's answers, identical across both populations, including a mapping that reaches the ceiling inside one commit.
-# OBL-0427-2 (owner WP-1026, proof hidden_candidates_charge_no_visible_bound): Through a real riffdbd, a selection, replay, tail, consumer and contextual pull, export page, text search, vector inspection and a query under a grant's max_scan_rows give the same answer with 0 and with ceiling - 1 hidden candidates.
-# OBL-0427-3 (owner WP-1026, proof bounded_progress_renders_on_every_transport): The bounded_progress query result renders, resumes and ends identically through gRPC, MCP, the CLI and each SDK.
-# OBL-0427-4 (owner WP-1026, proof a_protected_scan_over_an_unaligned_index_warns_with_a_span): Compiler snapshot plus semantic assertion: an unaligned protected range, ordered query or selector warns at the binding's span naming the policy and disjunct, compilation succeeds, the bundle bytes and identity equal those without the warning, and the CLI exits 0.
-# OBL-0427-5 (owner WP-1026, proof a_released_position_names_no_hidden_event): Through a real riffdbd, event positions, causing_event_id, cursors, observed_upper, CommitToken and ProjectionFrontier released to C are equal, up to commit-sequence rank, with and without hidden events in the same and neighbouring commits, and an after position resumes at the same visible event.
-# OBL-0427-6 (owner WP-1026, proof projection_progress_and_backlog_are_withheld_from_a_protected_caller): Through a real riffdbd, a protected caller sees no rebuild or build progress counts and APPLY_LAG_SLO for a maintenance backlog; an unprotected caller sees both unchanged.
+obligations:
+  - id: OBL-0427-1
+    package: WP-1026
+    proof: a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress
+    says: 'Through a real riffdbd, a cursor-paged query, an aggregate, a sort-complete pipeline, a live query and an unprotected caller over populations that place every ceiling-th hidden candidate, counted from each resume point, between the same pair of visible rows give decision 7''s answers, identical across both populations, including a mapping that reaches the ceiling inside one commit.'
+  - id: OBL-0427-2
+    package: WP-1026
+    proof: hidden_candidates_charge_no_visible_bound
+    says: 'Through a real riffdbd, a selection, replay, tail, consumer and contextual pull, export page, text search, vector inspection and a query under a grant''s max_scan_rows give the same answer with 0 and with ceiling - 1 hidden candidates.'
+  - id: OBL-0427-3
+    package: WP-1026
+    proof: bounded_progress_renders_on_every_transport
+    says: 'The bounded_progress query result renders, resumes and ends identically through gRPC, MCP, the CLI and each SDK.'
+  - id: OBL-0427-4
+    package: WP-1026
+    proof: a_protected_scan_over_an_unaligned_index_warns_with_a_span
+    says: 'Compiler snapshot plus semantic assertion: an unaligned protected range, ordered query or selector warns at the binding''s span naming the policy and disjunct, compilation succeeds, the bundle bytes and identity equal those without the warning, and the CLI exits 0.'
+  - id: OBL-0427-5
+    package: WP-1026
+    proof: a_released_position_names_no_hidden_event
+    says: 'Through a real riffdbd, event positions, causing_event_id, cursors, observed_upper, CommitToken and ProjectionFrontier released to C are equal, up to commit-sequence rank, with and without hidden events in the same and neighbouring commits, and an after position resumes at the same visible event.'
+  - id: OBL-0427-6
+    package: WP-1026
+    proof: projection_progress_and_backlog_are_withheld_from_a_protected_caller
+    says: 'Through a real riffdbd, a protected caller sees no rebuild or build progress counts and APPLY_LAG_SLO for a maintenance backlog; an unprotected caller sees both unchanged.'
+  - id: OBL-0427-7
+    package: WP-1026
+    proof: a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_root_row
+    says: 'Through a real riffdbd, a cursor-paged query whose dependent point step or expansion reaches the hidden-work ceiling answers bounded_progress holding the root rows before the first incomplete one, resumes at that root row and completes, gives identical answers for hidden populations that place the ceiling-th candidate in the same root row''s reads, and refuses with ResourceLimit when one root row''s dependent reads alone reach the ceiling (Amendment 3).'
 review_triggers:
   - A channel, hidden class or accepted inference is added, removed or widened, or a hidden-work ceiling answer carries rows past the ceiling, a count, position or key.
   - A hidden candidate is charged to a bound a visible answer depends on, or bounded_progress is answered by a query whose public result carries no resumable cursor.
@@ -192,6 +213,24 @@ hidden versions and current policy evidence under ADR-0425 decision 4. A changed
 fresh walk. Hidden work is cumulative across discovery and verification in one evaluation. A
 writer-rejected evaluation with a changed read or policy dependency receives a fresh ceiling on
 reevaluation within the existing three-evaluation budget.
+
+## Amendment 3 — Hidden work after a cursor page's root scan
+
+In a cursor-paged query, the steps that read from the page's rows after its root scan (dependent
+point reads, expansions and binding-dependent index scans) are charged to the request's hidden-work
+ceiling after the root scan's candidates, step by step and, within a step, in root-row order. When
+one of them reaches the ceiling, the page is evaluated again with the hidden work counted from the
+request's resume point, its root scan ending at the last root row kept so far without looking past
+it, until every kept root row's dependent reads complete. The request answers `bounded_progress`
+holding those root rows with their complete dependent results; its server-held cursor resumes at
+the first root row not kept, and its bytes encode no position. When no root row is kept, the cursor
+resumes past the hidden root candidates counted before the first root row; when there are none,
+the ceiling is reached within that one root row's reads and the request is refused with
+`ResourceLimit`, as for an aggregate. Accepted inference 5(c) extends to the root row whose
+dependent reads hold the ceiling-th hidden candidate under this counting. Aggregates, unpaged
+queries and contextual hydration keep their refusal. A dependent read whose source is another
+dependent read, and a page whose root is a partition-set or candidate-root scan, are not evaluated
+again: when their reads reach the ceiling, the request is refused with `ResourceLimit`.
 
 ## Options considered
 

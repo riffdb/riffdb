@@ -13,6 +13,7 @@ pub use replication::ReplicationStreamErrorV3;
 use std::error::Error;
 use std::fmt;
 
+pub use riffdb_types::ExecutionLimitResource;
 use riffdb_types::{
     ContractLineage, ContractVersion, ExecutionFailureCode, FieldId, IncidentId, RequestId,
 };
@@ -717,6 +718,7 @@ pub struct ApplicationError {
     operation: ApplicationOperation,
     context: ApplicationErrorContext,
     incident_id: Option<IncidentId>,
+    execution_resource: Option<ExecutionLimitResource>,
 }
 
 impl ApplicationError {
@@ -733,6 +735,7 @@ impl ApplicationError {
             operation,
             context,
             incident_id,
+            execution_resource: None,
         }
     }
 
@@ -759,7 +762,27 @@ impl ApplicationError {
         {
             context = context.with_idempotency_diagnostic(diagnostic);
         }
-        Self::new(code, operation, context, error.incident_id().copied())
+        let mut lifted = Self::new(code, operation, context, error.incident_id().copied());
+        if code == ApplicationErrorCode::CommandExecutionFailed {
+            lifted.execution_resource = error.execution_resource();
+        }
+        lifted
+    }
+
+    /// Binds a checked named execution resource to an execution failure.
+    #[must_use]
+    pub fn with_execution_resource(mut self, resource: ExecutionLimitResource) -> Option<Self> {
+        if self.code != ApplicationErrorCode::CommandExecutionFailed {
+            return None;
+        }
+        self.execution_resource = Some(resource);
+        Some(self)
+    }
+
+    /// Returns the closed execution resource, when one was refused.
+    #[must_use]
+    pub const fn execution_resource(&self) -> Option<ExecutionLimitResource> {
+        self.execution_resource
     }
 
     /// Stable code.
@@ -795,7 +818,10 @@ impl ApplicationError {
     /// Stable public message.
     #[must_use]
     pub const fn safe_message(&self) -> &'static str {
-        self.code.safe_message()
+        match self.execution_resource {
+            Some(resource) => execution_limit_message(resource),
+            None => self.code.safe_message(),
+        }
     }
 
     /// Recovery action.
@@ -1367,6 +1393,14 @@ pub enum PublicErrorDetails {
         /// The arithmetic or fixed resource-limit failure classification.
         code: ExecutionFailureCode,
     },
+    /// A deterministic limit with a closed, value-free resource identity.
+    ResourceLimit(ExecutionLimitResource),
+}
+
+const fn execution_limit_message(resource: ExecutionLimitResource) -> &'static str {
+    match resource {
+        ExecutionLimitResource::HiddenWorkCeiling => "hidden work ceiling reached",
+    }
 }
 
 /// Closed, value-free authorization denial classification for opt-in
@@ -1716,6 +1750,20 @@ impl PublicError {
         }
     }
 
+    /// Creates a deterministic refusal of a named, closed resource limit.
+    #[must_use]
+    pub const fn execution_resource_limit(resource: ExecutionLimitResource) -> Self {
+        Self {
+            kind: PublicErrorKind::CommandExecutionFailed,
+            details: PublicErrorDetails::ResourceLimit(resource),
+            incident_id: None,
+            application_code_hint: None,
+            authorization_diagnostic: None,
+            operator_remedy: None,
+            idempotency_diagnostic: None,
+        }
+    }
+
     /// Creates a redacted internal-defect failure with its incident identifier.
     #[must_use]
     pub const fn internal_defect(incident_id: IncidentId) -> Self {
@@ -1860,10 +1908,19 @@ impl PublicError {
     /// otherwise [`Self::safe_message`]. The wire keeps the kind's message.
     #[must_use]
     pub const fn rendered_message(&self) -> &'static str {
-        if self.has_no_active_contract() {
-            NO_ACTIVE_CONTRACT_MESSAGE
-        } else {
-            self.safe_message()
+        match self.details {
+            PublicErrorDetails::ResourceLimit(resource) => execution_limit_message(resource),
+            _ if self.has_no_active_contract() => NO_ACTIVE_CONTRACT_MESSAGE,
+            _ => self.safe_message(),
+        }
+    }
+
+    /// Returns the closed execution resource, when one was refused.
+    #[must_use]
+    pub const fn execution_resource(&self) -> Option<ExecutionLimitResource> {
+        match self.details {
+            PublicErrorDetails::ResourceLimit(resource) => Some(resource),
+            _ => None,
         }
     }
 
@@ -2589,6 +2646,7 @@ mod tests {
             PublicErrorDetails::CommandExecutionFailed {
                 code: ExecutionFailureCode::ArithmeticFault,
             },
+            PublicErrorDetails::ResourceLimit(ExecutionLimitResource::HiddenWorkCeiling),
         ] {
             match details {
                 PublicErrorDetails::None => {}
@@ -2606,6 +2664,7 @@ mod tests {
                     active_contract_version: _,
                 } => {}
                 PublicErrorDetails::CommandExecutionFailed { code: _ } => {}
+                PublicErrorDetails::ResourceLimit(ExecutionLimitResource::HiddenWorkCeiling) => {}
             }
         }
     }

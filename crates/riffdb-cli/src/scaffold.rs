@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use riffdb_api_mcp::{
     McpDynamicToolDefinition, McpGeneratedSchemaKind, SchemaDocument, fixed_tool_registry,
 };
+use riffdb_contract_compiler::policy_index_alignment::{
+    PolicyIndexWarning, scan_warning, selector_warnings,
+};
 use riffdb_contract_compiler::{compile_contract_source, compile_migration_source};
 use riffdb_contract_ir::ContractBundle;
 use riffdb_diagnostics::{
@@ -15,11 +18,12 @@ use riffdb_diagnostics::{
 };
 use riffdb_query_module::{
     ApplicationLock, ApplicationManifest, ApplicationMigrationLockInput, ApplicationSourceManifest,
-    ApplicationSourceTenantScope, CONTRACT_BUNDLE_ARTIFACT_PATH, EXACT_MANIFEST_ARTIFACT_PATH,
-    GeneratedApplicationArtifact, GeneratedApplicationArtifactKind, GeneratedMcpCommand,
-    GeneratedMcpReactiveTool, GeneratedMcpTool, GeneratedVectorInspectionTool, NamedQuerySource,
-    PythonGenerationError, QueryModule, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
-    QueryRowLimit, ReactiveModulePlanV1, compile_application_role, compile_application_role_v2,
+    ApplicationSourceTenantScope, CONTRACT_BUNDLE_ARTIFACT_PATH, CompiledNamedQuery,
+    CompiledNamedQueryPlan, EXACT_MANIFEST_ARTIFACT_PATH, GeneratedApplicationArtifact,
+    GeneratedApplicationArtifactKind, GeneratedMcpCommand, GeneratedMcpReactiveTool,
+    GeneratedMcpTool, GeneratedVectorInspectionTool, NamedQuerySource, PythonGenerationError,
+    QueryModule, QueryModuleCandidate, QueryModuleName, QueryModuleVersion, QueryRowLimit,
+    ReactiveModulePlanV1, compile_application_role, compile_application_role_v2,
     compile_reactive_source, generate_go_application_client, generate_mcp_commands,
     generate_mcp_reactive_tools, generate_mcp_tools, generate_python_application_client,
     generate_python_client, generate_rust_application_client, generate_rust_client,
@@ -373,6 +377,25 @@ struct CompiledSymbolicApplication {
     runtime_operation_catalog: Option<Vec<u8>>,
     queries: Vec<QueryCostReport>,
     role_coverage: RoleCoverageReport,
+    policy_warnings: Vec<LocatedPolicyWarning>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LocatedPolicyWarning {
+    path: String,
+    start: u32,
+    end: u32,
+    warning: PolicyIndexWarning,
+}
+
+impl fmt::Display for LocatedPolicyWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}..{}: {}",
+            self.path, self.start, self.end, self.warning
+        )
+    }
 }
 
 pub(crate) struct LockedApplication {
@@ -1158,11 +1181,13 @@ pub(crate) enum ApplicationCheckStatus {
         seed_input_count: usize,
         queries: Vec<QueryCostReport>,
         role_coverage: RoleCoverageReport,
+        policy_warnings: Vec<LocatedPolicyWarning>,
     },
     ExactLock {
         seed_input_count: usize,
         queries: Vec<QueryCostReport>,
         role_coverage: RoleCoverageReport,
+        policy_warnings: Vec<LocatedPolicyWarning>,
     },
 }
 
@@ -1181,6 +1206,17 @@ impl ApplicationCheckStatus {
     pub(crate) fn queries(&self) -> &[QueryCostReport] {
         match self {
             Self::SourceOnly { queries, .. } | Self::ExactLock { queries, .. } => queries,
+        }
+    }
+
+    pub(crate) fn policy_warnings(&self) -> &[LocatedPolicyWarning] {
+        match self {
+            Self::SourceOnly {
+                policy_warnings, ..
+            }
+            | Self::ExactLock {
+                policy_warnings, ..
+            } => policy_warnings,
         }
     }
 
@@ -1207,11 +1243,12 @@ pub(crate) fn check_application(
 ) -> Result<ApplicationCheckStatus, ScaffoldError> {
     let root = source_parent(source_path);
     if root.join(DEFAULT_LOCK_PATH).exists() {
-        let (queries, role_coverage) = check_application_lock_and_roles(source_path, None)?;
+        let compiled = check_compiled_application_lock(source_path, None)?;
         Ok(ApplicationCheckStatus::ExactLock {
             seed_input_count: application_seed_input_count(source_path)?,
-            queries,
-            role_coverage,
+            queries: compiled.queries,
+            role_coverage: compiled.role_coverage,
+            policy_warnings: compiled.policy_warnings,
         })
     } else {
         let compiled = compile_symbolic_application(source_path)?;
@@ -1219,6 +1256,7 @@ pub(crate) fn check_application(
             seed_input_count: application_seed_input_count(source_path)?,
             queries: compiled.queries,
             role_coverage: compiled.role_coverage,
+            policy_warnings: compiled.policy_warnings,
         })
     }
 }
@@ -1235,6 +1273,7 @@ pub(crate) fn check_application_sources(
         seed_input_count: application_seed_input_count(source_path)?,
         queries: compiled.queries,
         role_coverage: compiled.role_coverage,
+        policy_warnings: compiled.policy_warnings,
     })
 }
 
@@ -1537,13 +1576,13 @@ pub(crate) fn check_application_lock(
     source_path: &Path,
     lock_path: Option<&Path>,
 ) -> Result<Vec<QueryCostReport>, ScaffoldError> {
-    check_application_lock_and_roles(source_path, lock_path).map(|(queries, _)| queries)
+    check_compiled_application_lock(source_path, lock_path).map(|compiled| compiled.queries)
 }
 
-fn check_application_lock_and_roles(
+fn check_compiled_application_lock(
     source_path: &Path,
     lock_path: Option<&Path>,
-) -> Result<(Vec<QueryCostReport>, RoleCoverageReport), ScaffoldError> {
+) -> Result<CompiledSymbolicApplication, ScaffoldError> {
     let root = source_parent(source_path);
     let lock_path = workspace_lock_path(root, lock_path)?;
     let existing = read_bounded(&lock_path, 4 * 1_024 * 1_024)?;
@@ -1559,7 +1598,7 @@ fn check_application_lock_and_roles(
             return Err(lock_output_drift_diagnostic(&lock_path, path));
         }
     }
-    Ok((compiled.queries, compiled.role_coverage))
+    Ok(compiled)
 }
 
 pub(crate) fn check_project_application_lock(
@@ -2421,6 +2460,15 @@ fn compile_symbolic_application_source_mode(
             ));
         }
     }
+    let mut policy_warnings = selector_warnings(&contract_source, &contract)
+        .into_iter()
+        .map(|(span, warning)| LocatedPolicyWarning {
+            path: source.contract().source().to_owned(),
+            start: span.start(),
+            end: span.end(),
+            warning,
+        })
+        .collect::<Vec<_>>();
     let mut modules = Vec::with_capacity(source.query_modules().len());
     let mut python_query_sources = Vec::new();
     for declared in source.query_modules() {
@@ -2443,7 +2491,7 @@ fn compile_symbolic_application_source_mode(
             queries,
         )
         .map_err(|_| ScaffoldError::CompileQuery)?;
-        modules.push(QueryModule::compile(candidate, &contract).map_err(|error| {
+        let module = QueryModule::compile(candidate, &contract).map_err(|error| {
             if error.query_name().is_none()
                 && error.kind() == riffdb_query_module::QueryModuleErrorKind::InvalidName
             {
@@ -2457,7 +2505,15 @@ fn compile_symbolic_application_source_mode(
                     .map(|query| query.source())
             });
             query_diagnostic(path.unwrap_or("riffdb/queries"), &error)
-        })?);
+        })?;
+        let query_sources =
+            &python_query_sources[python_query_sources.len() - declared.queries().len()..];
+        for (name, path, text) in query_sources {
+            if let Some(query) = module.query(name) {
+                add_query_policy_warnings(&mut policy_warnings, &contract, query, path, text);
+            }
+        }
+        modules.push(module);
     }
     let mut reactive_modules = Vec::with_capacity(source.reactive_modules().len());
     let mut reactive_outputs = Vec::with_capacity(source.reactive_modules().len());
@@ -2674,7 +2730,70 @@ fn compile_symbolic_application_source_mode(
         runtime_operation_catalog,
         queries: query_report,
         role_coverage,
+        policy_warnings,
     })
+}
+
+fn add_query_policy_warnings(
+    warnings: &mut Vec<LocatedPolicyWarning>,
+    contract: &ContractBundle,
+    query: &CompiledNamedQuery,
+    path: &str,
+    source: &str,
+) {
+    if contract.row_policies().is_empty() {
+        return;
+    }
+    let Ok(document) = riffdb_riffql_syntax::parse_query(source) else {
+        return;
+    };
+    let first = warnings.len();
+    let mut inspect = |program: &riffdb_query_module::QueryAccessProgramV1| {
+        for step in program.steps() {
+            let Some(index) = step.internal_index_id() else {
+                continue;
+            };
+            let Some(binding) = document
+                .body
+                .bindings
+                .iter()
+                .find(|binding| binding.name.value.as_str() == step.binding())
+            else {
+                continue;
+            };
+            let Some(warning) = scan_warning(
+                contract,
+                step.internal_entity_id(),
+                index,
+                riffdb_contract_ir::RowPolicyOperationV1::Read,
+                |field, _| step.has_equality_predicate(field),
+            ) else {
+                continue;
+            };
+            let located = LocatedPolicyWarning {
+                path: path.to_owned(),
+                start: binding.cardinality.span.start,
+                end: binding.predicate.span.end,
+                warning,
+            };
+            if !warnings[first..].contains(&located) {
+                warnings.push(located);
+            }
+        }
+    };
+    match query.plan() {
+        CompiledNamedQueryPlan::OperationalV1(family) => {
+            for member in family.members() {
+                inspect(member.program());
+            }
+        }
+        CompiledNamedQueryPlan::OrderFamilyV1(family) => {
+            for member in family.members() {
+                inspect(member.program());
+            }
+        }
+        plan => inspect(plan.representative_program()),
+    }
 }
 
 impl std::error::Error for ScaffoldError {
@@ -5491,7 +5610,7 @@ mod tests {
                 "ticketdesk",
                 riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6,
                 GENERATED_OPERATIONS_V5,
-                "00c88d1edcfff0c8ef7f44e2211015691220767f904fc4eb31f43b27b21de7ce",
+                "0b304414aac76373dc0eb1e0fb49aa05981d742b880fe97d0dbbf6e59fa75472",
             ),
         ] {
             let root = repository.join("examples").join(application);

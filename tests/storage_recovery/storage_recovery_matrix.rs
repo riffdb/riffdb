@@ -2792,11 +2792,14 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
     let selected = ports
         .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
             identity: first_identity.clone(),
+            expected_consumer: None,
             partition_hash,
             history_incarnation: 1,
             observed_at: selected_at,
             expires_at: Timestamp::new(1_700_000_020, 0).expect("lease expiry"),
             selected_events: vec![event_id],
+            scan_after: None,
+            rank_prefix: None,
             scanned_upper: None,
             tokens: vec![first_token],
             batch_limit: 1,
@@ -2857,11 +2860,14 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
     let batch_selected = ports
         .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
             identity: batch_identity.clone(),
+            expected_consumer: None,
             partition_hash,
             history_incarnation: 1,
             observed_at: batch_selected_at,
             expires_at: Timestamp::new(1_700_000_040, 0).expect("batch lease expiry"),
             selected_events: vec![event_id],
+            scan_after: None,
+            rank_prefix: None,
             scanned_upper: None,
             tokens: vec![batch_token],
             batch_limit: 1,
@@ -2992,11 +2998,14 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
     let recovery_selected = ports
         .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
             identity: recovery_identity.clone(),
+            expected_consumer: None,
             partition_hash,
             history_incarnation: 1,
             observed_at: recovery_selected_at,
             expires_at: recovery_expiry,
             selected_events: vec![event_id],
+            scan_after: None,
+            rank_prefix: None,
             scanned_upper: None,
             tokens: vec![recovery_token],
             batch_limit: 1,
@@ -3010,14 +3019,23 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
         })
         .expect("seed one protected lease for recovery");
     assert_eq!(recovery_selected.leases.len(), 1);
+    let recovery_snapshot = riffdb_storage_api::EventConsumerRepository::inspect_event_consumer(
+        &ports,
+        recovery_identity.identity_hash(),
+    )
+    .expect("read the exact leased state before recovery");
+    assert!(recovery_snapshot.is_some());
     let recovered = ports
         .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
             identity: recovery_identity,
+            expected_consumer: recovery_snapshot,
             partition_hash,
             history_incarnation: 1,
             observed_at: recovery_expiry,
             expires_at: Timestamp::new(1_700_000_030, 0).expect("post-recovery expiry"),
             selected_events: vec![event_id],
+            scan_after: None,
+            rank_prefix: None,
             scanned_upper: None,
             tokens: vec![EventLeaseToken::from_bytes([0x85; 32])],
             batch_limit: 1,
@@ -3066,11 +3084,14 @@ fn fresh_consumer_empty_prefix_pull_advances_checkpoint_without_integrity_error(
     let protected_result = ports
         .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
             identity: protected_identity,
+            expected_consumer: None,
             partition_hash,
             history_incarnation: 1,
             observed_at,
             expires_at,
             selected_events: Vec::new(),
+            scan_after: None,
+            rank_prefix: None,
             scanned_upper: Some(event_id),
             tokens: vec![EventLeaseToken::from_bytes([0x96; 32])],
             batch_limit: 1,
@@ -3132,11 +3153,14 @@ fn fresh_consumer_empty_prefix_pull_advances_checkpoint_without_integrity_error(
     let forged_err = ports
         .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
             identity: forged_identity,
+            expected_consumer: None,
             partition_hash: PartitionKeyHash::from_bytes([0x91; 32]),
             history_incarnation: 1,
             observed_at,
             expires_at,
             selected_events: Vec::new(),
+            scan_after: None,
+            rank_prefix: None,
             scanned_upper: Some(event_id),
             tokens: vec![EventLeaseToken::from_bytes([0x9a; 32])],
             batch_limit: 1,

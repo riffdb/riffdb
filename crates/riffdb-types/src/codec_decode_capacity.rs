@@ -38,6 +38,250 @@ pub fn inspect_canonical_decode_capacity_v1(
     Ok(CanonicalDecodeCapacityBoundV1 { heap_bytes })
 }
 
+/// Verifies an exact canonical record without constructing any field values.
+#[doc(hidden)]
+pub fn validate_canonical_record_encoding_v1(input: &[u8]) -> Result<(), CanonicalCodecError> {
+    if input.get(1) != Some(&TAG_RECORD) {
+        return Err(CanonicalCodecError::UnknownTag {
+            tag: input.get(1).copied().unwrap_or(TAG_NULL),
+        });
+    }
+    let mut decoder = bounded_decoder(input)?;
+    inspect_value(&mut decoder, 0, &mut 0)?;
+    finish_record_decode(&decoder)
+}
+
+/// Verifies the complete encoding and materializes only the requested fields.
+/// Field IDs must be sorted. Absent fields remain absent.
+#[doc(hidden)]
+pub fn decode_canonical_record_projection_v1(
+    input: &[u8],
+    requested: &[FieldId],
+) -> Result<CanonicalRecord, CanonicalCodecError> {
+    let mut decoder = bounded_decoder(input)?;
+    let count = read_record_header(&mut decoder)?;
+    let mut fields = Vec::with_capacity(count.min(requested.len()));
+    let mut previous = None;
+    let mut ignored_heap = 0;
+    for _ in 0..count {
+        let id = read_record_field_id(&mut decoder, &mut previous)?;
+        if requested.binary_search(&id).is_ok() {
+            fields.push((id, decoder.decode_value(1)?));
+        } else {
+            inspect_value(&mut decoder, 1, &mut ignored_heap)?;
+        }
+    }
+    finish_record_decode(&decoder)?;
+    Ok(CanonicalRecord::from_canonical_fields(fields))
+}
+
+/// Bounds the owned allocation of a sorted field projection before decoding it.
+#[doc(hidden)]
+pub fn inspect_canonical_projection_capacity_v1(
+    input: &[u8],
+    requested: &[FieldId],
+) -> Result<u64, CanonicalCodecError> {
+    let mut decoder = bounded_decoder(input)?;
+    let count = read_record_header(&mut decoder)?;
+    let mut heap_bytes = 0;
+    let mut ignored_heap = 0;
+    let mut previous = None;
+    charge::<(FieldId, CanonicalValue)>(count.min(requested.len()), &mut heap_bytes)?;
+    for _ in 0..count {
+        let id = read_record_field_id(&mut decoder, &mut previous)?;
+        let bytes = if requested.binary_search(&id).is_ok() {
+            &mut heap_bytes
+        } else {
+            &mut ignored_heap
+        };
+        inspect_value(&mut decoder, 1, bytes)?;
+    }
+    finish_record_decode(&decoder)?;
+    Ok(heap_bytes)
+}
+
+fn bounded_decoder(input: &[u8]) -> Result<Decoder<'_>, CanonicalCodecError> {
+    if input.len() > MAX_CANONICAL_DOCUMENT_BYTES {
+        return Err(CanonicalCodecError::DocumentTooLarge {
+            actual: input.len(),
+            maximum: MAX_CANONICAL_DOCUMENT_BYTES,
+        });
+    }
+    Ok(Decoder { input, position: 0 })
+}
+
+fn finish_record_decode(decoder: &Decoder<'_>) -> Result<(), CanonicalCodecError> {
+    let count = decoder.input.len() - decoder.position;
+    if count != 0 {
+        return Err(CanonicalCodecError::TrailingBytes { count });
+    }
+    Ok(())
+}
+
+/// A borrowed canonical value whose complete encoding has been checked.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct CanonicalEncodedValueV1<'a>(&'a [u8]);
+
+/// The parts of a canonical value needed for static schema validation.
+#[doc(hidden)]
+pub enum CanonicalValueShapeV1<'a> {
+    /// Canonical null.
+    Null,
+    /// Boolean.
+    Bool,
+    /// Signed integer.
+    I64,
+    /// Unsigned integer.
+    U64,
+    /// Decimal with its exact specification.
+    Decimal(DecimalSpec),
+    /// Money with currency and amount specification.
+    Money(CurrencyCode, DecimalSpec),
+    /// UTF-8 byte length.
+    String(usize),
+    /// Opaque byte length.
+    Bytes(usize),
+    /// Timestamp.
+    Timestamp,
+    /// Calendar date.
+    Date,
+    /// UUID.
+    Uuid,
+    /// Enum type and variant.
+    Enum(EnumTypeId, EnumVariantId),
+    /// Borrowed list elements.
+    List(CanonicalEncodedListV1<'a>),
+    /// Record.
+    Record,
+    /// Vector dimension.
+    Vector(u32),
+}
+
+/// The checked, borrowed elements of one canonical list.
+#[doc(hidden)]
+pub struct CanonicalEncodedListV1<'a> {
+    decoder: Decoder<'a>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for CanonicalEncodedListV1<'a> {
+    type Item = Result<CanonicalEncodedValueV1<'a>, CanonicalCodecError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(borrow_value(&mut self.decoder, 0))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for CanonicalEncodedListV1<'_> {}
+
+impl<'a> CanonicalEncodedValueV1<'a> {
+    /// Checks whether a decoded value has these exact canonical bytes.
+    pub fn matches_value(self, value: &CanonicalValue) -> Result<bool, CanonicalCodecError> {
+        Ok(crate::encode_canonical_value(value)? == self.0)
+    }
+
+    /// Returns only the metadata needed to check this value against its schema.
+    pub fn shape(self) -> Result<CanonicalValueShapeV1<'a>, CanonicalCodecError> {
+        use CanonicalValueShapeV1 as Shape;
+        let mut decoder = Decoder {
+            input: self.0,
+            position: 1,
+        };
+        Ok(match decoder.read_u8()? {
+            TAG_NULL => Shape::Null,
+            TAG_BOOL => Shape::Bool,
+            TAG_I64 => Shape::I64,
+            TAG_U64 => Shape::U64,
+            TAG_DECIMAL => Shape::Decimal(decoder.decode_decimal()?.spec()),
+            TAG_MONEY => {
+                let bytes = decoder.read_array::<3>()?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| CanonicalCodecError::InvalidCurrency)?;
+                let currency =
+                    CurrencyCode::new(text).map_err(|_| CanonicalCodecError::InvalidCurrency)?;
+                Shape::Money(currency, decoder.decode_decimal()?.spec())
+            }
+            TAG_STRING => Shape::String(decoder.decode_bounded_bytes(BoundedKind::String)?.len()),
+            TAG_BYTES => Shape::Bytes(decoder.decode_bounded_bytes(BoundedKind::Bytes)?.len()),
+            TAG_TIMESTAMP => Shape::Timestamp,
+            TAG_DATE => Shape::Date,
+            TAG_UUID => Shape::Uuid,
+            TAG_ENUM => {
+                let id = EnumTypeId::new(u32::from_be_bytes(decoder.read_array()?))
+                    .ok_or(CanonicalCodecError::ZeroEnumTypeId)?;
+                let variant = EnumVariantId::new(u32::from_be_bytes(decoder.read_array()?))
+                    .ok_or(CanonicalCodecError::ZeroEnumVariantId)?;
+                Shape::Enum(id, variant)
+            }
+            TAG_LIST => Shape::List(CanonicalEncodedListV1 {
+                remaining: decoder.read_collection_count(CollectionKind::List)?,
+                decoder,
+            }),
+            TAG_RECORD => Shape::Record,
+            TAG_VECTOR => Shape::Vector(u32::from_be_bytes(decoder.read_array()?)),
+            tag => return Err(CanonicalCodecError::UnknownTag { tag }),
+        })
+    }
+}
+
+/// Borrows each field's checked framing without materializing any field values.
+#[doc(hidden)]
+pub fn borrow_canonical_record_fields_v1(
+    input: &[u8],
+) -> Result<Vec<(FieldId, CanonicalEncodedValueV1<'_>)>, CanonicalCodecError> {
+    let mut decoder = bounded_decoder(input)?;
+    let count = read_record_header(&mut decoder)?;
+    let mut fields = Vec::with_capacity(count);
+    let mut previous = None;
+    for _ in 0..count {
+        let id = read_record_field_id(&mut decoder, &mut previous)?;
+        fields.push((id, borrow_value(&mut decoder, 1)?));
+    }
+    finish_record_decode(&decoder)?;
+    Ok(fields)
+}
+
+fn borrow_value<'a>(
+    decoder: &mut Decoder<'a>,
+    depth: usize,
+) -> Result<CanonicalEncodedValueV1<'a>, CanonicalCodecError> {
+    let start = decoder.position;
+    inspect_value(decoder, depth, &mut 0)?;
+    Ok(CanonicalEncodedValueV1(
+        &decoder.input[start..decoder.position],
+    ))
+}
+
+fn read_record_header(decoder: &mut Decoder<'_>) -> Result<usize, CanonicalCodecError> {
+    let version = decoder.read_u8()?;
+    if version != CANONICAL_VALUE_VERSION {
+        return Err(CanonicalCodecError::UnsupportedVersion { version });
+    }
+    let tag = decoder.read_u8()?;
+    if tag != TAG_RECORD {
+        return Err(CanonicalCodecError::UnknownTag { tag });
+    }
+    decoder.read_collection_count(CollectionKind::Record)
+}
+
+fn read_record_field_id(
+    decoder: &mut Decoder<'_>,
+    previous: &mut Option<u32>,
+) -> Result<FieldId, CanonicalCodecError> {
+    let raw_id = u32::from_be_bytes(decoder.read_array()?);
+    if previous.is_some_and(|prior| prior >= raw_id) {
+        return Err(CanonicalCodecError::NonCanonicalRecordOrder);
+    }
+    *previous = Some(raw_id);
+    FieldId::new(raw_id).ok_or(CanonicalCodecError::ZeroFieldId)
+}
+
 fn charge<T>(count: usize, heap_bytes: &mut u64) -> Result<(), CanonicalCodecError> {
     let bytes = count
         .checked_mul(size_of::<T>())
