@@ -185,3 +185,10 @@ pub(crate) fn cut_binding(
         })
         .map(|step| step.binding().to_owned())
 }
+
+/// The steps evaluated after the paged root, each of which may cut it once.
+pub(crate) fn dependent_steps(step_order: &[usize], paged_step_idx: Option<usize>) -> usize {
+    paged_step_idx
+        .and_then(|paged| step_order.iter().position(|&step| step == paged))
+        .map_or(0, |position| step_order.len() - position - 1)
+}

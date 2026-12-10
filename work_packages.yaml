@@ -46801,9 +46801,14 @@ work_packages:
       lease refused only by commits inside its read set, and OBL-0427-7's
       cursor page cut by dependent hidden work; the protected text payload
       proof fails against the old full-page read, and a redb-port unit
-      regression proves protected pages use the storage executor. All 31 steps
-      of WP-1026 acceptance passed on 2026-12-08, including 9,319 nextest
-      cases, check-generated and container startup. The writer stays at 8.
+      regression proves protected pages use the storage executor; OBL-0427-7
+      also proves an absent and a hidden dependent row give one answer, and
+      the read-set proof covers a relationship entity and a commit before the
+      hydration snapshot. WP-1026 acceptance passed 30 of 31 steps on
+      2026-12-08, including 9,324 nextest cases and check-generated; its one
+      failure was a release riffdb-driverd missing after the build directory
+      was removed mid-run, and check-container-startup passed once it was
+      rebuilt. The writer stays at 8.
     decisions_taken:
     - Use the accepted independent hidden-work ceilings and opaque continuations.
     - Release per-caller ranks and preserve canonical stored event positions.
@@ -46819,6 +46824,10 @@ work_packages:
     - Prepare a contextual lease, hydrate it, and commit it only after the hydration succeeds (maintainer-approved hydration before durability); a failed hydration spends no delivery attempt.
     - Answer a protected notification-bound pull with Ready instead of withholding it, and decide a protected reaction's cause rank in the writer, refusing with ContractMismatch when the trigger's bundle has retired (maintainer-approved exact trigger-catalog fence).
     - Wait for text provider selections in the protected text proofs, and record a lost policy-read squeeze for the proof to report instead of ending the daemon.
+    - Refuse a protected dependent point read once the hidden-work allowance is spent, so a hidden dependent row and an absent one give one answer (ADR-0427 decision 7).
+    - Leave the prepare-to-hydration rank-view check exact and document that a commit before the hydration snapshot refuses a protected pull (maintainer, in session, 2026-12-08).
+    - Evaluate the final one-row adaptive page through the same cut handling, bound cut evaluations by the dependent step count, and treat a non-shrinking cut or an exceeded bound as an integrity failure (maintainer, in session, 2026-12-08).
+    - Refuse chained dependent reads and partition-set or candidate-root pages at the ceiling, as Amendment 3's accepted exceptions sentence states (maintainer, in session, 2026-12-08).
     - Route every protected query page on the redb port through the storage executor, removing a second protected read path that loaded hidden rows and had no hidden-work ceiling (maintainer, in session, 2026-12-08).
     - Validate a hydrated contextual lease against the entity scopes its hydration read, narrowed to the bound partition when it is the entity's leading key field, instead of requiring an unchanged database head; refuse past 64 later commits or any commit without exact entity transitions (maintainer, in session, 2026-12-08).
     hazards: >-
@@ -46833,7 +46842,7 @@ work_packages:
       source-pin ownership of uncheckpointed writes, hidden payloads included,
       counts against the protected rebuild budget; whether hidden write volume
       may cause a protected refusal is an open storage-ownership design
-      question for its own record.
+      question, owned by WP-1035.
 - id: WP-1029
   name: Stored outcomes are released only to the committing capability lineage
   tier: guarantee
@@ -47358,32 +47367,37 @@ work_packages:
     interface_safety: No request, contract or configuration surface is added; the only public change replaces an indefinite FreshnessUnsatisfied with the existing typed QueryUnavailable refusal.
     scale: Rebuild attempts per head are bounded, and classification compares one rebuild's admitted requirement against the fixed provider budget without scanning other providers.
   human_review_triggers: *id001
-- id: WP-1034
-  name: A promotion refused by an ADR-0387 control plane is answered with its typed refusal under load
-  tier: internal
-  depends_on: [WP-1025]
-  objective: Under full CI-profile contention, failover::a_fork_designee_promotes_after_its_primary_dies
-    once received DetailsFree(EmergencyInternal) instead of AuthorizationDenied when a manual
-    PromoteFollower reached a follower whose promotion a control plane owns (tests/replication_control_plane/failover.rs
-    line 1005). It passed five of five runs alone. Find the race that turns the expected typed refusal
-    into an internal error and make the refusal deterministic, without changing promotion ordering or
-    fencing.
-  requirements: [REP-005]
-  required_adrs: [ADR-0387]
+- id: WP-1035
+  name: Decide whether hidden write volume may make a protected derived rebuild refuse
+  tier: guarantee
+  depends_on: [WP-1026]
+  objective: A protected text-index rebuild's provider budget also holds snapshot and source-pin
+    ownership of uncheckpointed writes, which grows with recent write volume including writes hidden
+    from the caller. Enough hidden write volume can therefore turn a protected rebuild into a refusal
+    (WP-1026 measured 60 to 80 MB of such ownership for 500 hidden 64 KiB rows). Propose an ADR that
+    either closes this channel, by charging that ownership outside the protected rebuild's budget or
+    capping it independently of hidden volume, or admits it as an accepted inference in
+    docs/security/ROW-SECURITY.md, then implement the accepted decision.
+  requirements: [RAP-006, RAP-007, FTS-007]
+  required_adrs: [ADR-0427, ADR-0173]
   allowed_paths:
+  - SPEC.md
   - work_packages.yaml
-  - crates/riffdb-replication/**
+  - adr/**
   - crates/riffdb-server/**
-  - crates/riffdb-service/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-types/**
   - tests/**
+  - docs/**
   deliverables:
-  - "A deterministic reproduction, using explicit hooks or barriers rather than load, of the schedule that answers EmergencyInternal for a control-plane-owned manual promotion."
-  - "The fix, with the reproduction run RED then GREEN, and the refusal shown to be AuthorizationDenied on every schedule the reproduction covers."
+  - "A proposed ADR, accepted by the maintainer before implementation, deciding whether provider snapshot and source-pin ownership of uncheckpointed writes counts against a protected derived rebuild, and if so whether the resulting refusal is an accepted inference."
+  - "Under a closing decision, a daemon proof under Group durability that a protected tokenized rebuild gives the same answer with and without a large volume of recent hidden writes, and the protected text payload fixture's free window no longer sized for that ownership."
+  - "Under an admitting decision, the accepted inference added to docs/security/ROW-SECURITY.md and to ADR-0427's record of inferences, with a proof that the refusal names no hidden field, count or key."
   acceptance_commands:
-  - ./scripts/acceptance --wp WP-1034
-  exit_gate: The deterministic reproduction passes, and failover::a_fork_designee_promotes_after_its_primary_dies
-    passes repeatedly under the CI profile alongside the full riffdb-server suite.
+  - ./scripts/acceptance --wp WP-1035
+  exit_gate: The accepted ADR is implemented, and its proof passes through a real riffdbd under Group
+    durability.
   standing_design_tests:
-    interface_safety: No request, option or configuration is added; an internal error becomes the existing typed refusal.
-    scale: The fix adds no per-request work beyond the existing control-plane ownership check.
+    interface_safety: No request, contract or configuration surface lets a caller or author choose the budget or opt out of the decision.
+    scale: Any ownership charged elsewhere or capped stays bounded by the existing provider budget and per-partition bounds.
   human_review_triggers: *id001

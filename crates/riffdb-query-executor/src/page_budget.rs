@@ -455,10 +455,11 @@ fn evaluate_page_after_dependent_cut<T>(
             };
             let next =
                 u64::try_from(next).map_err(|_| crate::QueryExecutionError::BoundExceeded)?;
-            // Each evaluation must keep strictly fewer rows once the root scan
-            // no longer looks ahead, so the loop ends within the page bound.
-            if *without_lookahead && paged_row_cap.is_some_and(|cap| next >= cap) {
-                return Err(crate::QueryExecutionError::HiddenWorkCeiling);
+            // Once the root scan no longer looks ahead, a cut names a kept row,
+            // so it strictly shrinks the page. Anything else breaks the
+            // amendment's termination argument and is an integrity failure.
+            if *without_lookahead && paged_row_cap.is_none_or(|cap| next >= cap) {
+                return Err(crate::QueryExecutionError::InvalidProgram);
             }
             *without_lookahead = true;
             *paged_row_cap = Some(paged_row_cap.map_or(next, |cap| cap.min(next)));
@@ -470,6 +471,7 @@ fn evaluate_page_after_dependent_cut<T>(
 
 pub(crate) fn run_adaptive_paged_execution(
     can_adaptive_shrink: bool,
+    dependent_steps: usize,
     dependent_cut: &std::cell::Cell<Option<DependentHiddenCut>>,
     mut execute_with_cap: impl FnMut(
         Option<u64>,
@@ -479,34 +481,28 @@ pub(crate) fn run_adaptive_paged_execution(
         crate::QueryExecutionError,
     >,
 ) -> Result<crate::QueryOwnedSnapshot, crate::QueryExecutionError> {
-    // A page's root keeps at most MAX_PAGE rows, so cut evaluations are bounded
-    // by that count plus the first evaluation without lookahead.
-    const MAX_DEPENDENT_CUT_EVALUATIONS: usize =
-        2 + riffdb_types::MAX_APPLICATION_QUERY_PAGE_ROWS as usize;
+    // The first evaluation, one without lookahead, and at most one cut per
+    // dependent step: each step's reads over fewer kept rows cannot reach the
+    // ceiling again, but a later step that never ran may (ADR-0427 Amendment 3).
+    let max_cut_evaluations = dependent_steps.saturating_add(2);
     let mut without_lookahead = false;
     let mut paged_row_cap: Option<u64> = None;
     if !can_adaptive_shrink {
-        for _ in 0..MAX_DEPENDENT_CUT_EVALUATIONS {
-            dependent_cut.set(None);
-            let result = execute_with_cap(paged_row_cap, without_lookahead);
-            if let Some((snapshot, _, _)) = evaluate_page_after_dependent_cut(
-                dependent_cut,
-                &mut without_lookahead,
-                &mut paged_row_cap,
-                result,
-            )? {
-                return Ok(snapshot);
-            }
-        }
-        return Err(crate::QueryExecutionError::HiddenWorkCeiling);
+        return evaluate_with_dependent_cuts(
+            dependent_cut,
+            without_lookahead,
+            paged_row_cap,
+            max_cut_evaluations,
+            &mut execute_with_cap,
+        );
     }
     const MAX_ADAPTIVE_PAGE_SHRINK_ATTEMPTS: usize = 12;
     let mut attempt = 0;
     let mut evaluations = 0;
     while attempt < MAX_ADAPTIVE_PAGE_SHRINK_ATTEMPTS {
         evaluations += 1;
-        if evaluations > MAX_ADAPTIVE_PAGE_SHRINK_ATTEMPTS + MAX_DEPENDENT_CUT_EVALUATIONS {
-            return Err(crate::QueryExecutionError::HiddenWorkCeiling);
+        if evaluations > MAX_ADAPTIVE_PAGE_SHRINK_ATTEMPTS + max_cut_evaluations {
+            return Err(crate::QueryExecutionError::InvalidProgram);
         }
         dependent_cut.set(None);
         let result = execute_with_cap(paged_row_cap, without_lookahead);
@@ -540,9 +536,45 @@ pub(crate) fn run_adaptive_paged_execution(
         paged_row_cap = Some(next_cap as u64);
         attempt += 1;
     }
+    // The last one-row evaluation is cut like any other (ADR-0427 Amendment 3).
     let cap = paged_row_cap.map_or(1, |cap| cap.min(1));
-    dependent_cut.set(None);
-    execute_with_cap(Some(cap), without_lookahead).map(|(snapshot, _, _)| snapshot)
+    evaluate_with_dependent_cuts(
+        dependent_cut,
+        without_lookahead,
+        Some(cap),
+        max_cut_evaluations,
+        &mut execute_with_cap,
+    )
+}
+
+/// Evaluates a page until no dependent step reaches the hidden-work ceiling,
+/// re-evaluating it as each cut requires.
+fn evaluate_with_dependent_cuts(
+    dependent_cut: &std::cell::Cell<Option<DependentHiddenCut>>,
+    mut without_lookahead: bool,
+    mut paged_row_cap: Option<u64>,
+    max_evaluations: usize,
+    execute_with_cap: &mut impl FnMut(
+        Option<u64>,
+        bool,
+    ) -> Result<
+        (crate::QueryOwnedSnapshot, usize, usize),
+        crate::QueryExecutionError,
+    >,
+) -> Result<crate::QueryOwnedSnapshot, crate::QueryExecutionError> {
+    for _ in 0..max_evaluations {
+        dependent_cut.set(None);
+        let result = execute_with_cap(paged_row_cap, without_lookahead);
+        if let Some((snapshot, _, _)) = evaluate_page_after_dependent_cut(
+            dependent_cut,
+            &mut without_lookahead,
+            &mut paged_row_cap,
+            result,
+        )? {
+            return Ok(snapshot);
+        }
+    }
+    Err(crate::QueryExecutionError::InvalidProgram)
 }
 
 #[doc(hidden)]
@@ -590,6 +622,112 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// A snapshot of `rows` rows each carrying a payload of `bytes` bytes.
+    fn snapshot_with_bytes(rows: usize, bytes: usize) -> crate::QueryOwnedSnapshot {
+        let field = CanonicalValue::String(
+            riffdb_types::CanonicalString::new("x".repeat(bytes)).expect("string"),
+        );
+        let row = crate::QueryRow::from_shared(
+            Arc::from("Doc"),
+            std::collections::BTreeMap::from([(Arc::<str>::from("payload"), field)]),
+        )
+        .expect("row");
+        let rows = vec![row; rows];
+        crate::QueryOwnedSnapshot {
+            application_head: 1,
+            index_epochs: std::collections::BTreeMap::new(),
+            outcome: "Found".to_owned(),
+            fields: Arc::new(std::collections::BTreeMap::from([(
+                "docs".to_owned(),
+                crate::QueryResultValue::Many(rows),
+            )])),
+            covered_result: None,
+            continuation_binding: None,
+            continuation: None,
+            bounded_progress: false,
+            cache_pinned: false,
+        }
+    }
+
+    // req: RAP-006, RAP-007
+    #[test]
+    fn the_last_one_row_adaptive_evaluation_is_cut_like_any_other() {
+        // Every evaluation with more than one row is too large to send, so the
+        // runner shrinks to its final one-row evaluation. That one reaches the
+        // hidden-work ceiling in a dependent step before its first root row;
+        // the runner must evaluate it again without lookahead and cut at zero
+        // rows rather than refuse.
+        let cut = std::cell::Cell::new(None);
+        let mut calls = Vec::new();
+        let answer = run_adaptive_paged_execution(true, 1, &cut, |cap, without_lookahead| {
+            calls.push((cap, without_lookahead));
+            match (cap, without_lookahead) {
+                (Some(0), true) => Ok((snapshot_with_bytes(0, 16), 0, 0)),
+                (Some(1), false) if calls.len() > 12 => {
+                    cut.set(Some(DependentHiddenCut {
+                        paged_rows: 1,
+                        first_incomplete: 0,
+                    }));
+                    Err(crate::QueryExecutionError::HiddenWorkCeiling)
+                }
+                (Some(1), true) => {
+                    cut.set(Some(DependentHiddenCut {
+                        paged_rows: 1,
+                        first_incomplete: 0,
+                    }));
+                    Err(crate::QueryExecutionError::HiddenWorkCeiling)
+                }
+                // Five 1 MiB rows exceed the 4 MiB frame at every cap above one.
+                _ => Ok((snapshot_with_bytes(5, 1_000_000), 5, 0)),
+            }
+        });
+        assert!(
+            answer.is_ok(),
+            "the final evaluation must be cut, got {answer:?} after {calls:?}"
+        );
+        assert_eq!(calls.last(), Some(&(Some(0), true)));
+    }
+
+    // req: RAP-006, RAP-007
+    #[test]
+    fn a_cut_that_does_not_shrink_the_page_is_an_integrity_failure() {
+        let cut = std::cell::Cell::new(None);
+        let answer = run_adaptive_paged_execution(false, 1, &cut, |cap, _| {
+            // Names a root row at or past the page's cap.
+            cut.set(Some(DependentHiddenCut {
+                paged_rows: 3,
+                first_incomplete: usize::try_from(cap.unwrap_or(3)).expect("cap"),
+            }));
+            Err(crate::QueryExecutionError::HiddenWorkCeiling)
+        });
+        assert!(matches!(
+            answer,
+            Err(crate::QueryExecutionError::InvalidProgram)
+        ));
+    }
+
+    // req: RAP-006, RAP-007
+    #[test]
+    fn cut_evaluations_are_bounded_by_the_dependent_step_count() {
+        let cut = std::cell::Cell::new(None);
+        let mut evaluations = 0;
+        let answer = run_adaptive_paged_execution(false, 1, &cut, |cap, _| {
+            evaluations += 1;
+            // Each cut shrinks by one row, more often than one dependent step can.
+            let rows = cap.unwrap_or(100);
+            cut.set(Some(DependentHiddenCut {
+                paged_rows: usize::try_from(rows).expect("rows"),
+                first_incomplete: usize::try_from(rows.saturating_sub(1)).expect("rows"),
+            }));
+            Err(crate::QueryExecutionError::HiddenWorkCeiling)
+        });
+        assert!(matches!(
+            answer,
+            Err(crate::QueryExecutionError::InvalidProgram)
+        ));
+        assert_eq!(evaluations, 3);
+    }
 
     // req: GEN-005, DRV-007
     #[test]

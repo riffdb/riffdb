@@ -1273,6 +1273,9 @@ where
         plan: &RowMaterializePlan,
         policy: Option<&AuthorizedQueryRowPolicyContextV1>,
     ) -> Result<Option<QueryRow>, StorageQueryViewError> {
+        // A protected point read with no hidden-work allowance left cannot
+        // tell a hidden row from an absent one (ADR-0427 decision 7).
+        self.refuse_exhausted_hidden_work(step, policy)?;
         let key_fields = match step.access() {
             QueryAccessKind::Point { key_fields }
             | QueryAccessKind::DependentPointBatch { key_fields, .. }

@@ -28,7 +28,10 @@ query reads, within the partition that query is bound to, or of an entity type
 the caller's row policy checks through a relationship. A query not bound to
 its entity's leading key field is treated as reading that whole entity type.
 The pull is also refused when more than 64 commits arrive before its lease
-commits. Commits to other partitions and other entity types do not refuse it.
+commits. Once the hydration snapshot is taken, commits to other partitions and
+other entity types do not refuse it. A protected pull is also refused by any
+commit made between selecting its event and taking that snapshot, because its
+event ranks were decided against the earlier view.
 The work item is released only after the lease commits. If delivery is uncertain
 after that point, the usual lease-expiry and redelivery rules apply.
 

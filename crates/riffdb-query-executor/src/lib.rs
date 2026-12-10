@@ -2404,6 +2404,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
     let paged_binding = dependent_cut::cut_binding(program, paged_step_idx);
     page_budget::run_adaptive_paged_execution(
         can_adaptive_shrink,
+        dependent_cut::dependent_steps(&step_order, paged_step_idx),
         &dependent_cut,
         |paged_row_cap, without_lookahead| {
             view.restore_hidden_work(hidden_mark);

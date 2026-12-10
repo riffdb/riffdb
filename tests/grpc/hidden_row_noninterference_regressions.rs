@@ -455,7 +455,7 @@ pub(super) fn reserve_fixture_provider_work()
     // policy admission leaves the rebuild unable to settle. Each protected
     // policy read is still squeezed to its own margin above. The window
     // depends on that ownership, an open question recorded in WP-1026's
-    // hazards; a read that loses its squeeze fails this proof by name.
+    // hazards and WP-1035; a read that loses its squeeze fails this proof by name.
     Ok(Some(
         riffdb_server::test_fixtures::reserve_exact_provider_fixture_work(
             EXACT_PROVIDER_BUDGET_BYTES - 128 * 1024 * 1024,
@@ -698,12 +698,18 @@ const EXPIRE_HYDRATED_LEASE_MARKER: &str = "expire-hydrated-lease";
 const HYDRATION_EXECUTION_SOCKET: &str = "hydration-execution.sock";
 const HYDRATED_COMMIT_SOCKET: &str = "hydrated-commit.sock";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConcurrentCommit {
     OtherEntityType,
     OtherPartition,
     SamePartitionWrite,
     SamePartitionDelete,
+    /// An unrelated commit after the event is selected but before the
+    /// hydration snapshot: the protected rank view is stale.
+    BeforeSnapshot,
+    /// A grant in another partition for an entity the row policy reads
+    /// through a relationship: relationship entities are read whole.
+    RelationshipOtherPartition,
 }
 
 // req: CTX-002
@@ -714,6 +720,8 @@ pub(super) async fn a_hydrated_lease_refuses_only_commits_inside_its_read_set() 
         (ConcurrentCommit::OtherPartition, false),
         (ConcurrentCommit::SamePartitionWrite, true),
         (ConcurrentCommit::SamePartitionDelete, true),
+        (ConcurrentCommit::BeforeSnapshot, true),
+        (ConcurrentCommit::RelationshipOtherPartition, true),
     ] {
         if let Err(error) = check_concurrent_commit_during_hydration(case, refused).await {
             mismatches.push(format!("{case:?}: {error}"));
@@ -739,8 +747,21 @@ async fn check_concurrent_commit_during_hydration(
         ConcurrentCommit::OtherPartition => "rs-part",
         ConcurrentCommit::SamePartitionWrite => "rs-write",
         ConcurrentCommit::SamePartitionDelete => "rs-delete",
+        ConcurrentCommit::BeforeSnapshot => "rs-before",
+        ConcurrentCommit::RelationshipOtherPartition => "rs-grant",
     };
-    let mut h = Harness::boot(label).await?;
+    let mut h = if case == ConcurrentCommit::RelationshipOtherPartition {
+        let contract = CONTRACT_SOURCE
+            .replace("    root EventDoc\n", "    root EventDoc\n    child EventDocGrant\n")
+            .replace(
+                "  row policy EventDocAccess on EventDoc {\n    allow read when owner_id == principal.id",
+                "  row policy EventDocAccess on EventDoc {\n    allow read when owner_id == principal.id || exists EventDocGrant.by_doc(org_id, doc_id)",
+            )
+            .replace("  event DocRecorded {", &format!("{EVENT_GRANT_SOURCE}\n  event DocRecorded {{"));
+        Harness::boot_with_contract(label, RPC_TIMEOUT, contract, false).await?
+    } else {
+        Harness::boot(label).await?
+    };
     let caller = h.issue_capability(CALLER_C, 0x21, true, 10).await?;
     let org = 267;
     h.write_event_docs(
@@ -762,7 +783,11 @@ async fn check_concurrent_commit_during_hydration(
         )?,
         "read-set-worker",
     )?;
-    let listener = tokio::net::UnixListener::bind(h.temp.path.join(HYDRATED_COMMIT_SOCKET))?;
+    let pause = match case {
+        ConcurrentCommit::BeforeSnapshot => HYDRATION_EXECUTION_SOCKET,
+        _ => HYDRATED_COMMIT_SOCKET,
+    };
+    let listener = tokio::net::UnixListener::bind(h.temp.path.join(pause))?;
     let mut stable = h.stable.clone();
     let pull = stable.consume_contextual_subscription(&consumer, 0, &caller);
     let commit_concurrently = async {
@@ -770,7 +795,7 @@ async fn check_concurrent_commit_during_hydration(
             tokio::time::timeout(Duration::from_secs(6), listener.accept()).await??;
         tokio::time::timeout(Duration::from_secs(6), pipe.read_u8()).await??;
         match case {
-            ConcurrentCommit::OtherEntityType => {
+            ConcurrentCommit::OtherEntityType | ConcurrentCommit::BeforeSnapshot => {
                 h.seed_items_range(&caller, "read-set-item", org, CALLER_C, 1, 1, "t", "x", 0)
                     .await?;
             }
@@ -793,6 +818,31 @@ async fn check_concurrent_commit_during_hydration(
                     &[(3, CALLER_C, 7)],
                 )
                 .await?;
+            }
+            ConcurrentCommit::RelationshipOtherPartition => {
+                let grant = ApplicationCommand::new(
+                    "SeedEventDocGrants",
+                    Some(1),
+                    BTreeMap::from([
+                        (
+                            "request_key".to_owned(),
+                            ApplicationValue::String("read-set-grant".to_owned()),
+                        ),
+                        (
+                            "org_id".to_owned(),
+                            ApplicationValue::Uuid(org_uuid(org + 1)),
+                        ),
+                        ("doc_id".to_owned(), ApplicationValue::U64(2)),
+                        (
+                            "grant_ids".to_owned(),
+                            ApplicationValue::List(vec![ApplicationValue::U64(1)]),
+                        ),
+                    ]),
+                )?;
+                h.stable
+                    .execute_command(grant, three_attempts(), &caller)
+                    .await
+                    .map_err(|error| format!("grant in another partition: {error:?}"))?;
             }
             ConcurrentCommit::SamePartitionDelete => {
                 let delete = ApplicationCommand::new(
@@ -1083,6 +1133,8 @@ fn one_shot_socket_pause(path: PathBuf) -> impl Fn() + Send + Sync + 'static {
                 .is_ok()
             && pipe.write_all(&[1]).is_ok()
         {
+            // An expired pause closes this end, so the test's release write
+            // fails and an interleaving that missed the window cannot pass.
             let _ = pipe.read_exact(&mut [0]);
         }
     }
@@ -1955,7 +2007,40 @@ pub(super) async fn a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_ro
         &[(1, 1, CALLER_C)],
     )
     .await?;
-
+    // The same population with V1's tag absent, and with it hidden: decision 7
+    // requires one answer for both.
+    let mut tag_heads = Vec::new();
+    for (org, tag_viewer) in [(275_u16, None), (276, Some(OTHER_PRINCIPAL))] {
+        h.seed_items_range(
+            &caller,
+            &format!("tag-visible-{org}"),
+            org,
+            CALLER_C,
+            1,
+            1,
+            "v",
+            "t1",
+            0,
+        )
+        .await?;
+        let mut head = h
+            .seed_items_range(
+                &writer,
+                &format!("tag-hidden-{org}"),
+                org,
+                OTHER_PRINCIPAL,
+                2,
+                QUERY_HIDDEN_CEILING,
+                "h",
+                "h",
+                0,
+            )
+            .await?;
+        if let Some(viewer) = tag_viewer {
+            head = seed_item_tags(&mut h, &caller, org, &[("t1", viewer)]).await?;
+        }
+        tag_heads.push((org, head));
+    }
     let first = visible[..3].iter().copied();
     let rest = visible[3..].iter().copied();
     let expected_tags = vec![
@@ -2012,17 +2097,16 @@ pub(super) async fn a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_ro
             }
         }
     }
-    // V1's tag lookup is visible and needs no hidden work, so the root's own
-    // cursor already skips the hidden rows. V1's notes need a scan, so the page
-    // is evaluated again ending at V1, and the hidden rows get their own page.
-    let tags_after_ceiling = vec![
-        (
-            "bounded_progress".to_owned(),
-            vec![(1, Vec::new())],
-            vec!["t1".to_owned()],
-        ),
-        ("page".to_owned(), Vec::new(), Vec::new()),
-    ];
+    // The root scan spends the allowance after V1, so V1's dependent reads
+    // cannot tell a hidden row from an absent one: the page is evaluated again
+    // ending at V1, and the hidden rows get their own page.
+    let tags_after_ceiling = |tags: Vec<String>| {
+        vec![
+            ("bounded_progress".to_owned(), vec![(1, Vec::new())], tags),
+            ("bounded_progress".to_owned(), Vec::new(), Vec::new()),
+            ("page".to_owned(), Vec::new(), Vec::new()),
+        ]
+    };
     let notes_after_ceiling = vec![
         (
             "bounded_progress".to_owned(),
@@ -2033,7 +2117,10 @@ pub(super) async fn a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_ro
         ("page".to_owned(), Vec::new(), Vec::new()),
     ];
     for (query, expected) in [
-        ("PageItemsWithTags", tags_after_ceiling),
+        (
+            "PageItemsWithTags",
+            tags_after_ceiling(vec!["t1".to_owned()]),
+        ),
         ("PageItemsWithNotes", notes_after_ceiling),
     ] {
         match page_items_with_dependents(&mut h, &caller, query, lookahead_org, lookahead_head)
@@ -2042,6 +2129,16 @@ pub(super) async fn a_cursor_page_cut_by_dependent_hidden_work_resumes_at_its_ro
             Ok(pages) if pages == expected => {}
             other => mismatches.push(format!(
                 "{query} after a root ceiling: expected {expected:?}, got {other:?}"
+            )),
+        }
+    }
+    for (org, head) in tag_heads {
+        let expected = tags_after_ceiling(Vec::new());
+        match page_items_with_dependents(&mut h, &caller, "PageItemsWithTags", org, head).await {
+            Ok(pages) if pages == expected => {}
+            other => mismatches.push(format!(
+                "PageItemsWithTags with V1's tag {}: expected {expected:?}, got {other:?}",
+                if org == 275 { "absent" } else { "hidden" }
             )),
         }
     }
