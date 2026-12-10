@@ -46785,7 +46785,7 @@ work_packages:
   human_review_triggers: *id001
   closure:
     status: complete
-    completed_at: '2026-12-08'
+    completed_at: '2026-12-09'
     requirements_satisfied: [RAP-004, RAP-006, RAP-007, RAP-008, RAP-011, RAP-013]
     evidence: >-
       The six ADR-0427 obligation proofs failed on the unfixed code and passed
@@ -46804,11 +46804,9 @@ work_packages:
       regression proves protected pages use the storage executor; OBL-0427-7
       also proves an absent and a hidden dependent row give one answer, and
       the read-set proof covers a relationship entity and a commit before the
-      hydration snapshot. WP-1026 acceptance passed 30 of 31 steps on
-      2026-12-08, including 9,324 nextest cases and check-generated; its one
-      failure was a release riffdb-driverd missing after the build directory
-      was removed mid-run, and check-container-startup passed once it was
-      rebuilt. The writer stays at 8.
+      hydration snapshot. All 31 steps of WP-1026 acceptance passed in one
+      run on 2026-12-09, including every nextest case, check-generated and
+      container startup. The writer stays at 8.
     decisions_taken:
     - Use the accepted independent hidden-work ceilings and opaque continuations.
     - Release per-caller ranks and preserve canonical stored event positions.
@@ -46819,17 +46817,17 @@ work_packages:
     - Cap each protected text rebuild page by the remaining hidden and visible allowances, with one probe key for visible overflow (maintainer, in session, 2026-12-08, without a boundary regression).
     - Refuse a contextual pull with retryable StorageUnavailable when the catalog changes during hydration instead of restarting it with a fresh hidden-work allowance (maintainer, in session, 2026-12-08).
     - Size the protected text payload fixture's free window to hold provider snapshot and source-pin ownership of recent writes (maintainer, in session, 2026-12-08).
-    - Charge denied point reads, dependent points included, to the query hidden-work ceiling as ADR-0427 decision 7 requires, and answer a cursor page whose dependent reads reach it under revised Amendment 3 by evaluating the page again without root lookahead (maintainer, in session, 2026-12-08); only ordinary index roots are cut, and chained dependents and partition-set or candidate-root pages keep the refusal.
+    - Charge denied point reads, dependent points included, to the query hidden-work ceiling as ADR-0427 decision 7 requires, and answer a cursor page whose dependent reads reach it under revised Amendment 3 by evaluating the page again without root lookahead (maintainer, in session, 2026-12-09); only ordinary index roots are cut, and chained dependents and partition-set or candidate-root pages keep the refusal.
     - Restore the request's hidden work before each adaptive or cut evaluation of a page, so a discarded evaluation's hidden work is never charged again.
     - Prepare a contextual lease, hydrate it, and commit it only after the hydration succeeds (maintainer-approved hydration before durability); a failed hydration spends no delivery attempt.
     - Answer a protected notification-bound pull with Ready instead of withholding it, and decide a protected reaction's cause rank in the writer, refusing with ContractMismatch when the trigger's bundle has retired (maintainer-approved exact trigger-catalog fence).
     - Wait for text provider selections in the protected text proofs, and record a lost policy-read squeeze for the proof to report instead of ending the daemon.
     - Refuse a protected dependent point read once the hidden-work allowance is spent, so a hidden dependent row and an absent one give one answer (ADR-0427 decision 7).
-    - Leave the prepare-to-hydration rank-view check exact and document that a commit before the hydration snapshot refuses a protected pull (maintainer, in session, 2026-12-08).
-    - Evaluate the final one-row adaptive page through the same cut handling, bound cut evaluations by the dependent step count, and treat a non-shrinking cut or an exceeded bound as an integrity failure (maintainer, in session, 2026-12-08).
-    - Refuse chained dependent reads and partition-set or candidate-root pages at the ceiling, as Amendment 3's accepted exceptions sentence states (maintainer, in session, 2026-12-08).
-    - Route every protected query page on the redb port through the storage executor, removing a second protected read path that loaded hidden rows and had no hidden-work ceiling (maintainer, in session, 2026-12-08).
-    - Validate a hydrated contextual lease against the entity scopes its hydration read, narrowed to the bound partition when it is the entity's leading key field, instead of requiring an unchanged database head; refuse past 64 later commits or any commit without exact entity transitions (maintainer, in session, 2026-12-08).
+    - Leave the prepare-to-hydration rank-view check exact and document that a commit before the hydration snapshot refuses a protected pull (maintainer, in session, 2026-12-09).
+    - Evaluate the final one-row adaptive page through the same cut handling, bound cut evaluations by the dependent step count, and treat a non-shrinking cut or an exceeded bound as an integrity failure (maintainer, in session, 2026-12-09).
+    - Refuse chained dependent reads and partition-set or candidate-root pages at the ceiling, as Amendment 3's accepted exceptions sentence states (maintainer, in session, 2026-12-09).
+    - Route every protected query page on the redb port through the storage executor, removing a second protected read path that loaded hidden rows and had no hidden-work ceiling (maintainer, in session, 2026-12-09).
+    - Validate a hydrated contextual lease against the entity scopes its hydration read, narrowed to the bound partition when it is the entity's leading key field, instead of requiring an unchanged database head; refuse past 64 later commits or any commit without exact entity transitions (maintainer, in session, 2026-12-09).
     hazards: >-
       Protected operations with continuations may answer bounded_progress.
       Consumers should use the returned opaque continuation and the ranks

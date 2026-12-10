@@ -98,7 +98,11 @@ response may hold no rows yet still advance past hidden page rows. When a
 single page row's dependent reads alone reach the ceiling, the request
 returns `ResourceLimit` because no partial answer exists. These shapes still
 return `ResourceLimit` at the ceiling: a dependent read whose source is
-another dependent read, and a partition-set or candidate-root page.
+another dependent read, and a partition-set or candidate-root page. For these
+shapes a continuation positioned before a full ceiling of hidden page rows
+cannot advance: retrying it returns `ResourceLimit` each time, so the caller
+must restart from a different position or use an index aligned with the row
+policy.
 
 Indexed selection counts hidden candidates across discovery and verification
 within one evaluation. A writer rejection for changed read or policy evidence

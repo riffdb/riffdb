@@ -1820,9 +1820,12 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    /// A writer view with only an application head and no command members.
-    /// The flag forbids reading members, to prove a refusal precedes them.
+    /// A writer view with only an application head. The flag forbids reading
+    /// command members, to prove a refusal precedes them; `commands` serves
+    /// commands that change no entity.
     struct HeadOnlyView(CommitSequence, bool);
+
+    struct UnrelatedCommandsView(CommitSequence);
 
     impl ConsumerView for HeadOnlyView {
         fn point(&self, table: JournalTable, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
@@ -1878,6 +1881,49 @@ mod tests {
         }
     }
 
+    impl ConsumerView for UnrelatedCommandsView {
+        fn point(&self, table: JournalTable, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            HeadOnlyView(self.0, false).point(table, key)
+        }
+        fn range(
+            &self,
+            _: JournalTable,
+            _: &[u8],
+            _: Option<&[u8]>,
+            _: usize,
+        ) -> Result<Vec<crate::consumer_view::ViewRow>, StorageError> {
+            unreachable!("read-set validation reads no ranges")
+        }
+        fn command_member(
+            &self,
+            sequence: CommitSequence,
+        ) -> Result<Option<CommandAuthorityMember>, StorageError> {
+            Ok(Some(CommandAuthorityMember::CapsuleV2(
+                crate::derived::follower_indexes::capsule(sequence),
+            )))
+        }
+        fn commit(
+            &self,
+            _: CommitSequence,
+        ) -> Result<Option<riffdb_storage_api::StoredCommitRecordV1>, StorageError> {
+            unreachable!("read-set validation reads command members")
+        }
+        fn capability(
+            &self,
+            _: DatabaseId,
+            _: riffdb_types::CapabilityId,
+        ) -> Result<Option<riffdb_storage_api::StoredCapabilityRecordV1>, StorageError> {
+            unreachable!("read-set validation reads no capability")
+        }
+        fn serves_hydration_catalog(
+            &self,
+            _: riffdb_types::ContractBundleHash,
+            _: riffdb_types::ContractVersion,
+        ) -> Result<bool, StorageError> {
+            unreachable!("read-set validation reads no catalog")
+        }
+    }
+
     fn nothing_read() -> riffdb_storage_api::HydrationReadSetV1 {
         riffdb_storage_api::HydrationReadSetV1::new(Vec::new()).expect("empty read set")
     }
@@ -1900,6 +1946,12 @@ mod tests {
         // A later sequence with no command member cannot be validated.
         assert!(
             !hydrated_reads_unchanged(&HeadOnlyView(at(11), true), at(10), &nothing_read())
+                .unwrap()
+        );
+        // Exactly 64 later commands that change no entity are validated and
+        // accepted; the 65th refuses above.
+        assert!(
+            hydrated_reads_unchanged(&UnrelatedCommandsView(at(74)), at(10), &nothing_read())
                 .unwrap()
         );
         // A head behind the hydration view is corruption.

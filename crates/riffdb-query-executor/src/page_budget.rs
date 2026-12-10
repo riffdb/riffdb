@@ -481,9 +481,11 @@ pub(crate) fn run_adaptive_paged_execution(
         crate::QueryExecutionError,
     >,
 ) -> Result<crate::QueryOwnedSnapshot, crate::QueryExecutionError> {
-    // The first evaluation, one without lookahead, and at most one cut per
-    // dependent step: each step's reads over fewer kept rows cannot reach the
-    // ceiling again, but a later step that never ran may (ADR-0427 Amendment 3).
+    // Under Amendment 3's counting order every evaluation reads a prefix of the
+    // previous one's work, so each later cut is at a strictly later dependent
+    // step, except the first evaluation without lookahead, which keeps the same
+    // rows and may cut at the same step again. That is at most D + 1 cuts and
+    // one evaluation that succeeds: D + 2 evaluations, with no slack.
     let max_cut_evaluations = dependent_steps.saturating_add(2);
     let mut without_lookahead = false;
     let mut paged_row_cap: Option<u64> = None;
@@ -705,6 +707,38 @@ mod tests {
             answer,
             Err(crate::QueryExecutionError::InvalidProgram)
         ));
+    }
+
+    // req: RAP-006, RAP-007
+    #[test]
+    fn the_worst_case_cut_sequence_succeeds_within_the_bound() {
+        // Two dependent steps: step 1 cuts with lookahead, cuts again at the
+        // same rows without it, then step 2 cuts, and the fourth evaluation
+        // succeeds. That is D + 2 = 4 evaluations, which must not be refused.
+        let cut = std::cell::Cell::new(None);
+        let mut evaluations = 0;
+        let answer = run_adaptive_paged_execution(false, 2, &cut, |cap, without_lookahead| {
+            evaluations += 1;
+            let report = |paged_rows, first_incomplete| {
+                cut.set(Some(DependentHiddenCut {
+                    paged_rows,
+                    first_incomplete,
+                }));
+                Err(crate::QueryExecutionError::HiddenWorkCeiling)
+            };
+            match (evaluations, cap, without_lookahead) {
+                (1, None, false) => report(10, 6),
+                (2, Some(10), true) => report(10, 6),
+                (3, Some(6), true) => report(6, 3),
+                (4, Some(3), true) => Ok((snapshot_with_bytes(3, 16), 3, 0)),
+                other => panic!("unexpected evaluation {other:?}"),
+            }
+        });
+        assert!(
+            answer.is_ok(),
+            "the worst case is within the bound, got {answer:?}"
+        );
+        assert_eq!(evaluations, 4);
     }
 
     // req: RAP-006, RAP-007
