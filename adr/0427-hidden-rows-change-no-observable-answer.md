@@ -196,7 +196,7 @@ scopes stored outcomes.
     RAP-006 gains: "Hidden work is charged only to the fixed hidden-work ceilings of ADR-0427
     decision 7."
 
-## Amendment 1 — Protected application exports
+### Amendment 1 — Protected application exports
 
 For principal-filtered exports governed by row policy, ADR-0427 decision 7 replaces ADR-0217’s
 combined public-page work ceiling. A protected event page may use the captured snapshot’s ordered
@@ -205,7 +205,7 @@ continuation may retain the last verified event key. ADR-0217’s per-source-cal
 order, and opaque public cursor continue to apply. Whole-application export continues to use
 ADR-0217.
 
-## Amendment 2 — Protected indexed selection
+### Amendment 2 — Protected indexed selection
 
 An indexed selection may reuse a complete empty-window decision under its input-derived lease when
 it proves the same authoritative application view and index epoch. The writer still rechecks the
@@ -214,7 +214,7 @@ fresh walk. Hidden work is cumulative across discovery and verification in one e
 writer-rejected evaluation with a changed read or policy dependency receives a fresh ceiling on
 reevaluation within the existing three-evaluation budget.
 
-## Amendment 3 — Hidden work after a cursor page's root scan
+### Amendment 3 — Hidden work after a cursor page's root scan
 
 In a cursor-paged query, the steps that read from the page's rows after its root scan (dependent
 point reads, expansions and binding-dependent index scans) are charged to the request's hidden-work
