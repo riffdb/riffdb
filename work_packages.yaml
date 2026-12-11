@@ -47348,6 +47348,7 @@ work_packages:
   - adr/0431-role-bound-credentials-rotate-within-their-lineage.md
   - crates/riffdb-cli/**
   - fixtures/compatibility/operation-adapters-v1/riffdb-cli/**
+  - fixtures/compatibility/public-adapter-freeze-v1.tsv
   - tests/**
   - scripts/ticketdesk-lifecycle-smoke
   - docs/getting-started/APPLICATION-MANIFEST.md
