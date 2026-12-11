@@ -55,7 +55,7 @@ const EXACT_DEPENDENCY_ROWS: &str = concat!(
     "riffdb-riffql-syntax = { version = \"0.2.5\", path = \"../riffdb-riffql-syntax\", default-features = false }\n",
     "riffdb-storage-redb = { version = \"0.2.5\", path = \"../riffdb-storage-redb\", default-features = false }\n",
     "riffdb-types = { version = \"0.2.5\", path = \"../riffdb-types\", default-features = false }\n",
-    "serde = { version = \"=1.0.229\", default-features = false, features = [\"derive\", \"std\"] }\n",
+    "serde = { version = \"=1.0.230\", default-features = false, features = [\"derive\", \"std\"] }\n",
     "serde_json = { version = \"=1.0.157\", default-features = false, features = [\"std\"] }\n",
     "sha2 = { version = \"=0.11.1\", default-features = false }\n",
     "tokio = { version = \"=1.54.1\", default-features = false, features = [\"macros\", \"rt-multi-thread\", \"signal\"] }\n",
