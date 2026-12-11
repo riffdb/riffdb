@@ -167,9 +167,20 @@ cargo riffdb bootstrap --user --renew
 riffdb capability rotate <CAPABILITY_UUIDV7> --credential-output <PATH> --revoke-old
 ```
 
-Rotation preserves the capability lineage used to recover command outcomes.
-The server requires the successor to have the same principal, tenant, and
-grant as the predecessor, and records at most one successor per capability.
+Rotation preserves the capability lineage used to recover command outcomes
+and sagas. The server requires the successor to have the same principal,
+tenant, and grant as the predecessor, and records at most one successor per
+capability. Rotate a role-bound credential with `riffdb role bind --rotates
+<predecessor>` and the same manifest, role, tenant, principal, and principal
+facts. `--replace-role-credential` keeps the lineage when the locked role is
+unchanged; after a role change its successor starts a new lineage, so
+in-flight outcomes of the predecessor cannot be recovered. If the server
+refuses that rotation, for example because the predecessor already has a
+successor, the deployment fails with `validation_failed` and leaves the
+predecessor and the retained deployment state unchanged. If a replacement
+reports `rotation_successor_secret_unavailable`, the successor it created was
+revoked because its credential was not retained; rerun the same command, and
+the retry rotates that revoked successor so the lineage is kept.
 When using the administrative `CreateCapability` RPC, set
 `rotates_capability_id` to the predecessor to preserve its lineage. A create
 request that omits the field starts a new lineage.

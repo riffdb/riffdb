@@ -1222,10 +1222,13 @@ tls_server_name = "127.0.0.1"
             if args.capability_rotation:
                 original = read_json(root / "bind-application.stdout")
                 capability = original["result"]["transition"]["identity"]["capability_id"]
+                # ADR-0429/ADR-0431: only a rotation joins the original's lineage,
+                # so only a rotated successor may replay the original's outcome.
                 invoke(root, "bind-replacement", base + ["role", "bind", str(source),
                     "--role", "TicketDeskLifecycleApplication", "--principal", "lifecycle-smoke-application",
                     "--actor-kind", "service", "--audience", "riffdb-ticketdesk-lifecycle",
-                    "--lifetime-seconds", "3600", "--credential-output", str(root / "replacement.credential")])
+                    "--lifetime-seconds", "3600", "--rotates", capability,
+                    "--credential-output", str(root / "replacement.credential")])
                 invoke(root, "revoke-original", base + ["capability", "revoke", capability, "--reason", "replaced"])
                 environment["RIFFDB_LIFECYCLE_REVOKED_CREDENTIAL"] = str(root / "application.credential")
                 environment["RIFFDB_LIFECYCLE_APPLICATION_CREDENTIAL"] = str(root / "replacement.credential")

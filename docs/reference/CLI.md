@@ -3383,9 +3383,11 @@ Options:
 
       --tls-server-name <SERVER_NAME>
 
-      --credential-output <PATH>
-
+      --rotates <CAPABILITY_UUIDV7>
+          Predecessor capability this binding rotates (ADR-0431); the new capability joins its lineage only if the server finds an equal grant
       --tls-client-cert <PATH>
+
+      --credential-output <PATH>
 
       --tls-client-key <PATH>
 

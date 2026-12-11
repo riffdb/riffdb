@@ -3690,3 +3690,6 @@ async fn a_rotation_with_unequal_grants_or_a_second_successor_is_refused() -> Te
     }
     Ok(())
 }
+
+#[path = "capability_lineage_outcomes/role_bound_rotation.rs"]
+mod role_bound_rotation;

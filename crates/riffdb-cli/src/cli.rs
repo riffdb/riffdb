@@ -868,6 +868,10 @@ pub(crate) enum RoleCommand {
         principal_facts: Option<OsString>,
         #[arg(long, value_name = "CAPABILITY_UUIDV7")]
         capability_id: Option<String>,
+        /// Predecessor capability this binding rotates (ADR-0431); the new
+        /// capability joins its lineage only if the server finds an equal grant.
+        #[arg(long, value_name = "CAPABILITY_UUIDV7")]
+        rotates: Option<String>,
         #[arg(long, value_name = "PATH")]
         credential_output: OsString,
     },
