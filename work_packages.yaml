@@ -47369,3 +47369,27 @@ work_packages:
     interface_safety: The only new input is an operator-only CLI flag naming a predecessor that the server checks for principal, tenant, state and an equal grant; no application or agent surface gains an input, and no path falls back to a new lineage after a refused rotation.
     scale: One fixed-size identifier per bind or replacement request.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-11'
+    requirements_satisfied: []
+    evidence: >-
+      The real-daemon proofs in tests/grpc/capability_lineage_outcomes/role_bound_rotation.rs
+      failed on the unpatched CLI: --rotates was unknown, a deployment replacement's successor
+      answered KeyHeldByAnotherCapability, and the retry after a lost successor secret was
+      refused validation_failed. check-ticketdesk-lifecycle-preparation failed on main at
+      rotation-worker. After the change all eight capability_lineage_outcomes proofs,
+      remote_deployment_rotation and check-ticketdesk-lifecycle-preparation pass, and all 16
+      steps of ./scripts/acceptance --wp WP-1037 passed, including 2,082 nextest cases across
+      riffdb-api-grpc, riffdb-cli, riffdb-server and riffdb-testkit-server, check-generated
+      and check-container-startup.
+    decisions_taken:
+    - Only a ClientError::Public of kind Validation on a request carrying rotates_capability_id counts as a refused rotation and clears the deployment's retained rotation intent; an uncertain outcome keeps it.
+    - The lost successor ID (ADR-0431 Amendment 1) is an optional deployment-state field serialized only while a retry is pending.
+    - The proofs share the WP-1029 real-daemon harness through a submodule; the deployment proof provisions the seeder role because the harness configures no outbox destination.
+    - fixtures/compatibility/public-adapter-freeze-v1.tsv joined allowed_paths in its own commit; it carries only the regenerated adapter input's hash.
+    hazards: >-
+      An older riffdb CLI refuses a deployment-state.json that holds lost_successor_capability_id,
+      which exists only between a lost successor secret and the retry. Credentials issued by
+      role bind without --rotates, by application bind-dev-role or by a first deployment binding
+      still start new lineages, as ADR-0431 decision 4 states.
