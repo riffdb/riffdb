@@ -289,7 +289,7 @@ for _attempt in $(seq 1 100); do
         binary_interval_ready=yes
         break
     fi
-    if ! rg -q 'RDB-QUERY-0102' "$work_root/binary-interval-readiness.out"; then
+    if ! rg -q 'RDB-QUERY-0102|RDB-PROJECTION-0103' "$work_root/binary-interval-readiness.out"; then
         cat "$work_root/binary-interval-readiness.out" >&2
         exit 1
     fi
@@ -319,7 +319,7 @@ for exact_query in ExactDocumentsContainsAsc ExactDocumentsEndsWithDesc ExactDoc
             exact_provider_ready=yes
             break
         fi
-        if ! rg -q 'RDB-QUERY-0102' "$work_root/exact-provider-readiness.out"; then
+        if ! rg -q 'RDB-QUERY-0102|RDB-PROJECTION-0103' "$work_root/exact-provider-readiness.out"; then
             cat "$work_root/exact-provider-readiness.out" >&2
             exit 1
         fi
@@ -359,7 +359,7 @@ for _attempt in $(seq 1 100); do
         exact_provider_ready=yes
         break
     fi
-    if ! rg -q 'RDB-QUERY-0102' "$work_root/exact-provider-readiness.out"; then
+    if ! rg -q 'RDB-QUERY-0102|RDB-PROJECTION-0103' "$work_root/exact-provider-readiness.out"; then
         cat "$work_root/exact-provider-readiness.out" >&2
         exit 1
     fi
@@ -383,7 +383,7 @@ for query_and_file in \
             exact_provider_ready=yes
             break
         fi
-        if ! rg -q 'RDB-QUERY-0102' "$work_root/exact-provider-readiness.out"; then
+        if ! rg -q 'RDB-QUERY-0102|RDB-PROJECTION-0103' "$work_root/exact-provider-readiness.out"; then
             cat "$work_root/exact-provider-readiness.out" >&2
             exit 1
         fi
@@ -417,7 +417,7 @@ for exact_query in \
             nullable_provider_ready=yes
             break
         fi
-        if ! rg -q 'RDB-QUERY-0102' "$work_root/nullable-provider-readiness.out"; then
+        if ! rg -q 'RDB-QUERY-0102|RDB-PROJECTION-0103' "$work_root/nullable-provider-readiness.out"; then
             cat "$work_root/nullable-provider-readiness.out" >&2
             exit 1
         fi
@@ -768,7 +768,8 @@ jq -e '
   and (.result.structuredContent.result | keys) == ["documents", "outcome"]
   and (.result.structuredContent.result.documents | all((keys | sort) == ["document_id", "title"]))
   and [.result.structuredContent.result.documents[].title] == ["aa", "b"]
-  and (.result.structuredContent.page | keys) == ["next_cursor"]
+  and (.result.structuredContent.page | keys) == ["disposition", "next_cursor"]
+  and .result.structuredContent.page.disposition == "page"
   and (.result.structuredContent.page.next_cursor | test("^[A-Za-z0-9_-]{22}$"))
   and (.result.content | length) == 1
   and (.result.content[0].text | fromjson) == .result.structuredContent
@@ -802,7 +803,7 @@ jq -e '
   and (.result.structuredContent.result | keys) == ["documents", "outcome"]
   and (.result.structuredContent.result.documents | all((keys | sort) == ["document_id", "title"]))
   and [.result.structuredContent.result.documents[].title] == ["é"]
-  and .result.structuredContent.page == {"next_cursor":null}
+  and .result.structuredContent.page == {"disposition":"page","next_cursor":null}
   and (.result.content[0].text | fromjson) == .result.structuredContent
 ' "$work_root/mcp-call-7-output.json" >/dev/null
 initialize_mcp_session "$work_root/mcp-auth-curl.conf" mcp-auth
@@ -998,7 +999,7 @@ malformed = call(process, 4, document_tool, dict(arguments, after="AAAAAAAAAAAAA
 cross_query = call(process, 5, fga_tool, {"store_id":"018f0f8b-7c6d-7e31-8a4f-00000000000a","relation":"viewer","after":cursor})
 second = call(process, 6, document_tool, dict(arguments, after=cursor))
 second_structured = second["result"]["structuredContent"]
-if [row["title"] for row in second_structured["result"]["documents"]] != ["é"] or second_structured["page"] != {"next_cursor":None}:
+if [row["title"] for row in second_structured["result"]["documents"]] != ["é"] or second_structured["page"] != {"disposition":"page","next_cursor":None}:
     raise RuntimeError("stdio MCP continuation diverged")
 if json.loads(first["result"]["content"][0]["text"]) != structured or json.loads(second["result"]["content"][0]["text"]) != second_structured:
     raise RuntimeError("stdio MCP text and structured content diverged")
@@ -1067,7 +1068,7 @@ jq -e '
          and .input_schema.properties.after.anyOf[0].pattern == "^[A-Za-z0-9_-]{22}$"
          and .result_schema["x-riffdb-resultProfile"] == "paginated-envelope-v1"
          and .result_schema.properties.result.oneOf[0].properties.tuples.maxItems == 25
-         and .result_schema.properties.page.required == ["next_cursor"])
+         and .result_schema.properties.page.required == ["next_cursor", "disposition"])
   and (.tools[] | select(.operation_name == "MetricDashboard")
        | .result_schema.oneOf[0].properties.summary.maxItems == 50)
   and (.tools[] | select(.operation_name == "SearchDocuments")

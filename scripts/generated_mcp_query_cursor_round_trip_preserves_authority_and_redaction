@@ -44,13 +44,14 @@ for proof_and_transport in "$hosted:hosted_mcp" "$stdio:stdio_mcp"; do
       and [.first.result.structuredContent.result.documents[].title] == ["aa", "b"]
       and (.first.result.structuredContent.result.documents
            | all((keys | sort) == ["document_id", "title"]))
+      and .first.result.structuredContent.page.disposition == "page"
       and (.first.result.structuredContent.page.next_cursor
            | type == "string" and test("^[A-Za-z0-9_-]{22}$"))
       and (.first.result.content | length) == 1
       and (.first.result.content[0].text | fromjson) == .first.result.structuredContent
       and (.second.result.isError == false)
       and [.second.result.structuredContent.result.documents[].title] == ["é"]
-      and .second.result.structuredContent.page == {"next_cursor":null}
+      and .second.result.structuredContent.page == {"disposition":"page","next_cursor":null}
       and (.second.result.content | length) == 1
       and (.second.result.content[0].text | fromjson) == .second.result.structuredContent
       and (.first | contains_forbidden_physical_key | not)

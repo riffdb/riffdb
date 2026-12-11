@@ -231,8 +231,14 @@ A named query with a compiler-declared `Cursor` or `Cursor?` uses the generated
 pagination result profile:
 
 ```json
-{"result":{"outcome":"Found","items":[]},"page":{"next_cursor":null}}
+{"result":{"outcome":"Found","items":[]},"page":{"disposition":"page","next_cursor":null}}
 ```
+
+`page.disposition` is `page` for an ordinary page or the exact end, and
+`bounded_progress` when a row-policy-protected query reached its fixed
+hidden-work ceiling. A `bounded_progress` page may hold no rows and always
+carries a `next_cursor`; resume it like any other page, and do not treat an
+empty `items` array as the end.
 
 Read business fields only below `result`. When `page.next_cursor` is a string,
 pass that exact opaque 22-character value back in the cursor parameter named by
