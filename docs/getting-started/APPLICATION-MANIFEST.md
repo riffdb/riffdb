@@ -328,6 +328,33 @@ riffdb role bind riffdb.application.json \
 riffdb role revoke <capability-uuidv7> --reason replaced
 ```
 
+To replace a role-bound credential without losing its in-flight command
+outcomes or sagas, bind the successor with `--rotates` naming the predecessor,
+using the same manifest, role, tenant, principal, and `--principal-facts`
+document. The successor joins the predecessor's capability lineage, so it
+replays and recovers what the predecessor committed:
+
+```bash
+riffdb role bind riffdb.application.json \
+  --role TicketDeskAgent \
+  --tenant acme \
+  --principal app:ticketdesk \
+  --actor-kind service \
+  --audience ticketdesk \
+  --rotates <predecessor-capability-uuidv7> \
+  --credential-output .riffdb/ticketdesk-next.credential
+riffdb role revoke <predecessor-capability-uuidv7> --reason replaced
+```
+
+The server refuses the rotation with `validation_failed`, writes no credential,
+and creates no capability when the predecessor belongs to another principal or
+tenant, has a different grant (another role or other facts), already has a
+successor, or was revoked for a reason other than `replaced`. `--rotates`
+never revokes the predecessor: prove the successor first, then revoke. A
+credential issued by `role bind` without `--rotates` starts a new lineage and
+cannot recover its predecessor's outcomes or sagas; presenting one of the
+predecessor's idempotency keys gets `IdempotencyKeyReuse`.
+
 If the role selects a row policy with declared principal facts, add one
 operator-owned `--principal-facts <JSON_OBJECT_PATH>` document. Its object keys
 must exactly match the symbolic `principal_fact_schemas` reported by

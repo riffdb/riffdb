@@ -28,7 +28,7 @@ riffdb-query-module = { version = "0.2.5", path = "../riffdb-query-module", defa
 riffdb-riffql-syntax = { version = "0.2.5", path = "../riffdb-riffql-syntax", default-features = false }
 riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
-serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "=0.11.1", default-features = false }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "signal"] }

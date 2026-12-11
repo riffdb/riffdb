@@ -149,6 +149,11 @@ struct ApplicationDeploymentState {
     role: Option<ApplicationDeploymentRoleState>,
     #[serde(default)]
     credential_rotation: Option<ApplicationCredentialRotationState>,
+    /// A successor revoked after its credential was lost, which the next
+    /// replacement rotates instead of the role's predecessor (ADR-0431
+    /// Amendment 1). Written only while that retry is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lost_successor_capability_id: Option<String>,
     seeds_completed: Vec<String>,
 }
 
@@ -285,7 +290,25 @@ struct PreparedRoleBinding {
     lifetime_seconds: String,
     audiences: Vec<String>,
     capability_id: Option<String>,
+    /// Predecessor whose lineage the new capability joins (ADR-0431).
+    rotates: Option<String>,
     credential_output: OsString,
+}
+
+/// Why a compiled role binding created no capability. `RotationRefused` is the
+/// server's definite `InvalidArgument` answer to `rotates_capability_id`
+/// (ADR-0429 decision 1), which creates nothing; every other failure is `Failed`.
+enum RoleBindingFailure {
+    RotationRefused(Terminal),
+    Failed(Terminal),
+}
+
+impl RoleBindingFailure {
+    fn into_terminal(self) -> Terminal {
+        match self {
+            Self::RotationRefused(terminal) | Self::Failed(terminal) => terminal,
+        }
+    }
 }
 
 fn interrupt_application_deployment_after(environment: &dyn Environment, stage: &str) {
@@ -3949,6 +3972,7 @@ async fn application_command(
                     lifetime_seconds: lifetime_seconds.to_string(),
                     audiences: vec![authentication_audience.clone()],
                     capability_id: Some(capability_id),
+                    rotates: None,
                     credential_output: credential_path.as_os_str().to_owned(),
                 },
                 identity,
@@ -5766,6 +5790,7 @@ fn load_deployment_state(
             reactive_module_identities: Vec::new(),
             role: None,
             credential_rotation: None,
+            lost_successor_capability_id: None,
             seeds_completed: Vec::new(),
         });
     }
@@ -11667,8 +11692,25 @@ async fn rotate_application_credential(
 
     if rotation.phase == ApplicationCredentialRotationPhase::IntentRetained {
         let successor_id = rotation.successor_capability_id.clone();
+        // ADR-0431 decision 6: an unchanged role identity gives an equal grant,
+        // so the successor joins the predecessor's lineage. After a lost
+        // successor secret the predecessor already has a successor, so the
+        // retry rotates that revoked successor instead (Amendment 1).
+        let rotates = state
+            .role
+            .as_ref()
+            .filter(|retained| {
+                !retained.role_identity.is_empty() && retained.role_identity == expected_role_identity
+            })
+            .map(|_| {
+                state
+                    .lost_successor_capability_id
+                    .clone()
+                    .unwrap_or_else(|| rotation.predecessor_capability_id.clone())
+            });
+        let joins_lineage = rotates.is_some();
         let principal = format!("app:{}", role.application_name());
-        let disposition = create_compiled_role_binding(
+        let disposition = match submit_compiled_role_binding(
             PreparedRoleBinding {
                 role: role.clone(),
                 bound_grant: Some(deployment_grant.clone()),
@@ -11677,13 +11719,32 @@ async fn rotate_application_credential(
                 lifetime_seconds: lifetime_seconds.to_string(),
                 audiences: vec![authentication_audience.to_owned()],
                 capability_id: Some(successor_id.clone()),
+                rotates,
                 credential_output: successor_path.as_os_str().to_owned(),
             },
             identity,
             config,
             environment,
         )
-        .await?;
+        .await
+        {
+            Ok(disposition) => disposition,
+            Err(RoleBindingFailure::RotationRefused(terminal)) => {
+                // The refusal created nothing; drop the intent so the retained
+                // state is what it was before this replacement, and never fall
+                // back to a new lineage.
+                state.credential_rotation = None;
+                persist_deployment_state(state_path, state).map_err(|_| {
+                    local_error(
+                        identity,
+                        "deployment_state_write_failed",
+                        "the refused rotation cleanup could not be retained",
+                    )
+                })?;
+                return Err(terminal);
+            }
+            Err(RoleBindingFailure::Failed(terminal)) => return Err(terminal),
+        };
         match disposition {
             NormalCreateDisposition::Created(_) => {}
             NormalCreateDisposition::AlreadyCreated(_) if successor_path.exists() => {}
@@ -11696,6 +11757,9 @@ async fn rotate_application_credential(
                 )
                 .await?;
                 state.credential_rotation = None;
+                if joins_lineage {
+                    state.lost_successor_capability_id = Some(successor_id.clone());
+                }
                 persist_deployment_state(state_path, state).map_err(|_| {
                     local_error(
                         identity,
@@ -11906,6 +11970,7 @@ async fn rotate_application_credential(
         credential_file: rotation.successor_credential_file,
     });
     state.credential_rotation = None;
+    state.lost_successor_capability_id = None;
     persist_deployment_state(state_path, state).map_err(|_| {
         local_error(
             identity,
@@ -11934,6 +11999,18 @@ async fn create_compiled_role_binding(
     config: &EffectiveConfig,
     environment: &dyn Environment,
 ) -> Result<NormalCreateDisposition, Terminal> {
+    submit_compiled_role_binding(binding, identity, config, environment)
+        .await
+        .map_err(RoleBindingFailure::into_terminal)
+}
+
+async fn submit_compiled_role_binding(
+    binding: PreparedRoleBinding,
+    identity: CommandIdentity,
+    config: &EffectiveConfig,
+    environment: &dyn Environment,
+) -> Result<NormalCreateDisposition, RoleBindingFailure> {
+    let failed = RoleBindingFailure::Failed;
     let PreparedRoleBinding {
         role,
         bound_grant,
@@ -11942,40 +12019,48 @@ async fn create_compiled_role_binding(
         lifetime_seconds,
         audiences,
         capability_id,
+        rotates,
         credential_output,
     } = binding;
     let lifetime_seconds = match parse_nonzero_u32(&lifetime_seconds) {
         Ok(value) => value,
-        Err(()) => return Err(invalid_input(identity)),
+        Err(()) => return Err(failed(invalid_input(identity))),
     };
     let capability_id = match capability_id {
         Some(value) => match parse_uuid_v7(&value) {
             Some(value) => value,
-            None => return Err(invalid_input(identity)),
+            None => return Err(failed(invalid_input(identity))),
         },
         None => match generate_capability_id() {
             Ok(value) => value.into_bytes(),
             Err(error) => {
-                return Err(client_error(
+                return Err(failed(client_error(
                     identity,
                     &ClientError::IdentifierGeneration(error),
-                ));
+                )));
             }
         },
+    };
+    let rotates = match rotates {
+        Some(value) => match parse_uuid_v7(&value) {
+            Some(value) if value != capability_id => Some(value),
+            _ => return Err(failed(invalid_input(identity))),
+        },
+        None => None,
     };
     if validate_path(&credential_output).is_err()
         || credential_output.as_encoded_bytes() == b"-"
         || principal.is_empty()
         || audiences.is_empty()
     {
-        return Err(invalid_input(identity));
+        return Err(failed(invalid_input(identity)));
     }
     if preflight_new_credential_output(&credential_output).is_err() {
-        return Err(local_error(
+        return Err(failed(local_error(
             identity,
             "credential_output_unwritable",
             "credential output path already exists or cannot be created safely",
-        ));
+        )));
     }
     let grant = match application_role_grant_to_proto(
         bound_grant
@@ -11983,7 +12068,7 @@ async fn create_compiled_role_binding(
             .unwrap_or_else(|| role.internal_grant()),
     ) {
         Ok(grant) => grant,
-        Err(()) => return Err(role_invalid(identity)),
+        Err(()) => return Err(failed(role_invalid(identity))),
     };
     let request = v1::CreateCapabilityRequest {
         request_id: Vec::new(),
@@ -11998,41 +12083,50 @@ async fn create_compiled_role_binding(
         requested_lifetime_seconds: lifetime_seconds,
         audiences,
         grant: Some(grant),
-        rotates_capability_id: None,
+        rotates_capability_id: rotates.map(|predecessor| predecessor.to_vec()),
     };
     let template = match NormalCapabilityCreateTemplate::new(request) {
         Ok(template) => template,
-        Err(_) => return Err(role_invalid(identity)),
+        Err(_) => return Err(failed(role_invalid(identity))),
     };
     let metadata = match required_metadata(identity, config, environment) {
         Ok(metadata) => metadata,
-        Err(terminal) => return Err(terminal),
+        Err(terminal) => return Err(failed(terminal)),
     };
     let mut client = match connect(config).await {
         Ok(client) => client,
-        Err(error) => return Err(client_error(identity, &error)),
+        Err(error) => return Err(failed(client_error(identity, &error))),
     };
     let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
     let mut response =
         match submit_normal_create_retry(&mut client, &template, attempts, &metadata).await {
             Ok(response) => response,
             Err(ClientError::OutcomeUnknown(_)) => {
-                return Err(uncertain(
+                return Err(failed(uncertain(
                     identity,
                     "role_bind_outcome_unknown",
                     "the role-binding outcome remains unknown",
                     "retry_with_same_capability_id",
                     Some(&capability_id),
-                ));
+                )));
             }
-            Err(error) => return Err(client_error(identity, &error)),
+            Err(ClientError::Public(error))
+                if rotates.is_some()
+                    && error.kind() == riffdb_client_rust::PublicErrorKind::Validation =>
+            {
+                return Err(RoleBindingFailure::RotationRefused(client_error(
+                    identity,
+                    &ClientError::Public(error),
+                )));
+            }
+            Err(error) => return Err(failed(client_error(identity, &error))),
         };
     let Some((disposition, token)) = take_normal_create_disposition(&mut response) else {
-        return Err(local_error(
+        return Err(failed(local_error(
             identity,
             "output_render_failed",
             "output rendering failed",
-        ));
+        )));
     };
     match (&disposition, token) {
         (NormalCreateDisposition::Created(transition), Some(token)) => {
@@ -12047,7 +12141,7 @@ async fn create_compiled_role_binding(
                     .and_then(|ident| <[u8; 16]>::try_from(ident.capability_id.as_slice()).ok())
                     .and_then(|bytes| CapabilityId::from_bytes(bytes).ok())
                     .map(|id| id.to_string());
-                return Err(crate::output::local_error_with(
+                return Err(failed(crate::output::local_error_with(
                     identity,
                     &serde_json::json!({
                         "code": "credential_retention_failed",
@@ -12057,15 +12151,15 @@ async fn create_compiled_role_binding(
                     "credential_retention_failed",
                     "credential retention failed",
                     2,
-                ));
+                )));
             }
         }
         (NormalCreateDisposition::Created(_), None) | (_, Some(_)) => {
-            return Err(local_error(
+            return Err(failed(local_error(
                 identity,
                 "output_render_failed",
                 "output rendering failed",
-            ));
+            )));
         }
         _ => {}
     }
@@ -12118,6 +12212,7 @@ async fn role_command(
             audiences,
             principal_facts,
             capability_id,
+            rotates,
             credential_output,
         } => {
             let role = match compile_role_from_workspace(&manifest, &role, tenant.as_deref()) {
@@ -12138,6 +12233,7 @@ async fn role_command(
                     lifetime_seconds,
                     audiences,
                     capability_id,
+                    rotates,
                     credential_output,
                 },
                 CommandIdentity::RoleBind,

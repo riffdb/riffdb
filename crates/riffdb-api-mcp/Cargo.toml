@@ -29,7 +29,7 @@ riffdb-errors = { version = "0.2.5", path = "../riffdb-errors", default-features
 riffdb-service = { version = "0.2.5", path = "../riffdb-service", default-features = false, optional = true }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 rmcp = { version = "=2.2.0", default-features = false, features = ["server"] }
-serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "sync", "time"] }
 tokio-stream = { version = "=0.1.19", default-features = false, features = ["sync"] }

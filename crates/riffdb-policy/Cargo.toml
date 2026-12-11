@@ -24,7 +24,7 @@ riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compi
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false }
 # serde exists here ONLY so the compile-fail doctest can prove SecretValue
 # is unserializable; it is not a production dependency of the policy crate.
-serde = { version = "=1.0.229", default-features = false, features = ["std"] }
+serde = { version = "=1.0.230", default-features = false, features = ["std"] }
 riffdb-testkit = { version = "0.2.5", path = "../riffdb-testkit", default-features = false }
 
 [[test]]

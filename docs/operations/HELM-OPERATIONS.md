@@ -214,8 +214,16 @@ capability surface and write its bearer only to the appropriate external
 Secret. Use the **successor, prove, switch, revoke** sequence: prove the
 successor from its separate workload, switch the Secret consumer, confirm
 authenticated readiness or application health, and only then revoke the
-predecessor. Rotate application, operator, and readiness principals
-independently; the chart never creates their authority.
+predecessor with reason `replaced`. Rotate application, operator, and readiness
+principals independently; the chart never creates their authority.
+
+Create the successor as a rotation of the predecessor so it keeps the
+predecessor's in-flight command outcomes and sagas: `riffdb role bind
+--rotates <predecessor>` for a role-bound application credential, `riffdb
+capability rotate` for a capability created from a request, or
+`rotates_capability_id` on the administrative `CreateCapability` RPC. A
+successor issued any other way starts a new capability lineage and cannot
+recover its predecessor's outcomes or sagas.
 
 ## Restore
 

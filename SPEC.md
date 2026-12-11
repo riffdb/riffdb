@@ -2885,7 +2885,7 @@ admits no TLS, HTTP/2, proxy trust, remote bind, or network metrics exporter.
 For WP-150, `riffdb-cli` has empty default features and exactly these direct
 production dependencies: `base64 = 0.22.1` (`alloc`), `clap = 4.6.7`
 (`derive`, `std`, `help`, `usage`, `error-context`), default-feature-disabled
-path dependencies on `riffdb-auth` and `riffdb-client-rust`, `serde = 1.0.229`
+path dependencies on `riffdb-auth` and `riffdb-client-rust`, `serde = 1.0.230`
 (`derive`, `std`), `serde_json = 1.0.157` (`std`), `tokio = 1.54.1`
 (`macros`, `rt-multi-thread`), `toml = 1.2.1` (`parse`, `serde`, `std`), and
 `zeroize = 1.9.1` (`alloc`). All exact third-party rows disable default

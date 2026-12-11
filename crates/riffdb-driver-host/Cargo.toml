@@ -20,7 +20,7 @@ riffdb-client-rust = { version = "0.2.5", path = "../riffdb-client-rust", defaul
 riffdb-config = { version = "0.2.5", path = "../riffdb-config", default-features = false }
 riffdb-errors = { version = "0.2.5", path = "../riffdb-errors", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
-serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "=0.11.1", default-features = false }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

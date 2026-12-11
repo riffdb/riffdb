@@ -47457,3 +47457,64 @@ work_packages:
     interface_safety: No request, option or configuration is added; only test determinism and, if needed, a fixture-only hook change.
     scale: The fix adds no work to the cutover's production path.
   human_review_triggers: *id001
+- id: WP-1037
+  name: Role-bound and deployment credential replacements rotate within their capability lineage
+  tier: surface
+  depends_on: [WP-1029]
+  objective: Implement ADR-0431. riffdb role bind gains --rotates <CAPABILITY_UUIDV7> and sends
+    rotates_capability_id (decisions 1 to 4), a deployment's --replace-role-credential keeps the
+    lineage when the locked role identity is unchanged (decision 6), the handbook names both
+    rotation paths (decision 5), and the TicketDesk lifecycle smoke rotates its credential with
+    role bind --rotates, which makes check-ticketdesk-lifecycle-preparation pass again.
+  requirements: []
+  required_adrs: [ADR-0431, ADR-0429, ADR-0430, ADR-0314, ADR-0056, ADR-0340]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0431-role-bound-credentials-rotate-within-their-lineage.md
+  - crates/riffdb-cli/**
+  - fixtures/compatibility/operation-adapters-v1/riffdb-cli/**
+  - fixtures/compatibility/public-adapter-freeze-v1.tsv
+  - tests/**
+  - scripts/ticketdesk-lifecycle-smoke
+  - docs/getting-started/APPLICATION-MANIFEST.md
+  - docs/operations/HELM-OPERATIONS.md
+  - docs/operations/PRODUCTION-DEPLOYMENT.md
+  - docs/reference/CLI.md
+  deliverables:
+  - "riffdb role bind --rotates, refused locally for a malformed value or one equal to --capability-id, and leaving no credential file or capability when the server refuses the rotation."
+  - "A deployment credential replacement that sends rotates_capability_id exactly when the retained and locked role identities are equal, and fails without fallback when the rotation is refused."
+  - "Public-boundary proofs for OBL-0431-1, OBL-0431-2 and OBL-0431-4, each run RED before the change and GREEN after."
+  - "scripts/ticketdesk-lifecycle-smoke rotating with role bind --rotates (OBL-0431-3), and the handbook pages and generated CLI reference of decision 5."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1037
+  - ./scripts/check-ticketdesk-lifecycle-preparation
+  exit_gate: The four ADR-0431 obligations' proofs pass through a real riffdbd, and
+    check-ticketdesk-lifecycle-preparation passes on main.
+  standing_design_tests:
+    interface_safety: The only new input is an operator-only CLI flag naming a predecessor that the server checks for principal, tenant, state and an equal grant; no application or agent surface gains an input, and no path falls back to a new lineage after a refused rotation.
+    scale: One fixed-size identifier per bind or replacement request.
+  human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-11'
+    requirements_satisfied: []
+    evidence: >-
+      The real-daemon proofs in tests/grpc/capability_lineage_outcomes/role_bound_rotation.rs
+      failed on the unpatched CLI: --rotates was unknown, a deployment replacement's successor
+      answered KeyHeldByAnotherCapability, and the retry after a lost successor secret was
+      refused validation_failed. check-ticketdesk-lifecycle-preparation failed on main at
+      rotation-worker. After the change all eight capability_lineage_outcomes proofs,
+      remote_deployment_rotation and check-ticketdesk-lifecycle-preparation pass, and all 16
+      steps of ./scripts/acceptance --wp WP-1037 passed, including 2,082 nextest cases across
+      riffdb-api-grpc, riffdb-cli, riffdb-server and riffdb-testkit-server, check-generated
+      and check-container-startup.
+    decisions_taken:
+    - Only a ClientError::Public of kind Validation on a request carrying rotates_capability_id counts as a refused rotation and clears the deployment's retained rotation intent; an uncertain outcome keeps it.
+    - The lost successor ID (ADR-0431 Amendment 1) is an optional deployment-state field serialized only while a retry is pending.
+    - The proofs share the WP-1029 real-daemon harness through a submodule; the deployment proof provisions the seeder role because the harness configures no outbox destination.
+    - fixtures/compatibility/public-adapter-freeze-v1.tsv joined allowed_paths in its own commit; it carries only the regenerated adapter input's hash.
+    hazards: >-
+      An older riffdb CLI refuses a deployment-state.json that holds lost_successor_capability_id,
+      which exists only between a lost successor secret and the retry. Credentials issued by
+      role bind without --rotates, by application bind-dev-role or by a first deployment binding
+      still start new lineages, as ADR-0431 decision 4 states.

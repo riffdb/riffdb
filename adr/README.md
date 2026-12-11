@@ -463,6 +463,7 @@ record with no front matter.
 | [0428](0428-one-row-authority-feeds-every-public-read-and-a-gate-proves-it.md) | One Row Authority Feeds Every Public Read And A Gate Proves It | Accepted | guarantee |
 | [0429](0429-stored-outcomes-belong-to-the-committing-capability-lineage.md) | Stored Outcomes Belong To The Committing Capability Lineage | Accepted | guarantee |
 | [0430](0430-sagas-belong-to-the-starting-capability-lineage.md) | Sagas Belong To The Starting Capability Lineage | Accepted | guarantee |
+| [0431](0431-role-bound-credentials-rotate-within-their-lineage.md) | Role Bound Credentials Rotate Within Their Lineage | Accepted | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

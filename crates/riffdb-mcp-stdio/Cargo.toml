@@ -13,7 +13,7 @@ default = []
 base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
 riffdb-api-mcp = { version = "0.2.5", path = "../riffdb-api-mcp", default-features = false, features = ["stdio"] }
 riffdb-client-rust = { version = "0.2.5", path = "../riffdb-client-rust", default-features = false }
-serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt"] }
 toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
