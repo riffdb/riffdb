@@ -5,7 +5,7 @@ status: accepted
 tier: surface
 date: 2026-12-10
 accepted: "2026-12-10"
-acceptance: 'maintainer, in session, 2026-12-10: "i accept", exact text as proposed in session'
+acceptance: 'maintainer, in session, 2026-12-10: "i accept", exact text as proposed in session; Amendment 1 and the OBL-0431-3 and OBL-0431-4 corrections accepted in session, 2026-12-11 ("i accept")'
 requires: [ADR-0429, ADR-0430, ADR-0314, ADR-0056, ADR-0340]
 amends:
   - ADR-0056 role binding, by adding `--rotates <CAPABILITY_UUIDV7>` to `riffdb role bind` (decision 1).
@@ -27,12 +27,12 @@ obligations:
     says: 'Through a real riffdbd, riffdb role bind --rotates naming a predecessor of another role, other principal facts or another principal exits with the InvalidArgument CLI error, writes no credential file, and creates no capability; the predecessor stays active without a successor.'
   - id: OBL-0431-3
     package: WP-1037
-    proof: scripts/ticketdesk-lifecycle-smoke
+    proof: scripts/check-ticketdesk-lifecycle-preparation
     says: 'The TicketDesk lifecycle capability-rotation smoke rotates its role-bound application credential with riffdb role bind --rotates, and the revoked predecessor is refused for reads and commands while the successor replays.'
   - id: OBL-0431-4
     package: WP-1037
     proof: a_deployment_credential_replacement_keeps_the_lineage_of_an_unchanged_role
-    says: 'Through a real riffdbd, riffdb application deploy --provision-role --replace-role-credential with an unchanged locked role mints a successor that replays the predecessor''s complete outcome; after a role change the successor gets IdempotencyKeyReuse with KeyHeldByAnotherCapability; a refused rotation fails the deployment with the predecessor active and the retained deployment state unchanged.'
+    says: 'Through a real riffdbd, riffdb application deploy --provision-role --replace-role-credential with an unchanged locked role mints a successor that replays the predecessor''s complete outcome; after a role change the successor gets IdempotencyKeyReuse with KeyHeldByAnotherCapability; a refused rotation fails the deployment with the predecessor active and the retained deployment state unchanged; after a lost successor secret the retry rotates the revoked successor and replays the predecessor''s outcome (Amendment 1).'
 review_triggers:
   - riffdb role bind without --rotates sets rotates_capability_id, or any bind path joins an existing lineage.
   - riffdb role bind --rotates writes a credential file or leaves a capability when CreateCapability is refused.
@@ -89,6 +89,17 @@ grant that goes stale when the manifest changes, and it exists only on the bindi
    rotation fails the deployment with the predecessor unchanged and its retained state intact;
    it never falls back to a new lineage. A predecessor revoked for a reason other than `Replaced`
    is replaced with `role bind` without `--rotates`.
+
+### Amendment 1 — Retry after a lost successor secret
+
+When decision 6 created the successor but its credential was not retained, ADR-0340's
+replacement revokes that successor with `Replaced` and asks for a retry. The predecessor now has
+a recorded successor, so a retry naming it would be refused for ever. The deployment state
+therefore retains the revoked successor's ID, and the retry sends `rotates_capability_id` naming
+it instead. ADR-0429 decision 1 accepts it: it is revoked with `Replaced`, has no successor, and
+has the predecessor's principal, tenant and grant, so the lineage continues. The ID is written
+only while such a retry is pending and is cleared when a replacement completes; a refused retry
+leaves it, like the rest of the retained state, unchanged.
 
 ## Standing design tests
 
