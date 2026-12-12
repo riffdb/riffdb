@@ -94,6 +94,85 @@ mod tests {
         logical_frame_digest,
     };
 
+    /// ADR-0430 decision 1 and its first review trigger: replaying a saga
+    /// transition frame whose successor row names another starter principal
+    /// or lineage is refused as corrupt, while the same transition with the
+    /// stored starter applies.
+    // req: SGC-009, WF-005
+    #[test]
+    fn a_saga_frame_that_changes_its_starter_is_refused_on_replay() {
+        use riffdb_types::{ActorId, CapabilityId, StoredSagaInstanceV2};
+
+        use super::super::{JournalIoError, content_digest};
+        use super::apply_saga_put;
+        use crate::codec::encode_application_installation_campaign_v1;
+        use crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS;
+        use crate::saga::encode_saga_envelope;
+        use crate::saga::tests::sample_saga;
+
+        let scope = crate::test_path::ScopedDirectory::new("saga-frame-starter");
+        let database = redb::Database::create(scope.join("db.redb")).unwrap();
+        let encode = |row: &StoredSagaInstanceV2| {
+            encode_application_installation_campaign_v1(&encode_saga_envelope(row).unwrap())
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        };
+        let stored = sample_saga(2, "order-1", 10, vec![1, 2, 3]);
+        let stored_bytes = encode(&stored);
+        let key = stored.saga_id().into_bytes();
+        let write = database.begin_write().unwrap();
+        write
+            .open_table(APPLICATION_INSTALLATION_CAMPAIGNS)
+            .unwrap()
+            .insert(key.as_slice(), stored_bytes.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+
+        let successor = |principal: bool, lineage: bool| {
+            let mut parts = stored.to_parts();
+            parts.revision = stored.revision().checked_next().unwrap();
+            if principal {
+                parts.starter_principal_id = ActorId::new("another-starter").unwrap();
+            }
+            if lineage {
+                let mut other = [0x7a; 16];
+                other[6] = 0x7a;
+                other[8] = 0xba;
+                parts.starter_lineage_id = CapabilityId::from_bytes(other).unwrap();
+            }
+            encode(&parts.build().unwrap())
+        };
+        for (label, principal, lineage) in [
+            ("another starter principal", true, false),
+            ("another starter lineage", false, true),
+            ("another starter principal and lineage", true, true),
+        ] {
+            let replay = database.begin_write().unwrap();
+            assert_eq!(
+                apply_saga_put(
+                    &replay,
+                    &key,
+                    Some(&successor(principal, lineage)),
+                    Some(content_digest(&stored_bytes)),
+                ),
+                Err(JournalIoError::Corrupt),
+                "replaying a frame to {label} must be refused"
+            );
+            replay.abort().unwrap();
+        }
+        let replay = database.begin_write().unwrap();
+        assert_eq!(
+            apply_saga_put(
+                &replay,
+                &key,
+                Some(&successor(false, false)),
+                Some(content_digest(&stored_bytes)),
+            ),
+            Ok(())
+        );
+    }
+
     #[test]
     fn saga_journal_v6_fixture_has_a_closed_version_and_kind() {
         let bytes = include_str!("../../../../fixtures/compatibility/journal-frame-v6-saga.hex")

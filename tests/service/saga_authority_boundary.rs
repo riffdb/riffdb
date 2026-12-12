@@ -932,6 +932,44 @@ async fn a_sibling_capability_gets_key_reuse_on_start_and_not_found_by_id(
     expect_saga_key_reuse(identical, diagnostic, "sibling with identical input")?;
     expect_saga_key_reuse(changed, diagnostic, "sibling with changed input")?;
     expect_saga_key_reuse(collision, None, "occupied saga ID with an unheld key")?;
+
+    // Decision 3 holds whatever the stored state: a key held by a terminal
+    // saga answers the sibling exactly as a live one does.
+    let terminal = uuid_str(14_034);
+    fixture
+        .admit(&terminal, "sibling-held-terminal-key", 1, 1, &owner)
+        .await?;
+    assert_eq!(
+        fixture.settled(&terminal, &owner).await?.status,
+        ClientSagaStatus::Completed
+    );
+    for (input, case) in [
+        (
+            Fixture::saga_input("sibling-held-terminal-key", 1, 1),
+            "identical",
+        ),
+        (
+            Fixture::saga_input("sibling-held-terminal-key", 2, 1),
+            "changed",
+        ),
+    ] {
+        let answer = fixture
+            .sagas
+            .start_saga(
+                "CrossOrgCredit",
+                Some(&uuid_str(14_035)),
+                input,
+                None,
+                budget(1),
+                &sibling,
+            )
+            .await;
+        expect_saga_key_reuse(
+            answer,
+            diagnostic,
+            &format!("sibling with {case} input on a terminal saga"),
+        )?;
+    }
     for (operation, answer) in [
         (
             "get",
@@ -1009,18 +1047,51 @@ async fn invisible_sagas_answer_not_found_and_role_refusals_precede_lookup(
             fixture.sagas.get_saga(id, budget(1), &no_role).await,
             "unnamed get without any saga role",
         )?;
+        expect_denied(
+            fixture
+                .sagas
+                .await_saga(id, Duration::from_millis(10), budget(1), &no_role)
+                .await,
+            "unnamed await without any saga role",
+        )?;
+        expect_denied(
+            fixture.sagas.cancel_saga(id, budget(1), &no_role).await,
+            "unnamed cancel without any saga role",
+        )?;
+        expect_denied(
+            fixture.sagas.resume_saga(id, budget(1), &no_role).await,
+            "unnamed resume without any saga role",
+        )?;
         assert_eq!(
             abandon_refusal(
                 abandon(fixture, 14_050 + index as u32, id, "scoped attempt", &owner).await
             ),
             Some(PublicErrorKind::AuthorizationDenied)
         );
-        let answer = fixture.sagas.get_saga(id, budget(1), &other).await;
-        if !matches!(answer, Ok(None)) {
-            return Err(format!(
-                "foreign scoped get must answer NotFound for existing and absent IDs: {answer:?}"
-            )
-            .into());
+        for (operation, answer) in [
+            ("get", fixture.sagas.get_saga(id, budget(1), &other).await),
+            (
+                "await",
+                fixture
+                    .sagas
+                    .await_saga(id, Duration::from_millis(10), budget(1), &other)
+                    .await,
+            ),
+            (
+                "cancel",
+                fixture.sagas.cancel_saga(id, budget(1), &other).await,
+            ),
+            (
+                "resume",
+                fixture.sagas.resume_saga(id, budget(1), &other).await,
+            ),
+        ] {
+            if !matches!(answer, Ok(None)) {
+                return Err(format!(
+                    "foreign scoped {operation} must answer NotFound for existing and absent IDs: {answer:?}"
+                )
+                .into());
+            }
         }
         let wrong_name = fixture
             .reader

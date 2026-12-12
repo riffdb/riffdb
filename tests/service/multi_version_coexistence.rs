@@ -274,10 +274,10 @@ fn with_name_probe_saga(contract: &str, command: &str, outcome: &str) -> String 
 /// `scope_blocked` sagas are parked on a step their live, org_a-scoped
 /// capability can never be authorized for, with step 1 committed; each owner
 /// cancels its own. `revoked` is parked the same way because its capability
-/// was revoked; its successor in the starter lineage cancels it. On a catalog V2
-/// store cancel rebinds the saga to that no-wider capability; on a catalog V3
-/// store cancel changes no authority and the compensation runs under the
-/// revoked capability pinned on step 1. One cancel each drops the blocked
+/// was revoked; its successor in the starter lineage cancels it. Catalog V3 is
+/// the only catalog (`ADR-0399`), so cancel changes no authority and the
+/// compensation runs under the revoked capability pinned on step 1. One cancel
+/// each drops the blocked
 /// step. The sagas then terminate without ever running the dropped step, and
 /// `retire-before` stops refusing.
 #[allow(clippy::too_many_arguments)]

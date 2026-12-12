@@ -1472,7 +1472,7 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::num::NonZeroU64;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1516,7 +1516,7 @@ mod tests {
         bytes
     }
 
-    fn sample_saga(
+    pub(crate) fn sample_saga(
         seed: u8,
         idempotency_key: &str,
         partition_hash: u64,

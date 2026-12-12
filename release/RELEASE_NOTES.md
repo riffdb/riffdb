@@ -8,6 +8,19 @@ lineage receives `IdempotencyKeyReuse` with `key_held_by_another_capability`
 when it presents an occupied key. Contextual SDK workers acknowledge a
 redelivered item when its reaction receives this terminal answer.
 
+Sagas belong to the capability lineage that started them. A caller saga key is
+scoped to its principal and environment, so two principals may use the same key
+independently. Only the starting lineage, or an unscoped orchestrator holding
+`ExecuteSaga` for the saga, can see, await, cancel or resume a saga; any other
+caller receives `NotFound` for it, where earlier releases answered
+`AuthorizationDenied`. A capability of the same principal outside the lineage
+that starts a saga under a held key receives `IdempotencyKeyReuse` with
+`key_held_by_another_capability`. `AbandonSaga` requires unscoped orchestrator
+authority with `ExecuteSaga` on at least one saga. Replace a credential with
+`riffdb capability rotate` or `riffdb role bind --rotates`, which keep its
+outcomes and sagas; a credential issued any other way starts a new lineage and
+cannot reach them.
+
 This release writes durable epoch 2, writer 8. Stores, backups, and archives
 from writer 7 or earlier are refused before engine open with
 `RDB-FORMAT-0101 unsupported_format` and action `create_new_database`.

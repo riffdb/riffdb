@@ -341,4 +341,5 @@ A capability in another lineage of the same principal receives
 `IdempotencyKeyReuse` (`RDB-COMMAND-0101`) with the diagnostic
 `key_held_by_another_capability` for a held key. The diagnostic applies to
 command retries, outcome lookups, and recovery for both pending and complete
-records. It discloses key occupancy within the principal.
+records, and to `start_saga` under a caller saga key held by another lineage,
+whatever the saga's state. It discloses key occupancy within the principal.

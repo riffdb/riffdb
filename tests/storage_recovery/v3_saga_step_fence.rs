@@ -1228,3 +1228,94 @@ fn crash_around_cancel_drop_converges_without_a_dropped_committed_step() {
         }
     }
 }
+
+/// `successor` with its starter principal, starter lineage, or both replaced.
+fn with_other_starter(
+    successor: StoredSagaInstanceV2,
+    principal: bool,
+    lineage: bool,
+) -> StoredSagaInstanceV2 {
+    let mut parts = successor.to_parts();
+    if principal {
+        parts.starter_principal_id = ActorId::new("another-starter").unwrap();
+    }
+    if lineage {
+        parts.starter_lineage_id = CapabilityId::from_bytes(uuid_bytes(0x7a)).unwrap();
+    }
+    parts.build().unwrap()
+}
+
+const OTHER_STARTERS: [(&str, bool, bool); 3] = [
+    ("another starter principal", true, false),
+    ("another starter lineage", false, true),
+    ("another starter principal and lineage", true, true),
+];
+
+/// ADR-0430 decision 1 and its first review trigger: a saga's starter
+/// principal and lineage are fixed at admission. A compare-and-swap or an
+/// atomic drop whose successor names another starter loses to the stored row,
+/// and writes nothing to the saga row or the history; the same transitions
+/// with the stored starter still apply.
+// req: SGC-009, WF-005
+#[test]
+fn a_saga_successor_naming_another_starter_is_refused() {
+    for profile in PROFILES {
+        let path = TestDatabasePath::new("saga-starter-immutable");
+        prepare_command_database(&path.0);
+        let (admitted, parked) = parked_saga();
+        let queued = step_fixture(1, Some(fence(parked.fencing_token())));
+        let ports = open(&path.0, profile);
+        assert_eq!(admit_running(&ports), admitted);
+
+        let before = history(&ports);
+        let expected = SagaCompareExpectedV1::fenced(admitted.revision(), admitted.fencing_token());
+        for (label, principal, lineage) in OTHER_STARTERS {
+            let claimed = with_other_starter(
+                running(
+                    admitted.revision().checked_next().unwrap(),
+                    admitted.fencing_token().checked_next().unwrap(),
+                ),
+                principal,
+                lineage,
+            );
+            assert_eq!(
+                ports.compare_and_swap_saga(expected, &claimed).unwrap(),
+                SagaCasOutcomeV1::Conflict(Some(Box::new(admitted.clone()))),
+                "{profile:?}: a compare-and-swap to {label} must lose to the stored row"
+            );
+        }
+        assert_eq!(ports.read_saga(saga_id()).unwrap(), Some(admitted.clone()));
+        assert_eq!(history(&ports), before);
+
+        assert_eq!(block(&ports, &admitted), parked);
+        let before = history(&ports);
+        for (label, principal, lineage) in OTHER_STARTERS {
+            let cancelled = with_other_starter(
+                dropped(
+                    parked.revision().checked_next().unwrap(),
+                    parked.fencing_token().checked_next().unwrap(),
+                ),
+                principal,
+                lineage,
+            );
+            assert_eq!(
+                ports
+                    .drop_pending_saga_step_if_no_terminal(
+                        parked.revision(),
+                        &cancelled,
+                        &queued.candidates
+                    )
+                    .unwrap(),
+                SagaDropPendingOutcomeV1::Conflict(Some(Box::new(parked.clone()))),
+                "{profile:?}: a drop to {label} must lose to the stored row"
+            );
+        }
+        assert_eq!(ports.read_saga(saga_id()).unwrap(), Some(parked.clone()));
+        assert_eq!(history(&ports), before);
+        assert!(!gate_held(&ports));
+        assert!(matches!(
+            drop_blocked_step(&ports, &parked, &queued),
+            SagaDropPendingOutcomeV1::Dropped(_)
+        ));
+    }
+}
