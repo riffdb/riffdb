@@ -47366,7 +47366,7 @@ work_packages:
     scale: Rebuild attempts per head are bounded, and classification compares one rebuild's admitted requirement against the fixed provider budget without scanning other providers.
   human_review_triggers: *id001
 - id: WP-1034
-  name: A promotion refused by an ADR-0387 control plane is answered with its typed refusal under load
+  name: ADR-0387 control-plane promotion and rebootstrap answers stay deterministic under load
   tier: internal
   depends_on: [WP-1025]
   objective: Under full CI-profile contention, failover::a_fork_designee_promotes_after_its_primary_dies
@@ -47374,7 +47374,13 @@ work_packages:
     PromoteFollower reached a follower whose promotion a control plane owns (tests/replication_control_plane/failover.rs
     line 1005). It passed five of five runs alone. Find the race that turns the expected typed refusal
     into an internal error and make the refusal deterministic, without changing promotion ordering or
-    fencing.
+    fencing. The same contention, in ci-all on the WP-1026 merge (857680706), failed two rebootstrap
+    proofs that passed three of three runs alone. In
+    rebootstrap::a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt a second
+    rebootstrap permission answered Ok where InProgress is expected (rebootstrap.rs line 253), and in
+    rebootstrap::a_rebootstrap_permission_survives_a_primary_kill_and_is_consumed_once a promotion
+    with accepted loss answered OutcomeUnknown (membership.rs line 34). Find whether they share the
+    race and make both answers deterministic under the same constraints.
   requirements: [REP-005]
   required_adrs: [ADR-0387]
   allowed_paths:
@@ -47386,10 +47392,11 @@ work_packages:
   deliverables:
   - "A deterministic reproduction, using explicit hooks or barriers rather than load, of the schedule that answers EmergencyInternal for a control-plane-owned manual promotion."
   - "The fix, with the reproduction run RED then GREEN, and the refusal shown to be AuthorizationDenied on every schedule the reproduction covers."
+  - "Deterministic reproductions of the two rebootstrap answers (a second permission answered Ok, an accepted-loss promotion answered OutcomeUnknown), each fixed RED then GREEN, or shown to be the same race as the first."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1034
-  exit_gate: The deterministic reproduction passes, and failover::a_fork_designee_promotes_after_its_primary_dies
-    passes repeatedly under the CI profile alongside the full riffdb-server suite.
+  exit_gate: The deterministic reproductions pass, and failover::a_fork_designee_promotes_after_its_primary_dies
+    and the two rebootstrap proofs pass repeatedly under the CI profile alongside the full riffdb-server suite.
   standing_design_tests:
     interface_safety: No request, option or configuration is added; an internal error becomes the existing typed refusal.
     scale: The fix adds no per-request work beyond the existing control-plane ownership check.
