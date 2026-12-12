@@ -47331,6 +47331,34 @@ work_packages:
     interface_safety: No new public request field, option or wire hint is added; role refusals precede storage lookup, and non-visible sagas are indistinguishable from absent ones.
     scale: Two fixed-bound identifiers per stored saga row and two fields in the per-partition in-memory admission key; input comparison remains one linear pass over canonical fields.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-12'
+    requirements_satisfied: [OUT-001, OUT-002, RAP-007, WF-005, SGC-009]
+    evidence: >-
+      The five ADR-0430 daemon proofs committed in 2ee347185 reproduced each defect on unpatched
+      code under Group durability: a cross-principal key collision, a replay compared on the
+      business saga UUID, sibling visibility, sibling replay, and an invisible existing saga
+      distinguished from an absent one. An independent semantic review approved the package with
+      no blocking findings; its follow-ups add starter-immutability proofs at compare-and-swap,
+      the atomic drop and journal frame replay (each fails when the starter comparison is
+      removed), the terminal-state sibling answer, and the pre-lookup refusal on every saga
+      operation. After rebasing onto main the derived saga journal golden, both durable fixture
+      inventories and the release manifests were regenerated from this branch and
+      fixtures/storage/redb4-engine-stores-v1.bin is unchanged. ./scripts/acceptance --wp WP-1032
+      passed all 20 steps with 9,328 nextest cases before the follow-ups; on 820067c95 it passed
+      19 of 20 with 9,329 of 9,330 cases, the exception being the WP-1026 proof
+      protected_text_relationship_ignores_unrelated_cover, which this package does not touch,
+      which passed five of five runs alone, and which WP-1033 now owns.
+    decisions_taken:
+    - Persist the starter principal and lineage in the writer-8 V2 saga row and verify both on compare-and-swap, the pending drop and frame replay.
+    - Authorize before and after lookup through the existing live policy port, sharing one path for named and unnamed operations.
+    - Expose the redb saga test fixture as pub(crate) under cfg(test) so the journal frame test reuses it.
+    hazards: >-
+      The fixture-only V1 saga path derives a starter lineage from a capability ID. The
+      RIFFDB_SAGA_STARTER_ONLY test filter skips the broader saga boundary suite when set, and that
+      scenario's 170 s timeout now covers two deployments (about 70 s observed). A credential
+      reissued without rotation loses its predecessor's sagas, as the release notes state.
 - id: WP-1033
   name: A text-index rebuild that cannot fit the provider budget refuses instead of retrying forever
   tier: internal
