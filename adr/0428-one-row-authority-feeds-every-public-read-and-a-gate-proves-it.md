@@ -14,15 +14,36 @@ amends:
 supersedes: []
 requirements: [RAP-006, RAP-007, RAP-008, RAP-011]
 packages: [WP-1027, WP-1028]
-obligations: []
-# Each obligation below is declared by its package when its proof lands, as ADR-0424 and ADR-0425 do; the accepted text is unchanged.
-# OBL-0428-1 (owner WP-1027, proof public_surface_crates_cannot_reach_raw_storage_readers): The architecture test refuses a public-surface crate that depends on or names a raw reader, and enumerates every raw-reader and view-constructor call site exactly.
-# OBL-0428-2 (owner WP-1027, proof every_application_read_port_takes_a_policy_scoped_view): The architecture test refuses a service or riffdb-server read, delivery or command-observation port whose data parameter is not a policy-scoped view.
-# OBL-0428-3 (owner WP-1027, proof the_row_policy_decision_has_one_definition): The architecture test finds one row-decision function and none of allows_policy_record or policy_allows_row.
-# OBL-0428-4 (owner WP-1027, proof every_service_operation_has_one_row_policy_class): The authorizer's exhaustive classification has no default arm and equals decision 4's table.
-# OBL-0428-5 (owner WP-1027, proof a_row_policy_defect_answers_its_request_and_keeps_the_database_ready): Through a real riffdbd, an injected policy integrity fault, plan defect and request defect on a query, projected read, replay, consumer pull, contextual hydration, export page and command each answer InternalDefect with an incident ID; health stays Ready and the next request succeeds.
-# OBL-0428-6 (owner WP-1027, proof only_authoritative_storage_corruption_fails_readiness): Through a real riffdbd restarted over a record corrupted on disk, readiness fails with a typed corruption cause; an invalid continuation answers InvalidArgument and every other decision 5 class leaves health Ready.
-# OBL-0428-7 (owner WP-1027, proof a_missing_optional_field_reads_as_null_on_every_surface): Through a real riffdbd, a row stored before an optional field was added reads it as null through a query, projected read, policy rule, event payload, export page and command binding.
+obligations:
+  - id: OBL-0428-1
+    package: WP-1027
+    proof: public_surface_crates_cannot_reach_raw_storage_readers
+    says: 'The architecture test refuses a public-surface crate that depends on or names a raw reader, and enumerates every raw-reader and view-constructor call site exactly.'
+  - id: OBL-0428-2
+    package: WP-1027
+    proof: every_application_read_port_takes_a_policy_scoped_view
+    says: 'The architecture test refuses a service or riffdb-server read, delivery or command-observation port whose data parameter is not a policy-scoped view.'
+  - id: OBL-0428-3
+    package: WP-1027
+    proof: the_row_policy_decision_has_one_definition
+    says: 'The architecture test finds one row-decision function and none of allows_policy_record or policy_allows_row.'
+  - id: OBL-0428-4
+    package: WP-1027
+    proof: every_service_operation_has_one_row_policy_class
+    says: 'The authorizer''s exhaustive classification has no default arm and equals decision 4''s table.'
+  - id: OBL-0428-5
+    package: WP-1027
+    proof: a_row_policy_defect_answers_its_request_and_keeps_the_database_ready
+    says: 'Through a real riffdbd, an injected policy integrity fault, plan defect and request defect on a query, projected read, replay, consumer pull, contextual hydration, export page and command each answer InternalDefect with an incident ID; health stays Ready and the next request succeeds.'
+  - id: OBL-0428-6
+    package: WP-1027
+    proof: only_authoritative_storage_corruption_fails_readiness
+    says: 'Through a real riffdbd restarted over a record corrupted on disk, readiness fails with a typed corruption cause; an invalid continuation answers InvalidArgument and every other decision 5 class leaves health Ready.'
+  - id: OBL-0428-7
+    package: WP-1027
+    proof: a_missing_optional_field_reads_as_null_on_every_surface
+    says: 'Through a real riffdbd, a row stored before an optional field was added reads it as null through a query, projected read, policy rule, event payload, export page and command binding.'
+# WP-1028 declares its obligations below when its proofs land, as ADR-0424 and ADR-0425 do; the accepted text is unchanged.
 # OBL-0428-8 (owner WP-1028, proof scripts/check-row-noninterference): The gate of decision 7, run by ./scripts/ci-all and ./scripts/release-poc, passes on fixed seeds within its runtime bound.
 # OBL-0428-9 (owner WP-1028, proof every_public_operation_is_registered_with_the_noninterference_harness): Every gRPC method, MCP tool, resource and notification, CLI command, SDK call and stream kind is a template or a closed-reason exemption.
 # OBL-0428-10 (owner WP-1028, proof the_noninterference_harness_detects_every_recorded_leak_class): scripts/check-row-noninterference --self-test fails the gate against each committed leak class in turn.

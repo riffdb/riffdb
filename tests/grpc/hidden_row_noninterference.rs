@@ -46,6 +46,10 @@ use tonic::transport::Endpoint;
 
 #[path = "hidden_row_noninterference_regressions.rs"]
 mod regressions;
+#[path = "hidden_row_noninterference/row_policy_defects.rs"]
+mod row_policy_defects;
+#[path = "hidden_row_noninterference/storage_corruption_readiness.rs"]
+mod storage_corruption_readiness;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -1018,7 +1022,15 @@ fn main() -> ExitCode {
         install_child_lifecycle_probe_if_configured();
         regressions::install_child_commit_notification_probe();
         regressions::install_child_protected_lease_probe();
-        regressions::install_child_contextual_preparation_probe();
+        // The defect control owns the contextual-hydration probe in its own boot.
+        match row_policy_defects::install_child_row_policy_defect_control() {
+            Ok(true) => {}
+            Ok(false) => regressions::install_child_contextual_preparation_probe(),
+            Err(error) => {
+                eprintln!("row-policy defect control: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         let _fixture_provider_work = match regressions::reserve_fixture_provider_work() {
             Ok(work) => work,
             Err(error) => {
@@ -1069,7 +1081,7 @@ fn main() -> ExitCode {
     }
 }
 
-const PROOFS: [&str; 29] = [
+const PROOFS: [&str; 31] = [
     "a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress",
     "hidden_candidates_charge_no_visible_bound",
     "protected_event_pulls_charge_hidden_and_visible_work_separately",
@@ -1099,6 +1111,8 @@ const PROOFS: [&str; 29] = [
     "protected_replay_resumes_a_causal_rank_at_the_hidden_ceiling",
     "protected_projected_admission_bounds_hidden_and_visible_rows_independently",
     "projection_progress_and_backlog_are_withheld_from_a_protected_caller",
+    "a_row_policy_defect_answers_its_request_and_keeps_the_database_ready",
+    "only_authoritative_storage_corruption_fails_readiness",
 ];
 
 fn should_run(filter: Option<&str>, name: &str) -> bool {
@@ -1416,6 +1430,36 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         }
     }
 
+    if should_run(
+        filter,
+        "a_row_policy_defect_answers_its_request_and_keeps_the_database_ready",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            row_policy_defects::a_row_policy_defect_answers_its_request_and_keeps_the_database_ready()
+                .await
+        {
+            failures.push(format!(
+                "OBL-0428-5 (a_row_policy_defect_answers_its_request_and_keeps_the_database_ready): {err}"
+            ));
+        }
+    }
+
+    if should_run(
+        filter,
+        "only_authoritative_storage_corruption_fails_readiness",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            storage_corruption_readiness::only_authoritative_storage_corruption_fails_readiness()
+                .await
+        {
+            failures.push(format!(
+                "OBL-0428-6 (only_authoritative_storage_corruption_fails_readiness): {err}"
+            ));
+        }
+    }
+
     if executed == 0 {
         return Err(format!("{FILTER_ENV}={filter:?} matched zero proofs").into());
     }
@@ -1578,6 +1622,32 @@ impl Harness {
             .arg("--idempotency-keys")?
             .arg(idempotency_keys.as_os_str())?
             .stderr_log(temp.path.join("daemon.stderr"));
+        let uses_defect_control = matches!(
+            label,
+            row_policy_defects::ROW_POLICY_DEFECT_FIXTURE
+                | storage_corruption_readiness::STORAGE_CORRUPTION_FIXTURE
+        );
+        let spec = if uses_defect_control {
+            let outbox_dir = temp.path.join("outbox");
+            fs::create_dir_all(&outbox_dir)?;
+            fs::set_permissions(&outbox_dir, fs::Permissions::from_mode(0o700))?;
+            let config_path = temp.path.join("server.toml");
+            fs::write(
+                &config_path,
+                format!(
+                    "[maintenance.outbox]\nkind = 'durable_local'\ndirectory = '{}'\nquota_encoded_bytes = 1048576\n",
+                    outbox_dir.display()
+                ),
+            )?;
+            spec.arg("--config")?.arg(config_path.as_os_str())?.env(
+                row_policy_defects::ROW_POLICY_DEFECT_SOCKET_ENV,
+                lifecycle_file
+                    .with_file_name(row_policy_defects::ROW_POLICY_DEFECT_SOCKET)
+                    .as_os_str(),
+            )?
+        } else {
+            spec
+        };
         let spec = if hardened {
             spec.arg("--redb-commit-profile")?.arg("hardened")?
         } else {
@@ -1809,6 +1879,61 @@ impl Harness {
             query_module_hash,
             reactive_module_hash,
         })
+    }
+
+    async fn stop_daemon(&mut self) -> TestResult<()> {
+        if let Some(mut proc) = self.process.take() {
+            proc.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+        }
+        Ok(())
+    }
+
+    async fn restart_daemon(&mut self, rpc_timeout: Duration) -> TestResult<()> {
+        let stderr_log = self.temp.path.join("daemon.stderr");
+        let _ = fs::write(&stderr_log, "");
+        let config_path = self.temp.path.join("server.toml");
+        let spec = ChildProcessSpec::new(std::env::current_exe()?)?
+            .env(CHILD_MODE, "1")?
+            .env(LIFECYCLE_PROBE_ENV, self.lifecycle_file.as_os_str())?
+            .arg("--database")?
+            .arg(self.database_path.as_os_str())?
+            .arg("--listen")?
+            .arg(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).to_string())?
+            .arg("--environment")?
+            .arg(ENVIRONMENT)?
+            .arg("--audience")?
+            .arg(AUDIENCE)?
+            .arg("--backup-root")?
+            .arg(self.backups_path.as_os_str())?
+            .arg("--projections-root")?
+            .arg(self.projections_path.as_os_str())?
+            .arg("--capability-keys")?
+            .arg(self.capability_keys.as_os_str())?
+            .arg("--idempotency-keys")?
+            .arg(self.idempotency_keys.as_os_str())?
+            .arg("--config")?
+            .arg(config_path.as_os_str())?
+            .env(
+                row_policy_defects::ROW_POLICY_DEFECT_SOCKET_ENV,
+                self.lifecycle_file
+                    .with_file_name(row_policy_defects::ROW_POLICY_DEFECT_SOCKET)
+                    .as_os_str(),
+            )?
+            .stderr_log(stderr_log);
+        let process = ChildProcessController::spawn(&spec)?;
+        let readiness = process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
+        let address: SocketAddr = readiness
+            .strip_prefix(READY_PREFIX)
+            .ok_or("missing readiness prefix")?
+            .trim()
+            .parse()?;
+        let endpoint = Endpoint::from_shared(format!("http://{address}"))?
+            .connect_timeout(RPC_TIMEOUT)
+            .timeout(rpc_timeout);
+        self.client = RiffDbClient::from_channel(endpoint.clone().connect().await?);
+        self.stable = StableApplicationClient::connect(endpoint).await?;
+        self.process = Some(process);
+        Ok(())
     }
 
     async fn shutdown(mut self) -> TestResult<()> {

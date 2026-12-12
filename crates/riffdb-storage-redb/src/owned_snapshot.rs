@@ -343,6 +343,51 @@ impl SnapshotFenceReader for RedbOwnedSnapshot {
 }
 
 #[cfg(feature = "test-fixtures")]
+static TRANSIENT_IO_ENTITY_KEY: std::sync::Mutex<Option<(Vec<u8>, u32)>> =
+    std::sync::Mutex::new(None);
+
+/// Arms `remaining` consecutive transient `StorageErrorKind::Unavailable`
+/// errors on entity reads targeting exact canonical key bytes `entity_key`.
+/// Compiled only under `test-fixtures`.
+#[cfg(feature = "test-fixtures")]
+pub fn arm_transient_io_entity_read(entity_key: Vec<u8>, remaining: u32) {
+    *TRANSIENT_IO_ENTITY_KEY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        (remaining > 0).then_some((entity_key, remaining));
+}
+
+/// Clears any armed transient I/O entity read fault, returning whether any
+/// faults remained unconsumed. Compiled only under `test-fixtures`.
+#[cfg(feature = "test-fixtures")]
+pub fn disarm_transient_io_entity_read() -> bool {
+    TRANSIENT_IO_ENTITY_KEY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .is_some()
+}
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn consume_transient_io_entity_read(target: &EntityTarget) -> Result<(), StorageError> {
+    let mut armed = TRANSIENT_IO_ENTITY_KEY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((key, remaining)) = armed.as_mut()
+        && key.as_slice() == target.key().as_bytes()
+    {
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            *armed = None;
+        }
+        return Err(crate::error::storage_error(
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-fixtures")]
 type EntityMaterializationProbe =
     dyn Fn(&EntityTarget, Option<&[riffdb_types::FieldId]>) + Send + Sync;
 

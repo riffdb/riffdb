@@ -360,6 +360,13 @@ impl AuthorizedCommandRowPolicyContextV1 {
         successor: Option<&CanonicalRecord>,
     ) -> Result<Vec<AuthorizedIndexedRelationshipLookupV1>, CommandRowPolicyContextErrorV1> {
         let selected = self.selection(entity, operation)?;
+        #[cfg(feature = "test-fixtures")]
+        if crate::defect_fixture::fires(
+            self.authority.internal_principal().principal_id(),
+            crate::defect_fixture::RowPolicyDefectFixtureV1::PlanDefect,
+        ) {
+            return Err(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan);
+        }
         // Rows that do not fit the operation class are a malformed request.
         let rows = transition_rows(operation, current, successor)
             .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
@@ -413,6 +420,13 @@ impl AuthorizedCommandRowPolicyContextV1 {
                 | CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority,
             ) => return RowPolicyVerdictV1::Deny,
         };
+        #[cfg(feature = "test-fixtures")]
+        if crate::defect_fixture::fires(
+            self.authority.internal_principal().principal_id(),
+            crate::defect_fixture::RowPolicyDefectFixtureV1::Integrity,
+        ) {
+            return RowPolicyVerdictV1::Integrity;
+        }
         let Some(rows) = transition_rows(operation, current, successor) else {
             return RowPolicyVerdictV1::Integrity;
         };
@@ -744,6 +758,13 @@ impl AuthorizedQueryRowPolicyContextV1 {
         let Some(selected) = self.policies.get(&entity) else {
             return Ok(Vec::new());
         };
+        #[cfg(feature = "test-fixtures")]
+        if crate::defect_fixture::fires(
+            self.principal.principal_id(),
+            crate::defect_fixture::RowPolicyDefectFixtureV1::PlanDefect,
+        ) {
+            return Err(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan);
+        }
         let probes = match required_indexed_relationship_probes(
             &selected.policy,
             RowPolicyOperationV1::Read,
@@ -919,6 +940,13 @@ impl AuthorizedQueryRowPolicyContextV1 {
         let Some(selected) = self.policies.get(&entity) else {
             return RowPolicyVerdictV1::Allow;
         };
+        #[cfg(feature = "test-fixtures")]
+        if crate::defect_fixture::fires(
+            self.principal.principal_id(),
+            crate::defect_fixture::RowPolicyDefectFixtureV1::Integrity,
+        ) {
+            return RowPolicyVerdictV1::Integrity;
+        }
         let probes = match required_indexed_relationship_probes(
             &selected.policy,
             RowPolicyOperationV1::Read,
@@ -964,6 +992,15 @@ impl AuthorizedQueryRowPolicyContextV1 {
         }
         // The caller supplied a row that is not the event's source row.
         if row_entity_key(selected, row).as_ref() != Some(source_key) {
+            return EventPolicyReleaseDecisionV1::Integrity(
+                RowPolicyIntegrityFaultV1::InvalidPlanOrRow,
+            );
+        }
+        #[cfg(feature = "test-fixtures")]
+        if crate::defect_fixture::fires(
+            self.principal.principal_id(),
+            crate::defect_fixture::RowPolicyDefectFixtureV1::Integrity,
+        ) {
             return EventPolicyReleaseDecisionV1::Integrity(
                 RowPolicyIntegrityFaultV1::InvalidPlanOrRow,
             );

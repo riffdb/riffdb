@@ -1338,6 +1338,8 @@ pub(crate) fn read_entity_record_access(
     access: &RedbReadAccess,
     target: &EntityTarget,
 ) -> Result<Option<StoredEntityRecordV1>, StorageError> {
+    #[cfg(feature = "test-fixtures")]
+    crate::owned_snapshot::consume_transient_io_entity_read(target)?;
     access.decoded_cache().read_entity(target, || {
         let Some(encoded) =
             access.read_value(JournalTable::Entities, encode_entity_key(target.key()))?

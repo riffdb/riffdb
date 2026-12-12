@@ -6,6 +6,9 @@ mod authorizer;
 mod clock;
 mod command;
 mod decision;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod defect_fixture;
 mod export;
 mod maintenance;
 mod migration;

@@ -662,7 +662,10 @@ pub use administration::{
 pub use compaction::{MAX_COMPACTION_PASSES, RedbOfflineCompaction, StorageCompactionResultV1};
 pub use owned_snapshot::RedbOwnedSnapshot;
 #[cfg(feature = "test-fixtures")]
-pub use owned_snapshot::install_entity_materialization_probe;
+pub use owned_snapshot::{
+    arm_transient_io_entity_read, disarm_transient_io_entity_read,
+    install_entity_materialization_probe,
+};
 
 #[path = "store/source_native_numerical_pool.rs"]
 mod source_native_numerical_pool;

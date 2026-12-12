@@ -279,6 +279,8 @@ impl RedbOwnedSnapshot {
         decode: impl FnOnce(&[u8]) -> Result<T, StorageError>,
     ) -> Result<Option<T>, StorageError> {
         self.verify_snapshot_custody()?;
+        #[cfg(feature = "test-fixtures")]
+        crate::owned_snapshot::consume_transient_io_entity_read(target)?;
         let key = target.key().as_bytes();
         // The exact single-key interval in the pinned checkpoint/overlay view.
         let mut upper = key.to_vec();
