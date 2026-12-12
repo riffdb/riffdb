@@ -17,7 +17,7 @@ test-fixtures = []
 # ADR-0387 decision 2: the only crate that depends on OpenRaft.
 openraft = { workspace = true }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
-prost = { version = "=0.14.4", default-features = false, features = ["std"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std"] }
 riffdb-commit = { version = "0.2.5", path = "../riffdb-commit", default-features = false }
 riffdb-proto = { version = "0.2.5", path = "../riffdb-proto", default-features = false }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false }

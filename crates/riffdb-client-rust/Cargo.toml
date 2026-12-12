@@ -22,22 +22,22 @@ riffdb-config = { version = "0.2.5", path = "../riffdb-config", default-features
 riffdb-errors = { version = "0.2.5", path = "../riffdb-errors", default-features = false }
 riffdb-proto = { version = "0.2.5", path = "../riffdb-proto", default-features = false, features = ["client"] }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
-rustls-pki-types = { version = "=1.15.1", default-features = false, features = ["std"] }
-rustls-webpki = { version = "=0.103.16", default-features = false, features = ["std"] }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
 # Already transitive via tonic at this exact version, with no feature of its
 # own: uncertainty recovery asks the typed transport error whether a request
 # was never dispatched instead of reading its text.
-hyper = { version = "=1.12.0", default-features = false }
+hyper = { version = "=1.13.1", default-features = false }
 # Already transitive via tonic; direct dep with only `time` for non-blocking
 # Overloaded backoff (must not block the async runtime during saturation).
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "sync", "time"] }
 tonic = { version = "=0.14.9", default-features = false, features = ["channel", "codegen", "tls-ring"] }
 tonic-prost = { version = "=0.14.9", default-features = false }
-zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 # Features tonic already enables; tests obtain real client connection errors.
-hyper = { version = "=1.12.0", default-features = false, features = ["client", "http2"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http2"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 tempfile = { workspace = true }
 # Current-thread runtime for batch re-entry tests that exercise real Overloaded
