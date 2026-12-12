@@ -47341,7 +47341,14 @@ work_packages:
     FreshnessUnsatisfied forever instead of the typed lifecycle refusal FTS-007 requires.
     Distinguish a rebuild whose own requirement exceeds the whole provider budget, which must make
     the slot Unavailable and answer QueryUnavailable, from a reservation that fails only while other
-    provider work holds budget, which stays retryable with bounded backoff.
+    provider work holds budget, which stays retryable with bounded backoff. Also observed, in WP-1032
+    acceptance on 820067c95 under a load average of 4 to 7, the WP-1026 proof
+    protected_text_relationship_ignores_unrelated_cover answered RDB-QUERY-0102 QueryUnavailable for
+    its 65,536-byte unrelated-cover case (tests/grpc/hidden_row_noninterference_regressions.rs line
+    673), where its wait loop expects only FreshnessUnsatisfied; it passed five of five runs alone.
+    Determine whether unrelated hidden cover can make the provider unavailable, which ADR-0427 forbids
+    because availability is an observable answer, or whether the answer is transient, and only then
+    decide whether the wait loop may retry it.
   requirements: [FTS-007]
   required_adrs: [ADR-0173]
   allowed_paths:
@@ -47355,12 +47362,14 @@ work_packages:
   - "A daemon regression that a rebuild refused only by other provider work holding budget still completes once that work releases it."
   - "SourceRowsWork and read_complete_tokenized_partition classify a reservation failure against the whole provider budget, not the currently free budget, and the worker backs off between transient attempts."
   - "The WP-1026 protected text visible-cutoff boundary regression, unreachable until this lands, written and run RED against the pre-WP-1026 page cap."
+  - "A diagnosis of the QueryUnavailable answer in protected_text_relationship_ignores_unrelated_cover, with a deterministic reproduction, and either a fix that keeps unrelated hidden cover from changing availability or evidence that the answer is transient and the wait loop's bounded retry of it."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1033
   exit_gate: Through a real riffdbd under Group durability, an over-budget tokenized partition
     answers QueryUnavailable within a bounded number of rebuild attempts, a transiently refused
-    rebuild completes after other provider work releases its budget, and the protected text
-    visible-cutoff regression passes.
+    rebuild completes after other provider work releases its budget, the protected text
+    visible-cutoff regression passes, and protected_text_relationship_ignores_unrelated_cover passes
+    repeatedly under the CI profile alongside the full riffdb-server suite.
   standing_design_tests:
     interface_safety: No request, contract or configuration surface is added; the only public change replaces an indefinite FreshnessUnsatisfied with the existing typed QueryUnavailable refusal.
     scale: Rebuild attempts per head are bounded, and classification compares one rebuild's admitted requirement against the fixed provider budget without scanning other providers.
