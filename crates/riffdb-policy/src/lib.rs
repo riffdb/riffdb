@@ -3,6 +3,9 @@
 //! Deny-by-default authorization over current capability state.
 
 mod authorizer;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod ceiling_fixture;
 mod clock;
 mod command;
 mod decision;
@@ -10,6 +13,9 @@ mod decision;
 #[doc(hidden)]
 pub mod defect_fixture;
 mod export;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub mod leak_fixture;
 mod maintenance;
 mod migration;
 mod mutation;

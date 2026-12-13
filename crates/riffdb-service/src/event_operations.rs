@@ -1122,6 +1122,10 @@ async fn execute_event_read(
             None => None,
         };
     let mut route_pages = 0_u16;
+    #[cfg(feature = "test-fixtures")]
+    let mut remaining_hidden =
+        riffdb_policy::ceiling_fixture::effective_event_hidden_ceiling(EVENT_HIDDEN_WORK_CEILING);
+    #[cfg(not(feature = "test-fixtures"))]
     let mut remaining_hidden = EVENT_HIDDEN_WORK_CEILING;
     let mut pending_seek = if protected && cursor_state.is_none() {
         request.after()
@@ -1194,7 +1198,18 @@ async fn execute_event_read(
                 disposition
             };
             let observed_upper = if protected {
-                items.last().map(SymbolicEvent::event_id).or(resumed_upper)
+                #[cfg(feature = "test-fixtures")]
+                let leak_upper = riffdb_policy::leak_fixture::is_armed(
+                    context.principal().principal_id(),
+                    riffdb_policy::leak_fixture::LeakClassFixtureV1::ReplayObservedUpper,
+                );
+                #[cfg(not(feature = "test-fixtures"))]
+                let leak_upper = false;
+                if leak_upper {
+                    lower_page.observed_upper()
+                } else {
+                    items.last().map(SymbolicEvent::event_id).or(resumed_upper)
+                }
             } else {
                 lower_page.observed_upper()
             };
@@ -1327,7 +1342,18 @@ async fn execute_event_read(
                     items: Vec::new(),
                     next_cursor: None,
                     observed_upper: if protected {
-                        resumed_upper
+                        #[cfg(feature = "test-fixtures")]
+                        let leak_upper = riffdb_policy::leak_fixture::is_armed(
+                            context.principal().principal_id(),
+                            riffdb_policy::leak_fixture::LeakClassFixtureV1::ReplayObservedUpper,
+                        );
+                        #[cfg(not(feature = "test-fixtures"))]
+                        let leak_upper = false;
+                        if leak_upper {
+                            observed_upper
+                        } else {
+                            resumed_upper
+                        }
                     } else {
                         observed_upper
                     },

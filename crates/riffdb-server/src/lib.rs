@@ -85,6 +85,8 @@ mod projection_worker;
 mod promotion_admission;
 mod promotion_receipt_finding;
 mod proposal_audit;
+#[cfg(feature = "test-fixtures")]
+mod quiescence_fixture;
 mod read_adapters;
 #[cfg(test)]
 mod real_storage_support;
@@ -196,6 +198,31 @@ pub mod test_fixtures {
     }
 
     use std::process::ExitCode;
+
+    /// Installs a deterministic millisecond wall clock for `ADR-0428` decision
+    /// 7.2 differential noninterference daemon pairs (`test-fixtures` only).
+    pub fn install_deterministic_clock_ms(initial_ms: i64) {
+        crate::clocks::install_deterministic_clock_ms(initial_ms);
+    }
+
+    /// Sets the deterministic millisecond wall clock (`test-fixtures` only).
+    #[must_use]
+    pub fn set_deterministic_clock_ms(millis: i64) -> Option<i64> {
+        crate::clocks::set_deterministic_clock_ms(millis)
+    }
+
+    /// Advances the deterministic millisecond wall clock (`test-fixtures` only).
+    #[must_use]
+    pub fn advance_deterministic_clock_ms(delta_ms: i64) -> Option<i64> {
+        crate::clocks::advance_deterministic_clock_ms(delta_ms)
+    }
+
+    /// Installs a deterministic seeded UUIDv7 generator (`test-fixtures` only).
+    pub fn install_deterministic_uuid_v7(seed: u64) {
+        crate::identifiers::install_deterministic_uuid_v7(seed);
+    }
+
+    pub use crate::quiescence_fixture::wait_for_quiescence;
 
     /// Runs the full daemon with exactly one explicitly injected abort point.
     ///

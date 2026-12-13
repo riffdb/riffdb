@@ -336,6 +336,34 @@ fn run_projection_pass(
     if let Some(err) = first_error {
         return Err(err);
     }
+    #[cfg(feature = "test-fixtures")]
+    {
+        let mut all_caught_up = true;
+        let mut settled_head: Option<u64> = None;
+        for schema in registry.iter() {
+            if let Ok(status) = storage.read_projection_status(schema.identity()) {
+                let auth = match status.authoritative_head() {
+                    FrontierPosition::BeforeFirst => 0,
+                    FrontierPosition::AppliedThrough(sequence) => sequence.get(),
+                };
+                let applied =
+                    status
+                        .published()
+                        .map_or(0, |published| match published.frontier() {
+                            FrontierPosition::BeforeFirst => 0,
+                            FrontierPosition::AppliedThrough(sequence) => sequence.get(),
+                        });
+                if applied < auth {
+                    all_caught_up = false;
+                } else {
+                    settled_head = Some(settled_head.map_or(applied, |cur| cur.min(applied)));
+                }
+            }
+        }
+        if all_caught_up && let Some(head) = settled_head {
+            crate::quiescence_fixture::note_projection_settled(head);
+        }
+    }
     Ok(())
 }
 

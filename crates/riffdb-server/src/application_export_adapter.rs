@@ -67,6 +67,16 @@ const MAX_RETAINED_PAGE_HASHES: usize = riffdb_types::MAX_APPLICATION_EXPORT_PAG
 const MAX_EXPORT_LINES_PER_STORAGE_CHUNK: u16 = 64;
 const MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE: usize = 100_000;
 const EXPORT_HIDDEN_WORK_CEILING: usize = riffdb_query_executor::MAX_QUERY_SCANNED_ROWS as usize;
+
+#[cfg(feature = "test-fixtures")]
+fn effective_export_hidden_ceiling() -> usize {
+    riffdb_policy::ceiling_fixture::effective_export_hidden_ceiling(EXPORT_HIDDEN_WORK_CEILING)
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+const fn effective_export_hidden_ceiling() -> usize {
+    EXPORT_HIDDEN_WORK_CEILING
+}
 // Storage continuations have a versioned position or an entity key. This
 // private marker replays the exact end after a full hidden-work page.
 const EXHAUSTED_CLASS_RESUME: &[u8] = &[0];
@@ -647,17 +657,18 @@ fn release_page(
     );
     let protected_event_page = protected && class == ApplicationExportClassV1::Event;
     let meter_physical_source = !protected || class == ApplicationExportClassV1::PublicAudit;
+    let export_hidden_ceiling = effective_export_hidden_ceiling();
     let mut class_complete = continuation.as_deref() == Some(EXHAUSTED_CLASS_RESUME);
     let mut inspected_work = 0usize;
     let mut hidden_work = 0usize;
     while lines.len() < usize::from(target_rows)
         && inspected_work < MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE
-        && hidden_work < EXPORT_HIDDEN_WORK_CEILING
+        && hidden_work < export_hidden_ceiling
         && !class_complete
     {
         let remaining_rows = usize::from(target_rows) - lines.len();
         let physical_remaining = MAX_POLICY_SOURCE_ROWS_PER_PUBLIC_PAGE - inspected_work;
-        let hidden_remaining = EXPORT_HIDDEN_WORK_CEILING - hidden_work;
+        let hidden_remaining = export_hidden_ceiling - hidden_work;
         let remaining_budget = physical_remaining.min(hidden_remaining);
         if remaining_budget == 0 {
             break;
@@ -760,12 +771,21 @@ fn release_page(
                 )?);
             } else if protected {
                 hidden_work += 1;
+                #[cfg(feature = "test-fixtures")]
+                if let ApplicationExportReadAuthorityV1::PolicyScoped(view) = &export_authority
+                    && riffdb_policy::leak_fixture::is_armed_for_view(
+                        view,
+                        riffdb_policy::leak_fixture::LeakClassFixtureV1::WriteSetBound,
+                    )
+                {
+                    return Err(ApplicationExportMutationPortErrorV1::LimitExceeded);
+                }
             }
         }
         class_complete = source.exact_end();
         continuation = source.continuation().map(<[u8]>::to_vec);
     }
-    let bounded_progress = protected && hidden_work == EXPORT_HIDDEN_WORK_CEILING;
+    let bounded_progress = protected && hidden_work == export_hidden_ceiling;
     if bounded_progress && class_complete {
         class_complete = false;
         continuation = Some(EXHAUSTED_CLASS_RESUME.to_vec());

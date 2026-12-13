@@ -139,6 +139,12 @@ fn coordinate_request(
             policy,
         } => {
             use riffdb_query_executor::{EventPositionInputV1, EventPositionMappingV1};
+            #[cfg(feature = "test-fixtures")]
+            let event_ceiling = riffdb_policy::ceiling_fixture::effective_event_hidden_ceiling(
+                EVENT_HIDDEN_WORK_CEILING,
+            );
+            #[cfg(not(feature = "test-fixtures"))]
+            let event_ceiling = EVENT_HIDDEN_WORK_CEILING;
             match storage
                 .query_executor()
                 .map_event_positions(
@@ -147,7 +153,7 @@ fn coordinate_request(
                     partition_hash,
                     observed_at,
                     &policy,
-                    EVENT_HIDDEN_WORK_CEILING,
+                    event_ceiling,
                 )
                 .map_err(map_query_execution)?
             {

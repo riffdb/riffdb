@@ -2545,6 +2545,12 @@ async fn consume_dispatch(
     let mut state_changes = 0_u8;
     let mut notifications = 0_u16;
     let mut examined_hidden = 0_u16;
+    #[cfg(feature = "test-fixtures")]
+    let consumer_hidden_ceiling = riffdb_policy::ceiling_fixture::effective_event_hidden_ceiling(
+        MAX_PROTECTED_CONSUMER_CANDIDATES,
+    );
+    #[cfg(not(feature = "test-fixtures"))]
+    let consumer_hidden_ceiling = MAX_PROTECTED_CONSUMER_CANDIDATES;
     loop {
         let status = match inspect_consumer(&service, &context, &begun, &mut prepared).await {
             Ok(status) => status,
@@ -2552,7 +2558,7 @@ async fn consume_dispatch(
                 return Err(finish_failure(&service, &context, &begun, failure).await);
             }
         };
-        let remaining_hidden = MAX_PROTECTED_CONSUMER_CANDIDATES.saturating_sub(examined_hidden);
+        let remaining_hidden = consumer_hidden_ceiling.saturating_sub(examined_hidden);
         if protected_delivery && remaining_hidden == 0 {
             let status = status.ok_or_else(|| {
                 service.internal_failure(operation, InternalDefect::ProofMismatch)
@@ -2797,9 +2803,9 @@ async fn consume_dispatch(
         };
         if !consumed.is_empty()
             || !hydrated.is_empty()
-            || (protected_delivery && examined_hidden == MAX_PROTECTED_CONSUMER_CANDIDATES)
+            || (protected_delivery && examined_hidden == consumer_hidden_ceiling)
         {
-            let bounded = examined_hidden == MAX_PROTECTED_CONSUMER_CANDIDATES;
+            let bounded = examined_hidden == consumer_hidden_ceiling;
             let disposition = if bounded {
                 EventConsumerPullDisposition::BoundedProgress
             } else {

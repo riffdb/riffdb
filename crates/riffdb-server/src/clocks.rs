@@ -30,6 +30,12 @@ struct CanonicalWallClock {
 
 impl CanonicalWallClock {
     fn production() -> Self {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(clock_ms) = deterministic_clock_ms_cell() {
+            return Self {
+                source: Arc::new(DeterministicWallTime(clock_ms)),
+            };
+        }
         Self {
             source: Arc::new(OperatingSystemWallTime),
         }
@@ -195,6 +201,61 @@ impl fmt::Debug for ServerColumnarReplayClock {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("ServerColumnarReplayClock([REDACTED])")
     }
+}
+
+#[cfg(feature = "test-fixtures")]
+static DETERMINISTIC_CLOCK_MS: std::sync::OnceLock<Arc<std::sync::atomic::AtomicI64>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "test-fixtures")]
+fn deterministic_clock_ms_cell() -> Option<Arc<std::sync::atomic::AtomicI64>> {
+    DETERMINISTIC_CLOCK_MS.get().map(Arc::clone)
+}
+
+#[cfg(feature = "test-fixtures")]
+struct DeterministicWallTime(Arc<std::sync::atomic::AtomicI64>);
+
+#[cfg(feature = "test-fixtures")]
+impl WallTimeSource for DeterministicWallTime {
+    fn now(&self) -> Result<SystemTime, CanonicalWallClockError> {
+        let millis = self.0.load(std::sync::atomic::Ordering::Acquire);
+        let millis = u64::try_from(millis).map_err(|_| CanonicalWallClockError)?;
+        Ok(UNIX_EPOCH + std::time::Duration::from_millis(millis))
+    }
+}
+
+/// Installs a process-wide deterministic wall clock (milliseconds since UNIX
+/// epoch) used by every `ProductionWallClocks::new()` in `test-fixtures`
+/// harnesses (`ADR-0428` decision 7.2).
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn install_deterministic_clock_ms(initial_ms: i64) {
+    let cell = DETERMINISTIC_CLOCK_MS
+        .get_or_init(|| Arc::new(std::sync::atomic::AtomicI64::new(initial_ms)));
+    cell.store(initial_ms, std::sync::atomic::Ordering::Release);
+}
+
+/// Sets the installed deterministic wall clock to `millis` since UNIX epoch.
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn set_deterministic_clock_ms(millis: i64) -> Option<i64> {
+    let cell = DETERMINISTIC_CLOCK_MS.get()?;
+    cell.store(millis, std::sync::atomic::Ordering::Release);
+    Some(millis)
+}
+
+/// Advances the installed deterministic wall clock by `delta_ms` milliseconds.
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn advance_deterministic_clock_ms(delta_ms: i64) -> Option<i64> {
+    let cell = DETERMINISTIC_CLOCK_MS.get()?;
+    let previous = cell.fetch_add(delta_ms, std::sync::atomic::Ordering::AcqRel);
+    Some(previous.saturating_add(delta_ms))
+}
+
+/// Reads the installed deterministic wall clock in milliseconds, if active.
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn current_deterministic_clock_ms() -> Option<i64> {
+    DETERMINISTIC_CLOCK_MS
+        .get()
+        .map(|cell| cell.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// A settable wall-time source used only by this crate's tests.

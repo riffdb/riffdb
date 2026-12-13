@@ -376,14 +376,24 @@ where
     let Some(evidence) = evidence else {
         return Ok(RowPolicyVerdictV1::Deny);
     };
-    Ok(evaluate_row_policy(
+    let verdict = evaluate_row_policy(
         &selected.policy.policy,
         RowPolicyOperationV1::Read,
         row,
         &selected.principal,
         &evidence,
     )
-    .verdict())
+    .verdict();
+    #[cfg(feature = "test-fixtures")]
+    if verdict == RowPolicyVerdictV1::Deny
+        && crate::leak_fixture::is_armed(
+            selected.principal.principal_id(),
+            crate::leak_fixture::LeakClassFixtureV1::PartitionWidth,
+        )
+    {
+        return Ok(RowPolicyVerdictV1::Integrity);
+    }
+    Ok(verdict)
 }
 
 /// Shared lookup derivation and evidence collection for both row reads and

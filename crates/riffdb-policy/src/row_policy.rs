@@ -1234,9 +1234,15 @@ pub fn evaluate_row_transition(
         match evaluate_rule(rule, row, principal, relationships) {
             Ok(true) => {}
             Ok(false) => {
+                #[cfg(feature = "test-fixtures")]
+                crate::leak_fixture::note_hidden_row_denied(principal.principal_id());
                 return RowPolicyDecisionV1::Deny(RowPolicyDenyReasonV1::PredicateDenied);
             }
-            Err(RowPolicyFaultV1::Deny(reason)) => return RowPolicyDecisionV1::Deny(reason),
+            Err(RowPolicyFaultV1::Deny(reason)) => {
+                #[cfg(feature = "test-fixtures")]
+                crate::leak_fixture::note_hidden_row_denied(principal.principal_id());
+                return RowPolicyDecisionV1::Deny(reason);
+            }
             Err(RowPolicyFaultV1::Integrity(fault)) => {
                 return RowPolicyDecisionV1::Integrity(fault);
             }

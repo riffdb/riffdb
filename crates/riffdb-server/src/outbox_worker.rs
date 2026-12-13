@@ -1356,6 +1356,8 @@ fn run(
                         && report.state_changes() == 0
                     {
                         health.set_known(false);
+                        #[cfg(feature = "test-fixtures")]
+                        crate::quiescence_fixture::note_outbox_idle();
                     } else {
                         health.refresh(&storage);
                     }

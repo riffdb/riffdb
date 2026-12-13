@@ -67,6 +67,13 @@ struct SystemUuidV7Source {
 
 impl SystemUuidV7Source {
     fn production() -> Self {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(entropy) = deterministic_uuid_entropy_cell() {
+            return Self {
+                clock: Arc::new(DeterministicUuidClock),
+                entropy,
+            };
+        }
         Self {
             clock: Arc::new(OperatingSystemUuidClock),
             entropy: Arc::new(OperatingSystemUuidEntropy),
@@ -89,6 +96,75 @@ impl fmt::Debug for SystemUuidV7Source {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("SystemUuidV7Source([REDACTED])")
     }
+}
+
+#[cfg(feature = "test-fixtures")]
+struct DeterministicUuidClock;
+
+#[cfg(feature = "test-fixtures")]
+impl UuidV7Clock for DeterministicUuidClock {
+    fn sample(&self) -> Result<SystemTime, SystemUuidV7Error> {
+        let millis = crate::clocks::current_deterministic_clock_ms().unwrap_or(1_700_000_000_000);
+        let millis = u64::try_from(millis).map_err(|_| SystemUuidV7Error::Clock)?;
+        Ok(UNIX_EPOCH + std::time::Duration::from_millis(millis))
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+struct DeterministicUuidEntropy {
+    state: std::sync::Mutex<u64>,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl DeterministicUuidEntropy {
+    fn next_u64(&self) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SplitMix64: deterministic, fast, zero external RNG dependencies.
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl UuidV7Entropy for DeterministicUuidEntropy {
+    fn fill_random(&self, destination: &mut [u8; 10]) -> Result<(), SystemUuidV7Error> {
+        let first = self.next_u64().to_be_bytes();
+        let second = self.next_u64().to_be_bytes();
+        destination[..8].copy_from_slice(&first);
+        destination[8..10].copy_from_slice(&second[..2]);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+static DETERMINISTIC_UUID_ENTROPY: std::sync::OnceLock<Arc<DeterministicUuidEntropy>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "test-fixtures")]
+fn deterministic_uuid_entropy_cell() -> Option<Arc<DeterministicUuidEntropy>> {
+    DETERMINISTIC_UUID_ENTROPY.get().map(Arc::clone)
+}
+
+/// Installs a process-wide deterministic seeded UUIDv7 source used by every
+/// `ProductionIdentifierSources::new()` in `test-fixtures` harnesses
+/// (`ADR-0428` decision 7.2).
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn install_deterministic_uuid_v7(seed: u64) {
+    let cell = DETERMINISTIC_UUID_ENTROPY.get_or_init(|| {
+        Arc::new(DeterministicUuidEntropy {
+            state: std::sync::Mutex::new(seed),
+        })
+    });
+    *cell
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = seed;
 }
 
 /// The complete server-owned UUID source set for one production component graph.

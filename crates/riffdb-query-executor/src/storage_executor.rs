@@ -1213,7 +1213,7 @@ where
         policy: &PolicyScopedView,
     ) -> Result<(), StorageQueryViewError> {
         if policy.protects(step.internal_entity_id())
-            && self.hidden_candidates >= MAX_QUERY_SCANNED_ROWS as usize
+            && self.hidden_candidates >= effective_query_hidden_ceiling()
         {
             return Err(StorageQueryViewError::HiddenWorkCeiling);
         }
@@ -1285,7 +1285,7 @@ where
             PolicyTargetAdmission::Missing => return Ok(None),
             PolicyTargetAdmission::Deny => {
                 self.hidden_candidates += 1;
-                if self.hidden_candidates >= MAX_QUERY_SCANNED_ROWS as usize {
+                if self.hidden_candidates >= effective_query_hidden_ceiling() {
                     return Err(StorageQueryViewError::HiddenWorkCeiling);
                 }
                 return Ok(None);
@@ -1617,7 +1617,7 @@ where
                         PolicyTargetAdmission::Missing => return Err(corrupt()),
                         PolicyTargetAdmission::Deny => {
                             self.hidden_candidates += 1;
-                            if self.hidden_candidates >= scan_ceiling {
+                            if self.hidden_candidates >= effective_query_hidden_ceiling() {
                                 hidden_progress = Some(entry.key().as_bytes().to_vec());
                                 break 'ranges;
                             }
@@ -2784,7 +2784,16 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
                     })?;
                 visible += usize::from(allowed);
                 hidden += usize::from(!allowed);
-                if hidden == MAX_VECTOR_INSPECTION_HIDDEN_CANDIDATES_V1 {
+                #[cfg(feature = "test-fixtures")]
+                if !allowed
+                    && riffdb_policy::leak_fixture::is_armed_for_view(
+                        policy,
+                        riffdb_policy::leak_fixture::LeakClassFixtureV1::VectorEvidence,
+                    )
+                {
+                    return Err(QueryExecutionError::BackendLimitExceeded);
+                }
+                if hidden == effective_vector_hidden_ceiling() {
                     return Err(QueryExecutionError::HiddenWorkCeiling);
                 }
             }
@@ -2831,6 +2840,31 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
 
 /// Fixed denied-candidate ceiling for a protected vector inspection (ADR-0427).
 const MAX_VECTOR_INSPECTION_HIDDEN_CANDIDATES_V1: usize = 1_024;
+
+#[cfg(feature = "test-fixtures")]
+fn effective_query_hidden_ceiling() -> usize {
+    usize::try_from(
+        riffdb_policy::ceiling_fixture::effective_query_hidden_ceiling(MAX_QUERY_SCANNED_ROWS),
+    )
+    .unwrap_or(MAX_QUERY_SCANNED_ROWS as usize)
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+const fn effective_query_hidden_ceiling() -> usize {
+    MAX_QUERY_SCANNED_ROWS as usize
+}
+
+#[cfg(feature = "test-fixtures")]
+fn effective_vector_hidden_ceiling() -> usize {
+    riffdb_policy::ceiling_fixture::effective_vector_hidden_ceiling(
+        MAX_VECTOR_INSPECTION_HIDDEN_CANDIDATES_V1,
+    )
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+const fn effective_vector_hidden_ceiling() -> usize {
+    MAX_VECTOR_INSPECTION_HIDDEN_CANDIDATES_V1
+}
 
 fn vector_candidate(entry: &VectorEvidenceIndexEntryV1) -> VectorInspectionCandidateV1 {
     VectorInspectionCandidateV1::new(
@@ -2882,7 +2916,21 @@ fn admit_policy_target<H: OwnedSnapshotHandle>(
         cached_indexed_relationship_exists(snapshot, relationship_cache, lookup.clone())
     }) {
         Ok(RowPolicyVerdictV1::Allow) => Ok(PolicyTargetAdmission::Allow(binding)),
-        Ok(RowPolicyVerdictV1::Deny) => Ok(PolicyTargetAdmission::Deny),
+        Ok(RowPolicyVerdictV1::Deny) => {
+            #[cfg(feature = "test-fixtures")]
+            {
+                use riffdb_policy::leak_fixture::{LeakClassFixtureV1, is_armed_for_view};
+                if is_armed_for_view(policy, LeakClassFixtureV1::ReadStateBytes)
+                    || is_armed_for_view(policy, LeakClassFixtureV1::CountBounds)
+                {
+                    return Err(limit_exceeded());
+                }
+                if is_armed_for_view(policy, LeakClassFixtureV1::MissingBindingOrFieldReadiness) {
+                    return Err(corrupt());
+                }
+            }
+            Ok(PolicyTargetAdmission::Deny)
+        }
         Ok(RowPolicyVerdictV1::Integrity) | Err(RowDecisionErrorV1::PlanDefect) => Err(invariant()),
         Err(RowDecisionErrorV1::EvidenceLookup(error)) => Err(error),
     }

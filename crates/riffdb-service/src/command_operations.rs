@@ -475,7 +475,10 @@ pub(crate) async fn execute_command(
         )
     })?;
 
-    match active.resolved.plan().execution_class() {
+    #[cfg(feature = "test-fixtures")]
+    let _ = riffdb_policy::leak_fixture::take_hidden_row_denied(context.principal().principal_id());
+
+    let result = match active.resolved.plan().execution_class() {
         ExecutionClass::ReadOnly => {
             if matches!(mode, CommandInvocationMode::Ordinary) {
                 execute_read_only(service, context, request, active, targets).await
@@ -497,7 +500,28 @@ pub(crate) async fn execute_command(
             crate::command_census::finish_command(census_started);
             outcome
         }
+    };
+
+    #[cfg(feature = "test-fixtures")]
+    if riffdb_policy::leak_fixture::take_hidden_row_denied(context.principal().principal_id()) {
+        if riffdb_policy::leak_fixture::is_armed(
+            context.principal().principal_id(),
+            riffdb_policy::leak_fixture::LeakClassFixtureV1::DeleteDenied,
+        ) {
+            return Err(PublicError::authorization_denied().into());
+        }
+        if riffdb_policy::leak_fixture::is_armed(
+            context.principal().principal_id(),
+            riffdb_policy::leak_fixture::LeakClassFixtureV1::WriteSetBound,
+        ) {
+            return Err(PublicError::command_execution_failed(
+                riffdb_types::ExecutionFailureCode::ResourceLimit,
+            )
+            .into());
+        }
     }
+
+    result
 }
 
 async fn prepare_active_command(

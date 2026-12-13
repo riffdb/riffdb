@@ -1952,6 +1952,14 @@ fn run_columnar_pass(
     if let Some(metrics) = metrics {
         metrics.set_required_gauge(RequiredGauge::ProjectionLagCommits, max_lag);
     }
+    #[cfg(feature = "test-fixtures")]
+    if max_lag == 0 {
+        let settled = match head {
+            riffdb_types::FrontierPosition::BeforeFirst => 0,
+            riffdb_types::FrontierPosition::AppliedThrough(sequence) => sequence.get(),
+        };
+        crate::quiescence_fixture::note_columnar_settled(settled);
+    }
     Ok(ColumnarPassOutcome::Completed)
 }
 #[cfg(test)]
