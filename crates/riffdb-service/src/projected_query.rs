@@ -965,7 +965,7 @@ async fn serve_causal(
                 crate::columnar_notification::ColumnarNotificationErrorKind::Integrity => {
                     service.internal_failure(
                         ServiceOperationV1::ExecuteProjectedQuery,
-                        InternalDefect::LowerIntegrity,
+                        InternalDefect::ProofMismatch,
                     )
                 }
             })?;
@@ -1003,7 +1003,7 @@ async fn serve_causal(
             .map_err(|_| {
                 service.internal_failure(
                     ServiceOperationV1::ExecuteProjectedQuery,
-                    InternalDefect::LowerIntegrity,
+                    InternalDefect::ProofMismatch,
                 )
             })?;
         match wake {
@@ -1149,7 +1149,7 @@ fn query_ready(
                 EntityKey::from_bytes(key.as_bytes().to_vec()).map_err(|_| {
                     service.internal_failure(
                         ServiceOperationV1::ExecuteProjectedQuery,
-                        InternalDefect::LowerIntegrity,
+                        InternalDefect::ProofMismatch,
                     )
                 })
             })
@@ -1157,7 +1157,7 @@ fn query_ready(
         let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
             service.internal_failure(
                 ServiceOperationV1::ExecuteProjectedQuery,
-                InternalDefect::LowerIntegrity,
+                InternalDefect::ProofMismatch,
             )
         })?;
         executor
@@ -1296,7 +1296,7 @@ fn map_query_error(service: &RiffDbServiceInner, error: QueryError) -> ServiceFa
         | QueryError::PolicyAdmissionMismatch
         | QueryError::PagePositionMismatch => service.internal_failure(
             ServiceOperationV1::ExecuteProjectedQuery,
-            InternalDefect::LowerIntegrity,
+            InternalDefect::ProofMismatch,
         ),
     }
 }

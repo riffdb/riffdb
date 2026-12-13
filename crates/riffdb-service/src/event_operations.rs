@@ -27,11 +27,11 @@ use crate::orchestration::{AuditScope, BegunInvocation};
 use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
     AuthoritativeCommitNotification, AuthoritativeCommitSubscriptionRequest,
-    AuthoritativeReadError, AuthoritativeReadinessFailure, CommitNotificationSource,
-    CursorAccessError, EventReplayCursorLookup, EventReplayCursorState, EventReplayPolicyBinding,
-    EventServiceApplication, InternalDefect, PageLimit, PageRequest, PortAdmissionError,
-    PortDriverStopped, RequestContext, RiffDbService, RiffDbServiceInner, ServiceAuditTargetMap,
-    ServiceFailure, ServiceFuture, ServiceResult, ensure_response_budget,
+    AuthoritativeReadError, CommitNotificationSource, CursorAccessError, EventReplayCursorLookup,
+    EventReplayCursorState, EventReplayPolicyBinding, EventServiceApplication, InternalDefect,
+    PageLimit, PageRequest, PortAdmissionError, PortDriverStopped, RequestContext, RiffDbService,
+    RiffDbServiceInner, ServiceAuditTargetMap, ServiceFailure, ServiceFuture, ServiceResult,
+    ensure_response_budget,
 };
 
 /// Maximum partition components accepted by a symbolic event request.
@@ -1942,20 +1942,16 @@ fn map_authoritative(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
-        AuthoritativeReadError::InvalidInput => {
+        AuthoritativeReadError::InvalidInput | AuthoritativeReadError::InvalidContinuation => {
             crate::validation_failure(ValidationCode::InvalidValue)
         }
-        // A lower request outside the adapter's own bound is a programming
-        // defect, never evidence of damaged authoritative state.
-        AuthoritativeReadError::RequestDefect => {
+        // A lower request defect or policy/plan defect answers only this
+        // request as InternalDefect and never fails readiness (ADR-0428 decision 5).
+        AuthoritativeReadError::RequestDefect | AuthoritativeReadError::Integrity => {
             service.internal_failure(operation, InternalDefect::ProofMismatch)
         }
-        AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
-            service
-                .providers
-                .health
-                .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
-            service.internal_failure(operation, InternalDefect::ProofMismatch)
+        AuthoritativeReadError::StorageCorruption(cause) => {
+            service.storage_corruption_failure(operation, cause)
         }
     }
 }

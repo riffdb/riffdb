@@ -482,8 +482,13 @@ fn record_failure(
     }
     status.fail(incident);
     if withdraw_authority || incident.is_none() {
+        let cause = if incident.is_none() {
+            riffdb_observability::StorageCorruption::IncidentSourceExhausted
+        } else {
+            riffdb_observability::StorageCorruption::IntegrityChainOrBeforeImageMismatch
+        };
         sinks.health.fail_authoritative_readiness(
-            riffdb_observability::AuthoritativeReadinessFailure::Integrity,
+            riffdb_observability::AuthoritativeReadinessFailure::Integrity(cause),
         );
     }
 }
@@ -1083,7 +1088,9 @@ mod tests {
         );
         assert_eq!(
             *sinks.health.failures.lock().unwrap(),
-            vec![AuthoritativeReadinessFailure::Integrity],
+            vec![AuthoritativeReadinessFailure::Integrity(
+                riffdb_observability::StorageCorruption::IntegrityChainOrBeforeImageMismatch,
+            )],
             "a retained-history failure on an admission source withdraws source authority"
         );
         assert!(

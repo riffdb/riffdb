@@ -963,7 +963,9 @@ fn unknown_authoritative_outcome_id_fails_closed() {
             harness
                 .health
                 .failures()
-                .contains(&AuthoritativeReadinessFailure::Integrity)
+                .contains(&AuthoritativeReadinessFailure::Integrity(
+                    riffdb_service::StorageCorruption::StoredRecordCorruption,
+                ))
         );
 
         harness.stop_coordinator();
@@ -1863,7 +1865,9 @@ fn authoritative_index_partition_mismatch_releases_no_result_or_cursor() {
             harness
                 .health
                 .failures()
-                .contains(&AuthoritativeReadinessFailure::Integrity)
+                .contains(&AuthoritativeReadinessFailure::Integrity(
+                    riffdb_service::StorageCorruption::StoredRecordCorruption,
+                ))
         );
         assert_eq!(harness.ports.index_submissions(), 1);
         assert_eq!(harness.cursor_token_calls(), 0);
@@ -1894,7 +1898,9 @@ fn authoritative_index_row_outside_read_filter_is_an_integrity_failure() {
             harness
                 .health
                 .failures()
-                .contains(&AuthoritativeReadinessFailure::Integrity)
+                .contains(&AuthoritativeReadinessFailure::Integrity(
+                    riffdb_service::StorageCorruption::StoredRecordCorruption,
+                ))
         );
         assert_eq!(harness.ports.index_submissions(), 1);
         let requests = harness.ports.index_requests();

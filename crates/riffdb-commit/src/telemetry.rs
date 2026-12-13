@@ -26,7 +26,9 @@ impl From<crate::CommandExecutionErrorKind> for CommitExecutionFailureKind {
             // One label for both capacity refusals, as the service terminal.
             crate::CommandExecutionErrorKind::StorageCapacity(_) => Self::Overloaded,
             crate::CommandExecutionErrorKind::OutcomeUnknown => Self::OutcomeUnknown,
-            crate::CommandExecutionErrorKind::InternalDefect => Self::InternalDefect,
+            crate::CommandExecutionErrorKind::RequestDefect
+            | crate::CommandExecutionErrorKind::StorageCorruption(_)
+            | crate::CommandExecutionErrorKind::InternalDefect => Self::InternalDefect,
             crate::CommandExecutionErrorKind::CoordinatorStopped => Self::CoordinatorStopped,
             crate::CommandExecutionErrorKind::CoordinatorFenced => Self::CoordinatorFenced,
             crate::CommandExecutionErrorKind::SagaStepSuperseded => Self::SagaStepSuperseded,

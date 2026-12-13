@@ -2639,7 +2639,7 @@ fn authorize_candidates<H: OwnedSnapshotHandle>(
         let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
         let row = snapshot
             .read_entity(&target)?
-            .map(|record| record.project_fields(&requested).map_err(|_| corrupt()))
+            .map(|record| record.project_fields(&requested).map_err(|_| invariant()))
             .transpose()?;
         admission
             .observe_row(key.clone(), row.as_ref(), |lookup| {
@@ -2853,7 +2853,7 @@ fn admit_policy_target<H: OwnedSnapshotHandle>(
     };
     let null_fill = plan.resolve_null_fill_for_binding(&binding)?;
     let row = riffdb_storage_api::fill_policy_projection_nulls_v1(projected, &requested, null_fill)
-        .map_err(|_| corrupt())?;
+        .map_err(|_| invariant())?;
     match decide_row_read_v1(authority, &row, |lookup| {
         cached_indexed_relationship_exists(snapshot, relationship_cache, lookup.clone())
     }) {
@@ -3561,7 +3561,7 @@ impl RowMaterializePlan {
         admitted: Option<&riffdb_storage_api::DurableKeySchemaBindingV1>,
     ) -> Result<&'a [FieldId], StorageError> {
         if admitted.is_some_and(|admitted| admitted != record.schema_binding()) {
-            return Err(corrupt());
+            return Err(invariant());
         }
         self.resolve_null_fill_for_binding(record.schema_binding())
     }
@@ -3571,12 +3571,12 @@ impl RowMaterializePlan {
         binding: &riffdb_storage_api::DurableKeySchemaBindingV1,
     ) -> Result<&'a [FieldId], StorageError> {
         if binding.lineage() != &self.lineage {
-            return Err(corrupt());
+            return Err(invariant());
         }
         match &self.lineage_rule {
             Some(rule) => rule
                 .null_fill_for_writer(binding.contract_version(), binding.bundle_hash())
-                .ok_or_else(corrupt),
+                .ok_or_else(invariant),
             None => Ok(&[]),
         }
     }
@@ -3601,7 +3601,7 @@ impl RowMaterializePlan {
             } else if null_fill.binary_search(field_id).is_ok() {
                 values[self.needed_to_name_pos[idx]] = CanonicalValue::Null;
             } else {
-                return Err(corrupt());
+                return Err(invariant());
             }
         }
         QueryRow::from_lazy_values(
@@ -3655,7 +3655,7 @@ fn validate_index_entry_binding_v1(
 ) -> Result<bool, StorageError> {
     if let Some(legacy) = entry.legacy_key_binding() {
         if legacy.lineage() != expected_lineage || entry.key().index_id() != expected_index {
-            return Err(corrupt());
+            return Err(invariant());
         }
         return Ok(true);
     }
@@ -3678,13 +3678,13 @@ fn validate_index_entry_binding_v1(
         {
             return Ok(false);
         }
-        return Err(corrupt());
+        return Err(invariant());
     }
     if actual.lineage() != expected_lineage
         || actual.entity_type_id() != expected_entity
         || actual.index_id() != expected_index
     {
-        return Err(corrupt());
+        return Err(invariant());
     }
     Ok(true)
 }
@@ -3701,7 +3701,7 @@ fn validate_covered_fields_v1(
                 .zip(expected_cover_ids.iter())
                 .any(|((actual, _), expected)| actual != expected)
         {
-            return Err(corrupt());
+            return Err(invariant());
         }
         return Ok(());
     }
@@ -3712,7 +3712,7 @@ fn validate_covered_fields_v1(
                 .is_err()
         })
     {
-        return Err(corrupt());
+        return Err(invariant());
     }
     Ok(())
 }
@@ -3727,14 +3727,14 @@ fn extract_covered_field_v1(
         covered
             .get(exact_position)
             .map(|(_, value)| value.clone())
-            .ok_or_else(corrupt)
+            .ok_or_else(invariant)
     } else {
         covered
             .binary_search_by_key(&field_id, |(id, _)| *id)
             .ok()
             .and_then(|pos| covered.get(pos))
             .map(|(_, value)| value.clone())
-            .ok_or_else(corrupt)
+            .ok_or_else(invariant)
     }
 }
 
@@ -4005,6 +4005,9 @@ fn exclusive_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 fn map_storage_error(error: StorageError) -> QueryExecutionError {
     match storage_fault(&error) {
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
+        QueryBackendFault::StorageCorruption(cause) => {
+            QueryExecutionError::StorageCorruption(cause)
+        }
         QueryBackendFault::Integrity => QueryExecutionError::BackendIntegrity,
         QueryBackendFault::LimitExceeded => QueryExecutionError::BackendLimitExceeded,
         QueryBackendFault::HiddenWorkCeiling => QueryExecutionError::HiddenWorkCeiling,
@@ -4017,8 +4020,10 @@ const fn storage_fault(error: &StorageError) -> QueryBackendFault {
             QueryBackendFault::Unavailable
         }
         StorageErrorKind::LimitExceeded => QueryBackendFault::LimitExceeded,
-        StorageErrorKind::CorruptData
-        | StorageErrorKind::IncompatibleFormat
+        StorageErrorKind::CorruptData => QueryBackendFault::StorageCorruption(
+            riffdb_types::StorageCorruption::StoredRecordCorruption,
+        ),
+        StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned

@@ -1205,16 +1205,16 @@ fn authoritative_read_failure(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
-        AuthoritativeReadError::InvalidInput => {
+        AuthoritativeReadError::InvalidInput | AuthoritativeReadError::InvalidContinuation => {
             crate::validation_failure(ValidationCode::InvalidValue)
         }
-        // A lower request outside the adapter's own bound is a programming
-        // defect, never evidence of damaged authoritative state.
-        AuthoritativeReadError::RequestDefect => {
+        // A lower request defect or non-corruption policy/plan defect answers
+        // only this request as InternalDefect and never fails readiness.
+        AuthoritativeReadError::RequestDefect | AuthoritativeReadError::Integrity => {
             service.internal_failure(operation, InternalDefect::ProofMismatch)
         }
-        AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
-            lower_integrity_failure(service, operation)
+        AuthoritativeReadError::StorageCorruption(cause) => {
+            service.storage_corruption_failure(operation, cause)
         }
     }
 }
@@ -1223,11 +1223,7 @@ fn lower_integrity_failure(
     service: &RiffDbServiceInner,
     operation: ServiceOperationV1,
 ) -> ServiceFailure {
-    service
-        .providers
-        .health
-        .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
-    service.internal_failure(operation, InternalDefect::LowerIntegrity)
+    service.storage_corruption_failure(operation, crate::StorageCorruption::StoredRecordCorruption)
 }
 
 struct ServiceCommitSubscription {
@@ -1279,6 +1275,9 @@ impl CommitSubscription for ServiceCommitSubscription {
                             | AuthoritativeReadError::DeadlineExceeded
                             | AuthoritativeReadError::RequestDefect => {
                                 self.end(CommitSubscriptionEndReason::Unavailable)
+                            }
+                            AuthoritativeReadError::StorageCorruption(cause) => {
+                                self.end_storage_corruption(cause)
                             }
                             // Prune is offline-only: an acknowledged live
                             // commit can never be pruned under this handle.
@@ -1366,6 +1365,9 @@ impl ServiceCommitSubscription {
                 )) => {
                     return self.end(CommitSubscriptionEndReason::Unavailable);
                 }
+                Ok(Err(AuthoritativeReadError::StorageCorruption(cause))) => {
+                    return self.end_storage_corruption(cause);
+                }
                 Ok(Err(
                     AuthoritativeReadError::Integrity
                     | AuthoritativeReadError::InvalidInput
@@ -1441,10 +1443,17 @@ impl ServiceCommitSubscription {
         .await
         {
             Ok(Ok(Ok(Some(snapshot)))) => snapshot,
-            Ok(Ok(Ok(None)))
+            Ok(Ok(Err(AuthoritativeReadError::StorageCorruption(cause)))) => {
+                return self.end_storage_corruption(cause);
+            }
+            Ok(Ok(Ok(None))) => {
+                return self.end_storage_corruption(
+                    crate::StorageCorruption::DanglingAuthoritativeReference,
+                );
+            }
             // Prune is offline-only: a frontier-advanced commit can never be
             // pruned under this live handle.
-            | Ok(Ok(Err(
+            Ok(Ok(Err(
                 AuthoritativeReadError::Integrity
                 | AuthoritativeReadError::InvalidContinuation
                 | AuthoritativeReadError::InvalidInput
@@ -1471,7 +1480,9 @@ impl ServiceCommitSubscription {
                 StreamOutputKeyValidationError::Unavailable => {
                     self.end(CommitSubscriptionEndReason::Unavailable)
                 }
-                StreamOutputKeyValidationError::Integrity => self.end_integrity(),
+                StreamOutputKeyValidationError::Integrity => {
+                    self.end_storage_corruption(crate::StorageCorruption::StoredRecordCorruption)
+                }
             };
         }
 
@@ -1594,11 +1605,18 @@ impl ServiceCommitSubscription {
         }
     }
 
-    fn end_integrity(&mut self) -> CommitSubscriptionEvent {
+    fn end_storage_corruption(
+        &mut self,
+        cause: crate::StorageCorruption,
+    ) -> CommitSubscriptionEvent {
         self.service
             .providers
             .health
-            .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+            .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(cause));
+        self.end(CommitSubscriptionEndReason::Unavailable)
+    }
+
+    fn end_integrity(&mut self) -> CommitSubscriptionEvent {
         self.end(CommitSubscriptionEndReason::Unavailable)
     }
 

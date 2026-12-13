@@ -706,6 +706,9 @@ fn inspect_vector_evidence_in_transaction(
 fn map_storage_query_error(error: StorageError) -> QueryExecutionError {
     match storage_query_fault(&error) {
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
+        QueryBackendFault::StorageCorruption(cause) => {
+            QueryExecutionError::StorageCorruption(cause)
+        }
         QueryBackendFault::Integrity => QueryExecutionError::BackendIntegrity,
         QueryBackendFault::LimitExceeded => QueryExecutionError::BackendLimitExceeded,
         QueryBackendFault::HiddenWorkCeiling => QueryExecutionError::HiddenWorkCeiling,
@@ -718,8 +721,10 @@ const fn storage_query_fault(error: &StorageError) -> QueryBackendFault {
             QueryBackendFault::Unavailable
         }
         StorageErrorKind::LimitExceeded => QueryBackendFault::LimitExceeded,
-        StorageErrorKind::CorruptData
-        | StorageErrorKind::IncompatibleFormat
+        StorageErrorKind::CorruptData => QueryBackendFault::StorageCorruption(
+            riffdb_types::StorageCorruption::StoredRecordCorruption,
+        ),
+        StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
@@ -1578,7 +1583,7 @@ impl RedbQueryView<'_> {
         let row = if policy.protects(entity) {
             record
                 .project_fields_with_null_fill(&policy.read_field_ids(entity), null_fill)
-                .map_err(|_| corrupt())?
+                .map_err(|_| invariant())?
         } else {
             riffdb_types::CanonicalRecord::new(Vec::new()).map_err(|_| invariant())?
         };
@@ -1753,12 +1758,12 @@ impl RowMaterializePlan {
     ) -> Result<&'a [FieldId], StorageError> {
         let binding = record.schema_binding();
         if binding.lineage() != &self.lineage {
-            return Err(corrupt());
+            return Err(invariant());
         }
         match &self.lineage_rule {
             Some(rule) => rule
                 .null_fill_for_writer(binding.contract_version(), binding.bundle_hash())
-                .ok_or_else(corrupt),
+                .ok_or_else(invariant),
             None => Ok(&[]),
         }
     }
@@ -1772,7 +1777,7 @@ impl RowMaterializePlan {
         let mut fields = BTreeMap::new();
         let mut store_index = 0usize;
         // Merge requires needed FieldIds unique (name uniqueness is plan-checked;
-        // duplicate FieldIds would yield CorruptData rather than last-wins map).
+        // duplicate FieldIds yield a plan defect rather than last-wins map).
         for (need_id, name) in &self.needed {
             while store_index < stored.len() && stored[store_index].0.get() < need_id.get() {
                 store_index += 1;
@@ -1783,7 +1788,7 @@ impl RowMaterializePlan {
             } else if null_fill.binary_search(need_id).is_ok() {
                 fields.insert(Arc::clone(name), CanonicalValue::Null);
             } else {
-                return Err(corrupt());
+                return Err(invariant());
             }
         }
         QueryRow::from_shared(Arc::clone(&self.entity), fields)
@@ -1831,7 +1836,7 @@ fn validate_index_entry_binding_v1(
 ) -> Result<bool, StorageError> {
     if let Some(legacy) = entry.legacy_key_binding() {
         if legacy.lineage() != expected_lineage || entry.key().index_id() != expected_index {
-            return Err(corrupt());
+            return Err(invariant());
         }
         return Ok(true);
     }
@@ -1854,13 +1859,13 @@ fn validate_index_entry_binding_v1(
         {
             return Ok(false);
         }
-        return Err(corrupt());
+        return Err(invariant());
     }
     if actual.lineage() != expected_lineage
         || actual.entity_type_id() != expected_entity
         || actual.index_id() != expected_index
     {
-        return Err(corrupt());
+        return Err(invariant());
     }
     Ok(true)
 }
@@ -1877,7 +1882,7 @@ fn validate_covered_fields_v1(
                 .zip(expected_cover_ids.iter())
                 .any(|((actual, _), expected)| actual != expected)
         {
-            return Err(corrupt());
+            return Err(invariant());
         }
         return Ok(());
     }
@@ -1888,7 +1893,7 @@ fn validate_covered_fields_v1(
                 .is_err()
         })
     {
-        return Err(corrupt());
+        return Err(invariant());
     }
     Ok(())
 }
@@ -1903,14 +1908,14 @@ fn extract_covered_field_v1(
         covered
             .get(exact_position)
             .map(|(_, value)| value.clone())
-            .ok_or_else(corrupt)
+            .ok_or_else(invariant)
     } else {
         covered
             .binary_search_by_key(&field_id, |(id, _)| *id)
             .ok()
             .and_then(|pos| covered.get(pos))
             .map(|(_, value)| value.clone())
-            .ok_or_else(corrupt)
+            .ok_or_else(invariant)
     }
 }
 

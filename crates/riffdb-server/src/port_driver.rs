@@ -350,7 +350,9 @@ impl BlockingPortDriverInner {
 
     fn fail_integrity(&self) {
         self.routing
-            .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+            .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption,
+            ));
     }
 
     fn stop_after_worker_failure(&self) {
@@ -392,7 +394,9 @@ impl BlockingPortDriver {
         max_in_flight: usize,
     ) -> Result<Self, BlockingPortDriverStartError> {
         if worker_count == 0 || max_in_flight == 0 {
-            routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+            routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption,
+            ));
             return Err(BlockingPortDriverStartError::InvalidLimits);
         }
 
@@ -1096,8 +1100,18 @@ mod tests {
             .expect("accepted operation");
 
         assert_eq!(block_on(receipt), Err(PortDriverStopped));
-        assert_eq!(block_on(routing.stopped()), RuntimeStopReason::Integrity);
-        assert_eq!(routing.stop_reason(), Some(RuntimeStopReason::Integrity));
+        assert_eq!(
+            block_on(routing.stopped()),
+            RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption
+            )
+        );
+        assert_eq!(
+            routing.stop_reason(),
+            Some(RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption
+            ))
+        );
         assert_eq!(
             admission_error(executor.reserve(&live_control())),
             PortAdmissionError::Stopped
@@ -1125,7 +1139,12 @@ mod tests {
             admission_error(executor.reserve(&live_control())),
             PortAdmissionError::Stopped
         );
-        assert_eq!(routing.stop_reason(), Some(RuntimeStopReason::Integrity));
+        assert_eq!(
+            routing.stop_reason(),
+            Some(RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption
+            ))
+        );
         assert_eq!(
             driver.shutdown_and_drain(),
             Err(BlockingPortDriverShutdownError::StateCorrupted)
@@ -1215,7 +1234,12 @@ mod tests {
             BlockingPortDriver::with_limits(routing.clone(), 0, 1),
             Err(BlockingPortDriverStartError::InvalidLimits)
         ));
-        assert_eq!(routing.stop_reason(), Some(RuntimeStopReason::Integrity));
+        assert_eq!(
+            routing.stop_reason(),
+            Some(RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption
+            ))
+        );
     }
 
     #[test]

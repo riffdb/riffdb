@@ -31,27 +31,58 @@ const ROUTING_RUNNING: u8 = 0;
 
 /// First fail-closed reason that stopped new routing through one service graph.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
 pub(crate) enum RuntimeStopReason {
-    AuditUnavailable = 1,
-    CoordinatorFenced = 2,
-    Integrity = 3,
-    AcceptedServiceJobPanicked = 4,
-    AcceptedServiceJobDisappeared = 5,
-    SupervisionStateCorrupted = 6,
-    DiagnosticCapacityExceeded = 7,
+    AuditUnavailable,
+    CoordinatorFenced,
+    Integrity(riffdb_service::StorageCorruption),
+    AcceptedServiceJobPanicked,
+    AcceptedServiceJobDisappeared,
+    SupervisionStateCorrupted,
+    DiagnosticCapacityExceeded,
 }
 
 impl RuntimeStopReason {
+    const fn to_code(self) -> u8 {
+        match self {
+            Self::AuditUnavailable => 1,
+            Self::CoordinatorFenced => 2,
+            Self::Integrity(riffdb_service::StorageCorruption::StoredRecordCorruption) => 3,
+            Self::AcceptedServiceJobPanicked => 4,
+            Self::AcceptedServiceJobDisappeared => 5,
+            Self::SupervisionStateCorrupted => 6,
+            Self::DiagnosticCapacityExceeded => 7,
+            Self::Integrity(
+                riffdb_service::StorageCorruption::IntegrityChainOrBeforeImageMismatch,
+            ) => 8,
+            Self::Integrity(riffdb_service::StorageCorruption::DanglingAuthoritativeReference) => 9,
+            Self::Integrity(riffdb_service::StorageCorruption::StorageEngineCorruption) => 10,
+            Self::Integrity(riffdb_service::StorageCorruption::IncidentSourceExhausted) => 11,
+        }
+    }
+
     fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::AuditUnavailable),
             2 => Some(Self::CoordinatorFenced),
-            3 => Some(Self::Integrity),
+            3 => Some(Self::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption,
+            )),
             4 => Some(Self::AcceptedServiceJobPanicked),
             5 => Some(Self::AcceptedServiceJobDisappeared),
             6 => Some(Self::SupervisionStateCorrupted),
             7 => Some(Self::DiagnosticCapacityExceeded),
+            8 => Some(Self::Integrity(
+                riffdb_service::StorageCorruption::IntegrityChainOrBeforeImageMismatch,
+            )),
+            9 => Some(Self::Integrity(
+                riffdb_service::StorageCorruption::DanglingAuthoritativeReference,
+            )),
+            10 => Some(Self::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption,
+            )),
+            11 => Some(Self::Integrity(
+                riffdb_service::StorageCorruption::IncidentSourceExhausted,
+            )),
             _ => None,
         }
     }
@@ -109,18 +140,14 @@ impl RuntimeRoutingState {
     }
 
     fn stop(&self, reason: RuntimeStopReason) {
+        let code = reason.to_code();
         if self
             .inner
             .reason
-            .compare_exchange(
-                ROUTING_RUNNING,
-                reason as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(ROUTING_RUNNING, code, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.inner.stopped.send_replace(reason as u8);
+            self.inner.stopped.send_replace(code);
         }
     }
 }
@@ -138,7 +165,7 @@ impl ServiceHealthHooks for RuntimeRoutingState {
             AuthoritativeReadinessFailure::CoordinatorFenced => {
                 RuntimeStopReason::CoordinatorFenced
             }
-            AuthoritativeReadinessFailure::Integrity => RuntimeStopReason::Integrity,
+            AuthoritativeReadinessFailure::Integrity(cause) => RuntimeStopReason::Integrity(cause),
         });
     }
 }
@@ -439,7 +466,9 @@ impl ServiceDiagnostics for ProductionObservabilityDiagnostics {
     fn record_internal(&self, error: InternalError) {
         ServiceDiagnostics::record_internal(self.observability.as_ref(), error);
         if !self.observability.health().snapshot().authoritative_ready() {
-            self.routing.stop(RuntimeStopReason::Integrity);
+            self.routing.stop(RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption,
+            ));
         }
     }
 }
@@ -733,7 +762,9 @@ mod tests {
     fn authoritative_health_failure_is_monotonic_and_stops_routing() {
         let routing = RuntimeRoutingState::new();
         routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::AuditUnavailable);
-        routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+        routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(
+            riffdb_service::StorageCorruption::StoredRecordCorruption,
+        ));
 
         assert!(!routing.is_routing_allowed());
         assert_eq!(

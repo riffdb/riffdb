@@ -361,7 +361,12 @@ impl SharedRedbOperationalPorts {
 
     fn current_view_failure(&self, error: StorageError) -> StorageError {
         if let Some(health) = &self.health {
-            health.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+            let cause = if error.kind() == StorageErrorKind::CorruptData {
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            } else {
+                riffdb_service::StorageCorruption::StorageEngineCorruption
+            };
+            health.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(cause));
         }
         error
     }

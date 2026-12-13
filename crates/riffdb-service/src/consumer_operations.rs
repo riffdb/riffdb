@@ -1161,7 +1161,10 @@ pub enum EventConsumerPortError {
     RequestConflict,
     /// Durable commit status could not be distinguished from rollback.
     OutcomeUnknown,
-    /// Exact identity or durable semantic evidence disagreed.
+    /// Authoritative storage corruption (`ADR-0428` decision 5): fails
+    /// database readiness with this typed cause.
+    StorageCorruption(crate::StorageCorruption),
+    /// Exact identity or non-corruption policy/plan defect.
     Integrity,
 }
 
@@ -1768,6 +1771,10 @@ async fn inspect_consumer(
         .map_err(map_admission)?;
     match receipt.completion().await {
         Ok(Ok(EventConsumerPortResponse::Status(status))) => Ok(status),
+        Ok(Err(EventConsumerPortError::StorageCorruption(cause))) => {
+            Err(service
+                .storage_corruption_failure(begun.initial_authorization().operation(), cause))
+        }
         Ok(Ok(_))
         | Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
             Err(service.internal_failure(
@@ -2178,6 +2185,10 @@ async fn submit_consumer_mutation(
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
+        Ok(Err(EventConsumerPortError::StorageCorruption(cause))) => {
+            Err(service
+                .storage_corruption_failure(begun.initial_authorization().operation(), cause))
+        }
         Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
             Err(service.internal_failure(
                 begun.initial_authorization().operation(),
@@ -2260,6 +2271,9 @@ async fn submit_protected_consumer_lease(
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
+        Ok(Err(EventConsumerPortError::StorageCorruption(cause))) => {
+            Err(service.storage_corruption_failure(operation, cause))
+        }
         Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
             Err(service.internal_failure(operation, InternalDefect::ProofMismatch))
         }
@@ -2341,6 +2355,9 @@ async fn submit_consumer_resolution(
         }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
+        }
+        Ok(Err(EventConsumerPortError::StorageCorruption(cause))) => {
+            Err(service.storage_corruption_failure(operation, cause))
         }
         Ok(Err(EventConsumerPortError::Integrity | EventConsumerPortError::RequestConflict)) => {
             Err(service.internal_failure(operation, InternalDefect::ProofMismatch))
@@ -3322,6 +3339,12 @@ async fn hydrate_contextual_delivery(
                     ExecutionLimitResource::HiddenWorkCeiling,
                 )
                 .into());
+            }
+            Err(riffdb_query_executor::QueryExecutionError::StorageCorruption(cause)) => {
+                return Err(service.storage_corruption_failure(
+                    ServiceOperationV1::ConsumeContextualSubscription,
+                    cause,
+                ));
             }
             Err(riffdb_query_executor::QueryExecutionError::BackendIntegrity) => {
                 refresh_consumer_catalog(service, context, prepared).await?;
@@ -4492,6 +4515,9 @@ async fn submit_consumer_acknowledgement_batch(
         }
         Ok(Err(EventConsumerPortError::Unavailable)) => {
             Err(PublicError::storage_unavailable().into())
+        }
+        Ok(Err(EventConsumerPortError::StorageCorruption(cause))) => {
+            Err(service.storage_corruption_failure(operation, cause))
         }
         Ok(Err(EventConsumerPortError::Integrity)) => {
             Err(service.internal_failure(operation, InternalDefect::ProofMismatch))

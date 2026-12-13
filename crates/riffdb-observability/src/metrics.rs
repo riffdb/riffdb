@@ -23,7 +23,7 @@ const POLICY_DEFECT_COUNT: usize = 2;
 const CONFLICT_EVENT_COUNT: usize = 6;
 const CATALOG_EVENT_COUNT: usize = 5;
 const INCIDENT_CLASS_COUNT: usize = 5;
-const READINESS_FAILURE_COUNT: usize = 3;
+const READINESS_FAILURE_COUNT: usize = 2 + crate::StorageCorruption::ALL.len();
 
 const SERVICE_AUDIT_OFFSET: usize = 0;
 const SERVICE_INTEGRITY_OFFSET: usize = SERVICE_AUDIT_OFFSET + SERVICE_OPERATION_COUNT;
@@ -1550,7 +1550,13 @@ const fn readiness_failure_index(reason: AuthoritativeReadinessFailure) -> usize
     match reason {
         AuthoritativeReadinessFailure::AuditUnavailable => 0,
         AuthoritativeReadinessFailure::CoordinatorFenced => 1,
-        AuthoritativeReadinessFailure::Integrity => 2,
+        AuthoritativeReadinessFailure::Integrity(cause) => match cause {
+            crate::StorageCorruption::StoredRecordCorruption => 2,
+            crate::StorageCorruption::IntegrityChainOrBeforeImageMismatch => 3,
+            crate::StorageCorruption::DanglingAuthoritativeReference => 4,
+            crate::StorageCorruption::StorageEngineCorruption => 5,
+            crate::StorageCorruption::IncidentSourceExhausted => 6,
+        },
     }
 }
 
@@ -1618,7 +1624,15 @@ fn readiness_failures() -> impl Iterator<Item = AuthoritativeReadinessFailure> {
     [
         AuthoritativeReadinessFailure::AuditUnavailable,
         AuthoritativeReadinessFailure::CoordinatorFenced,
-        AuthoritativeReadinessFailure::Integrity,
+        AuthoritativeReadinessFailure::Integrity(crate::StorageCorruption::StoredRecordCorruption),
+        AuthoritativeReadinessFailure::Integrity(
+            crate::StorageCorruption::IntegrityChainOrBeforeImageMismatch,
+        ),
+        AuthoritativeReadinessFailure::Integrity(
+            crate::StorageCorruption::DanglingAuthoritativeReference,
+        ),
+        AuthoritativeReadinessFailure::Integrity(crate::StorageCorruption::StorageEngineCorruption),
+        AuthoritativeReadinessFailure::Integrity(crate::StorageCorruption::IncidentSourceExhausted),
     ]
     .into_iter()
 }
@@ -1816,7 +1830,21 @@ const fn readiness_failure_label(reason: AuthoritativeReadinessFailure) -> Metri
         value: match reason {
             AuthoritativeReadinessFailure::AuditUnavailable => "audit_unavailable",
             AuthoritativeReadinessFailure::CoordinatorFenced => "coordinator_fenced",
-            AuthoritativeReadinessFailure::Integrity => "integrity",
+            AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::StoredRecordCorruption,
+            ) => "integrity_stored_record_corruption",
+            AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::IntegrityChainOrBeforeImageMismatch,
+            ) => "integrity_chain_or_before_image_mismatch",
+            AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::DanglingAuthoritativeReference,
+            ) => "integrity_dangling_authoritative_reference",
+            AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::StorageEngineCorruption,
+            ) => "integrity_storage_engine_corruption",
+            AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::IncidentSourceExhausted,
+            ) => "integrity_incident_source_exhausted",
         },
     }
 }

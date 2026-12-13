@@ -3099,10 +3099,11 @@ fn declared_outcome_view(
             operation,
             ServiceOperationV1::ResolveCommandOutcome | ServiceOperationV1::RecoverCommandOutcome
         ) {
-            service
-                .providers
-                .health
-                .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+            service.providers.health.fail_authoritative_readiness(
+                AuthoritativeReadinessFailure::Integrity(
+                    crate::StorageCorruption::StoredRecordCorruption,
+                ),
+            );
             service.internal_failure(operation, InternalDefect::LowerIntegrity)
         } else {
             service.internal_failure(operation, InternalDefect::ProofMismatch)
@@ -3435,14 +3436,17 @@ fn map_authoritative_error(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
-        AuthoritativeReadError::InvalidInput => invalid_root(ValidationCode::InvalidValue).into(),
-        // A lower request outside the adapter's own bound is a programming
-        // defect, never evidence of damaged authoritative state.
-        AuthoritativeReadError::RequestDefect => {
+        AuthoritativeReadError::InvalidInput | AuthoritativeReadError::InvalidContinuation => {
+            invalid_root(ValidationCode::InvalidValue).into()
+        }
+        // A lower request outside the adapter's own bound or a request-scoped
+        // defect is a programming defect, never evidence of damaged
+        // authoritative state.
+        AuthoritativeReadError::RequestDefect | AuthoritativeReadError::Integrity => {
             service.internal_failure(operation, InternalDefect::ProofMismatch)
         }
-        AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
-            service.internal_failure(operation, InternalDefect::LowerIntegrity)
+        AuthoritativeReadError::StorageCorruption(cause) => {
+            service.storage_corruption_failure(operation, cause)
         }
     }
 }
@@ -3831,6 +3835,17 @@ fn map_command_execution(
                 TerminalKind::OutcomeUncertain,
             ),
         },
+        CommandExecutionErrorKind::RequestDefect => (
+            service.internal_failure(
+                ServiceOperationV1::ExecuteCommand,
+                InternalDefect::ProofMismatch,
+            ),
+            TerminalKind::Ordinary,
+        ),
+        CommandExecutionErrorKind::StorageCorruption(cause) => (
+            service.storage_corruption_failure(ServiceOperationV1::ExecuteCommand, cause),
+            TerminalKind::Ordinary,
+        ),
         // Only a saga step carries a fence (`ADR-0378`), and the saga executor
         // consumes that result itself: an application command reporting it
         // contradicts the coordinator.

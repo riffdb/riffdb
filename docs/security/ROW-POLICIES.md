@@ -27,21 +27,23 @@ A missing or mistyped value is answered by where it comes from:
   wrong type, is a policy decision. The row is denied: a read omits it, as if
   it were absent, and a command answers `AuthorizationDenied`.
 - **A row field or plan value** that does not fit the compiled policy is a
-  defect, not a decision. This covers a field absent from the stored row, a
-  value of the wrong type, or a relationship plan that cannot derive its
-  lookups. Every stored row carries every field of its schema: a migration
-  rewrites rows under the successor schema, and a client pinned to an older
-  version writes through a shim that lifts its rows. So such a row is
-  damaged, and it is never released nor counted as denied. The request
-  fails with `InternalDefect` on every path. An event pull, replay or
-  contextual read and an application export also mark the database not
-  ready, because they read authoritative state that is now in doubt. A
-  query, a projected or search read, and a command fail only the request.
+  defect, not a decision. This covers a value of the wrong type, a relationship
+  plan that cannot derive its lookups, or a required field still absent after
+  absent-field normalisation. Such a row is never released nor counted as
+  denied: the request fails with `InternalDefect` (carrying a caller-safe
+  incident ID) on every path — query, projected or search read, live watch,
+  event pull, replay, contextual hydration, principal-filtered export, and
+  command. The database stays `Ready`, and repeated policy or plan defects
+  never exhaust a process-wide readiness budget. Only authoritative storage
+  corruption (a corrupt stored record, a hash-chain or before-image mismatch,
+  a dangling authoritative reference, a storage-engine error on the
+  authoritative file, or incident-ID exhaustion) fails database readiness with
+  a typed `StorageCorruption` cause; when a single request encounters both
+  authoritative corruption and a policy defect, corruption takes precedence.
 - **The capability's row-policy authority** may name a policy the contract
   does not declare, or not resolve against the contract for another reason.
-  Every read path answers `InternalDefect`, including event pulls, replay,
-  contextual work and principal-filtered export. The database stays ready,
-  because storage is not in doubt.
+  Every read and command path answers `InternalDefect` with an incident ID and
+  keeps the database `Ready`, because storage is not in doubt.
 - **No read binding** for a protected entity the read needs is a missing
   permission. Every read path answers `AuthorizationDenied`.
 

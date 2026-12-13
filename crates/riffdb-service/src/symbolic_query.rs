@@ -186,6 +186,9 @@ async fn resolve_admission_head_floor(
         }))) => {
             return Err(PublicError::contract_mismatch(active_contract_version).into());
         }
+        Ok(Ok(Err(AuthoritativeReadError::StorageCorruption(cause)))) => {
+            return Err(service.storage_corruption_failure(ServiceOperationV1::ExecuteQuery, cause));
+        }
         Ok(Ok(Err(
             AuthoritativeReadError::HistoryPruned
             | AuthoritativeReadError::Integrity
@@ -8711,8 +8714,11 @@ pub(crate) fn execution_failure(
             riffdb_errors::ExecutionLimitResource::HiddenWorkCeiling,
         )
         .into(),
+        QueryExecutionError::StorageCorruption(cause) => {
+            service.storage_corruption_failure(operation, cause)
+        }
         QueryExecutionError::BackendIntegrity => {
-            service.internal_failure(operation, InternalDefect::LowerIntegrity)
+            service.internal_failure(operation, InternalDefect::ProofMismatch)
         }
         QueryExecutionError::BackendLimitExceeded
         | QueryExecutionError::BoundExceeded

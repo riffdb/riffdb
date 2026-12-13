@@ -110,6 +110,10 @@ pub(crate) enum ObservationVerdict {
     Proceed(ObservationDecisions),
     /// The command is refused with `AuthorizationDenied`, nothing persisted.
     Refused,
+    /// A policy `Integrity` verdict or relationship-plan defect occurred for
+    /// this request (`ADR-0428` decision 5): fail only this request without
+    /// stopping the commit coordinator.
+    PolicyDefect,
 }
 
 /// Result of re-proving retained decisions in a later read view.
@@ -489,6 +493,7 @@ pub(crate) struct ObservationDecider<'a> {
     unread_ranges: Vec<IndexRangeTarget>,
     shown_now: Vec<usize>,
     refused: bool,
+    policy_defect: bool,
     discovery_changed: bool,
 }
 
@@ -520,6 +525,10 @@ pub(crate) struct ObservationRead {
 impl ObservationRead {
     pub(crate) fn selection_ceiling_reached(&self) -> bool {
         self.selection_hidden_work == MAX_SELECTION_POLICY_INSPECTIONS_V1
+    }
+
+    pub(crate) const fn is_policy_defect(&self) -> bool {
+        matches!(self.verdict, ObservationVerdict::PolicyDefect)
     }
 }
 
@@ -638,6 +647,7 @@ impl<'a> ObservationDecider<'a> {
             unread_ranges: Vec::new(),
             shown_now: Vec::new(),
             refused: false,
+            policy_defect: false,
             discovery_changed: false,
         }
     }
@@ -671,7 +681,9 @@ impl<'a> ObservationDecider<'a> {
     pub(crate) fn into_read(mut self) -> ObservationRead {
         self.selection_entries.extend(self.entries);
         let entries = self.selection_entries;
-        let verdict = if !self.binds_protected && entries.is_empty() {
+        let verdict = if self.policy_defect {
+            ObservationVerdict::PolicyDefect
+        } else if !self.binds_protected && entries.is_empty() {
             ObservationVerdict::Proceed(ObservationDecisions::default())
         } else if self.refused {
             ObservationVerdict::Refused
@@ -688,6 +700,11 @@ impl<'a> ObservationDecider<'a> {
             selection_hidden_work: self.selection_hidden_work,
             selection_view_changed: self.selection_view_changed,
         }
+    }
+
+    fn record_policy_defect(&mut self) -> StorageError {
+        self.policy_defect = true;
+        invariant()
     }
 
     /// A read that continues a discovery and decides a delete binding
@@ -708,7 +725,10 @@ impl<'a> ObservationDecider<'a> {
             return Ok(ObservationOutcome::Refused);
         };
         let entries = std::slice::from_ref(entry);
-        let request = policy_request(context, entries).map_err(|()| invariant())?;
+        let request = match policy_request(context, entries) {
+            Ok(request) => request,
+            Err(()) => return Err(self.record_policy_defect()),
+        };
         let relationships = if request.lookups().is_empty() {
             Vec::new()
         } else {
@@ -726,8 +746,10 @@ impl<'a> ObservationDecider<'a> {
                     .internal_principal()
                     .capability_id();
                 let batch_req =
-                    TransactionCurrentPolicyRequestV1::new(capability_id, uncached.clone())
-                        .map_err(|_| invariant())?;
+                    match TransactionCurrentPolicyRequestV1::new(capability_id, uncached.clone()) {
+                        Ok(req) => req,
+                        Err(_) => return Err(self.record_policy_defect()),
+                    };
                 match read_entry_evidence(evidence, &batch_req)? {
                     Some(state) => {
                         for (lookup, exists) in uncached
@@ -739,11 +761,13 @@ impl<'a> ObservationDecider<'a> {
                     }
                     None => {
                         for lookup in uncached {
-                            let single_req = TransactionCurrentPolicyRequestV1::new(
+                            let single_req = match TransactionCurrentPolicyRequestV1::new(
                                 capability_id,
                                 vec![lookup.clone()],
-                            )
-                            .map_err(|_| invariant())?;
+                            ) {
+                                Ok(req) => req,
+                                Err(_) => return Err(self.record_policy_defect()),
+                            };
                             let value = read_entry_evidence(evidence, &single_req)?
                                 .and_then(|state| state.relationship_exists().first().copied());
                             self.probe_memo.push((lookup, value));
@@ -767,10 +791,13 @@ impl<'a> ObservationDecider<'a> {
             }
             resolved
         };
-        decide(context, entries, &relationships)
-            .map_err(|()| invariant())?
-            .pop()
-            .ok_or_else(invariant)
+        match decide(context, entries, &relationships) {
+            Ok(mut outcomes) => match outcomes.pop() {
+                Some(outcome) => Ok(outcome),
+                None => Err(self.record_policy_defect()),
+            },
+            Err(()) => Err(self.record_policy_defect()),
+        }
     }
 }
 
@@ -795,7 +822,7 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
             Some(
                 self.resolved
                     .command_policy_positions(self.input, request)
-                    .map_err(|_| invariant())?,
+                    .map_err(|_| self.record_policy_defect())?,
             )
         } else {
             None
@@ -815,7 +842,7 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
             self.refused = true;
             return Ok(());
         };
-        let request = policy_request(context, &[]).map_err(|()| invariant())?;
+        let request = policy_request(context, &[]).map_err(|()| self.record_policy_defect())?;
         let state = evidence.read_policy_evidence(&request)?;
         if !state
             .capability()
@@ -841,39 +868,43 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         // item 2).
         if let EntityObservationPosition::Binding(index) = position {
             let plan_index = match (&self.positions, self.input_binding_plan_indices) {
-                (Some(positions), _) => self
-                    .resolved
-                    .command_policy_plan_index(positions, position)
-                    .ok_or_else(invariant)?,
-                (None, Some(indices)) => *indices.get(index).ok_or_else(invariant)? as usize,
-                (None, None) => return Err(invariant()),
+                (Some(positions), _) => {
+                    match self.resolved.command_policy_plan_index(positions, position) {
+                        Some(index) => index,
+                        None => return Err(self.record_policy_defect()),
+                    }
+                }
+                (None, Some(indices)) => match indices.get(index) {
+                    Some(index) => *index as usize,
+                    None => return Err(self.record_policy_defect()),
+                },
+                (None, None) => return Err(self.record_policy_defect()),
             };
-            if self
-                .resolved
-                .plan()
-                .bindings()
-                .get(plan_index)
-                .ok_or_else(invariant)?
-                .mode()
-                == BindingMode::Create
-            {
+            let Some(binding) = self.resolved.plan().bindings().get(plan_index) else {
+                return Err(self.record_policy_defect());
+            };
+            if binding.mode() == BindingMode::Create {
                 return Ok(SnapshotRowVisibility::Hidden);
             }
         }
         if !self.binds_protected {
             return Ok(SnapshotRowVisibility::Visible);
         }
+        let Some(positions) = self.positions.as_ref() else {
+            return Err(self.record_policy_defect());
+        };
         let observation = self
             .resolved
             .command_policy_observation(
-                self.positions.as_ref().ok_or_else(invariant)?,
+                positions,
                 position,
                 record,
                 &policy_fields(self.context, record.target().entity_type_id()),
             )
-            .map_err(|_| invariant())?;
+            .map_err(|_| self.record_policy_defect())?;
         let plan_index = observation.plan_index();
-        let Some(mut entry) = select_entry(self.resolved, observation).map_err(|()| invariant())?
+        let Some(mut entry) =
+            select_entry(self.resolved, observation).map_err(|()| self.record_policy_defect())?
         else {
             return Ok(SnapshotRowVisibility::Visible);
         };
@@ -901,14 +932,16 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
                 // that decision; this read cannot stand.
                 return self.changed_discovery();
             } else {
-                let partition = self.partition.ok_or_else(invariant)?;
+                let Some(partition) = self.partition else {
+                    return Err(self.record_policy_defect());
+                };
                 let ranges = crate::command_index::delete_binding_ranges(
                     self.resolved,
                     partition,
                     plan_index,
                     record.target().key(),
                 )
-                .map_err(|_| invariant())?;
+                .map_err(|_| self.record_policy_defect())?;
                 self.unread_ranges
                     .extend(ranges.into_iter().map(|(target, _)| target));
             }
@@ -932,11 +965,13 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         record: &StoredEntityRecordV1,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<SnapshotCascadeDecision, StorageError> {
-        let group = self
+        let Some(group) = self
             .cascade_groups
             .iter()
             .position(|group| group.positions.contains(&index))
-            .ok_or_else(invariant)?;
+        else {
+            return Err(self.record_policy_defect());
+        };
         // Item 3: a protected predecessor is decided by Read. Without a
         // row-policy context, or with a grant that does not name the policy,
         // nothing shows it, so it is hidden; that decision cannot change, so
@@ -955,7 +990,7 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
                             record,
                             &policy_fields(self.context, entity),
                         )
-                        .map_err(|_| invariant())?;
+                        .map_err(|_| self.record_policy_defect())?;
                     let fields = observation.into_fields();
                     let mut read = ObservationEntry {
                         entity,
@@ -998,7 +1033,9 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         // and cuts off nothing; it is bounded by the cascade's declared
         // maximum. Only an undeletable hidden child cuts off its binding
         // (Amendment 4).
-        let state = self.cascade.get_mut(group).ok_or_else(invariant)?;
+        let Some(state) = self.cascade.get_mut(group) else {
+            return Err(self.record_policy_defect());
+        };
         let mut cut_offs = Vec::new();
         if !deletable && !state.cut {
             state.cut = true;
@@ -1051,7 +1088,7 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
                 record,
                 &policy_fields(self.context, record.target().entity_type_id()),
             )
-            .map_err(|_| invariant())?;
+            .map_err(|_| self.record_policy_defect())?;
         let entity = observation.entity_type();
         let fields = observation.into_fields();
         let mut entry = ObservationEntry {

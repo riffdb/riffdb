@@ -786,6 +786,9 @@ fn map_storage(error: riffdb_storage_api::StorageError) -> EventConsumerPortErro
         }
         StorageErrorKind::RequestConflict => EventConsumerPortError::RequestConflict,
         StorageErrorKind::CommitStatusUnknown => EventConsumerPortError::OutcomeUnknown,
+        StorageErrorKind::CorruptData => EventConsumerPortError::StorageCorruption(
+            riffdb_service::StorageCorruption::StoredRecordCorruption,
+        ),
         _ => EventConsumerPortError::Integrity,
     }
 }
@@ -827,6 +830,9 @@ fn map_query_execution(
     match error {
         riffdb_query_executor::QueryExecutionError::BackendUnavailable => {
             EventConsumerPortError::Unavailable
+        }
+        riffdb_query_executor::QueryExecutionError::StorageCorruption(cause) => {
+            EventConsumerPortError::StorageCorruption(cause)
         }
         _ => EventConsumerPortError::Integrity,
     }

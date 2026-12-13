@@ -326,6 +326,8 @@ impl ServiceTelemetry for NoopServiceTelemetry {
     fn record(&self, _event: ServiceTelemetryEvent) {}
 }
 
+pub use riffdb_types::StorageCorruption;
+
 /// Closed reasons the service must fail authoritative readiness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthoritativeReadinessFailure {
@@ -333,8 +335,8 @@ pub enum AuthoritativeReadinessFailure {
     AuditUnavailable,
     /// Unknown authoritative write status fenced the coordinator.
     CoordinatorFenced,
-    /// A checked semantic join or authoritative observation failed integrity.
-    Integrity,
+    /// Authoritative storage corruption or incident-source exhaustion (`ADR-0428` decision 5).
+    Integrity(StorageCorruption),
 }
 
 /// Lifecycle hook for fail-closed authoritative readiness transitions.

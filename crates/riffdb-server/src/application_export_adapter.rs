@@ -2214,7 +2214,7 @@ fn record_visible(
             }
             let fields = row
                 .project_fields(&view.event_anchor_field_ids(entity))
-                .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
+                .map_err(|_| ApplicationExportMutationPortErrorV1::RowPolicyDefect)?;
             let candidate = EventPolicyCandidateV1::new(
                 event.event_id(),
                 event.policy_anchor().source().key().clone(),
@@ -2230,12 +2230,12 @@ fn record_visible(
             }) {
                 Ok(decision) => decision,
                 Err(RowDecisionErrorV1::PlanDefect) => {
-                    return Err(ApplicationExportMutationPortErrorV1::Integrity);
+                    return Err(ApplicationExportMutationPortErrorV1::RowPolicyDefect);
                 }
                 Err(RowDecisionErrorV1::EvidenceLookup(error)) => return Err(error),
             };
             if decision.is_integrity_fault() {
-                return Err(ApplicationExportMutationPortErrorV1::Integrity);
+                return Err(ApplicationExportMutationPortErrorV1::RowPolicyDefect);
             }
             Ok(decision.is_allowed())
         }
@@ -2277,10 +2277,10 @@ fn decide_export_entity_row(
     let row = if view.protects(entity) {
         record
             .project_fields(&view.read_field_ids(entity))
-            .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?
+            .map_err(|_| ApplicationExportMutationPortErrorV1::RowPolicyDefect)?
     } else {
         riffdb_types::CanonicalRecord::new(Vec::new())
-            .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?
+            .map_err(|_| ApplicationExportMutationPortErrorV1::RowPolicyDefect)?
     };
     match view.decide_row_read(entity, &row, |lookup| {
         snapshot
@@ -2293,7 +2293,7 @@ fn decide_export_entity_row(
         Ok(RowPolicyVerdictV1::Allow) => Ok(true),
         Ok(RowPolicyVerdictV1::Deny) => Ok(false),
         Ok(RowPolicyVerdictV1::Integrity) | Err(RowDecisionErrorV1::PlanDefect) => {
-            Err(ApplicationExportMutationPortErrorV1::Integrity)
+            Err(ApplicationExportMutationPortErrorV1::RowPolicyDefect)
         }
         Err(RowDecisionErrorV1::EvidenceLookup(error)) => Err(error),
     }

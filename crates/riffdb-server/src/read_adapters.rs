@@ -1322,6 +1322,9 @@ impl ServerAuthoritativeReadPort {
                         riffdb_query_executor::QueryExecutionError::BackendUnavailable => {
                             AuthoritativeReadError::Unavailable
                         }
+                        riffdb_query_executor::QueryExecutionError::StorageCorruption(cause) => {
+                            AuthoritativeReadError::StorageCorruption(cause)
+                        }
                         _ => AuthoritativeReadError::Integrity,
                     })?;
                 let Some(admission) = admission else {
@@ -2116,8 +2119,10 @@ fn map_storage_kind(kind: StorageErrorKind) -> AuthoritativeReadError {
         StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown => {
             AuthoritativeReadError::Unavailable
         }
-        StorageErrorKind::CorruptData
-        | StorageErrorKind::IncompatibleFormat
+        StorageErrorKind::CorruptData => AuthoritativeReadError::StorageCorruption(
+            riffdb_service::StorageCorruption::StoredRecordCorruption,
+        ),
+        StorageErrorKind::IncompatibleFormat
         | StorageErrorKind::LimitExceeded
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
@@ -3948,7 +3953,9 @@ mod tests {
 
         // Admission control: once routing stops, a warm cache must not be a
         // bypass. The request has to reach the pool and be refused there.
-        routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+        routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(
+            riffdb_service::StorageCorruption::StoredRecordCorruption,
+        ));
         runtime.block_on(async {
             let refused = port.prepare_exact_named_query(
                 &control,

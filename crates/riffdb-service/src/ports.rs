@@ -885,7 +885,11 @@ pub trait EventConsumerPort: Send + Sync {
 pub enum AuthoritativeReadError {
     /// A bounded authoritative read could not complete.
     Unavailable,
-    /// Authoritative state failed semantic or reciprocal integrity.
+    /// Authoritative storage corruption (`ADR-0428` decision 5): fails database
+    /// readiness with this typed corruption cause.
+    StorageCorruption(crate::StorageCorruption),
+    /// Non-corruption policy, plan, or semantic defect for one request: answers
+    /// `InternalDefect` with an incident ID and never fails database readiness.
     Integrity,
     /// The adapter built a lower request outside one of its own fixed internal
     /// bounds. This is a programming defect in the request, not evidence that
@@ -3682,7 +3686,7 @@ pub trait DatabaseResourceAdmissionPort: Send + Sync {
 pub use riffdb_observability::{
     AuthoritativeReadinessFailure, CapacityRejectionStage, NoopServiceTelemetry, ReadPipelineStage,
     ServiceDiagnostics, ServiceHealthHooks, ServiceTelemetry, ServiceTelemetryEvent,
-    ServiceTerminalClass, WriteServiceStage,
+    ServiceTerminalClass, StorageCorruption, WriteServiceStage,
 };
 #[cfg(test)]
 mod tests {

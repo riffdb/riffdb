@@ -940,7 +940,21 @@ const fn readiness_reason_tag(reason: AuthoritativeReadinessFailure) -> u8 {
     match reason {
         AuthoritativeReadinessFailure::AuditUnavailable => 1,
         AuthoritativeReadinessFailure::CoordinatorFenced => 2,
-        AuthoritativeReadinessFailure::Integrity => 3,
+        AuthoritativeReadinessFailure::Integrity(
+            crate::StorageCorruption::StoredRecordCorruption,
+        ) => 3,
+        AuthoritativeReadinessFailure::Integrity(
+            crate::StorageCorruption::IntegrityChainOrBeforeImageMismatch,
+        ) => 4,
+        AuthoritativeReadinessFailure::Integrity(
+            crate::StorageCorruption::DanglingAuthoritativeReference,
+        ) => 5,
+        AuthoritativeReadinessFailure::Integrity(
+            crate::StorageCorruption::StorageEngineCorruption,
+        ) => 6,
+        AuthoritativeReadinessFailure::Integrity(
+            crate::StorageCorruption::IncidentSourceExhausted,
+        ) => 7,
     }
 }
 

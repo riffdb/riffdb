@@ -69,6 +69,7 @@ pub fn encode_query_error_fixture_v1(case: &str, error: &QueryExecutionError) ->
         }
         QueryExecutionError::InvalidProgram => encoder.byte(4),
         QueryExecutionError::BackendUnavailable => encoder.byte(5),
+        QueryExecutionError::StorageCorruption(_) => encoder.byte(17),
         QueryExecutionError::BackendIntegrity => encoder.byte(6),
         QueryExecutionError::HiddenWorkCeiling => encoder.byte(16),
         QueryExecutionError::BackendLimitExceeded => encoder.byte(7),

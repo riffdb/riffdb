@@ -107,14 +107,13 @@ pub(super) fn columnar_projection_page(
         let candidates = merged_keys
             .into_iter()
             .map(|key| {
-                riffdb_types::EntityKey::from_bytes(key.as_bytes().to_vec()).map_err(|_| {
-                    service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
-                })
+                riffdb_types::EntityKey::from_bytes(key.as_bytes().to_vec())
+                    .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
             })
             .collect::<ServiceResult<Vec<_>>>()?;
         let executor =
             service.providers.query_executor.as_ref().ok_or_else(|| {
-                service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
+                service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
             })?;
         let admission = executor
             .authorize_projected_candidates(definition.entity_type_id(), &candidates, row_policy)
@@ -151,7 +150,7 @@ pub(super) fn columnar_projection_page(
         // A pinned position is the service's own: one the order refuses is a
         // service defect, never an unavailable projection.
         riffdb_columnar::QueryError::PagePositionMismatch => {
-            service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
+            service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
         }
         _ => application_validation_failure(
             ValidationCode::InvalidValue,

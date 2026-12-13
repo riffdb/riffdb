@@ -276,6 +276,12 @@ fn classify_proven_storage_error_kind(
         },
         StorageErrorKind::LimitExceeded => CommandExecutionErrorKind::ResourceLimit,
         StorageErrorKind::RequestConflict => CommandExecutionErrorKind::RequestConflict,
+        StorageErrorKind::CorruptData => {
+            lifecycle.stop();
+            CommandExecutionErrorKind::StorageCorruption(
+                riffdb_types::StorageCorruption::StoredRecordCorruption,
+            )
+        }
         _ => {
             lifecycle.stop();
             CommandExecutionErrorKind::InternalDefect
@@ -465,12 +471,15 @@ impl CommandEvaluationPool {
                                                 })
                                                 .collect(),
                                             Err(error)
-                                                if error.kind()
+                                                if (error.kind()
                                                     == riffdb_storage_api::StorageErrorKind::LimitExceeded
+                                                    || attempts
+                                                        .iter()
+                                                        .any(|(attempt, _)| attempt.has_policy_defect()))
                                                     && attempts.len() > 1 =>
                                             {
-                                                // Isolate per-command read limits so one oversized
-                                                // snapshot does not fail healthy peers in the same group.
+                                                // Isolate per-command read limits and policy defects so one
+                                                // failing command does not fail healthy peers in the same group.
                                                 attempts
                                                     .into_iter()
                                                     .map(|(mut attempt, durable)| {
@@ -498,10 +507,15 @@ impl CommandEvaluationPool {
                                                                 .and_then(prepare_evaluated_resolution)
                                                             }
                                                             Err(single_error) => {
+                                                                let policy_defect = attempt.has_policy_defect();
                                                                 drop(attempt);
-                                                                Err(CommandAttemptError::SnapshotRead(
-                                                                    single_error,
-                                                                ))
+                                                                if policy_defect {
+                                                                    Err(CommandAttemptError::PolicyDefect)
+                                                                } else {
+                                                                    Err(CommandAttemptError::SnapshotRead(
+                                                                        single_error,
+                                                                    ))
+                                                                }
                                                             }
                                                         }
                                                     })
@@ -510,10 +524,15 @@ impl CommandEvaluationPool {
                                             Err(error) => attempts
                                                 .into_iter()
                                                 .map(|(attempt, _)| {
+                                                    let policy_defect = attempt.has_policy_defect();
                                                     drop(attempt);
-                                                    Err(CommandAttemptError::SnapshotRead(
-                                                        error.clone(),
-                                                    ))
+                                                    if policy_defect {
+                                                        Err(CommandAttemptError::PolicyDefect)
+                                                    } else {
+                                                        Err(CommandAttemptError::SnapshotRead(
+                                                            error.clone(),
+                                                        ))
+                                                    }
                                                 })
                                                 .collect(),
                                         }
@@ -1037,6 +1056,13 @@ pub enum CommandExecutionErrorKind {
     StorageCapacity(riffdb_storage_api::StorageCapacityRefusal),
     /// An authoritative write cannot yet be distinguished from rollback.
     OutcomeUnknown,
+    /// A request-scoped policy, plan, or request-bound defect (`ADR-0428`
+    /// decision 5): answer this command `InternalDefect` without stopping the
+    /// coordinator or failing database readiness.
+    RequestDefect,
+    /// Authoritative storage corruption (`ADR-0428` decision 5): stop the
+    /// coordinator and fail database readiness with this typed cause.
+    StorageCorruption(riffdb_types::StorageCorruption),
     /// Checked internal state was contradictory or structurally invalid.
     InternalDefect,
     /// The sole coordinator actor stopped before this work could complete.
@@ -1066,6 +1092,10 @@ impl CommandExecutionErrorKind {
             Self::StorageUnavailable => "command storage is unavailable",
             Self::StorageCapacity(_) => "command storage refused the write for capacity",
             Self::OutcomeUnknown => "command outcome is not yet known",
+            Self::RequestDefect => "command execution encountered a request-scoped defect",
+            Self::StorageCorruption(_) => {
+                "command execution detected authoritative storage corruption"
+            }
             Self::InternalDefect => "command execution encountered an internal defect",
             Self::CoordinatorStopped => "command coordinator stopped",
             Self::CoordinatorFenced => "command coordinator fenced authoritative writes",
@@ -1188,6 +1218,12 @@ impl CommandExecutionError {
             },
             ReadOnlyExecutionCoreErrorKind::StorageUnavailable => {
                 CommandExecutionErrorKind::StorageUnavailable
+            }
+            ReadOnlyExecutionCoreErrorKind::RequestDefect => {
+                CommandExecutionErrorKind::RequestDefect
+            }
+            ReadOnlyExecutionCoreErrorKind::StorageCorruption(cause) => {
+                CommandExecutionErrorKind::StorageCorruption(cause)
             }
             ReadOnlyExecutionCoreErrorKind::InternalDefect => {
                 CommandExecutionErrorKind::InternalDefect
@@ -5646,6 +5682,7 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
             Some(CommandExecutionErrorKind::CoordinatorFenced)
         }
         CommandExecutionErrorKind::InternalDefect
+        | CommandExecutionErrorKind::StorageCorruption(_)
         | CommandExecutionErrorKind::CoordinatorStopped => {
             Some(CommandExecutionErrorKind::CoordinatorStopped)
         }
@@ -5661,7 +5698,8 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
         | CommandExecutionErrorKind::HiddenWorkCeiling
         | CommandExecutionErrorKind::ContractMismatch { .. }
         | CommandExecutionErrorKind::StorageUnavailable
-        | CommandExecutionErrorKind::StorageCapacity(_) => None,
+        | CommandExecutionErrorKind::StorageCapacity(_)
+        | CommandExecutionErrorKind::RequestDefect => None,
     }
 }
 
@@ -6003,7 +6041,7 @@ where
         CheckedRowPolicyDecision::ContractMismatch(active_version) => {
             return trigger_catalog_mismatch(active_version);
         }
-        CheckedRowPolicyDecision::Integrity => return internal_defect(lifecycle),
+        CheckedRowPolicyDecision::Integrity => return request_defect(),
     };
     let indexed = match derive_checked_command_indexes(validated) {
         Ok(indexed) => indexed,
@@ -6340,7 +6378,7 @@ where
         CheckedRowPolicyDecision::ContractMismatch(active_version) => {
             return Err(trigger_catalog_mismatch(active_version));
         }
-        CheckedRowPolicyDecision::Integrity => return Err(internal_defect(lifecycle)),
+        CheckedRowPolicyDecision::Integrity => return Err(request_defect()),
     };
     let indexed = derive_checked_command_indexes(validated)
         .map_err(|error| command_index_failure(error, lifecycle))?;
@@ -6500,7 +6538,7 @@ where
         CheckedRowPolicyDecision::ContractMismatch(active_version) => {
             return Err(trigger_catalog_mismatch(active_version));
         }
-        CheckedRowPolicyDecision::Integrity => return Err(internal_defect(lifecycle)),
+        CheckedRowPolicyDecision::Integrity => return Err(request_defect()),
     };
     let indexed = derive_checked_command_indexes(validated)
         .map_err(|error| command_index_failure(error, lifecycle))?;
@@ -6682,7 +6720,7 @@ where
         CheckedRowPolicyDecision::ContractMismatch(active_version) => {
             return Err(trigger_catalog_mismatch(active_version));
         }
-        CheckedRowPolicyDecision::Integrity => return Err(internal_defect(lifecycle)),
+        CheckedRowPolicyDecision::Integrity => return Err(request_defect()),
     };
     crate::writer_census::charge(crate::writer_census::APPEND_CURRENT, append_phase);
     let append_phase = crate::writer_census::stage_start();
@@ -6945,6 +6983,14 @@ fn provenance_source_failure(error: ProvenanceIdSourceError) -> CommandExecution
     }
 }
 
+/// Request-scoped policy, plan, or request defect (`ADR-0428` decision 5):
+/// answers this command `InternalDefect` without stopping the coordinator.
+fn request_defect() -> CommandDriverContinuation {
+    CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
+        CommandExecutionErrorKind::RequestDefect,
+    ))
+}
+
 fn internal_defect(lifecycle: &dyn CommandExecutionLifecycle) -> CommandDriverContinuation {
     lifecycle.stop();
     CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
@@ -6975,7 +7021,7 @@ fn command_index_failure(
 
 fn post_evaluation_authorization_failure(
     error: PostEvaluationAuthorizationError,
-    lifecycle: &dyn CommandExecutionLifecycle,
+    _lifecycle: &dyn CommandExecutionLifecycle,
 ) -> CommandDriverContinuation {
     match error {
         PostEvaluationAuthorizationError::Denied => CommandDriverContinuation::Failed(
@@ -6984,7 +7030,7 @@ fn post_evaluation_authorization_failure(
         PostEvaluationAuthorizationError::Unavailable => CommandDriverContinuation::Failed(
             CommandExecutionError::without_detail(CommandExecutionErrorKind::StorageUnavailable),
         ),
-        PostEvaluationAuthorizationError::Integrity => internal_defect(lifecycle),
+        PostEvaluationAuthorizationError::Integrity => request_defect(),
     }
 }
 
@@ -7077,6 +7123,9 @@ pub(super) fn command_attempt_failure(
             storage_error(error, lifecycle)
         }
         CommandAttemptError::Conflict(error) => conflict_failure(error, lifecycle),
+        CommandAttemptError::PolicyDefect => {
+            CommandExecutionError::without_detail(CommandExecutionErrorKind::RequestDefect)
+        }
         CommandAttemptError::Integrity => {
             lifecycle.stop();
             CommandExecutionError::without_detail(CommandExecutionErrorKind::InternalDefect)
@@ -7104,6 +7153,15 @@ fn storage_error(
         }
         StorageErrorKind::RequestConflict => {
             CommandExecutionError::with_storage(CommandExecutionErrorKind::RequestConflict, error)
+        }
+        StorageErrorKind::CorruptData => {
+            lifecycle.stop();
+            CommandExecutionError::with_storage(
+                CommandExecutionErrorKind::StorageCorruption(
+                    riffdb_types::StorageCorruption::StoredRecordCorruption,
+                ),
+                error,
+            )
         }
         _ => {
             lifecycle.stop();
@@ -7484,12 +7542,24 @@ mod tests {
                 StorageErrorKind::RequestConflict => {
                     (CommandExecutionErrorKind::RequestConflict, 0)
                 }
+                StorageErrorKind::CorruptData => (
+                    CommandExecutionErrorKind::StorageCorruption(
+                        riffdb_types::StorageCorruption::StoredRecordCorruption,
+                    ),
+                    1,
+                ),
                 _ => (CommandExecutionErrorKind::InternalDefect, 1),
             };
             assert_eq!(error.kind(), expected);
             assert_eq!(lifecycle.fences.load(Ordering::Relaxed), 0);
             assert_eq!(lifecycle.stops.load(Ordering::Relaxed), expected_stops);
         }
+
+        let lifecycle = RecordingLifecycle::default();
+        let error = command_attempt_failure(CommandAttemptError::PolicyDefect, &lifecycle);
+        assert_eq!(error.kind(), CommandExecutionErrorKind::RequestDefect);
+        assert_eq!(lifecycle.fences.load(Ordering::Relaxed), 0);
+        assert_eq!(lifecycle.stops.load(Ordering::Relaxed), 0);
 
         let lifecycle = RecordingLifecycle::default();
         let error = command_attempt_failure(CommandAttemptError::DuplicateTarget, &lifecycle);

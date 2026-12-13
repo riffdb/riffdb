@@ -10,6 +10,55 @@ use crate::{
     ReactiveModuleHash, ReactiveOperationName, ReplicationFollowerAuditTargetV1,
 };
 
+/// Closed authoritative storage corruption causes that justify failing
+/// database readiness (`ADR-0428` decision 5).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum StorageCorruption {
+    /// A stored authoritative record (entity, index entry, chain head, commit
+    /// record or capsule, journal frame, checkpoint, capability, or outcome
+    /// record) failed its checksum, envelope, or canonical decode at a version
+    /// the binary reads.
+    StoredRecordCorruption,
+    /// A hash-chain or before-image mismatch (`ADR-0418`).
+    IntegrityChainOrBeforeImageMismatch,
+    /// A dangling authoritative reference: an index entry, route, locator, or
+    /// chain head whose record is absent in the same view.
+    DanglingAuthoritativeReference,
+    /// A corruption reported by the storage engine on the authoritative file.
+    StorageEngineCorruption,
+    /// Emergency: no incident ID could be minted to correlate a failure.
+    IncidentSourceExhausted,
+}
+
+impl StorageCorruption {
+    /// Every accepted authoritative storage corruption cause in stable order.
+    pub const ALL: [Self; 5] = [
+        Self::StoredRecordCorruption,
+        Self::IntegrityChainOrBeforeImageMismatch,
+        Self::DanglingAuthoritativeReference,
+        Self::StorageEngineCorruption,
+        Self::IncidentSourceExhausted,
+    ];
+
+    /// Stable closed label for structured telemetry and metrics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StoredRecordCorruption => "stored_record_corruption",
+            Self::IntegrityChainOrBeforeImageMismatch => "integrity_chain_or_before_image_mismatch",
+            Self::DanglingAuthoritativeReference => "dangling_authoritative_reference",
+            Self::StorageEngineCorruption => "storage_engine_corruption",
+            Self::IncidentSourceExhausted => "incident_source_exhausted",
+        }
+    }
+}
+
+impl fmt::Display for StorageCorruption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The closed v1 application-service operation registry.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ServiceOperationV1 {

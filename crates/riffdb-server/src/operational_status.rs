@@ -874,7 +874,19 @@ mod tests {
         for reason in [
             RuntimeStopReason::AuditUnavailable,
             RuntimeStopReason::CoordinatorFenced,
-            RuntimeStopReason::Integrity,
+            RuntimeStopReason::Integrity(riffdb_service::StorageCorruption::StoredRecordCorruption),
+            RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::IntegrityChainOrBeforeImageMismatch,
+            ),
+            RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::DanglingAuthoritativeReference,
+            ),
+            RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption,
+            ),
+            RuntimeStopReason::Integrity(
+                riffdb_service::StorageCorruption::IncidentSourceExhausted,
+            ),
             RuntimeStopReason::AcceptedServiceJobPanicked,
             RuntimeStopReason::AcceptedServiceJobDisappeared,
             RuntimeStopReason::SupervisionStateCorrupted,

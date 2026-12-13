@@ -407,7 +407,9 @@ fn explicit_capability_catalog_failures_preserve_intrinsic_audit_mapping() {
         assert_internal_with_incident(&failure);
         assert_eq!(
             integrity.health.failures(),
-            [AuthoritativeReadinessFailure::Integrity]
+            [AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            )]
         );
         assert_eq!(integrity.ports.prepare_active_calls(), 1);
         assert_eq!(integrity.policy.calls(), 0);
@@ -1135,7 +1137,9 @@ fn historical_affected_keys_fail_closed_before_output_or_frontier_publication() 
         );
         assert_eq!(
             get.health.failures(),
-            [AuthoritativeReadinessFailure::Integrity]
+            [AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            )]
         );
         get.stop_coordinator();
         assert_eq!(
@@ -1172,7 +1176,9 @@ fn historical_affected_keys_fail_closed_before_output_or_frontier_publication() 
         );
         assert_eq!(
             scan.health.failures(),
-            [AuthoritativeReadinessFailure::Integrity]
+            [AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            )]
         );
         scan.stop_coordinator();
         assert_eq!(
@@ -1199,7 +1205,9 @@ fn historical_affected_keys_fail_closed_before_output_or_frontier_publication() 
         );
         assert_eq!(
             provenance.health.failures(),
-            [AuthoritativeReadinessFailure::Integrity]
+            [AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            )]
         );
         provenance.stop_coordinator();
         assert_eq!(
@@ -1242,7 +1250,9 @@ fn historical_affected_keys_fail_closed_before_output_or_frontier_publication() 
         );
         assert_eq!(
             stream.health.failures(),
-            [AuthoritativeReadinessFailure::Integrity]
+            [AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            )]
         );
         assert!(stream.commit_subscription_source_dropped());
         assert_eq!(active_commit_subscribers(&stream, 0xe4).await, 0);
@@ -1791,12 +1801,11 @@ fn projection_pending_observation_rejects_wrong_identity_and_satisfied_frontier(
 
         assert_internal_with_incident(&identity_failure);
         assert_eq!(identity_harness.policy.calls(), 2);
-        assert!(
-            identity_harness
-                .health
-                .failures()
-                .contains(&AuthoritativeReadinessFailure::Integrity)
-        );
+        assert!(identity_harness.health.failures().contains(
+            &AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            )
+        ));
         identity_harness.stop_coordinator();
         assert!(identity_harness.audit_phases(0x34).is_empty());
 
@@ -1817,12 +1826,11 @@ fn projection_pending_observation_rejects_wrong_identity_and_satisfied_frontier(
 
         assert_internal_with_incident(&frontier_failure);
         assert_eq!(frontier_harness.policy.calls(), 2);
-        assert!(
-            frontier_harness
-                .health
-                .failures()
-                .contains(&AuthoritativeReadinessFailure::Integrity)
-        );
+        assert!(frontier_harness.health.failures().contains(
+            &AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StoredRecordCorruption
+            )
+        ));
         frontier_harness.stop_coordinator();
         assert!(frontier_harness.audit_phases(0x35).is_empty());
     });
@@ -3246,7 +3254,9 @@ fn incident_source_failure_withholds_a_wrong_owner_outcome_without_fabrication()
             harness
                 .health
                 .failures()
-                .contains(&AuthoritativeReadinessFailure::Integrity)
+                .contains(&AuthoritativeReadinessFailure::Integrity(
+                    riffdb_service::StorageCorruption::IncidentSourceExhausted
+                ))
         );
         harness.stop_coordinator();
         assert!(harness.audit_phases(RESOLVE_REQUEST).is_empty());

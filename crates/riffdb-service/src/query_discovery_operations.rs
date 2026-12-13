@@ -43,12 +43,12 @@ use crate::wait::{
 };
 use crate::{
     AuthoritativeEntityRequest, AuthoritativeEntitySnapshot, AuthoritativeIndexPage,
-    AuthoritativeIndexRequest, AuthoritativeReadError, AuthoritativeReadinessFailure,
-    CommandDiscoveryCursorLookup, CommandDiscoveryCursorState, CommandToolDescriptor,
-    CommandToolDiscoveryItem, ContractSelection, DiscoverCommandToolsRequest,
-    DiscoverCommandToolsResult, DiscoverResourcesRequest, DiscoverResourcesResult,
-    DiscoveryCatalogFence, DiscoveryRepresentation, EntityView, FieldSelection, FixedToolKind,
-    GetEntityRequest, GetEntityResult, GetProjectionStatusRequest, GetProjectionStatusResult,
+    AuthoritativeIndexRequest, AuthoritativeReadError, CommandDiscoveryCursorLookup,
+    CommandDiscoveryCursorState, CommandToolDescriptor, CommandToolDiscoveryItem,
+    ContractSelection, DiscoverCommandToolsRequest, DiscoverCommandToolsResult,
+    DiscoverResourcesRequest, DiscoverResourcesResult, DiscoveryCatalogFence,
+    DiscoveryRepresentation, EntityView, FieldSelection, FixedToolKind, GetEntityRequest,
+    GetEntityResult, GetProjectionStatusRequest, GetProjectionStatusResult,
     GetReactiveWakeupResult, IndexRowView, IndexScanCursorLookup, IndexScanCursorPolicy,
     IndexScanCursorState, IndexScanFence, InspectVectorStateRequest, InspectVectorStateResult,
     InternalDefect, NamedQueryToolDescriptor, NamedQueryToolSchemaArtifact, OperationSchemaCatalog,
@@ -4263,14 +4263,16 @@ fn authoritative_read_failure(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
-        AuthoritativeReadError::InvalidInput => validation_failure(ValidationCode::InvalidValue),
-        // A lower request outside the adapter's own bound is a programming
-        // defect, never evidence of damaged authoritative state.
-        AuthoritativeReadError::RequestDefect => {
+        AuthoritativeReadError::InvalidInput | AuthoritativeReadError::InvalidContinuation => {
+            validation_failure(ValidationCode::InvalidValue)
+        }
+        // A lower request defect or non-corruption policy/plan defect answers
+        // only this request as InternalDefect and never fails readiness.
+        AuthoritativeReadError::RequestDefect | AuthoritativeReadError::Integrity => {
             service.internal_failure(operation, InternalDefect::ProofMismatch)
         }
-        AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
-            lower_integrity_failure(service, operation)
+        AuthoritativeReadError::StorageCorruption(cause) => {
+            service.storage_corruption_failure(operation, cause)
         }
     }
 }
@@ -4283,7 +4285,10 @@ fn projection_failure(
     match error {
         ProjectionPortError::Unavailable => PublicError::storage_unavailable().into(),
         ProjectionPortError::NotFound => validation_failure(ValidationCode::InvalidValue),
-        ProjectionPortError::Integrity => lower_integrity_failure(service, operation),
+        // Derived projection corruption is never authoritative storage corruption (ADR-0428 decision 5).
+        ProjectionPortError::Integrity => {
+            service.internal_failure(operation, InternalDefect::ProofMismatch)
+        }
     }
 }
 
@@ -4291,11 +4296,7 @@ fn lower_integrity_failure(
     service: &RiffDbServiceInner,
     operation: ServiceOperationV1,
 ) -> ServiceFailure {
-    service
-        .providers
-        .health
-        .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
-    service.internal_failure(operation, InternalDefect::LowerIntegrity)
+    service.storage_corruption_failure(operation, crate::StorageCorruption::StoredRecordCorruption)
 }
 
 pub(crate) async fn finish_discovery_result<T>(

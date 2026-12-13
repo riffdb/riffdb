@@ -358,7 +358,9 @@ impl FirstCommitNotificationHub {
 
     fn fail_integrity(&self) {
         self.routing
-            .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+            .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(
+                riffdb_service::StorageCorruption::StorageEngineCorruption,
+            ));
     }
 
     fn fail_coordinator_publication(&self) {
@@ -577,7 +579,9 @@ impl CommitNotificationSource for FirstCommitNotificationSource {
         let routing = self.routing.clone();
         Box::pin(poll_fn(move |context| {
             let Ok(mut progress) = progress.lock() else {
-                routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+                routing.fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(
+                    riffdb_service::StorageCorruption::StorageEngineCorruption,
+                ));
                 return Poll::Ready(Err(AuthoritativeReadError::Integrity));
             };
             match progress.lifecycle {
@@ -630,8 +634,11 @@ impl CommitNotificationSource for FirstCommitNotificationSource {
         let mut progress = match self.progress.lock() {
             Ok(progress) => progress,
             Err(_) => {
-                self.routing
-                    .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+                self.routing.fail_authoritative_readiness(
+                    AuthoritativeReadinessFailure::Integrity(
+                        riffdb_service::StorageCorruption::StorageEngineCorruption,
+                    ),
+                );
                 return Err(AuthoritativeReadError::Integrity);
             }
         };
@@ -662,15 +669,19 @@ impl Drop for FirstCommitNotificationSource {
                 Ok(mut state) => {
                     state.subscribers.remove(&self.subscriber_id);
                 }
-                Err(_) => self
-                    .routing
-                    .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity),
+                Err(_) => self.routing.fail_authoritative_readiness(
+                    AuthoritativeReadinessFailure::Integrity(
+                        riffdb_service::StorageCorruption::StorageEngineCorruption,
+                    ),
+                ),
             }
         }
 
         let Ok(mut progress) = self.progress.lock() else {
             self.routing
-                .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
+                .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity(
+                    riffdb_service::StorageCorruption::StorageEngineCorruption,
+                ));
             return;
         };
         progress.lifecycle = SubscriberLifecycle::TerminalConsumed;

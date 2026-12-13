@@ -246,9 +246,7 @@ fn is_storage_unavailable_app(error: &ApplicationClientError) -> bool {
 fn inspect_typed_corruption_readiness_failure(h: &Harness) -> Result<String, String> {
     let log = fs::read_to_string(h.temp.path.join("daemon.stderr")).unwrap_or_default();
     let has_readiness_telemetry = log.contains("\"kind\":\"AuthoritativeReadinessFailed\"");
-    let stop_line = log
-        .lines()
-        .find(|line| line.contains("\"event_code\":\"RDB-LOG-0005\""));
+    let stop_line = log.lines().find(|line| line.contains("RDB-LOG-0005"));
     let cause = stop_line.and_then(|line| {
         let marker = "\"cause\":\"";
         let start = line.find(marker)? + marker.len();

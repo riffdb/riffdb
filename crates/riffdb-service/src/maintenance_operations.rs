@@ -1074,9 +1074,11 @@ fn restore_retry_internal_failure(
     defect: MaintenanceInternalDefect,
 ) -> ServiceFailure {
     if matches!(defect, MaintenanceInternalDefect::LowerIntegrity) {
-        service
-            .health
-            .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::Integrity);
+        service.health.fail_authoritative_readiness(
+            crate::AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::StoredRecordCorruption,
+            ),
+        );
     }
     match service.incident_ids.next_incident_id() {
         Ok(incident_id) => {
@@ -1088,9 +1090,11 @@ fn restore_retry_internal_failure(
             PublicError::internal_defect(incident_id).into()
         }
         Err(error) => {
-            service
-                .health
-                .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::Integrity);
+            service.health.fail_authoritative_readiness(
+                crate::AuthoritativeReadinessFailure::Integrity(
+                    crate::StorageCorruption::IncidentSourceExhausted,
+                ),
+            );
             riffdb_errors::EmergencyInternalFailure::from(error).into()
         }
     }
@@ -1101,9 +1105,11 @@ fn recovery_internal_failure(
     defect: MaintenanceInternalDefect,
 ) -> ServiceFailure {
     if matches!(defect, MaintenanceInternalDefect::LowerIntegrity) {
-        service
-            .health
-            .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::Integrity);
+        service.health.fail_authoritative_readiness(
+            crate::AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::StoredRecordCorruption,
+            ),
+        );
     }
     match service.incident_ids.next_incident_id() {
         Ok(incident_id) => {
@@ -1115,9 +1121,11 @@ fn recovery_internal_failure(
             PublicError::internal_defect(incident_id).into()
         }
         Err(error) => {
-            service
-                .health
-                .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::Integrity);
+            service.health.fail_authoritative_readiness(
+                crate::AuthoritativeReadinessFailure::Integrity(
+                    crate::StorageCorruption::IncidentSourceExhausted,
+                ),
+            );
             riffdb_errors::EmergencyInternalFailure::from(error).into()
         }
     }

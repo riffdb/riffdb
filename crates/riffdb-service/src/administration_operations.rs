@@ -1907,16 +1907,16 @@ fn authoritative_failure(
         AuthoritativeReadError::ContractMismatch {
             active_contract_version,
         } => PublicError::contract_mismatch(active_contract_version).into(),
-        AuthoritativeReadError::InvalidInput => {
+        AuthoritativeReadError::InvalidInput | AuthoritativeReadError::InvalidContinuation => {
             crate::validation_failure(ValidationCode::InvalidValue)
         }
-        // A lower request outside the adapter's own bound is a programming
-        // defect, never evidence of damaged authoritative state.
-        AuthoritativeReadError::RequestDefect => {
+        // A lower request defect or non-corruption defect answers only this
+        // request as InternalDefect and never fails readiness.
+        AuthoritativeReadError::RequestDefect | AuthoritativeReadError::Integrity => {
             service.internal_failure(operation, InternalDefect::ProofMismatch)
         }
-        AuthoritativeReadError::Integrity | AuthoritativeReadError::InvalidContinuation => {
-            lower_integrity_failure(service, operation)
+        AuthoritativeReadError::StorageCorruption(cause) => {
+            service.storage_corruption_failure(operation, cause)
         }
     }
 }
@@ -1937,11 +1937,7 @@ fn lower_integrity_failure(
     service: &RiffDbServiceInner,
     operation: ServiceOperationV1,
 ) -> ServiceFailure {
-    service
-        .providers
-        .health
-        .fail_authoritative_readiness(AuthoritativeReadinessFailure::Integrity);
-    service.internal_failure(operation, InternalDefect::LowerIntegrity)
+    service.storage_corruption_failure(operation, crate::StorageCorruption::StoredRecordCorruption)
 }
 
 fn root_validation(code: ValidationCode) -> PublicError {

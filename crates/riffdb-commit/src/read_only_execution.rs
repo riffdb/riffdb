@@ -85,6 +85,10 @@ pub(crate) enum ReadOnlyExecutionCoreErrorKind {
         active_contract_version: ContractVersion,
     },
     StorageUnavailable,
+    /// A request-scoped policy, plan, or request-bound defect (`ADR-0428` decision 5).
+    RequestDefect,
+    /// Authoritative storage corruption (`ADR-0428` decision 5).
+    StorageCorruption(riffdb_types::StorageCorruption),
     InternalDefect,
     /// Observation authority refused the read (ADR-0424 decisions 2, 3, 5).
     AuthorizationDenied,
@@ -97,6 +101,10 @@ impl ReadOnlyExecutionCoreErrorKind {
             Self::DeadlineExceeded => "read-only execution deadline elapsed",
             Self::ContractMismatch { .. } => "read-only execution requires refreshing the contract",
             Self::StorageUnavailable => "read-only storage is unavailable",
+            Self::RequestDefect => "read-only execution encountered a request-scoped defect",
+            Self::StorageCorruption(_) => {
+                "read-only execution detected authoritative storage corruption"
+            }
             Self::InternalDefect => "read-only execution encountered an internal defect",
             Self::AuthorizationDenied => "read-only execution was not authorized",
         }
@@ -152,14 +160,23 @@ impl ReadOnlyExecutionCoreError {
     }
 
     fn storage(error: StorageError) -> Self {
-        let kind = if error.kind() == StorageErrorKind::Unavailable {
-            ReadOnlyExecutionCoreErrorKind::StorageUnavailable
-        } else {
-            ReadOnlyExecutionCoreErrorKind::InternalDefect
+        let kind = match error.kind() {
+            StorageErrorKind::Unavailable => ReadOnlyExecutionCoreErrorKind::StorageUnavailable,
+            StorageErrorKind::CorruptData => ReadOnlyExecutionCoreErrorKind::StorageCorruption(
+                riffdb_types::StorageCorruption::StoredRecordCorruption,
+            ),
+            _ => ReadOnlyExecutionCoreErrorKind::InternalDefect,
         };
         Self {
             kind,
             detail: ReadOnlyExecutionCoreErrorDetail::Storage(error),
+        }
+    }
+
+    const fn request_defect() -> Self {
+        Self {
+            kind: ReadOnlyExecutionCoreErrorKind::RequestDefect,
+            detail: ReadOnlyExecutionCoreErrorDetail::None,
         }
     }
 
@@ -234,13 +251,23 @@ where
     // before any snapshot read (decision 3).
     let (authorities, token) =
         resolve_command_row_authorities(&authorization, resolved_plan.bundle().bundle()).map_err(
-            |_| {
-                ReadOnlyExecutionCoreError::without_detail(
-                    ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
-                )
+            |error| match error {
+                riffdb_policy::CommandRowPolicyContextErrorV1::MissingOperationBinding => {
+                    ReadOnlyExecutionCoreError::without_detail(
+                        ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
+                    )
+                }
+                riffdb_policy::CommandRowPolicyContextErrorV1::StaleOrInconsistentAuthority
+                | riffdb_policy::CommandRowPolicyContextErrorV1::InvalidRelationshipPlan => {
+                    ReadOnlyExecutionCoreError::request_defect()
+                }
             },
         )?;
     let row_policy = CommandPolicyView::new(authorities, token);
+    #[cfg(feature = "test-fixtures")]
+    if riffdb_policy::defect_fixture::fire_request_defect_for_command(&row_policy) {
+        return Err(ReadOnlyExecutionCoreError::request_defect());
+    }
     if !crate::command_observation_policy::grant_covers_plan(&resolved_plan, &row_policy) {
         return Err(ReadOnlyExecutionCoreError::without_detail(
             ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
@@ -269,6 +296,9 @@ where
             return Err(ReadOnlyExecutionCoreError::without_detail(
                 ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
             ));
+        }
+        Err(ProtectedReadError::PolicyDefect) => {
+            return Err(ReadOnlyExecutionCoreError::request_defect());
         }
         Err(ProtectedReadError::Integrity) => return Err(ReadOnlyExecutionCoreError::integrity()),
     };
@@ -326,6 +356,7 @@ where
 pub(crate) enum ProtectedReadError {
     Storage(StorageError),
     Refused,
+    PolicyDefect,
     Integrity,
 }
 
@@ -346,8 +377,10 @@ where
     let read = snapshots.read_decided_snapshot_group(vec![(request, Some(&mut decider))]);
     // The capability was proven before any row was read, so a refusal
     // answers before any read failure such as a read-state limit.
-    if matches!(decider.into_read().verdict, ObservationVerdict::Refused) {
-        return Err(ProtectedReadError::Refused);
+    match decider.into_read().verdict {
+        ObservationVerdict::Refused => return Err(ProtectedReadError::Refused),
+        ObservationVerdict::PolicyDefect => return Err(ProtectedReadError::PolicyDefect),
+        ObservationVerdict::Proceed(_) => {}
     }
     read.map_err(ProtectedReadError::Storage)?
         .pop()
@@ -1011,7 +1044,9 @@ contract ReadOnlyRows version 1 {
             ),
             (
                 StorageErrorKind::CorruptData,
-                ReadOnlyExecutionCoreErrorKind::InternalDefect,
+                ReadOnlyExecutionCoreErrorKind::StorageCorruption(
+                    riffdb_types::StorageCorruption::StoredRecordCorruption,
+                ),
                 true,
             ),
         ] {

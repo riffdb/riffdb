@@ -1690,3 +1690,108 @@ fn every_application_read_port_takes_a_policy_scoped_view() {
         "application export adapter must route row and event decisions through PolicyScopedView"
     );
 }
+
+/// `ADR-0428` decision 5: every `AuthoritativeReadinessFailure::Integrity`
+/// production call site across the workspace carries a typed
+/// `StorageCorruption` cause and comes only from the audited authoritative
+/// corruption sites.
+// req: RAP-017
+#[test]
+fn every_integrity_readiness_call_site_carries_a_typed_storage_corruption_cause() {
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    assert_eq!(
+        riffdb_service::StorageCorruption::ALL.len(),
+        5,
+        "StorageCorruption must enumerate all five ADR-0428 decision 5 causes"
+    );
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root");
+    let crates_dir = root.join("crates");
+    let mut rs_files = Vec::new();
+    for entry in std::fs::read_dir(&crates_dir)
+        .expect("read crates dir")
+        .flatten()
+    {
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut rs_files);
+        }
+    }
+    rs_files.sort();
+
+    // Files that define or match on `AuthoritativeReadinessFailure::Integrity`
+    // rather than invoking `fail_authoritative_readiness`.
+    let definition_and_match_files = [
+        "crates/riffdb-observability/src/metrics.rs",
+        "crates/riffdb-observability/src/service.rs",
+        "crates/riffdb-observability/src/tracing_layer.rs",
+        "crates/riffdb-server/src/runtime_support.rs",
+    ];
+
+    let mut observed_call_site_files = std::collections::BTreeMap::<String, usize>::new();
+    let needle = "AuthoritativeReadinessFailure::Integrity";
+    for path in rs_files {
+        let rel = path
+            .strip_prefix(root)
+            .expect("relative path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if definition_and_match_files.contains(&rel.as_str()) {
+            continue;
+        }
+        let full = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {rel}: {err}"));
+        let prod = strip_cfg_test_module(&full);
+        let mut rest = prod;
+        let mut count = 0usize;
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            assert!(
+                after.starts_with('('),
+                "untyped AuthoritativeReadinessFailure::Integrity in {rel}; every Integrity readiness site must carry a typed StorageCorruption cause"
+            );
+            count += 1;
+            rest = after;
+        }
+        if count > 0 {
+            observed_call_site_files.insert(rel, count);
+        }
+    }
+
+    let expected: std::collections::BTreeMap<String, usize> = [
+        ("crates/riffdb-server/src/notifications.rs", 5),
+        ("crates/riffdb-server/src/port_driver.rs", 2),
+        ("crates/riffdb-server/src/scrub_worker.rs", 1),
+        ("crates/riffdb-server/src/storage.rs", 1),
+        ("crates/riffdb-service/src/command_operations.rs", 1),
+        ("crates/riffdb-service/src/commit_operations.rs", 1),
+        ("crates/riffdb-service/src/contract_operations.rs", 1),
+        ("crates/riffdb-service/src/live_query.rs", 3),
+        ("crates/riffdb-service/src/maintenance_operations.rs", 4),
+        ("crates/riffdb-service/src/service.rs", 4),
+    ]
+    .into_iter()
+    .map(|(path, count)| (path.to_owned(), count))
+    .collect();
+
+    assert_eq!(
+        observed_call_site_files, expected,
+        "production AuthoritativeReadinessFailure::Integrity call sites changed; audit every site against ADR-0428 decision 5"
+    );
+}

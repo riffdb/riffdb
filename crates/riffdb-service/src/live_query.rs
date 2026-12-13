@@ -633,6 +633,12 @@ impl ServiceLiveQuerySubscription {
                         Err(LiveQueryTerminalReason::ServiceUnavailable)
                     }
                     Ok(AuthoritativeCommitNotification::CutoverDrain) => Ok(None),
+                    Err(AuthoritativeReadError::StorageCorruption(cause)) => {
+                        self.service.providers.health.fail_authoritative_readiness(
+                            crate::AuthoritativeReadinessFailure::Integrity(cause),
+                        );
+                        Err(LiveQueryTerminalReason::IntegrityFailure)
+                    }
                     Err(AuthoritativeReadError::Integrity) => {
                         Err(LiveQueryTerminalReason::IntegrityFailure)
                     }
@@ -677,7 +683,7 @@ impl ServiceLiveQuerySubscription {
         .await
         .map_err(map_live_wait)?
         .map_err(|_| LiveQueryTerminalReason::ServiceUnavailable)?
-        .map_err(map_live_read)?
+        .map_err(|error| map_live_read(&self.service, error))?
         .ok_or(LiveQueryTerminalReason::IntegrityFailure)?;
         if snapshot.sequence() != sequence {
             return Err(LiveQueryTerminalReason::IntegrityFailure);
@@ -730,7 +736,7 @@ impl ServiceLiveQuerySubscription {
                         QueryExecutionError::HiddenWorkCeiling => {
                             LiveQueryClosure::HiddenWorkCeiling
                         }
-                        other => map_live_execution(other).into(),
+                        other => map_live_execution(&self.service, other).into(),
                     });
                 }
             };
@@ -1427,6 +1433,9 @@ async fn establish_live_source(
     .await
     {
         Ok(Ok(Ok(source))) => Ok(source),
+        Ok(Ok(Err(AuthoritativeReadError::StorageCorruption(cause)))) => {
+            Err(service.storage_corruption_failure(OPERATION, cause))
+        }
         Ok(Ok(Err(_))) | Ok(Err(PortDriverStopped)) => {
             Err(PublicError::storage_unavailable().into())
         }
@@ -1468,10 +1477,19 @@ fn map_live_admission(error: PortAdmissionError) -> LiveQueryTerminalReason {
     }
 }
 
-fn map_live_read(error: AuthoritativeReadError) -> LiveQueryTerminalReason {
+fn map_live_read(
+    service: &RiffDbServiceInner,
+    error: AuthoritativeReadError,
+) -> LiveQueryTerminalReason {
     match error {
         AuthoritativeReadError::ContractMismatch { .. } => {
             LiveQueryTerminalReason::DefinitionChanged
+        }
+        AuthoritativeReadError::StorageCorruption(cause) => {
+            service.providers.health.fail_authoritative_readiness(
+                crate::AuthoritativeReadinessFailure::Integrity(cause),
+            );
+            LiveQueryTerminalReason::IntegrityFailure
         }
         AuthoritativeReadError::Integrity
         | AuthoritativeReadError::RequestDefect
@@ -1484,9 +1502,18 @@ fn map_live_read(error: AuthoritativeReadError) -> LiveQueryTerminalReason {
     }
 }
 
-fn map_live_execution(error: QueryExecutionError) -> LiveQueryTerminalReason {
+fn map_live_execution(
+    service: &RiffDbServiceInner,
+    error: QueryExecutionError,
+) -> LiveQueryTerminalReason {
     match error {
         QueryExecutionError::BackendUnavailable => LiveQueryTerminalReason::ServiceUnavailable,
+        QueryExecutionError::StorageCorruption(cause) => {
+            service.providers.health.fail_authoritative_readiness(
+                crate::AuthoritativeReadinessFailure::Integrity(cause),
+            );
+            LiveQueryTerminalReason::IntegrityFailure
+        }
         QueryExecutionError::BackendIntegrity
         | QueryExecutionError::MissingParameter { .. }
         | QueryExecutionError::InvalidParameter { .. }

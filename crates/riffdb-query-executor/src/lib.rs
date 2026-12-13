@@ -1349,7 +1349,9 @@ pub use page_budget::QueryExecutionFuel;
 pub enum QueryBackendFault {
     /// Transient unavailability that may clear without client restart.
     Unavailable,
-    /// Corrupt or invariant-violating durable state.
+    /// Authoritative storage corruption (`ADR-0428` decision 5).
+    StorageCorruption(riffdb_types::StorageCorruption),
+    /// Non-corruption policy, plan, or invariant defect.
     Integrity,
     /// A backend resource or semantic ceiling was exceeded.
     LimitExceeded,
@@ -1513,6 +1515,9 @@ pub trait QueryReadView: sealed_query_read_view::Sealed {
 fn map_view_error<V: QueryReadView>(view: &V, error: &V::Error) -> QueryExecutionError {
     match view.fault(error) {
         QueryBackendFault::Unavailable => QueryExecutionError::BackendUnavailable,
+        QueryBackendFault::StorageCorruption(cause) => {
+            QueryExecutionError::StorageCorruption(cause)
+        }
         QueryBackendFault::Integrity => QueryExecutionError::BackendIntegrity,
         QueryBackendFault::LimitExceeded => QueryExecutionError::BackendLimitExceeded,
         QueryBackendFault::HiddenWorkCeiling => QueryExecutionError::HiddenWorkCeiling,
@@ -2082,7 +2087,9 @@ pub enum QueryExecutionError {
     InvalidProgram,
     /// Engine adapter failed; its source is retained by the adapter, not here.
     BackendUnavailable,
-    /// Engine adapter reported corrupt or invariant-violating durable state.
+    /// Engine adapter detected authoritative storage corruption (`ADR-0428` decision 5).
+    StorageCorruption(riffdb_types::StorageCorruption),
+    /// Engine adapter reported a policy, plan, or non-corruption invariant defect.
     BackendIntegrity,
     /// Engine adapter reported a resource or semantic ceiling was exceeded.
     BackendLimitExceeded,

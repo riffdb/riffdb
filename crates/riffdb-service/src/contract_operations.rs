@@ -1618,16 +1618,10 @@ async fn finish_deployment_preparation_error(
         DeploymentPreparationDisposition::Unavailable => {
             Err(PublicError::storage_unavailable().into())
         }
-        DeploymentPreparationDisposition::Integrity => {
-            service
-                .providers
-                .health
-                .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::Integrity);
-            Err(service.internal_failure(
-                ServiceOperationV1::DeployContract,
-                InternalDefect::LowerIntegrity,
-            ))
-        }
+        DeploymentPreparationDisposition::Integrity => Err(service.storage_corruption_failure(
+            ServiceOperationV1::DeployContract,
+            crate::StorageCorruption::StoredRecordCorruption,
+        )),
     }
 }
 
@@ -1750,10 +1744,11 @@ async fn finish_control_plane_execution_failure(
             .health
             .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::CoordinatorFenced);
     } else if error.kind() == ControlPlaneExecutionErrorKind::InternalDefect {
-        service
-            .providers
-            .health
-            .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::Integrity);
+        service.providers.health.fail_authoritative_readiness(
+            crate::AuthoritativeReadinessFailure::Integrity(
+                crate::StorageCorruption::StoredRecordCorruption,
+            ),
+        );
     }
     if finish_phase(
         service,
@@ -1838,10 +1833,7 @@ fn map_unprotected_catalog_error(
         PublicError::storage_unavailable().into()
     } else {
         service
-            .providers
-            .health
-            .fail_authoritative_readiness(crate::AuthoritativeReadinessFailure::Integrity);
-        service.internal_failure(operation, InternalDefect::LowerIntegrity)
+            .storage_corruption_failure(operation, crate::StorageCorruption::StoredRecordCorruption)
     }
 }
 

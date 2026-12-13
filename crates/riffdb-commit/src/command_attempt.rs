@@ -1356,6 +1356,10 @@ pub(crate) enum CommandAttemptError {
     },
     /// A containable panic escaped deterministic runtime evaluation.
     EvaluationPanicked,
+    /// Observation or selection policy encountered a policy `Integrity` verdict
+    /// or relationship-plan defect (`ADR-0428` decision 5): fail only this
+    /// command without stopping the coordinator.
+    PolicyDefect,
     /// Independently checked semantic state was inconsistent.
     Integrity,
     /// Observation authority refused the command before evaluation
@@ -1387,6 +1391,7 @@ impl Error for CommandAttemptError {
             | Self::DuplicateTarget
             | Self::ContractMismatch { .. }
             | Self::EvaluationPanicked
+            | Self::PolicyDefect
             | Self::Integrity
             | Self::PolicyDenied => None,
         }
@@ -1526,9 +1531,13 @@ impl AcquiredCommandAttempt {
                         None => batch.read_transaction_local_snapshot(read_request),
                     })
                     .map_err(|error| {
-                        // Discovery and this read share one writer transaction, so
-                        // no visibility can change between them.
-                        if discovery_changed(&self.state) {
+                        if self.state.observation_read.as_ref().is_some_and(
+                            crate::command_observation_policy::ObservationRead::is_policy_defect,
+                        ) {
+                            CommandAttemptError::PolicyDefect
+                        } else if discovery_changed(&self.state) {
+                            // Discovery and this read share one writer transaction, so
+                            // no visibility can change between them.
                             CommandAttemptError::Integrity
                         } else {
                             CommandAttemptError::SnapshotRead(error)
@@ -1543,6 +1552,13 @@ impl AcquiredCommandAttempt {
                 Ok(snapshot)
             }
         }
+    }
+
+    pub(crate) fn has_policy_defect(&self) -> bool {
+        self.state
+            .observation_read
+            .as_ref()
+            .is_some_and(crate::command_observation_policy::ObservationRead::is_policy_defect)
     }
 
     /// Reads one published snapshot group for `attempts`, deciding each
@@ -1648,7 +1664,17 @@ fn read_published(
                 )
             })
     })
-    .map_err(CommandAttemptError::SnapshotRead)
+    .map_err(|error| {
+        if state
+            .observation_read
+            .as_ref()
+            .is_some_and(crate::command_observation_policy::ObservationRead::is_policy_defect)
+        {
+            CommandAttemptError::PolicyDefect
+        } else {
+            CommandAttemptError::SnapshotRead(error)
+        }
+    })
 }
 
 /// Acquires the compiler-derived conflict capability without reading state.
@@ -1904,6 +1930,7 @@ fn observation_authority(state: &mut PendingCommandAttempts) -> Result<(), Comma
             let selection_ceiling_reached = read.selection_ceiling_reached();
             match read.verdict {
                 ObservationVerdict::Refused => Err(CommandAttemptError::PolicyDenied),
+                ObservationVerdict::PolicyDefect => Err(CommandAttemptError::PolicyDefect),
                 ObservationVerdict::Proceed(decisions) => {
                     state.observation_decisions = decisions;
                     state.selection_ceiling_reached = selection_ceiling_reached;
