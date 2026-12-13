@@ -3377,7 +3377,7 @@ fn refresh_registered_tokenized_slots(
                 continue;
             }
         }
-        let prior_generation = {
+        let (prior_generation, has_prior_epoch) = {
             let mut state = slot.state.lock().map_err(|_| ())?;
             match &*state {
                 TokenizedTextSlotState::Ready(epochs) if epochs.is_fresh_at(head) => {
@@ -3394,15 +3394,18 @@ fn refresh_registered_tokenized_slots(
                         .map(TokenizedTextPartitionIndexV1::generation)
                         .ok_or(())?;
                     *state = TokenizedTextSlotState::Rebuilding(epochs);
-                    Some(generation)
+                    (Some(generation), true)
                 }
-                TokenizedTextSlotState::Rebuilding(epochs) => Some(
-                    epochs
-                        .current()
-                        .map(TokenizedTextPartitionIndexV1::generation)
-                        .ok_or(())?,
+                TokenizedTextSlotState::Rebuilding(epochs) => (
+                    Some(
+                        epochs
+                            .current()
+                            .map(TokenizedTextPartitionIndexV1::generation)
+                            .ok_or(())?,
+                    ),
+                    true,
                 ),
-                TokenizedTextSlotState::Building => None,
+                TokenizedTextSlotState::Building => (None, false),
                 TokenizedTextSlotState::Unavailable {
                     observed_head,
                     prior_generation,
@@ -3416,12 +3419,13 @@ fn refresh_registered_tokenized_slots(
                     }
                     let generation = *prior_generation;
                     *state = TokenizedTextSlotState::Building;
-                    Some(generation)
+                    (Some(generation), false)
                 }
                 TokenizedTextSlotState::IntegrityFailure => continue,
             }
         };
-        let result = rebuild_tokenized_slot(runtime, &slot, head, prior_generation);
+        let result =
+            rebuild_tokenized_slot(runtime, &slot, head, prior_generation, has_prior_epoch);
         let next_pin = capture_derived_source_pin(runtime, head, &slot.pin);
         let Ok(_publication) = slot.pin.publication() else {
             continue;
@@ -4076,11 +4080,42 @@ fn persist_checked_predicate_slot(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TokenizedRebuildWeight {
+    total_text_bytes: u64,
+    total_output_bytes: u64,
+}
+
+/// Strict mathematical lower bound on `TokenizedTextPartitionIndexV1::rebuild_admitted_v1`'s
+/// internal reservation (independent of `active_owners` or `has_prior_epoch`).
+/// Mirrors the unconditional `allocation_upper_bound` terms in
+/// `riffdb_projection::tokenized_text_admission::rebuild_maximum`:
+/// - `StandardV1 | EnglishStemV1`: `2 * 256 * (len * UNICODE_FOLD_V1_MAXIMUM_EXPANSION)`
+/// - `KeywordV1`: `2 * 6 * len`
+/// - `output`: `2 * output_len + 2 * (4 * output_len) = 10 * output_len`
+fn tokenized_rebuild_lower_bound(
+    analyzer: riffdb_types::TextAnalyzerV1,
+    weight: TokenizedRebuildWeight,
+) -> Option<u64> {
+    let text_lower = match analyzer {
+        riffdb_types::TextAnalyzerV1::KeywordV1 => weight.total_text_bytes.checked_mul(12)?,
+        riffdb_types::TextAnalyzerV1::StandardV1 | riffdb_types::TextAnalyzerV1::EnglishStemV1 => {
+            weight
+                .total_text_bytes
+                .checked_mul(u64::try_from(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION).ok()?)?
+                .checked_mul(512)?
+        }
+    };
+    let output_lower = weight.total_output_bytes.checked_mul(10)?;
+    text_lower.checked_add(output_lower)
+}
+
 fn rebuild_tokenized_slot(
     runtime: &ExactTextRuntime,
     slot: &CapturedProviderSlot<TokenizedTextSlot>,
     head: CommitSequence,
     prior_generation: Option<ProjectionGeneration>,
+    has_prior_epoch: bool,
 ) -> Result<Option<AdmittedTokenizedProvider>, RebuildFailure> {
     slot.pin
         .ensure_active()
@@ -4108,7 +4143,12 @@ fn rebuild_tokenized_slot(
         if recovered.frontier() == Some(head) {
             return Ok(Some(recovered));
         }
-        return rebuild_tokenized_slot(runtime, slot, head, Some(recovered.generation()));
+        // Release the stale checkpoint's owned bytes before rebuilding so it
+        // neither consumes budget nor marks `has_prior_epoch = true`.
+        let recovered_generation = recovered.generation();
+        drop(recovered);
+        drop(bytes);
+        return rebuild_tokenized_slot(runtime, slot, head, Some(recovered_generation), false);
     }
     let generation = runtime
         .generations
@@ -4127,12 +4167,12 @@ fn rebuild_tokenized_slot(
     .map_err(|_| RebuildFailure::Integrity)?;
     #[cfg(feature = "test-fixtures")]
     observe_test_point(TestPoint::FullPartitionRead, &slot.checkpoint, Some(head));
-    let rows = read_complete_tokenized_partition(
+    let (rows, weight) = read_complete_tokenized_partition(
         runtime,
         &slot.registration,
         head,
         generation,
-        prior_generation.is_some(),
+        has_prior_epoch,
         &slot.pin,
     )?;
     if rows.len() > riffdb_projection::MAX_TOKENIZED_DOCUMENTS_V1 {
@@ -4141,34 +4181,36 @@ fn rebuild_tokenized_slot(
     slot.pin
         .ensure_active()
         .map_err(|_| RebuildFailure::Transient)?;
+    let budget = &runtime.ownership_graph.budget;
+    let before_refusal_seq = budget.budget_refusal_seq();
     let provider = TokenizedTextPartitionIndexV1::rebuild_admitted_v1(
         &config,
         hash_partition_key(slot.registration.partition_key.as_bytes()),
         generation,
         head,
         &rows,
-        &runtime.ownership_graph.budget,
+        budget,
     )
     .map_err(|error| match error {
         TokenizedTextAdmissionErrorV1::CapacityUnavailable => {
-            let fixed_runtime_reserved = rows
-                .reserved_bytes()
-                .saturating_add(crate::exact_provider_checkpoint_custody::CUSTODY_WORK_BYTES);
-            if prior_generation.is_none()
-                && runtime
-                    .ownership_graph
-                    .budget
-                    .observation()
-                    .is_ok_and(|obs| {
-                        obs.reserved_bytes <= fixed_runtime_reserved
-                            && obs.active_owners <= 1
-                            && obs.retiring_owners == 0
-                    })
+            if let Ok(usable_limit) = budget.usable_limit_bytes()
+                && tokenized_rebuild_lower_bound(config.analyzer(), weight)
+                    .and_then(|lower| rows.reserved_bytes().checked_add(lower))
+                    .is_none_or(|needed| needed > usable_limit)
             {
-                RebuildFailure::Capacity(generation)
-            } else {
-                RebuildFailure::Transient
+                return RebuildFailure::Capacity(generation);
             }
+            if !has_prior_epoch
+                && let Some(snapshot) = budget.last_refusal_since(before_refusal_seq)
+            {
+                let fixed_runtime_reserved = rows
+                    .reserved_bytes()
+                    .saturating_add(crate::exact_provider_checkpoint_custody::CUSTODY_WORK_BYTES);
+                if snapshot.sole_owner && snapshot.reserved_bytes_floor <= fixed_runtime_reserved {
+                    return RebuildFailure::Capacity(generation);
+                }
+            }
+            RebuildFailure::Transient
         }
         TokenizedTextAdmissionErrorV1::Provider(
             riffdb_projection::TokenizedTextErrorV1::PartitionLimit
@@ -4200,7 +4242,13 @@ fn read_complete_tokenized_partition(
     generation: ProjectionGeneration,
     has_prior_epoch: bool,
     work: &crate::exact_provider_owner::ProviderPin,
-) -> Result<GuardedSourceRows<Vec<TokenizedTextMutationV1>>, RebuildFailure> {
+) -> Result<
+    (
+        GuardedSourceRows<Vec<TokenizedTextMutationV1>>,
+        TokenizedRebuildWeight,
+    ),
+    RebuildFailure,
+> {
     work.ensure_active()
         .map_err(|_| RebuildFailure::Transient)?;
     let mut row_work = SourceRowsWork::new_for_generation(
@@ -4278,6 +4326,8 @@ fn read_complete_tokenized_partition(
     let mut after = None;
     let mut hidden_candidates = 0_usize;
     let mut visible_candidates = 0_usize;
+    let mut max_page_rows = usize::from(REBUILD_PAGE_ROWS);
+    let mut weight = TokenizedRebuildWeight::default();
     row_work.reserve_tree::<EntityKey, (Vec<(FieldId, String)>, CanonicalRecord)>(1)?;
     let mut rows =
         BTreeMap::<riffdb_types::EntityKey, (Vec<(FieldId, String)>, CanonicalRecord)>::new();
@@ -4316,6 +4366,16 @@ fn read_complete_tokenized_partition(
                 .collect(),
         )
         .map_err(|_| RebuildFailure::Integrity)?;
+        let output_encoded = riffdb_types::canonical_record_encoded_len(&output)
+            .map_err(|_| RebuildFailure::Integrity)?;
+        for (_, text) in &fields {
+            weight.total_text_bytes = weight
+                .total_text_bytes
+                .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
+        }
+        weight.total_output_bytes = weight
+            .total_output_bytes
+            .saturating_add(u64::try_from(output_encoded).unwrap_or(u64::MAX));
         if output.len() != output_fields.len()
             || rows.insert(key.clone(), (fields, output)).is_some()
         {
@@ -4340,7 +4400,7 @@ fn read_complete_tokenized_partition(
         let projected_hidden_limit = MAX_PROJECTED_POLICY_CANDIDATES_V1;
         let page_rows = (projected_hidden_limit.saturating_sub(hidden_candidates))
             .min(MAX_PROJECTED_POLICY_CANDIDATES_V1 - visible_candidates + 1)
-            .min(usize::from(REBUILD_PAGE_ROWS));
+            .min(max_page_rows);
         let limit = u16::try_from(page_rows)
             .ok()
             .and_then(StorageScanLimit::new)
@@ -4348,7 +4408,7 @@ fn read_complete_tokenized_partition(
         let request = AuthoritativeEntityPartitionScanRequest::new(
             step.internal_entity_id(),
             prefix.clone(),
-            after,
+            after.clone(),
             limit,
         )
         .map_err(|_| RebuildFailure::Integrity)?;
@@ -4357,19 +4417,20 @@ fn read_complete_tokenized_partition(
             // Enumerate only keys. Policy evidence and admitted output are
             // read from the same pinned frontier; denied payloads never become
             // an owned source page or contribute to its byte limit.
-            let page = snapshot
-                .read_provider_entity_partition_keys_v1(&request, budget)
-                .map_err(|error| row_work.classify_storage_admission_error(error, generation))?;
+            let page = row_work.run_storage_admission(generation, 8 * 1024 * 1024, || {
+                snapshot.read_provider_entity_partition_keys_v1(&request, budget)
+            })?;
             let (keys, has_next) = &*page;
-            let admission = authorize_provider_projected_candidates(
-                &snapshot,
-                work,
-                budget,
-                step.internal_entity_id(),
-                keys,
-                policy,
-            )
-            .map_err(|error| row_work.classify_storage_admission_error(error, generation))?;
+            let admission = row_work.run_storage_admission(generation, 16 * 1024 * 1024, || {
+                authorize_provider_projected_candidates(
+                    &snapshot,
+                    work,
+                    budget,
+                    step.internal_entity_id(),
+                    keys,
+                    policy,
+                )
+            })?;
             for key in keys {
                 if !admission.admits(key) {
                     hidden_candidates += 1;
@@ -4388,9 +4449,10 @@ fn read_complete_tokenized_partition(
                     .map_err(|_| RebuildFailure::Transient)?;
                 let target = EntityTarget::new(step.internal_entity_id(), key.clone())
                     .map_err(|_| RebuildFailure::Integrity)?;
-                let record = snapshot
-                    .read_provider_entity_record_v1(&target, budget)
-                    .map_err(|error| row_work.classify_storage_admission_error(error, generation))?
+                let record = row_work
+                    .run_storage_admission(generation, 32 * 1024 * 1024, || {
+                        snapshot.read_provider_entity_record_v1(&target, budget)
+                    })?
                     .ok_or(RebuildFailure::Integrity)?;
                 retain(&mut row_work, &record)?;
             }
@@ -4402,9 +4464,36 @@ fn read_complete_tokenized_partition(
             policy
                 .authorize_unprotected_projected_admission(step.internal_entity_id())
                 .map_err(|_| RebuildFailure::Integrity)?;
-            let page = snapshot
-                .read_provider_entity_partition_records_v1(&request, budget)
-                .map_err(|error| row_work.classify_storage_admission_error(error, generation))?;
+            let before_page_seq = budget.budget_refusal_seq();
+            let read_page = || snapshot.read_provider_entity_partition_records_v1(&request, budget);
+            let page = match read_page() {
+                Ok(page) => page,
+                Err(error)
+                    if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+                        && page_rows > 1
+                        && budget.last_refusal_since(before_page_seq).is_some() =>
+                {
+                    // Narrow the unprotected scan page down toward 1 row so a
+                    // large-row page buffer does not mask either remaining rows
+                    // that do fit or exact whole-budget classification on the
+                    // individual row that exceeds the provider budget.
+                    max_page_rows = (page_rows / 2).max(1);
+                    continue;
+                }
+                Err(error) => {
+                    let first = row_work.classify_storage_admission_error(
+                        error,
+                        generation,
+                        before_page_seq,
+                        32 * 1024 * 1024,
+                    );
+                    if matches!(first, RebuildFailure::Capacity(_)) {
+                        row_work.run_storage_admission(generation, 32 * 1024 * 1024, read_page)?
+                    } else {
+                        return Err(first);
+                    }
+                }
+            };
             for source in page.records() {
                 visible_candidates += 1;
                 if visible_candidates > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
@@ -4430,7 +4519,7 @@ fn read_complete_tokenized_partition(
             })
         })
         .collect::<Result<Vec<_>, RebuildFailure>>()?;
-    Ok(row_work.guard(mutations))
+    Ok((row_work.guard(mutations), weight))
 }
 
 fn rebuild_nullable_predicate_slot(
@@ -6472,6 +6561,78 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
             decode_activation_checkpoint(&unknown, &slot, 11),
             Err(RebuildFailure::Integrity)
         );
+    }
+
+    // req: FTS-007
+    #[test]
+    fn tokenized_transient_backoff_doubles_to_cap_and_resets_on_head_advance() {
+        let head1 = CommitSequence::new(10).unwrap();
+        let head2 = CommitSequence::new(11).unwrap();
+        let base = Instant::now();
+        let expected_ms = [25_u64, 50, 100, 200, 400, 800, 1_000, 1_000];
+        let mut state: Option<TokenizedTransientBackoff> = None;
+        for (idx, ms) in expected_ms.iter().enumerate() {
+            let next = TokenizedTransientBackoff::next(state, head1, base);
+            assert_eq!(next.attempts, u32::try_from(idx + 1).unwrap());
+            assert_eq!(
+                next.retry_after.duration_since(base),
+                Duration::from_millis(*ms)
+            );
+            assert!(next.is_cooling_down(head1, base + Duration::from_millis(*ms - 1)));
+            assert!(!next.is_cooling_down(head1, base + Duration::from_millis(*ms)));
+            // Advancing to a new commit head clears cooldown immediately.
+            assert!(!next.is_cooling_down(head2, base));
+            state = Some(next);
+        }
+        // Advancing head resets attempt count back to 1 (25 ms).
+        let reset = TokenizedTransientBackoff::next(state, head2, base);
+        assert_eq!(reset.attempts, 1);
+        assert_eq!(
+            reset.retry_after.duration_since(base),
+            Duration::from_millis(25)
+        );
+        // Saturated attempt counter stays capped cleanly without overflow.
+        let saturated = TokenizedTransientBackoff::next(
+            Some(TokenizedTransientBackoff {
+                head: head1,
+                attempts: u32::MAX,
+                retry_after: base,
+            }),
+            head1,
+            base,
+        );
+        assert_eq!(saturated.attempts, u32::MAX);
+        assert_eq!(
+            saturated.retry_after.duration_since(base),
+            TOKENIZED_TRANSIENT_BACKOFF_MAX
+        );
+    }
+
+    // req: FTS-007
+    #[test]
+    fn tokenized_rebuild_lower_bound_detects_over_budget_analyzer_work() {
+        // 1,000 docs * 10 KiB = 10 MiB text under StandardV1 expands past 1 GiB
+        // inside `rebuild_admitted_v1` even though `SourceRowsWork` fits easily.
+        let over = tokenized_rebuild_lower_bound(
+            riffdb_types::TextAnalyzerV1::StandardV1,
+            TokenizedRebuildWeight {
+                total_text_bytes: 1_000 * 10 * 1024,
+                total_output_bytes: 1_000 * 64,
+            },
+        )
+        .unwrap();
+        assert!(over > riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES);
+
+        // Small partition stays strictly below the 1 GiB budget.
+        let small = tokenized_rebuild_lower_bound(
+            riffdb_types::TextAnalyzerV1::StandardV1,
+            TokenizedRebuildWeight {
+                total_text_bytes: 64 * 64,
+                total_output_bytes: 64 * 128,
+            },
+        )
+        .unwrap();
+        assert!(small < riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES / 10);
     }
 }
 

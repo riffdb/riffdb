@@ -281,3 +281,79 @@ fn reserve_tokenized_row_bounds_native_memory_and_reaches_visible_cutoff() {
     drop(cutoff_work);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
 }
+
+// req: FTS-007
+#[test]
+fn classify_storage_admission_error_avoids_toctou_and_non_budget_false_positives() {
+    let budget = ProviderBudget::new();
+    let generation = ProjectionGeneration::first();
+    let custody = budget
+        .reserve(crate::exact_provider_checkpoint_custody::CUSTODY_WORK_BYTES)
+        .unwrap();
+    let unavailable = riffdb_storage_api::StorageError::new(
+        riffdb_storage_api::StorageErrorKind::Unavailable,
+        None,
+    );
+
+    // 1. Non-budget `StorageErrorKind::Unavailable` near the 1 GiB ceiling
+    //    (965 MiB owned, zero `budget.reserve()` refusals since `before_seq`)
+    //    must stay `Transient`.
+    let near_full = budget.reserve(965 * 1024 * 1024).unwrap().commit().unwrap();
+    let work = SourceRowsWork::new_for_generation(&budget, generation, false).unwrap();
+    let before_seq = budget.budget_refusal_seq();
+    assert!(matches!(
+        work.classify_storage_admission_error(
+            unavailable.clone(),
+            generation,
+            before_seq,
+            64 * 1024
+        ),
+        RebuildFailure::Transient
+    ));
+    drop(work);
+    drop(near_full);
+
+    // 2. Transient competing reservation causes a `budget.reserve()` refusal
+    //    and drops before `classify_storage_admission_error` runs (TOCTOU
+    //    schedule): the atomic `BudgetRefusalSnapshot` captured under the
+    //    `Accounting` lock recorded the competing reservation's bytes, so it
+    //    stays `Transient` even after `competitor` drops!
+    let work = SourceRowsWork::new_for_generation(&budget, generation, false).unwrap();
+    let before_seq = budget.budget_refusal_seq();
+    let competitor = budget
+        .reserve(EXACT_PROVIDER_BUDGET_BYTES - 16 * 1024 * 1024)
+        .unwrap();
+    assert!(budget.reserve(32 * 1024 * 1024).is_err());
+    drop(competitor);
+    assert!(matches!(
+        work.classify_storage_admission_error(
+            unavailable.clone(),
+            generation,
+            before_seq,
+            64 * 1024
+        ),
+        RebuildFailure::Transient
+    ));
+    drop(work);
+
+    // 3. Genuine sole-rebuild exhaustion (only this rebuild's pinned snapshot +
+    //    `row_work` + `CUSTODY_WORK_BYTES`) where `budget.reserve(32 MiB)`
+    //    fails under sole ownership -> `Capacity`.
+    let sole_snapshot = budget
+        .reserve(EXACT_PROVIDER_BUDGET_BYTES - 16 * 1024 * 1024)
+        .unwrap()
+        .commit()
+        .unwrap();
+    let work = SourceRowsWork::new_for_generation(&budget, generation, false).unwrap();
+    let before_seq = budget.budget_refusal_seq();
+    assert!(budget.reserve(32 * 1024 * 1024).is_err());
+    assert!(matches!(
+        work.classify_storage_admission_error(unavailable, generation, before_seq, 64 * 1024),
+        RebuildFailure::Capacity(found_gen) if found_gen == generation
+    ));
+    drop(work);
+    drop(sole_snapshot);
+    drop(custody);
+    assert_eq!(budget.observation().unwrap().owned_bytes, 0);
+    assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
+}

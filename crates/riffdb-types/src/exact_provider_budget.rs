@@ -14,6 +14,25 @@ pub use source_work::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BudgetUnavailable;
 
+/// Atomic snapshot of accounting counters captured under the same lock that
+/// refused a reservation, avoiding TOCTOU races between failure and classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BudgetReserveFailure {
+    pub usable_limit_bytes: u64,
+    pub counters: BudgetObservation,
+    pub refused: bool,
+}
+
+/// Atomic summary of a capacity-refused `reserve()` call captured under the
+/// `Accounting` lock at the exact instant of refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BudgetRefusalSnapshot {
+    /// True iff `active_owners <= 1 && retiring_owners == 0` at refusal time.
+    pub sole_owner: bool,
+    /// Lower bound on `counters.reserved_bytes` at refusal time (64 KiB floor).
+    pub reserved_bytes_floor: u64,
+}
+
 /// Contains only bounded counters. Identities and paths never enter accounting.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BudgetObservation {
@@ -50,6 +69,12 @@ struct Accounting {
     counters: BudgetObservation,
     refused: bool,
     source_worker_claimed: bool,
+    // Fits in the 6-byte alignment padding before `peak_admitted_bytes` so
+    // `size_of::<BudgetOwner>()` stays unchanged.
+    // Bit 15: `sole_owner` (`active_owners <= 1 && retiring_owners == 0`).
+    // Bits 0..15: `counters.reserved_bytes / 65_536` (clamped to 32,767 = ~2 GiB).
+    last_refusal_meta: u16,
+    budget_refusal_seq: u32,
     // Historical aggregate admission, including the fixed accountant owner.
     // Kept outside BudgetObservation: releasing all work restores that baseline.
     peak_admitted_bytes: u64,
@@ -132,6 +157,8 @@ impl ProviderBudget {
                 },
                 refused: false,
                 source_worker_claimed: false,
+                last_refusal_meta: 0,
+                budget_refusal_seq: 0,
                 peak_admitted_bytes: fixed_owner_bytes,
             }),
             provider_control: SharedPhysicalOwnershipCell::new(),
@@ -141,25 +168,57 @@ impl ProviderBudget {
     /// Caller supplies a conservative maximum including allocation capacities
     /// and ownership overhead, before allocating provider/checkpoint/scratch data.
     pub fn reserve(&self, bytes: u64) -> Result<Reservation, BudgetUnavailable> {
-        let mut accounting = self.0.lock().map_err(|_| BudgetUnavailable)?;
-        if accounting.refused || bytes == 0 {
-            return Err(BudgetUnavailable);
-        }
+        self.try_reserve_observed(bytes)
+            .map_err(|_| BudgetUnavailable)
+    }
+
+    /// Attempts a reservation like `reserve`, returning the exact accounting
+    /// snapshot captured under the same lock if admission fails.
+    pub fn try_reserve_observed(&self, bytes: u64) -> Result<Reservation, BudgetReserveFailure> {
+        let mut accounting = self.0.lock().map_err(|_| BudgetReserveFailure {
+            usable_limit_bytes: 0,
+            counters: BudgetObservation::default(),
+            refused: true,
+        })?;
+        let usable_limit_bytes = accounting
+            .limit
+            .saturating_sub(accounting.counters.fixed_owner_bytes);
         let counters = accounting.counters;
-        let reserved = counters
-            .reserved_bytes
-            .checked_add(bytes)
-            .ok_or(BudgetUnavailable)?;
-        let total = reserved
+        if accounting.refused || bytes == 0 {
+            return Err(BudgetReserveFailure {
+                usable_limit_bytes,
+                counters,
+                refused: accounting.refused,
+            });
+        }
+        let record_capacity_refusal = |accounting: &mut Accounting| {
+            accounting.budget_refusal_seq = accounting.budget_refusal_seq.wrapping_add(1);
+            let sole_owner_bit =
+                u16::from(counters.active_owners <= 1 && counters.retiring_owners == 0) << 15;
+            let reserved_64k = u16::try_from(counters.reserved_bytes / 65_536)
+                .unwrap_or(0x7FFF)
+                .min(0x7FFF);
+            accounting.last_refusal_meta = sole_owner_bit | reserved_64k;
+            BudgetReserveFailure {
+                usable_limit_bytes,
+                counters,
+                refused: false,
+            }
+        };
+        let Some(reserved) = counters.reserved_bytes.checked_add(bytes) else {
+            return Err(record_capacity_refusal(&mut accounting));
+        };
+        let Some(total) = reserved
             .checked_add(counters.owned_bytes)
             .and_then(|bytes| bytes.checked_add(counters.fixed_owner_bytes))
-            .ok_or(BudgetUnavailable)?;
-        let reservations = counters
-            .reservations
-            .checked_add(1)
-            .ok_or(BudgetUnavailable)?;
+        else {
+            return Err(record_capacity_refusal(&mut accounting));
+        };
+        let Some(reservations) = counters.reservations.checked_add(1) else {
+            return Err(record_capacity_refusal(&mut accounting));
+        };
         if total > accounting.limit {
-            return Err(BudgetUnavailable);
+            return Err(record_capacity_refusal(&mut accounting));
         }
         accounting.counters.reserved_bytes = reserved;
         accounting.counters.reservations = reservations;
@@ -170,6 +229,29 @@ impl ProviderBudget {
             budget: self.clone(),
             bytes,
             live: true,
+        })
+    }
+
+    /// Monotonic wrapping sequence number of capacity-refused `reserve()` calls.
+    pub fn budget_refusal_seq(&self) -> u32 {
+        self.0
+            .lock()
+            .map(|accounting| accounting.budget_refusal_seq)
+            .unwrap_or(0)
+    }
+
+    /// If a capacity-refused `reserve()` occurred since `before_seq`, returns
+    /// the atomic metadata captured under the `Accounting` lock at refusal time.
+    pub fn last_refusal_since(&self, before_seq: u32) -> Option<BudgetRefusalSnapshot> {
+        let accounting = self.0.lock().ok()?;
+        if accounting.refused || accounting.budget_refusal_seq == before_seq {
+            return None;
+        }
+        let sole_owner = (accounting.last_refusal_meta & 0x8000) != 0;
+        let reserved_bytes_floor = u64::from(accounting.last_refusal_meta & 0x7FFF) * 65_536;
+        Some(BudgetRefusalSnapshot {
+            sole_owner,
+            reserved_bytes_floor,
         })
     }
 
@@ -1307,6 +1389,19 @@ mod tests {
         assert_eq!(ours.reserved_bytes(), 200);
         drop(ours);
         drop(other);
+
+        // Atomic failure observation captures the competing reservation under
+        // the same lock without changing peak.
+        let before_seq = budget.budget_refusal_seq();
+        let competitor = budget.reserve(800).unwrap();
+        let failure = budget.try_reserve_observed(200).err().unwrap();
+        assert!(!failure.refused);
+        assert_eq!(failure.usable_limit_bytes, 896);
+        assert_eq!(failure.counters.reserved_bytes, 800);
+        let snap = budget.last_refusal_since(before_seq).unwrap();
+        assert!(snap.sole_owner);
+        assert_eq!(snap.reserved_bytes_floor, 0);
+        drop(competitor);
     }
 }
 

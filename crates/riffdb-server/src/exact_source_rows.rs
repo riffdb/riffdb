@@ -2,7 +2,7 @@
 use super::*;
 use riffdb_types::{
     OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1, OwnedCapacityInspectionV1,
-    exact_provider_budget_v1::{ProviderBudget, Reservation},
+    exact_provider_budget_v1::{BudgetReserveFailure, ProviderBudget, Reservation},
 };
 use std::{
     mem::{align_of, size_of},
@@ -71,11 +71,10 @@ impl SourceRowsWork {
         has_prior_epoch: bool,
     ) -> Result<Self, RebuildFailure> {
         let initial = OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1 + 32 * 1024;
-        let work = budget.reserve(initial).map_err(|_| {
+        let work = budget.try_reserve_observed(initial).map_err(|failure| {
             if let Some(generation) = generation
-                && budget
-                    .usable_limit_bytes()
-                    .is_ok_and(|usable| initial > usable)
+                && !failure.refused
+                && initial > failure.usable_limit_bytes
             {
                 RebuildFailure::Capacity(generation)
             } else {
@@ -90,51 +89,90 @@ impl SourceRowsWork {
         })
     }
 
-    fn sole_rebuild_exhausted(&self) -> bool {
-        // The exact-provider runtime holds one permanent `CUSTODY_WORK_BYTES`
-        // reservation for checkpoint directory custody across the daemon's
-        // lifetime; exclude that fixed runtime overhead when checking whether
-        // any other work is competing for the shared provider budget.
+    fn classify_observed_failure(
+        &self,
+        requested_bytes: u64,
+        failure: BudgetReserveFailure,
+    ) -> RebuildFailure {
+        let Some(generation) = self.generation else {
+            return RebuildFailure::Transient;
+        };
+        if failure.refused {
+            return RebuildFailure::Transient;
+        }
+        // 1. This rebuild's own accumulated row work plus the requested bytes
+        //    cannot fit inside the whole usable provider budget regardless of
+        //    what other work exists.
+        let self_exceeds_whole_budget = self
+            .work
+            .reserved_bytes()
+            .checked_add(requested_bytes)
+            .is_none_or(|needed| needed > failure.usable_limit_bytes);
+        if self_exceeds_whole_budget {
+            return RebuildFailure::Capacity(generation);
+        }
+        // 2. Atomic sole-rebuild check using the counters captured under the
+        //    exact same accounting lock that refused admission: when no other
+        //    reservations (beyond the daemon's fixed `CUSTODY_WORK_BYTES`), no
+        //    other provider owners, and no prior epoch on this slot exist, AND
+        //    `reserved + owned + requested` strictly exceeds `usable_limit`,
+        //    every admitted byte belongs to this single rebuild.
         let fixed_runtime_reserved = self
             .work
             .reserved_bytes()
             .saturating_add(crate::exact_provider_checkpoint_custody::CUSTODY_WORK_BYTES);
-        !self.has_prior_epoch
-            && self.budget.observation().is_ok_and(|obs| {
-                obs.reserved_bytes <= fixed_runtime_reserved
-                    && obs.active_owners <= 1
-                    && obs.retiring_owners == 0
-            })
+        let sole_exceeds_whole_budget = !self.has_prior_epoch
+            && failure.counters.reserved_bytes <= fixed_runtime_reserved
+            && failure.counters.active_owners <= 1
+            && failure.counters.retiring_owners == 0
+            && failure
+                .counters
+                .reserved_bytes
+                .checked_add(failure.counters.owned_bytes)
+                .and_then(|used| used.checked_add(requested_bytes))
+                .is_none_or(|total| total > failure.usable_limit_bytes);
+        if sole_exceeds_whole_budget {
+            return RebuildFailure::Capacity(generation);
+        }
+        RebuildFailure::Transient
     }
 
     pub(super) fn classify_storage_admission_error(
         &self,
         error: riffdb_storage_api::StorageError,
         generation: ProjectionGeneration,
+        before_refusal_seq: u32,
+        call_scratch_cap: u64,
     ) -> RebuildFailure {
         match error.kind() {
             riffdb_storage_api::StorageErrorKind::LimitExceeded => {
                 RebuildFailure::Capacity(generation)
             }
             riffdb_storage_api::StorageErrorKind::Unavailable => {
-                // Storage reads (key page, policy admission, or record load)
-                // map `BudgetUnavailable` to `StorageErrorKind::Unavailable`.
-                // When this rebuild is the sole owner of all admitted bytes
-                // and less than one scan window remains in the whole budget,
-                // retrying at the same frontier cannot succeed.
-                const STORAGE_READ_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
-                let near_whole_budget = self
-                    .budget
-                    .usable_limit_bytes()
-                    .ok()
-                    .zip(self.budget.observation().ok())
-                    .is_some_and(|(usable_limit, obs)| {
-                        obs.reserved_bytes
-                            .saturating_add(obs.owned_bytes)
-                            .saturating_add(STORAGE_READ_HEADROOM_BYTES)
-                            >= usable_limit
-                    });
-                if self.sole_rebuild_exhausted() && near_whole_budget {
+                // Only classify as `Capacity` when a real `ProviderBudget`
+                // refusal occurred during this storage call AND the atomic
+                // snapshot captured under the `Accounting` lock at refusal time
+                // confirms sole ownership (`active_owners <= 1`,
+                // `retiring_owners == 0`, `!has_prior_epoch`) with no competing
+                // reservation beyond this call's bounded scratch.
+                let Some(snapshot) = self.budget.last_refusal_since(before_refusal_seq) else {
+                    return RebuildFailure::Transient;
+                };
+                let fixed_runtime_reserved = self
+                    .work
+                    .reserved_bytes()
+                    .saturating_add(crate::exact_provider_checkpoint_custody::CUSTODY_WORK_BYTES);
+                let max_expected_reserved = fixed_runtime_reserved.saturating_add(call_scratch_cap);
+                let post_unwind_sole = self.budget.observation().is_ok_and(|obs| {
+                    obs.reserved_bytes <= fixed_runtime_reserved
+                        && obs.active_owners <= 1
+                        && obs.retiring_owners == 0
+                });
+                if !self.has_prior_epoch
+                    && snapshot.sole_owner
+                    && snapshot.reserved_bytes_floor <= max_expected_reserved
+                    && post_unwind_sole
+                {
                     RebuildFailure::Capacity(generation)
                 } else {
                     RebuildFailure::Transient
@@ -144,21 +182,42 @@ impl SourceRowsWork {
         }
     }
 
-    fn classify_reservation_failure(&self, requested_bytes: u64) -> RebuildFailure {
-        let Some(generation) = self.generation else {
-            return RebuildFailure::Transient;
-        };
-        let Ok(usable_limit) = self.budget.usable_limit_bytes() else {
-            return RebuildFailure::Transient;
-        };
-        let exceeds_whole_budget = match self.work.reserved_bytes().checked_add(requested_bytes) {
-            Some(total_needed) => total_needed > usable_limit,
-            None => true,
-        };
-        if exceeds_whole_budget || self.sole_rebuild_exhausted() {
-            return RebuildFailure::Capacity(generation);
+    /// Runs a fallible storage admission call with a 1-shot confirmation retry
+    /// whenever the first failure looks like sole-rebuild budget exhaustion,
+    /// eliminating any sub-scratch transient contention flake without masking
+    /// genuine whole-budget refusal.
+    pub(super) fn run_storage_admission<T>(
+        &self,
+        generation: ProjectionGeneration,
+        call_scratch_cap: u64,
+        mut op: impl FnMut() -> Result<T, riffdb_storage_api::StorageError>,
+    ) -> Result<T, RebuildFailure> {
+        let before_seq = self.budget.budget_refusal_seq();
+        match op() {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let first = self.classify_storage_admission_error(
+                    error,
+                    generation,
+                    before_seq,
+                    call_scratch_cap,
+                );
+                if matches!(first, RebuildFailure::Capacity(_)) {
+                    let retry_seq = self.budget.budget_refusal_seq();
+                    match op() {
+                        Ok(value) => Ok(value),
+                        Err(retry_error) => Err(self.classify_storage_admission_error(
+                            retry_error,
+                            generation,
+                            retry_seq,
+                            call_scratch_cap,
+                        )),
+                    }
+                } else {
+                    Err(first)
+                }
+            }
         }
-        RebuildFailure::Transient
     }
 
     fn classify_overflow(&self) -> RebuildFailure {
@@ -169,8 +228,8 @@ impl SourceRowsWork {
     fn grow(&mut self, bytes: u64) -> Result<(), RebuildFailure> {
         let additional = self
             .budget
-            .reserve(bytes)
-            .map_err(|_| self.classify_reservation_failure(bytes))?;
+            .try_reserve_observed(bytes)
+            .map_err(|failure| self.classify_observed_failure(bytes, failure))?;
         self.work
             .absorb(additional)
             .map_err(|_| RebuildFailure::Transient)

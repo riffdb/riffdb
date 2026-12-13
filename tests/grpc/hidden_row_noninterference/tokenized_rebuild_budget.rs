@@ -48,6 +48,7 @@ const CONTENTION_REPRO_BOOT: &str = "wp1033-contention-repro";
 const ATTEMPT_EVENT_SOCKET: &str = "wp1033-attempts.sock";
 const PRESSURE_CONTROL_SOCKET: &str = "wp1033-pressure.sock";
 const CUTOFF_VIOLATION_FILE: &str = "wp1033-cutoff-violation.txt";
+const CUTOFF_WITNESS_FILE: &str = "wp1033-cutoff-witness.txt";
 const CONTENTION_PAUSED_SOCKET: &str = "wp1033-paused.sock";
 const CONTENTION_RELEASE_SOCKET: &str = "wp1033-release.sock";
 
@@ -67,10 +68,11 @@ fn notify_socket(path: &Path, byte: u8) {
 }
 
 /// Installs child-process fixture probes for `WP-1033` proofs when booted under
-/// one of the `wp1033-*` harness directories. Returns `Ok(true)` if a `WP-1033`
-/// probe owns this child boot so the default `reserve_fixture_provider_work`
-/// hook does not collide on `OnceLock` probes.
-pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
+/// one of the `wp1033-*` harness directories. Returns `Ok(Some(work))` if a
+/// `WP-1033` probe owns this child boot (returning any baseline `Reservation`
+/// for `main` to hold cleanly without leaking) so the default
+/// `reserve_fixture_provider_work` hook does not collide on `OnceLock` probes.
+pub(super) fn install_child_wp1033_probes() -> TestResult<Option<Option<Reservation>>> {
     if let Some(dir) = boot_dir_contains(OVER_BUDGET_BOOT) {
         let event_sock = dir.join(ATTEMPT_EVENT_SOCKET);
         assert!(riffdb_server::test_fixtures::install_exact_provider_probe(
@@ -84,7 +86,7 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
                 _ => {}
             }
         ));
-        return Ok(true);
+        return Ok(Some(None));
     }
 
     if let Some(dir) = boot_dir_contains(TRANSIENT_PRESSURE_BOOT) {
@@ -133,17 +135,19 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
                 _ => {}
             }
         ));
-        return Ok(true);
+        return Ok(Some(None));
     }
 
     if let Some(dir) = boot_dir_contains(VISIBLE_CUTOFF_BOOT) {
         let violation_file = dir.join(CUTOFF_VIOLATION_FILE);
+        let witness_file = dir.join(CUTOFF_WITNESS_FILE);
         let event_sock = dir.join(ATTEMPT_EVENT_SOCKET);
         // Trailing hidden rows in this test have `row_id >= 100_001` (encoded in
         // big-endian u64 at the final 8 bytes of the entity key). Any policy
         // probe of a row >= 100_001 means the page cap failed to stop at the
         // 100,001st visible row (`row_id == 100_000`)!
         let recorded = Arc::new(AtomicBool::new(false));
+        let witnessed = Arc::new(AtomicBool::new(false));
         assert!(riffdb_storage_redb::install_entity_materialization_probe(
             move |target, projection| {
                 let key_bytes = target.key().as_bytes();
@@ -163,14 +167,17 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
                         &violation_file,
                         format!("probed hidden row_id={row_id} past visible cutoff via {kind}"),
                     );
-                } else if row_id == 100_000
-                    && projection.is_none()
-                    && !recorded.swap(true, Ordering::AcqRel)
-                {
-                    let _ = fs::write(
-                        &violation_file,
-                        "fully materialized excess visible row_id=100000 instead of refusing before load",
-                    );
+                } else if row_id == 100_000 {
+                    if projection.is_some() {
+                        if !witnessed.swap(true, Ordering::AcqRel) {
+                            let _ = fs::write(&witness_file, "probed row_id=100000");
+                        }
+                    } else if !recorded.swap(true, Ordering::AcqRel) {
+                        let _ = fs::write(
+                            &violation_file,
+                            "fully materialized excess visible row_id=100000 instead of refusing before load",
+                        );
+                    }
                 }
             }
         ));
@@ -185,7 +192,7 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
                 _ => {}
             }
         ));
-        return Ok(true);
+        return Ok(Some(None));
     }
 
     if let Some(dir) = boot_dir_contains(CONTENTION_REPRO_BOOT) {
@@ -196,19 +203,23 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
         let release_listener = StdUnixListener::bind(&release_sock)?;
         let release_listener = Arc::new(std::sync::Mutex::new(release_listener));
         // Hold the exact same baseline reservation as `reserve_fixture_provider_work`,
-        // and on the 2nd policy-read probe call (during Iteration 2's concurrent rebuild
+        // and on the 3rd policy-read probe call (during Iteration 2's concurrent rebuild
         // of Slot 1), pause while holding the policy-read squeeze until the test releases
-        // `release_sock`!
-        let _baseline: Reservation =
+        // `release_sock`, then disarm the squeeze so Slot 2's recovery cannot race with
+        // an additional Slot 1 rebuild!
+        let baseline: Reservation =
             riffdb_server::test_fixtures::reserve_exact_provider_fixture_work(
                 EXACT_PROVIDER_BUDGET_BYTES - 128 * 1024 * 1024,
             )
             .map_err(|_| "failed to hold baseline contention work")?;
-        std::mem::forget(_baseline);
         let probe_calls = Arc::new(AtomicU64::new(0));
+        let squeeze_active = Arc::new(AtomicBool::new(true));
         assert!(
             riffdb_server::test_fixtures::install_exact_provider_policy_read_probe(
                 move |budget, page_allowance| {
+                    if !squeeze_active.load(Ordering::Acquire) {
+                        return None;
+                    }
                     let call_no = probe_calls.fetch_add(1, Ordering::AcqRel) + 1;
                     let pressure = budget.observation().ok().and_then(|census| {
                         budget
@@ -239,6 +250,7 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
                             let mut buf = [0_u8; 1];
                             let _ = conn.read(&mut buf);
                         }
+                        squeeze_active.store(false, Ordering::Release);
                     }
                     pressure
                 }
@@ -251,10 +263,10 @@ pub(super) fn install_child_wp1033_probes() -> TestResult<bool> {
                 }
             }
         ));
-        return Ok(true);
+        return Ok(Some(Some(baseline)));
     }
 
-    Ok(false)
+    Ok(None)
 }
 
 async fn accept_event_byte(
@@ -367,12 +379,7 @@ pub(super) async fn tokenized_over_budget_partition_answers_query_unavailable_in
             .into());
         }
         // Drain any pending rebuild-attempt notifications without blocking indefinitely.
-        while let Ok(Ok(ev)) = tokio::time::timeout(
-            Duration::from_millis(50),
-            accept_event_byte(&events, Duration::from_millis(50)),
-        )
-        .await
-        {
+        while let Ok(ev) = accept_event_byte(&events, Duration::from_millis(50)).await {
             if ev == b'R' {
                 rebuild_attempts += 1;
             }
@@ -675,10 +682,23 @@ pub(super) async fn protected_text_visible_cutoff_stops_at_exact_boundary() -> T
             .with_maximum_attempts(one_attempt()),
     )?;
 
-    // Register slot -> worker scans 100,000 visible rows + 1 probe key -> BoundExceeded
-    // -> ResponseTooLarge without probing any trailing hidden row (`100_001..100_011`)
+    // Register slot -> assert initial query validates inputs cleanly and returns
+    // FreshnessUnsatisfied, then worker scans 100,000 visible rows + 1 probe key
+    // -> BoundExceeded without probing any trailing hidden row (`100_001..100_011`)
     // or loading row `100_000`'s full record!
-    let _ = h.stable.execute_named_query(query.clone(), &caller).await;
+    let initial = h.stable.execute_named_query(query.clone(), &caller).await;
+    if !matches!(
+        &initial,
+        Err(err) if err.semantic_error().is_some_and(|e| {
+            e.code() == riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied
+        })
+    ) {
+        return Err(format!(
+            "expected initial FreshnessUnsatisfied to register visible-cutoff slot, got {initial:?}"
+        )
+        .into());
+    }
+    let mut saw_full_read = false;
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if Instant::now() > deadline {
@@ -686,19 +706,20 @@ pub(super) async fn protected_text_visible_cutoff_stops_at_exact_boundary() -> T
                 "visible-cutoff boundary partition never settled to ResponseTooLarge".into(),
             );
         }
-        let _ = tokio::time::timeout(
-            Duration::from_millis(100),
-            accept_event_byte(&events, Duration::from_millis(100)),
-        )
-        .await;
+        if let Ok(ev) = accept_event_byte(&events, Duration::from_millis(100)).await
+            && ev == b'R'
+        {
+            saw_full_read = true;
+        }
         match h.stable.execute_named_query(query.clone(), &caller).await {
             // `TokenizedTextSlotState::BoundExceeded` maps to
             // `ExactTextProjectionPortError::ResponseTooLarge` (`RDB-LIMIT-0102`),
             // which `symbolic_query_tokenized.rs` currently routes through
             // `application_validation_failure` (downgrading the hint to `InputInvalid`
-            // until that service-crate mapping is fixed in a follow-up). Both
-            // codes prove the slot settled to `BoundExceeded` (not `Ready`,
-            // `Unavailable`, or infinite `FreshnessUnsatisfied`).
+            // until that service-crate mapping is fixed in a follow-up). We also
+            // assert `saw_full_read` and the positive `row_id == 100_000`
+            // policy-probe witness below so a spurious `InputInvalid` before
+            // provider execution can never false-pass this regression.
             Err(err)
                 if err.semantic_error().is_some_and(|e| {
                     matches!(
@@ -708,6 +729,17 @@ pub(super) async fn protected_text_visible_cutoff_stops_at_exact_boundary() -> T
                     )
                 }) =>
             {
+                if !saw_full_read {
+                    return Err(
+                        "visible-cutoff query refused before any FullPartitionRead ran".into(),
+                    );
+                }
+                let witness_path = h.temp.path.join(CUTOFF_WITNESS_FILE);
+                if !witness_path.exists() {
+                    return Err(
+                        "visible-cutoff scan never observed the row_id=100000 policy probe".into(),
+                    );
+                }
                 let violation_path = h.temp.path.join(CUTOFF_VIOLATION_FILE);
                 if violation_path.exists() {
                     let msg = fs::read_to_string(&violation_path)?;

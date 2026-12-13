@@ -1050,22 +1050,18 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        let wp1033_owned = match tokenized_rebuild_budget::install_child_wp1033_probes() {
-            Ok(owned) => owned,
-            Err(error) => {
-                eprintln!("wp1033 probes: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let _fixture_provider_work = if wp1033_owned {
-            None
-        } else {
-            match regressions::reserve_fixture_provider_work() {
+        let _fixture_provider_work = match tokenized_rebuild_budget::install_child_wp1033_probes() {
+            Ok(Some(work)) => work,
+            Ok(None) => match regressions::reserve_fixture_provider_work() {
                 Ok(work) => work,
                 Err(error) => {
                     eprintln!("fixture provider work: {error}");
                     return ExitCode::FAILURE;
                 }
+            },
+            Err(error) => {
+                eprintln!("wp1033 probes: {error}");
+                return ExitCode::FAILURE;
             }
         };
         return riffdb_server::riffdbd_main();
