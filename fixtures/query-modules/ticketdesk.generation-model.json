@@ -6727,10 +6727,10 @@
               "wire_name": "title"
             },
             {
-              "encode": "wire_enum(Clone::clone(&self.status))",
+              "encode": "wire_enum(self.status.as_str().to_owned())",
               "enum_type": "TicketStatus",
               "name": "status",
-              "type": "String",
+              "type": "TicketStatus",
               "wire_name": "status"
             },
             {
@@ -7297,11 +7297,11 @@
               "type": "String"
             },
             {
-              "decode": "decode_wire_enum(take_wire_field(&mut fields, 2)?)?",
-              "encode": "wire_enum(Clone::clone(&value.status))",
+              "decode": "TicketStatus::from_name(&decode_wire_enum(take_wire_field(&mut fields, 2)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?",
+              "encode": "wire_enum(value.status.as_str().to_owned())",
               "id": 2,
               "name": "status",
-              "type": "String"
+              "type": "TicketStatus"
             },
             {
               "decode": "decode_wire_uuid(take_wire_field(&mut fields, 3)?)?",
@@ -7627,7 +7627,7 @@
                 "field": "reporter_id"
               },
               {
-                "expression": "if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, \"Open\") => \"Open\".to_owned(), (1, 2, \"Closed\") => \"Closed\".to_owned(), (1, 3, \"InProgress\") => \"InProgress\".to_owned(), _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); }",
+                "expression": "if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, \"Open\") => TicketStatus::Open, (1, 2, \"Closed\") => TicketStatus::Closed, (1, 3, \"InProgress\") => TicketStatus::InProgress, _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); }",
                 "field": "status"
               },
               {
@@ -7668,7 +7668,7 @@
               "wire_name": "project_id"
             },
             {
-              "expression": "ApplicationValue::Enum(self.0.status)",
+              "expression": "ApplicationValue::Enum(self.0.status.as_str().to_owned())",
               "wire_name": "status"
             }
           ],
@@ -7687,7 +7687,7 @@
               },
               {
                 "name": "status",
-                "type": "String"
+                "type": "TicketStatus"
               }
             ],
             "name": "BoardPage200Params",
@@ -7720,7 +7720,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -7766,7 +7766,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "reporter_id",
@@ -7813,7 +7813,7 @@
                 "field": "reporter_id"
               },
               {
-                "expression": "if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, \"Open\") => \"Open\".to_owned(), (1, 2, \"Closed\") => \"Closed\".to_owned(), (1, 3, \"InProgress\") => \"InProgress\".to_owned(), _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); }",
+                "expression": "if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, \"Open\") => TicketStatus::Open, (1, 2, \"Closed\") => TicketStatus::Closed, (1, 3, \"InProgress\") => TicketStatus::InProgress, _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); }",
                 "field": "status"
               },
               {
@@ -7854,7 +7854,7 @@
               "wire_name": "project_id"
             },
             {
-              "expression": "ApplicationValue::Enum(self.0.status)",
+              "expression": "ApplicationValue::Enum(self.0.status.as_str().to_owned())",
               "wire_name": "status"
             }
           ],
@@ -7873,7 +7873,7 @@
               },
               {
                 "name": "status",
-                "type": "String"
+                "type": "TicketStatus"
               }
             ],
             "name": "BoardPage450Params",
@@ -7906,7 +7906,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -7952,7 +7952,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "reporter_id",
@@ -7999,7 +7999,7 @@
                 "field": "reporter_id"
               },
               {
-                "expression": "if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, \"Open\") => \"Open\".to_owned(), (1, 2, \"Closed\") => \"Closed\".to_owned(), (1, 3, \"InProgress\") => \"InProgress\".to_owned(), _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); }",
+                "expression": "if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, \"Open\") => TicketStatus::Open, (1, 2, \"Closed\") => TicketStatus::Closed, (1, 3, \"InProgress\") => TicketStatus::InProgress, _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); }",
                 "field": "status"
               },
               {
@@ -8040,7 +8040,7 @@
               "wire_name": "project_id"
             },
             {
-              "expression": "ApplicationValue::Enum(self.0.status)",
+              "expression": "ApplicationValue::Enum(self.0.status.as_str().to_owned())",
               "wire_name": "status"
             }
           ],
@@ -8059,7 +8059,7 @@
               },
               {
                 "name": "status",
-                "type": "String"
+                "type": "TicketStatus"
               }
             ],
             "name": "BoardPage50Params",
@@ -8092,7 +8092,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -8138,7 +8138,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "reporter_id",
@@ -8219,7 +8219,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -8265,7 +8265,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "reporter_id",
@@ -8571,7 +8571,7 @@
               "wire_name": "project_id"
             },
             {
-              "expression": "ApplicationValue::List(self.0.statuses.into_iter().map(ApplicationValue::Enum).collect())",
+              "expression": "ApplicationValue::List(self.0.statuses.into_iter().map(|value| ApplicationValue::Enum(value.as_str().to_owned())).collect())",
               "wire_name": "statuses"
             },
             {
@@ -8599,7 +8599,7 @@
               },
               {
                 "name": "statuses",
-                "type": "Vec<String>"
+                "type": "Vec<TicketStatus>"
               },
               {
                 "name": "after",
@@ -8640,7 +8640,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -8690,7 +8690,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "updated_at",
@@ -8735,7 +8735,7 @@
               "wire_name": "assignee_id"
             },
             {
-              "expression": "ApplicationValue::List(self.0.statuses.into_iter().map(ApplicationValue::Enum).collect())",
+              "expression": "ApplicationValue::List(self.0.statuses.into_iter().map(|value| ApplicationValue::Enum(value.as_str().to_owned())).collect())",
               "wire_name": "statuses"
             },
             {
@@ -8763,7 +8763,7 @@
               },
               {
                 "name": "statuses",
-                "type": "Vec<String>"
+                "type": "Vec<TicketStatus>"
               },
               {
                 "name": "after",
@@ -8804,7 +8804,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -8854,7 +8854,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "updated_at",
@@ -8998,7 +8998,7 @@
               "wire_name": "project_id"
             },
             {
-              "expression": "ApplicationValue::Enum(self.0.status)",
+              "expression": "ApplicationValue::Enum(self.0.status.as_str().to_owned())",
               "wire_name": "status"
             }
           ],
@@ -9017,7 +9017,7 @@
               },
               {
                 "name": "status",
-                "type": "String"
+                "type": "TicketStatus"
               }
             ],
             "name": "ProjectSummaryParams",
@@ -9064,7 +9064,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -9117,7 +9117,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "updated_at",
@@ -9233,7 +9233,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -9392,7 +9392,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "created_at",
@@ -9627,7 +9627,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -9786,7 +9786,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "created_at",
@@ -9993,7 +9993,7 @@
                       "name": "title"
                     },
                     {
-                      "expression": "application_enum(take_application_value(&mut record.fields, \"status\")?)?",
+                      "expression": "TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, \"status\")?)?).ok_or(ApplicationClientError::InvalidResponse)?",
                       "name": "status"
                     },
                     {
@@ -10047,7 +10047,7 @@
                       },
                       {
                         "name": "status",
-                        "type": "String"
+                        "type": "TicketStatus"
                       },
                       {
                         "name": "updated_at",

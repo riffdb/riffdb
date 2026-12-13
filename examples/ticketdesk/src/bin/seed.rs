@@ -116,14 +116,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let ticket_id = uuid(40_000 + ticket_number);
                 // Open / InProgress / Closed so enum coverage is complete.
                 let status = match ticket % 3 {
-                    0 => "Closed",
-                    1 => "InProgress",
-                    _ => "Open",
+                    0 => riffdb_ticketdesk::TicketStatus::Closed,
+                    1 => riffdb_ticketdesk::TicketStatus::InProgress,
+                    _ => riffdb_ticketdesk::TicketStatus::Open,
                 };
                 ticketdesk
                     .create_ticket(CreateTicketInput {
                         title: format!("Ticket {organization}-{project}-{ticket}"),
-                        status: status.to_owned(),
+                        status,
                         project_id: project_id.clone(),
                         ticket_id: ticket_id.clone(),
                         assignee_id: users[ticket % users.len()].clone(),
@@ -190,7 +190,7 @@ async fn verify_named_pages(
         .list_tickets(ListTicketsParams {
             organization_id: organization_id.clone(),
             project_id: project_id.clone(),
-            statuses: vec!["Open".to_owned()],
+            statuses: vec![riffdb_ticketdesk::TicketStatus::Open],
             after: None,
             limit: 25,
         })
@@ -242,7 +242,7 @@ async fn verify_named_pages(
         .project_summary(ProjectSummaryParams {
             organization_id: organization_id.clone(),
             project_id: project_id.clone(),
-            status: "Open".to_owned(),
+            status: riffdb_ticketdesk::TicketStatus::Open,
         })
         .await?
     else {
@@ -326,7 +326,7 @@ async fn verify_named_pages(
         .project_summary(ProjectSummaryParams {
             organization_id,
             project_id: uuid(39_999),
-            status: "Open".to_owned(),
+            status: riffdb_ticketdesk::TicketStatus::Open,
         })
         .await?
     else {

@@ -224,6 +224,38 @@ riffdb dev --exec 'riffdb --endpoint "$RIFFDB_ENDPOINT" --credential-file "$RIFF
 Next step: follow [Your First Application](getting-started/FIRST-APPLICATION.md)
 to build a complete application from scratch.
 
+## Standalone Operator Bootstrap & Capability Permissions
+
+When running `riffdbd` directly (outside `cargo riffdb bootstrap --user`), mint
+the initial operator credential with `riffdb capability bootstrap --operator`:
+
+```bash
+riffdb --endpoint https://127.0.0.1:7443 \
+  --tls-trust-root "$PWD/tls/ca.pem" \
+  --database default \
+  capability bootstrap --operator \
+  --generate "$PWD/bootstrap.material" \
+  --bearer-output "$PWD/admin.credential"
+```
+
+When issuing narrower credentials via `riffdb capability create --request <file.json>`,
+every entry in `grant.permissions` must use a closed `type` from the table below:
+
+| Permission `type` | Extra required fields | Purpose |
+|---|---|---|
+| `validate_contract`, `read_contract`, `deploy_contract` | *(none)* | Validate, read, and deploy contracts, query modules, reactive modules, and `retire-before` |
+| `migrate_contract` | `contract_lineage` | Preflight, apply, pause, resume, abort, and inspect contract migrations |
+| `install_application` | `contract_lineage` | Run installation campaigns for a lineage |
+| `create_capability`, `revoke_capability`, `administer_capabilities` | *(none)* | Mint, revoke, and list capabilities / bind application roles |
+| `read_health`, `read_statistics` | *(none)* | Health checks and server statistics |
+| `invoke_command`, `read_entity`, `scan_index`, `explain_command` | `contract_lineage`, `stable_id` | Direct contract command/entity/index operations |
+| `execute_named_query`, `explain_named_query` | `contract_lineage`, `query_module_hash`, `query_name` | Named RiffQL queries |
+| `application_role_identity` | `application_role_hash` | Role-bound application credentials (`riffdb role bind`) |
+| `read_commit`, `scan_commits`, `subscribe_commits`, `read_provenance`, `inspect_outbox` | *(none)* | Commit log, provenance, and outbox inspection |
+| `inspect_vector_state`, `replicate_changelog`, `fence_replication_primary` | *(none)* | Vector inspection and replication administration |
+
+*(Note: `deploy_contract` already authorizes deploying query and reactive modules; there is no separate `deploy_query_module` permission type.)*
+
 ## License
 
 RiffDB is available under either the MIT License or the Apache License, Version

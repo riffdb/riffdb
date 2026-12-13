@@ -3244,13 +3244,12 @@ pub(crate) fn create_application(
     let module =
         QueryModule::compile(candidate, &contract).map_err(|_| ScaffoldError::CompileQuery)?;
     let python_generation_path = format!("src/{}/generated.py", application.replace('-', "_"));
-    let generation = json!({
-        "go": "generated/go/client.go",
-        "mcp": "generated/mcp/tools.json",
-        "python": python_generation_path,
-        "rust": "generated/rust/client.rs",
-        "typescript": "generated/typescript/client.ts",
-    });
+    let generation = match language {
+        ScaffoldLanguage::Rust => json!({ "rust": "generated/rust/client.rs" }),
+        ScaffoldLanguage::Go => json!({ "go": "generated/go/client.go" }),
+        ScaffoldLanguage::Typescript => json!({ "typescript": "generated/typescript/client.ts" }),
+        ScaffoldLanguage::Python => json!({ "python": python_generation_path }),
+    };
     let application_source = serde_json::to_string(&json!({
         "application": application,
         "contract": {
@@ -3276,15 +3275,21 @@ pub(crate) fn create_application(
             "event_streams": [],
             "name": role_name,
             "queries": ["ItemPage"],
+            "row_policies": [],
             "tenant_scope": "global",
             "watch_queries": [],
         }],
-        "schema": "riffdb.application-source/v5",
+        "schema": "riffdb.application-source/v7",
         "seed_inputs": ["riffdb/seed/01-CreateItem.jsonl"],
     }))
     .map_err(|_| ScaffoldError::ApplicationSource)?;
     let source = ApplicationSourceManifest::parse(&application_source)
         .map_err(|_| ScaffoldError::ApplicationSource)?;
+    let canonical_val: serde_json::Value = serde_json::from_slice(source.canonical_bytes())
+        .map_err(|_| ScaffoldError::ApplicationSource)?;
+    let mut pretty_source =
+        serde_json::to_vec_pretty(&canonical_val).map_err(|_| ScaffoldError::ApplicationSource)?;
+    pretty_source.push(b'\n');
     let manifest = source
         .exact_manifest_v2(&contract, std::slice::from_ref(&module), &[])
         .map_err(|_| ScaffoldError::IdentityMismatch)?;
@@ -3297,27 +3302,6 @@ pub(crate) fn create_application(
         &[],
     )
     .map_err(|_| ScaffoldError::CompileRole)?;
-    let tools = generate_mcp_tools(&module).map_err(|_| ScaffoldError::GenerateMcp)?;
-    let sdk_tools =
-        generate_sdk_only_query_tools(&module).map_err(|_| ScaffoldError::GenerateMcp)?;
-    let commands =
-        generate_mcp_commands(&module, &contract).map_err(|_| ScaffoldError::GenerateMcp)?;
-    let vector_tools = generate_vector_inspection_tools(&module, &contract)
-        .map_err(|_| ScaffoldError::GenerateMcp)?;
-    let generated_mcp = render_mcp_manifest(
-        &manifest,
-        &contract,
-        &tools,
-        &sdk_tools,
-        &commands,
-        &[],
-        &vector_tools,
-    )?;
-    let generated_rust = generate_rust_client(&module, &contract);
-    let generated_typescript = generate_typescript_client(&module, &contract);
-    let generated_go = generate_go_application_client(&module, &contract, &[]);
-    let generated_python =
-        generate_python_client(&module, &contract).map_err(|_| ScaffoldError::GeneratePython)?;
     let mut artifacts = vec![
         GeneratedApplicationArtifact::new(
             GeneratedApplicationArtifactKind::Manifest,
@@ -3325,54 +3309,78 @@ pub(crate) fn create_application(
             manifest.canonical_bytes(),
         )
         .map_err(|_| ScaffoldError::ApplicationLock)?,
-        GeneratedApplicationArtifact::new(
-            GeneratedApplicationArtifactKind::Rust,
-            source
+    ];
+    let (binding_path, binding_contents) = match language {
+        ScaffoldLanguage::Rust => {
+            let path = source
                 .generation()
                 .rust()
-                .ok_or(ScaffoldError::ApplicationSource)?,
-            generated_rust.as_bytes(),
-        )
-        .map_err(|_| ScaffoldError::ApplicationLock)?,
-        GeneratedApplicationArtifact::new(
-            GeneratedApplicationArtifactKind::TypeScript,
-            source
+                .ok_or(ScaffoldError::ApplicationSource)?
+                .to_owned();
+            let contents = generate_rust_client(&module, &contract);
+            artifacts.push(
+                GeneratedApplicationArtifact::new(
+                    GeneratedApplicationArtifactKind::Rust,
+                    &path,
+                    contents.as_bytes(),
+                )
+                .map_err(|_| ScaffoldError::ApplicationLock)?,
+            );
+            (path, contents)
+        }
+        ScaffoldLanguage::Typescript => {
+            let path = source
                 .generation()
                 .typescript()
-                .ok_or(ScaffoldError::ApplicationSource)?,
-            generated_typescript.as_bytes(),
-        )
-        .map_err(|_| ScaffoldError::ApplicationLock)?,
-        GeneratedApplicationArtifact::new(
-            GeneratedApplicationArtifactKind::Go,
-            source
+                .ok_or(ScaffoldError::ApplicationSource)?
+                .to_owned();
+            let contents = generate_typescript_client(&module, &contract);
+            artifacts.push(
+                GeneratedApplicationArtifact::new(
+                    GeneratedApplicationArtifactKind::TypeScript,
+                    &path,
+                    contents.as_bytes(),
+                )
+                .map_err(|_| ScaffoldError::ApplicationLock)?,
+            );
+            (path, contents)
+        }
+        ScaffoldLanguage::Go => {
+            let path = source
                 .generation()
                 .go()
-                .ok_or(ScaffoldError::ApplicationSource)?,
-            generated_go.as_bytes(),
-        )
-        .map_err(|_| ScaffoldError::ApplicationLock)?,
-        GeneratedApplicationArtifact::new(
-            GeneratedApplicationArtifactKind::Mcp,
-            source
-                .generation()
-                .mcp()
-                .ok_or(ScaffoldError::ApplicationSource)?,
-            generated_mcp.as_bytes(),
-        )
-        .map_err(|_| ScaffoldError::ApplicationLock)?,
-    ];
-    artifacts.push(
-        GeneratedApplicationArtifact::new(
-            GeneratedApplicationArtifactKind::Python,
-            source
+                .ok_or(ScaffoldError::ApplicationSource)?
+                .to_owned();
+            let contents = generate_go_application_client(&module, &contract, &[]);
+            artifacts.push(
+                GeneratedApplicationArtifact::new(
+                    GeneratedApplicationArtifactKind::Go,
+                    &path,
+                    contents.as_bytes(),
+                )
+                .map_err(|_| ScaffoldError::ApplicationLock)?,
+            );
+            (path, contents)
+        }
+        ScaffoldLanguage::Python => {
+            let path = source
                 .generation()
                 .python()
-                .ok_or(ScaffoldError::ApplicationSource)?,
-            generated_python.as_bytes(),
-        )
-        .map_err(|_| ScaffoldError::ApplicationLock)?,
-    );
+                .ok_or(ScaffoldError::ApplicationSource)?
+                .to_owned();
+            let contents = generate_python_client(&module, &contract)
+                .map_err(|_| ScaffoldError::GeneratePython)?;
+            artifacts.push(
+                GeneratedApplicationArtifact::new(
+                    GeneratedApplicationArtifactKind::Python,
+                    &path,
+                    contents.as_bytes(),
+                )
+                .map_err(|_| ScaffoldError::ApplicationLock)?,
+            );
+            (path, contents)
+        }
+    };
     artifacts.push(
         GeneratedApplicationArtifact::new(
             GeneratedApplicationArtifactKind::ContractBundle,
@@ -3381,7 +3389,7 @@ pub(crate) fn create_application(
         )
         .map_err(|_| ScaffoldError::ApplicationLock)?,
     );
-    let lock = ApplicationLock::compile_v6(
+    let lock = ApplicationLock::compile_v8(
         &source,
         &manifest,
         &contract,
@@ -3410,14 +3418,11 @@ pub(crate) fn create_application(
         &module_client,
         &contract_source,
         &query_source,
-        source.canonical_bytes(),
+        &pretty_source,
         lock.canonical_bytes(),
         manifest.canonical_bytes(),
-        &generated_rust,
-        &generated_typescript,
-        &generated_go,
-        &generated_python,
-        &generated_mcp,
+        &binding_path,
+        &binding_contents,
         contract.canonical_bytes(),
     )
     .and_then(|()| {
@@ -3760,11 +3765,8 @@ fn write_repository(
     application_source: &[u8],
     application_lock: &[u8],
     exact_manifest: &[u8],
-    generated_rust: &str,
-    generated_typescript: &str,
-    generated_go: &str,
-    generated_python: &str,
-    generated_mcp: &str,
+    binding_path: &str,
+    binding_contents: &str,
     contract_bundle: &[u8],
 ) -> Result<(), ScaffoldError> {
     write_file(root, "riffdb/contract.riff", contract_source.as_bytes())?;
@@ -3788,17 +3790,8 @@ fn write_repository(
     write_file(root, "riffdb.application.json", application_source)?;
     write_file(root, DEFAULT_LOCK_PATH, application_lock)?;
     write_file(root, EXACT_MANIFEST_PATH, exact_manifest)?;
-    write_file(root, "generated/rust/client.rs", generated_rust.as_bytes())?;
-    write_file(
-        root,
-        "generated/typescript/client.ts",
-        generated_typescript.as_bytes(),
-    )?;
-    write_file(root, "generated/go/client.go", generated_go.as_bytes())?;
-    write_file(root, "generated/mcp/tools.json", generated_mcp.as_bytes())?;
+    write_file(root, binding_path, binding_contents.as_bytes())?;
     write_file(root, CONTRACT_BUNDLE_ARTIFACT_PATH, contract_bundle)?;
-    let path = format!("src/{}/generated.py", application.replace('-', "_"));
-    write_file(root, &path, generated_python.as_bytes())?;
     write_file(
         root,
         "README.md",
@@ -5194,6 +5187,17 @@ mod tests {
             tempfile::TempDir::with_prefix("riffdb-wp779-v6-test-").expect("scratch directory");
         let base = parent.path().join("app");
         create_application("v6-catalog", ScaffoldLanguage::Rust, &base).expect("scaffold");
+        let source_path = base.join("riffdb.application.json");
+        let mut source: serde_json::Value =
+            serde_json::from_slice(&fs::read(&source_path).expect("source JSON"))
+                .expect("source value");
+        source["generation"]["mcp"] = json!("generated/mcp/tools.json");
+        fs::write(
+            &source_path,
+            serde_json::to_vec(&source).expect("updated source"),
+        )
+        .expect("write source with mcp");
+        write_application_lock(&source_path, None).expect("write lock with mcp");
         let catalog: serde_json::Value = serde_json::from_slice(
             &fs::read(base.join("generated/mcp/tools.json")).expect("generated MCP catalog"),
         )
@@ -5784,11 +5788,17 @@ mod tests {
         let generation = legacy["generation"].as_object_mut().expect("generation");
         generation.remove("go");
         generation.remove("python");
+        generation.insert(
+            "typescript".to_owned(),
+            json!("generated/typescript/client.ts"),
+        );
+        generation.insert("mcp".to_owned(), json!("generated/mcp/tools.json"));
         for role in legacy["roles"].as_array_mut().expect("roles") {
             let role = role.as_object_mut().expect("role");
             role.remove("agent_subscriptions");
             role.remove("event_streams");
             role.remove("watch_queries");
+            role.remove("row_policies");
         }
         let legacy = ApplicationSourceManifest::parse(
             &serde_json::to_string(&legacy).expect("legacy source"),
@@ -5830,6 +5840,15 @@ mod tests {
         let base = parent.path().join("app");
         create_application("collision-app", ScaffoldLanguage::Rust, &base).expect("scaffold");
         let source_path = base.join("riffdb.application.json");
+        let mut source: serde_json::Value =
+            serde_json::from_slice(&fs::read(&source_path).expect("source JSON"))
+                .expect("source value");
+        source["generation"]["python"] = json!("src/collision_app/generated.py");
+        fs::write(
+            &source_path,
+            serde_json::to_vec(&source).expect("source with python"),
+        )
+        .expect("write source with python");
         let contract_path = base.join("riffdb/contract.riff");
         let contract = fs::read_to_string(&contract_path).expect("contract");
         let contract = contract.replace(
@@ -5912,8 +5931,6 @@ mod tests {
             "generated/riffdb.application.exact.json",
             "generated/riffdb.contract.bundle",
             "generated/rust/client.rs",
-            "generated/typescript/client.ts",
-            "generated/mcp/tools.json",
         ] {
             assert_eq!(
                 fs::read(first.join(relative)).expect("first file"),
@@ -5930,8 +5947,9 @@ mod tests {
         let authoring = fs::read_to_string(first.join("AUTHORING.md")).expect("authoring guide");
         assert!(authoring.contains("exactMoney(\"USD\", \"25.00\")"));
         assert!(authoring.contains("application code never decodes transport JSON"));
-        let source = fs::read(first.join("riffdb.application.json")).expect("source");
-        ApplicationSourceManifest::decode_canonical(&source).expect("canonical source");
+        let source_text =
+            fs::read_to_string(first.join("riffdb.application.json")).expect("source");
+        ApplicationSourceManifest::parse(&source_text).expect("valid pretty source");
         let lock = fs::read(first.join(DEFAULT_LOCK_PATH)).expect("lock");
         ApplicationLock::decode_canonical(&lock).expect("canonical lock");
         check_application_lock(&first.join("riffdb.application.json"), None).expect("check");
@@ -5957,13 +5975,13 @@ mod tests {
             tempfile::TempDir::with_prefix("riffdb-new-test-go-").expect("scratch directory");
         let base = parent.path().join("app");
         create_application("order-desk", ScaffoldLanguage::Go, &base).expect("Go scaffold");
-        let source = ApplicationSourceManifest::decode_canonical(
-            &fs::read(base.join("riffdb.application.json")).expect("source"),
+        let source = ApplicationSourceManifest::parse(
+            &fs::read_to_string(base.join("riffdb.application.json")).expect("source"),
         )
-        .expect("canonical source");
+        .expect("valid v7 source");
         assert_eq!(
             source.schema(),
-            riffdb_query_module::APPLICATION_SOURCE_SCHEMA_V5
+            riffdb_query_module::APPLICATION_SOURCE_SCHEMA_V7
         );
         assert_eq!(source.generation().go(), Some("generated/go/client.go"));
         let lock = ApplicationLock::decode_canonical(
@@ -5972,7 +5990,7 @@ mod tests {
         .expect("canonical lock");
         assert_eq!(
             lock.schema(),
-            riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6
+            riffdb_query_module::APPLICATION_LOCK_SCHEMA_V8
         );
         for required in [
             "go.mod",
@@ -6214,11 +6232,14 @@ mod tests {
             b"substituted\n"
         );
 
-        let source_without_seed = fs::read_to_string(&source).expect("source").replace(
-            r#""seed_inputs":["riffdb/seed/01-CreateItem.jsonl"]"#,
-            r#""seed_inputs":[]"#,
-        );
-        fs::write(&source, source_without_seed).expect("remove seed plan");
+        let mut source_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&source).expect("source")).expect("source json");
+        source_json["seed_inputs"] = json!([]);
+        fs::write(
+            &source,
+            serde_json::to_vec_pretty(&source_json).expect("source without seed"),
+        )
+        .expect("remove seed plan");
         let status = check_application_sources(&source).expect("seedless source-only check");
         assert!(matches!(status, ApplicationCheckStatus::SourceOnly { .. }));
         assert_eq!(status.seed_input_count(), 0);
@@ -6423,6 +6444,8 @@ mod tests {
         source["schema"] = json!(riffdb_query_module::APPLICATION_SOURCE_SCHEMA_V3);
         source["contract"]["version"] = json!(2);
         source["generation"]["python"] = json!("generated/python/client.py");
+        source["generation"]["typescript"] = json!("generated/typescript/client.ts");
+        source["generation"]["mcp"] = json!("generated/mcp/tools.json");
         source["generation"]
             .as_object_mut()
             .expect("generation")
@@ -6436,6 +6459,7 @@ mod tests {
             role.remove("agent_subscriptions");
             role.remove("event_streams");
             role.remove("watch_queries");
+            role.remove("row_policies");
         }
         source["migrations"] = json!([{
             "parent_bundle": "retained/v1.bundle",

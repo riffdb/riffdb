@@ -7,6 +7,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 installation_root="$(cd "$script_dir/.." && pwd)"
 application_root=
 role=application
+tenant_id=
 watch=0
 run=0
 exec_cmd=
@@ -20,6 +21,7 @@ seed_concurrency=8
 while (($#)); do
     case "$1" in
         --role) role="${2:-}"; shift 2 ;;
+        --tenant) tenant_id="${2:-}"; shift 2 ;;
         --application-root) application_root="${2:-}"; shift 2 ;;
         --watch) watch=1; shift ;;
         --run) run=1; shift ;;
@@ -35,7 +37,7 @@ while (($#)); do
         --seed) seed_builtin=1; shift ;;
         --seed-concurrency) seed_concurrency="${2:-}"; shift 2 ;;
         *)
-            echo "usage: riffdb-dev [--application-root DIR] [--role application|ROLE] [--watch|--run|--exec CMD] [--reset] [--go-runner-package PATH] [--seed] [--seed-dir DIR] [--seed-concurrency 1..8] [--acceptance]" >&2
+            echo "usage: riffdb-dev [--application-root DIR] [--role application|ROLE] [--tenant TENANT_ID] [--watch|--run|--exec CMD] [--reset] [--go-runner-package PATH] [--seed] [--seed-dir DIR] [--seed-concurrency 1..8] [--acceptance]" >&2
             exit 2
             ;;
     esac
@@ -222,19 +224,21 @@ validate_run_configuration() {
 validate_run_configuration
 
 driver_runner=0
-if ((run)) && [[ -f "$application_root/package.json" || -f "$application_root/go.mod" ]]; then
-    driver_runner=1
-    [[ -x "$driverd" \
-        && -f "$dev_tls_root/server.pem" \
-        && -f "$dev_tls_root/server.key" \
-        && -f "$dev_tls_root/ca.pem" ]] || {
-        echo "installed application driver components are unavailable" >&2
-        exit 1
-    }
-    command -v sha256sum >/dev/null 2>&1 || {
-        echo "required development tool is missing: sha256sum" >&2
-        exit 1
-    }
+if ((run)) || [[ -n "$exec_cmd" ]]; then
+    if [[ -f "$application_root/package.json" || -f "$application_root/go.mod" ]]; then
+        driver_runner=1
+        [[ -x "$driverd" \
+            && -f "$dev_tls_root/server.pem" \
+            && -f "$dev_tls_root/server.key" \
+            && -f "$dev_tls_root/ca.pem" ]] || {
+            echo "installed application driver components are unavailable" >&2
+            exit 1
+        }
+        command -v sha256sum >/dev/null 2>&1 || {
+            echo "required development tool is missing: sha256sum" >&2
+            exit 1
+        }
+    fi
 fi
 
 "$riffdb" application lock "$application_source" --write
@@ -259,10 +263,20 @@ fi
 role_scope="$(jq -er --arg role "$role_symbol" \
     '.roles[] | select(.name == $role) | .tenant_scope' \
     "$application_manifest")"
-[[ "$role_scope" == global ]] || {
-    echo "application role $role_symbol is tenant-scoped, but current application plans have no reviewed tenant mapping; riffdb dev requires an explicit global development role" >&2
+if [[ "$role_scope" == tenant ]]; then
+    [[ -n "$tenant_id" ]] || {
+        echo "application role $role_symbol is tenant-scoped; rerun with --tenant <tenant-id>" >&2
+        exit 2
+    }
+elif [[ "$role_scope" == global ]]; then
+    [[ -z "$tenant_id" ]] || {
+        echo "application role $role_symbol has global scope; omit --tenant" >&2
+        exit 2
+    }
+else
+    echo "unsupported application role tenant_scope: $role_scope" >&2
     exit 2
-}
+fi
 
 task_tmp_root="${TMPDIR:-$HOME/tmp}"
 mkdir -p "$task_tmp_root"
@@ -351,19 +365,24 @@ private_key = "$dev_tls_root/server.key"
 
 [maintenance]
 backup_root = "$work_root/backups"
+projections_root = "$work_root/projections"
 EOF
-    "$riffdbd" --config "$work_root/riffdbd.toml" \
-        </dev/null >"$work_root/ready.fifo" 2>"$work_root/riffdbd.stderr" &
+    (
+        cd "$work_root"
+        exec "$riffdbd" --config "$work_root/riffdbd.toml"
+    ) </dev/null >"$work_root/ready.fifo" 2>"$work_root/riffdbd.stderr" &
 else
-    "$riffdbd" \
-        --database "$work_root/riffdb.redb" \
-        --listen 127.0.0.1:0 \
-        --environment local-dev \
-        --audience riffdb-grpc-loopback \
-        --backup-root "$work_root/backups" \
-        --capability-keys "$work_root/capability.keys" \
-        --idempotency-keys "$work_root/idempotency.keys" \
-        </dev/null >"$work_root/ready.fifo" 2>"$work_root/riffdbd.stderr" &
+    (
+        cd "$work_root"
+        exec "$riffdbd" \
+            --database "$work_root/riffdb.redb" \
+            --listen 127.0.0.1:0 \
+            --environment local-dev \
+            --audience riffdb-grpc-loopback \
+            --backup-root "$work_root/backups" \
+            --capability-keys "$work_root/capability.keys" \
+            --idempotency-keys "$work_root/idempotency.keys"
+    ) </dev/null >"$work_root/ready.fifo" 2>"$work_root/riffdbd.stderr" &
 fi
 server_pid=$!
 
@@ -426,8 +445,13 @@ if jq -e '(.reactive_modules | length) > 0' "$application_manifest" >/dev/null; 
         "$work_root/application.json" >/dev/null
 fi
 
+role_bind_tenant_args=()
+if [[ -n "$tenant_id" ]]; then
+    role_bind_tenant_args=(--tenant "$tenant_id")
+fi
 if ! "${operator[@]}" role bind "$application_manifest" \
     --role "$role_symbol" \
+    "${role_bind_tenant_args[@]}" \
     --principal "app:$(jq -er '.application' "$application_manifest")" \
     --actor-kind service \
     --lifetime-seconds 86400 \
@@ -603,11 +627,11 @@ if ((run)); then
             exit 1
         }
         prepare_rust_dependency_lock
-        mkdir -p "$application_root/.riffdb/dev"
+        mkdir -p "$application_root/.riffdb"
         RIFFDB_ENDPOINT="$endpoint" \
             RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
             RIFFDB_DATABASE=default \
-            CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$application_root/.riffdb/dev/cargo-target}" \
+            CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$application_root/.riffdb/cargo-target}" \
             cargo run --quiet --offline --locked \
             "${rust_cargo_config[@]}" \
             --manifest-path "$application_root/Cargo.toml" \
@@ -616,7 +640,8 @@ if ((run)); then
         printf 'riffdb-dev-runner-v1\tlanguage=go\tpackage=%s\n' "$go_runner_package"
         (
             cd "$application_root"
-            GOTOOLCHAIN=local go run -buildvcs=false "$go_runner_argument" "${driver_arguments[@]}"
+            RIFFDB_DRIVER_SOCKET="$driver_socket" \
+                GOTOOLCHAIN=local go run -buildvcs=false "$go_runner_argument" "${driver_arguments[@]}"
         )
     elif [[ -f "$application_root/package.json" ]]; then
         for tool in node npm; do
@@ -631,7 +656,8 @@ if ((run)); then
             PATH="$installation_root/tooling/typescript/bin:$PATH" \
                 NODE_PATH="$installation_root/tooling/typescript/node_modules" \
                 npm run --silent build
-            PATH="$installation_root/tooling/typescript/bin:$PATH" \
+            RIFFDB_DRIVER_SOCKET="$driver_socket" \
+                PATH="$installation_root/tooling/typescript/bin:$PATH" \
                 NODE_PATH="$installation_root/tooling/typescript/node_modules" \
                 npm run --silent start -- "${driver_arguments[@]}"
         )
@@ -660,6 +686,12 @@ fi
 if [[ -n "$exec_cmd" ]]; then
     (
         cd "$application_root"
+        if ((driver_runner)); then
+            export RIFFDB_DRIVER_SOCKET="$driver_socket"
+        fi
+        if [[ -n "$tenant_id" ]]; then
+            export RIFFDB_TENANT="$tenant_id"
+        fi
         RIFFDB_ENDPOINT="$endpoint" \
             RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
             RIFFDB_DATABASE=default \
@@ -675,11 +707,11 @@ if ((acceptance)); then
             exit 1
         }
         prepare_rust_dependency_lock
-        mkdir -p "$application_root/.riffdb/dev"
+        mkdir -p "$application_root/.riffdb"
         RIFFDB_ENDPOINT="$endpoint" \
             RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
             RIFFDB_DATABASE=default \
-            CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$application_root/.riffdb/dev/cargo-target}" \
+            CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$application_root/.riffdb/cargo-target}" \
             cargo run --quiet --offline --locked \
             "${rust_cargo_config[@]}" \
             --manifest-path "$application_root/Cargo.toml" \

@@ -86,11 +86,12 @@ use crate::output::{
     domain_failure, follower_failover_uncertain, local_error, local_error_with,
     local_error_with_detail, local_error_with_hint,
     maintenance_uncertain, render_archive_restore_maintenance_start, render_bootstrap,
-    render_commit, render_compilation_diagnostics, render_contract_deploy,
+    render_commit, render_command_run_execution, render_compilation_diagnostics,
+    render_contract_deploy, render_contract_migration_check_refused,
     render_contract_migration_control, render_contract_migration_lookup,
-    render_contract_migration_check_refused, render_contract_migration_operation,
-    render_contract_migration_start_with_notice,
-    render_contract_migration_waited_terminal, render_contract_validation,
+    render_contract_migration_operation, render_contract_migration_start_with_notice,
+    render_contract_migration_waited_terminal, render_contract_retire_before,
+    render_contract_validation,
     render_create_maintenance_start, render_entity, render_execution,
     render_follower_status, render_health, render_installation_observation,
     render_installation_start, render_maintenance_operation, render_normal_create, render_outcome,
@@ -9211,28 +9212,31 @@ async fn contract_command(
         } => {
             let Some(retire_before) = version.parse::<u64>().ok().filter(|value| *value >= 1)
             else {
-                return invalid_input(CommandIdentity::ContractDeploy);
+                return invalid_input(CommandIdentity::ContractRetireBefore);
             };
             let expected_active_version =
                 match parse_expected_active_version(expected_version.as_deref()) {
                     Ok(value) => value,
-                    Err(()) => return invalid_input(CommandIdentity::ContractDeploy),
+                    Err(()) => return invalid_input(CommandIdentity::ContractRetireBefore),
                 };
             if expected_active_version.is_some_and(|expected| retire_before > expected) {
-                return invalid_input(CommandIdentity::ContractDeploy);
+                return invalid_input(CommandIdentity::ContractRetireBefore);
             }
-            let metadata =
-                match required_metadata(CommandIdentity::ContractDeploy, config, environment) {
-                    Ok(metadata) => metadata,
-                    Err(terminal) => return terminal,
-                };
+            let metadata = match required_metadata(
+                CommandIdentity::ContractRetireBefore,
+                config,
+                environment,
+            ) {
+                Ok(metadata) => metadata,
+                Err(terminal) => return terminal,
+            };
             let mut client = match connect(config).await {
                 Ok(client) => client,
-                Err(error) => return client_error(CommandIdentity::ContractDeploy, &error),
+                Err(error) => return client_error(CommandIdentity::ContractRetireBefore, &error),
             };
             let request_id = match request_id() {
                 Ok(request_id) => request_id,
-                Err(error) => return client_error(CommandIdentity::ContractDeploy, &error),
+                Err(error) => return client_error(CommandIdentity::ContractRetireBefore, &error),
             };
             let request = v1::DeployContractRequest {
                 request_id,
@@ -9243,8 +9247,8 @@ async fn contract_command(
                 retire_serving_versions_before: Some(retire_before),
             };
             match client.deploy_contract(request, &metadata).await {
-                Ok(response) => render_contract_deploy(&response),
-                Err(error) => client_error(CommandIdentity::ContractDeploy, &error),
+                Ok(response) => render_contract_retire_before(&response),
+                Err(error) => client_error(CommandIdentity::ContractRetireBefore, &error),
             }
         }
         // Explain is local and read-only: it compiles the source in process and
@@ -9811,21 +9815,20 @@ async fn command_command(
                 Ok(value) => value,
                 Err(terminal) => return terminal,
             };
-            if ergonomic_inline {
-                let workspace_contract = match application_metadata.as_ref() {
-                    Some(metadata) => Some(metadata.contract.clone()),
-                    None => std::env::current_dir().ok().and_then(|root| {
-                        compile_workspace_contract_bundle(&root, None)
-                            .ok()
-                            .flatten()
-                    }),
-                };
-                if let Some(contract) = workspace_contract.as_ref()
-                    && let Err(error) =
-                        prepare_ergonomic_command_input(&mut natural_input, contract, &command_name)
-                {
-                    return client_error(CommandIdentity::CommandRun, &error);
-                }
+            let workspace_contract = match application_metadata.as_ref() {
+                Some(metadata) => Some(metadata.contract.clone()),
+                None => std::env::current_dir().ok().and_then(|root| {
+                    compile_workspace_contract_bundle(&root, None)
+                        .ok()
+                        .flatten()
+                }),
+            };
+            if ergonomic_inline
+                && let Some(contract) = workspace_contract.as_ref()
+                && let Err(error) =
+                    prepare_ergonomic_command_input(&mut natural_input, contract, &command_name)
+            {
+                return client_error(CommandIdentity::CommandRun, &error);
             }
             if application_metadata
                 .as_ref()
@@ -9861,7 +9864,24 @@ async fn command_command(
             };
             let attempts = AttemptBudget::new(config.max_attempts).expect("configuration bound");
             match submit_execute_retry(&mut client, &command, attempts, &metadata).await {
-                Ok(response) => render_execution(CommandIdentity::CommandRun, &response),
+                Ok(response) => {
+                    let field_names = workspace_contract.as_ref().and_then(|contract| {
+                        let cmd = contract
+                            .commands()
+                            .iter()
+                            .find(|cmd| cmd.name() == application_command_name)?;
+                        let outcome = cmd
+                            .outcomes()
+                            .iter()
+                            .find(|outcome| outcome.name() == response.outcome_type)?;
+                        let mut map = std::collections::BTreeMap::new();
+                        for field in outcome.payload().fields() {
+                            map.insert(field.id().get(), field.name().to_owned());
+                        }
+                        (!map.is_empty()).then_some(map)
+                    });
+                    render_command_run_execution(&response, field_names.as_ref())
+                }
                 Err(error) => {
                     let error =
                         contextualize_application_command_error(error, &application_command_name);
@@ -14091,9 +14111,13 @@ async fn capability_command(
             credential_output,
             inventory_file,
         } => {
-            let input = match read_json::<CapabilityCreateInput>(&request, stdin) {
+            let input = match read_capability_create_input(
+                &request,
+                stdin,
+                CommandIdentity::CapabilityCreate,
+            ) {
                 Ok(input) => input,
-                Err(error) => return input_terminal(CommandIdentity::CapabilityCreate, error),
+                Err(terminal) => return terminal,
             };
             let capability_id = match capability_id {
                 Some(value) => match parse_uuid_v7(&value) {
@@ -15043,6 +15067,101 @@ fn inventory_entry_to_create_request(
         }),
         rotates_capability_id: None,
     })
+}
+
+fn read_capability_create_input(
+    path: &OsString,
+    stdin: &mut dyn Read,
+    command: CommandIdentity,
+) -> Result<CapabilityCreateInput, Terminal> {
+    let text = read_path_or_stdin(path, stdin, MAX_INPUT_BYTES)
+        .and_then(utf8)
+        .map_err(|error| input_terminal(command, error))?;
+    let raw: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| input_terminal(command, InputError::Invalid))?;
+    match serde_json::from_value::<CapabilityCreateInput>(raw.clone()) {
+        Ok(input) => Ok(input),
+        Err(_) => Err(diagnose_capability_create_input_error(command, &raw)),
+    }
+}
+
+fn diagnose_capability_create_input_error(
+    command: CommandIdentity,
+    raw: &serde_json::Value,
+) -> Terminal {
+    const VALID_PERMISSIONS: &[&str] = &[
+        "validate_contract",
+        "read_contract",
+        "explain_command",
+        "deploy_contract",
+        "migrate_contract",
+        "install_application",
+        "inspect_vector_state",
+        "replicate_changelog",
+        "fence_replication_primary",
+        "invoke_command",
+        "read_entity",
+        "scan_index",
+        "query_projection",
+        "read_projection_status",
+        "read_commit",
+        "scan_commits",
+        "subscribe_commits",
+        "read_provenance",
+        "inspect_outbox",
+        "read_health",
+        "read_statistics",
+        "create_capability",
+        "revoke_capability",
+        "administer_capabilities",
+        "check_ad_hoc_query",
+        "explain_ad_hoc_query",
+        "execute_ad_hoc_query",
+        "explain_named_query",
+        "execute_named_query",
+        "application_role_identity",
+        "consume_event_stream",
+        "seek_event_stream_consumer",
+        "watch_named_query",
+        "consume_contextual_subscription",
+        "execute_saga",
+        "administer_backups",
+        "export_application",
+        "reimport_application",
+        "administer_retention",
+        "administer_databases",
+    ];
+    if let Some(permissions) = raw
+        .get("grant")
+        .and_then(|grant| grant.get("permissions"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in permissions {
+            match entry.get("type").and_then(serde_json::Value::as_str) {
+                Some(kind) if VALID_PERMISSIONS.contains(&kind) => {
+                    if serde_json::from_value::<CapabilityPermissionInput>(entry.clone()).is_err() {
+                        return local_error(
+                            command,
+                            "input_invalid",
+                            "a grant.permissions entry has missing or unexpected fields (for example, migrate_contract and install_application require contract_lineage; invoke_command, read_entity, and scan_index require contract_lineage and stable_id)",
+                        );
+                    }
+                }
+                _ => {
+                    return local_error(
+                        command,
+                        "input_invalid",
+                        "unknown capability permission type in grant.permissions (valid types include validate_contract, read_contract, deploy_contract, migrate_contract, install_application, create_capability, revoke_capability, administer_capabilities, read_health, read_statistics; note: deploy_contract also covers query/reactive modules)",
+                    );
+                }
+            }
+        }
+    }
+    local_error(
+        command,
+        "input_invalid",
+        "capability request JSON has missing, unknown, or wrongly typed fields (expected principal_id, actor_kind, requested_lifetime_seconds, audiences, and grant)",
+    )
 }
 
 fn capability_request(
@@ -16733,8 +16852,11 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
             command: ContractCommand::Explain { .. },
         } => CommandIdentity::ContractExplain,
         TopLevel::Contract {
-            command: ContractCommand::Deploy { .. } | ContractCommand::RetireBefore { .. },
+            command: ContractCommand::Deploy { .. },
         } => CommandIdentity::ContractDeploy,
+        TopLevel::Contract {
+            command: ContractCommand::RetireBefore { .. },
+        } => CommandIdentity::ContractRetireBefore,
         TopLevel::Command {
             command: CommandCommand::Batch { .. },
         } => CommandIdentity::CommandBatch,

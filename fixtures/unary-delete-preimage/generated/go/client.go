@@ -15,12 +15,12 @@ const ContractVersion uint64 = 1
 const ContractBundleHash = "93ce102c5dcbc82e8a26d9c4c8163976f4c868f74ae84e9b0ea3c8cedea2892f"
 
 type QueryOptions = riffdb.Options
-type QueryIdentity struct { ContractLineage string; ContractVersion uint64; ContractBundleHash string; ModuleHash string; QueryName string; PlanHash string }
-type QueryResult[T any] struct { Value T; Identity QueryIdentity; ApplicationHead uint64; NextCursor string; Disposition riffdb.QueryPageDisposition }
-type WorkflowSuccessorRevision struct { Binding string; Revision uint64 }
-type CommandResult[T any] struct { Outcome T; CommitSequence *uint64; ContractVersion uint64; PlanHash string; Replayed bool; OutcomeURI string; WorkflowRevisions []WorkflowSuccessorRevision }
-type BatchItem[T any] struct { Index uint32; Result *CommandResult[T]; Error error }
-type BatchResult[T any] struct { Items []BatchItem[T]; Checkpoint uint32; Total uint32 }
+type QueryIdentity struct { ContractLineage string `json:"contract_lineage"`; ContractVersion uint64 `json:"contract_version"`; ContractBundleHash string `json:"contract_bundle_hash"`; ModuleHash string `json:"module_hash"`; QueryName string `json:"query_name"`; PlanHash string `json:"plan_hash"` }
+type QueryResult[T any] struct { Value T `json:"value"`; Identity QueryIdentity `json:"identity"`; ApplicationHead uint64 `json:"application_head"`; NextCursor string `json:"next_cursor,omitempty"`; Disposition riffdb.QueryPageDisposition `json:"disposition"` }
+type WorkflowSuccessorRevision struct { Binding string `json:"binding"`; Revision uint64 `json:"revision"` }
+type CommandResult[T any] struct { Outcome T `json:"outcome"`; CommitSequence *uint64 `json:"commit_sequence,omitempty"`; ContractVersion uint64 `json:"contract_version"`; PlanHash string `json:"plan_hash"`; Replayed bool `json:"replayed"`; OutcomeURI string `json:"outcome_uri,omitempty"`; WorkflowRevisions []WorkflowSuccessorRevision `json:"workflow_revisions,omitempty"` }
+type BatchItem[T any] struct { Index uint32 `json:"index"`; Result *CommandResult[T] `json:"result,omitempty"`; Error error `json:"error,omitempty"` }
+type BatchResult[T any] struct { Items []BatchItem[T] `json:"items"`; Checkpoint uint32 `json:"checkpoint"`; Total uint32 `json:"total"` }
 
 type OneTimeToken struct {
 	Value string `json:"value"`

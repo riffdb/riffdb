@@ -47702,3 +47702,75 @@ work_packages:
     hazards: >-
       Regenerated client files update content hashes across checked-in application locks and
       conformance fixtures; all affected fixtures were regenerated and verified via check-generated.
+- id: WP-1039
+  name: Typed Rust enum fields, Go wrapper JSON tags, single-language v7 scaffolds, and CLI DX polish
+  tier: surface
+  depends_on: [WP-1038]
+  objective: Implement ADR-0433. Type generated Rust contract enum fields with the generated Rust
+    enum types and emit Clippy-clean list decoders (decision 1), add canonical snake_case json
+    struct tags to generated Go outer wrapper structs (decision 2), emit pretty-printed
+    riffdb.application-source/v7 single-language scaffolds and v8 locks from riffdb new (decision
+    3), keep riffdb dev projections inside work_root while preserving .riffdb/cargo-target across
+    --reset and exposing RIFFDB_DRIVER_SOCKET for --run/--exec (decision 4), and add closed
+    capability create diagnostics, symbolic command run outcome_fields, contract.retire_before
+    command identity, TypeScript starter TS2379 fix, and handbook updates (decision 5).
+  requirements: []
+  required_adrs: [ADR-0433]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0433-typed-rust-enum-fields-go-wrapper-json-tags-and-single-language-v7-scaffolds.md
+  - clients/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-query-module/**
+  - docs/contracts/COMMAND-INVARIANT-COOKBOOK.md
+  - docs/getting-started/AGENT-APPLICATION-QUICKSTART.md
+  - docs/getting-started/APPLICATION-MANIFEST.md
+  - docs/getting-started/SYMBOLIC-APPLICATIONS.md
+  - docs/installation.md
+  - examples/**
+  - fixtures/**
+  - scripts/riffdb-dev-installed
+  - templates/**
+  - tests/adapter_row_policy_remote_client.rs
+  - tests/grpc/capability_lineage_outcomes.rs
+  - tests/grpc/capability_lineage_outcomes/role_bound_rotation.rs
+  - tests/replication_follower/workload.rs
+  deliverables:
+  - "Typed Rust enum fields and Clippy-clean list codecs, plus Go outer wrapper snake_case json tags proven by OBL-0433-1..2."
+  - "Pretty-printed single-language v7 scaffolds with v8 locks from riffdb new proven by OBL-0433-3."
+  - "Actionable closed capability create diagnostics, symbolic command run outcome_fields, and contract.retire_before command identity proven by OBL-0433-4."
+  - "Updated riffdb-dev-installed, TypeScript starter template, handbook pages, workspace callers, and regenerated fixtures."
+  acceptance_commands:
+  - ./scripts/check-generated
+  - ./scripts/check-sdk-runtimes
+  - ./scripts/handbook check
+  - ./scripts/check-adr-obligations
+  exit_gate: All four ADR-0433 obligation proofs, check-generated, check-sdk-runtimes, handbook
+    check, check-adr-obligations, and all five fresh-context sealed agent DX evaluations pass
+    at or above 9.2 / 10.
+  standing_design_tests:
+    interface_safety: Typing Rust enum fields with closed generated enums prevents invalid variants at compile time and validates wire payloads fail-closed via from_name(); single-language v7 scaffolds omit unreviewed unselected bindings; capability create diagnostics emit closed schema names without echoing secret values.
+    scale: O(1) compile-time type resolution and static JSON tag metadata with no runtime overhead.
+  human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-13'
+    requirements_satisfied: []
+    evidence: >-
+      RED-then-GREEN public-boundary proofs in crates/riffdb-query-module/tests/dx_ergonomics.rs
+      (OBL-0433-1..2) and crates/riffdb-cli/tests/dx_polish.rs (OBL-0433-3..4) pass.
+      check-generated (33/33), check-sdk-runtimes (all four SDKs and 9 feature-matrix apps),
+      handbook check (87 public pages + recipes), check-adr-obligations (462/462 proven),
+      clippy -D warnings, cargo check --workspace --all-targets --all-features, and five fresh
+      sealed agent evaluations all passed (Blog/Rust 9.2, Blog/Go 9.2, Orders/TS 9.2,
+      Orders/Python 9.6, Evolution v1->v2 9.2).
+    decisions_taken:
+    - Generated Rust list decoders unwrap direct Result-returning helper calls (.map(application_string) and .map(decode_wire_string)) so generated clients trigger neither clippy::needless_question_mark nor clippy::redundant_closure under -D warnings.
+    - Grammar v1 application roles executing commands and named queries continue to require tenant_scope global fail-closed; handbook pages now state this release limit explicitly alongside partition_by and row_policies guidance.
+    - scripts/riffdb-dev-installed starts riffdb-driverd and exports RIFFDB_DRIVER_SOCKET for both --run and --exec in Go and TypeScript workspaces.
+    hazards: >-
+      Generated Rust enum fields change struct literal field types from String to the generated
+      enum type across workspace callers and fixtures; PartialEq<str>/PartialEq<&str>/PartialEq<String>
+      preserves equality comparisons, and all workspace callers and 33 fixture generators were
+      updated and verified via check-generated.

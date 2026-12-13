@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum RunState {
     Running,
     Finished,
@@ -94,7 +94,7 @@ impl PartialEq<RunState> for String {
 
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum Visibility {
     Group,
     Public,
@@ -162,7 +162,7 @@ impl PartialEq<Visibility> for String {
 
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum DocumentState {
     Draft,
     Published,
@@ -233,7 +233,7 @@ pub struct DocumentSummaryParams {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DocumentSummaryFoundSummary {
-    pub state: String,
+    pub state: DocumentState,
     pub document_count: u64,
 }
 
@@ -315,7 +315,7 @@ impl GeneratedQuery for DocumentSummaryQuery {
 
 fn decode_document_summary_found_summary_record(mut record: ApplicationRecord) -> Result<DocumentSummaryFoundSummary, ApplicationClientError> {
     let value = DocumentSummaryFoundSummary {
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        state: DocumentState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         document_count: application_u64(take_application_value(&mut record.fields, "document_count")?)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
@@ -333,8 +333,8 @@ pub struct GetDocumentFoundDocument {
     pub document_id: String,
     pub owner_id: String,
     pub group_id: Option<String>,
-    pub visibility: String,
-    pub state: String,
+    pub visibility: Visibility,
+    pub state: DocumentState,
     pub title: String,
     pub body: String,
 }
@@ -451,8 +451,8 @@ fn decode_get_document_found_document_record(mut record: ApplicationRecord) -> R
         document_id: application_uuid(take_application_value(&mut record.fields, "document_id")?)?,
         owner_id: application_uuid(take_application_value(&mut record.fields, "owner_id")?)?,
         group_id: match take_application_value(&mut record.fields, "group_id")? { ApplicationValue::Null => None, value => Some(application_uuid(value)?) },
-        visibility: application_enum(take_application_value(&mut record.fields, "visibility")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        visibility: Visibility::from_name(&application_enum(take_application_value(&mut record.fields, "visibility")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
+        state: DocumentState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
         body: application_string(take_application_value(&mut record.fields, "body")?)?,
     };
@@ -470,8 +470,8 @@ pub struct ListDocumentsFoundDocuments {
     pub document_id: String,
     pub owner_id: String,
     pub group_id: Option<String>,
-    pub visibility: String,
-    pub state: String,
+    pub visibility: Visibility,
+    pub state: DocumentState,
     pub title: String,
     pub body: String,
 }
@@ -557,8 +557,8 @@ fn decode_list_documents_found_documents_record(mut record: ApplicationRecord) -
         document_id: application_uuid(take_application_value(&mut record.fields, "document_id")?)?,
         owner_id: application_uuid(take_application_value(&mut record.fields, "owner_id")?)?,
         group_id: match take_application_value(&mut record.fields, "group_id")? { ApplicationValue::Null => None, value => Some(application_uuid(value)?) },
-        visibility: application_enum(take_application_value(&mut record.fields, "visibility")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        visibility: Visibility::from_name(&application_enum(take_application_value(&mut record.fields, "visibility")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
+        state: DocumentState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
         body: application_string(take_application_value(&mut record.fields, "body")?)?,
     };
@@ -575,8 +575,8 @@ pub struct ListDraftDocumentsParams {
 pub struct ListDraftDocumentsFoundDocuments {
     pub document_id: String,
     pub title: String,
-    pub visibility: String,
-    pub state: String,
+    pub visibility: Visibility,
+    pub state: DocumentState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -659,8 +659,8 @@ fn decode_list_draft_documents_found_documents_record(mut record: ApplicationRec
     let value = ListDraftDocumentsFoundDocuments {
         document_id: application_uuid(take_application_value(&mut record.fields, "document_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        visibility: application_enum(take_application_value(&mut record.fields, "visibility")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        visibility: Visibility::from_name(&application_enum(take_application_value(&mut record.fields, "visibility")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
+        state: DocumentState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
     Ok(value)
@@ -676,7 +676,7 @@ pub struct ListExperimentsFoundExperiments {
     pub experiment_id: String,
     pub owner_id: String,
     pub group_id: Option<String>,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub name: String,
 }
 
@@ -761,7 +761,7 @@ fn decode_list_experiments_found_experiments_record(mut record: ApplicationRecor
         experiment_id: application_uuid(take_application_value(&mut record.fields, "experiment_id")?)?,
         owner_id: application_uuid(take_application_value(&mut record.fields, "owner_id")?)?,
         group_id: match take_application_value(&mut record.fields, "group_id")? { ApplicationValue::Null => None, value => Some(application_uuid(value)?) },
-        visibility: application_enum(take_application_value(&mut record.fields, "visibility")?)?,
+        visibility: Visibility::from_name(&application_enum(take_application_value(&mut record.fields, "visibility")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         name: application_string(take_application_value(&mut record.fields, "name")?)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
@@ -882,8 +882,8 @@ pub struct RunPageFoundRun {
     pub run_id: String,
     pub owner_id: String,
     pub group_id: Option<String>,
-    pub visibility: String,
-    pub state: String,
+    pub visibility: Visibility,
+    pub state: RunState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1013,8 +1013,8 @@ fn decode_run_page_found_run_record(mut record: ApplicationRecord) -> Result<Run
         run_id: application_uuid(take_application_value(&mut record.fields, "run_id")?)?,
         owner_id: application_uuid(take_application_value(&mut record.fields, "owner_id")?)?,
         group_id: match take_application_value(&mut record.fields, "group_id")? { ApplicationValue::Null => None, value => Some(application_uuid(value)?) },
-        visibility: application_enum(take_application_value(&mut record.fields, "visibility")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        visibility: Visibility::from_name(&application_enum(take_application_value(&mut record.fields, "visibility")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
+        state: RunState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
     Ok(value)
@@ -1049,8 +1049,8 @@ pub struct SearchDocumentsParams {
 pub struct SearchDocumentsFoundDocuments {
     pub document_id: String,
     pub title: String,
-    pub visibility: String,
-    pub state: String,
+    pub visibility: Visibility,
+    pub state: DocumentState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1134,8 +1134,8 @@ fn decode_search_documents_found_documents_record(mut record: ApplicationRecord)
     let value = SearchDocumentsFoundDocuments {
         document_id: application_uuid(take_application_value(&mut record.fields, "document_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        visibility: application_enum(take_application_value(&mut record.fields, "visibility")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        visibility: Visibility::from_name(&application_enum(take_application_value(&mut record.fields, "visibility")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
+        state: DocumentState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
     Ok(value)
@@ -1143,12 +1143,12 @@ fn decode_search_documents_found_documents_record(mut record: ApplicationRecord)
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Run {
-    pub state: String,
+    pub state: RunState,
     pub run_id: String,
     pub group_id: Option<String>,
     pub owner_id: String,
     pub revision: u64,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub experiment_id: String,
     pub organization_id: String,
 }
@@ -1156,12 +1156,12 @@ pub struct Run {
 #[allow(dead_code, reason = "generated entity codec; an application may not use every entity")]
 fn encode_run_entity(value: &Run) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
-        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(Clone::clone(&value.state))) },
+        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(value.state.as_str().to_owned())) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_uuid(&value.run_id)?) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(match &value.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.owner_id)?) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_u64(value.revision)) },
-        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(Clone::clone(&value.visibility))) },
+        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(value.visibility.as_str().to_owned())) },
         v1::ValueField { field_id: Some(7), name: String::new(), value: Some(wire_uuid(&value.experiment_id)?) },
         v1::ValueField { field_id: Some(8), name: String::new(), value: Some(wire_uuid(&value.organization_id)?) },
     ];
@@ -1172,12 +1172,12 @@ fn encode_run_entity(value: &Run) -> Result<v1::Value, GeneratedCommandError> {
 fn decode_run_entity(value: v1::Value) -> Result<Run, GeneratedCommandError> {
     let mut fields = wire_record_fields(value)?;
     let entity = Run {
-        state: decode_wire_enum(take_wire_field(&mut fields, 1)?)?,
+        state: RunState::from_name(&decode_wire_enum(take_wire_field(&mut fields, 1)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         run_id: decode_wire_uuid(take_wire_field(&mut fields, 2)?)?,
         group_id: decode_wire_optional(take_wire_field(&mut fields, 3)?, decode_wire_uuid)?,
         owner_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
         revision: decode_wire_u64(take_wire_field(&mut fields, 5)?)?,
-        visibility: decode_wire_enum(take_wire_field(&mut fields, 6)?)?,
+        visibility: Visibility::from_name(&decode_wire_enum(take_wire_field(&mut fields, 6)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         experiment_id: decode_wire_uuid(take_wire_field(&mut fields, 7)?)?,
         organization_id: decode_wire_uuid(take_wire_field(&mut fields, 8)?)?,
     };
@@ -1192,7 +1192,7 @@ pub struct Metric {
     pub group_id: Option<String>,
     pub owner_id: String,
     pub metric_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub value_micros: i64,
     pub experiment_id: String,
     pub organization_id: String,
@@ -1206,7 +1206,7 @@ fn encode_metric_entity(value: &Metric) -> Result<v1::Value, GeneratedCommandErr
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(match &value.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.owner_id)?) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_uuid(&value.metric_id)?) },
-        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(Clone::clone(&value.visibility))) },
+        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(value.visibility.as_str().to_owned())) },
         v1::ValueField { field_id: Some(7), name: String::new(), value: Some(wire_i64(value.value_micros)) },
         v1::ValueField { field_id: Some(8), name: String::new(), value: Some(wire_uuid(&value.experiment_id)?) },
         v1::ValueField { field_id: Some(9), name: String::new(), value: Some(wire_uuid(&value.organization_id)?) },
@@ -1223,7 +1223,7 @@ fn decode_metric_entity(value: v1::Value) -> Result<Metric, GeneratedCommandErro
         group_id: decode_wire_optional(take_wire_field(&mut fields, 3)?, decode_wire_uuid)?,
         owner_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
         metric_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
-        visibility: decode_wire_enum(take_wire_field(&mut fields, 6)?)?,
+        visibility: Visibility::from_name(&decode_wire_enum(take_wire_field(&mut fields, 6)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         value_micros: decode_wire_i64(take_wire_field(&mut fields, 7)?)?,
         experiment_id: decode_wire_uuid(take_wire_field(&mut fields, 8)?)?,
         organization_id: decode_wire_uuid(take_wire_field(&mut fields, 9)?)?,
@@ -1238,7 +1238,7 @@ pub struct Artifact {
     pub run_id: String,
     pub group_id: Option<String>,
     pub owner_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub artifact_id: String,
     pub experiment_id: String,
     pub organization_id: String,
@@ -1251,7 +1251,7 @@ fn encode_artifact_entity(value: &Artifact) -> Result<v1::Value, GeneratedComman
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_uuid(&value.run_id)?) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(match &value.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.owner_id)?) },
-        v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_enum(Clone::clone(&value.visibility))) },
+        v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_enum(value.visibility.as_str().to_owned())) },
         v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_uuid(&value.artifact_id)?) },
         v1::ValueField { field_id: Some(7), name: String::new(), value: Some(wire_uuid(&value.experiment_id)?) },
         v1::ValueField { field_id: Some(8), name: String::new(), value: Some(wire_uuid(&value.organization_id)?) },
@@ -1267,7 +1267,7 @@ fn decode_artifact_entity(value: v1::Value) -> Result<Artifact, GeneratedCommand
         run_id: decode_wire_uuid(take_wire_field(&mut fields, 2)?)?,
         group_id: decode_wire_optional(take_wire_field(&mut fields, 3)?, decode_wire_uuid)?,
         owner_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
-        visibility: decode_wire_enum(take_wire_field(&mut fields, 5)?)?,
+        visibility: Visibility::from_name(&decode_wire_enum(take_wire_field(&mut fields, 5)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         artifact_id: decode_wire_uuid(take_wire_field(&mut fields, 6)?)?,
         experiment_id: decode_wire_uuid(take_wire_field(&mut fields, 7)?)?,
         organization_id: decode_wire_uuid(take_wire_field(&mut fields, 8)?)?,
@@ -1279,11 +1279,11 @@ fn decode_artifact_entity(value: v1::Value) -> Result<Artifact, GeneratedCommand
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Document {
     pub body: String,
-    pub state: String,
+    pub state: DocumentState,
     pub title: String,
     pub group_id: Option<String>,
     pub owner_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub document_id: String,
     pub organization_id: String,
 }
@@ -1292,11 +1292,11 @@ pub struct Document {
 fn encode_document_entity(value: &Document) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
         v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_string(Clone::clone(&value.body))) },
-        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(Clone::clone(&value.state))) },
+        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(value.state.as_str().to_owned())) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_string(Clone::clone(&value.title))) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(match &value.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_uuid(&value.owner_id)?) },
-        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(Clone::clone(&value.visibility))) },
+        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(value.visibility.as_str().to_owned())) },
         v1::ValueField { field_id: Some(7), name: String::new(), value: Some(wire_uuid(&value.document_id)?) },
         v1::ValueField { field_id: Some(8), name: String::new(), value: Some(wire_uuid(&value.organization_id)?) },
     ];
@@ -1308,11 +1308,11 @@ fn decode_document_entity(value: v1::Value) -> Result<Document, GeneratedCommand
     let mut fields = wire_record_fields(value)?;
     let entity = Document {
         body: decode_wire_string(take_wire_field(&mut fields, 1)?)?,
-        state: decode_wire_enum(take_wire_field(&mut fields, 2)?)?,
+        state: DocumentState::from_name(&decode_wire_enum(take_wire_field(&mut fields, 2)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         title: decode_wire_string(take_wire_field(&mut fields, 3)?)?,
         group_id: decode_wire_optional(take_wire_field(&mut fields, 4)?, decode_wire_uuid)?,
         owner_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
-        visibility: decode_wire_enum(take_wire_field(&mut fields, 6)?)?,
+        visibility: Visibility::from_name(&decode_wire_enum(take_wire_field(&mut fields, 6)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         document_id: decode_wire_uuid(take_wire_field(&mut fields, 7)?)?,
         organization_id: decode_wire_uuid(take_wire_field(&mut fields, 8)?)?,
     };
@@ -1325,7 +1325,7 @@ pub struct Experiment {
     pub name: String,
     pub group_id: Option<String>,
     pub owner_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub experiment_id: String,
     pub organization_id: String,
 }
@@ -1336,7 +1336,7 @@ fn encode_experiment_entity(value: &Experiment) -> Result<v1::Value, GeneratedCo
         v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_string(Clone::clone(&value.name))) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(match &value.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_uuid(&value.owner_id)?) },
-        v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_enum(Clone::clone(&value.visibility))) },
+        v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_enum(value.visibility.as_str().to_owned())) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_uuid(&value.experiment_id)?) },
         v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_uuid(&value.organization_id)?) },
     ];
@@ -1350,7 +1350,7 @@ fn decode_experiment_entity(value: v1::Value) -> Result<Experiment, GeneratedCom
         name: decode_wire_string(take_wire_field(&mut fields, 1)?)?,
         group_id: decode_wire_optional(take_wire_field(&mut fields, 2)?, decode_wire_uuid)?,
         owner_id: decode_wire_uuid(take_wire_field(&mut fields, 3)?)?,
-        visibility: decode_wire_enum(take_wire_field(&mut fields, 4)?)?,
+        visibility: Visibility::from_name(&decode_wire_enum(take_wire_field(&mut fields, 4)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         experiment_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
         organization_id: decode_wire_uuid(take_wire_field(&mut fields, 6)?)?,
     };
@@ -1433,7 +1433,7 @@ impl GeneratedCommand for AttemptDocumentTransferInput {
 pub struct ChangeDocumentAccessInput {
     pub group_id: Option<String>,
     pub request_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub document_id: String,
     pub organization_id: String,
 }
@@ -1442,12 +1442,12 @@ pub struct ChangeDocumentAccessInput {
 impl ChangeDocumentAccessInput {
     #[must_use]
     pub fn with_visibility(mut self, value: Visibility) -> Self {
-        self.visibility = value.as_str().to_owned();
+        self.visibility = value;
         self
     }
     #[must_use]
     pub fn visibility_enum(&self) -> Option<Visibility> {
-        Visibility::from_name(&self.visibility)
+        Some(self.visibility)
     }
 }
 
@@ -1482,7 +1482,7 @@ impl GeneratedCommand for ChangeDocumentAccessInput {
         let fields = vec![
             wire_named_field("group_id", match &self.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }),
             wire_named_field("request_id", wire_uuid(&self.request_id)?),
-            wire_named_field("visibility", wire_enum(Clone::clone(&self.visibility))),
+            wire_named_field("visibility", wire_enum(self.visibility.as_str().to_owned())),
             wire_named_field("document_id", wire_uuid(&self.document_id)?),
             wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
         ];
@@ -1522,7 +1522,7 @@ pub struct CreateArtifactInput {
     pub group_id: Option<String>,
     pub owner_id: String,
     pub request_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub artifact_id: String,
     pub experiment_id: String,
     pub organization_id: String,
@@ -1532,12 +1532,12 @@ pub struct CreateArtifactInput {
 impl CreateArtifactInput {
     #[must_use]
     pub fn with_visibility(mut self, value: Visibility) -> Self {
-        self.visibility = value.as_str().to_owned();
+        self.visibility = value;
         self
     }
     #[must_use]
     pub fn visibility_enum(&self) -> Option<Visibility> {
-        Visibility::from_name(&self.visibility)
+        Some(self.visibility)
     }
 }
 
@@ -1575,7 +1575,7 @@ impl GeneratedCommand for CreateArtifactInput {
             wire_named_field("group_id", match &self.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }),
             wire_named_field("owner_id", wire_uuid(&self.owner_id)?),
             wire_named_field("request_id", wire_uuid(&self.request_id)?),
-            wire_named_field("visibility", wire_enum(Clone::clone(&self.visibility))),
+            wire_named_field("visibility", wire_enum(self.visibility.as_str().to_owned())),
             wire_named_field("artifact_id", wire_uuid(&self.artifact_id)?),
             wire_named_field("experiment_id", wire_uuid(&self.experiment_id)?),
             wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
@@ -1612,12 +1612,12 @@ impl GeneratedCommand for CreateArtifactInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateDocumentInput {
     pub body: String,
-    pub state: String,
+    pub state: DocumentState,
     pub title: String,
     pub group_id: Option<String>,
     pub owner_id: String,
     pub request_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub document_id: String,
     pub organization_id: String,
 }
@@ -1626,21 +1626,21 @@ pub struct CreateDocumentInput {
 impl CreateDocumentInput {
     #[must_use]
     pub fn with_state(mut self, value: DocumentState) -> Self {
-        self.state = value.as_str().to_owned();
+        self.state = value;
         self
     }
     #[must_use]
     pub fn state_enum(&self) -> Option<DocumentState> {
-        DocumentState::from_name(&self.state)
+        Some(self.state)
     }
     #[must_use]
     pub fn with_visibility(mut self, value: Visibility) -> Self {
-        self.visibility = value.as_str().to_owned();
+        self.visibility = value;
         self
     }
     #[must_use]
     pub fn visibility_enum(&self) -> Option<Visibility> {
-        Visibility::from_name(&self.visibility)
+        Some(self.visibility)
     }
 }
 
@@ -1674,12 +1674,12 @@ impl GeneratedCommand for CreateDocumentInput {
 
         let fields = vec![
             wire_named_field("body", wire_string(Clone::clone(&self.body))),
-            wire_named_field("state", wire_enum(Clone::clone(&self.state))),
+            wire_named_field("state", wire_enum(self.state.as_str().to_owned())),
             wire_named_field("title", wire_string(Clone::clone(&self.title))),
             wire_named_field("group_id", match &self.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }),
             wire_named_field("owner_id", wire_uuid(&self.owner_id)?),
             wire_named_field("request_id", wire_uuid(&self.request_id)?),
-            wire_named_field("visibility", wire_enum(Clone::clone(&self.visibility))),
+            wire_named_field("visibility", wire_enum(self.visibility.as_str().to_owned())),
             wire_named_field("document_id", wire_uuid(&self.document_id)?),
             wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
         ];
@@ -1718,7 +1718,7 @@ pub struct CreateExperimentInput {
     pub group_id: Option<String>,
     pub owner_id: String,
     pub request_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub experiment_id: String,
     pub organization_id: String,
 }
@@ -1727,12 +1727,12 @@ pub struct CreateExperimentInput {
 impl CreateExperimentInput {
     #[must_use]
     pub fn with_visibility(mut self, value: Visibility) -> Self {
-        self.visibility = value.as_str().to_owned();
+        self.visibility = value;
         self
     }
     #[must_use]
     pub fn visibility_enum(&self) -> Option<Visibility> {
-        Visibility::from_name(&self.visibility)
+        Some(self.visibility)
     }
 }
 
@@ -1769,7 +1769,7 @@ impl GeneratedCommand for CreateExperimentInput {
             wire_named_field("group_id", match &self.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }),
             wire_named_field("owner_id", wire_uuid(&self.owner_id)?),
             wire_named_field("request_id", wire_uuid(&self.request_id)?),
-            wire_named_field("visibility", wire_enum(Clone::clone(&self.visibility))),
+            wire_named_field("visibility", wire_enum(self.visibility.as_str().to_owned())),
             wire_named_field("experiment_id", wire_uuid(&self.experiment_id)?),
             wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
         ];
@@ -1804,12 +1804,12 @@ impl GeneratedCommand for CreateExperimentInput {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateRunInput {
-    pub state: String,
+    pub state: RunState,
     pub run_id: String,
     pub group_id: Option<String>,
     pub owner_id: String,
     pub request_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub experiment_id: String,
     pub organization_id: String,
 }
@@ -1818,21 +1818,21 @@ pub struct CreateRunInput {
 impl CreateRunInput {
     #[must_use]
     pub fn with_state(mut self, value: RunState) -> Self {
-        self.state = value.as_str().to_owned();
+        self.state = value;
         self
     }
     #[must_use]
     pub fn state_enum(&self) -> Option<RunState> {
-        RunState::from_name(&self.state)
+        Some(self.state)
     }
     #[must_use]
     pub fn with_visibility(mut self, value: Visibility) -> Self {
-        self.visibility = value.as_str().to_owned();
+        self.visibility = value;
         self
     }
     #[must_use]
     pub fn visibility_enum(&self) -> Option<Visibility> {
-        Visibility::from_name(&self.visibility)
+        Some(self.visibility)
     }
 }
 
@@ -1865,12 +1865,12 @@ impl GeneratedCommand for CreateRunInput {
     fn idempotent_command(&self) -> Result<IdempotentCommand, GeneratedCommandError> {
 
         let fields = vec![
-            wire_named_field("state", wire_enum(Clone::clone(&self.state))),
+            wire_named_field("state", wire_enum(self.state.as_str().to_owned())),
             wire_named_field("run_id", wire_uuid(&self.run_id)?),
             wire_named_field("group_id", match &self.group_id.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }),
             wire_named_field("owner_id", wire_uuid(&self.owner_id)?),
             wire_named_field("request_id", wire_uuid(&self.request_id)?),
-            wire_named_field("visibility", wire_enum(Clone::clone(&self.visibility))),
+            wire_named_field("visibility", wire_enum(self.visibility.as_str().to_owned())),
             wire_named_field("experiment_id", wire_uuid(&self.experiment_id)?),
             wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
         ];
@@ -1998,7 +1998,7 @@ pub struct LogMetricInput {
     pub owner_id: String,
     pub metric_id: String,
     pub request_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub value_micros: i64,
     pub experiment_id: String,
     pub organization_id: String,
@@ -2008,12 +2008,12 @@ pub struct LogMetricInput {
 impl LogMetricInput {
     #[must_use]
     pub fn with_visibility(mut self, value: Visibility) -> Self {
-        self.visibility = value.as_str().to_owned();
+        self.visibility = value;
         self
     }
     #[must_use]
     pub fn visibility_enum(&self) -> Option<Visibility> {
-        Visibility::from_name(&self.visibility)
+        Some(self.visibility)
     }
 }
 
@@ -2052,7 +2052,7 @@ impl GeneratedCommand for LogMetricInput {
             wire_named_field("owner_id", wire_uuid(&self.owner_id)?),
             wire_named_field("metric_id", wire_uuid(&self.metric_id)?),
             wire_named_field("request_id", wire_uuid(&self.request_id)?),
-            wire_named_field("visibility", wire_enum(Clone::clone(&self.visibility))),
+            wire_named_field("visibility", wire_enum(self.visibility.as_str().to_owned())),
             wire_named_field("value_micros", wire_i64(self.value_micros)),
             wire_named_field("experiment_id", wire_uuid(&self.experiment_id)?),
             wire_named_field("organization_id", wire_uuid(&self.organization_id)?),

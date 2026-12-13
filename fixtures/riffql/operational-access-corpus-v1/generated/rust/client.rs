@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum Visibility {
     Public,
     Private,
@@ -1207,7 +1207,7 @@ pub struct CatalogItem {
     pub score: i64,
     pub item_id: String,
     pub label_id: String,
-    pub visibility: String,
+    pub visibility: Visibility,
     pub published_at: Option<TimestampValue>,
     pub workspace_id: String,
 }
@@ -1220,7 +1220,7 @@ fn encode_catalog_item_entity(value: &CatalogItem) -> Result<v1::Value, Generate
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_i64(value.score)) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.item_id)?) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_uuid(&value.label_id)?) },
-        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(Clone::clone(&value.visibility))) },
+        v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_enum(value.visibility.as_str().to_owned())) },
         v1::ValueField { field_id: Some(7), name: String::new(), value: Some(match &value.published_at.as_ref() { Some(value) => wire_timestamp(value)?, None => wire_null() }) },
         v1::ValueField { field_id: Some(8), name: String::new(), value: Some(wire_uuid(&value.workspace_id)?) },
     ];
@@ -1236,7 +1236,7 @@ fn decode_catalog_item_entity(value: v1::Value) -> Result<CatalogItem, Generated
         score: decode_wire_i64(take_wire_field(&mut fields, 3)?)?,
         item_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
         label_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
-        visibility: decode_wire_enum(take_wire_field(&mut fields, 6)?)?,
+        visibility: Visibility::from_name(&decode_wire_enum(take_wire_field(&mut fields, 6)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         published_at: decode_wire_optional(take_wire_field(&mut fields, 7)?, decode_wire_timestamp)?,
         workspace_id: decode_wire_uuid(take_wire_field(&mut fields, 8)?)?,
     };

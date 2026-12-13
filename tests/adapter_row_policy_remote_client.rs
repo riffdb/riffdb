@@ -110,7 +110,7 @@ async fn verify_live_acl_revocation(
         .change_document_access(generated::ChangeDocumentAccessInput {
             group_id: None,
             request_id: id(190),
-            visibility: "Private".to_owned(),
+            visibility: generated::Visibility::Private,
             document_id: id(15),
             organization_id: id(10),
         })
@@ -128,7 +128,7 @@ async fn verify_live_acl_revocation(
         .change_document_access(generated::ChangeDocumentAccessInput {
             group_id: Some(id(0x32)),
             request_id: id(191),
-            visibility: "Group".to_owned(),
+            visibility: generated::Visibility::Group,
             document_id: id(15),
             organization_id: id(10),
         })
@@ -197,12 +197,12 @@ async fn observe(
     let created = client
         .create_document(generated::CreateDocumentInput {
             body: "created through every generated language".to_owned(),
-            state: "Draft".to_owned(),
+            state: generated::DocumentState::Draft,
             title: format!("Document shared-{mode}"),
             group_id: None,
             owner_id: principal_id.clone(),
             request_id: id(request_suffix),
-            visibility: "Private".to_owned(),
+            visibility: generated::Visibility::Private,
             document_id: id(document_suffix),
             organization_id: id(10),
         })

@@ -412,7 +412,7 @@ impl RiffDbPublicBackend {
                 project_id: parse_uuid_text(&found.ticket.project_id)?,
                 reporter_id: parse_uuid_text(&found.ticket.reporter_id)?,
                 assignee_id: parse_uuid_text(&found.ticket.assignee_id)?,
-                status: parse_status_name(&found.ticket.status)?,
+                status: parse_status_name(found.ticket.status.as_str())?,
                 title: found.ticket.title,
             })),
             GetTicketResult::NotFound(_) => Ok(None),
@@ -723,7 +723,8 @@ impl AppBackend for RiffDbPublicBackend {
                 .iter()
                 .map(|ticket| CreateTicketInput {
                     title: ticket.title.clone(),
-                    status: status_name(ticket.status).to_owned(),
+                    status: riffdb_ticketdesk::TicketStatus::from_name(status_name(ticket.status))
+                        .expect("valid ticket status"),
                     ticket_id: uuid_text(ticket.ticket_id),
                     project_id: uuid_text(ticket.project_id),
                     assignee_id: uuid_text(ticket.assignee_id),
@@ -933,7 +934,8 @@ impl AppBackend for RiffDbPublicBackend {
         self.block_on(async {
             let organization = uuid_text(organization_id);
             let project = uuid_text(project_id);
-            let status = status_name(status).to_owned();
+            let status = riffdb_ticketdesk::TicketStatus::from_name(status_name(status))
+                .expect("valid ticket status");
             let mut client = self.ticketdesk();
             match limit {
                 50 => match client
@@ -954,7 +956,7 @@ impl AppBackend for RiffDbPublicBackend {
                             row.project_id,
                             row.reporter_id,
                             row.assignee_id,
-                            row.status,
+                            row.status.as_str().to_owned(),
                             row.title,
                         ))
                         .collect(),
@@ -977,7 +979,7 @@ impl AppBackend for RiffDbPublicBackend {
                             row.project_id,
                             row.reporter_id,
                             row.assignee_id,
-                            row.status,
+                            row.status.as_str().to_owned(),
                             row.title,
                         ))
                         .collect(),
@@ -1000,7 +1002,7 @@ impl AppBackend for RiffDbPublicBackend {
                             row.project_id,
                             row.reporter_id,
                             row.assignee_id,
-                            row.status,
+                            row.status.as_str().to_owned(),
                             row.title,
                         ))
                         .collect(),

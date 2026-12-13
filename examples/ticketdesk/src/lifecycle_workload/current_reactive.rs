@@ -177,7 +177,8 @@ fn queue_v2(value: v2::TicketQueueFound) -> v1::TicketQueueFound {
                 ticket_id: row.ticket_id,
                 project_id: row.project_id,
                 title: row.title,
-                status: row.status,
+                status: v1::TicketStatus::from_name(row.status.as_str())
+                    .expect("v2 TicketStatus matches v1"),
                 reporter_id: row.reporter_id,
                 assignee_id: row.assignee_id,
                 updated_at: v1::TimestampValue {

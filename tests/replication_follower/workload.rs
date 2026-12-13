@@ -247,11 +247,10 @@ pub(super) async fn run_observed(
                 assignee_id: uuid(row.assignee_id),
                 title: row.title.clone(),
                 status: match row.status {
-                    riffdb_app_baseline_core::TicketStatus::Open => "Open",
-                    riffdb_app_baseline_core::TicketStatus::Closed => "Closed",
-                    riffdb_app_baseline_core::TicketStatus::InProgress => "InProgress",
-                }
-                .into(),
+                    riffdb_app_baseline_core::TicketStatus::Open => TicketStatus::Open,
+                    riffdb_app_baseline_core::TicketStatus::Closed => TicketStatus::Closed,
+                    riffdb_app_baseline_core::TicketStatus::InProgress => TicketStatus::InProgress,
+                },
                 idempotency_key: format!("seed-ticket-{}", uuid(row.ticket_id))
             },
             CreateTicketOutcome::Created { .. },

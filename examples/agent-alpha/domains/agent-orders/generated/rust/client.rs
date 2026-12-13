@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum OrderStatus {
     Open,
     Reserved,
@@ -116,7 +116,7 @@ pub struct CustomerHistoryFoundCustomer {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CustomerHistoryFoundOrders {
     pub order_id: String,
-    pub status: String,
+    pub status: OrderStatus,
     pub created_at: TimestampValue,
     pub updated_at: TimestampValue,
 }
@@ -243,7 +243,7 @@ fn decode_customer_history_found_customer_record(mut record: ApplicationRecord) 
 fn decode_customer_history_found_orders_record(mut record: ApplicationRecord) -> Result<CustomerHistoryFoundOrders, ApplicationClientError> {
     let value = CustomerHistoryFoundOrders {
         order_id: application_uuid(take_application_value(&mut record.fields, "order_id")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: OrderStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         created_at: application_timestamp(take_application_value(&mut record.fields, "created_at")?)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
@@ -410,7 +410,7 @@ fn decode_inventory_dashboard_found_products_record(mut record: ApplicationRecor
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenOrdersParams {
     pub store_id: String,
-    pub status: String,
+    pub status: OrderStatus,
     pub after: Option<String>,
     pub limit: u64,
 }
@@ -419,7 +419,7 @@ pub struct OpenOrdersParams {
 pub struct OpenOrdersFoundOrders {
     pub order_id: String,
     pub customer_id: String,
-    pub status: String,
+    pub status: OrderStatus,
     pub created_at: TimestampValue,
     pub updated_at: TimestampValue,
 }
@@ -474,7 +474,7 @@ impl GeneratedQuery for OpenOrdersQuery {
         if self.0.limit == 0 || self.0.limit > 499 { return Err(ApplicationClientError::InvalidInput); }
         let generated_cursor = self.0.after;
         parameters.insert("store_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.store_id)?));
-        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status));
+        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status.as_str().to_owned()));
         parameters.insert("limit".to_owned(), ApplicationValue::U64(self.0.limit));
         let options = options.with_generated_cursor(generated_cursor)?;
         NamedQuery::new(
@@ -509,7 +509,7 @@ fn decode_open_orders_found_orders_record(mut record: ApplicationRecord) -> Resu
     let value = OpenOrdersFoundOrders {
         order_id: application_uuid(take_application_value(&mut record.fields, "order_id")?)?,
         customer_id: application_uuid(take_application_value(&mut record.fields, "customer_id")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: OrderStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         created_at: application_timestamp(take_application_value(&mut record.fields, "created_at")?)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
@@ -527,7 +527,7 @@ pub struct OrderPageParams {
 pub struct OrderPageFoundPurchaseOrder {
     pub order_id: String,
     pub customer_id: String,
-    pub status: String,
+    pub status: OrderStatus,
     pub created_at: TimestampValue,
     pub updated_at: TimestampValue,
 }
@@ -698,7 +698,7 @@ fn decode_order_page_found_purchase_order_record(mut record: ApplicationRecord) 
     let value = OrderPageFoundPurchaseOrder {
         order_id: application_uuid(take_application_value(&mut record.fields, "order_id")?)?,
         customer_id: application_uuid(take_application_value(&mut record.fields, "customer_id")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: OrderStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         created_at: application_timestamp(take_application_value(&mut record.fields, "created_at")?)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
@@ -914,7 +914,7 @@ fn decode_order_line_entity(value: v1::Value) -> Result<OrderLine, GeneratedComm
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PurchaseOrder {
-    pub status: String,
+    pub status: OrderStatus,
     pub order_id: String,
     pub store_id: String,
     pub created_at: TimestampValue,
@@ -925,7 +925,7 @@ pub struct PurchaseOrder {
 #[allow(dead_code, reason = "generated entity codec; an application may not use every entity")]
 fn encode_purchase_order_entity(value: &PurchaseOrder) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
-        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(Clone::clone(&value.status))) },
+        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(value.status.as_str().to_owned())) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_uuid(&value.order_id)?) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_uuid(&value.store_id)?) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_timestamp(&value.created_at)?) },
@@ -939,7 +939,7 @@ fn encode_purchase_order_entity(value: &PurchaseOrder) -> Result<v1::Value, Gene
 fn decode_purchase_order_entity(value: v1::Value) -> Result<PurchaseOrder, GeneratedCommandError> {
     let mut fields = wire_record_fields(value)?;
     let entity = PurchaseOrder {
-        status: decode_wire_enum(take_wire_field(&mut fields, 1)?)?,
+        status: OrderStatus::from_name(&decode_wire_enum(take_wire_field(&mut fields, 1)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         order_id: decode_wire_uuid(take_wire_field(&mut fields, 2)?)?,
         store_id: decode_wire_uuid(take_wire_field(&mut fields, 3)?)?,
         created_at: decode_wire_timestamp(take_wire_field(&mut fields, 4)?)?,

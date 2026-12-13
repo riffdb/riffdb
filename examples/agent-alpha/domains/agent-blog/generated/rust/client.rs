@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum PostStatus {
     Draft,
     Archived,
@@ -97,7 +97,7 @@ impl PartialEq<PostStatus> for String {
 
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum CommentStatus {
     Pending,
     Approved,
@@ -167,7 +167,7 @@ impl PartialEq<CommentStatus> for String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModerationQueueParams {
     pub site_id: String,
-    pub status: String,
+    pub status: CommentStatus,
     pub after: Option<String>,
     pub limit: u64,
 }
@@ -178,7 +178,7 @@ pub struct ModerationQueueFoundComments {
     pub post_id: String,
     pub author_id: String,
     pub body: String,
-    pub status: String,
+    pub status: CommentStatus,
     pub created_at: TimestampValue,
 }
 
@@ -232,7 +232,7 @@ impl GeneratedQuery for ModerationQueueQuery {
         if self.0.limit == 0 || self.0.limit > 499 { return Err(ApplicationClientError::InvalidInput); }
         let generated_cursor = self.0.after;
         parameters.insert("site_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.site_id)?));
-        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status));
+        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status.as_str().to_owned()));
         parameters.insert("limit".to_owned(), ApplicationValue::U64(self.0.limit));
         let options = options.with_generated_cursor(generated_cursor)?;
         NamedQuery::new(
@@ -269,7 +269,7 @@ fn decode_moderation_queue_found_comments_record(mut record: ApplicationRecord) 
         post_id: application_uuid(take_application_value(&mut record.fields, "post_id")?)?,
         author_id: application_uuid(take_application_value(&mut record.fields, "author_id")?)?,
         body: application_string(take_application_value(&mut record.fields, "body")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: CommentStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         created_at: application_timestamp(take_application_value(&mut record.fields, "created_at")?)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
@@ -289,7 +289,7 @@ pub struct PostBySlugFoundPost {
     pub slug: String,
     pub title: String,
     pub body: String,
-    pub status: String,
+    pub status: PostStatus,
     pub published_at: TimestampValue,
     pub updated_at: TimestampValue,
 }
@@ -438,7 +438,7 @@ fn decode_post_by_slug_found_post_record(mut record: ApplicationRecord) -> Resul
         slug: application_string(take_application_value(&mut record.fields, "slug")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
         body: application_string(take_application_value(&mut record.fields, "body")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: PostStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         published_at: application_timestamp(take_application_value(&mut record.fields, "published_at")?)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
@@ -459,7 +459,7 @@ pub struct PostPageFoundPost {
     pub slug: String,
     pub title: String,
     pub body: String,
-    pub status: String,
+    pub status: PostStatus,
     pub published_at: TimestampValue,
     pub updated_at: TimestampValue,
 }
@@ -475,7 +475,7 @@ pub struct PostPageFoundComments {
     pub comment_id: String,
     pub author_id: String,
     pub body: String,
-    pub status: String,
+    pub status: CommentStatus,
     pub created_at: TimestampValue,
 }
 
@@ -633,7 +633,7 @@ fn decode_post_page_found_post_record(mut record: ApplicationRecord) -> Result<P
         slug: application_string(take_application_value(&mut record.fields, "slug")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
         body: application_string(take_application_value(&mut record.fields, "body")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: PostStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         published_at: application_timestamp(take_application_value(&mut record.fields, "published_at")?)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
@@ -655,7 +655,7 @@ fn decode_post_page_found_comments_record(mut record: ApplicationRecord) -> Resu
         comment_id: application_uuid(take_application_value(&mut record.fields, "comment_id")?)?,
         author_id: application_uuid(take_application_value(&mut record.fields, "author_id")?)?,
         body: application_string(take_application_value(&mut record.fields, "body")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: CommentStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         created_at: application_timestamp(take_application_value(&mut record.fields, "created_at")?)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
@@ -674,7 +674,7 @@ fn decode_post_page_found_tags_record(mut record: ApplicationRecord) -> Result<P
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicFeedParams {
     pub site_id: String,
-    pub status: String,
+    pub status: PostStatus,
     pub after: Option<String>,
     pub limit: u64,
 }
@@ -739,7 +739,7 @@ impl GeneratedQuery for PublicFeedQuery {
         if self.0.limit == 0 || self.0.limit > 499 { return Err(ApplicationClientError::InvalidInput); }
         let generated_cursor = self.0.after;
         parameters.insert("site_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.site_id)?));
-        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status));
+        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status.as_str().to_owned()));
         parameters.insert("limit".to_owned(), ApplicationValue::U64(self.0.limit));
         let options = options.with_generated_cursor(generated_cursor)?;
         NamedQuery::new(
@@ -820,7 +820,7 @@ pub struct Post {
     pub body: String,
     pub slug: String,
     pub title: String,
-    pub status: String,
+    pub status: PostStatus,
     pub post_id: String,
     pub site_id: String,
     pub author_id: String,
@@ -834,7 +834,7 @@ fn encode_post_entity(value: &Post) -> Result<v1::Value, GeneratedCommandError> 
         v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_string(Clone::clone(&value.body))) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_string(Clone::clone(&value.slug))) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_string(Clone::clone(&value.title))) },
-        v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_enum(Clone::clone(&value.status))) },
+        v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_enum(value.status.as_str().to_owned())) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_uuid(&value.post_id)?) },
         v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_uuid(&value.site_id)?) },
         v1::ValueField { field_id: Some(7), name: String::new(), value: Some(wire_uuid(&value.author_id)?) },
@@ -851,7 +851,7 @@ fn decode_post_entity(value: v1::Value) -> Result<Post, GeneratedCommandError> {
         body: decode_wire_string(take_wire_field(&mut fields, 1)?)?,
         slug: decode_wire_string(take_wire_field(&mut fields, 2)?)?,
         title: decode_wire_string(take_wire_field(&mut fields, 3)?)?,
-        status: decode_wire_enum(take_wire_field(&mut fields, 4)?)?,
+        status: PostStatus::from_name(&decode_wire_enum(take_wire_field(&mut fields, 4)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         post_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
         site_id: decode_wire_uuid(take_wire_field(&mut fields, 6)?)?,
         author_id: decode_wire_uuid(take_wire_field(&mut fields, 7)?)?,
@@ -926,7 +926,7 @@ fn decode_author_entity(value: v1::Value) -> Result<Author, GeneratedCommandErro
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Comment {
     pub body: String,
-    pub status: String,
+    pub status: CommentStatus,
     pub post_id: String,
     pub site_id: String,
     pub author_id: String,
@@ -938,7 +938,7 @@ pub struct Comment {
 fn encode_comment_entity(value: &Comment) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
         v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_string(Clone::clone(&value.body))) },
-        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(Clone::clone(&value.status))) },
+        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(value.status.as_str().to_owned())) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_uuid(&value.post_id)?) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.site_id)?) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_uuid(&value.author_id)?) },
@@ -953,7 +953,7 @@ fn decode_comment_entity(value: v1::Value) -> Result<Comment, GeneratedCommandEr
     let mut fields = wire_record_fields(value)?;
     let entity = Comment {
         body: decode_wire_string(take_wire_field(&mut fields, 1)?)?,
-        status: decode_wire_enum(take_wire_field(&mut fields, 2)?)?,
+        status: CommentStatus::from_name(&decode_wire_enum(take_wire_field(&mut fields, 2)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         post_id: decode_wire_uuid(take_wire_field(&mut fields, 3)?)?,
         site_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
         author_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
@@ -1233,7 +1233,7 @@ impl GeneratedCommand for CreateAuthorInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateCommentInput {
     pub body: String,
-    pub status: String,
+    pub status: CommentStatus,
     pub post_id: String,
     pub site_id: String,
     pub author_id: String,
@@ -1245,12 +1245,12 @@ pub struct CreateCommentInput {
 impl CreateCommentInput {
     #[must_use]
     pub fn with_status(mut self, value: CommentStatus) -> Self {
-        self.status = value.as_str().to_owned();
+        self.status = value;
         self
     }
     #[must_use]
     pub fn status_enum(&self) -> Option<CommentStatus> {
-        CommentStatus::from_name(&self.status)
+        Some(self.status)
     }
 }
 
@@ -1302,7 +1302,7 @@ impl GeneratedCommand for CreateCommentInput {
 
         let fields = vec![
             wire_named_field("body", wire_string(Clone::clone(&self.body))),
-            wire_named_field("status", wire_enum(Clone::clone(&self.status))),
+            wire_named_field("status", wire_enum(self.status.as_str().to_owned())),
             wire_named_field("post_id", wire_uuid(&self.post_id)?),
             wire_named_field("site_id", wire_uuid(&self.site_id)?),
             wire_named_field("author_id", wire_uuid(&self.author_id)?),
@@ -1363,7 +1363,7 @@ pub struct CreatePostInput {
     pub body: String,
     pub slug: String,
     pub title: String,
-    pub status: String,
+    pub status: PostStatus,
     pub post_id: String,
     pub site_id: String,
     pub author_id: String,
@@ -1374,12 +1374,12 @@ pub struct CreatePostInput {
 impl CreatePostInput {
     #[must_use]
     pub fn with_status(mut self, value: PostStatus) -> Self {
-        self.status = value.as_str().to_owned();
+        self.status = value;
         self
     }
     #[must_use]
     pub fn status_enum(&self) -> Option<PostStatus> {
-        PostStatus::from_name(&self.status)
+        Some(self.status)
     }
 }
 
@@ -1433,7 +1433,7 @@ impl GeneratedCommand for CreatePostInput {
             wire_named_field("body", wire_string(Clone::clone(&self.body))),
             wire_named_field("slug", wire_string(Clone::clone(&self.slug))),
             wire_named_field("title", wire_string(Clone::clone(&self.title))),
-            wire_named_field("status", wire_enum(Clone::clone(&self.status))),
+            wire_named_field("status", wire_enum(self.status.as_str().to_owned())),
             wire_named_field("post_id", wire_uuid(&self.post_id)?),
             wire_named_field("site_id", wire_uuid(&self.site_id)?),
             wire_named_field("author_id", wire_uuid(&self.author_id)?),

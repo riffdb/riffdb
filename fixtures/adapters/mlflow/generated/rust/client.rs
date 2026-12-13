@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum RunState {
     Pending,
     Complete,
@@ -103,7 +103,7 @@ pub struct DueRunParams {
 pub struct DueRunFoundRun {
     pub organization_id: String,
     pub run_id: String,
-    pub state: String,
+    pub state: RunState,
     pub due_at: TimestampValue,
     pub lease_owner: Option<String>,
     pub lease_expires_at: Option<TimestampValue>,
@@ -222,7 +222,7 @@ fn decode_due_run_found_run_record(mut record: ApplicationRecord) -> Result<DueR
     let value = DueRunFoundRun {
         organization_id: application_uuid(take_application_value(&mut record.fields, "organization_id")?)?,
         run_id: application_uuid(take_application_value(&mut record.fields, "run_id")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        state: RunState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         due_at: application_timestamp(take_application_value(&mut record.fields, "due_at")?)?,
         lease_owner: match take_application_value(&mut record.fields, "lease_owner")? { ApplicationValue::Null => None, value => Some(application_uuid(value)?) },
         lease_expires_at: match take_application_value(&mut record.fields, "lease_expires_at")? { ApplicationValue::Null => None, value => Some(application_timestamp(value)?) },
@@ -235,7 +235,7 @@ fn decode_due_run_found_run_record(mut record: ApplicationRecord) -> Result<DueR
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduledRun {
-    pub state: String,
+    pub state: RunState,
     pub due_at: TimestampValue,
     pub run_id: String,
     pub lease_fence: u64,
@@ -248,7 +248,7 @@ pub struct ScheduledRun {
 #[allow(dead_code, reason = "generated entity codec; an application may not use every entity")]
 fn encode_scheduled_run_entity(value: &ScheduledRun) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
-        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(Clone::clone(&value.state))) },
+        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(value.state.as_str().to_owned())) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_timestamp(&value.due_at)?) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_uuid(&value.run_id)?) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_u64(value.lease_fence)) },
@@ -264,7 +264,7 @@ fn encode_scheduled_run_entity(value: &ScheduledRun) -> Result<v1::Value, Genera
 fn decode_scheduled_run_entity(value: v1::Value) -> Result<ScheduledRun, GeneratedCommandError> {
     let mut fields = wire_record_fields(value)?;
     let entity = ScheduledRun {
-        state: decode_wire_enum(take_wire_field(&mut fields, 1)?)?,
+        state: RunState::from_name(&decode_wire_enum(take_wire_field(&mut fields, 1)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         due_at: decode_wire_timestamp(take_wire_field(&mut fields, 2)?)?,
         run_id: decode_wire_uuid(take_wire_field(&mut fields, 3)?)?,
         lease_fence: decode_wire_u64(take_wire_field(&mut fields, 4)?)?,

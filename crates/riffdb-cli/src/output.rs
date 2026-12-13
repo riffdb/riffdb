@@ -57,6 +57,7 @@ pub(crate) enum CommandIdentity {
     ContractValidate,
     ContractExplain,
     ContractDeploy,
+    ContractRetireBefore,
     CommandExecute,
     CommandRun,
     CommandBatch,
@@ -180,6 +181,7 @@ impl CommandIdentity {
             Self::ContractValidate => "contract.validate",
             Self::ContractExplain => "contract.explain",
             Self::ContractDeploy => "contract.deploy",
+            Self::ContractRetireBefore => "contract.retire_before",
             Self::CommandExecute => "command.execute",
             Self::CommandRun => "command.run",
             Self::CommandBatch => "command.batch",
@@ -798,18 +800,36 @@ pub(crate) fn render_compilation_diagnostics(
 }
 
 pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> Terminal {
+    render_contract_deploy_with_identity(CommandIdentity::ContractDeploy, response)
+}
+
+pub(crate) fn render_contract_retire_before(response: &v1::DeployContractResponse) -> Terminal {
+    render_contract_deploy_with_identity(CommandIdentity::ContractRetireBefore, response)
+}
+
+fn render_contract_deploy_with_identity(
+    command: CommandIdentity,
+    response: &v1::DeployContractResponse,
+) -> Terminal {
     use v1::deploy_contract_response::Result;
     match response.result.as_ref() {
-        Some(Result::Activated(contract)) => success(
-            CommandIdentity::ContractDeploy,
-            "activated",
-            &ContractResult {
-                status: "activated",
-                contract: ContractDescriptorDto(contract),
-            },
-        ),
+        Some(Result::Activated(contract)) => {
+            let status = if command == CommandIdentity::ContractRetireBefore {
+                "retired"
+            } else {
+                "activated"
+            };
+            success(
+                command,
+                status,
+                &ContractResult {
+                    status,
+                    contract: ContractDescriptorDto(contract),
+                },
+            )
+        }
         Some(Result::AlreadyActive(contract)) => success(
-            CommandIdentity::ContractDeploy,
+            command,
             "already_active",
             &ContractResult {
                 status: "already_active",
@@ -817,10 +837,10 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
             },
         ),
         Some(Result::InvalidSource(diagnostics)) => {
-            render_compilation_diagnostics(CommandIdentity::ContractDeploy, diagnostics)
+            render_compilation_diagnostics(command, diagnostics)
         }
         Some(Result::IncompatibleCandidate(contract)) => domain_failure(
-            CommandIdentity::ContractDeploy,
+            command,
             "incompatible_candidate",
             &IncompatibleContractResult {
                 status: "incompatible_candidate",
@@ -828,7 +848,7 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
             },
         ),
         Some(Result::MigrationRequired(contract)) => domain_failure(
-            CommandIdentity::ContractDeploy,
+            command,
             "migration_required",
             &IncompatibleContractResult {
                 status: "migration_required",
@@ -836,7 +856,7 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
             },
         ),
         Some(Result::ExpectedActiveVersionMismatch(mismatch)) => domain_failure(
-            CommandIdentity::ContractDeploy,
+            command,
             "expected_version_mismatch",
             &ExpectedVersionMismatch {
                 status: "expected_version_mismatch",
@@ -846,26 +866,41 @@ pub(crate) fn render_contract_deploy(response: &v1::DeployContractResponse) -> T
             },
         ),
         Some(Result::BundleConflict(_)) => domain_failure(
-            CommandIdentity::ContractDeploy,
+            command,
             "bundle_conflict",
             &StatusResult {
                 status: "bundle_conflict",
             },
         ),
         Some(Result::ExpectedApplicationIdentityMismatch(_)) => domain_failure(
-            CommandIdentity::ContractDeploy,
+            command,
             "expected_application_identity_mismatch",
             &StatusResult {
                 status: "expected_application_identity_mismatch",
             },
         ),
-        None => rendering_failure(CommandIdentity::ContractDeploy),
+        None => rendering_failure(command),
     }
 }
 
 pub(crate) fn render_execution(
     command: CommandIdentity,
     response: &v1::ExecuteCommandResponse,
+) -> Terminal {
+    render_execution_with_field_names(command, response, None)
+}
+
+pub(crate) fn render_command_run_execution(
+    response: &v1::ExecuteCommandResponse,
+    outcome_field_names: Option<&std::collections::BTreeMap<u32, String>>,
+) -> Terminal {
+    render_execution_with_field_names(CommandIdentity::CommandRun, response, outcome_field_names)
+}
+
+fn render_execution_with_field_names(
+    command: CommandIdentity,
+    response: &v1::ExecuteCommandResponse,
+    outcome_field_names: Option<&std::collections::BTreeMap<u32, String>>,
 ) -> Terminal {
     use v1::execute_command_response::CompletionStatus;
     let status = match CompletionStatus::try_from(response.status) {
@@ -878,6 +913,19 @@ pub(crate) fn render_execution(
         Some(outcome) => outcome,
         None => return rendering_failure(command),
     };
+    let named_fields = outcome_field_names.and_then(|names| {
+        let Some(v1::value::Kind::RecordValue(record)) = outcome.kind.as_ref() else {
+            return None;
+        };
+        let mut mapped = std::collections::BTreeMap::new();
+        for field in &record.fields {
+            let field_id = field.field_id?;
+            let value = field.value.as_ref()?;
+            let name = names.get(&field_id)?.clone();
+            mapped.insert(name, OutputValue(value));
+        }
+        (!mapped.is_empty()).then_some(mapped)
+    });
     let committed = status != "executed_read_only";
     success(
         command,
@@ -889,6 +937,7 @@ pub(crate) fn render_execution(
             plan_hash: LowerHex(&response.plan_hash),
             outcome_type: &response.outcome_type,
             outcome: OutputValue(outcome),
+            outcome_fields: named_fields,
             provenance_uri: (!response.provenance_uri.is_empty())
                 .then_some(response.provenance_uri.as_str()),
             durability_mode: (!response.durability_mode.is_empty())
@@ -2744,6 +2793,8 @@ struct ExecutionDto<'a> {
     outcome_type: &'a str,
     outcome: OutputValue<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    outcome_fields: Option<std::collections::BTreeMap<String, OutputValue<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     provenance_uri: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     durability_mode: Option<&'a str>,
@@ -2768,6 +2819,7 @@ impl<'a> ExecutionDto<'a> {
             plan_hash: LowerHex(&response.plan_hash),
             outcome_type: &response.outcome_type,
             outcome: OutputValue(response.outcome.as_ref()?),
+            outcome_fields: None,
             provenance_uri: (!response.provenance_uri.is_empty())
                 .then_some(response.provenance_uri.as_str()),
             durability_mode: (!response.durability_mode.is_empty())

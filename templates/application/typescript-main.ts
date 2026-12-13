@@ -52,7 +52,7 @@ const server = createServer(async (request, response) => {
     assertCommandOutcome(command.outcome);
     const page = await application.itemPage(
       { item_id: ITEM_ID },
-      { readAfterCommit: command.commitSequence },
+      command.commitSequence === undefined ? {} : { readAfterCommit: command.commitSequence },
     );
     assertPage(page.value);
     response.writeHead(200, { "content-type": "application/json" });

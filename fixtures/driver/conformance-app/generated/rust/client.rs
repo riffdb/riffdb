@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum AccountState {
     Open,
     Closed,
@@ -990,7 +990,7 @@ fn decode_one_time_token_entity(value: v1::Value) -> Result<OneTimeToken, Genera
 pub struct BudgetAccount {
     pub note: String,
     pub spent: i64,
-    pub state: String,
+    pub state: AccountState,
     pub account_id: String,
     pub credit_limit: i64,
     pub organization_id: String,
@@ -1001,7 +1001,7 @@ fn encode_budget_account_entity(value: &BudgetAccount) -> Result<v1::Value, Gene
     let fields = vec![
         v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_string(Clone::clone(&value.note))) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_i64(value.spent)) },
-        v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_enum(Clone::clone(&value.state))) },
+        v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_enum(value.state.as_str().to_owned())) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.account_id)?) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_i64(value.credit_limit)) },
         v1::ValueField { field_id: Some(6), name: String::new(), value: Some(wire_uuid(&value.organization_id)?) },
@@ -1015,7 +1015,7 @@ fn decode_budget_account_entity(value: v1::Value) -> Result<BudgetAccount, Gener
     let entity = BudgetAccount {
         note: decode_wire_string(take_wire_field(&mut fields, 1)?)?,
         spent: decode_wire_i64(take_wire_field(&mut fields, 2)?)?,
-        state: decode_wire_enum(take_wire_field(&mut fields, 3)?)?,
+        state: AccountState::from_name(&decode_wire_enum(take_wire_field(&mut fields, 3)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         account_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
         credit_limit: decode_wire_i64(take_wire_field(&mut fields, 5)?)?,
         organization_id: decode_wire_uuid(take_wire_field(&mut fields, 6)?)?,

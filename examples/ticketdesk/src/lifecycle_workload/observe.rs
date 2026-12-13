@@ -974,7 +974,7 @@ mod tests {
                         reporter_id: crate::uuid(0x8002, 0),
                         assignee_id: crate::uuid(0x8002, 0),
                         title: format!("Lifecycle ticket {ticket}"),
-                        status: "Open".to_owned(),
+                        status: crate::application::TicketStatus::Open,
                         updated_at: TimestampValue {
                             seconds: 0,
                             nanos: 0,
@@ -1004,7 +1004,7 @@ mod tests {
                 reporter_id: crate::uuid(0x8002, 0),
                 assignee_id: crate::uuid(0x8002, 0),
                 title: "Lifecycle ticket 5".to_owned(),
-                status: "InProgress".to_owned(),
+                status: crate::application::TicketStatus::InProgress,
                 updated_at: TimestampValue {
                     seconds: 0,
                     nanos: 0,
@@ -1017,12 +1017,12 @@ mod tests {
         assert!(validate_seeded_queue(&with_initial_update).is_err());
         queue.tickets.pop();
         assert!(validate_seeded_queue(&queue).is_err());
-        queue.tickets[0].status = "InProgress".to_owned();
+        queue.tickets[0].status = crate::application::TicketStatus::InProgress;
         assert_eq!(validate_resumed_queue(&queue), Ok(()));
-        queue.tickets[0].status = "Closed".to_owned();
+        queue.tickets[0].status = crate::application::TicketStatus::Closed;
         assert!(validate_resumed_queue(&queue).is_err());
-        queue.tickets[0].status = "Open".to_owned();
-        queue.tickets[1].status = "InProgress".to_owned();
+        queue.tickets[0].status = crate::application::TicketStatus::Open;
+        queue.tickets[1].status = crate::application::TicketStatus::InProgress;
         assert!(validate_resumed_queue(&queue).is_err());
     }
 }

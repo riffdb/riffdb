@@ -55,11 +55,14 @@ the option is omitted, the CLI forwards no Go-only configuration: the runner
 detects `package.json` applications and executes `npm run build` followed by
 `npm run start` as usual.
 
-When the selected development role declares `"tenant_scope": "tenant"`,
-`riffdb dev` binds the disposable role credential to `--tenant <TENANT_ID>`
-(defaulting to `"dev-tenant"` or `RIFFDB_TENANT` when `--tenant` is omitted),
-records the bound tenant in `.riffdb/dev/session.json`, and exports
-`RIFFDB_TENANT` to child application runners and generated SDK transports.
+Application roles that execute Grammar v1 commands and named queries declare
+`"tenant_scope": "global"` and isolate tenants via contract `partition_by`
+keys and optional `row_policies`. When a role declares `"tenant_scope":
+"tenant"`, `riffdb dev` requires an explicit `--tenant <TENANT_ID>` to bind the
+role credential and exports `RIFFDB_TENANT` to `--exec` subshells; Grammar v1
+commands and named queries currently enforce global static operation scope and
+reject tenant-scoped capabilities fail-closed with `tenant_scope_mismatch`
+until a future grammar revision introduces static tenant-to-partition lowering.
 
 When authoring new contract commands or adding `.riffq` files under
 `riffdb/queries/`, pass `--sync-manifest` to `riffdb application check`,

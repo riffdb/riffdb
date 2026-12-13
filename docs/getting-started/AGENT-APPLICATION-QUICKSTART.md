@@ -50,23 +50,23 @@ last. Interrupted staging is therefore never treated as a valid application
 lock, and the retained sibling staging directory is recoverable evidence rather
 than silently discarded.
 
-The scaffold creates:
+The scaffold creates a pretty-printed `riffdb.application-source/v7` manifest
+targeting only the chosen language (along with its native build manifest and
+offline lockfile):
 
 ```text
 riffdb.application.json
 riffdb.application.lock.json
+AUTHORING.md
 riffdb/
   contract.riff
   queries/item_page.riffq
   seed/01-CreateItem.jsonl
 generated/
   riffdb.application.exact.json
-  rust/client.rs
-  go/client.go
-  typescript/client.ts
-  python/client.py
-  mcp/tools.json
-src/
+  riffdb.contract.bundle
+  rust/client.rs        # or go/client.go, typescript/client.ts, or src/<pkg>/generated.py
+src/                    # or main.go
 ```
 
 The Rust scaffold additionally includes `Cargo.toml` and an exact
@@ -204,12 +204,15 @@ merely because the ready marker appeared. Stopping it shuts down the scoped
 driver and development daemon. Application stdout is caller-owned output and
 is streamed directly, not copied into RiffDB diagnostics or logs.
 
-`riffdb dev` supports roles declaring either `"tenant_scope": "global"` or
-`"tenant_scope": "tenant"`. When the selected role declares `"tenant_scope":
-"tenant"`, `riffdb dev` binds the local development credential to the tenant
-supplied by `--tenant <tenant_id>` or `RIFFDB_TENANT` (defaulting to
-`"dev-tenant"` when omitted). Passing `--tenant` for a global role is rejected
-with an explicit diagnostic so role scope remains unambiguous.
+Application roles executing Grammar v1 commands and named queries declare
+`"tenant_scope": "global"` and isolate tenants explicitly via `partition_by`
+keys (such as `tenant_id` or `organization_id`) and optional `row_policies`.
+`riffdb dev` enforces `tenant_scope` fail-closed: passing `--tenant` for a
+global role is rejected, and a role declaring `"tenant_scope": "tenant"`
+requires an explicit `--tenant <tenant_id>` to bind its capability (note:
+Grammar v1 commands and named queries currently require global static operation
+scope and reject tenant-scoped capabilities with `tenant_scope_mismatch` until
+a future grammar revision adds static tenant-to-partition lowering).
 
 A release installation places the reviewed `riffdb-dev` workflow beside the
 `riffdb` and `riffdbd` binaries. That installed workflow takes precedence over

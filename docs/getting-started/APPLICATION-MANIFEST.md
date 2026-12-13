@@ -122,9 +122,11 @@ with named reads and commands does not invent a dummy stream.
 }
 ```
 
-`riffdb new --language rust|go|typescript|python` uses this same V5/V3/V6
-identity chain for every language. Selecting a language changes the runnable
-starter, not the compiled application identity or operation schemas.
+`riffdb new --language rust|go|typescript|python` emits the newer V7/V5/V8
+single-target identity chain by default (see below), while existing V5/V3/V6
+multi-target manifests remain supported. Selecting a language changes the
+runnable starter and generated client target, not the compiled contract or
+operation schemas.
 
 Application Source V6 adds a required symbolic `row_policies` allowlist to
 every role. It emits exact Application Manifest V4 and Lock V7. The lock's V3
@@ -389,6 +391,12 @@ provisioning. A role declaring `"global"` requires that `--tenant` be omitted.
 The CLI reports `application_role_tenant_required` or
 `application_role_tenant_forbidden` with that precise recovery action before
 role compilation; it never silently widens a tenant role or invents a tenant.
+In Grammar v1, compiled commands and named queries execute with global static
+operation scope, so application roles that invoke commands or queries should
+declare `"tenant_scope": "global"` and enforce multi-tenant isolation through
+`partition_by` keys and `row_policies`; tenant-scoped capabilities are rejected
+fail-closed with `tenant_scope_mismatch` by Grammar v1 data operations until a
+future grammar revision adds static tenant-to-partition lowering.
 
 The compiled role has a domain-separated identity covering the manifest,
 contract, immutable query modules, environment, tenant binding, named

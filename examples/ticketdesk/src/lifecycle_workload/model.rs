@@ -1,6 +1,8 @@
 //! Independent oracle for deterministic stable-population campaign operations.
 
-use super::application::{GetTicketFoundTicket, UpdateTicketInput, UpdateTicketOutcome};
+use super::application::{
+    GetTicketFoundTicket, TicketStatus, UpdateTicketInput, UpdateTicketOutcome,
+};
 
 pub(super) const POPULATION: u64 = 65_536;
 pub(super) const MAX_COMMANDS: u64 = 8_640_000;
@@ -15,7 +17,8 @@ pub(super) fn update(ordinal: u64) -> Result<UpdateTicketInput, &'static str> {
         organization_id: super::uuid(0x8001, ticket / super::TICKETS_PER_ORGANIZATION),
         ticket_id: super::uuid(0x8004, ticket),
         expected_revision: ordinal / POPULATION,
-        status: status(ordinal / POPULATION + 1).to_owned(),
+        status: TicketStatus::from_name(status(ordinal / POPULATION + 1))
+            .ok_or("invalid_status")?,
     })
 }
 
@@ -111,7 +114,7 @@ mod tests {
             reporter_id: super::super::uuid(0x8002, ticket / 1024),
             assignee_id: super::super::uuid(0x8002, ticket / 1024),
             title: format!("Lifecycle ticket {ticket}"),
-            status: status(revision).to_owned(),
+            status: TicketStatus::from_name(status(revision)).expect("valid status"),
             revision,
         }
     }
@@ -128,7 +131,7 @@ mod tests {
                 0,
                 &UpdateTicketOutcome::Updated {
                     revision: 2,
-                    status: "Open".to_owned(),
+                    status: TicketStatus::Open,
                 }
             ),
             Err("update_reconciliation")

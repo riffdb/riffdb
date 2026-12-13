@@ -31,7 +31,7 @@ use application::{
     CreateTicketInput, CreateTicketOutcome, CreateUserInput, CreateUserOutcome, GetTicketParams,
     GetTicketResult, TicketDeskLifecycleClient, TicketEventsConsumer, TicketEventsEvent,
     TicketEventsParams, TicketQueueResult, TicketQueueWatchParams, TicketQueueWatchUpdate,
-    UpdateTicketInput, UpdateTicketOutcome,
+    TicketStatus, UpdateTicketInput, UpdateTicketOutcome,
 };
 
 #[path = "../lifecycle_workload/archive.rs"]
@@ -190,7 +190,7 @@ async fn ticket(client: &mut TicketDeskLifecycleClient, ordinal: u64) -> Result<
             reporter_id: uuid(0x8002, organization),
             assignee_id: uuid(0x8002, organization),
             title: format!("Lifecycle ticket {ordinal}"),
-            status: "Open".to_owned(),
+            status: TicketStatus::Open,
             idempotency_key: key("ticket", ordinal),
         })
         .await
@@ -251,7 +251,7 @@ async fn smoke() -> Result<()> {
     if changed.outcome
         != (UpdateTicketOutcome::Updated {
             revision: 1,
-            status: "InProgress".to_owned(),
+            status: TicketStatus::InProgress,
         })
     {
         return Err("update_outcome");

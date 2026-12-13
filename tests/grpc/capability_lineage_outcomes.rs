@@ -2239,7 +2239,7 @@ async fn a_sibling_reaction_under_a_held_key_is_complete_and_acknowledged() -> T
             reporter_id: cell_user.clone(),
             assignee_id: cell_user.clone(),
             title: format!("Ticket {seed_num}"),
-            status: "Open".to_owned(),
+            status: riffdb_ticketdesk::TicketStatus::Open,
         })
         .await?;
 

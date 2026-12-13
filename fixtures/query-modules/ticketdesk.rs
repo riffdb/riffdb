@@ -30,7 +30,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum TicketStatus {
     Open,
     Closed,
@@ -101,7 +101,7 @@ impl PartialEq<TicketStatus> for String {
 pub struct BoardPage200Params {
     pub organization_id: String,
     pub project_id: String,
-    pub status: String,
+    pub status: TicketStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,7 +109,7 @@ pub struct BoardPage200FoundTickets {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub reporter_id: String,
     pub assignee_id: String,
 }
@@ -163,7 +163,7 @@ impl GeneratedQuery for BoardPage200Query {
         let mut parameters = BTreeMap::new();
         parameters.insert("organization_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.organization_id)?));
         parameters.insert("project_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.project_id)?));
-        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status));
+        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status.as_str().to_owned()));
         NamedQuery::new(
             ApplicationContract::Exact {
                 lineage: CONTRACT_LINEAGE.to_owned(),
@@ -206,7 +206,7 @@ impl GeneratedQuery for BoardPage200Query {
                 assignee_id: decode_wire_uuid(value_0).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 project_id: decode_wire_uuid(value_1).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 reporter_id: decode_wire_uuid(value_2).map_err(|_| ApplicationClientError::InvalidResponse)?,
-                status: if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, "Open") => "Open".to_owned(), (1, 2, "Closed") => "Closed".to_owned(), (1, 3, "InProgress") => "InProgress".to_owned(), _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); },
+                status: if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, "Open") => TicketStatus::Open, (1, 2, "Closed") => TicketStatus::Closed, (1, 3, "InProgress") => TicketStatus::InProgress, _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); },
                 ticket_id: decode_wire_uuid(value_4).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 title: if let Some(WireKind::StringValue(value)) = value_5.kind { if value.len() > 128usize { return Err(ApplicationClientError::InvalidResponse); } value } else { return Err(ApplicationClientError::InvalidResponse); },
             });
@@ -220,7 +220,7 @@ fn decode_board_page200_found_tickets_record(mut record: ApplicationRecord) -> R
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
     };
@@ -232,7 +232,7 @@ fn decode_board_page200_found_tickets_record(mut record: ApplicationRecord) -> R
 pub struct BoardPage450Params {
     pub organization_id: String,
     pub project_id: String,
-    pub status: String,
+    pub status: TicketStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -240,7 +240,7 @@ pub struct BoardPage450FoundTickets {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub reporter_id: String,
     pub assignee_id: String,
 }
@@ -294,7 +294,7 @@ impl GeneratedQuery for BoardPage450Query {
         let mut parameters = BTreeMap::new();
         parameters.insert("organization_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.organization_id)?));
         parameters.insert("project_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.project_id)?));
-        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status));
+        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status.as_str().to_owned()));
         NamedQuery::new(
             ApplicationContract::Exact {
                 lineage: CONTRACT_LINEAGE.to_owned(),
@@ -337,7 +337,7 @@ impl GeneratedQuery for BoardPage450Query {
                 assignee_id: decode_wire_uuid(value_0).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 project_id: decode_wire_uuid(value_1).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 reporter_id: decode_wire_uuid(value_2).map_err(|_| ApplicationClientError::InvalidResponse)?,
-                status: if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, "Open") => "Open".to_owned(), (1, 2, "Closed") => "Closed".to_owned(), (1, 3, "InProgress") => "InProgress".to_owned(), _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); },
+                status: if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, "Open") => TicketStatus::Open, (1, 2, "Closed") => TicketStatus::Closed, (1, 3, "InProgress") => TicketStatus::InProgress, _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); },
                 ticket_id: decode_wire_uuid(value_4).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 title: if let Some(WireKind::StringValue(value)) = value_5.kind { if value.len() > 128usize { return Err(ApplicationClientError::InvalidResponse); } value } else { return Err(ApplicationClientError::InvalidResponse); },
             });
@@ -351,7 +351,7 @@ fn decode_board_page450_found_tickets_record(mut record: ApplicationRecord) -> R
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
     };
@@ -363,7 +363,7 @@ fn decode_board_page450_found_tickets_record(mut record: ApplicationRecord) -> R
 pub struct BoardPage50Params {
     pub organization_id: String,
     pub project_id: String,
-    pub status: String,
+    pub status: TicketStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -371,7 +371,7 @@ pub struct BoardPage50FoundTickets {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub reporter_id: String,
     pub assignee_id: String,
 }
@@ -425,7 +425,7 @@ impl GeneratedQuery for BoardPage50Query {
         let mut parameters = BTreeMap::new();
         parameters.insert("organization_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.organization_id)?));
         parameters.insert("project_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.project_id)?));
-        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status));
+        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status.as_str().to_owned()));
         NamedQuery::new(
             ApplicationContract::Exact {
                 lineage: CONTRACT_LINEAGE.to_owned(),
@@ -468,7 +468,7 @@ impl GeneratedQuery for BoardPage50Query {
                 assignee_id: decode_wire_uuid(value_0).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 project_id: decode_wire_uuid(value_1).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 reporter_id: decode_wire_uuid(value_2).map_err(|_| ApplicationClientError::InvalidResponse)?,
-                status: if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, "Open") => "Open".to_owned(), (1, 2, "Closed") => "Closed".to_owned(), (1, 3, "InProgress") => "InProgress".to_owned(), _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); },
+                status: if let Some(WireKind::EnumValue(value)) = value_3.kind { match (value.type_id, value.variant_id, value.name.as_str()) { (1, 1, "Open") => TicketStatus::Open, (1, 2, "Closed") => TicketStatus::Closed, (1, 3, "InProgress") => TicketStatus::InProgress, _ => { return Err(ApplicationClientError::InvalidResponse); } } } else { return Err(ApplicationClientError::InvalidResponse); },
                 ticket_id: decode_wire_uuid(value_4).map_err(|_| ApplicationClientError::InvalidResponse)?,
                 title: if let Some(WireKind::StringValue(value)) = value_5.kind { if value.len() > 128usize { return Err(ApplicationClientError::InvalidResponse); } value } else { return Err(ApplicationClientError::InvalidResponse); },
             });
@@ -482,7 +482,7 @@ fn decode_board_page50_found_tickets_record(mut record: ApplicationRecord) -> Re
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
     };
@@ -501,7 +501,7 @@ pub struct GetTicketFoundTicket {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub reporter_id: String,
     pub assignee_id: String,
 }
@@ -618,7 +618,7 @@ fn decode_get_ticket_found_ticket_record(mut record: ApplicationRecord) -> Resul
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
     };
@@ -868,7 +868,7 @@ fn decode_list_comments_found_comments_record(mut record: ApplicationRecord) -> 
 pub struct ListTicketsParams {
     pub organization_id: String,
     pub project_id: String,
-    pub statuses: Vec<String>,
+    pub statuses: Vec<TicketStatus>,
     pub after: Option<String>,
     pub limit: u64,
 }
@@ -878,7 +878,7 @@ pub struct ListTicketsFoundTickets {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub updated_at: TimestampValue,
     pub reporter_id: String,
     pub assignee_id: String,
@@ -935,7 +935,7 @@ impl GeneratedQuery for ListTicketsQuery {
         let generated_cursor = self.0.after;
         parameters.insert("organization_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.organization_id)?));
         parameters.insert("project_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.project_id)?));
-        parameters.insert("statuses".to_owned(), ApplicationValue::List(self.0.statuses.into_iter().map(ApplicationValue::Enum).collect()));
+        parameters.insert("statuses".to_owned(), ApplicationValue::List(self.0.statuses.into_iter().map(|value| ApplicationValue::Enum(value.as_str().to_owned())).collect()));
         parameters.insert("limit".to_owned(), ApplicationValue::U64(self.0.limit));
         let options = options.with_generated_cursor(generated_cursor)?;
         NamedQuery::new(
@@ -971,7 +971,7 @@ fn decode_list_tickets_found_tickets_record(mut record: ApplicationRecord) -> Re
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
@@ -984,7 +984,7 @@ fn decode_list_tickets_found_tickets_record(mut record: ApplicationRecord) -> Re
 pub struct ListTicketsByAssigneeParams {
     pub organization_id: String,
     pub assignee_id: String,
-    pub statuses: Vec<String>,
+    pub statuses: Vec<TicketStatus>,
     pub after: Option<String>,
     pub limit: u64,
 }
@@ -994,7 +994,7 @@ pub struct ListTicketsByAssigneeFoundTickets {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub updated_at: TimestampValue,
     pub reporter_id: String,
     pub assignee_id: String,
@@ -1051,7 +1051,7 @@ impl GeneratedQuery for ListTicketsByAssigneeQuery {
         let generated_cursor = self.0.after;
         parameters.insert("organization_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.organization_id)?));
         parameters.insert("assignee_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.assignee_id)?));
-        parameters.insert("statuses".to_owned(), ApplicationValue::List(self.0.statuses.into_iter().map(ApplicationValue::Enum).collect()));
+        parameters.insert("statuses".to_owned(), ApplicationValue::List(self.0.statuses.into_iter().map(|value| ApplicationValue::Enum(value.as_str().to_owned())).collect()));
         parameters.insert("limit".to_owned(), ApplicationValue::U64(self.0.limit));
         let options = options.with_generated_cursor(generated_cursor)?;
         NamedQuery::new(
@@ -1087,7 +1087,7 @@ fn decode_list_tickets_by_assignee_found_tickets_record(mut record: ApplicationR
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
@@ -1201,7 +1201,7 @@ fn decode_project_members_found_members_record(mut record: ApplicationRecord) ->
 pub struct ProjectSummaryParams {
     pub organization_id: String,
     pub project_id: String,
-    pub status: String,
+    pub status: TicketStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1214,7 +1214,7 @@ pub struct ProjectSummaryFoundProject {
 pub struct ProjectSummaryFoundRecentTickets {
     pub ticket_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub updated_at: TimestampValue,
 }
 
@@ -1289,7 +1289,7 @@ impl GeneratedQuery for ProjectSummaryQuery {
         let mut parameters = BTreeMap::new();
         parameters.insert("organization_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.organization_id)?));
         parameters.insert("project_id".to_owned(), ApplicationValue::Uuid(ApplicationUuid::from_text(self.0.project_id)?));
-        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status));
+        parameters.insert("status".to_owned(), ApplicationValue::Enum(self.0.status.as_str().to_owned()));
         NamedQuery::new(
             ApplicationContract::Exact {
                 lineage: CONTRACT_LINEAGE.to_owned(),
@@ -1338,7 +1338,7 @@ fn decode_project_summary_found_recent_tickets_record(mut record: ApplicationRec
     let value = ProjectSummaryFoundRecentTickets {
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
     if !record.fields.is_empty() { return Err(ApplicationClientError::InvalidResponse); }
@@ -1356,7 +1356,7 @@ pub struct TicketPageFoundTicket {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub created_at: TimestampValue,
     pub updated_at: TimestampValue,
 }
@@ -1550,7 +1550,7 @@ fn decode_ticket_page_found_ticket_record(mut record: ApplicationRecord) -> Resu
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         created_at: application_timestamp(take_application_value(&mut record.fields, "created_at")?)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
@@ -1626,7 +1626,7 @@ pub struct TicketPagePagedFoundTicket {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub created_at: TimestampValue,
     pub updated_at: TimestampValue,
 }
@@ -1822,7 +1822,7 @@ fn decode_ticket_page_paged_found_ticket_record(mut record: ApplicationRecord) -
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         created_at: application_timestamp(take_application_value(&mut record.fields, "created_at")?)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
     };
@@ -1898,7 +1898,7 @@ pub struct TicketQueueFoundTickets {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub updated_at: TimestampValue,
     pub reporter_id: String,
     pub assignee_id: String,
@@ -1987,7 +1987,7 @@ fn decode_ticket_queue_found_tickets_record(mut record: ApplicationRecord) -> Re
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
@@ -2031,7 +2031,7 @@ fn decode_label_entity(value: v1::Value) -> Result<Label, GeneratedCommandError>
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Ticket {
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub ticket_id: String,
     pub created_at: TimestampValue,
     pub project_id: String,
@@ -2045,7 +2045,7 @@ pub struct Ticket {
 fn encode_ticket_entity(value: &Ticket) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
         v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_string(Clone::clone(&value.title))) },
-        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(Clone::clone(&value.status))) },
+        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(value.status.as_str().to_owned())) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_uuid(&value.ticket_id)?) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_timestamp(&value.created_at)?) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_uuid(&value.project_id)?) },
@@ -2062,7 +2062,7 @@ fn decode_ticket_entity(value: v1::Value) -> Result<Ticket, GeneratedCommandErro
     let mut fields = wire_record_fields(value)?;
     let entity = Ticket {
         title: decode_wire_string(take_wire_field(&mut fields, 1)?)?,
-        status: decode_wire_enum(take_wire_field(&mut fields, 2)?)?,
+        status: TicketStatus::from_name(&decode_wire_enum(take_wire_field(&mut fields, 2)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         ticket_id: decode_wire_uuid(take_wire_field(&mut fields, 3)?)?,
         created_at: decode_wire_timestamp(take_wire_field(&mut fields, 4)?)?,
         project_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
@@ -3011,7 +3011,7 @@ impl GeneratedCommand for CreateProjectInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateTicketInput {
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub ticket_id: String,
     pub project_id: String,
     pub assignee_id: String,
@@ -3024,12 +3024,12 @@ pub struct CreateTicketInput {
 impl CreateTicketInput {
     #[must_use]
     pub fn with_status(mut self, value: TicketStatus) -> Self {
-        self.status = value.as_str().to_owned();
+        self.status = value;
         self
     }
     #[must_use]
     pub fn status_enum(&self) -> Option<TicketStatus> {
-        TicketStatus::from_name(&self.status)
+        Some(self.status)
     }
 }
 
@@ -3089,7 +3089,7 @@ impl GeneratedCommand for CreateTicketInput {
 
         let fields = vec![
             wire_named_field("title", wire_string(Clone::clone(&self.title))),
-            wire_named_field("status", wire_enum(Clone::clone(&self.status))),
+            wire_named_field("status", wire_enum(self.status.as_str().to_owned())),
             wire_named_field("ticket_id", wire_uuid(&self.ticket_id)?),
             wire_named_field("project_id", wire_uuid(&self.project_id)?),
             wire_named_field("assignee_id", wire_uuid(&self.assignee_id)?),

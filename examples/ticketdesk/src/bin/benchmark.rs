@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .list_tickets(ListTicketsParams {
                 organization_id: uuid(1_000),
                 project_id: uuid(30_000),
-                statuses: vec!["Open".to_owned()],
+                statuses: vec![riffdb_ticketdesk::TicketStatus::Open],
                 after: None,
                 limit: 25,
             })
@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .project_summary(ProjectSummaryParams {
                 organization_id: uuid(1_000),
                 project_id: uuid(30_000),
-                status: "Open".to_owned(),
+                status: riffdb_ticketdesk::TicketStatus::Open,
             })
             .await?
         else {

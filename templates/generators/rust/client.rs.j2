@@ -30,7 +30,7 @@ pub struct TimestampValue {
 }
 {% for enumeration in languages.rust.enums %}
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum {{ enumeration.name }} {
 {% for variant in enumeration.variants %}    {{ variant.name }},
 {% endfor %}}
@@ -278,12 +278,12 @@ impl {{ command.input_name }} {
     pub fn {{ facade.field }}_model_version(&self) -> &str { &self.{{ facade.version_field }} }
 {% endfor %}{% for input in command.inputs %}{% if input.enum_type %}    #[must_use]
     pub fn with_{{ input.name }}(mut self, value: {{ input.enum_type }}) -> Self {
-        self.{{ input.name }} = value.as_str().to_owned();
+        self.{{ input.name }} = value;
         self
     }
     #[must_use]
     pub fn {{ input.name }}_enum(&self) -> Option<{{ input.enum_type }}> {
-        {{ input.enum_type }}::from_name(&self.{{ input.name }})
+        Some(self.{{ input.name }})
     }
 {% endif %}{% endfor %}}
 

@@ -38,7 +38,7 @@
     {
       "kind": "go",
       "path": "fixtures/driver/conformance-app/generated/go/client.go",
-      "sha256": "f47704b267e2b9e9d106b6602cdd14b76e71c27560755420f0fcf9e5f3730fd6"
+      "sha256": "1d865710c315db5e4c8300fc80d6ae00ec0d8febfb3411f948a0c76ba41fdce1"
     },
     {
       "kind": "mcp",
@@ -53,7 +53,7 @@
     {
       "kind": "rust",
       "path": "fixtures/driver/conformance-app/generated/rust/client.rs",
-      "sha256": "bf5c97f217caf4a228d9319ff706353fdf72acf2b803b5fb38c1ed87d2740ee4"
+      "sha256": "856035aaa8ee40751a4c04aef5f749309a9a6fec3db2e068e280dc588d8a1a89"
     },
     {
       "kind": "typescript",
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "ae58eb8d60f94f85b261ef07243022ba10f77bf5272b590ce887ec0a630b9988"
+    "sha256": "780e1e426dc04c7d62b27eff1d55427dba868d341d98a71effa1ed4bccad253d"
   },
   "status": "passed",
   "verified_semantics": {

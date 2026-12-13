@@ -178,7 +178,7 @@ fn ticket_input(key: &str, cell: &(String, String, String), ticket: u32) -> Crea
         reporter_id: user.clone(),
         assignee_id: user.clone(),
         title: format!("Rotation ticket {ticket}"),
-        status: "Open".to_owned(),
+        status: riffdb_ticketdesk::TicketStatus::Open,
     }
 }
 

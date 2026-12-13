@@ -1803,6 +1803,7 @@ pub(crate) fn rust_generation_model(
             schemas.parameters().iter().map(|parameter| (parameter.name(), parameter.value_type())).collect(),
             false,
             order_selector,
+            contract,
         );
         let redacted = !query.plan().secret_outputs().is_empty();
         let compact = query.plan().common_covered_result().and_then(
@@ -1854,7 +1855,7 @@ pub(crate) fn rust_generation_model(
                     let expression = if order_selector.map(|(selector, _)| selector) == Some(parameter.name()) {
                         format!("ApplicationValue::Enum({access}.as_str().to_owned())")
                     } else {
-                        rust_encode_application_expr(parameter.value_type(), &access)
+                        rust_encode_application_expr(parameter.value_type(), &access, contract)
                     };
                     json!({"wire_name": parameter.name(), "expression": expression})
                 }).collect::<Vec<_>>(),
@@ -1868,6 +1869,7 @@ pub(crate) fn rust_generation_model(
                         "type": rust_query_type(
                             field.value_type(),
                             &format!("{name}{variant}{}", pascal(field.name())),
+                            contract,
                         ),
                     }))
                 } else {
@@ -1884,6 +1886,7 @@ pub(crate) fn rust_generation_model(
                         branch.fields().iter().map(|field| (field.name(), field.value_type())).collect(),
                         redacted,
                         None,
+                        contract,
                     ),
                     "decodes": branch.fields().iter().map(|field| json!({
                         "field": rust_identifier(field.name()),
@@ -1898,6 +1901,7 @@ pub(crate) fn rust_generation_model(
                         rust_query_decoder_models(
                             &format!("{name}{variant}{}", pascal(field.name())),
                             field.value_type(),
+                            contract,
                         )
                     }).collect::<Vec<_>>(),
                 })
@@ -2375,12 +2379,18 @@ fn rust_compact_model(
     })
 }
 
-fn rust_query_decoder_models(name: &str, value_type: &NamedTypeSchema) -> Vec<Value> {
+fn rust_query_decoder_models(
+    name: &str,
+    value_type: &NamedTypeSchema,
+    contract: &ContractBundle,
+) -> Vec<Value> {
     match value_type {
         NamedTypeSchema::Optional(inner)
         | NamedTypeSchema::Set(inner)
         | NamedTypeSchema::BoundedSet { element: inner, .. }
-        | NamedTypeSchema::List { element: inner, .. } => rust_query_decoder_models(name, inner),
+        | NamedTypeSchema::List { element: inner, .. } => {
+            rust_query_decoder_models(name, inner, contract)
+        }
         NamedTypeSchema::Record(fields) => {
             let mut models = fields
                 .iter()
@@ -2388,6 +2398,7 @@ fn rust_query_decoder_models(name: &str, value_type: &NamedTypeSchema) -> Vec<Va
                     rust_query_decoder_models(
                         &format!("{name}{}", pascal(field.name())),
                         field.value_type(),
+                        contract,
                     )
                 })
                 .collect::<Vec<_>>();
@@ -2400,6 +2411,7 @@ fn rust_query_decoder_models(name: &str, value_type: &NamedTypeSchema) -> Vec<Va
                         field.value_type(),
                         field.name(),
                         &format!("{name}{}", pascal(field.name())),
+                        contract,
                     ),
                 })).collect::<Vec<_>>(),
             }));
@@ -2417,11 +2429,17 @@ fn rust_fields_model(
     fields: Vec<(&str, &NamedTypeSchema)>,
     redacted: bool,
     order_selector: Option<(&str, &str)>,
+    contract: &ContractBundle,
 ) -> Value {
     let nested = fields
         .iter()
         .flat_map(|(field, value_type)| {
-            rust_nested_models(&format!("{name}{}", pascal(field)), value_type, redacted)
+            rust_nested_models(
+                &format!("{name}{}", pascal(field)),
+                value_type,
+                redacted,
+                contract,
+            )
         })
         .collect::<Vec<_>>();
     json!({
@@ -2432,19 +2450,26 @@ fn rust_fields_model(
             "name": rust_identifier(field),
             "type": order_selector.filter(|(selector, _)| selector == &field)
                 .map_or_else(
-                    || rust_query_type(value_type, &format!("{name}{}", pascal(field))),
+                    || rust_query_type(value_type, &format!("{name}{}", pascal(field)), contract),
                     |(_, enumeration)| pascal(enumeration),
                 ),
         })).collect::<Vec<_>>(),
     })
 }
 
-fn rust_nested_models(name: &str, value_type: &NamedTypeSchema, redacted: bool) -> Vec<Value> {
+fn rust_nested_models(
+    name: &str,
+    value_type: &NamedTypeSchema,
+    redacted: bool,
+    contract: &ContractBundle,
+) -> Vec<Value> {
     match value_type {
         NamedTypeSchema::Optional(inner)
         | NamedTypeSchema::Set(inner)
         | NamedTypeSchema::BoundedSet { element: inner, .. }
-        | NamedTypeSchema::List { element: inner, .. } => rust_nested_models(name, inner, redacted),
+        | NamedTypeSchema::List { element: inner, .. } => {
+            rust_nested_models(name, inner, redacted, contract)
+        }
         NamedTypeSchema::Record(fields) => {
             let mut nested = fields
                 .iter()
@@ -2453,6 +2478,7 @@ fn rust_nested_models(name: &str, value_type: &NamedTypeSchema, redacted: bool) 
                         &format!("{name}{}", pascal(field.name())),
                         field.value_type(),
                         redacted,
+                        contract,
                     )
                 })
                 .collect::<Vec<_>>();
@@ -2464,6 +2490,7 @@ fn rust_nested_models(name: &str, value_type: &NamedTypeSchema, redacted: bool) 
                     "type": rust_query_type(
                         field.value_type(),
                         &format!("{name}{}", pascal(field.name())),
+                        contract,
                     ),
                 })).collect::<Vec<_>>(),
             }));
@@ -2741,6 +2768,21 @@ fn compact_wire_type_supported(value_type: &ValueType) -> bool {
     )
 }
 
+fn rust_map_result_closure(expr: &str) -> String {
+    if let Some(inner) = expr.strip_suffix('?') {
+        if let Some(func) = inner.strip_suffix("(value)")
+            && !func.is_empty()
+            && func
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b':')
+        {
+            return func.to_owned();
+        }
+        return format!("|value| {inner}");
+    }
+    format!("|value| Ok({expr})")
+}
+
 fn rust_decode_compact_wire_expr(
     value_type: &ValueType,
     access: &str,
@@ -2753,9 +2795,10 @@ fn rust_decode_compact_wire_expr(
         );
     }
     if let Some((inner, maximum)) = value_type.list_parts() {
+        let mapper =
+            rust_map_result_closure(&rust_decode_compact_wire_expr(inner, "value", contract));
         return format!(
-            "if let Some(WireKind::ListValue(list)) = {access}.kind {{ if list.values.len() > {maximum}usize {{ return Err(ApplicationClientError::InvalidResponse); }} list.values.into_iter().map(|value| Ok({})).collect::<Result<Vec<_>, ApplicationClientError>>()? }} else {{ return Err(ApplicationClientError::InvalidResponse); }}",
-            rust_decode_compact_wire_expr(inner, "value", contract)
+            "if let Some(WireKind::ListValue(list)) = {access}.kind {{ if list.values.len() > {maximum}usize {{ return Err(ApplicationClientError::InvalidResponse); }} list.values.into_iter().map({mapper}).collect::<Result<Vec<_>, ApplicationClientError>>()? }} else {{ return Err(ApplicationClientError::InvalidResponse); }}",
         );
     }
     let invalid = "return Err(ApplicationClientError::InvalidResponse)";
@@ -2803,16 +2846,18 @@ fn rust_decode_compact_wire_expr(
                 .schema()
                 .enumeration(value_type.enum_type_id().expect("enum identity"))
                 .expect("validated enum identity");
+            let enum_name = pascal(enumeration.name());
             let variants = enumeration
                 .variants()
                 .iter()
                 .map(|variant| {
                     format!(
-                        "({}, {}, {:?}) => {:?}.to_owned()",
+                        "({}, {}, {:?}) => {}::{}",
                         enumeration.id().get(),
                         variant.id().get(),
                         variant.name(),
-                        variant.name()
+                        enum_name,
+                        pascal(variant.name()),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -2937,23 +2982,29 @@ fn rust_decode_record_field_expr(
     value_type: &NamedTypeSchema,
     field_name: &str,
     nested_name: &str,
+    contract: &ContractBundle,
 ) -> String {
     if let NamedTypeSchema::Optional(inner) = value_type
         && matches!(inner.as_ref(), NamedTypeSchema::Optional(_))
     {
         return format!(
             "match record.fields.remove(\"{field_name}\") {{ None => None, Some(value) => Some({}) }}",
-            rust_decode_application_expr(inner, "value", nested_name)
+            rust_decode_application_expr(inner, "value", nested_name, contract)
         );
     }
     rust_decode_application_expr(
         value_type,
         &format!("take_application_value(&mut record.fields, \"{field_name}\")?"),
         nested_name,
+        contract,
     )
 }
 
-fn rust_encode_application_expr(value_type: &NamedTypeSchema, access: &str) -> String {
+fn rust_encode_application_expr(
+    value_type: &NamedTypeSchema,
+    access: &str,
+    contract: &ContractBundle,
+) -> String {
     match value_type {
         NamedTypeSchema::Scalar(name) => match name.as_str() {
             "bool" => format!("ApplicationValue::Bool({access})"),
@@ -2976,16 +3027,25 @@ fn rust_encode_application_expr(value_type: &NamedTypeSchema, access: &str) -> S
                  precision: {access}.amount.precision }}) }}"
             ),
             value if value.starts_with("string<") => format!("ApplicationValue::String({access})"),
+            value
+                if contract
+                    .schema()
+                    .enums()
+                    .iter()
+                    .any(|enumeration| enumeration.name() == value) =>
+            {
+                format!("ApplicationValue::Enum({access}.as_str().to_owned())")
+            }
             _ => format!("ApplicationValue::Enum({access})"),
         },
         NamedTypeSchema::Optional(inner) => format!(
             "match {access} {{ Some(value) => {}, None => ApplicationValue::Null }}",
-            rust_encode_application_expr(inner, "value")
+            rust_encode_application_expr(inner, "value", contract)
         ),
         NamedTypeSchema::Set(inner)
         | NamedTypeSchema::BoundedSet { element: inner, .. }
         | NamedTypeSchema::List { element: inner, .. } => {
-            let element = rust_encode_application_expr(inner, "value");
+            let element = rust_encode_application_expr(inner, "value", contract);
             if let Some(constructor) = element
                 .strip_suffix("(value)")
                 .filter(|constructor| constructor.starts_with("ApplicationValue::"))
@@ -3044,6 +3104,7 @@ fn rust_decode_application_expr(
     value_type: &NamedTypeSchema,
     access: &str,
     nested_name: &str,
+    contract: &ContractBundle,
 ) -> String {
     match value_type {
         NamedTypeSchema::Scalar(name) => match name.as_str() {
@@ -3061,11 +3122,24 @@ fn rust_decode_application_expr(
                  _ => return Err(ApplicationClientError::InvalidResponse) }}"
             ),
             value if value.starts_with("string<") => format!("application_string({access})?"),
-            _ => format!("application_enum({access})?"),
+            value => contract
+                .schema()
+                .enums()
+                .iter()
+                .find(|enumeration| enumeration.name() == value)
+                .map_or_else(
+                    || format!("application_enum({access})?"),
+                    |enumeration| {
+                        format!(
+                            "{}::from_name(&application_enum({access})?).ok_or(ApplicationClientError::InvalidResponse)?",
+                            pascal(enumeration.name())
+                        )
+                    },
+                ),
         },
         NamedTypeSchema::Optional(inner) => format!(
             "match {access} {{ ApplicationValue::Null => None, value => Some({}) }}",
-            rust_decode_application_expr(inner, "value", nested_name)
+            rust_decode_application_expr(inner, "value", nested_name, contract)
         ),
         NamedTypeSchema::Set(inner)
         | NamedTypeSchema::BoundedSet { element: inner, .. }
@@ -3079,10 +3153,17 @@ fn rust_decode_application_expr(
         }
         NamedTypeSchema::Set(inner)
         | NamedTypeSchema::BoundedSet { element: inner, .. }
-        | NamedTypeSchema::List { element: inner, .. } => format!(
-            "application_list({access})?.into_iter().map(|value| Ok({})).collect::<Result<Vec<_>, ApplicationClientError>>()?",
-            rust_decode_application_expr(inner, "value", nested_name)
-        ),
+        | NamedTypeSchema::List { element: inner, .. } => {
+            let mapper = rust_map_result_closure(&rust_decode_application_expr(
+                inner,
+                "value",
+                nested_name,
+                contract,
+            ));
+            format!(
+                "application_list({access})?.into_iter().map({mapper}).collect::<Result<Vec<_>, ApplicationClientError>>()?"
+            )
+        }
         NamedTypeSchema::Record(_) => format!(
             "decode_{}_record(application_record({access})?)?",
             snake(nested_name)
@@ -3121,7 +3202,7 @@ fn rust_application_partition_expr(value_type: &ValueType, access: &str) -> Stri
         ValueTypeTag::Money => format!(
             "ApplicationValue::Money {{ currency: {access}.currency, amount: Box::new(ApplicationValue::Decimal {{ coefficient_twos_complement: {access}.amount.coefficient_twos_complement, scale: {access}.amount.scale, precision: {access}.amount.precision }}) }}"
         ),
-        ValueTypeTag::Enum => format!("ApplicationValue::Enum({access})"),
+        ValueTypeTag::Enum => format!("ApplicationValue::Enum({access}.as_str().to_owned())"),
         ValueTypeTag::Vector
         | ValueTypeTag::Record
         | ValueTypeTag::Optional
@@ -3180,7 +3261,10 @@ pub(crate) fn rust_encode_wire_expr(
         ValueTypeTag::Timestamp => format!("wire_timestamp({access})?"),
         ValueTypeTag::Date => format!("wire_date({copied})"),
         ValueTypeTag::Uuid => format!("wire_uuid({access})?"),
-        ValueTypeTag::Enum => format!("wire_enum(Clone::clone({access}))"),
+        ValueTypeTag::Enum => {
+            let receiver = access.strip_prefix('&').unwrap_or(access);
+            format!("wire_enum({receiver}.as_str().to_owned())")
+        }
         ValueTypeTag::Record => match value_type.record_ref() {
             Some(RecordTypeRef::Entity(entity_id)) => {
                 let entity = contract
@@ -3219,9 +3303,9 @@ fn rust_decode_wire_expr(
         );
     }
     if let Some((inner, _)) = value_type.list_parts() {
+        let mapper = rust_map_result_closure(&rust_decode_wire_expr(inner, "value", contract));
         return format!(
-            "if let Some(WireKind::ListValue(list)) = {access}.kind {{ list.values.into_iter().map(|value| Ok({})).collect::<Result<Vec<_>, GeneratedCommandError>>()? }} else {{ return Err(GeneratedCommandError::InvalidOutcomeShape); }}",
-            rust_decode_wire_expr(inner, "value", contract)
+            "if let Some(WireKind::ListValue(list)) = {access}.kind {{ list.values.into_iter().map({mapper}).collect::<Result<Vec<_>, GeneratedCommandError>>()? }} else {{ return Err(GeneratedCommandError::InvalidOutcomeShape); }}",
         );
     }
     match value_type.tag() {
@@ -3241,7 +3325,18 @@ fn rust_decode_wire_expr(
         ValueTypeTag::Timestamp => format!("decode_wire_timestamp({access})?"),
         ValueTypeTag::Date => format!("decode_wire_date({access})?"),
         ValueTypeTag::Uuid => format!("decode_wire_uuid({access})?"),
-        ValueTypeTag::Enum => format!("decode_wire_enum({access})?"),
+        ValueTypeTag::Enum => {
+            let enum_name = value_type
+                .enum_type_id()
+                .and_then(|id| contract.schema().enumeration(id))
+                .map(|enumeration| pascal(enumeration.name()));
+            match enum_name {
+                Some(name) => format!(
+                    "{name}::from_name(&decode_wire_enum({access})?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?"
+                ),
+                None => format!("decode_wire_enum({access})?"),
+            }
+        }
         ValueTypeTag::Record => match value_type.record_ref() {
             Some(RecordTypeRef::Entity(entity_id)) => {
                 let entity = contract
@@ -3276,7 +3371,6 @@ fn rust_decode_wire_function(value_type: &ValueType, contract: &ContractBundle) 
         ValueTypeTag::Timestamp => "decode_wire_timestamp",
         ValueTypeTag::Date => "decode_wire_date",
         ValueTypeTag::Uuid => "decode_wire_uuid",
-        ValueTypeTag::Enum => "decode_wire_enum",
         ValueTypeTag::Record => {
             let entity = value_type.record_ref().and_then(|record| match record {
                 RecordTypeRef::Entity(entity_id) => contract.schema().entity(*entity_id),
@@ -3284,7 +3378,8 @@ fn rust_decode_wire_function(value_type: &ValueType, contract: &ContractBundle) 
             })?;
             return Some(format!("decode_{}_entity", snake(entity.name())));
         }
-        ValueTypeTag::Money
+        ValueTypeTag::Enum
+        | ValueTypeTag::Money
         | ValueTypeTag::Optional
         | ValueTypeTag::List
         | ValueTypeTag::Vector => return None,
@@ -5683,7 +5778,11 @@ fn step_proves_at_most_one_row_per_set_item(
         .any(|unique| unique_key_satisfies(unique.fields()))
 }
 
-fn rust_query_type(value_type: &NamedTypeSchema, nested_name: &str) -> String {
+fn rust_query_type(
+    value_type: &NamedTypeSchema,
+    nested_name: &str,
+    contract: &ContractBundle,
+) -> String {
     match value_type {
         NamedTypeSchema::Scalar(name) => match name.as_str() {
             "bool" => "bool".to_owned(),
@@ -5697,15 +5796,23 @@ fn rust_query_type(value_type: &NamedTypeSchema, nested_name: &str) -> String {
             value if value.starts_with("decimal<") => "DecimalValue".to_owned(),
             value if value.starts_with("money<") => "MoneyValue".to_owned(),
             value if value.starts_with("string<") => "String".to_owned(),
-            _ => "String".to_owned(),
+            value => contract
+                .schema()
+                .enums()
+                .iter()
+                .find(|enumeration| enumeration.name() == value)
+                .map_or_else(
+                    || "String".to_owned(),
+                    |enumeration| pascal(enumeration.name()),
+                ),
         },
         NamedTypeSchema::Optional(inner) => {
-            format!("Option<{}>", rust_query_type(inner, nested_name))
+            format!("Option<{}>", rust_query_type(inner, nested_name, contract))
         }
         NamedTypeSchema::Set(inner)
         | NamedTypeSchema::BoundedSet { element: inner, .. }
         | NamedTypeSchema::List { element: inner, .. } => {
-            format!("Vec<{}>", rust_query_type(inner, nested_name))
+            format!("Vec<{}>", rust_query_type(inner, nested_name, contract))
         }
         NamedTypeSchema::Record(_) => nested_name.to_owned(),
         NamedTypeSchema::Cursor => "String".to_owned(),
@@ -5731,6 +5838,15 @@ pub(crate) fn rust_contract_type(value_type: &ValueType, contract: &ContractBund
         ValueTypeTag::Timestamp => "TimestampValue",
         ValueTypeTag::Date => "i32",
         ValueTypeTag::Vector => "CanonicalVector",
+        ValueTypeTag::Enum => {
+            return value_type
+                .enum_type_id()
+                .and_then(|id| contract.schema().enumeration(id))
+                .map_or_else(
+                    || "String".to_owned(),
+                    |enumeration| pascal(enumeration.name()),
+                );
+        }
         ValueTypeTag::Record => match value_type.record_ref() {
             Some(RecordTypeRef::Entity(entity_id)) => {
                 return contract
@@ -6266,10 +6382,15 @@ mod tests {
 
     #[test]
     fn nested_optional_query_result_uses_record_field_presence_for_outer_absence() {
+        let contract = compile_contract_source(
+            "contract Minimal version 1 { entity Item { key (id: uuid) field n: i64 } aggregate Items { root Item partition_by id conflict_key (id) } }",
+        )
+        .expect("contract");
         let value_type = NamedTypeSchema::Optional(Box::new(NamedTypeSchema::Optional(Box::new(
             NamedTypeSchema::Scalar("i64".to_owned()),
         ))));
-        let expression = rust_decode_record_field_expr(&value_type, "minimum", "Minimum");
+        let expression =
+            rust_decode_record_field_expr(&value_type, "minimum", "Minimum", &contract);
 
         assert_eq!(expression.matches("record.fields.remove").count(), 1);
         assert!(expression.contains("None => None"));

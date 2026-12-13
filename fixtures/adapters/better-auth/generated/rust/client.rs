@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum SessionState {
     Active,
     Revoked,
@@ -109,7 +109,7 @@ pub struct GetSessionFoundSession {
     pub organization_id: String,
     pub user_id: String,
     pub session_id: String,
-    pub state: String,
+    pub state: SessionState,
     pub token_digest: String,
     pub expires_at: TimestampValue,
 }
@@ -245,7 +245,7 @@ fn decode_get_session_found_session_record(mut record: ApplicationRecord) -> Res
         organization_id: application_uuid(take_application_value(&mut record.fields, "organization_id")?)?,
         user_id: application_uuid(take_application_value(&mut record.fields, "user_id")?)?,
         session_id: application_uuid(take_application_value(&mut record.fields, "session_id")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        state: SessionState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         token_digest: application_string(take_application_value(&mut record.fields, "token_digest")?)?,
         expires_at: application_timestamp(take_application_value(&mut record.fields, "expires_at")?)?,
     };
@@ -449,7 +449,7 @@ fn decode_account_entity(value: v1::Value) -> Result<Account, GeneratedCommandEr
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Session {
-    pub state: String,
+    pub state: SessionState,
     pub user_id: String,
     pub expires_at: TimestampValue,
     pub session_id: String,
@@ -460,7 +460,7 @@ pub struct Session {
 #[allow(dead_code, reason = "generated entity codec; an application may not use every entity")]
 fn encode_session_entity(value: &Session) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
-        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(Clone::clone(&value.state))) },
+        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(value.state.as_str().to_owned())) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_uuid(&value.user_id)?) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_timestamp(&value.expires_at)?) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.session_id)?) },
@@ -474,7 +474,7 @@ fn encode_session_entity(value: &Session) -> Result<v1::Value, GeneratedCommandE
 fn decode_session_entity(value: v1::Value) -> Result<Session, GeneratedCommandError> {
     let mut fields = wire_record_fields(value)?;
     let entity = Session {
-        state: decode_wire_enum(take_wire_field(&mut fields, 1)?)?,
+        state: SessionState::from_name(&decode_wire_enum(take_wire_field(&mut fields, 1)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         user_id: decode_wire_uuid(take_wire_field(&mut fields, 2)?)?,
         expires_at: decode_wire_timestamp(take_wire_field(&mut fields, 3)?)?,
         session_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,

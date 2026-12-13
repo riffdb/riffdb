@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum TicketStatus {
     Open,
     Closed,
@@ -107,7 +107,7 @@ pub struct GetTicketFoundTicket {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub revision: u64,
     pub reporter_id: String,
     pub assignee_id: String,
@@ -225,7 +225,7 @@ fn decode_get_ticket_found_ticket_record(mut record: ApplicationRecord) -> Resul
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         revision: application_u64(take_application_value(&mut record.fields, "revision")?)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
@@ -246,7 +246,7 @@ pub struct TicketQueueFoundTickets {
     pub ticket_id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub updated_at: TimestampValue,
     pub reporter_id: String,
     pub assignee_id: String,
@@ -335,7 +335,7 @@ fn decode_ticket_queue_found_tickets_record(mut record: ApplicationRecord) -> Re
         ticket_id: application_uuid(take_application_value(&mut record.fields, "ticket_id")?)?,
         project_id: application_uuid(take_application_value(&mut record.fields, "project_id")?)?,
         title: application_string(take_application_value(&mut record.fields, "title")?)?,
-        status: application_enum(take_application_value(&mut record.fields, "status")?)?,
+        status: TicketStatus::from_name(&application_enum(take_application_value(&mut record.fields, "status")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         updated_at: application_timestamp(take_application_value(&mut record.fields, "updated_at")?)?,
         reporter_id: application_uuid(take_application_value(&mut record.fields, "reporter_id")?)?,
         assignee_id: application_uuid(take_application_value(&mut record.fields, "assignee_id")?)?,
@@ -379,7 +379,7 @@ fn decode_label_entity(value: v1::Value) -> Result<Label, GeneratedCommandError>
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Ticket {
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub revision: u64,
     pub ticket_id: String,
     pub created_at: TimestampValue,
@@ -394,7 +394,7 @@ pub struct Ticket {
 fn encode_ticket_entity(value: &Ticket) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
         v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_string(Clone::clone(&value.title))) },
-        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(Clone::clone(&value.status))) },
+        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_enum(value.status.as_str().to_owned())) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_u64(value.revision)) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.ticket_id)?) },
         v1::ValueField { field_id: Some(5), name: String::new(), value: Some(wire_timestamp(&value.created_at)?) },
@@ -412,7 +412,7 @@ fn decode_ticket_entity(value: v1::Value) -> Result<Ticket, GeneratedCommandErro
     let mut fields = wire_record_fields(value)?;
     let entity = Ticket {
         title: decode_wire_string(take_wire_field(&mut fields, 1)?)?,
-        status: decode_wire_enum(take_wire_field(&mut fields, 2)?)?,
+        status: TicketStatus::from_name(&decode_wire_enum(take_wire_field(&mut fields, 2)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         revision: decode_wire_u64(take_wire_field(&mut fields, 3)?)?,
         ticket_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
         created_at: decode_wire_timestamp(take_wire_field(&mut fields, 5)?)?,
@@ -1362,7 +1362,7 @@ impl GeneratedCommand for CreateProjectInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateTicketInput {
     pub title: String,
-    pub status: String,
+    pub status: TicketStatus,
     pub ticket_id: String,
     pub project_id: String,
     pub assignee_id: String,
@@ -1375,12 +1375,12 @@ pub struct CreateTicketInput {
 impl CreateTicketInput {
     #[must_use]
     pub fn with_status(mut self, value: TicketStatus) -> Self {
-        self.status = value.as_str().to_owned();
+        self.status = value;
         self
     }
     #[must_use]
     pub fn status_enum(&self) -> Option<TicketStatus> {
-        TicketStatus::from_name(&self.status)
+        Some(self.status)
     }
 }
 
@@ -1440,7 +1440,7 @@ impl GeneratedCommand for CreateTicketInput {
 
         let fields = vec![
             wire_named_field("title", wire_string(Clone::clone(&self.title))),
-            wire_named_field("status", wire_enum(Clone::clone(&self.status))),
+            wire_named_field("status", wire_enum(self.status.as_str().to_owned())),
             wire_named_field("ticket_id", wire_uuid(&self.ticket_id)?),
             wire_named_field("project_id", wire_uuid(&self.project_id)?),
             wire_named_field("assignee_id", wire_uuid(&self.assignee_id)?),
@@ -1941,7 +1941,7 @@ impl GeneratedCommand for SwapMemberRolesInput {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpdateTicketInput {
-    pub status: String,
+    pub status: TicketStatus,
     pub ticket_id: String,
     pub idempotency_key: String,
     pub organization_id: String,
@@ -1952,12 +1952,12 @@ pub struct UpdateTicketInput {
 impl UpdateTicketInput {
     #[must_use]
     pub fn with_status(mut self, value: TicketStatus) -> Self {
-        self.status = value.as_str().to_owned();
+        self.status = value;
         self
     }
     #[must_use]
     pub fn status_enum(&self) -> Option<TicketStatus> {
-        TicketStatus::from_name(&self.status)
+        Some(self.status)
     }
 }
 
@@ -1967,7 +1967,7 @@ pub enum UpdateTicketOutcome {
     Stale,
 
     Updated {
-        status: String,
+        status: TicketStatus,
         revision: u64,
     },
 
@@ -1999,7 +1999,7 @@ impl GeneratedCommand for UpdateTicketInput {
     fn idempotent_command(&self) -> Result<IdempotentCommand, GeneratedCommandError> {
 
         let fields = vec![
-            wire_named_field("status", wire_enum(Clone::clone(&self.status))),
+            wire_named_field("status", wire_enum(self.status.as_str().to_owned())),
             wire_named_field("ticket_id", wire_uuid(&self.ticket_id)?),
             wire_named_field("idempotency_key", wire_string(Clone::clone(&self.idempotency_key))),
             wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
@@ -2024,7 +2024,7 @@ impl GeneratedCommand for UpdateTicketInput {
             "Stale" => if fields.is_empty() { Ok(Self::Outcome::Stale) } else { Err(GeneratedCommandError::InvalidOutcomeShape) },
             "Updated" => {
                 let outcome = Self::Outcome::Updated {
-                    status: decode_wire_enum(take_wire_field(&mut fields, 1)?)?,
+                    status: TicketStatus::from_name(&decode_wire_enum(take_wire_field(&mut fields, 1)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
                     revision: decode_wire_u64(take_wire_field(&mut fields, 2)?)?,
                 };
                 if !fields.is_empty() { return Err(GeneratedCommandError::InvalidOutcomeShape); }

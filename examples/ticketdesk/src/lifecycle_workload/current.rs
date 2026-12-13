@@ -119,7 +119,8 @@ impl CurrentClient {
                                 ticket_id: row.ticket_id,
                                 project_id: row.project_id,
                                 title: row.title,
-                                status: row.status,
+                                status: v1::TicketStatus::from_name(row.status.as_str())
+                                    .ok_or(ApplicationClientError::InvalidResponse)?,
                                 revision: row.revision,
                                 reporter_id: row.reporter_id,
                                 assignee_id: row.assignee_id,
@@ -145,7 +146,8 @@ impl CurrentClient {
                         organization_id: input.organization_id,
                         ticket_id: input.ticket_id,
                         expected_revision: input.expected_revision,
-                        status: input.status,
+                        status: v2::TicketStatus::from_name(input.status.as_str())
+                            .ok_or(ApplicationClientError::InvalidResponse)?,
                     })
                     .await?;
                 let outcome = match result.outcome {
@@ -154,7 +156,11 @@ impl CurrentClient {
                         v1::UpdateTicketOutcome::TicketMissing { ticket_id }
                     }
                     v2::UpdateTicketOutcome::Updated { revision, status } => {
-                        v1::UpdateTicketOutcome::Updated { revision, status }
+                        v1::UpdateTicketOutcome::Updated {
+                            revision,
+                            status: v1::TicketStatus::from_name(status.as_str())
+                                .ok_or(ApplicationClientError::InvalidResponse)?,
+                        }
                     }
                 };
                 Ok(TypedCommandResult {

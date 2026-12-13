@@ -22,7 +22,7 @@ use riffdb_ticketdesk::{
     CreateCommentInput, CreateOrganizationInput, CreateProjectInput, CreateTicketInput,
     CreateTicketOutcome, CreateUserInput, TicketDeskClient, TicketEventsConsumer,
     TicketEventsEvent, TicketEventsParams, TicketPageParams, TicketPageResult,
-    TicketQueueWatchParams, TriageTicketConsumer, TriageTicketParams,
+    TicketQueueWatchParams, TicketStatus, TriageTicketConsumer, TriageTicketParams,
 };
 use tokio::sync::Mutex;
 
@@ -473,7 +473,7 @@ async fn run_iteration(
             .application
             .create_ticket(CreateTicketInput {
                 title: format!("Rust cold ticket {client_index}-{cold_ordinal}"),
-                status: "Open".to_owned(),
+                status: TicketStatus::Open,
                 ticket_id: id(seed, 30_000 + client_index * 4_096 + cold_ordinal),
                 project_id: project_id.to_owned(),
                 assignee_id: user_id.to_owned(),
@@ -612,7 +612,7 @@ async fn seed_client(
         .application
         .create_ticket(CreateTicketInput {
             title: format!("Rust hot ticket {client_index}"),
-            status: "Open".to_owned(),
+            status: TicketStatus::Open,
             ticket_id: ticket_id.to_owned(),
             project_id: project_id.to_owned(),
             assignee_id: user_id.to_owned(),

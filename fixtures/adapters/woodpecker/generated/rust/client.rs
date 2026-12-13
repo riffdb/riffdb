@@ -29,7 +29,7 @@ pub struct TimestampValue {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum PipelineState {
     Queued,
     Running,
@@ -103,7 +103,7 @@ pub struct GetPipelineParams {
 pub struct GetPipelineFoundPipeline {
     pub organization_id: String,
     pub pipeline_id: String,
-    pub state: String,
+    pub state: PipelineState,
     pub due_at: TimestampValue,
     pub lease_owner: Option<String>,
     pub lease_expires_at: Option<TimestampValue>,
@@ -222,7 +222,7 @@ fn decode_get_pipeline_found_pipeline_record(mut record: ApplicationRecord) -> R
     let value = GetPipelineFoundPipeline {
         organization_id: application_uuid(take_application_value(&mut record.fields, "organization_id")?)?,
         pipeline_id: application_uuid(take_application_value(&mut record.fields, "pipeline_id")?)?,
-        state: application_enum(take_application_value(&mut record.fields, "state")?)?,
+        state: PipelineState::from_name(&application_enum(take_application_value(&mut record.fields, "state")?)?).ok_or(ApplicationClientError::InvalidResponse)?,
         due_at: application_timestamp(take_application_value(&mut record.fields, "due_at")?)?,
         lease_owner: match take_application_value(&mut record.fields, "lease_owner")? { ApplicationValue::Null => None, value => Some(application_uuid(value)?) },
         lease_expires_at: match take_application_value(&mut record.fields, "lease_expires_at")? { ApplicationValue::Null => None, value => Some(application_timestamp(value)?) },
@@ -235,7 +235,7 @@ fn decode_get_pipeline_found_pipeline_record(mut record: ApplicationRecord) -> R
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduledPipeline {
-    pub state: String,
+    pub state: PipelineState,
     pub due_at: TimestampValue,
     pub lease_fence: u64,
     pub lease_owner: Option<String>,
@@ -248,7 +248,7 @@ pub struct ScheduledPipeline {
 #[allow(dead_code, reason = "generated entity codec; an application may not use every entity")]
 fn encode_scheduled_pipeline_entity(value: &ScheduledPipeline) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
-        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(Clone::clone(&value.state))) },
+        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_enum(value.state.as_str().to_owned())) },
         v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_timestamp(&value.due_at)?) },
         v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_u64(value.lease_fence)) },
         v1::ValueField { field_id: Some(4), name: String::new(), value: Some(match &value.lease_owner.as_ref() { Some(value) => wire_uuid(value)?, None => wire_null() }) },
@@ -264,7 +264,7 @@ fn encode_scheduled_pipeline_entity(value: &ScheduledPipeline) -> Result<v1::Val
 fn decode_scheduled_pipeline_entity(value: v1::Value) -> Result<ScheduledPipeline, GeneratedCommandError> {
     let mut fields = wire_record_fields(value)?;
     let entity = ScheduledPipeline {
-        state: decode_wire_enum(take_wire_field(&mut fields, 1)?)?,
+        state: PipelineState::from_name(&decode_wire_enum(take_wire_field(&mut fields, 1)?)?).ok_or(GeneratedCommandError::InvalidOutcomeShape)?,
         due_at: decode_wire_timestamp(take_wire_field(&mut fields, 2)?)?,
         lease_fence: decode_wire_u64(take_wire_field(&mut fields, 3)?)?,
         lease_owner: decode_wire_optional(take_wire_field(&mut fields, 4)?, decode_wire_uuid)?,
