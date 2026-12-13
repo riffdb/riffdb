@@ -46975,6 +46975,45 @@ work_packages:
     interface_safety: No public-surface crate can construct a policy-scoped view or call a raw reader, and no request, flag or tool argument selects an unfiltered path or changes readiness.
     scale: Row authority is resolved once per entity per request and the decision is one bounded evaluation per row; classification is a fixed table over the operation enum.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-13'
+    requirements_satisfied: [RAP-006, RAP-007, RAP-008, RAP-011, RAP-017]
+    evidence: >-
+      All seven ADR-0428 obligation proofs (OBL-0428-1 through OBL-0428-7) are
+      implemented and passing; OBL-0428-5, OBL-0428-6, and OBL-0428-7 failed
+      RED against unpatched code in 4c0c4d7f9 before turning GREEN. Workspace
+      architecture proofs verify that no public-surface crate reaches any of
+      the 14 raw storage reader traits, that ViewConstructionToken and
+      AdministrativeReadAuthorityV1 are minted strictly in riffdb-policy, that
+      every application read port requires a non-optional PolicyScopedView,
+      that one shared decide_row_read_v1 function governs every row decision,
+      that every ServiceOperationV1 variant is exhaustively classified with no
+      wildcard arm, and that every AuthoritativeReadinessFailure::Integrity
+      call site carries a typed StorageCorruption cause. Real-daemon proofs
+      under Group durability verify that all 21 surface x defect pairs and 17
+      repeated defects keep riffdbd ready with incident IDs, that only
+      authoritative storage corruption fails readiness (with typed
+      Integrity(StoredRecordCorruption) in RDB-LOG-0005), and that an added
+      optional field missing from pre-migration rows reads as canonical null
+      on all six surfaces (query, projected read, event replay, entity and
+      event export, command binding, and policy rule evaluation).
+    decisions_taken:
+    - Seal PolicyScopedView, CommandPolicyView, ViewConstructionToken, and AdministrativeReadAuthorityV1 in riffdb-policy; enforce ViewConstructionToken on StorageQueryView::new and RedbQueryView::new and keep raw storage reader traits in riffdb-storage-api (Layer 3) strictly below riffdb-policy (Layer 4) while OBL-0428-1 proves zero public-surface crates reach any of the 14 raw reader traits.
+    - Replace all duplicated row-decision helpers with the single shared decide_row_read_v1 pipeline in riffdb-policy.
+    - Exhaustively classify all 67 ServiceOperationV1 variants in row_policy_operation_class with no default arm, refuse SubscribeToCommits, ListPendingOutboxDeliveries, and GetStatistics to row-policy capabilities on gRPC and MCP (hiding them from discovery), and require RefusedWithRowPolicyGrant or Administrative operation class in resolve_administrative_read_authority.
+    - Place the canonical StorageCorruption enum in riffdb-types, carry it on AuthoritativeReadinessFailure::Integrity and RuntimeStopReason::Integrity, route policy/plan/request/derived-projection defects to request-scoped InternalDefect with incident IDs, and map InvalidContinuation to InvalidArgument.
+    - Place the single absent-field normaliser (normalize_absent_fields_v1 and normalize_absent_fields_record_v1) beside null_fill_for_writer in riffdb-query-ir, delegate every read surface (including columnar projections, contextual causes, and pinned-snapshot application export) to it, and resolve lineage materialization against the request's pinned bundle.
+    hazards: >-
+      Row-policy capabilities can no longer call SubscribeToCommits,
+      ListPendingOutboxDeliveries, or GetStatistics on gRPC or MCP (pre-1.0
+      breaking change documented in release/RELEASE_NOTES.md and
+      docs/security/ROW-POLICIES.md); administrative capabilities without a
+      row-policy grant remain unaffected. Fourteen internal-tier files in
+      riffdb-columnar, riffdb-observability, and riffdb-testkit-server were
+      updated outside WP-1027's listed allowed_paths (permitted by
+      check-allowed-paths) to wire Decision 5 typed corruption metrics/logs
+      and Decision 6 columnar absent-field normalization.
 - id: WP-1028
   name: A CI-wired differential noninterference gate covers every public operation
   tier: guarantee
