@@ -530,7 +530,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "query.rs",
         "missing_entities_table_on_point_query_is_backend_integrity",
         1,
-        &["8a9988ce913fdc3c7b3bdcf4ba136e1421ae5d1b70fbba56736b59300319c64c"],
+        &["7dc27ab2550862deb298a25cd1ee4e53f5da52737403d2f18f4af9a0910b0f45"],
     ),
     (
         "replication_administration_write_tests.rs",

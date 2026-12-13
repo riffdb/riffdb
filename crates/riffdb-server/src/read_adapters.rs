@@ -2154,6 +2154,11 @@ fn map_event_replay_error(kind: riffdb_catalog::EventReplayErrorKind) -> Authori
         riffdb_catalog::EventReplayErrorKind::Storage(StorageErrorKind::HistoryPruned) => {
             AuthoritativeReadError::HistoryPruned
         }
+        riffdb_catalog::EventReplayErrorKind::Storage(StorageErrorKind::CorruptData) => {
+            AuthoritativeReadError::StorageCorruption(
+                riffdb_types::StorageCorruption::StoredRecordCorruption,
+            )
+        }
         riffdb_catalog::EventReplayErrorKind::Materialization(
             riffdb_catalog::EventMaterializationErrorKind::ContractMismatch {
                 active_contract_version,
@@ -3107,6 +3112,15 @@ mod tests {
         );
         assert_eq!(
             map_storage_error(StorageError::new(StorageErrorKind::CorruptData, None)),
+            AuthoritativeReadError::StorageCorruption(
+                riffdb_types::StorageCorruption::StoredRecordCorruption
+            )
+        );
+        assert_eq!(
+            map_storage_error(StorageError::new(
+                StorageErrorKind::InvariantViolation,
+                None
+            )),
             AuthoritativeReadError::Integrity
         );
     }
@@ -3133,7 +3147,9 @@ mod tests {
             map_event_replay_error(riffdb_catalog::EventReplayErrorKind::Storage(
                 StorageErrorKind::CorruptData
             )),
-            AuthoritativeReadError::Integrity
+            AuthoritativeReadError::StorageCorruption(
+                riffdb_types::StorageCorruption::StoredRecordCorruption
+            )
         );
         assert_eq!(
             map_event_replay_error(riffdb_catalog::EventReplayErrorKind::Integrity),

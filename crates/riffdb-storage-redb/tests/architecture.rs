@@ -3169,19 +3169,22 @@ fn capability_table_writes_are_confined_to_creation_rotation_and_revocation() {
 fn every_protected_query_page_on_the_redb_port_uses_the_storage_executor() {
     let source = production_source("src/query.rs");
     for method in [
-        "execute_policy_query_group",
-        "execute_policy_query_page",
-        "execute_policy_operational_query_page",
-        "execute_policy_provider_query_page",
+        "execute_query_group",
+        "execute_query_page",
+        "execute_operational_query_page",
+        "execute_provider_query_page",
     ] {
         let body = compact_function(&source, method);
+        let redb_view_pos = body
+            .find("RedbQueryView::new")
+            .unwrap_or_else(|| panic!("{method} should retain the unprotected redb fast path"));
+        let protected_prefix = &body[..redb_view_pos];
         assert!(
-            body.contains("StorageQueryExecutor::new(") && body.contains(&format!(".{method}(")),
-            "{method} must delegate to the storage executor"
-        );
-        assert!(
-            !body.contains("RedbQueryView::new"),
-            "{method} must not evaluate row policy on the redb view"
+            protected_prefix.contains("ifpolicy.has_row_policy_grant()")
+                && protected_prefix
+                    .contains("returnriffdb_query_executor::StorageQueryExecutor::new(")
+                && protected_prefix.contains(&format!(".{method}(")),
+            "{method} must delegate protected policy views to StorageQueryExecutor before touching RedbQueryView"
         );
     }
 }

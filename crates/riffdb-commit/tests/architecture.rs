@@ -181,6 +181,12 @@ fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
 
 fn top_level_enum_variant_names(source: &str, declaration: &str) -> Vec<String> {
     let body = braced_item_body(source, declaration);
+    let stripped: String = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let body = stripped.as_str();
     let mut variants = Vec::new();
     let mut segment_start = 0;
     let mut delimiter_depth = 0_usize;
@@ -194,7 +200,7 @@ fn top_level_enum_variant_names(source: &str, declaration: &str) -> Vec<String> 
                 let declaration = segment
                     .lines()
                     .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with("///"))
+                    .find(|line| !line.is_empty())
                     .expect("enum variant declaration");
                 let name = declaration
                     .chars()
@@ -1283,6 +1289,10 @@ fn command_driver_public_surface_is_closed_and_has_no_storage_or_transport_autho
             // ADR-0420 decision 8: a typed storage capacity refusal.
             "StorageCapacity",
             "OutcomeUnknown",
+            // ADR-0428 decision 5: request-scoped defects keep the coordinator
+            // live; only typed authoritative storage corruption stops it.
+            "RequestDefect",
+            "StorageCorruption",
             "InternalDefect",
             "CoordinatorStopped",
             "CoordinatorFenced",

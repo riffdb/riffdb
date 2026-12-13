@@ -599,6 +599,9 @@ fn transports_cannot_bypass_service_owned_authorization() {
             // The pure expression evaluator: the compensation authorizer
             // derives the declared compensation itself (`ADR-0381` decision 3).
             "riffdb-invariant",
+            // The pure absent-field normaliser and lineage materialization
+            // rules carried by PolicyScopedView (`ADR-0428` decision 6).
+            "riffdb-query-ir",
             "riffdb-types",
         ]
     );

@@ -3522,8 +3522,10 @@ query list_members_exact(
         capture_error("redb-backend-integrity-refusal", &inverted_error);
         assert_eq!(
             error,
-            QueryExecutionError::BackendIntegrity,
-            "lazy first-touch of a missing ENTITIES table must keep the pre-R3 integrity taxonomy"
+            QueryExecutionError::StorageCorruption(
+                riffdb_types::StorageCorruption::StoredRecordCorruption
+            ),
+            "lazy first-touch of a missing ENTITIES table must report authoritative storage corruption"
         );
     }
 
