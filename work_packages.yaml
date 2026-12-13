@@ -47057,6 +47057,44 @@ work_packages:
     interface_safety: Leak injectors exist only under test-fixtures, and no exemption, canonicalisation or seed is configurable outside the committed registries.
     scale: The gate runs a fixed seed set and population size within its stated runtime bound, independent of the number of production rows.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-13'
+    requirements_satisfied: [RAP-006, RAP-007, RAP-008, RAP-011, RAP-018]
+    evidence: >-
+      All four ADR-0428 Decision 7 obligations (OBL-0428-8 through OBL-0428-11)
+      were declared in ADR-0428 front matter and proven RED against unpatched
+      code in 8332e9293 before turning GREEN. scripts/check-row-noninterference
+      is wired into scripts/ci-all (CI + --self-test), scripts/release-poc
+      (--real-ceilings), and governance/tiers.yaml, and completes well within
+      the 15-minute CI ceiling (~26s for all 7 proofs including the 8-class
+      self-test). OBL-0428-9 proves bijective registration of every gRPC RPC
+      (84), MCP tool (17), MCP resource (12), MCP notification (5), CLI
+      command/subcommand (150), SDK call (100), and stream kind (9) as either a
+      differential template or a closed-reason exemption (Administrative or
+      NoApplicationRows). OBL-0428-11 proves exact equality between
+      docs/security/ROW-SECURITY.md's hidden-data classes, observable channels,
+      and accepted inferences and tests/row_noninterference/registries.rs.
+      OBL-0428-10 proves --self-test fails the gate against every committed
+      WP-1022 leak class in tests/row_noninterference/leak_classes.toml
+      (read_state_bytes, count_bounds, write_set_bound, vector_evidence,
+      delete_denied, partition_width, replay_observed_upper, and
+      missing_binding_or_field_readiness), with all injectors and lowered
+      ceilings strictly gated behind test-fixtures and proven absent from
+      shipped builds by check-shipped-binary-features.
+    decisions_taken:
+    - Implement tests/row_noninterference as a libtest-compatible harness=false integration test in crates/riffdb-testkit-server that self-execs fixture riffdbd and riffdb CLI children, avoiding extra workspace [[bin]] targets while remaining natively runnable by both cargo test and cargo nextest.
+    - Gate all eight WP-1022 leak injectors (riffdb-policy::leak_fixture), lowered CI ceilings (riffdb-policy::ceiling_fixture), deterministic millisecond wall clock and seeded UUIDv7 source (riffdb-server::clocks, identifiers), and Condvar-based sleep-free quiescence barriers (riffdb-server::quiescence_fixture) strictly behind #[cfg(feature = "test-fixtures")].
+    - Exercise real paired riffdbd processes under production Group durability (redb_commit_profile = "standard") across DocumentAccess, Better Auth, MLflow, and fixed-seed proptest generated contracts (failure_persistence: None) covering gRPC, hosted MCP, CLI, and Rust SDK / driver pool, with strict SetupLogBijection, TokenRegistry commit-rank mapping (preserving exact event ranks), opaque cursor length equality, ceiling-partition equivalence, and forbidden InternalDefect rejection.
+    - Keep scripts/check-row-noninterference using cargo test --locked (no cargo build) and wire CI + --self-test into scripts/ci-all and governance/tiers.yaml and --real-ceilings into scripts/release-poc.
+    hazards: >-
+      One internal-tier file outside WP-1028's listed allowed_paths
+      (crates/riffdb-query-executor/src/storage_executor.rs, permitted and
+      noted by check-allowed-paths) was updated under #[cfg(feature = "test-fixtures")]
+      to wire lowered query/vector hidden-work ceilings and the query-executor
+      WP-1022 leak-class self-test injectors. Public behavior is unchanged;
+      docs/security/ROW-SECURITY.md was already landed in WP-1032 and is now
+      machine-checked against tests/row_noninterference/registries.rs.
 - id: WP-1031
   name: A cutover parks only an authenticated request, and the committed swap is waited out without a slot
   tier: guarantee
