@@ -464,6 +464,7 @@ record with no front matter.
 | [0429](0429-stored-outcomes-belong-to-the-committing-capability-lineage.md) | Stored Outcomes Belong To The Committing Capability Lineage | Accepted | guarantee |
 | [0430](0430-sagas-belong-to-the-starting-capability-lineage.md) | Sagas Belong To The Starting Capability Lineage | Accepted | guarantee |
 | [0431](0431-role-bound-credentials-rotate-within-their-lineage.md) | Role Bound Credentials Rotate Within Their Lineage | Accepted | surface |
+| [0432](0432-generated-sdk-ergonomics-cli-migration-credentials-and-authoring-diagnostics.md) | Generated SDK ergonomics, CLI migration credentials, and authoring diagnostics | Accepted | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
