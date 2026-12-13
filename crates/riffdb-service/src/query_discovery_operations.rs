@@ -599,9 +599,10 @@ async fn inspect_vector_state(
             .prepare_active_catalog(context.control()),
     )
     .await
+        && let Some(lineage) = active_catalog
+            .lineage_materialization_for_bundle(bundle.contract_version(), bundle.bundle_hash())
     {
-        row_policy = row_policy
-            .with_lineage_materialization(active_catalog.active_lineage_materialization());
+        row_policy = row_policy.with_lineage_materialization(lineage);
     }
     if protected != row_policy.protects(entity.id())
         || counts_requested == row_policy.protects(entity.id())

@@ -272,7 +272,14 @@ impl QueryExecutionPort for RedbOperationalPorts {
             profile.authority_tail_commands = authority_profile.logical_commands;
         }
         // Entities / index / epoch tables open on first touch only.
-        let mut view = RedbQueryView::new(&transaction, head, program, parameters, profile);
+        let mut view = RedbQueryView::new(
+            &transaction,
+            head,
+            program,
+            parameters,
+            profile,
+            policy.token(),
+        );
         let drive_started = diagnostics.then(Instant::now);
         let result = execute_page_in_snapshot(program, parameters, prior, &mut view, policy);
         if let Some(mut profile) = view.profile.take() {
@@ -318,6 +325,7 @@ impl QueryExecutionPort for RedbOperationalPorts {
                     request.program(),
                     request.parameters(),
                     None,
+                    policy.token(),
                 );
                 execute_in_snapshot(request.program(), request.parameters(), &mut view, policy)
             })
@@ -471,7 +479,14 @@ impl QueryExecutionPort for RedbOperationalPorts {
             .application_frontier()
             .map_err(map_storage_query_error)?
             .map_or(0, riffdb_types::CommitSequence::get);
-        let mut view = RedbQueryView::new(&transaction, head, program, parameters, None);
+        let mut view = RedbQueryView::new(
+            &transaction,
+            head,
+            program,
+            parameters,
+            None,
+            policy.token(),
+        );
         riffdb_query_executor::execute_operational_page_in_snapshot(
             program, aggregates, parameters, prior, &mut view, policy,
         )
@@ -511,7 +526,14 @@ impl QueryExecutionPort for RedbOperationalPorts {
             .application_frontier()
             .map_err(map_storage_query_error)?
             .map_or(0, riffdb_types::CommitSequence::get);
-        let mut view = RedbQueryView::new(&transaction, head, program, parameters, None);
+        let mut view = RedbQueryView::new(
+            &transaction,
+            head,
+            program,
+            parameters,
+            None,
+            policy.token(),
+        );
         execute_provider_page_in_snapshot(
             program,
             parameters,
@@ -777,6 +799,7 @@ impl<'a> RedbQueryView<'a> {
         program: &'a QueryAccessProgramV1,
         parameters: &'a QueryParameters,
         profile: Option<QueryExecuteProfile>,
+        _token: &riffdb_policy::ViewConstructionToken,
     ) -> Self {
         Self {
             transaction,
@@ -3648,8 +3671,15 @@ query list_members_exact(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = ports.begin_composite_read().expect("read snapshot");
-        let mut view = RedbQueryView::new(&transaction, 0, &program, &parameters, None);
         let view_policy = unprotected_view(&program);
+        let mut view = RedbQueryView::new(
+            &transaction,
+            0,
+            &program,
+            &parameters,
+            None,
+            view_policy.token(),
+        );
         let observed = view
             .dependent_point_batch(
                 step,

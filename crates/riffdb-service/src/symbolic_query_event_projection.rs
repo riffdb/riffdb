@@ -312,7 +312,7 @@ pub(super) async fn fetch_event_projection_candidate_rows(
             .as_ref()
             .is_some_and(|prev| prev == &next_continuation)
         {
-            return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+            return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
         }
         continuation = Some(next_continuation);
     }

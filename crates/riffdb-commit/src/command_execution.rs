@@ -509,7 +509,9 @@ impl CommandEvaluationPool {
                                                             Err(single_error) => {
                                                                 let policy_defect = attempt.has_policy_defect();
                                                                 drop(attempt);
-                                                                if policy_defect {
+                                                                if single_error.kind() != StorageErrorKind::CorruptData
+                                                                    && policy_defect
+                                                                {
                                                                     Err(CommandAttemptError::PolicyDefect)
                                                                 } else {
                                                                     Err(CommandAttemptError::SnapshotRead(
@@ -526,7 +528,9 @@ impl CommandEvaluationPool {
                                                 .map(|(attempt, _)| {
                                                     let policy_defect = attempt.has_policy_defect();
                                                     drop(attempt);
-                                                    if policy_defect {
+                                                    if error.kind() != StorageErrorKind::CorruptData
+                                                        && policy_defect
+                                                    {
                                                         Err(CommandAttemptError::PolicyDefect)
                                                     } else {
                                                         Err(CommandAttemptError::SnapshotRead(

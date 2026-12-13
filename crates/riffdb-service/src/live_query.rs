@@ -841,8 +841,14 @@ impl ServiceLiveQuerySubscription {
         let (authorities, token) =
             resolve_query_row_authorities(authorization, self.prepared.pinned_bundle.bundle())
                 .map_err(row_policy_resolution_failure)?;
-        Ok(PolicyScopedView::new(authorities, token)
-            .with_lineage_materialization(self.prepared.catalog.active_lineage_materialization()))
+        let mut view = PolicyScopedView::new(authorities, token);
+        if let Some(lineage) = self.prepared.catalog.lineage_materialization_for_bundle(
+            self.prepared.pinned_bundle.contract_version(),
+            self.prepared.pinned_bundle.bundle_hash(),
+        ) {
+            view = view.with_lineage_materialization(lineage);
+        }
+        Ok(view)
     }
 
     fn acknowledge(&mut self, sequence: CommitSequence) -> bool {
@@ -934,8 +940,13 @@ async fn establish_live_query(
         let (authorities, token) =
             resolve_query_row_authorities(&authorization, prepared.pinned_bundle.bundle())
                 .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-        let row_policy = PolicyScopedView::new(authorities, token)
-            .with_lineage_materialization(prepared.catalog.active_lineage_materialization());
+        let mut row_policy = PolicyScopedView::new(authorities, token);
+        if let Some(lineage) = prepared.catalog.lineage_materialization_for_bundle(
+            prepared.pinned_bundle.contract_version(),
+            prepared.pinned_bundle.bundle_hash(),
+        ) {
+            row_policy = row_policy.with_lineage_materialization(lineage);
+        }
         match execute_authorized_query_page(
             &authorization,
             executor.as_ref(),

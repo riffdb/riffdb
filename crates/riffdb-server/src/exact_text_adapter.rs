@@ -2831,7 +2831,6 @@ fn partition_unchanged_since_pin(
         };
     let dependencies = policy
         .internal_relationship_entities(entity_id)
-        .into_iter()
         .collect::<BTreeSet<_>>();
     let mut receipts_seen = 0_usize;
     loop {

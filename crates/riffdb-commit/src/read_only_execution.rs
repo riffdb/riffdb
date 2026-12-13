@@ -375,6 +375,13 @@ where
     use crate::command_observation_policy::{ObservationDecider, ObservationVerdict};
     let mut decider = ObservationDecider::for_read_only(resolved_plan, row_policy);
     let read = snapshots.read_decided_snapshot_group(vec![(request, Some(&mut decider))]);
+    // Authoritative storage corruption always takes precedence over a policy
+    // refusal or request-scoped policy defect (ADR-0428 decision 5).
+    if let Err(error) = &read
+        && error.kind() == StorageErrorKind::CorruptData
+    {
+        return Err(ProtectedReadError::Storage(error.clone()));
+    }
     // The capability was proven before any row was read, so a refusal
     // answers before any read failure such as a read-state limit.
     match decider.into_read().verdict {

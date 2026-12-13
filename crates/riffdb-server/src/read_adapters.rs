@@ -1146,6 +1146,10 @@ pub(crate) struct ServerAuthoritativeReadPort {
         Option<riffdb_catalog::ReactiveAcknowledgementPrefix>,
         AuthoritativeReadError,
     >,
+    #[expect(
+        clippy::type_complexity,
+        reason = "administrative entity executor pairs the request with AdministrativeReadAuthorityV1 and optional test probe"
+    )]
     entity: BlockingPortExecutor<
         (
             (
@@ -1157,6 +1161,10 @@ pub(crate) struct ServerAuthoritativeReadPort {
         Option<AuthoritativeEntitySnapshot>,
         AuthoritativeReadError,
     >,
+    #[expect(
+        clippy::type_complexity,
+        reason = "administrative index executor pairs the request with AdministrativeReadAuthorityV1 and optional test probe"
+    )]
     index: BlockingPortExecutor<
         (
             (

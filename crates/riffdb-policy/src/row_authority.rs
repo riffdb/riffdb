@@ -102,7 +102,7 @@ impl std::fmt::Debug for AuthorizedEntityRowPolicyV1 {
 #[derive(Eq, PartialEq)]
 pub enum RowAuthorityV1 {
     /// The entity is governed by a compiled row policy for this caller.
-    Policy(AuthorizedEntityRowPolicyV1),
+    Policy(Box<AuthorizedEntityRowPolicyV1>),
     /// The resolver proved no row policy filters this entity for this caller.
     Unprotected(UnprotectedRowAuthorityProofV1),
 }
@@ -237,7 +237,7 @@ pub enum ProjectedCandidateObservationErrorV1<E> {
 pub enum ApplicationExportReadAuthorityV1 {
     /// Principal-filtered export: every entity and event passes through a
     /// policy-scoped view.
-    PolicyScoped(PolicyScopedView),
+    PolicyScoped(Box<PolicyScopedView>),
     /// V5 whole-application export: administrative authority unavailable to
     /// any capability carrying a row-policy grant.
     WholeApplication(AdministrativeReadAuthorityV1),
@@ -247,7 +247,7 @@ pub enum ApplicationExportReadAuthorityV1 {
 #[derive(Eq, PartialEq)]
 pub enum CommandRowAuthoritiesV1 {
     /// Capability carries a row-policy grant and every binding resolved.
-    Protected(AuthorizedCommandRowPolicyContextV1),
+    Protected(Box<AuthorizedCommandRowPolicyContextV1>),
     /// Capability carries no row-policy grant (unprotected/operator caller).
     Unprotected(UnprotectedRowAuthorityProofV1),
 }
@@ -321,9 +321,9 @@ impl CommandPolicyView {
     #[cfg(feature = "test-fixtures")]
     #[doc(hidden)]
     #[must_use]
-    pub const fn test_protected_fixture(context: AuthorizedCommandRowPolicyContextV1) -> Self {
+    pub fn test_protected_fixture(context: AuthorizedCommandRowPolicyContextV1) -> Self {
         Self {
-            authorities: CommandRowAuthoritiesV1::Protected(context),
+            authorities: CommandRowAuthoritiesV1::Protected(Box::new(context)),
             token: ViewConstructionToken::mint(),
         }
     }
@@ -336,9 +336,9 @@ impl CommandPolicyView {
     pub fn test_fixture_without_relationship_plans(self) -> Self {
         match self.authorities {
             CommandRowAuthoritiesV1::Protected(context) => Self {
-                authorities: CommandRowAuthoritiesV1::Protected(
+                authorities: CommandRowAuthoritiesV1::Protected(Box::new(
                     context.test_fixture_without_relationship_plans(),
-                ),
+                )),
                 token: self.token,
             },
             CommandRowAuthoritiesV1::Unprotected(proof) => Self {
@@ -954,7 +954,7 @@ impl PolicyScopedView {
             }
             authorities.insert(
                 entity_id,
-                RowAuthorityV1::Policy(AuthorizedEntityRowPolicyV1 {
+                RowAuthorityV1::Policy(Box::new(AuthorizedEntityRowPolicyV1 {
                     entity: entity_id,
                     policy: AuthorizedEntityPolicyV1 {
                         policy,
@@ -963,7 +963,7 @@ impl PolicyScopedView {
                         primary_key: entity.primary_key().clone(),
                     },
                     principal: principal.clone(),
-                }),
+                })),
             );
         }
         Ok(Self::new(
@@ -1191,7 +1191,7 @@ pub fn resolve_application_export_authority(
         .map(|entity| entity.id())
         .collect::<BTreeSet<_>>();
     let authorities = resolve_entity_authorities(Some(authority), bundle, entities, true)?;
-    Ok(ApplicationExportReadAuthorityV1::PolicyScoped(
+    Ok(ApplicationExportReadAuthorityV1::PolicyScoped(Box::new(
         PolicyScopedView::new(
             PlanRowAuthoritiesV1 {
                 bundle: Some(bundle.bundle_hash()),
@@ -1202,7 +1202,7 @@ pub fn resolve_application_export_authority(
             },
             ViewConstructionToken::mint(),
         ),
-    ))
+    )))
 }
 
 /// Resolves non-optional per-entity row authorities and a
@@ -1371,10 +1371,10 @@ pub fn resolve_command_row_authorities(
         }
     }
     Ok((
-        CommandRowAuthoritiesV1::Protected(AuthorizedCommandRowPolicyContextV1::new(
+        CommandRowAuthoritiesV1::Protected(Box::new(AuthorizedCommandRowPolicyContextV1::new(
             authority.clone(),
             policies,
-        )),
+        ))),
         ViewConstructionToken::mint(),
     ))
 }
@@ -1387,7 +1387,13 @@ pub fn resolve_command_row_authorities(
 pub fn resolve_administrative_read_authority(
     authorization: &AuthorizedOperation,
 ) -> Result<AdministrativeReadAuthorityV1, QueryRowPolicyContextErrorV1> {
-    if authorization.internal_row_policy_authority().is_some() {
+    if authorization.internal_row_policy_authority().is_some()
+        || !matches!(
+            crate::row_policy_operation_class(authorization.operation()),
+            crate::RowPolicyOperationClassV1::RefusedWithRowPolicyGrant
+                | crate::RowPolicyOperationClassV1::Administrative
+        )
+    {
         return Err(QueryRowPolicyContextErrorV1::MissingReadBinding);
     }
     Ok(AdministrativeReadAuthorityV1::mint())
@@ -1491,7 +1497,7 @@ fn resolve_entity_authorities(
             .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
         resolved.insert(
             entity,
-            RowAuthorityV1::Policy(AuthorizedEntityRowPolicyV1 {
+            RowAuthorityV1::Policy(Box::new(AuthorizedEntityRowPolicyV1 {
                 entity,
                 policy: AuthorizedEntityPolicyV1 {
                     policy,
@@ -1500,7 +1506,7 @@ fn resolve_entity_authorities(
                     primary_key: entity_schema.primary_key().clone(),
                 },
                 principal: authority.internal_principal().clone(),
-            }),
+            })),
         );
     }
     Ok(resolved)
@@ -1681,6 +1687,70 @@ mod row_authority_tests {
                 view.authorize_projected_candidates(entity, observations)
                     .unwrap_err(),
                 QueryRowPolicyContextErrorV1::InvalidProjectedCandidateSet
+            );
+        }
+    }
+
+    // req: RAP-006, RAP-017
+    #[test]
+    fn administrative_read_authority_rejects_policy_scoped_and_discovery_operations() {
+        use crate::decision::{CheckedCapabilityValidity, CurrentAuthorizationIdentity};
+        use crate::{Obligations, OperationRequest, OutputClassification};
+        use riffdb_types::{
+            CommitSequence, ContractLineage, ContractVersion, ProjectionId, TenantScope,
+        };
+
+        let database_id = DatabaseId::from_unix_milliseconds_and_random(1, [0x41; 10]).unwrap();
+        let environment = Environment::new("test").unwrap();
+        let obligations = Obligations::new(
+            TenantScope::Global,
+            None,
+            None,
+            None,
+            None,
+            None,
+            OutputClassification::PublicMetadata,
+        );
+        let identity = CurrentAuthorizationIdentity::new(
+            CapabilityId::from_unix_milliseconds_and_random(1, [0x42; 10]).unwrap(),
+            NonZeroU64::MIN,
+            ActorId::new("admin").unwrap(),
+            ActorKind::Human,
+            CheckedCapabilityValidity::new(
+                Timestamp::new(0, 0).unwrap(),
+                Timestamp::new(1_000, 0).unwrap(),
+            ),
+            None,
+            true,
+        );
+        let allowed = AuthorizedOperation::new(
+            database_id,
+            environment.clone(),
+            OperationRequest::get_commit(CommitSequence::new(1).unwrap()),
+            obligations.clone(),
+            identity.clone(),
+        );
+        assert!(resolve_administrative_read_authority(&allowed).is_ok());
+
+        for disallowed in [
+            OperationRequest::get_health(),
+            OperationRequest::get_active_contract(),
+            OperationRequest::get_projection_status(
+                ContractLineage::new("test.lineage").unwrap(),
+                ContractVersion::new(1).unwrap(),
+                ProjectionId::new(1).unwrap(),
+            ),
+        ] {
+            let authorization = AuthorizedOperation::new(
+                database_id,
+                environment.clone(),
+                disallowed,
+                obligations.clone(),
+                identity.clone(),
+            );
+            assert_eq!(
+                resolve_administrative_read_authority(&authorization).unwrap_err(),
+                QueryRowPolicyContextErrorV1::MissingReadBinding
             );
         }
     }

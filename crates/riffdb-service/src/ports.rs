@@ -1323,6 +1323,10 @@ pub trait AuthoritativeReadPort: Send + Sync {
     }
 
     /// Reserves capacity for one exact administrative authoritative entity observation.
+    #[expect(
+        clippy::type_complexity,
+        reason = "administrative read permit pairs request with administrative authority"
+    )]
     fn reserve_read_entity<'a>(
         &'a self,
         control: &'a RequestControl,
@@ -1365,6 +1369,10 @@ pub trait AuthoritativeReadPort: Send + Sync {
     >;
 
     /// Reserves capacity for one exact administrative application commit observation.
+    #[expect(
+        clippy::type_complexity,
+        reason = "administrative read permit pairs request with administrative authority"
+    )]
     fn reserve_read_commit<'a>(
         &'a self,
         control: &'a RequestControl,
@@ -1425,6 +1433,10 @@ pub trait AuthoritativeReadPort: Send + Sync {
     >;
 
     /// Reserves capacity for one administrative provenance trace root and bounded graph observation.
+    #[expect(
+        clippy::type_complexity,
+        reason = "administrative read permit pairs request with administrative authority"
+    )]
     fn reserve_trace_provenance<'a>(
         &'a self,
         control: &'a RequestControl,

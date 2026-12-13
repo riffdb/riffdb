@@ -4688,7 +4688,7 @@ async fn fetch_columnar_projection_candidate_rows(
                         PublicError::storage_unavailable().into()
                     }
                     crate::columnar_notification::ColumnarNotificationErrorKind::Integrity => {
-                        service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
+                        service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
                     }
                 })?;
             let obs = observe_once()?;
@@ -4733,7 +4733,7 @@ async fn fetch_columnar_projection_candidate_rows(
             .await
             {
                 Ok(wake) => wake.map_err(|_| {
-                    service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
+                    service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
                 })?,
                 Err(ProjectionOperationWaitError::Controlled(err)) => {
                     return Err(controlled_failure(err));
@@ -5650,7 +5650,7 @@ async fn execute_exact_named_query(
         OPERATION,
         &execution_authorization,
         bundle.bundle(),
-        &program,
+        program,
     )?);
     let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
     let Some(policy_shape) = execution_authorization.application_role_hash() else {

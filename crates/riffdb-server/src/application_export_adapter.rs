@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use riffdb_application::{
     ApplicationPortabilityManifest, ApplicationPortabilityValidation, PortableRecordClass,
 };
-use riffdb_catalog::{ActiveCatalogSnapshot, ValidatedContractBundle, derive_entity_partition_key};
+use riffdb_catalog::{
+    ActiveCatalogSnapshot, CatalogErrorKind, ValidatedContractBundle, derive_entity_partition_key,
+};
 use riffdb_contract_ir::{RecordSchema, RecordTypeRef, ValueType};
 use riffdb_policy::{
     ApplicationExportReadAuthorityV1, AuthorizedApplicationExportV1, EventPolicyCandidateV1,
@@ -29,8 +31,8 @@ use riffdb_storage_api::{
     ApplicationExportEventRecordV1, ApplicationExportLedgerPrefixV1,
     ApplicationExportLedgerRepository, ApplicationExportOperationWriteResultV1,
     ApplicationExportSnapshotPort, ApplicationExportSnapshotReader,
-    ApplicationExportSourceRecordV1, AuthoritativePointReader, MAX_ACTIVE_APPLICATION_EXPORTS,
-    StorageError, StorageErrorKind, StorageScanLimit, StoredApplicationExportOperation,
+    ApplicationExportSourceRecordV1, MAX_ACTIVE_APPLICATION_EXPORTS, StorageError,
+    StorageErrorKind, StorageScanLimit, StoredApplicationExportOperation,
     StoredApplicationExportOperationV1,
 };
 use riffdb_types::{
@@ -587,23 +589,15 @@ fn release_page(
         .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
     let bundle = ValidatedContractBundle::decode(snapshot.contract_bundle_bytes())
         .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
-    let active_catalog = ActiveCatalogSnapshot::read(&storage)
-        .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
-    let export_lineage = active_catalog.as_ref().map(|catalog| {
-        let rules = bundle
-            .bundle()
-            .schema()
-            .entities()
-            .iter()
-            .filter_map(|entity| {
-                catalog.entity_lineage_rule_for_bundle(
-                    bundle.contract_version(),
-                    bundle.bundle_hash(),
-                    entity.id(),
-                )
-            })
-            .collect();
-        riffdb_query_ir::QueryLineageMaterializationV1::new(bundle.bundle_hash(), rules)
+    let active_catalog = ActiveCatalogSnapshot::read(&storage).map_err(|error| {
+        if error.kind() == CatalogErrorKind::Storage {
+            ApplicationExportMutationPortErrorV1::Unavailable
+        } else {
+            ApplicationExportMutationPortErrorV1::RowPolicyDefect
+        }
+    })?;
+    let export_lineage = active_catalog.as_ref().and_then(|catalog| {
+        catalog.lineage_materialization_for_bundle(bundle.contract_version(), bundle.bundle_hash())
     });
     let export_authority = resolve_application_export_authority(&authorization, bundle.bundle())
         .map_err(|error| match error {
@@ -619,9 +613,9 @@ fn release_page(
         })?;
     let export_authority = match (export_authority, export_lineage) {
         (ApplicationExportReadAuthorityV1::PolicyScoped(view), Some(lineage)) => {
-            ApplicationExportReadAuthorityV1::PolicyScoped(
+            ApplicationExportReadAuthorityV1::PolicyScoped(Box::new(
                 view.with_lineage_materialization(lineage),
-            )
+            ))
         }
         (other, _) => other,
     };
@@ -760,7 +754,7 @@ fn release_page(
                     record,
                     &bundle,
                     active_catalog.as_ref(),
-                    Some(&storage),
+                    Some(snapshot.as_ref()),
                     field_visibility,
                     released_event_id,
                 )?);
@@ -2054,7 +2048,7 @@ fn serialize_record(
     record: &ApplicationExportSourceRecordV1,
     bundle: &ValidatedContractBundle,
     active_catalog: Option<&ActiveCatalogSnapshot>,
-    storage: Option<&SharedRedbOperationalPorts>,
+    snapshot: Option<&dyn ApplicationExportSnapshotReader>,
     field_visibility: Option<&[riffdb_types::EntityFieldVisibilityV1]>,
     released_event_id: Option<EventId>,
 ) -> Result<CanonicalApplicationExportJsonLine, ApplicationExportMutationPortErrorV1> {
@@ -2138,17 +2132,11 @@ fn serialize_record(
                     )),
                 ),
             };
-            let writer_version_hash = match (anchor_writer, storage) {
+            let writer_version_hash = match (anchor_writer, snapshot) {
                 (Some(pair), _) => Some(pair),
-                (None, Some(storage)) => storage
-                    .read_commit(raw_event_id.commit_sequence())
-                    .map_err(map_mutation_storage)?
-                    .map(|commit| {
-                        (
-                            commit.plan().contract_version(),
-                            commit.plan().contract_bundle_hash(),
-                        )
-                    }),
+                (None, Some(snapshot)) => snapshot
+                    .read_application_export_commit_writer_binding(raw_event_id.commit_sequence())
+                    .map_err(map_mutation_storage)?,
                 (None, None) => None,
             };
             let event_id = if field_visibility.is_some() {
@@ -2631,8 +2619,9 @@ fn map_mutation_storage(error: StorageError) -> ApplicationExportMutationPortErr
         StorageErrorKind::CommitStatusUnknown => {
             ApplicationExportMutationPortErrorV1::OutcomeUnknown
         }
-        StorageErrorKind::InvariantViolation | StorageErrorKind::CorruptData => {
-            ApplicationExportMutationPortErrorV1::Integrity
+        StorageErrorKind::CorruptData => ApplicationExportMutationPortErrorV1::Integrity,
+        StorageErrorKind::InvariantViolation => {
+            ApplicationExportMutationPortErrorV1::RowPolicyDefect
         }
         _ => ApplicationExportMutationPortErrorV1::Unavailable,
     }
@@ -2640,9 +2629,7 @@ fn map_mutation_storage(error: StorageError) -> ApplicationExportMutationPortErr
 
 fn map_observation_storage(error: StorageError) -> ApplicationExportObservationPortErrorV1 {
     match error.kind() {
-        StorageErrorKind::InvariantViolation | StorageErrorKind::CorruptData => {
-            ApplicationExportObservationPortErrorV1::Integrity
-        }
+        StorageErrorKind::CorruptData => ApplicationExportObservationPortErrorV1::Integrity,
         _ => ApplicationExportObservationPortErrorV1::Unavailable,
     }
 }

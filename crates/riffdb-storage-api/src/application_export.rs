@@ -225,6 +225,21 @@ pub trait ApplicationExportSnapshotReader: Send + Sync {
         &self,
         target: &EntityTarget,
     ) -> Result<Option<StoredEntityRecordV1>, StorageError>;
+
+    /// Reads the writer contract version and bundle hash for `sequence` from
+    /// the same immutable publication root (`ADR-0428` decision 6).
+    fn read_application_export_commit_writer_binding(
+        &self,
+        _sequence: riffdb_types::CommitSequence,
+    ) -> Result<
+        Option<(
+            riffdb_types::ContractVersion,
+            riffdb_types::ContractBundleHash,
+        )>,
+        StorageError,
+    > {
+        Ok(None)
+    }
 }
 
 /// Captures one current immutable published snapshot after full validation.

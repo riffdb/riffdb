@@ -1150,6 +1150,30 @@ impl ApplicationExportSnapshotReader for RedbApplicationExportSnapshot {
         }
         Ok(Some(record))
     }
+
+    fn read_application_export_commit_writer_binding(
+        &self,
+        sequence: riffdb_types::CommitSequence,
+    ) -> Result<
+        Option<(
+            riffdb_types::ContractVersion,
+            riffdb_types::ContractBundleHash,
+        )>,
+        StorageError,
+    > {
+        let access = self
+            .access
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        Ok(
+            crate::command_authority::commit_at_access(&access, sequence)?.map(|commit| {
+                (
+                    commit.plan().contract_version(),
+                    commit.plan().contract_bundle_hash(),
+                )
+            }),
+        )
+    }
 }
 
 fn exclusive_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {

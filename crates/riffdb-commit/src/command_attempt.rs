@@ -1531,7 +1531,9 @@ impl AcquiredCommandAttempt {
                         None => batch.read_transaction_local_snapshot(read_request),
                     })
                     .map_err(|error| {
-                        if self.state.observation_read.as_ref().is_some_and(
+                        if error.kind() == riffdb_storage_api::StorageErrorKind::CorruptData {
+                            CommandAttemptError::SnapshotRead(error)
+                        } else if self.state.observation_read.as_ref().is_some_and(
                             crate::command_observation_policy::ObservationRead::is_policy_defect,
                         ) {
                             CommandAttemptError::PolicyDefect
@@ -1665,7 +1667,9 @@ fn read_published(
             })
     })
     .map_err(|error| {
-        if state
+        if error.kind() == riffdb_storage_api::StorageErrorKind::CorruptData {
+            CommandAttemptError::SnapshotRead(error)
+        } else if state
             .observation_read
             .as_ref()
             .is_some_and(crate::command_observation_policy::ObservationRead::is_policy_defect)

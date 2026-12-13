@@ -103,8 +103,13 @@ fn admits(
     let Some(record) = candidate.read_transaction_cause_anchor(anchor.source())? else {
         return Ok(false);
     };
+    let null_fill = policy.null_fill_for_writer(
+        entity_type,
+        record.written_by_contract(),
+        record.schema_binding().bundle_hash(),
+    );
     let row = record
-        .project_fields(&policy.event_anchor_field_ids(entity_type))
+        .project_fields_with_null_fill(&policy.event_anchor_field_ids(entity_type), null_fill)
         .map_err(|_| Integrity)?;
     let event = EventPolicyCandidateV1::new(
         event.event_id(),

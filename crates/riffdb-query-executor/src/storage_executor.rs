@@ -822,7 +822,7 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
+        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
         execute_page_in_snapshot(program, parameters, prior, &mut view, policy)
     }
 
@@ -844,8 +844,12 @@ where
         let mut snapshots = Vec::with_capacity(requests.len());
         let enforce_complete = policy.has_protected_entity();
         for request in requests {
-            let mut view =
-                StorageQueryView::new(&snapshot, request.program(), request.parameters())?;
+            let mut view = StorageQueryView::new(
+                &snapshot,
+                request.program(),
+                request.parameters(),
+                policy.token(),
+            )?;
             view.hidden_candidates = hidden_candidates;
             view.complete_page_required = enforce_complete;
             let result = execute_page_in_snapshot(
@@ -877,7 +881,7 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
+        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
         execute_operational_page_in_snapshot(
             program, aggregates, parameters, prior, &mut view, policy,
         )
@@ -897,7 +901,7 @@ where
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
+        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
         execute_provider_page_in_snapshot(
             program,
             parameters,
@@ -1139,6 +1143,7 @@ where
         snapshot: &'a H,
         program: &'a QueryAccessProgramV1,
         _parameters: &'a QueryParameters,
+        _token: &riffdb_policy::ViewConstructionToken,
     ) -> Result<Self, QueryExecutionError> {
         let head = snapshot
             .application_frontier()

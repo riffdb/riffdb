@@ -975,18 +975,44 @@ impl ActiveCatalogSnapshot {
     }
 
     /// Returns the catalog-proved lineage materialization envelope covering
-    /// every entity in the active contract version (`ADR-0428` decision 6).
+    /// every entity in a pinned `(target_version, target_bundle_hash)` member
+    /// of this lineage (`ADR-0428` decision 6).
     #[must_use]
-    pub fn active_lineage_materialization(&self) -> QueryLineageMaterializationV1 {
-        let rules = self
-            .bundle()
+    pub fn lineage_materialization_for_bundle(
+        &self,
+        target_version: ContractVersion,
+        target_bundle_hash: ContractBundleHash,
+    ) -> Option<QueryLineageMaterializationV1> {
+        let (target_ordinal, target_bundle) = self
+            .published
+            .lineage_proof
+            .exact_member(target_version, target_bundle_hash)?;
+        let rules = target_bundle
             .bundle()
             .schema()
             .entities()
             .iter()
-            .filter_map(|entity| self.active_entity_lineage_rule(entity.id()))
+            .filter_map(|entity| {
+                self.entity_lineage_rule_for_ordinal(target_ordinal, target_bundle, entity.id())
+            })
             .collect();
-        QueryLineageMaterializationV1::new(self.pointer().bundle_hash(), rules)
+        Some(QueryLineageMaterializationV1::new(
+            target_bundle_hash,
+            rules,
+        ))
+    }
+
+    /// Returns the catalog-proved lineage materialization envelope covering
+    /// every entity in the active contract version (`ADR-0428` decision 6).
+    #[must_use]
+    pub fn active_lineage_materialization(&self) -> QueryLineageMaterializationV1 {
+        self.lineage_materialization_for_bundle(
+            self.pointer().contract_version(),
+            self.pointer().bundle_hash(),
+        )
+        .unwrap_or_else(|| {
+            QueryLineageMaterializationV1::new(self.pointer().bundle_hash(), Vec::new())
+        })
     }
 
     /// Returns the catalog-proved entity lineage null-fill rule for `entity_id`

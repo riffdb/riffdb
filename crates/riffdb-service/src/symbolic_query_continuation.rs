@@ -274,7 +274,7 @@ pub(crate) fn paginate_projected_vector_result<'a>(
     // answers it approximately would skip or repeat rows (ADR-0229 decision
     // 7). That is a provider integrity failure, never a served page.
     if exact_search && nearest.search_kind != riffdb_columnar::NearestSearchKind::Exact {
-        return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+        return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
     }
     let FrontierPosition::AppliedThrough(epoch) = frontier.position() else {
         return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
@@ -742,7 +742,7 @@ pub(crate) fn execute_projected_table_page<'a>(
         ),
     };
     if positions.is_some_and(|positions| positions.len() != candidate_rows_ref.len()) {
-        return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+        return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
     }
     let prior_offset = prior.map_or(0, TokenizedTextCursorState::next_offset);
     let digest = *plan_hash.as_bytes();
@@ -780,7 +780,7 @@ pub(crate) fn execute_projected_table_page<'a>(
     // A provider-resumed page is the executor's page: every row the provider
     // returned matches its exact predicates. Anything else is a lower defect.
     if positions.is_some_and(|positions| page.matched != positions.len()) {
-        return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+        return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
     }
     let last_returned = page.last_returned;
     let snapshot = page.snapshot;
@@ -825,7 +825,7 @@ pub(crate) fn execute_projected_table_page<'a>(
                                     .ok_or_else(|| {
                                         service.internal_failure(
                                             OPERATION,
-                                            InternalDefect::LowerIntegrity,
+                                            InternalDefect::ProofMismatch,
                                         )
                                     })?,
                             ),

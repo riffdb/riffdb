@@ -6,7 +6,7 @@
 //!
 //! `exact_knn` ranks exactly the candidate slice it is given. Callers own
 //! candidate assembly; the engine entry point
-//! [`crate::nearest_query_snapshot`] applies org scoping and predicate
+//! [`crate::nearest_query_snapshot_with_admission`] applies org scoping and predicate
 //! filtering BEFORE building that slice (VEC-006/VEC-007: the filter runs
 //! before distance ranking).
 

@@ -665,9 +665,10 @@ async fn execute_projected_query(
             .prepare_active_catalog(context.control()),
     )
     .await
+        && let Some(lineage) = active_catalog
+            .lineage_materialization_for_bundle(bundle.contract_version(), bundle.bundle_hash())
     {
-        row_policy = row_policy
-            .with_lineage_materialization(active_catalog.active_lineage_materialization());
+        row_policy = row_policy.with_lineage_materialization(lineage);
     }
 
     // The declared row bound must bound what the caller actually receives.
