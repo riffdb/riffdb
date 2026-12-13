@@ -227,10 +227,15 @@ impl ProjectedRow {
         if record.target().entity_type_id() != definition.entity_type_id() {
             return Err(ColumnarV2StreamingError::Invalid);
         }
+        let null_fill = definition.null_fill_for_writer(
+            record.written_by_contract(),
+            record.schema_binding().bundle_hash(),
+        );
         let (organization, cells) = project_cells(
             record.fields().fields(),
             definition.projected_fields(),
             definition.org_scope_field(),
+            null_fill,
         )
         .map_err(map_columnar_error)?;
         let organization = OrgKey::from_value(&organization).map_err(map_columnar_error)?;

@@ -634,30 +634,19 @@ pub(crate) fn project_cells(
     fields: &[(FieldId, CanonicalValue)],
     projected: &[FieldId],
     org_field: FieldId,
+    null_fill: &[FieldId],
 ) -> Result<(CanonicalValue, Vec<CanonicalValue>), ColumnarError> {
-    // The slice is sorted by `FieldId::get()` (see `CanonicalRecord::new`), so a
-    // key-wise binary search over that ordering is exact.
-    let find = |field_id: FieldId| {
-        fields
-            .binary_search_by_key(&field_id.get(), |(id, _)| id.get())
-            .ok()
-            .map(|index| &fields[index].1)
-    };
-
-    let mut cells = Vec::with_capacity(projected.len());
-    for field_id in projected {
-        let value = find(*field_id)
-            .ok_or(ColumnarError::Projection(
-                "projected field missing from entity",
-            ))?
-            .clone();
-        cells.push(value);
-    }
-    let org = find(org_field)
+    let normalized = riffdb_query_ir::normalize_absent_fields_v1(fields, projected, null_fill)
+        .map_err(|_| ColumnarError::Projection("projected field missing from entity"))?;
+    let cells = normalized.into_iter().map(|(_, value)| value).collect();
+    let org = riffdb_query_ir::normalize_absent_fields_v1(fields, &[org_field], &[])
+        .map_err(|_| ColumnarError::Projection("org scope field missing from entity"))?
+        .into_iter()
+        .next()
+        .map(|(_, value)| value)
         .ok_or(ColumnarError::Projection(
             "org scope field missing from entity",
-        ))?
-        .clone();
+        ))?;
     Ok((org, cells))
 }
 
@@ -917,7 +906,7 @@ mod tests {
         ])
         .expect("canonical record normalizes shuffled fields");
         assert_eq!(
-            project_cells(record.fields(), &[last, first, next], org).expect("project"),
+            project_cells(record.fields(), &[last, first, next], org, &[]).expect("project"),
             (
                 CanonicalValue::U64(2),
                 vec![
@@ -927,14 +916,22 @@ mod tests {
                 ]
             )
         );
+        assert_eq!(
+            project_cells(record.fields(), &[first, missing], org, &[missing])
+                .expect("lineage-proven absent optional field reads as null"),
+            (
+                CanonicalValue::U64(2),
+                vec![CanonicalValue::U64(1), CanonicalValue::Null]
+            )
+        );
         assert!(matches!(
-            project_cells(record.fields(), &[missing], missing),
+            project_cells(record.fields(), &[missing], missing, &[]),
             Err(ColumnarError::Projection(
                 "projected field missing from entity"
             ))
         ));
         assert!(matches!(
-            project_cells(record.fields(), &[first], missing),
+            project_cells(record.fields(), &[first], missing, &[]),
             Err(ColumnarError::Projection(
                 "org scope field missing from entity"
             ))

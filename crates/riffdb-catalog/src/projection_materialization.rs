@@ -181,30 +181,43 @@ impl ResolvedProjectionPlan {
             return Err(ProjectionEventMaterializationError::integrity());
         }
 
-        let mut known_fields = Vec::with_capacity(projection_schema.payload().fields().len());
-        for (position, field) in projection_schema.payload().fields().iter().enumerate() {
-            let source_value = event
+        let requested_ids: Vec<riffdb_types::FieldId> = projection_schema
+            .payload()
+            .fields()
+            .iter()
+            .map(riffdb_contract_ir::FieldSchema::id)
+            .collect();
+        let null_fill_ids: Vec<riffdb_types::FieldId> = if relation == WriterRelation::Ancestor {
+            projection_schema
                 .payload()
                 .fields()
-                .binary_search_by_key(&field.id(), |(field_id, _)| *field_id)
-                .ok()
-                .map(|index| &event.payload().fields()[index].1);
-            let eligible = null_fill.as_ref().is_some_and(|mask| mask.allows(position));
-            let value = match source_value {
-                Some(value) => {
-                    validate_static_value(self.bundle.bundle().schema(), field.value_type(), value)
-                        .map_err(|_| ProjectionEventMaterializationError::integrity())?;
-                    value.clone()
-                }
-                None if relation == WriterRelation::Ancestor
-                    && eligible
-                    && field.value_type().is_optional() =>
-                {
-                    CanonicalValue::Null
-                }
-                None => return Err(ProjectionEventMaterializationError::integrity()),
-            };
-            known_fields.push((field.id(), value));
+                .iter()
+                .enumerate()
+                .filter(|(position, field)| {
+                    null_fill
+                        .as_ref()
+                        .is_some_and(|mask| mask.allows(*position))
+                        && field.value_type().is_optional()
+                })
+                .map(|(_, field)| field.id())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let known_fields = riffdb_query_ir::normalize_absent_fields_v1(
+            event.payload().fields(),
+            &requested_ids,
+            &null_fill_ids,
+        )
+        .map_err(|_| ProjectionEventMaterializationError::integrity())?;
+        for (field, (_, value)) in projection_schema
+            .payload()
+            .fields()
+            .iter()
+            .zip(&known_fields)
+        {
+            validate_static_value(self.bundle.bundle().schema(), field.value_type(), value)
+                .map_err(|_| ProjectionEventMaterializationError::integrity())?;
         }
 
         let known_payload = CanonicalRecord::new(known_fields)

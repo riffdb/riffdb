@@ -764,8 +764,13 @@ fn observe_event_release<H: OwnedSnapshotHandle>(
             Err(QueryExecutionError::BackendIntegrity)
         };
     }
+    let null_fill = policy.null_fill_for_writer(
+        entity,
+        record.written_by_contract(),
+        record.schema_binding().bundle_hash(),
+    );
     let row = record
-        .project_fields(&policy.event_anchor_field_ids(entity))
+        .project_fields_with_null_fill(&policy.event_anchor_field_ids(entity), null_fill)
         .map_err(|_| QueryExecutionError::BackendIntegrity)?;
     let candidate = EventPolicyCandidateV1::new(
         event_id,
@@ -2639,7 +2644,16 @@ fn authorize_candidates<H: OwnedSnapshotHandle>(
         let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
         let row = snapshot
             .read_entity(&target)?
-            .map(|record| record.project_fields(&requested).map_err(|_| invariant()))
+            .map(|record| {
+                let null_fill = policy.null_fill_for_writer(
+                    entity,
+                    record.written_by_contract(),
+                    record.schema_binding().bundle_hash(),
+                );
+                record
+                    .project_fields_with_null_fill(&requested, null_fill)
+                    .map_err(|_| invariant())
+            })
             .transpose()?;
         admission
             .observe_row(key.clone(), row.as_ref(), |lookup| {
@@ -2737,8 +2751,13 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
                     .read_entity(&entity_target)
                     .map_err(map_storage_error)?
                     .map(|record| {
+                        let null_fill = policy.null_fill_for_writer(
+                            target.entity(),
+                            record.written_by_contract(),
+                            record.schema_binding().bundle_hash(),
+                        );
                         record
-                            .project_fields(&requested)
+                            .project_fields_with_null_fill(&requested, null_fill)
                             .map_err(|_| QueryExecutionError::BackendIntegrity)
                     })
                     .transpose()?;
@@ -3586,23 +3605,16 @@ impl RowMaterializePlan {
         record: &riffdb_storage_api::StoredEntityRecordV1,
         null_fill: &[FieldId],
     ) -> Result<QueryRow, StorageError> {
-        let record_fields = record.fields().fields();
+        let requested: Vec<FieldId> = self.needed.iter().map(|(field_id, _)| *field_id).collect();
+        let normalized = riffdb_query_ir::normalize_absent_fields_v1(
+            record.fields().fields(),
+            &requested,
+            null_fill,
+        )
+        .map_err(|_| invariant())?;
         let mut values = vec![CanonicalValue::Null; self.needed.len()];
-        let mut cursor = 0usize;
-        for (idx, (field_id, _)) in self.needed.iter().enumerate() {
-            while cursor < record_fields.len() && record_fields[cursor].0.get() < field_id.get() {
-                cursor = cursor.saturating_add(1);
-            }
-            if let Some((actual_id, value)) = record_fields.get(cursor)
-                && actual_id == field_id
-            {
-                values[self.needed_to_name_pos[idx]] = value.clone();
-                cursor = cursor.saturating_add(1);
-            } else if null_fill.binary_search(field_id).is_ok() {
-                values[self.needed_to_name_pos[idx]] = CanonicalValue::Null;
-            } else {
-                return Err(invariant());
-            }
+        for (idx, (_, value)) in normalized.into_iter().enumerate() {
+            values[self.needed_to_name_pos[idx]] = value;
         }
         QueryRow::from_lazy_values(
             (self.entity).clone(),

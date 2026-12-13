@@ -589,7 +589,20 @@ async fn inspect_vector_state(
     let (authorities, token) =
         resolve_vector_inspection_row_authorities(&initial, contract, entity.id())
             .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    let row_policy = PolicyScopedView::new(authorities, token);
+    let mut row_policy = PolicyScopedView::new(authorities, token);
+    if let Ok(Ok(Some(active_catalog))) = wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .catalog
+            .prepare_active_catalog(context.control()),
+    )
+    .await
+    {
+        row_policy = row_policy
+            .with_lineage_materialization(active_catalog.active_lineage_materialization());
+    }
     if protected != row_policy.protects(entity.id())
         || counts_requested == row_policy.protects(entity.id())
     {

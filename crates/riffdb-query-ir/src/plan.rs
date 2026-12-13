@@ -3,8 +3,8 @@ use std::num::NonZeroU64;
 use riffdb_contract_ir::{KeyPurpose, KeySchema};
 use riffdb_riffql_syntax::Cardinality;
 use riffdb_types::{
-    EntityTypeId, EnumTypeId, EnumVariantId, FieldId, IndexId, QueryCostVectorV1, QueryPlanHash,
-    hash_query_plan,
+    CanonicalRecord, CanonicalValue, EntityTypeId, EnumTypeId, EnumVariantId, FieldId, IndexId,
+    QueryCostVectorV1, QueryPlanHash, hash_query_plan,
 };
 
 use crate::{
@@ -1613,6 +1613,65 @@ impl QueryEntityLineageRuleV1 {
     }
 }
 
+/// Error returned by [`normalize_absent_fields_v1`] when a requested field is
+/// absent after lineage-proven null-fill normalisation (`ADR-0428` decision 6).
+///
+/// A field absent after normalisation is a request-scoped plan defect
+/// (`ADR-0428` decision 5), never a policy denial and never authoritative
+/// storage corruption.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbsentFieldNormalizationErrorV1 {
+    /// A requested field is neither present in the stored record nor proven
+    /// added as optional after the row's writer schema in `null_fill`.
+    MissingField(FieldId),
+    /// The resolved fields could not construct a canonical record.
+    InvalidRecord,
+}
+
+/// The single shared absent-field normaliser (`ADR-0428` decision 6).
+///
+/// Resolves each `FieldId` in `requested` against `stored_fields` (sorted
+/// ascending by `FieldId`, as returned by `CanonicalRecord::fields()`) and
+/// `null_fill` (sorted ascending by `FieldId`, as returned by
+/// [`QueryEntityLineageRuleV1::null_fill_for_writer`]).
+///
+/// - A field present in `stored_fields` keeps its stored value.
+/// - A field absent from `stored_fields` and present in `null_fill` reads as
+///   [`CanonicalValue::Null`].
+/// - A field absent after normalisation returns
+///   [`AbsentFieldNormalizationErrorV1::MissingField`].
+#[doc(hidden)]
+pub fn normalize_absent_fields_v1(
+    stored_fields: &[(FieldId, CanonicalValue)],
+    requested: &[FieldId],
+    null_fill: &[FieldId],
+) -> Result<Vec<(FieldId, CanonicalValue)>, AbsentFieldNormalizationErrorV1> {
+    let mut resolved = Vec::with_capacity(requested.len());
+    for &field_id in requested {
+        if let Ok(index) = stored_fields.binary_search_by_key(&field_id, |(id, _)| *id) {
+            resolved.push((field_id, stored_fields[index].1.clone()));
+        } else if null_fill.binary_search(&field_id).is_ok() {
+            resolved.push((field_id, CanonicalValue::Null));
+        } else {
+            return Err(AbsentFieldNormalizationErrorV1::MissingField(field_id));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Normalises `requested` fields through [`normalize_absent_fields_v1`] and
+/// seals the result into a [`CanonicalRecord`].
+#[doc(hidden)]
+pub fn normalize_absent_fields_record_v1(
+    stored_fields: &[(FieldId, CanonicalValue)],
+    requested: &[FieldId],
+    null_fill: &[FieldId],
+) -> Result<CanonicalRecord, AbsentFieldNormalizationErrorV1> {
+    let resolved = normalize_absent_fields_v1(stored_fields, requested, null_fill)?;
+    CanonicalRecord::new(resolved).map_err(|_| AbsentFieldNormalizationErrorV1::InvalidRecord)
+}
+
 /// Runtime catalog-proved lineage materialization envelope attached to an executing query program.
 #[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3203,3 +3262,43 @@ riffdb_types::inspect_owned_capacity_struct_v1!(QueryPlanExplain {
     owned: [lines],
     inline: []
 });
+
+#[cfg(test)]
+mod absent_field_normalizer_tests {
+    use super::*;
+
+    #[test]
+    fn shared_normalizer_fills_lineage_proven_absent_fields_and_rejects_unproven_ones() {
+        let f1 = FieldId::new(1).expect("f1");
+        let f2 = FieldId::new(2).expect("f2");
+        let f3 = FieldId::new(3).expect("f3");
+        let f4 = FieldId::new(4).expect("f4");
+        let stored = vec![
+            (f1, CanonicalValue::U64(10)),
+            (f2, CanonicalValue::Bool(true)),
+        ];
+
+        let normalized = normalize_absent_fields_v1(&stored, &[f3, f1, f2], &[f3])
+            .expect("lineage-proven absent optional field normalises to Null");
+        assert_eq!(
+            normalized,
+            vec![
+                (f3, CanonicalValue::Null),
+                (f1, CanonicalValue::U64(10)),
+                (f2, CanonicalValue::Bool(true)),
+            ]
+        );
+
+        let record = normalize_absent_fields_record_v1(&stored, &[f1, f3], &[f3])
+            .expect("canonical record normalises in sorted FieldId order");
+        assert_eq!(
+            record.fields(),
+            &[(f1, CanonicalValue::U64(10)), (f3, CanonicalValue::Null)]
+        );
+
+        assert_eq!(
+            normalize_absent_fields_v1(&stored, &[f1, f4], &[f3]),
+            Err(AbsentFieldNormalizationErrorV1::MissingField(f4))
+        );
+    }
+}

@@ -26,6 +26,12 @@ A missing or mistyped value is answered by where it comes from:
 - **A principal fact** the capability does not carry, or carries with the
   wrong type, is a policy decision. The row is denied: a read omits it, as if
   it were absent, and a command answers `AuthorizationDenied`.
+- **An optional field absent because the row's writer schema predates it**
+  reads as `null` uniformly across every surface — query, columnar and
+  projected reads, row-policy evaluation, event payloads, application export,
+  commit transitions, exact text, and the command runtime — through one shared
+  absent-field normaliser backed by catalog lineage proofs. Only a field still
+  absent after normalisation is treated as a plan defect.
 - **A row field or plan value** that does not fit the compiled policy is a
   defect, not a decision. This covers a value of the wrong type, a relationship
   plan that cannot derive its lookups, or a required field still absent after

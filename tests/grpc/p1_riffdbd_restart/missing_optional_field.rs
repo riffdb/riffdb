@@ -724,21 +724,35 @@ async fn a_missing_optional_field_reads_as_null_on_every_surface() -> TestResult
             .execute_projected_query(proj_query.clone(), &v2_owner)
             .await
         {
-            Ok(ProjectedQueryOutcome::Ready { frontier, rows, .. })
-                if matches!(
-                    frontier.position(),
-                    FrontierPosition::AppliedThrough(sequence) if sequence.get() >= head
-                ) =>
+            Ok(ProjectedQueryOutcome::Ready {
+                frontier,
+                fields,
+                rows,
+                ..
+            }) if matches!(
+                frontier.position(),
+                FrontierPosition::AppliedThrough(sequence) if sequence.get() >= head
+            ) =>
             {
-                let expected = vec![
-                    CanonicalValue::String(riffdb_types::CanonicalString::new(
-                        "v1-visible".to_owned(),
-                    )?),
-                    CanonicalValue::Null,
-                ];
-                if rows.len() != 1 || rows[0].cells != expected {
-                    failures.push(format!("projected read: unexpected rows {rows:?}"));
-                    report.push_str(&format!("  [FAIL] projected read: {rows:?}\n"));
+                let expected_label = CanonicalValue::String(riffdb_types::CanonicalString::new(
+                    "v1-visible".to_owned(),
+                )?);
+                let cell = |name: &str| {
+                    fields
+                        .iter()
+                        .position(|column| column == name)
+                        .and_then(|idx| rows.first().and_then(|row| row.cells.get(idx)))
+                };
+                if rows.len() != 1
+                    || cell("label") != Some(&expected_label)
+                    || cell("tag") != Some(&CanonicalValue::Null)
+                {
+                    failures.push(format!(
+                        "projected read: unexpected fields={fields:?} rows={rows:?}"
+                    ));
+                    report.push_str(&format!(
+                        "  [FAIL] projected read: fields={fields:?} rows={rows:?}\n"
+                    ));
                 } else {
                     report.push_str("  [PASS] projected read: label=\"v1-visible\", tag=Null\n");
                 }

@@ -31,6 +31,23 @@ pub(super) fn resolve_columnar_bindings(
     Ok(bindings)
 }
 
+/// Attaches catalog-proved entity lineage null-fill rules onto resolved
+/// columnar definitions so unrewritten historical rows read newly added
+/// optional fields as null through the shared normaliser (`ADR-0428` decision 6).
+pub(crate) fn attach_catalog_lineage_rules(
+    bindings: &mut [ColumnarControlBinding],
+    active: Option<&ActiveCatalogSnapshot>,
+) {
+    let Some(active) = active else {
+        return;
+    };
+    for binding in bindings {
+        if let Some(rule) = active.active_entity_lineage_rule(binding.definition.entity_type_id()) {
+            binding.definition = binding.definition.clone().with_lineage_rule(rule);
+        }
+    }
+}
+
 /// Runtime rebinding helper for attached followers (F-197): keeps all
 /// contract-declared columnar/vector specs, configuration bounds, and unknown
 /// (typo'd) configured entities/fields strictly fail-closed, while skipping

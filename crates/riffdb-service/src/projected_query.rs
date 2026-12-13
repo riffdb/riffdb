@@ -655,7 +655,20 @@ async fn execute_projected_query(
     let (authorities, token) =
         resolve_query_row_authorities(&execution_authorization, bundle.bundle())
             .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    let row_policy = PolicyScopedView::new(authorities, token);
+    let mut row_policy = PolicyScopedView::new(authorities, token);
+    if let Ok(Ok(Some(active_catalog))) = crate::wait::wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .catalog
+            .prepare_active_catalog(context.control()),
+    )
+    .await
+    {
+        row_policy = row_policy
+            .with_lineage_materialization(active_catalog.active_lineage_materialization());
+    }
 
     // The declared row bound must bound what the caller actually receives.
     // On unordered grouped queries (`order.is_empty()`), clamping

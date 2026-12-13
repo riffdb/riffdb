@@ -4022,13 +4022,18 @@ fn materialize_entity_record(
     if key_values.len() != key_fields.len() {
         return Err(ExecutionFault::Integrity);
     }
-    let fields = stored.fields().to_vec();
-    for declared_field in declared.fields() {
-        match record_field(stored, declared_field.id()) {
-            Some(value) => validate_value(schema, declared_field.value_type(), value)?,
-            None => return Err(ExecutionFault::Integrity),
-        }
+    let declared_ids: Vec<FieldId> = declared
+        .fields()
+        .iter()
+        .map(riffdb_contract_ir::FieldSchema::id)
+        .collect();
+    let normalized =
+        riffdb_query_ir::normalize_absent_fields_v1(stored.fields(), &declared_ids, &[])
+            .map_err(|_| ExecutionFault::Integrity)?;
+    for (declared_field, (_, value)) in declared.fields().iter().zip(&normalized) {
+        validate_value(schema, declared_field.value_type(), value)?;
     }
+    let fields = stored.fields().to_vec();
     for (field, expected) in key_fields.iter().zip(key_values) {
         if record_field(stored, *field) != Some(&expected) {
             return Err(ExecutionFault::Integrity);

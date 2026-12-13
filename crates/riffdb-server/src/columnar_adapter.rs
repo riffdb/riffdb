@@ -1579,6 +1579,7 @@ pub(crate) fn prepare_columnar_control_foundation(
         projections,
         active.as_ref().map(|active| active.bundle().bundle()),
     )?;
+    admission::attach_catalog_lineage_rules(&mut bindings, active.as_ref());
 
     let mut fresh = Vec::new();
     for binding in &bindings {
@@ -2126,8 +2127,10 @@ impl riffdb_service::ColumnarAdmissionPort for ServerColumnarProjectionPort {
         let Some(active) = active else {
             return Ok(riffdb_service::ColumnarAdmissionOutcome::Admitted);
         };
-        let bindings = admission::resolve_columnar_bindings(&[], Some(active.bundle().bundle()))
-            .map_err(|_| ColumnarPortError::Integrity)?;
+        let mut bindings =
+            admission::resolve_columnar_bindings(&[], Some(active.bundle().bundle()))
+                .map_err(|_| ColumnarPortError::Integrity)?;
+        admission::attach_catalog_lineage_rules(&mut bindings, Some(&active));
         for binding in bindings {
             match self
                 .runtime

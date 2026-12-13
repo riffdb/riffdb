@@ -212,8 +212,11 @@ pub(super) async fn execute_tokenized_named_query(
     let (authorities, token) =
         resolve_query_row_authorities(&execution_authorization, bundle.bundle())
             .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    let row_policy =
-        riffdb_types::OwnedCapacitySharedV1::new(PolicyScopedView::new(authorities, token));
+    let mut view = PolicyScopedView::new(authorities, token);
+    if let Some(lineage) = program.internal_lineage_materialization() {
+        view = view.with_lineage_materialization(lineage.clone());
+    }
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(view);
     let row_policy_identity =
         if row_policy.has_row_policy_grant() {
             Some(row_policy.internal_capability_identity().ok_or_else(|| {

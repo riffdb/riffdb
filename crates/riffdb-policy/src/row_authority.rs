@@ -137,6 +137,7 @@ pub struct PlanRowAuthoritiesV1 {
     bundle: Option<ContractBundleHash>,
     authority: Option<AuthorizedRowPolicyAuthority>,
     authorities: BTreeMap<EntityTypeId, RowAuthorityV1>,
+    lineage: Option<riffdb_query_ir::QueryLineageMaterializationV1>,
     ownership_lifecycle: OwnedCapacityLifecycleV1,
 }
 
@@ -451,6 +452,34 @@ impl PolicyScopedView {
     #[must_use]
     pub const fn new(authorities: PlanRowAuthoritiesV1, token: ViewConstructionToken) -> Self {
         Self { authorities, token }
+    }
+
+    /// Attaches catalog-proved lineage absent-field null-fill rules to this
+    /// policy-scoped view (`ADR-0428` decision 6).
+    #[must_use]
+    pub fn with_lineage_materialization(
+        mut self,
+        lineage: riffdb_query_ir::QueryLineageMaterializationV1,
+    ) -> Self {
+        self.authorities.lineage = Some(lineage);
+        self
+    }
+
+    /// Resolves the lineage-proven absent-field null-fill slice for a stored
+    /// row's writer binding, or `&[]` when no historical lineage rule applies.
+    #[must_use]
+    pub fn null_fill_for_writer(
+        &self,
+        entity: EntityTypeId,
+        writer_version: riffdb_types::ContractVersion,
+        writer_bundle_hash: ContractBundleHash,
+    ) -> &[FieldId] {
+        self.authorities
+            .lineage
+            .as_ref()
+            .and_then(|lineage| lineage.entity_rule(entity))
+            .and_then(|rule| rule.null_fill_for_writer(writer_version, writer_bundle_hash))
+            .unwrap_or(&[])
     }
 
     /// Returns the resolver-minted view-construction token.
@@ -942,6 +971,7 @@ impl PolicyScopedView {
                 bundle: None,
                 authority: None,
                 authorities,
+                lineage: None,
                 ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
             },
             ViewConstructionToken::mint(),
@@ -968,6 +998,7 @@ impl PolicyScopedView {
                 bundle: None,
                 authority: None,
                 authorities,
+                lineage: None,
                 ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
             },
             ViewConstructionToken::mint(),
@@ -1090,6 +1121,7 @@ pub fn resolve_query_row_authorities(
             bundle: Some(bundle.bundle_hash()),
             authority: authorization.internal_row_policy_authority().cloned(),
             authorities,
+            lineage: None,
             ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
         },
         ViewConstructionToken::mint(),
@@ -1122,6 +1154,7 @@ pub fn resolve_vector_inspection_row_authorities(
             bundle: Some(bundle.bundle_hash()),
             authority: authorization.internal_row_policy_authority().cloned(),
             authorities,
+            lineage: None,
             ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
         },
         ViewConstructionToken::mint(),
@@ -1164,6 +1197,7 @@ pub fn resolve_application_export_authority(
                 bundle: Some(bundle.bundle_hash()),
                 authority: Some(authority.clone()),
                 authorities,
+                lineage: None,
                 ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
             },
             ViewConstructionToken::mint(),
@@ -1201,6 +1235,7 @@ pub fn resolve_contextual_row_authorities(
             bundle: Some(bundle.bundle_hash()),
             authority: authorization.internal_row_policy_authority().cloned(),
             authorities,
+            lineage: None,
             ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
         },
         ViewConstructionToken::mint(),
@@ -1237,6 +1272,7 @@ pub fn resolve_event_row_authorities(
             bundle: Some(bundle.bundle_hash()),
             authority: authorization.internal_row_policy_authority().cloned(),
             authorities,
+            lineage: None,
             ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
         },
         ViewConstructionToken::mint(),
@@ -1271,6 +1307,7 @@ pub fn resolve_event_replay_row_authorities(
             bundle: Some(bundle.bundle_hash()),
             authority: authorization.internal_row_policy_authority().cloned(),
             authorities,
+            lineage: None,
             ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
         },
         ViewConstructionToken::mint(),
@@ -1487,7 +1524,7 @@ impl riffdb_types::InspectOwnedCapacityV1 for RowAuthorityV1 {
 }
 
 riffdb_types::inspect_owned_capacity_struct_v1!(PlanRowAuthoritiesV1 {
-    owned: [bundle, authority, authorities],
+    owned: [bundle, authority, authorities, lineage],
     inline: [],
     lifecycle: ownership_lifecycle
 });
@@ -1545,6 +1582,7 @@ mod row_authority_tests {
                     entity,
                     RowAuthorityV1::Unprotected(UnprotectedRowAuthorityProofV1::mint()),
                 )]),
+                lineage: None,
                 ownership_lifecycle: OwnedCapacityLifecycleV1::default(),
             },
             ViewConstructionToken::mint(),

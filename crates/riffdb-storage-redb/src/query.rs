@@ -1773,23 +1773,16 @@ impl RowMaterializePlan {
         record: &riffdb_storage_api::StoredEntityRecordV1,
         null_fill: &[FieldId],
     ) -> Result<QueryRow, StorageError> {
-        let stored = record.fields().fields();
+        let requested: Vec<FieldId> = self.needed.iter().map(|(field_id, _)| *field_id).collect();
+        let normalized = riffdb_query_ir::normalize_absent_fields_v1(
+            record.fields().fields(),
+            &requested,
+            null_fill,
+        )
+        .map_err(|_| invariant())?;
         let mut fields = BTreeMap::new();
-        let mut store_index = 0usize;
-        // Merge requires needed FieldIds unique (name uniqueness is plan-checked;
-        // duplicate FieldIds yield a plan defect rather than last-wins map).
-        for (need_id, name) in &self.needed {
-            while store_index < stored.len() && stored[store_index].0.get() < need_id.get() {
-                store_index += 1;
-            }
-            if store_index < stored.len() && stored[store_index].0 == *need_id {
-                fields.insert(Arc::clone(name), stored[store_index].1.clone());
-                store_index += 1;
-            } else if null_fill.binary_search(need_id).is_ok() {
-                fields.insert(Arc::clone(name), CanonicalValue::Null);
-            } else {
-                return Err(invariant());
-            }
+        for ((_, name), (_, value)) in self.needed.iter().zip(normalized) {
+            fields.insert(Arc::clone(name), value);
         }
         QueryRow::from_shared(Arc::clone(&self.entity), fields)
             .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use riffdb_application::{
     ApplicationPortabilityManifest, ApplicationPortabilityValidation, PortableRecordClass,
 };
-use riffdb_catalog::{ValidatedContractBundle, derive_entity_partition_key};
+use riffdb_catalog::{ActiveCatalogSnapshot, ValidatedContractBundle, derive_entity_partition_key};
 use riffdb_contract_ir::{RecordSchema, RecordTypeRef, ValueType};
 use riffdb_policy::{
     ApplicationExportReadAuthorityV1, AuthorizedApplicationExportV1, EventPolicyCandidateV1,
@@ -29,8 +29,8 @@ use riffdb_storage_api::{
     ApplicationExportEventRecordV1, ApplicationExportLedgerPrefixV1,
     ApplicationExportLedgerRepository, ApplicationExportOperationWriteResultV1,
     ApplicationExportSnapshotPort, ApplicationExportSnapshotReader,
-    ApplicationExportSourceRecordV1, MAX_ACTIVE_APPLICATION_EXPORTS, StorageError,
-    StorageErrorKind, StorageScanLimit, StoredApplicationExportOperation,
+    ApplicationExportSourceRecordV1, AuthoritativePointReader, MAX_ACTIVE_APPLICATION_EXPORTS,
+    StorageError, StorageErrorKind, StorageScanLimit, StoredApplicationExportOperation,
     StoredApplicationExportOperationV1,
 };
 use riffdb_types::{
@@ -587,6 +587,24 @@ fn release_page(
         .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
     let bundle = ValidatedContractBundle::decode(snapshot.contract_bundle_bytes())
         .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
+    let active_catalog = ActiveCatalogSnapshot::read(&storage)
+        .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
+    let export_lineage = active_catalog.as_ref().map(|catalog| {
+        let rules = bundle
+            .bundle()
+            .schema()
+            .entities()
+            .iter()
+            .filter_map(|entity| {
+                catalog.entity_lineage_rule_for_bundle(
+                    bundle.contract_version(),
+                    bundle.bundle_hash(),
+                    entity.id(),
+                )
+            })
+            .collect();
+        riffdb_query_ir::QueryLineageMaterializationV1::new(bundle.bundle_hash(), rules)
+    });
     let export_authority = resolve_application_export_authority(&authorization, bundle.bundle())
         .map_err(|error| match error {
             riffdb_policy::QueryRowPolicyContextErrorV1::MissingReadBinding => {
@@ -599,6 +617,14 @@ fn release_page(
                 ApplicationExportMutationPortErrorV1::RowPolicyDefect
             }
         })?;
+    let export_authority = match (export_authority, export_lineage) {
+        (ApplicationExportReadAuthorityV1::PolicyScoped(view), Some(lineage)) => {
+            ApplicationExportReadAuthorityV1::PolicyScoped(
+                view.with_lineage_materialization(lineage),
+            )
+        }
+        (other, _) => other,
+    };
     #[cfg(feature = "test-fixtures")]
     if let ApplicationExportReadAuthorityV1::PolicyScoped(view) = &export_authority
         && riffdb_policy::defect_fixture::fire_request_defect_for_view(view)
@@ -733,6 +759,8 @@ fn release_page(
                 lines.push(serialize_record(
                     record,
                     &bundle,
+                    active_catalog.as_ref(),
+                    Some(&storage),
                     field_visibility,
                     released_event_id,
                 )?);
@@ -2025,6 +2053,8 @@ fn advance_export_event_rank(
 fn serialize_record(
     record: &ApplicationExportSourceRecordV1,
     bundle: &ValidatedContractBundle,
+    active_catalog: Option<&ActiveCatalogSnapshot>,
+    storage: Option<&SharedRedbOperationalPorts>,
     field_visibility: Option<&[riffdb_types::EntityFieldVisibilityV1]>,
     released_event_id: Option<EventId>,
 ) -> Result<CanonicalApplicationExportJsonLine, ApplicationExportMutationPortErrorV1> {
@@ -2044,7 +2074,24 @@ fn serialize_record(
                     })
                     .map_or(&[][..], riffdb_types::EntityFieldVisibilityV1::fields)
             });
-            let fields = symbolic_entity_record(record.fields(), entity, bundle, visible)?;
+            let entity_rule = active_catalog.and_then(|catalog| {
+                catalog.entity_lineage_rule_for_bundle(
+                    bundle.contract_version(),
+                    bundle.bundle_hash(),
+                    entity.id(),
+                )
+            });
+            let null_fill = entity_rule
+                .as_ref()
+                .and_then(|rule| {
+                    rule.null_fill_for_writer(
+                        record.written_by_contract(),
+                        record.schema_binding().bundle_hash(),
+                    )
+                })
+                .unwrap_or(&[]);
+            let fields =
+                symbolic_entity_record(record.fields(), entity, bundle, visible, null_fill)?;
             let key = entity
                 .primary_key_fields()
                 .iter()
@@ -2069,25 +2116,64 @@ fn serialize_record(
             json!({"class":"entity","entity":entity.name(),"fields":fields,"key":key,"version":record.entity_version().get().to_string(),"written_by_contract_version":record.written_by_contract().get().to_string()})
         }
         ApplicationExportSourceRecordV1::Event(event) => {
-            let (event_id, event_type_id, payload) = match event.as_ref() {
-                ApplicationExportEventRecordV1::V1(record) => {
-                    (record.event_id(), record.event_type_id(), record.payload())
-                }
-                ApplicationExportEventRecordV1::V2(record) => {
-                    (record.event_id(), record.event_type_id(), record.payload())
-                }
+            let (raw_event_id, event_type_id, payload, anchor_writer) = match event.as_ref() {
+                ApplicationExportEventRecordV1::V1(record) => (
+                    record.event_id(),
+                    record.event_type_id(),
+                    record.payload(),
+                    record.policy_anchor().map(|anchor| {
+                        (
+                            anchor.contract().contract_version(),
+                            anchor.contract().bundle_hash(),
+                        )
+                    }),
+                ),
+                ApplicationExportEventRecordV1::V2(record) => (
+                    record.event_id(),
+                    record.event_type_id(),
+                    record.payload(),
+                    Some((
+                        record.policy_anchor().contract().contract_version(),
+                        record.policy_anchor().contract().bundle_hash(),
+                    )),
+                ),
+            };
+            let writer_version_hash = match (anchor_writer, storage) {
+                (Some(pair), _) => Some(pair),
+                (None, Some(storage)) => storage
+                    .read_commit(raw_event_id.commit_sequence())
+                    .map_err(map_mutation_storage)?
+                    .map(|commit| {
+                        (
+                            commit.plan().contract_version(),
+                            commit.plan().contract_bundle_hash(),
+                        )
+                    }),
+                (None, None) => None,
             };
             let event_id = if field_visibility.is_some() {
                 released_event_id.ok_or(ApplicationExportMutationPortErrorV1::Integrity)?
             } else {
-                event_id
+                raw_event_id
             };
             let event_schema = bundle
                 .bundle()
                 .schema()
                 .event(event_type_id)
                 .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
-            json!({"class":"event","commit_sequence":event_id.commit_sequence().get().to_string(),"event":event_schema.name(),"event_id":format!("{}:{}", event_id.commit_sequence().get(), event_id.event_ordinal()),"event_ordinal":event_id.event_ordinal(),"payload":symbolic_record(payload, event_schema.payload(), bundle)?})
+            let null_fill = match (active_catalog, writer_version_hash) {
+                (Some(catalog), Some((writer_version, writer_bundle_hash))) => catalog
+                    .event_null_fill_for_bundle_writer(
+                        bundle.contract_version(),
+                        bundle.bundle_hash(),
+                        event_type_id,
+                        writer_version,
+                        writer_bundle_hash,
+                    )
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            json!({"class":"event","commit_sequence":event_id.commit_sequence().get().to_string(),"event":event_schema.name(),"event_id":format!("{}:{}", event_id.commit_sequence().get(), event_id.event_ordinal()),"event_ordinal":event_id.event_ordinal(),"payload":symbolic_record_with_null_fill(payload, event_schema.payload(), bundle, &null_fill)?})
         }
         ApplicationExportSourceRecordV1::Provenance(record) => {
             let command = bundle
@@ -2212,8 +2298,13 @@ fn record_visible(
             if !view.protects(entity) {
                 return Ok(false);
             }
+            let null_fill = view.null_fill_for_writer(
+                entity,
+                row.written_by_contract(),
+                row.schema_binding().bundle_hash(),
+            );
             let fields = row
-                .project_fields(&view.event_anchor_field_ids(entity))
+                .project_fields_with_null_fill(&view.event_anchor_field_ids(entity), null_fill)
                 .map_err(|_| ApplicationExportMutationPortErrorV1::RowPolicyDefect)?;
             let candidate = EventPolicyCandidateV1::new(
                 event.event_id(),
@@ -2275,8 +2366,13 @@ fn decide_export_entity_row(
 ) -> Result<bool, ApplicationExportMutationPortErrorV1> {
     let entity = record.target().entity_type_id();
     let row = if view.protects(entity) {
+        let null_fill = view.null_fill_for_writer(
+            entity,
+            record.written_by_contract(),
+            record.schema_binding().bundle_hash(),
+        );
         record
-            .project_fields(&view.read_field_ids(entity))
+            .project_fields_with_null_fill(&view.read_field_ids(entity), null_fill)
             .map_err(|_| ApplicationExportMutationPortErrorV1::RowPolicyDefect)?
     } else {
         riffdb_types::CanonicalRecord::new(Vec::new())
@@ -2304,24 +2400,61 @@ fn symbolic_entity_record(
     entity: &riffdb_contract_ir::EntitySchema,
     bundle: &ValidatedContractBundle,
     visible_non_key_fields: Option<&[riffdb_types::FieldId]>,
+    null_fill: &[riffdb_types::FieldId],
 ) -> Result<Map<String, Value>, ApplicationExportMutationPortErrorV1> {
-    record
+    let requested: Vec<riffdb_types::FieldId> = entity
+        .record()
         .fields()
         .iter()
-        .filter(|(field_id, _)| {
+        .map(riffdb_contract_ir::FieldSchema::id)
+        .filter(|field_id| {
             visible_non_key_fields.is_none_or(|visible| {
                 entity.primary_key_fields().contains(field_id)
                     || visible.binary_search(field_id).is_ok()
             })
         })
+        .collect();
+    let normalized =
+        riffdb_query_ir::normalize_absent_fields_v1(record.fields(), &requested, null_fill)
+            .map_err(|_| ApplicationExportMutationPortErrorV1::RowPolicyDefect)?;
+    normalized
+        .into_iter()
         .map(|(field_id, value)| {
             let field = entity
                 .record()
-                .field(*field_id)
+                .field(field_id)
                 .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
             Ok((
                 field.name().to_owned(),
-                natural_value(value, field.value_type(), bundle)?,
+                natural_value(&value, field.value_type(), bundle)?,
+            ))
+        })
+        .collect()
+}
+
+fn symbolic_record_with_null_fill(
+    record: &riffdb_types::CanonicalRecord,
+    schema: &riffdb_contract_ir::RecordSchema,
+    bundle: &ValidatedContractBundle,
+    null_fill: &[riffdb_types::FieldId],
+) -> Result<Map<String, Value>, ApplicationExportMutationPortErrorV1> {
+    let requested: Vec<riffdb_types::FieldId> = schema
+        .fields()
+        .iter()
+        .map(riffdb_contract_ir::FieldSchema::id)
+        .collect();
+    let normalized =
+        riffdb_query_ir::normalize_absent_fields_v1(record.fields(), &requested, null_fill)
+            .map_err(|_| ApplicationExportMutationPortErrorV1::RowPolicyDefect)?;
+    normalized
+        .into_iter()
+        .map(|(field_id, value)| {
+            let field = schema
+                .field(field_id)
+                .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
+            Ok((
+                field.name().to_owned(),
+                natural_value(&value, field.value_type(), bundle)?,
             ))
         })
         .collect()
@@ -2332,19 +2465,7 @@ fn symbolic_record(
     schema: &riffdb_contract_ir::RecordSchema,
     bundle: &ValidatedContractBundle,
 ) -> Result<Map<String, Value>, ApplicationExportMutationPortErrorV1> {
-    record
-        .fields()
-        .iter()
-        .map(|(field_id, value)| {
-            let field = schema
-                .field(*field_id)
-                .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
-            Ok((
-                field.name().to_owned(),
-                natural_value(value, field.value_type(), bundle)?,
-            ))
-        })
-        .collect()
+    symbolic_record_with_null_fill(record, schema, bundle, &[])
 }
 
 fn natural_value(

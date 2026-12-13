@@ -422,13 +422,23 @@ impl ForwardCommandShimV1 {
                 step.apply_to_fields(&mut fields, false)?;
             }
         }
-        for declared in active_entity.record().fields() {
-            if !fields.contains_key(&declared.id()) && declared.value_type().is_optional() {
-                fields.insert(declared.id(), CanonicalValue::Null);
-            }
-        }
-        let normalized = CanonicalRecord::new(fields.into_iter().collect())
-            .map_err(|_| ForwardShimError::Integrity)?;
+        let present: Vec<(FieldId, CanonicalValue)> = fields.into_iter().collect();
+        let requested: Vec<FieldId> = active_entity
+            .record()
+            .fields()
+            .iter()
+            .map(|declared| declared.id())
+            .collect();
+        let null_fill: Vec<FieldId> = active_entity
+            .record()
+            .fields()
+            .iter()
+            .filter(|declared| declared.value_type().is_optional())
+            .map(|declared| declared.id())
+            .collect();
+        let normalized =
+            riffdb_query_ir::normalize_absent_fields_record_v1(&present, &requested, &null_fill)
+                .map_err(|_| ForwardShimError::Integrity)?;
         crate::command_prefix_entity::validate_fields(
             active_schema,
             active_entity.record(),

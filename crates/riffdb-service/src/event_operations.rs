@@ -1509,7 +1509,8 @@ async fn read_event_page(
                 return Err(finish_failure(service, context, begun, failure).await);
             }
         };
-        let policy = PolicyScopedView::new(authorities, token);
+        let policy = PolicyScopedView::new(authorities, token)
+            .with_lineage_materialization(catalog.active_lineage_materialization());
         let protected_work = if protected_binding.is_some() {
             if !policy.has_row_policy_grant() {
                 let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);

@@ -84,11 +84,15 @@ impl FollowerColumnarRuntime {
         let view = reads
             .latest()
             .map_err(|_| ColumnarRegistrationError::synchronization())?;
-        let (bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
+        let (mut bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
             projections,
             view.catalog().map(|c| c.bundle().bundle()),
             view.snapshot(),
         )?;
+        crate::columnar_adapter::admission::attach_catalog_lineage_rules(
+            &mut bindings,
+            view.catalog(),
+        );
         if !dropped_configured.is_empty() {
             tracing::warn!(
                 dropped_projections = ?dropped_configured,
@@ -153,7 +157,7 @@ impl FollowerColumnarRuntime {
         // must never be served through a stale registration and must rebind
         // cleanly without terminating the follower columnar worker (F-197).
         let catalog_bundle = view.catalog().map(|c| c.bundle().bundle());
-        let (bindings, dropped_configured) =
+        let (mut bindings, dropped_configured) =
             crate::columnar_adapter::admission::resolve_columnar_bindings_for_rebind(
                 &self.projections,
                 catalog_bundle,
@@ -166,6 +170,10 @@ impl FollowerColumnarRuntime {
                     ColumnarPortError::Integrity
                 }
             })?;
+        crate::columnar_adapter::admission::attach_catalog_lineage_rules(
+            &mut bindings,
+            view.catalog(),
+        );
         if !dropped_configured.is_empty() {
             tracing::warn!(
                 dropped_count = dropped_configured.len(),

@@ -2253,6 +2253,7 @@ dependencies = [
  "riffdb-contract-ir",
  "riffdb-invariant",
  "riffdb-observability",
+ "riffdb-query-ir",
  "riffdb-storage-api",
  "riffdb-testkit",
  "riffdb-types",
@@ -2393,6 +2394,7 @@ dependencies = [
  "riffdb-contract-compiler",
  "riffdb-contract-ir",
  "riffdb-invariant",
+ "riffdb-query-ir",
  "riffdb-storage-api",
  "riffdb-types",
 ]
@@ -2535,6 +2537,7 @@ dependencies = [
  "riffdb-contract-ir",
  "riffdb-errors",
  "riffdb-proto",
+ "riffdb-query-ir",
  "riffdb-storage-api",
  "riffdb-types",
  "sha2 0.11.1",

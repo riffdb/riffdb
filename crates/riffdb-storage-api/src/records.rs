@@ -39,34 +39,19 @@ use crate::{
     canonical_record_bytes, framed_bytes,
 };
 
-/// Fills requested optional fields proved absent under the retained writer schema.
+/// Fills requested optional fields proved absent under the retained writer schema
+/// through the single shared absent-field normaliser (`ADR-0428` decision 6).
 #[doc(hidden)]
 pub fn fill_policy_projection_nulls_v1(
     row: CanonicalRecord,
     requested: &[riffdb_types::FieldId],
     null_fill: &[riffdb_types::FieldId],
 ) -> Result<CanonicalRecord, StorageValueError> {
-    if null_fill.is_empty() {
+    if requested.is_empty() {
         return Ok(row);
     }
-    let missing = requested
-        .iter()
-        .copied()
-        .filter(|field| {
-            null_fill.binary_search(field).is_ok()
-                && row
-                    .fields()
-                    .binary_search_by_key(field, |(id, _)| *id)
-                    .is_err()
-        })
-        .collect::<Vec<_>>();
-    let mut fields = row.into_fields();
-    fields.extend(
-        missing
-            .into_iter()
-            .map(|field| (field, CanonicalValue::Null)),
-    );
-    CanonicalRecord::new(fields).map_err(|_| StorageValueError::InvalidShape)
+    riffdb_query_ir::normalize_absent_fields_record_v1(row.fields(), requested, null_fill)
+        .map_err(|_| StorageValueError::InvalidShape)
 }
 
 /// One canonical record proved byte-identical to its own canonical encoding.

@@ -2237,7 +2237,8 @@ async fn submit_protected_consumer_lease(
     let (authorities, token) =
         resolve_event_row_authorities(&authorization, prepared.pinned_bundle.bundle(), entities)
             .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
-    let policy = PolicyScopedView::new(authorities, token);
+    let policy = PolicyScopedView::new(authorities, token)
+        .with_lineage_materialization(prepared.catalog.active_lineage_materialization());
     let receipt = permit
         .submit(EventConsumerPortRequest::Lease {
             identity: prepared.port_identity_for(context, &authorization),
@@ -2315,7 +2316,8 @@ async fn submit_consumer_resolution(
     let (authorities, view_token) =
         resolve_event_row_authorities(&authorization, prepared.pinned_bundle.bundle(), entities)
             .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
-    let policy = PolicyScopedView::new(authorities, view_token);
+    let policy = PolicyScopedView::new(authorities, view_token)
+        .with_lineage_materialization(prepared.catalog.active_lineage_materialization());
     if policy.has_row_policy_grant() != rank_observations.is_some() {
         return Err(service.internal_failure(operation, InternalDefect::ProofMismatch));
     }
@@ -3273,7 +3275,8 @@ async fn hydrate_contextual_delivery(
         service
             .row_policy_resolution_failure(ServiceOperationV1::ConsumeContextualSubscription, error)
     })?;
-    let row_policy = PolicyScopedView::new(authorities, view_token);
+    let row_policy = PolicyScopedView::new(authorities, view_token)
+        .with_lineage_materialization(prepared.catalog.active_lineage_materialization());
     let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
         service.internal_failure(
             ServiceOperationV1::ConsumeContextualSubscription,
@@ -3770,7 +3773,10 @@ pub(crate) async fn execute_contextual_reaction_operation(
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
     };
-    let row_policy = std::sync::Arc::new(PolicyScopedView::new(authorities, view_token));
+    let row_policy = std::sync::Arc::new(
+        PolicyScopedView::new(authorities, view_token)
+            .with_lineage_materialization(prepared.catalog.active_lineage_materialization()),
+    );
     let observed_at = service
         .providers
         .consumer_clock
@@ -3950,7 +3956,8 @@ fn resolve_consumer_position_policy(
         &stream_entities,
     )
     .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
-    let view = PolicyScopedView::new(authorities, token);
+    let view = PolicyScopedView::new(authorities, token)
+        .with_lineage_materialization(prepared.catalog.active_lineage_materialization());
     if !view.has_row_policy_grant() {
         return Err(service.internal_failure(operation, InternalDefect::ProofMismatch));
     }
@@ -4460,7 +4467,8 @@ async fn submit_consumer_acknowledgement_batch(
         &stream_entities,
     )
     .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
-    let policy = PolicyScopedView::new(authorities, view_token);
+    let policy = PolicyScopedView::new(authorities, view_token)
+        .with_lineage_materialization(prepared.catalog.active_lineage_materialization());
     if protected_entities.is_some()
         && observation == EventConsumerAcknowledgementObservation::Present
         && !policy.has_row_policy_grant()

@@ -33,13 +33,14 @@ pub use live::*;
 pub use operational::*;
 pub use order_family::*;
 pub use plan::{
-    AccessDirection, AuthorizationEntityAccess, CoveredResultFieldV1, CoveredResultLayoutV1,
-    CoveredResultSourceV1, ProjectedTableSourceV1, ProjectedVectorFreshnessV1,
-    ProjectedVectorSourceV1, QueryAccessKind, QueryAccessProgramV1, QueryAccessStep,
-    QueryEntityLineageRuleV1, QueryIndexLineageRuleV1, QueryLineageMaterializationV1, QueryLiteral,
-    QueryPartitionRouteV1, QueryPlanExplain, QueryPlanIdentity, QueryPredicate,
-    QueryPredicateOperator, QueryPredicateValue, QueryRootOrderTermV1, QueryRowLimit,
-    QueryWriterMaterializationV1, candidate_source_binding_name,
+    AbsentFieldNormalizationErrorV1, AccessDirection, AuthorizationEntityAccess,
+    CoveredResultFieldV1, CoveredResultLayoutV1, CoveredResultSourceV1, ProjectedTableSourceV1,
+    ProjectedVectorFreshnessV1, ProjectedVectorSourceV1, QueryAccessKind, QueryAccessProgramV1,
+    QueryAccessStep, QueryEntityLineageRuleV1, QueryIndexLineageRuleV1,
+    QueryLineageMaterializationV1, QueryLiteral, QueryPartitionRouteV1, QueryPlanExplain,
+    QueryPlanIdentity, QueryPredicate, QueryPredicateOperator, QueryPredicateValue,
+    QueryRootOrderTermV1, QueryRowLimit, QueryWriterMaterializationV1,
+    candidate_source_binding_name, normalize_absent_fields_record_v1, normalize_absent_fields_v1,
 };
 pub use reactive::*;
 pub use resolver::{

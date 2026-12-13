@@ -3764,11 +3764,12 @@ async fn execute_projected_vector_named_query(
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
         }
     };
-    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view(
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view_for_program(
         &service,
         OPERATION,
         &execution_authorization,
         bundle.bundle(),
+        &program,
     )?);
     let policy_shape = execution_authorization.application_role_hash();
     let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
@@ -4340,11 +4341,12 @@ async fn execute_projected_table_named_query(
             Ok(resolved) => resolved,
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
         };
-    let row_policy = Arc::new(resolve_query_view(
+    let row_policy = Arc::new(resolve_query_view_for_program(
         &service,
         OPERATION,
         &execution_authorization,
         bundle.bundle(),
+        &program,
     )?);
     let policy_shape = execution_authorization.application_role_hash();
     let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
@@ -5643,11 +5645,12 @@ async fn execute_exact_named_query(
     // Resolve the exact current row-policy authority before provider selection.
     // The provider applies its opaque candidate-bound proof before it builds
     // count, rank, or ordinal state; public execution never post-filters.
-    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view(
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view_for_program(
         &service,
         OPERATION,
         &execution_authorization,
         bundle.bundle(),
+        &program,
     )?);
     let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
     let Some(policy_shape) = execution_authorization.application_role_hash() else {
@@ -7133,11 +7136,12 @@ async fn execute_compiled_query(
             .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?,
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
-    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view(
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view_for_program(
         &service,
         OPERATION,
         &execution_authorization,
         bundle.bundle(),
+        &program,
     )?);
     service
         .providers
@@ -8561,6 +8565,20 @@ pub(crate) fn resolve_query_view(
     let (authorities, token) = resolve_query_row_authorities(authorization, bundle)
         .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
     Ok(PolicyScopedView::new(authorities, token))
+}
+
+pub(crate) fn resolve_query_view_for_program(
+    service: &RiffDbServiceInner,
+    operation: ServiceOperationV1,
+    authorization: &AuthorizedApplicationQuery,
+    bundle: &riffdb_contract_ir::ContractBundle,
+    program: &QueryAccessProgramV1,
+) -> ServiceResult<PolicyScopedView> {
+    let mut view = resolve_query_view(service, operation, authorization, bundle)?;
+    if let Some(lineage) = program.internal_lineage_materialization() {
+        view = view.with_lineage_materialization(lineage.clone());
+    }
+    Ok(view)
 }
 
 fn view_capability_identity(

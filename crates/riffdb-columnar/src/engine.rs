@@ -56,10 +56,15 @@ impl ColumnarSnapshotRebuild {
             if record.target().entity_type_id() != self.definition.entity_type_id() {
                 return Err(ColumnarError::Integrity("snapshot entity type mismatch"));
             }
+            let null_fill = self.definition.null_fill_for_writer(
+                record.written_by_contract(),
+                record.schema_binding().bundle_hash(),
+            );
             let (org_value, cells) = project_cells(
                 record.fields().fields(),
                 self.definition.projected_fields(),
                 self.definition.org_scope_field(),
+                null_fill,
             )?;
             let org = OrgKey::from_value(&org_value)?;
             let key =

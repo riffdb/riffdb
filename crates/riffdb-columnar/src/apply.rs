@@ -406,10 +406,15 @@ impl ApplyState {
 
     fn apply_matched_record(&mut self, record: &StoredEntityRecordV1) -> Result<(), ColumnarError> {
         let fields = record.fields().fields();
+        let null_fill = self.definition.null_fill_for_writer(
+            record.written_by_contract(),
+            record.schema_binding().bundle_hash(),
+        );
         let (org_value, cells) = project_cells(
             fields,
             self.definition.projected_fields(),
             self.definition.org_scope_field(),
+            null_fill,
         )?;
         let org = OrgKey::from_value(&org_value)?;
         let key = PrimaryKeyBytes::from_entity_key_bytes(record.target().key().as_bytes().to_vec());

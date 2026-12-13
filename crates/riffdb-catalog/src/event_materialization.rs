@@ -451,44 +451,57 @@ impl ResolvedEventMaterializer {
             return Err(EventMaterializationError::integrity());
         }
 
-        let active_value = |field: &FieldSchema| {
-            let position = active_schema
+        let null_fill_ids: Vec<riffdb_types::FieldId> = if relation == WriterRelation::Ancestor {
+            active_schema
                 .payload()
                 .fields()
-                .binary_search_by_key(&field.id(), FieldSchema::id)
-                .map_err(|_| EventMaterializationError::integrity())?;
-            let source_value = event
+                .iter()
+                .enumerate()
+                .filter(|(position, field)| {
+                    null_fill
+                        .as_ref()
+                        .is_some_and(|mask| mask.allows(*position))
+                        && field.value_type().is_optional()
+                })
+                .map(|(_, field)| field.id())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let active_value = |field: &FieldSchema| {
+            let was_present = event
                 .payload()
                 .fields()
                 .binary_search_by_key(&field.id(), |(field_id, _)| *field_id)
-                .ok()
-                .map(|index| &event.payload().fields()[index].1);
-            match source_value {
-                Some(value) => {
-                    validate_static_value(
-                        self.active_bundle.bundle().schema(),
-                        field.value_type(),
-                        value,
-                    )
-                    .map_err(|_| {
-                        if relation == WriterRelation::Descendant {
-                            EventMaterializationError::contract_mismatch(
-                                self.lineage_proof.terminal().contract_version(),
-                            )
-                        } else {
-                            EventMaterializationError::integrity()
-                        }
-                    })?;
-                    Ok(value.clone())
-                }
-                None if relation == WriterRelation::Ancestor
-                    && null_fill.as_ref().is_some_and(|mask| mask.allows(position))
-                    && field.value_type().is_optional() =>
-                {
-                    Ok(CanonicalValue::Null)
-                }
-                None => Err(EventMaterializationError::integrity()),
+                .is_ok();
+            let normalized = riffdb_query_ir::normalize_absent_fields_v1(
+                event.payload().fields(),
+                &[field.id()],
+                &null_fill_ids,
+            )
+            .map_err(|_| EventMaterializationError::integrity())?;
+            let (_, value) = normalized
+                .into_iter()
+                .next()
+                .ok_or_else(EventMaterializationError::integrity)?;
+            if was_present {
+                validate_static_value(
+                    self.active_bundle.bundle().schema(),
+                    field.value_type(),
+                    &value,
+                )
+                .map_err(|_| {
+                    if relation == WriterRelation::Descendant {
+                        EventMaterializationError::contract_mismatch(
+                            self.lineage_proof.terminal().contract_version(),
+                        )
+                    } else {
+                        EventMaterializationError::integrity()
+                    }
+                })?;
             }
+            Ok(value)
         };
 
         let partition_values = partition

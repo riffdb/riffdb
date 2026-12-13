@@ -821,137 +821,10 @@ impl ActiveCatalogSnapshot {
 
         let mut entity_rules = Vec::with_capacity(entities.len());
         for entity_id in entities {
-            let executing_entity = executing_bundle
-                .bundle()
-                .schema()
-                .entity(entity_id)
+            let rule = self
+                .entity_lineage_rule_for_ordinal(executing_ordinal, executing_bundle, entity_id)
                 .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidBundle))?;
-            let mut allowed_writers = Vec::new();
-            for (writer_index, writer_bundle) in
-                self.published.lineage_proof.bundles().iter().enumerate()
-            {
-                let Some(writer_entity) = writer_bundle.bundle().schema().entity(entity_id) else {
-                    continue;
-                };
-                let keys_compatible = if writer_index <= usize::from(executing_ordinal) {
-                    crate::serving_window::entity_key_layout_compatible(
-                        writer_entity,
-                        executing_entity,
-                    )
-                } else {
-                    crate::serving_window::entity_key_layout_compatible(
-                        executing_entity,
-                        writer_entity,
-                    )
-                };
-                if !keys_compatible {
-                    continue;
-                }
-                let writer_binding = DurableKeySchemaBindingV1::new(
-                    writer_bundle.lineage().clone(),
-                    writer_bundle.contract_version(),
-                    writer_bundle.bundle_hash(),
-                );
-                let Ok((relation, mask)) = self.published.lineage_proof.writer_materialization(
-                    RecordOwnerV1::Entity(entity_id),
-                    &writer_binding,
-                    executing_ordinal,
-                ) else {
-                    continue;
-                };
-                let mut null_fill_fields = Vec::new();
-                let mut fields_compatible = true;
-                for (position, schema_field) in
-                    executing_entity.record().fields().iter().enumerate()
-                {
-                    let eligible = mask.as_ref().is_some_and(|m| m.allows(position));
-                    if eligible {
-                        if relation != WriterRelation::Ancestor
-                            || !schema_field.value_type().is_optional()
-                        {
-                            fields_compatible = false;
-                            break;
-                        }
-                        null_fill_fields.push(schema_field.id());
-                    } else if !writer_entity.record().field(schema_field.id()).is_some_and(
-                        |writer_field| writer_field.value_type() == schema_field.value_type(),
-                    ) {
-                        fields_compatible = false;
-                        break;
-                    }
-                }
-                if fields_compatible {
-                    allowed_writers.push(QueryWriterMaterializationV1::new(
-                        writer_bundle.contract_version(),
-                        writer_bundle.bundle_hash(),
-                        null_fill_fields,
-                    ));
-                }
-            }
-            let executing_schema = executing_bundle.bundle().schema();
-            let mut index_rules = Vec::with_capacity(executing_entity.indexes().len());
-            for executing_index in executing_entity.indexes() {
-                let mut key_epochs = Vec::new();
-                let mut cover_epochs = Vec::new();
-                for (writer_index_ord, writer_bundle) in
-                    self.published.lineage_proof.bundles().iter().enumerate()
-                {
-                    let writer_schema = writer_bundle.bundle().schema();
-                    let Some(writer_entity) = writer_schema.entity(entity_id) else {
-                        continue;
-                    };
-                    let Some(writer_index) = writer_entity
-                        .indexes()
-                        .iter()
-                        .find(|candidate| candidate.id() == executing_index.id())
-                    else {
-                        continue;
-                    };
-                    let key_compat = if writer_index_ord <= usize::from(executing_ordinal) {
-                        crate::serving_window::index_key_layout_compatible(
-                            writer_schema,
-                            writer_entity,
-                            writer_index,
-                            executing_schema,
-                            executing_entity,
-                            executing_index,
-                        )
-                    } else {
-                        crate::serving_window::index_key_layout_compatible(
-                            executing_schema,
-                            executing_entity,
-                            executing_index,
-                            writer_schema,
-                            writer_entity,
-                            writer_index,
-                        )
-                    };
-                    if !key_compat {
-                        continue;
-                    }
-                    let Some(epoch) = writer_bundle.index_layout_epoch(writer_index.id()) else {
-                        continue;
-                    };
-                    key_epochs.push(epoch);
-                    if crate::serving_window::index_cover_superset_compatible(
-                        executing_entity,
-                        executing_index,
-                        writer_entity,
-                        writer_index,
-                    ) {
-                        cover_epochs.push(epoch);
-                    }
-                }
-                index_rules.push(QueryIndexLineageRuleV1::new(
-                    executing_index.id(),
-                    key_epochs,
-                    cover_epochs,
-                ));
-            }
-            entity_rules.push(
-                QueryEntityLineageRuleV1::new(entity_id, allowed_writers)
-                    .with_index_rules(index_rules),
-            );
+            entity_rules.push(rule);
         }
 
         let materialization =
@@ -959,6 +832,222 @@ impl ActiveCatalogSnapshot {
         Ok(program
             .clone()
             .with_lineage_materialization(materialization))
+    }
+
+    fn entity_lineage_rule_for_ordinal(
+        &self,
+        executing_ordinal: u16,
+        executing_bundle: &ValidatedContractBundle,
+        entity_id: riffdb_types::EntityTypeId,
+    ) -> Option<QueryEntityLineageRuleV1> {
+        let executing_entity = executing_bundle.bundle().schema().entity(entity_id)?;
+        let mut allowed_writers = Vec::new();
+        for (writer_index, writer_bundle) in
+            self.published.lineage_proof.bundles().iter().enumerate()
+        {
+            let Some(writer_entity) = writer_bundle.bundle().schema().entity(entity_id) else {
+                continue;
+            };
+            let keys_compatible = if writer_index <= usize::from(executing_ordinal) {
+                crate::serving_window::entity_key_layout_compatible(writer_entity, executing_entity)
+            } else {
+                crate::serving_window::entity_key_layout_compatible(executing_entity, writer_entity)
+            };
+            if !keys_compatible {
+                continue;
+            }
+            let writer_binding = DurableKeySchemaBindingV1::new(
+                writer_bundle.lineage().clone(),
+                writer_bundle.contract_version(),
+                writer_bundle.bundle_hash(),
+            );
+            let Ok((relation, mask)) = self.published.lineage_proof.writer_materialization(
+                RecordOwnerV1::Entity(entity_id),
+                &writer_binding,
+                executing_ordinal,
+            ) else {
+                continue;
+            };
+            let mut null_fill_fields = Vec::new();
+            let mut fields_compatible = true;
+            for (position, schema_field) in executing_entity.record().fields().iter().enumerate() {
+                let eligible = mask.as_ref().is_some_and(|m| m.allows(position));
+                if eligible {
+                    if relation != WriterRelation::Ancestor
+                        || !schema_field.value_type().is_optional()
+                    {
+                        fields_compatible = false;
+                        break;
+                    }
+                    null_fill_fields.push(schema_field.id());
+                } else if !writer_entity.record().field(schema_field.id()).is_some_and(
+                    |writer_field| writer_field.value_type() == schema_field.value_type(),
+                ) {
+                    fields_compatible = false;
+                    break;
+                }
+            }
+            if fields_compatible {
+                allowed_writers.push(QueryWriterMaterializationV1::new(
+                    writer_bundle.contract_version(),
+                    writer_bundle.bundle_hash(),
+                    null_fill_fields,
+                ));
+            }
+        }
+        let executing_schema = executing_bundle.bundle().schema();
+        let mut index_rules = Vec::with_capacity(executing_entity.indexes().len());
+        for executing_index in executing_entity.indexes() {
+            let mut key_epochs = Vec::new();
+            let mut cover_epochs = Vec::new();
+            for (writer_index_ord, writer_bundle) in
+                self.published.lineage_proof.bundles().iter().enumerate()
+            {
+                let writer_schema = writer_bundle.bundle().schema();
+                let Some(writer_entity) = writer_schema.entity(entity_id) else {
+                    continue;
+                };
+                let Some(writer_index) = writer_entity
+                    .indexes()
+                    .iter()
+                    .find(|candidate| candidate.id() == executing_index.id())
+                else {
+                    continue;
+                };
+                let key_compat = if writer_index_ord <= usize::from(executing_ordinal) {
+                    crate::serving_window::index_key_layout_compatible(
+                        writer_schema,
+                        writer_entity,
+                        writer_index,
+                        executing_schema,
+                        executing_entity,
+                        executing_index,
+                    )
+                } else {
+                    crate::serving_window::index_key_layout_compatible(
+                        executing_schema,
+                        executing_entity,
+                        executing_index,
+                        writer_schema,
+                        writer_entity,
+                        writer_index,
+                    )
+                };
+                if !key_compat {
+                    continue;
+                }
+                let Some(epoch) = writer_bundle.index_layout_epoch(writer_index.id()) else {
+                    continue;
+                };
+                key_epochs.push(epoch);
+                if crate::serving_window::index_cover_superset_compatible(
+                    executing_entity,
+                    executing_index,
+                    writer_entity,
+                    writer_index,
+                ) {
+                    cover_epochs.push(epoch);
+                }
+            }
+            index_rules.push(QueryIndexLineageRuleV1::new(
+                executing_index.id(),
+                key_epochs,
+                cover_epochs,
+            ));
+        }
+        Some(
+            QueryEntityLineageRuleV1::new(entity_id, allowed_writers).with_index_rules(index_rules),
+        )
+    }
+
+    /// Returns the catalog-proved entity lineage null-fill rule for `entity_id`
+    /// under the active contract version (`ADR-0428` decision 6).
+    #[must_use]
+    pub fn active_entity_lineage_rule(
+        &self,
+        entity_id: riffdb_types::EntityTypeId,
+    ) -> Option<QueryEntityLineageRuleV1> {
+        self.entity_lineage_rule_for_bundle(
+            self.pointer().contract_version(),
+            self.pointer().bundle_hash(),
+            entity_id,
+        )
+    }
+
+    /// Returns the catalog-proved lineage materialization envelope covering
+    /// every entity in the active contract version (`ADR-0428` decision 6).
+    #[must_use]
+    pub fn active_lineage_materialization(&self) -> QueryLineageMaterializationV1 {
+        let rules = self
+            .bundle()
+            .bundle()
+            .schema()
+            .entities()
+            .iter()
+            .filter_map(|entity| self.active_entity_lineage_rule(entity.id()))
+            .collect();
+        QueryLineageMaterializationV1::new(self.pointer().bundle_hash(), rules)
+    }
+
+    /// Returns the catalog-proved entity lineage null-fill rule for `entity_id`
+    /// under a pinned `(target_version, target_bundle_hash)` member of this
+    /// lineage (`ADR-0428` decision 6).
+    #[must_use]
+    pub fn entity_lineage_rule_for_bundle(
+        &self,
+        target_version: ContractVersion,
+        target_bundle_hash: ContractBundleHash,
+        entity_id: riffdb_types::EntityTypeId,
+    ) -> Option<QueryEntityLineageRuleV1> {
+        let (target_ordinal, target_bundle) = self
+            .published
+            .lineage_proof
+            .exact_member(target_version, target_bundle_hash)?;
+        self.entity_lineage_rule_for_ordinal(target_ordinal, target_bundle, entity_id)
+    }
+
+    /// Returns the sorted `FieldId` slice of optional event payload fields
+    /// proven added after `(writer_version, writer_bundle_hash)` up to
+    /// `(target_version, target_bundle_hash)` (`ADR-0428` decision 6).
+    #[must_use]
+    pub fn event_null_fill_for_bundle_writer(
+        &self,
+        target_version: ContractVersion,
+        target_bundle_hash: ContractBundleHash,
+        event_type_id: riffdb_types::EventTypeId,
+        writer_version: ContractVersion,
+        writer_bundle_hash: ContractBundleHash,
+    ) -> Option<Vec<riffdb_types::FieldId>> {
+        let (target_ordinal, target_bundle) = self
+            .published
+            .lineage_proof
+            .exact_member(target_version, target_bundle_hash)?;
+        let target_event = target_bundle.bundle().schema().event(event_type_id)?;
+        let writer_binding = DurableKeySchemaBindingV1::new(
+            self.pointer().lineage().clone(),
+            writer_version,
+            writer_bundle_hash,
+        );
+        let (relation, mask) = self
+            .published
+            .lineage_proof
+            .writer_materialization(
+                RecordOwnerV1::Event(event_type_id),
+                &writer_binding,
+                target_ordinal,
+            )
+            .ok()?;
+        let mut null_fill = Vec::new();
+        if relation == WriterRelation::Ancestor {
+            for (position, field) in target_event.payload().fields().iter().enumerate() {
+                if mask.as_ref().is_some_and(|m| m.allows(position))
+                    && field.value_type().is_optional()
+                {
+                    null_fill.push(field.id());
+                }
+            }
+        }
+        Some(null_fill)
     }
 
     /// Returns whether `actual_epoch` is a catalog-proved compatible physical

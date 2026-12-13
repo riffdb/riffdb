@@ -12,6 +12,7 @@ default = []
 [dependencies]
 riffdb-contract-ir = { path = "../riffdb-contract-ir", version = "0.2.5", default-features = false }
 riffdb-invariant = { path = "../riffdb-invariant", version = "0.2.5", default-features = false }
+riffdb-query-ir = { path = "../riffdb-query-ir", version = "0.2.5", default-features = false }
 riffdb-storage-api = { path = "../riffdb-storage-api", version = "0.2.5", default-features = false }
 riffdb-types = { path = "../riffdb-types", version = "0.2.5", default-features = false }
 

@@ -47,6 +47,7 @@ pub struct RegisteredDefinition {
     /// Entity primary-key codec used to decode [`crate::PrimaryKeyBytes`].
     primary_key_schema: KeySchema,
     vector_ann: std::collections::BTreeMap<FieldId, VectorAnnConfig>,
+    lineage_rule: Option<riffdb_query_ir::QueryEntityLineageRuleV1>,
     fingerprint: DefinitionFingerprint,
 }
 
@@ -190,8 +191,34 @@ impl RegisteredDefinition {
             primary_key_types,
             primary_key_schema: entity.primary_key().clone(),
             vector_ann,
+            lineage_rule: None,
             fingerprint,
         })
+    }
+
+    /// Attaches the catalog-proved lineage null-fill rule for historical writer
+    /// versions of this entity (`ADR-0428` decision 6).
+    #[must_use]
+    pub fn with_lineage_rule(mut self, rule: riffdb_query_ir::QueryEntityLineageRuleV1) -> Self {
+        if rule.entity_id() == self.entity_type_id {
+            self.lineage_rule = Some(rule);
+        }
+        self
+    }
+
+    /// Resolves the lineage-proven absent-field null-fill slice for a stored
+    /// row's writer binding, or `&[]` when no historical lineage rule is
+    /// attached (single-version registration).
+    #[must_use]
+    pub fn null_fill_for_writer(
+        &self,
+        writer_version: riffdb_types::ContractVersion,
+        writer_bundle_hash: riffdb_types::ContractBundleHash,
+    ) -> &[FieldId] {
+        self.lineage_rule
+            .as_ref()
+            .and_then(|rule| rule.null_fill_for_writer(writer_version, writer_bundle_hash))
+            .unwrap_or(&[])
     }
 
     /// Projection name.

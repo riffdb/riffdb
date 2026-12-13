@@ -501,18 +501,25 @@ fn projected_policy_fields(
     requested: &[FieldId],
 ) -> Result<CanonicalRecord, CommandSnapshotMaterializationError> {
     let analysis = analyze_record_fields(resolved, entity, record)?;
-    let mut fields = record
+    let projected = record
         .project_fields(requested)
-        .map_err(|_| CommandSnapshotMaterializationError::integrity())?
-        .into_fields();
-    if let Some(mask) = analysis.mask {
-        for (position, field) in entity.record().fields().iter().enumerate() {
-            if mask.contains(position) && requested.binary_search(&field.id()).is_ok() {
-                fields.push((field.id(), CanonicalValue::Null));
-            }
-        }
-    }
-    CanonicalRecord::new(fields).map_err(|_| CommandSnapshotMaterializationError::integrity())
+        .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
+    let null_fill: Vec<FieldId> = analysis
+        .mask
+        .as_ref()
+        .map(|mask| {
+            entity
+                .record()
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| mask.contains(*position))
+                .map(|(_, field)| field.id())
+                .collect()
+        })
+        .unwrap_or_default();
+    riffdb_query_ir::normalize_absent_fields_record_v1(projected.fields(), requested, &null_fill)
+        .map_err(|_| CommandSnapshotMaterializationError::integrity())
 }
 
 struct InsertedNullMask {
@@ -1539,7 +1546,8 @@ fn normalize_record(
     if mask.is_some_and(|mask| !mask.has_canonical_shape(schema.fields().len())) {
         return Err(CommandSnapshotMaterializationError::integrity());
     }
-    let mut fields: Option<Vec<(riffdb_types::FieldId, CanonicalValue)>> = None;
+    let mut schema_ids = Vec::with_capacity(schema.fields().len());
+    let mut null_fill = Vec::new();
     for (position, field) in schema.fields().iter().enumerate() {
         let found = record
             .fields()
@@ -1550,15 +1558,26 @@ fn normalize_record(
         if found == insert || (!found && !field.value_type().is_optional()) {
             return Err(CommandSnapshotMaterializationError::integrity());
         }
+        schema_ids.push(field.id());
         if insert {
-            fields
-                .get_or_insert_with(|| record.fields().fields().to_vec())
-                .push((field.id(), CanonicalValue::Null));
+            null_fill.push(field.id());
         }
     }
-    let Some(fields) = fields else {
+    let normalized = riffdb_query_ir::normalize_absent_fields_v1(
+        record.fields().fields(),
+        &schema_ids,
+        &null_fill,
+    )
+    .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
+    if null_fill.is_empty() {
         return Ok(record);
-    };
+    }
+    let mut fields = record.fields().fields().to_vec();
+    for (field_id, value) in normalized {
+        if null_fill.binary_search(&field_id).is_ok() {
+            fields.push((field_id, value));
+        }
+    }
     let fields = CanonicalRecord::new(fields)
         .map_err(|_| CommandSnapshotMaterializationError::integrity())?;
     StoredEntityRecordV1::new(
