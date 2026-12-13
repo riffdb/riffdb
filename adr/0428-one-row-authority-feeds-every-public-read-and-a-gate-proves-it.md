@@ -43,11 +43,22 @@ obligations:
     package: WP-1027
     proof: a_missing_optional_field_reads_as_null_on_every_surface
     says: 'Through a real riffdbd, a row stored before an optional field was added reads it as null through a query, projected read, policy rule, event payload, export page and command binding.'
-# WP-1028 declares its obligations below when its proofs land, as ADR-0424 and ADR-0425 do; the accepted text is unchanged.
-# OBL-0428-8 (owner WP-1028, proof scripts/check-row-noninterference): The gate of decision 7, run by ./scripts/ci-all and ./scripts/release-poc, passes on fixed seeds within its runtime bound.
-# OBL-0428-9 (owner WP-1028, proof every_public_operation_is_registered_with_the_noninterference_harness): Every gRPC method, MCP tool, resource and notification, CLI command, SDK call and stream kind is a template or a closed-reason exemption.
-# OBL-0428-10 (owner WP-1028, proof the_noninterference_harness_detects_every_recorded_leak_class): scripts/check-row-noninterference --self-test fails the gate against each committed leak class in turn.
-# OBL-0428-11 (owner WP-1028, proof the_threat_model_page_lists_exactly_the_registered_inferences): docs/security/ROW-SECURITY.md's hidden classes, channels and inferences equal the harness registries.
+  - id: OBL-0428-8
+    package: WP-1028
+    proof: scripts/check-row-noninterference
+    says: 'The gate of decision 7, run by ./scripts/ci-all and ./scripts/release-poc, passes on fixed seeds within its runtime bound.'
+  - id: OBL-0428-9
+    package: WP-1028
+    proof: every_public_operation_is_registered_with_the_noninterference_harness
+    says: 'Every gRPC method, MCP tool, resource and notification, CLI command, SDK call and stream kind is a template or a closed-reason exemption.'
+  - id: OBL-0428-10
+    package: WP-1028
+    proof: the_noninterference_harness_detects_every_recorded_leak_class
+    says: 'scripts/check-row-noninterference --self-test fails the gate against each committed leak class in turn.'
+  - id: OBL-0428-11
+    package: WP-1028
+    proof: the_threat_model_page_lists_exactly_the_registered_inferences
+    says: 'docs/security/ROW-SECURITY.md''s hidden classes, channels and inferences equal the harness registries.'
 review_triggers:
   - A public read, delivery or command-observation path, riffdb-server adapters included, receives entity, event or index data other than through a policy-scoped view, or a raw reader trait becomes public.
   - A service operation changes row-policy class, or the classification gains a default arm.

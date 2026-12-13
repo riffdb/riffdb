@@ -1,0 +1,77 @@
+# Committed leak-class registry for the ADR-0428 decision 7 differential
+# noninterference gate (`OBL-0428-10`).
+#
+# Every entry records a real leak class discovered in RiffDB, beginning with
+# the eight hand-found leak classes of WP-1022 (ADR-0427 context; ADR-0428
+# decision 7.8). `scripts/check-row-noninterference --self-test` arms each
+# injector in turn (under `test-fixtures` only) and MUST observe the
+# differential gate fail within its fixed seeds.
+#
+# Removing or weakening an entry requires human review (`ADR-0428` review
+# triggers).
+
+version = 1
+
+[[leak_class]]
+id = "read_state_bytes"
+origin = "WP-1022 / ADR-0424 Amendments 1, 2, 5"
+injector = "read_state_bytes"
+seed = 102201
+surface = "grpc_query_and_command"
+summary = "Hidden rows charged against command or query read-state byte bounds turn absence or visible reads into ResourceLimit."
+
+[[leak_class]]
+id = "count_bounds"
+origin = "WP-1022 / ADR-0424 Amendment 6"
+injector = "count_bounds"
+seed = 102202
+surface = "grpc_query_and_projection"
+summary = "Hidden rows or cascade children charged against visible row/target/mutation count bounds instead of isolated reserves."
+
+[[leak_class]]
+id = "write_set_bound"
+origin = "WP-1022 / ADR-0424 Amendment 7"
+injector = "write_set_bound"
+seed = 102203
+surface = "grpc_command_and_export"
+summary = "Hidden rows or cascade prior images charged against command write-set or export payload bounds, letting callers bisect hidden existence and size."
+
+[[leak_class]]
+id = "vector_evidence"
+origin = "WP-1022 / ADR-0424 Amendment 7"
+injector = "vector_evidence"
+seed = 102204
+surface = "grpc_vector_inspection_and_projected"
+summary = "Hidden rows with vector productions alter vector inspection staleness/counts or charge evidence bounds."
+
+[[leak_class]]
+id = "delete_denied"
+origin = "WP-1022 / ADR-0424 Amendment 4"
+injector = "delete_denied"
+seed = 102205
+surface = "grpc_command"
+summary = "A visible parent delete with a hidden cascade child the caller may not Delete answers AuthorizationDenied instead of the declared cascade refusal."
+
+[[leak_class]]
+id = "partition_width"
+origin = "WP-1022 / relationship_lookup_partition"
+injector = "partition_width"
+seed = 102206
+surface = "grpc_query_and_command"
+summary = "An indexed exists relationship probe on an entity whose root key is wider than partition_by encodes the wrong partition prefix, causing InternalDefect or wrong denial."
+
+[[leak_class]]
+id = "replay_observed_upper"
+origin = "WP-1022 / ADR-0116 amendment & ADR-0427 decision 6"
+injector = "replay_observed_upper"
+seed = 102207
+surface = "grpc_event_replay_and_tail"
+summary = "Protected event replay or tail reports the candidate scan's upper fence as observed_upper, disclosing a hidden event's ID or position."
+
+[[leak_class]]
+id = "missing_binding_or_field_readiness"
+origin = "WP-1022 / ADR-0428 decisions 5 & 6"
+injector = "missing_binding_or_field_readiness"
+seed = 102208
+surface = "grpc_read_and_health"
+summary = "A missing read binding, policy defect, or absent optional schema field fails authoritative database readiness instead of keeping the database ready."

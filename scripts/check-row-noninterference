@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# req: RAP-018
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+mode="ci"
+if [[ $# -eq 1 ]]; then
+    case "$1" in
+        --self-test) mode="self-test" ;;
+        --real-ceilings) mode="real-ceilings" ;;
+        *)
+            printf 'usage: %s [--self-test | --real-ceilings]\n' "$0" >&2
+            exit 2
+            ;;
+    esac
+elif [[ $# -gt 1 ]]; then
+    printf 'usage: %s [--self-test | --real-ceilings]\n' "$0" >&2
+    exit 2
+fi
+
+export RIFFDB_ROW_NONINTERFERENCE_MODE="$mode"
+
+if [[ "$mode" == "self-test" ]]; then
+    exec cargo test --locked -p riffdb-testkit-server --test row_noninterference -- \
+        the_noninterference_harness_detects_every_recorded_leak_class
+fi
+
+exec cargo test --locked -p riffdb-testkit-server --test row_noninterference
