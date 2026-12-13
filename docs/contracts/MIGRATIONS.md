@@ -733,6 +733,18 @@ riffdb push --migrate --accept-lock "$proposed_lock_hash"
 riffdb migrate status
 ```
 
+Because `riffdb push --migrate` performs both contract migration and module/role
+deployment under a single credential, its capability must carry
+`migrate_contract` alongside the deployment permissions (`deploy_contract`,
+`deploy_query_module`, and `administer_capabilities` when provisioning roles).
+When separating duties with the `migrate_contract`-only `migration.credential`
+shown above, run the cutover and module deployment in two steps:
+
+```bash
+riffdb --credential-file "$HOME/.config/riffdb/migration.credential" migrate up
+riffdb --credential-file "$HOME/.config/riffdb/operator.credential" push --accept-lock "$proposed_lock_hash"
+```
+
 To run and control the migration step independently from a project workspace:
 
 ```bash

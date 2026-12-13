@@ -931,6 +931,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "riffdb-query-ir"
+version = "0.2.5"
+dependencies = [
+ "riffdb-contract-ir",
+ "riffdb-riffql-syntax",
+ "riffdb-types",
+]
+
+[[package]]
+name = "riffdb-riffql-syntax"
+version = "0.2.5"
+dependencies = [
+ "riffdb-types",
+]
+
+[[package]]
 name = "riffdb-storage-api"
 version = "0.2.5"
 dependencies = [
@@ -938,6 +954,7 @@ dependencies = [
  "riffdb-contract-ir",
  "riffdb-errors",
  "riffdb-proto",
+ "riffdb-query-ir",
  "riffdb-types",
  "sha2",
 ]

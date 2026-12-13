@@ -57,14 +57,14 @@ Entity fields, command inputs, and event fields use a closed set of deterministi
 types:
 
 - **Scalars:** `uuid`, `uuid_v7`, `string<N>`, `bytes<N>`, `i64`, `u64`, `bool`,
-  `timestamp`, `date`, `duration_seconds`, `decimal(P, S)`, `money`, `fencing_token`,
+  `timestamp`, `date`, `duration_seconds`, `decimal<P, S>`, `money<CURRENCY>` (e.g. `money<USD>`), `fencing_token`,
   plus contract-declared `enum` types and `Entity.field` reference types.
 - **Containers and specialized fields:** `optional<T>`, `list<T, N>`, and
   `vector_field<N, metric, ...>`.
 
 32-bit integer types (`u32`, `i32`) and IEEE floating-point types (`f32`, `f64`)
 are not part of the contract language — use `u64` or `i64` for integers and
-`decimal(P, S)` or `money` for exact decimal quantities.
+`decimal<P, S>` or `money<CURRENCY>` for exact decimal quantities.
 
 `string<N>` bounds **UTF-8 byte length** (`1..=N` for `idempotency_key` inputs,
 `0..=N` for general string fields), not Unicode scalar values (`char`s), UTF-16

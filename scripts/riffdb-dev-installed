@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.1}"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 installation_root="$(cd "$script_dir/.." && pwd)"
@@ -8,6 +9,8 @@ application_root=
 role=application
 watch=0
 run=0
+exec_cmd=
+reset_state=0
 go_runner_package=.
 go_runner_package_set=0
 acceptance=0
@@ -20,6 +23,8 @@ while (($#)); do
         --application-root) application_root="${2:-}"; shift 2 ;;
         --watch) watch=1; shift ;;
         --run) run=1; shift ;;
+        --exec) exec_cmd="${2:-}"; shift 2 ;;
+        --reset) reset_state=1; shift ;;
         --go-runner-package)
             go_runner_package="${2-}"
             go_runner_package_set=1
@@ -30,14 +35,18 @@ while (($#)); do
         --seed) seed_builtin=1; shift ;;
         --seed-concurrency) seed_concurrency="${2:-}"; shift 2 ;;
         *)
-            echo "usage: riffdb-dev [--application-root DIR] [--role application|ROLE] [--watch|--run] [--go-runner-package PATH] [--seed] [--seed-dir DIR] [--seed-concurrency 1..8] [--acceptance]" >&2
+            echo "usage: riffdb-dev [--application-root DIR] [--role application|ROLE] [--watch|--run|--exec CMD] [--reset] [--go-runner-package PATH] [--seed] [--seed-dir DIR] [--seed-concurrency 1..8] [--acceptance]" >&2
             exit 2
             ;;
     esac
 done
 
-if ((run && (watch || acceptance))); then
-    echo "--run cannot be combined with --watch or --acceptance" >&2
+if ((run && (watch || acceptance || ${#exec_cmd} > 0))); then
+    echo "--run cannot be combined with --watch, --exec, or --acceptance" >&2
+    exit 2
+fi
+if ((${#exec_cmd} > 0 && (watch || acceptance))); then
+    echo "--exec cannot be combined with --watch, --run, or --acceptance" >&2
     exit 2
 fi
 if ((go_runner_package_set && !run)); then
@@ -50,6 +59,9 @@ fi
     exit 2
 }
 application_root="$(cd "$application_root" && pwd -P)"
+if ((reset_state)); then
+    rm -rf "$application_root/.riffdb/dev"
+fi
 application_source="$application_root/riffdb.application.json"
 [[ -f "$application_source" ]] || {
     echo "application root has no riffdb.application.json" >&2
@@ -197,10 +209,10 @@ validate_run_configuration() {
         go_runner_argument="./$go_runner_package"
     fi
     local package_name
-    package_name="$(GOTOOLCHAIN=local go -C "$application_root" list -f '{{.Name}}' "$go_runner_argument" 2>/dev/null)" || {
-        echo "Go runner package could not be loaded" >&2
+    if ! package_name="$(GOTOOLCHAIN=local go -C "$application_root" list -buildvcs=false -f '{{.Name}}' "$go_runner_argument" 2>&1)"; then
+        echo "Go runner package could not be loaded: $package_name" >&2
         exit 2
-    }
+    fi
     [[ "$package_name" == main ]] || {
         echo "Go runner package must declare package main" >&2
         exit 2
@@ -603,7 +615,7 @@ if ((run)); then
         printf 'riffdb-dev-runner-v1\tlanguage=go\tpackage=%s\n' "$go_runner_package"
         (
             cd "$application_root"
-            GOTOOLCHAIN=local go run "$go_runner_argument" "${driver_arguments[@]}"
+            GOTOOLCHAIN=local go run -buildvcs=false "$go_runner_argument" "${driver_arguments[@]}"
         )
     elif [[ -f "$application_root/package.json" ]]; then
         for tool in node npm; do
@@ -641,6 +653,17 @@ if ((run)); then
         echo "application root has no supported runner" >&2
         exit 2
     fi
+    exit 0
+fi
+
+if [[ -n "$exec_cmd" ]]; then
+    (
+        cd "$application_root"
+        RIFFDB_ENDPOINT="$endpoint" \
+            RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
+            RIFFDB_DATABASE=default \
+            sh -c "$exec_cmd"
+    )
     exit 0
 fi
 

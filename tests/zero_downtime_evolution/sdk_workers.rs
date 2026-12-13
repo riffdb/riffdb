@@ -59,6 +59,11 @@ pub(crate) fn preserve_v1_sdk_artifacts(app_dir: &Path, v1_sdk_dir: &Path) -> Te
                 dst.display()
             )
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))?;
+        }
     }
     Ok(())
 }

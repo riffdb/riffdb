@@ -502,6 +502,7 @@ impl RiffdbWriteSagaRunner {
                     actor_kind: v1::ActorKind::Service as i32,
                     requested_lifetime_seconds: CAPABILITY_LIFETIME_SECONDS,
                     audiences: vec![AUDIENCE.to_owned()],
+                    rotates_capability_id: None,
                     grant: Some(v1::CapabilityGrant {
                         tenant_scope: Some(v1::TenantScope {
                             scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),

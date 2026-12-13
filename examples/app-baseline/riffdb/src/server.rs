@@ -3289,11 +3289,12 @@ fn parse_startup_evidence(stderr: &str) -> io::Result<RiffDbStartupEvidence> {
             .parse()
             .map_err(|_| io::Error::other("startup stage invalid"))?;
     }
-    let transient_index_rebuilds = fields
-        .get("transient_index_rebuilds")
-        .ok_or_else(|| io::Error::other("startup rebuild count missing"))?
-        .parse()
-        .map_err(|_| io::Error::other("startup rebuild count invalid"))?;
+    let transient_index_rebuilds = match fields.get("transient_index_rebuilds") {
+        Some(value) => value
+            .parse()
+            .map_err(|_| io::Error::other("startup rebuild count invalid"))?,
+        None => 0,
+    };
     let population_table_walk = fields
         .get("population_table_walk")
         .filter(|value| matches!(value.as_str(), "none" | "observed"))

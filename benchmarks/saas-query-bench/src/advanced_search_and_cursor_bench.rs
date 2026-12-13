@@ -34,7 +34,7 @@ use riffdb_columnar::{
 };
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_contract_ir::ContractBundle;
-use riffdb_policy::AuthorizedQueryRowPolicyContextV1;
+use riffdb_policy::PolicyScopedView;
 use riffdb_projection::{
     LongPatternPartitionV1, TokenizedTextConfigV1, TokenizedTextFieldV1, TokenizedTextMutationV1,
     TokenizedTextPartitionIndexV1,
@@ -805,7 +805,7 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<Option<ExecQueryRow>, Self::Error> {
         Ok(None)
     }
@@ -814,7 +814,7 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
         &mut self,
         _step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<Vec<Option<ExecQueryRow>>, Self::Error> {
         Ok(predicates
             .iter()
@@ -834,7 +834,7 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
         limit: u64,
         _after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         let source = if step.entity() == "TraceSpan" {
             self.trace_spans
@@ -861,7 +861,7 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
         predicates: &[BoundPredicate],
         limit: u64,
         _after: Option<&[u8]>,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         let Some(layout) = step.covered_result_layout() else {
             return Ok(None);
@@ -890,7 +890,7 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         Err(())
     }
@@ -1592,11 +1592,18 @@ impl RiffdbAdvancedSearchState {
                     experiment_runs: &[],
                     run_data: &[],
                 };
+                let policy = PolicyScopedView::test_unprotected_fixture(
+                    self.paginate_wide_spans_program
+                        .steps()
+                        .iter()
+                        .map(|step| step.internal_entity_id()),
+                );
                 let snapshot = execute_page_in_snapshot(
                     &self.paginate_wide_spans_program,
                     &self.paginate_wide_spans_params,
                     None,
                     &mut view,
+                    &policy,
                 )
                 .map_err(|e| format!("PaginateWideTraceSpans failed: {e:?}"))?;
                 let Some(QueryResultValue::Many(spans)) = snapshot.fields().get("spans") else {
@@ -1610,11 +1617,18 @@ impl RiffdbAdvancedSearchState {
                     experiment_runs: &self.experiment_run_rows,
                     run_data: &self.run_datum_rows,
                 };
+                let policy = PolicyScopedView::test_unprotected_fixture(
+                    self.search_runs_composable_program
+                        .steps()
+                        .iter()
+                        .map(|step| step.internal_entity_id()),
+                );
                 let snapshot = execute_page_in_snapshot(
                     &self.search_runs_composable_program,
                     &self.search_runs_composable_params,
                     None,
                     &mut view,
+                    &policy,
                 )
                 .map_err(|e| format!("SearchRunsComposable failed: {e:?}"))?;
                 let Some(QueryResultValue::Many(runs)) = snapshot.fields().get("runs") else {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # req: REP-010, REP-011
 set -euo pipefail
+umask 022
 
 usage() {
     echo "usage: ./scripts/rehearse-rolling-upgrade [--binary-dir <dir> | --self-test]" >&2
