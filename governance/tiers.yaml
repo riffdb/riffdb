@@ -131,6 +131,12 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
       crates/riffdb-query-module/**, crates/riffdb-policy/**,
       fixtures/adapters/**, scripts/downstream-adapter-check]
     run: [./scripts/downstream-adapter-check --self-test, ./scripts/downstream-adapter-check]
+  # ADR-0428 decision 7 (WP-1028): public-boundary differential row
+  # noninterference gate and 8-class leak-detection self-test.
+  - when: [tests/row_noninterference/**, scripts/check-row-noninterference,
+      docs/security/ROW-SECURITY.md, crates/riffdb-policy/src/row_authority.rs,
+      crates/riffdb-policy/src/leak_fixture.rs, crates/riffdb-policy/src/ceiling_fixture.rs]
+    run: [./scripts/check-row-noninterference, ./scripts/check-row-noninterference --self-test]
   # The cutover readiness bounds and swap budget the server compiles must be
   # the ones the committed write-park evidence derives (ADR-0380, CQA-009).
   - when: [crates/riffdb-server/src/cutover_quorum.rs,

@@ -73,6 +73,10 @@ cargo machete
 ./scripts/check-sdk-runtimes --self-test
 ./scripts/downstream-adapter-check --self-test
 ./scripts/downstream-adapter-check
+# ADR-0428 decision 7 (WP-1028, OBL-0428-8, OBL-0428-10): public-boundary
+# differential row noninterference gate and leak-class self-test.
+./scripts/check-row-noninterference
+./scripts/check-row-noninterference --self-test
 ./scripts/check-handbook-recipes --self-test
 ./scripts/check-handbook-recipes
 ./scripts/announcement-readiness --self-test

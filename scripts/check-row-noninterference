@@ -24,7 +24,8 @@ export RIFFDB_ROW_NONINTERFERENCE_MODE="$mode"
 
 if [[ "$mode" == "self-test" ]]; then
     exec cargo test --locked -p riffdb-testkit-server --test row_noninterference -- \
-        the_noninterference_harness_detects_every_recorded_leak_class
+        the_noninterference_harness_detects_every_recorded_leak_class --exact
 fi
 
-exec cargo test --locked -p riffdb-testkit-server --test row_noninterference
+exec cargo test --locked -p riffdb-testkit-server --test row_noninterference -- \
+    --skip the_noninterference_harness_detects_every_recorded_leak_class

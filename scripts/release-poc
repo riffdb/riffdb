@@ -213,6 +213,7 @@ benchmarks/test-evidence-validation
 if [[ "${RIFFDB_RELEASE_CI_SHARDED:-0}" != "1" ]]; then
     ./scripts/ci-all
 fi
+./scripts/check-row-noninterference --real-ceilings
 
 release_target="$repo_root/target"
 repro_target="$repo_root/target/wp200/repro-build"

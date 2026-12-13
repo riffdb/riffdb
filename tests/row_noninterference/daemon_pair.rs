@@ -207,15 +207,13 @@ fn reserve_loopback_port() -> TestResult<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-fn fresh_temp_dir(label: &str) -> TestResult<PathBuf> {
+fn fresh_temp_dir(_label: &str) -> TestResult<PathBuf> {
     let root = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let seq = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
-    let dir = root.join(format!(
-        "riffdb-row-ni-{label}-{}-{seq}",
-        std::process::id()
-    ));
+    // Keep the temp directory short so Unix domain socket paths stay well below SUN_LEN (104-108 bytes).
+    let dir = root.join(format!("rni-{}-{seq}", std::process::id()));
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -288,7 +286,7 @@ impl RunningFixtureDaemon {
         let ca_cert_path = dir.join("test-ca.pem");
         let server_cert_path = dir.join("localhost-cert.pem");
         let server_key_path = dir.join("localhost-key.pem");
-        let ctrl_sock_path = dir.join("control.sock");
+        let ctrl_sock_path = dir.join("c.sock");
         let stderr_log = dir.join("daemon.stderr");
 
         fs::create_dir_all(&backup_root)?;
