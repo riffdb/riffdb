@@ -174,122 +174,74 @@ fn coordinate_request(
             token,
             history_incarnation,
             observed_at,
-        } => coordinate_consumer_lease_validation(
-            &storage,
-            &storage_identity(database_id, identity),
-            partition_hash,
-            event_id,
-            attempt,
-            token,
-            history_incarnation,
-            observed_at,
-        )
-        .map(|result| EventConsumerPortResponse::LeaseValidation(service_lease_validation(result)))
-        .map_err(map_storage),
-        EventConsumerPortRequest::ProtectedValidateLease {
-            identity,
-            partition_hash,
-            event_id,
-            attempt,
-            token,
-            history_incarnation,
-            observed_at,
             policy,
         } => {
-            let admission = storage
-                .query_executor()
-                .authorize_contextual_trigger(event_id, partition_hash, observed_at, &policy)
-                .map_err(map_query_execution)?;
-            let riffdb_query_executor::EventCandidateAuthorizationV1::Authorized(admission) =
-                admission
-            else {
-                return Ok(EventConsumerPortResponse::LeaseValidation(
-                    EventConsumerLeaseValidation::Denied,
-                ));
-            };
-            storage
-                .validate_protected_event_consumer_lease(ProtectedEventConsumerLeaseValidationV1 {
-                    identity: storage_identity(database_id, identity),
+            if policy.has_row_policy_grant() {
+                let admission = storage
+                    .query_executor()
+                    .authorize_contextual_trigger(event_id, partition_hash, observed_at, &policy)
+                    .map_err(map_query_execution)?;
+                let riffdb_query_executor::EventCandidateAuthorizationV1::Authorized(admission) =
+                    admission
+                else {
+                    return Ok(EventConsumerPortResponse::LeaseValidation(
+                        EventConsumerLeaseValidation::Denied,
+                    ));
+                };
+                storage
+                    .validate_protected_event_consumer_lease(
+                        ProtectedEventConsumerLeaseValidationV1 {
+                            identity: storage_identity(database_id, identity),
+                            partition_hash,
+                            event_id,
+                            attempt,
+                            token,
+                            history_incarnation,
+                            observed_at,
+                            admission: *admission,
+                        },
+                    )
+                    .map(|result| {
+                        EventConsumerPortResponse::LeaseValidation(match result {
+                            ProtectedEventConsumerLeaseValidationResultV1::Live(released) => {
+                                #[cfg(feature = "test-fixtures")]
+                                if let Some(probe) = AFTER_PROTECTED_LEASE_VALIDATION.get() {
+                                    probe(released);
+                                }
+                                EventConsumerLeaseValidation::ProtectedLive(
+                                    released.event_ordinal(),
+                                )
+                            }
+                            ProtectedEventConsumerLeaseValidationResultV1::Validation(
+                                validation,
+                            ) => service_lease_validation(validation),
+                            ProtectedEventConsumerLeaseValidationResultV1::Denied => {
+                                EventConsumerLeaseValidation::Denied
+                            }
+                        })
+                    })
+                    .map_err(map_storage)
+            } else {
+                if policy.has_protected_entity() {
+                    return Err(EventConsumerPortError::Integrity);
+                }
+                coordinate_consumer_lease_validation(
+                    &storage,
+                    &storage_identity(database_id, identity),
                     partition_hash,
                     event_id,
                     attempt,
                     token,
                     history_incarnation,
                     observed_at,
-                    admission: *admission,
-                })
+                )
                 .map(|result| {
-                    EventConsumerPortResponse::LeaseValidation(match result {
-                        ProtectedEventConsumerLeaseValidationResultV1::Live(released) => {
-                            #[cfg(feature = "test-fixtures")]
-                            if let Some(probe) = AFTER_PROTECTED_LEASE_VALIDATION.get() {
-                                probe(released);
-                            }
-                            EventConsumerLeaseValidation::ProtectedLive(released.event_ordinal())
-                        }
-                        ProtectedEventConsumerLeaseValidationResultV1::Validation(validation) => {
-                            service_lease_validation(validation)
-                        }
-                        ProtectedEventConsumerLeaseValidationResultV1::Denied => {
-                            EventConsumerLeaseValidation::Denied
-                        }
-                    })
+                    EventConsumerPortResponse::LeaseValidation(service_lease_validation(result))
                 })
                 .map_err(map_storage)
+            }
         }
         EventConsumerPortRequest::Lease {
-            identity,
-            partition_hash,
-            history_incarnation,
-            observed_at,
-            expires_at,
-            selected_events,
-            scanned_upper,
-            tokens,
-            batch_limit,
-            in_flight_limit,
-            prepare_contextual,
-        } => {
-            let request = CoordinateConsumerLeaseV1 {
-                identity: storage_identity(database_id, identity),
-                partition_hash,
-                history_incarnation,
-                observed_at,
-                expires_at,
-                selected_events,
-                scanned_upper,
-                tokens,
-                batch_limit,
-                in_flight_limit,
-            };
-            let (result, preparation) = if prepare_contextual {
-                riffdb_storage_api::prepare_contextual_consumer_lease(&mut storage, request)
-            } else {
-                coordinate_consumer_lease(&mut storage, request).map(|result| (result, None))
-            }
-            .map_err(map_storage)?;
-            Ok(EventConsumerPortResponse::Leased {
-                preparation: preparation
-                    .map(|plan| Box::new(plan) as Box<dyn std::any::Any + Send>),
-                result: mutation_result(result.transition),
-                hidden_candidates: 0,
-                progress: Default::default(),
-                leases: result
-                    .leases
-                    .into_iter()
-                    .map(|lease| EventConsumerPortLease {
-                        event_id: lease.event_id,
-                        released_id: lease.released_id,
-                        causing_event_id: None,
-                        attempt: lease.attempt,
-                        token: lease.token,
-                        expires_at: lease.expires_at,
-                    })
-                    .collect(),
-                status: result.status.map(service_status),
-            })
-        }
-        EventConsumerPortRequest::ProtectedLease {
             identity,
             partition_hash,
             history_incarnation,
@@ -306,102 +258,153 @@ fn coordinate_request(
             prepare_contextual,
             policy,
         } => {
-            let identity = storage_identity(database_id, identity);
-            let current = storage
-                .inspect_event_consumer(identity.identity_hash())
-                .map_err(map_storage)?;
-            let status = current.as_ref().map(status_from_snapshot);
-            let available_leases = usize::from(
-                batch_limit.min(
-                    in_flight_limit
-                        .saturating_sub(status.as_ref().map_or(0, |status| status.live_leases)),
-                ),
-            );
-            let admission = storage
-                .query_executor()
-                .authorize_ranked_event_consumer_candidates(
-                    &selected_events,
+            #[cfg(feature = "test-fixtures")]
+            if riffdb_policy::defect_fixture::fire_request_defect_for_view(&policy) {
+                return Err(EventConsumerPortError::Integrity);
+            }
+            if policy.has_row_policy_grant() {
+                let identity = storage_identity(database_id, identity);
+                let current = storage
+                    .inspect_event_consumer(identity.identity_hash())
+                    .map_err(map_storage)?;
+                let status = current.as_ref().map(status_from_snapshot);
+                let available_leases = usize::from(
+                    batch_limit
+                        .min(in_flight_limit.saturating_sub(
+                            status.as_ref().map_or(0, |status| status.live_leases),
+                        )),
+                );
+                let admission = storage
+                    .query_executor()
+                    .authorize_ranked_event_consumer_candidates(
+                        &selected_events,
+                        partition_hash,
+                        progress,
+                        observed_at,
+                        &policy,
+                        remaining_hidden,
+                        current.as_ref(),
+                        available_leases,
+                    )
+                    .map_err(map_query_execution)?;
+                let Some(admission) = admission else {
+                    return Ok(EventConsumerPortResponse::Leased {
+                        preparation: None,
+                        result: EventConsumerMutationResult::StateChanged,
+                        leases: Vec::new(),
+                        hidden_candidates: 0,
+                        progress: Default::default(),
+                        status: status.map(service_status),
+                    });
+                };
+                let hidden_candidates = admission.hidden_work;
+                let rank_prefix = progress.delivery;
+                let progress = admission.progress;
+                selected_events.truncate(admission.selected);
+                let request = ProtectedEventConsumerLeaseV1 {
+                    identity,
+                    expected_consumer: current,
                     partition_hash,
-                    progress,
+                    history_incarnation,
                     observed_at,
-                    &policy,
-                    remaining_hidden,
-                    current.as_ref(),
-                    available_leases,
-                )
-                .map_err(map_query_execution)?;
-            let Some(admission) = admission else {
-                return Ok(EventConsumerPortResponse::Leased {
-                    preparation: None,
-                    result: EventConsumerMutationResult::StateChanged,
-                    leases: Vec::new(),
+                    expires_at,
+                    selected_events: selected_events
+                        .into_iter()
+                        .map(|(event, _)| event)
+                        .collect(),
+                    scan_after,
+                    rank_prefix,
+                    scanned_upper,
+                    tokens,
+                    batch_limit,
+                    in_flight_limit,
+                    admission: admission.fence,
+                };
+                let (result, preparation) = if prepare_contextual {
+                    storage.prepare_protected_contextual_lease(request)
+                } else {
+                    storage
+                        .coordinate_protected_event_consumer_lease(request)
+                        .map(|result| (result, None))
+                }
+                .map_err(map_storage)?;
+                #[cfg(feature = "test-fixtures")]
+                if let (Some(_), Some(probe)) = (&preparation, CONTEXTUAL_LEASE_PREPARED.get()) {
+                    probe();
+                }
+                Ok(EventConsumerPortResponse::Leased {
+                    preparation: preparation
+                        .map(|plan| Box::new(plan) as Box<dyn std::any::Any + Send>),
+                    result: mutation_result(result.transition),
+                    hidden_candidates,
+                    progress,
+                    leases: result
+                        .leases
+                        .into_iter()
+                        .map(|lease| {
+                            let causing_event_id = admission
+                                .released_causes
+                                .get(&lease.event_id)
+                                .copied()
+                                .ok_or(EventConsumerPortError::Integrity)?;
+                            Ok(EventConsumerPortLease {
+                                event_id: lease.event_id,
+                                released_id: lease.released_id,
+                                causing_event_id,
+                                attempt: lease.attempt,
+                                token: lease.token,
+                                expires_at: lease.expires_at,
+                            })
+                        })
+                        .collect::<Result<_, EventConsumerPortError>>()?,
+                    status: result.status.map(service_status),
+                })
+            } else {
+                if policy.has_protected_entity() {
+                    return Err(EventConsumerPortError::Integrity);
+                }
+                let request = CoordinateConsumerLeaseV1 {
+                    identity: storage_identity(database_id, identity),
+                    partition_hash,
+                    history_incarnation,
+                    observed_at,
+                    expires_at,
+                    selected_events: selected_events
+                        .into_iter()
+                        .map(|(event, _)| event)
+                        .collect(),
+                    scanned_upper,
+                    tokens,
+                    batch_limit,
+                    in_flight_limit,
+                };
+                let (result, preparation) = if prepare_contextual {
+                    riffdb_storage_api::prepare_contextual_consumer_lease(&mut storage, request)
+                } else {
+                    coordinate_consumer_lease(&mut storage, request).map(|result| (result, None))
+                }
+                .map_err(map_storage)?;
+                Ok(EventConsumerPortResponse::Leased {
+                    preparation: preparation
+                        .map(|plan| Box::new(plan) as Box<dyn std::any::Any + Send>),
+                    result: mutation_result(result.transition),
                     hidden_candidates: 0,
                     progress: Default::default(),
-                    status: status.map(service_status),
-                });
-            };
-            let hidden_candidates = admission.hidden_work;
-            let rank_prefix = progress.delivery;
-            let progress = admission.progress;
-            selected_events.truncate(admission.selected);
-            let request = ProtectedEventConsumerLeaseV1 {
-                identity,
-                expected_consumer: current,
-                partition_hash,
-                history_incarnation,
-                observed_at,
-                expires_at,
-                selected_events: selected_events
-                    .into_iter()
-                    .map(|(event, _)| event)
-                    .collect(),
-                scan_after,
-                rank_prefix,
-                scanned_upper,
-                tokens,
-                batch_limit,
-                in_flight_limit,
-                admission: admission.fence,
-            };
-            let (result, preparation) = if prepare_contextual {
-                storage.prepare_protected_contextual_lease(request)
-            } else {
-                storage
-                    .coordinate_protected_event_consumer_lease(request)
-                    .map(|result| (result, None))
-            }
-            .map_err(map_storage)?;
-            #[cfg(feature = "test-fixtures")]
-            if let (Some(_), Some(probe)) = (&preparation, CONTEXTUAL_LEASE_PREPARED.get()) {
-                probe();
-            }
-            Ok(EventConsumerPortResponse::Leased {
-                preparation: preparation
-                    .map(|plan| Box::new(plan) as Box<dyn std::any::Any + Send>),
-                result: mutation_result(result.transition),
-                hidden_candidates,
-                progress,
-                leases: result
-                    .leases
-                    .into_iter()
-                    .map(|lease| {
-                        let causing_event_id = admission
-                            .released_causes
-                            .get(&lease.event_id)
-                            .copied()
-                            .ok_or(EventConsumerPortError::Integrity)?;
-                        Ok(EventConsumerPortLease {
+                    leases: result
+                        .leases
+                        .into_iter()
+                        .map(|lease| EventConsumerPortLease {
                             event_id: lease.event_id,
                             released_id: lease.released_id,
-                            causing_event_id,
+                            causing_event_id: None,
                             attempt: lease.attempt,
                             token: lease.token,
                             expires_at: lease.expires_at,
                         })
-                    })
-                    .collect::<Result<_, EventConsumerPortError>>()?,
-                status: result.status.map(service_status),
-            })
+                        .collect(),
+                    status: result.status.map(service_status),
+                })
+            }
         }
         EventConsumerPortRequest::CommitHydratedLease { identity, proof } => {
             let prepared = proof
@@ -452,86 +455,6 @@ fn coordinate_request(
                 })
                 .map_err(map_storage)
         }
-        EventConsumerPortRequest::ProtectedAcknowledge {
-            identity,
-            event_id,
-            token,
-            history_incarnation,
-            observed_at,
-            selected_prefix,
-            rank_observations,
-            policy,
-        } => {
-            let Some(admission) = authorize_acknowledgement(
-                &storage,
-                &selected_prefix,
-                observed_at,
-                &policy,
-                rank_observations,
-            )?
-            else {
-                return Ok(EventConsumerPortResponse::Mutated(
-                    EventConsumerMutationResult::StateChanged,
-                ));
-            };
-            storage
-                .coordinate_protected_event_consumer_resolution(
-                    ProtectedEventConsumerResolutionV1 {
-                        acknowledgement: CoordinateConsumerAcknowledgementV1 {
-                            identity: storage_identity(database_id, identity),
-                            event_id,
-                            token,
-                            history_incarnation,
-                            observed_at,
-                            selected_prefix,
-                        },
-                        retry_at: None,
-                        admission: *admission,
-                    },
-                )
-                .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
-                .map_err(map_storage)
-        }
-        EventConsumerPortRequest::ProtectedNegativeAcknowledge {
-            identity,
-            event_id,
-            token,
-            observed_at,
-            eligible_at,
-            selected_prefix,
-            rank_observations,
-            policy,
-        } => {
-            let Some(admission) = authorize_acknowledgement(
-                &storage,
-                &selected_prefix,
-                observed_at,
-                &policy,
-                rank_observations,
-            )?
-            else {
-                return Ok(EventConsumerPortResponse::Mutated(
-                    EventConsumerMutationResult::StateChanged,
-                ));
-            };
-            storage
-                .coordinate_protected_event_consumer_resolution(
-                    ProtectedEventConsumerResolutionV1 {
-                        acknowledgement: CoordinateConsumerAcknowledgementV1 {
-                            identity: storage_identity(database_id, identity),
-                            event_id,
-                            token,
-                            history_incarnation: 0,
-                            observed_at,
-                            selected_prefix,
-                        },
-                        retry_at: Some(eligible_at),
-                        admission: *admission,
-                    },
-                )
-                .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
-                .map_err(map_storage)
-        }
         EventConsumerPortRequest::Acknowledge {
             identity,
             event_id,
@@ -539,19 +462,60 @@ fn coordinate_request(
             history_incarnation,
             observed_at,
             selected_prefix,
-        } => coordinate_consumer_acknowledgement(
-            &mut storage,
-            CoordinateConsumerAcknowledgementV1 {
-                identity: storage_identity(database_id, identity),
-                event_id,
-                token,
-                history_incarnation,
-                observed_at,
-                selected_prefix,
-            },
-        )
-        .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
-        .map_err(map_storage),
+            rank_observations,
+            policy,
+        } => {
+            if policy.has_row_policy_grant() {
+                let rank_observations =
+                    rank_observations.ok_or(EventConsumerPortError::Integrity)?;
+                let Some(admission) = authorize_acknowledgement(
+                    &storage,
+                    &selected_prefix,
+                    observed_at,
+                    &policy,
+                    rank_observations,
+                )?
+                else {
+                    return Ok(EventConsumerPortResponse::Mutated(
+                        EventConsumerMutationResult::StateChanged,
+                    ));
+                };
+                storage
+                    .coordinate_protected_event_consumer_resolution(
+                        ProtectedEventConsumerResolutionV1 {
+                            acknowledgement: CoordinateConsumerAcknowledgementV1 {
+                                identity: storage_identity(database_id, identity),
+                                event_id,
+                                token,
+                                history_incarnation,
+                                observed_at,
+                                selected_prefix,
+                            },
+                            retry_at: None,
+                            admission: *admission,
+                        },
+                    )
+                    .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
+                    .map_err(map_storage)
+            } else {
+                if policy.has_protected_entity() || rank_observations.is_some() {
+                    return Err(EventConsumerPortError::Integrity);
+                }
+                coordinate_consumer_acknowledgement(
+                    &mut storage,
+                    CoordinateConsumerAcknowledgementV1 {
+                        identity: storage_identity(database_id, identity),
+                        event_id,
+                        token,
+                        history_incarnation,
+                        observed_at,
+                        selected_prefix,
+                    },
+                )
+                .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
+                .map_err(map_storage)
+            }
+        }
         EventConsumerPortRequest::AcknowledgeBatch {
             identity,
             observation,
@@ -592,9 +556,13 @@ fn coordinate_request(
                 EventConsumerAcknowledgementObservation::PolicyChanged => {
                     EventConsumerAcknowledgementEvaluationV1::PolicyStateChanged
                 }
-                EventConsumerAcknowledgementObservation::Present => match policy {
-                    None => EventConsumerAcknowledgementEvaluationV1::Evaluate { admission: None },
-                    Some(policy) => {
+                EventConsumerAcknowledgementObservation::Present => {
+                    if !policy.has_row_policy_grant() {
+                        if policy.has_protected_entity() {
+                            return Err(EventConsumerPortError::Integrity);
+                        }
+                        EventConsumerAcknowledgementEvaluationV1::Evaluate { admission: None }
+                    } else {
                         let above = leases
                             .iter()
                             .map(|lease| lease.event_id())
@@ -623,7 +591,7 @@ fn coordinate_request(
                             }
                         }
                     }
-                },
+                }
             };
             storage
                 .coordinate_event_consumer_acknowledgement_batch(
@@ -661,19 +629,60 @@ fn coordinate_request(
             observed_at,
             eligible_at,
             selected_prefix,
-        } => coordinate_consumer_negative_acknowledgement(
-            &mut storage,
-            CoordinateConsumerNegativeAcknowledgementV1 {
-                identity: storage_identity(database_id, identity),
-                event_id,
-                token,
-                observed_at,
-                eligible_at,
-                selected_prefix,
-            },
-        )
-        .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
-        .map_err(map_storage),
+            rank_observations,
+            policy,
+        } => {
+            if policy.has_row_policy_grant() {
+                let rank_observations =
+                    rank_observations.ok_or(EventConsumerPortError::Integrity)?;
+                let Some(admission) = authorize_acknowledgement(
+                    &storage,
+                    &selected_prefix,
+                    observed_at,
+                    &policy,
+                    rank_observations,
+                )?
+                else {
+                    return Ok(EventConsumerPortResponse::Mutated(
+                        EventConsumerMutationResult::StateChanged,
+                    ));
+                };
+                storage
+                    .coordinate_protected_event_consumer_resolution(
+                        ProtectedEventConsumerResolutionV1 {
+                            acknowledgement: CoordinateConsumerAcknowledgementV1 {
+                                identity: storage_identity(database_id, identity),
+                                event_id,
+                                token,
+                                history_incarnation: 0,
+                                observed_at,
+                                selected_prefix,
+                            },
+                            retry_at: Some(eligible_at),
+                            admission: *admission,
+                        },
+                    )
+                    .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
+                    .map_err(map_storage)
+            } else {
+                if policy.has_protected_entity() || rank_observations.is_some() {
+                    return Err(EventConsumerPortError::Integrity);
+                }
+                coordinate_consumer_negative_acknowledgement(
+                    &mut storage,
+                    CoordinateConsumerNegativeAcknowledgementV1 {
+                        identity: storage_identity(database_id, identity),
+                        event_id,
+                        token,
+                        observed_at,
+                        eligible_at,
+                        selected_prefix,
+                    },
+                )
+                .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
+                .map_err(map_storage)
+            }
+        }
         EventConsumerPortRequest::Seek {
             identity,
             checkpoint,
@@ -785,7 +794,7 @@ fn authorize_acknowledgement(
     storage: &SharedRedbOperationalPorts,
     selected_prefix: &[EventId],
     observed_at: Timestamp,
-    policy: &riffdb_policy::AuthorizedQueryRowPolicyContextV1,
+    policy: &riffdb_policy::PolicyScopedView,
     rank_observations: EventRankHiddenObservations,
 ) -> Result<Option<Box<EventPolicyAdmissionFenceV1>>, EventConsumerPortError> {
     use riffdb_query_executor::EventCandidateAuthorizationV1;

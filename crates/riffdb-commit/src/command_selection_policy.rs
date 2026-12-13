@@ -1,9 +1,7 @@
 //! Current selected-row policy evidence for deterministic no-mutation failures.
 use riffdb_catalog::ResolvedExecutablePlan;
 use riffdb_contract_ir::RowPolicyOperationV1;
-use riffdb_policy::{
-    AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1, RowPolicyVerdictV1,
-};
+use riffdb_policy::{CommandPolicyView, CommandRowPolicyContextErrorV1, RowPolicyVerdictV1};
 use riffdb_storage_api::{
     EntityObservation, ExecutionFailureAwaitingDecision, StorageError, StorageErrorKind,
     TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1, TransactionCurrentState,
@@ -13,7 +11,7 @@ use crate::command_observation_policy::ObservationRecheck;
 
 pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
     resolved: &ResolvedExecutablePlan,
-    context: Option<&AuthorizedCommandRowPolicyContextV1>,
+    view: &CommandPolicyView,
     awaiting: &A,
     current: &TransactionCurrentState,
 ) -> Result<ObservationRecheck, StorageError> {
@@ -30,7 +28,7 @@ pub(super) fn check_fault<A: ExecutionFailureAwaitingDecision>(
     if !super::command_validation::entity_is_policy_protected(resolved, binding.entity_type()) {
         return Ok(ObservationRecheck::Unchanged);
     }
-    let Some(context) = context else {
+    let Some(context) = view.protected_context() else {
         return Ok(ObservationRecheck::Denied);
     };
     let EntityObservation::Present(row) = row else {

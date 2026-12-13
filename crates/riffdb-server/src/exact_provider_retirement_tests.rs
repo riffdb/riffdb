@@ -196,6 +196,15 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
                     .find_map(|query| query.shared_exact_predicate_result())
                     .unwrap();
                 let member = query.program().members()[0];
+                let view = riffdb_types::OwnedCapacitySharedV1::new(
+                    PolicyScopedView::test_unprotected_fixture(
+                        query
+                            .representative_program()
+                            .steps()
+                            .iter()
+                            .map(|step| step.internal_entity_id()),
+                    ),
+                );
                 drop(
                     self.runtime
                         .predicate_slot_for(&ExactPredicateProjectionRequest::new(
@@ -203,7 +212,7 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
                             key,
                             value,
                             role,
-                            None,
+                            view,
                             BTreeMap::new(),
                             member,
                             0,
@@ -221,6 +230,15 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
                     .find_map(|query| query.shared_nullable_exact_predicate_result())
                     .unwrap();
                 let member = query.program().members()[0];
+                let view = riffdb_types::OwnedCapacitySharedV1::new(
+                    PolicyScopedView::test_unprotected_fixture(
+                        query
+                            .representative_program()
+                            .steps()
+                            .iter()
+                            .map(|step| step.internal_entity_id()),
+                    ),
+                );
                 drop(
                     self.runtime
                         .nullable_predicate_slot_for(&NullableExactPredicateProjectionRequest::new(
@@ -228,7 +246,7 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
                             key,
                             value,
                             role,
-                            None,
+                            view,
                             BTreeMap::new(),
                             member,
                             0,
@@ -245,6 +263,15 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
                     .iter()
                     .find_map(|query| query.shared_tokenized_text_result())
                     .unwrap();
+                let view = riffdb_types::OwnedCapacitySharedV1::new(
+                    PolicyScopedView::test_unprotected_fixture(
+                        query
+                            .representative_program()
+                            .steps()
+                            .iter()
+                            .map(|step| step.internal_entity_id()),
+                    ),
+                );
                 drop(
                     self.runtime
                         .tokenized_slot_for(&TokenizedTextProjectionRequest::new(
@@ -252,7 +279,7 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
                             key,
                             value,
                             role,
-                            None,
+                            view,
                             "alpha".to_owned(),
                             0,
                             std::num::NonZeroU16::MIN,
@@ -287,10 +314,13 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
                     pattern.bounds(),
                 )
                 .unwrap();
+                let view = riffdb_types::OwnedCapacitySharedV1::new(
+                    PolicyScopedView::test_unprotected_fixture([step.internal_entity_id()]),
+                );
                 drop(
                     self.runtime
                         .long_pattern_slot_for(&LongPatternProjectionRequest::new(
-                            program, step, key, value, role, None, compiled, None, None,
+                            program, step, key, value, role, view, compiled, None, None,
                         ))
                         .unwrap(),
                 );
@@ -302,12 +332,20 @@ query PatternDocuments($org_id: Document.org_id, $needle: Document.title,
         org[..2].copy_from_slice(&seed.to_be_bytes());
         let mut partition = PartitionKeyBuilder::new(riffdb_types::AggregateTypeId::first());
         partition.push_uuid(&org).unwrap();
+        let view =
+            riffdb_types::OwnedCapacitySharedV1::new(PolicyScopedView::test_unprotected_fixture(
+                self.query
+                    .representative_program()
+                    .steps()
+                    .iter()
+                    .map(|step| step.internal_entity_id()),
+            ));
         ExactTextProjectionRequest::new(
             self.query.clone(),
             partition.finish().unwrap(),
             CanonicalValue::Uuid(org),
             ApplicationRoleHash::from_bytes([0x33; 32]),
-            None,
+            view,
             ExactTextProfileV1::BinaryUtf8V1
                 .bind_needle("alpha")
                 .unwrap(),
@@ -824,12 +862,21 @@ fn captured_directory_custody_retains_graph_charge_after_runtime_destruction() {
             org[..2].copy_from_slice(&0_u16.to_be_bytes());
             let mut partition = PartitionKeyBuilder::new(riffdb_types::AggregateTypeId::first());
             partition.push_uuid(&org).unwrap();
+            let view = riffdb_types::OwnedCapacitySharedV1::new(
+                PolicyScopedView::test_unprotected_fixture(
+                    query
+                        .representative_program()
+                        .steps()
+                        .iter()
+                        .map(|step| step.internal_entity_id()),
+                ),
+            );
             let request = ExactTextProjectionRequest::new(
                 query,
                 partition.finish().unwrap(),
                 CanonicalValue::Uuid(org),
                 ApplicationRoleHash::from_bytes([0x33; 32]),
-                None,
+                view,
                 ExactTextProfileV1::BinaryUtf8V1
                     .bind_needle("alpha")
                     .unwrap(),

@@ -277,7 +277,7 @@ impl QueryReadView for IndexedView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Ok(None)
     }
@@ -286,7 +286,7 @@ impl QueryReadView for IndexedView {
         &mut self,
         _step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         Ok(vec![None; predicates.len()])
     }
@@ -298,7 +298,7 @@ impl QueryReadView for IndexedView {
         limit: u64,
         after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         let schedule =
             bound_index_range_schedule_v1(step, predicates).expect("sealed range schedule");
@@ -356,7 +356,7 @@ impl QueryReadView for IndexedView {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
         Ok(riffdb_query_executor::QueryNearestPage {
             rows: Vec::new(),
@@ -583,6 +583,9 @@ fn execute_page(
         parameter_values.insert("limit".to_owned(), CanonicalValue::U64(limit));
     }
     let parameters = QueryParameters::checked(parameter_values).expect("parameters");
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
     let mut view = IndexedView { rows: indexed };
     execute_operational_page_in_snapshot(
         program,
@@ -590,6 +593,7 @@ fn execute_page(
         &parameters,
         inputs.prior,
         &mut view,
+        &policy,
     )
 }
 
@@ -1359,7 +1363,7 @@ query SearchOneExperiment(
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<Option<QueryRow>, Self::Error> {
             Ok(None)
         }
@@ -1368,7 +1372,7 @@ query SearchOneExperiment(
             &mut self,
             _step: &QueryAccessStep,
             predicates: &[Vec<BoundPredicate>],
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
             Ok(vec![None; predicates.len()])
         }
@@ -1380,7 +1384,7 @@ query SearchOneExperiment(
             limit: u64,
             after: Option<&[u8]>,
             after_inclusive: bool,
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<QueryScanPage, Self::Error> {
             let exp_id = predicates
                 .iter()
@@ -1462,7 +1466,7 @@ query SearchOneExperiment(
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
             _k: u32,
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
             Ok(riffdb_query_executor::QueryNearestPage {
                 rows: Vec::new(),
@@ -1506,8 +1510,21 @@ query SearchOneExperiment(
     let mut view = InMemoryRunView {
         rows: dataset.clone(),
     };
-    let page1 =
-        execute_operational_page_in_snapshot(one_plan, &[], &one_params, None, &mut view).unwrap();
+    let one_policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        one_plan
+            .steps()
+            .iter()
+            .map(|step| step.internal_entity_id()),
+    );
+    let page1 = execute_operational_page_in_snapshot(
+        one_plan,
+        &[],
+        &one_params,
+        None,
+        &mut view,
+        &one_policy,
+    )
+    .unwrap();
     let Some(QueryResultValue::Many(rows1)) = page1.fields().get("runs") else {
         panic!("runs")
     };
@@ -1522,9 +1539,15 @@ query SearchOneExperiment(
         page1.index_epochs().clone(),
     )
     .unwrap();
-    let page2 =
-        execute_operational_page_in_snapshot(one_plan, &[], &one_params, Some(&cursor1), &mut view)
-            .unwrap();
+    let page2 = execute_operational_page_in_snapshot(
+        one_plan,
+        &[],
+        &one_params,
+        Some(&cursor1),
+        &mut view,
+        &one_policy,
+    )
+    .unwrap();
     let Some(QueryResultValue::Many(rows2)) = page2.fields().get("runs") else {
         panic!("runs")
     };
@@ -1541,6 +1564,12 @@ query SearchOneExperiment(
         .unwrap()
         .plan()
         .representative_program();
+    let search_policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        search_plan
+            .steps()
+            .iter()
+            .map(|step| step.internal_entity_id()),
+    );
     let empty_params = QueryParameters::checked(BTreeMap::from([
         (
             "experiment_ids".to_owned(),
@@ -1549,9 +1578,15 @@ query SearchOneExperiment(
         ("limit".to_owned(), CanonicalValue::U64(2)),
     ]))
     .unwrap();
-    let empty_page =
-        execute_operational_page_in_snapshot(search_plan, &[], &empty_params, None, &mut view)
-            .unwrap();
+    let empty_page = execute_operational_page_in_snapshot(
+        search_plan,
+        &[],
+        &empty_params,
+        None,
+        &mut view,
+        &search_policy,
+    )
+    .unwrap();
     let Some(QueryResultValue::Many(empty_rows)) = empty_page.fields().get("runs") else {
         panic!("runs")
     };
@@ -1566,9 +1601,15 @@ query SearchOneExperiment(
         ("limit".to_owned(), CanonicalValue::U64(2)),
     ]))
     .unwrap();
-    let multi_page1 =
-        execute_operational_page_in_snapshot(search_plan, &[], &multi_params, None, &mut view)
-            .unwrap();
+    let multi_page1 = execute_operational_page_in_snapshot(
+        search_plan,
+        &[],
+        &multi_params,
+        None,
+        &mut view,
+        &search_policy,
+    )
+    .unwrap();
     let Some(QueryResultValue::Many(mrows1)) = multi_page1.fields().get("runs") else {
         panic!("runs")
     };
@@ -1594,6 +1635,7 @@ query SearchOneExperiment(
         &multi_params,
         Some(&mcursor),
         &mut view,
+        &search_policy,
     )
     .unwrap();
     let Some(QueryResultValue::Many(mrows2)) = multi_page2.fields().get("runs") else {
@@ -1652,6 +1694,9 @@ query SearchTies($experiment_ids: Set<Run.experiment_id, 2>, $limit: Limit<2>, $
         };
         let mut cursor = None;
         let mut seen = Vec::new();
+        let tie_policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+            plan.steps().iter().map(|step| step.internal_entity_id()),
+        );
         for _ in 0..3 {
             let page = execute_operational_page_in_snapshot(
                 plan,
@@ -1659,6 +1704,7 @@ query SearchTies($experiment_ids: Set<Run.experiment_id, 2>, $limit: Limit<2>, $
                 &multi_params,
                 cursor.as_ref(),
                 &mut tied_view,
+                &tie_policy,
             )
             .unwrap_or_else(|error| panic!("{direction} partition-set tie: {error:?}"));
             let Some(QueryResultValue::Many(rows)) = page.fields().get("runs") else {

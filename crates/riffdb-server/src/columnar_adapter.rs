@@ -7150,7 +7150,11 @@ contract VectorBoard version 1 {
             1,
             DistanceMetric::Cosine,
             Vec::new(),
-            None,
+            riffdb_types::OwnedCapacitySharedV1::new(
+                riffdb_policy::PolicyScopedView::test_unprotected_fixture([binding
+                    .definition()
+                    .entity_type_id()]),
+            ),
             None,
             None,
         );
@@ -7275,7 +7279,9 @@ contract VectorBoard version 1 {
             1,
             DistanceMetric::Cosine,
             Vec::new(),
-            None,
+            riffdb_types::OwnedCapacitySharedV1::new(
+                riffdb_policy::PolicyScopedView::test_unprotected_fixture([EntityTypeId::first()]),
+            ),
             None,
             None,
         );

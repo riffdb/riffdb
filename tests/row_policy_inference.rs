@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 use riffdb_auth::PrincipalFactBindingV1;
 use riffdb_contract_compiler::compile_contract_source;
-use riffdb_policy::{filter_authorized_rows, policy_visible_count};
+use riffdb_policy::{PolicyScopedView, RowPolicyVerdictV1};
 use riffdb_query_module::{
     ApplicationRoleErrorKind, ApplicationSourceManifest, QueryModule, QueryModuleCandidate,
     QueryModuleName, QueryModuleVersion, compile_application_role,
@@ -123,13 +123,19 @@ fn hidden_rows_do_not_consume_limit_or_change_count() {
         document(&bundle, [0x22; 16], "Public", 3),
     ];
 
-    let visible =
-        filter_authorized_rows(policy, &principal, rows.iter(), &[]).expect("well-formed rows");
+    let view = PolicyScopedView::test_fixture(principal, vec![policy.clone()], bundle.schema())
+        .expect("policy view");
+    let visible = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                view.decide_row_read(policy.entity(), row, |_| Ok::<bool, ()>(false))
+                    .expect("well-formed row"),
+                RowPolicyVerdictV1::Allow
+            )
+        })
+        .collect::<Vec<_>>();
     assert_eq!(visible.len(), 2);
-    assert_eq!(
-        policy_visible_count(policy, &principal, rows.iter(), &[]),
-        Ok(2)
-    );
 
     let page = visible.into_iter().take(2).collect::<Vec<_>>();
     assert_eq!(page.len(), 2, "limit is applied after policy");

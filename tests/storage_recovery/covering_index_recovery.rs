@@ -601,10 +601,14 @@ fn execute_covered_board_page(
             ),
         ]))
         .expect("board page parameters");
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
     riffdb_query_executor::QueryExecutionPort::execute_query(
         &riffdb_query_executor::StorageQueryExecutor::new(ports),
         &program,
         &parameters,
+        &policy,
     )
 }
 

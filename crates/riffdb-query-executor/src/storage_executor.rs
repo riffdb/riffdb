@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use riffdb_policy::{
     AuthorizedIndexedRelationshipLookupV1, AuthorizedProjectedRowAdmissionV1,
-    AuthorizedQueryRowPolicyContextV1, EventPolicyCandidateV1,
-    MAX_PROJECTED_POLICY_OBSERVATIONS_V1, ProjectedPolicyCandidateObservationV1,
-    RowPolicyVerdictV1,
+    EventPolicyCandidateV1, MAX_PROJECTED_POLICY_OBSERVATIONS_V1, PolicyScopedView,
+    ProjectedCandidateObservationErrorV1, ProjectedPolicyCandidateObservationV1, RowAuthorityV1,
+    RowDecisionErrorV1, RowPolicyVerdictV1, decide_row_read_v1,
 };
 use riffdb_query_ir::{
     AccessDirection, CoveredResultSourceV1, OperationalAggregateV1, QueryAccessKind,
@@ -34,11 +34,9 @@ use crate::{
     QueryBackendFault, QueryContinuation, QueryExecutionError, QueryExecutionPort,
     QueryExecutionRequest, QueryNearestPage, QueryOwnedSnapshot, QueryParameters, QueryReadView,
     QueryRow, QueryScanPage, VectorInspectionCandidateV1, VectorInspectionSnapshotV1,
-    VectorInspectionTargetV1, covered_row_matches_predicates_at_positions_v1, execute_in_snapshot,
+    VectorInspectionTargetV1, covered_row_matches_predicates_at_positions_v1,
     execute_operational_page_in_snapshot, execute_page_in_snapshot,
-    execute_policy_operational_page_in_snapshot, execute_policy_page_in_snapshot,
-    execute_policy_provider_page_in_snapshot, execute_provider_page_in_snapshot,
-    validate_query_execution_group,
+    execute_provider_page_in_snapshot, validate_query_execution_group,
 };
 
 /// Composite-query executor assembled around one API-neutral snapshot source.
@@ -133,7 +131,7 @@ where
         &self,
         event_ids: &[EventId],
         observed_at: Timestamp,
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
     ) -> Result<EventCandidateAuthorizationV1, QueryExecutionError> {
         let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
             return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
@@ -167,7 +165,7 @@ where
         event_id: EventId,
         partition: PartitionKeyHash,
         observed_at: Timestamp,
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
     ) -> Result<EventCandidateAuthorizationV1, QueryExecutionError> {
         let Some(capability) = self.checked_event_capability(observed_at, policy)? else {
             return Ok(EventCandidateAuthorizationV1::AuthorizationChanged);
@@ -213,7 +211,7 @@ where
         event_ids: &[EventId],
         partition: PartitionKeyHash,
         observed_at: Timestamp,
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
         mut work: ProtectedEventReplayWork,
         mut prior_cause: Option<EventRankPrefixV1>,
     ) -> Result<Option<RankedEventReplayAdmissionV1>, QueryExecutionError> {
@@ -328,7 +326,7 @@ where
         &self,
         event_ids: &[EventId],
         observed_at: Timestamp,
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
         rank_observations: EventRankHiddenObservations,
     ) -> Result<EventCandidateAuthorizationV1, QueryExecutionError> {
         let EventRankHiddenObservations(rank_observations) = rank_observations;
@@ -400,7 +398,7 @@ where
         partition: PartitionKeyHash,
         prior_progress: ProtectedEventDeliveryProgressV1,
         observed_at: Timestamp,
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
         remaining_hidden: u16,
         consumer: Option<&EventConsumerSnapshotV1>,
         available_leases: usize,
@@ -533,7 +531,7 @@ where
         input: EventPositionInputV1,
         partition: PartitionKeyHash,
         observed_at: Timestamp,
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
         remaining_hidden: u16,
     ) -> Result<EventPositionMappingV1, QueryExecutionError> {
         if requested.len() > riffdb_storage_api::MAX_SCAN_PAGE_ENTRIES
@@ -612,7 +610,7 @@ where
     fn checked_event_capability(
         &self,
         observed_at: Timestamp,
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
     ) -> Result<Option<StoredCapabilityRecordV1>, QueryExecutionError> {
         let Some((capability_id, revision)) = policy.internal_capability_identity() else {
             return Err(QueryExecutionError::BackendIntegrity);
@@ -647,7 +645,7 @@ enum EventCauseRelease {
 
 struct EventRankPolicyScan<'a, H> {
     snapshot: &'a H,
-    policy: &'a AuthorizedQueryRowPolicyContextV1,
+    policy: &'a PolicyScopedView,
     observations: BTreeMap<EventId, EventPolicyAdmissionObservationV1>,
     relationships: BTreeMap<RelationshipLookupCacheKey, bool>,
     mapped_causes: BTreeMap<EventId, Option<EventId>>,
@@ -738,7 +736,7 @@ impl<H: OwnedSnapshotHandle> EventRankPolicyScan<'_, H> {
 fn observe_event_release<H: OwnedSnapshotHandle>(
     snapshot: &H,
     relationship_cache: &mut BTreeMap<RelationshipLookupCacheKey, bool>,
-    policy: &AuthorizedQueryRowPolicyContextV1,
+    policy: &PolicyScopedView,
     event: StoredDurableEventV1,
     allow_hidden_unbound: bool,
 ) -> Result<(EventPolicyAdmissionObservationV1, bool), QueryExecutionError> {
@@ -756,7 +754,8 @@ fn observe_event_release<H: OwnedSnapshotHandle>(
             .map(|observation| (observation, false))
             .map_err(|_| QueryExecutionError::BackendIntegrity);
     };
-    if !policy.protects(anchor.source().entity_type_id()) {
+    let entity = anchor.source().entity_type_id();
+    if !policy.protects(entity) {
         return if allow_hidden_unbound {
             EventPolicyAdmissionObservationV1::new(event, Some(record), Vec::new(), false)
                 .map(|observation| (observation, false))
@@ -766,30 +765,30 @@ fn observe_event_release<H: OwnedSnapshotHandle>(
         };
     }
     let row = record
-        .project_fields(&policy.event_anchor_field_ids(anchor.source().entity_type_id()))
+        .project_fields(&policy.event_anchor_field_ids(entity))
         .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-    let lookups = policy
-        .relationship_lookups(anchor.source().entity_type_id(), &row)
-        .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-    let mut relationships = Vec::with_capacity(lookups.len());
-    let mut evidence = Vec::with_capacity(lookups.len());
-    for lookup in lookups {
-        let partition = lookup.partition().clone();
-        let index_prefix = lookup.index_prefix().to_vec();
-        let exists = cached_indexed_relationship_exists(snapshot, relationship_cache, lookup)
-            .map_err(map_storage_error)?;
-        relationships.push(
-            EventPolicyRelationshipObservationV1::new(partition, index_prefix, exists)
-                .map_err(|_| QueryExecutionError::BackendIntegrity)?,
-        );
-        evidence.push(exists);
-    }
     let candidate = EventPolicyCandidateV1::new(
         event_id,
         anchor.source().key().clone(),
         anchor.read_policy().clone(),
     );
-    let decision = policy.authorize_event_release(&candidate, &row, &evidence);
+    let mut relationships = Vec::new();
+    let decision = match policy.decide_event_release(&candidate, &row, |lookup| {
+        let partition = lookup.partition().clone();
+        let index_prefix = lookup.index_prefix().to_vec();
+        let exists =
+            cached_indexed_relationship_exists(snapshot, relationship_cache, lookup.clone())
+                .map_err(map_storage_error)?;
+        relationships.push(
+            EventPolicyRelationshipObservationV1::new(partition, index_prefix, exists)
+                .map_err(|_| QueryExecutionError::BackendIntegrity)?,
+        );
+        Ok(exists)
+    }) {
+        Ok(decision) => decision,
+        Err(RowDecisionErrorV1::PlanDefect) => return Err(QueryExecutionError::BackendIntegrity),
+        Err(RowDecisionErrorV1::EvidenceLookup(error)) => return Err(error),
+    };
     if decision.is_integrity_fault() {
         return Err(QueryExecutionError::BackendIntegrity);
     }
@@ -808,39 +807,29 @@ where
         program: &QueryAccessProgramV1,
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+        #[cfg(feature = "test-fixtures")]
+        if riffdb_policy::defect_fixture::fire_request_defect_for_view(policy) {
+            return Err(QueryExecutionError::InvalidProgram);
+        }
         let snapshot = self
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
         let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
-        execute_page_in_snapshot(program, parameters, prior, &mut view)
+        execute_page_in_snapshot(program, parameters, prior, &mut view, policy)
     }
 
     fn execute_query_group(
         &self,
         requests: &[QueryExecutionRequest<'_>],
+        policy: &PolicyScopedView,
     ) -> Result<Vec<QueryOwnedSnapshot>, QueryExecutionError> {
-        validate_query_execution_group(requests)?;
-        let snapshot = self
-            .storage
-            .open_owned_snapshot()
-            .map_err(map_storage_error)?;
-        requests
-            .iter()
-            .map(|request| {
-                let mut view =
-                    StorageQueryView::new(&snapshot, request.program(), request.parameters())?;
-                execute_in_snapshot(request.program(), request.parameters(), &mut view)
-            })
-            .collect()
-    }
-
-    fn execute_policy_query_group(
-        &self,
-        requests: &[QueryExecutionRequest<'_>],
-        policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<Vec<QueryOwnedSnapshot>, QueryExecutionError> {
+        #[cfg(feature = "test-fixtures")]
+        if riffdb_policy::defect_fixture::fire_request_defect_for_view(policy) {
+            return Err(QueryExecutionError::InvalidProgram);
+        }
         validate_query_execution_group(requests)?;
         let snapshot = self
             .storage
@@ -848,19 +837,20 @@ where
             .map_err(map_storage_error)?;
         let mut hidden_candidates = 0;
         let mut snapshots = Vec::with_capacity(requests.len());
+        let enforce_complete = policy.has_protected_entity();
         for request in requests {
             let mut view =
                 StorageQueryView::new(&snapshot, request.program(), request.parameters())?;
             view.hidden_candidates = hidden_candidates;
-            view.complete_page_required = true;
-            let result = execute_policy_page_in_snapshot(
+            view.complete_page_required = enforce_complete;
+            let result = execute_page_in_snapshot(
                 request.program(),
                 request.parameters(),
                 None,
                 &mut view,
                 policy,
             )?;
-            if result.is_bounded_progress() {
+            if enforce_complete && result.is_bounded_progress() {
                 // A contextual response cannot resume partway through hydration.
                 return Err(QueryExecutionError::HiddenWorkCeiling);
             }
@@ -876,44 +866,14 @@ where
         aggregates: &[OperationalAggregateV1],
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
         let snapshot = self
             .storage
             .open_owned_snapshot()
             .map_err(map_storage_error)?;
         let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
-        execute_operational_page_in_snapshot(program, aggregates, parameters, prior, &mut view)
-    }
-
-    fn execute_policy_query_page(
-        &self,
-        program: &QueryAccessProgramV1,
-        parameters: &QueryParameters,
-        prior: Option<&QueryContinuation>,
-        policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        let snapshot = self
-            .storage
-            .open_owned_snapshot()
-            .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
-        execute_policy_page_in_snapshot(program, parameters, prior, &mut view, policy)
-    }
-
-    fn execute_policy_operational_query_page(
-        &self,
-        program: &QueryAccessProgramV1,
-        aggregates: &[OperationalAggregateV1],
-        parameters: &QueryParameters,
-        prior: Option<&QueryContinuation>,
-        policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        let snapshot = self
-            .storage
-            .open_owned_snapshot()
-            .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
-        execute_policy_operational_page_in_snapshot(
+        execute_operational_page_in_snapshot(
             program, aggregates, parameters, prior, &mut view, policy,
         )
     }
@@ -923,6 +883,7 @@ where
         program: &QueryAccessProgramV1,
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
         policy_shape: ApplicationRoleHash,
         proof: &riffdb_projection::ResultSetEpochProofV1,
         batches: &[LongPatternCandidateBatch],
@@ -933,32 +894,6 @@ where
             .map_err(map_storage_error)?;
         let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
         execute_provider_page_in_snapshot(
-            program,
-            parameters,
-            prior,
-            &mut view,
-            policy_shape,
-            proof,
-            batches,
-        )
-    }
-
-    fn execute_policy_provider_query_page(
-        &self,
-        program: &QueryAccessProgramV1,
-        parameters: &QueryParameters,
-        prior: Option<&QueryContinuation>,
-        policy: &AuthorizedQueryRowPolicyContextV1,
-        policy_shape: ApplicationRoleHash,
-        proof: &riffdb_projection::ResultSetEpochProofV1,
-        batches: &[LongPatternCandidateBatch],
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        let snapshot = self
-            .storage
-            .open_owned_snapshot()
-            .map_err(map_storage_error)?;
-        let mut view = StorageQueryView::new(&snapshot, program, parameters)?;
-        execute_policy_provider_page_in_snapshot(
             program,
             parameters,
             prior,
@@ -974,8 +909,17 @@ where
         &self,
         entity: EntityTypeId,
         candidates: &[EntityKey],
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
     ) -> Result<AuthorizedProjectedRowAdmissionV1, QueryExecutionError> {
+        #[cfg(feature = "test-fixtures")]
+        if riffdb_policy::defect_fixture::fire_request_defect_for_view(policy) {
+            return Err(QueryExecutionError::InvalidProgram);
+        }
+        if !policy.protects(entity) {
+            return policy
+                .authorize_unprotected_projected_admission(entity)
+                .map_err(|error| map_storage_error(map_projected_admission_error(error)));
+        }
         if candidates.len() > MAX_PROJECTED_POLICY_OBSERVATIONS_V1 {
             return Err(QueryExecutionError::BoundExceeded);
         }
@@ -989,7 +933,7 @@ where
     fn inspect_vector_evidence(
         &self,
         target: &VectorInspectionTargetV1,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
         let snapshot = self
             .storage
@@ -1002,7 +946,7 @@ where
         &self,
         target: &VectorInspectionTargetV1,
         max_candidates: usize,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
         let snapshot = self
             .storage
@@ -1121,7 +1065,7 @@ pub(crate) fn inspect_vector_evidence_bounded_default<P: QueryExecutionPort + ?S
     port: &P,
     target: &VectorInspectionTargetV1,
     max_candidates: usize,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
 ) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
     let page_limit = usize::from(target.limit().get());
     let max_pages = max_candidates.div_ceil(page_limit.max(1)).max(1);
@@ -1256,9 +1200,9 @@ where
     fn refuse_exhausted_hidden_work(
         &self,
         step: &QueryAccessStep,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<(), StorageQueryViewError> {
-        if policy.is_some_and(|policy| policy.protects(step.internal_entity_id()))
+        if policy.protects(step.internal_entity_id())
             && self.hidden_candidates >= MAX_QUERY_SCANNED_ROWS as usize
         {
             return Err(StorageQueryViewError::HiddenWorkCeiling);
@@ -1271,7 +1215,7 @@ where
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
         plan: &RowMaterializePlan,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, StorageQueryViewError> {
         // A protected point read with no hidden-work allowance left cannot
         // tell a hidden row from an absent one (ADR-0427 decision 7).
@@ -1360,7 +1304,7 @@ where
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
         without_lookahead: bool,
     ) -> Result<(QueryScanPage, bool), StorageError> {
         let plan = self.materialize_plan(step)?;
@@ -1368,7 +1312,11 @@ where
         let plan_ptr = Arc::as_ptr(&plan) as usize;
         let probe_hash = hash_scan_probe(plan_ptr, page_limit, predicates);
         let mut prefetched_first_page: Option<riffdb_storage_api::SnapshotIndexRangePageV1> = None;
-        if policy.is_none()
+        let unprotected_for_cache = matches!(
+            policy.authority_for(step.internal_entity_id()),
+            Some(RowAuthorityV1::Unprotected(_))
+        ) && !policy.has_row_policy_grant();
+        if unprotected_for_cache
             && !crate::has_materialized_sibling_mcp_bytes_v1()
             && after.is_none()
             && !after_inclusive
@@ -1503,8 +1451,8 @@ where
         let mut page_bytes = 0usize;
         let mut effective_page_limit = page_limit;
         let scan_ceiling = usize::try_from(MAX_QUERY_SCANNED_ROWS).map_err(|_| limit_exceeded())?;
-        let protected = policy.is_some_and(|policy| policy.protects(step.internal_entity_id()));
-        let can_cache_single_page = policy.is_none()
+        let protected = policy.protects(step.internal_entity_id());
+        let can_cache_single_page = unprotected_for_cache
             && !crate::has_materialized_sibling_mcp_bytes_v1()
             && schedule.ranges().len() == 1
             && after.is_none()
@@ -1823,12 +1771,16 @@ where
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, StorageError> {
         let Some(layout) = step.covered_result_layout() else {
             return Ok(None);
         };
-        if policy.is_some() {
+        if !matches!(
+            policy.authority_for(step.internal_entity_id()),
+            Some(RowAuthorityV1::Unprotected(_))
+        ) || policy.has_row_policy_grant()
+        {
             return Err(invariant());
         }
         let direction = access_direction(step)?;
@@ -2015,12 +1967,16 @@ where
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<QueryScanPage>, StorageError> {
         let Some(layout) = step.covered_result_layout() else {
             return Ok(None);
         };
-        if policy.is_some() {
+        if !matches!(
+            policy.authority_for(step.internal_entity_id()),
+            Some(RowAuthorityV1::Unprotected(_))
+        ) || policy.has_row_policy_grant()
+        {
             return Err(invariant());
         }
         let covered_plan = self.covered_plan(step)?.ok_or_else(invariant)?;
@@ -2455,6 +2411,9 @@ where
     }
 }
 
+#[cfg(not(any(test, feature = "test-fixtures")))]
+impl<H> crate::sealed_query_read_view::Sealed for StorageQueryView<'_, H> {}
+
 impl<H> QueryReadView for StorageQueryView<'_, H>
 where
     H: OwnedSnapshotHandle,
@@ -2474,7 +2433,7 @@ where
         &mut self,
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         let plan = self.materialize_plan(step)?;
         self.point_with_plan(step, predicates, &plan, policy)
@@ -2483,7 +2442,7 @@ where
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         if !matches!(
             step.access(),
@@ -2505,7 +2464,7 @@ where
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         self.refuse_exhausted_hidden_work(step, policy)?;
         let (page, _) = self.read_range_rows(
@@ -2529,7 +2488,7 @@ where
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         self.refuse_exhausted_hidden_work(step, policy)?;
         let (page, no_progress) = self.read_range_rows(
@@ -2585,7 +2544,7 @@ where
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<(Vec<Option<QueryRow>>, bool), Self::Error> {
         if !matches!(
             step.access(),
@@ -2611,7 +2570,7 @@ where
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         self.read_covered_rows(step, predicates, limit, after, policy)
             .map_err(Into::into)
@@ -2622,7 +2581,7 @@ where
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<Option<QueryScanPage>>, Self::Error> {
         self.read_covered_scan_page(step, predicates, limit, after, policy)
             .map(Some)
@@ -2633,7 +2592,7 @@ where
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         Err(invariant().into())
     }
@@ -2669,16 +2628,28 @@ fn authorize_candidates<H: OwnedSnapshotHandle>(
     snapshot: &H,
     entity: EntityTypeId,
     candidates: &[EntityKey],
-    policy: &AuthorizedQueryRowPolicyContextV1,
+    policy: &PolicyScopedView,
 ) -> Result<AuthorizedProjectedRowAdmissionV1, StorageError> {
     let mut relationship_cache = BTreeMap::new();
-    let mut admission = policy.begin_projected_candidate_admission(entity);
+    let mut admission = policy
+        .begin_projected_candidate_admission(entity, candidates.len())
+        .map_err(map_projected_admission_error)?;
+    let requested = policy.read_field_ids(entity);
     for key in candidates {
-        let observation =
-            observe_projected_candidate(snapshot, &mut relationship_cache, policy, entity, key)?;
+        let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
+        let row = snapshot
+            .read_entity(&target)?
+            .map(|record| record.project_fields(&requested).map_err(|_| corrupt()))
+            .transpose()?;
         admission
-            .observe(observation)
-            .map_err(map_projected_admission_error)?;
+            .observe_row(key.clone(), row.as_ref(), |lookup| {
+                cached_indexed_relationship_exists(
+                    snapshot,
+                    &mut relationship_cache,
+                    lookup.clone(),
+                )
+            })
+            .map_err(map_projected_observation_error)?;
     }
     Ok(admission.finish())
 }
@@ -2692,38 +2663,21 @@ fn map_projected_admission_error(
     }
 }
 
-fn observe_projected_candidate<H: OwnedSnapshotHandle>(
-    snapshot: &H,
-    relationship_cache: &mut BTreeMap<RelationshipLookupCacheKey, bool>,
-    policy: &AuthorizedQueryRowPolicyContextV1,
-    entity: EntityTypeId,
-    key: &EntityKey,
-) -> Result<ProjectedPolicyCandidateObservationV1, StorageError> {
-    let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
-    let Some(record) = snapshot.read_entity(&target)? else {
-        return Ok(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
-    };
-    let row = record
-        .project_fields(&policy.read_field_ids(entity))
-        .map_err(|_| corrupt())?;
-    let lookups = policy
-        .relationship_lookups(entity, &row)
-        .map_err(|_| invariant())?;
-    let evidence = lookups
-        .into_iter()
-        .map(|lookup| cached_indexed_relationship_exists(snapshot, relationship_cache, lookup))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ProjectedPolicyCandidateObservationV1::current(
-        key.clone(),
-        row,
-        evidence,
-    ))
+fn map_projected_observation_error(
+    error: ProjectedCandidateObservationErrorV1<StorageError>,
+) -> StorageError {
+    match error {
+        ProjectedCandidateObservationErrorV1::Policy(policy) => {
+            map_projected_admission_error(policy)
+        }
+        ProjectedCandidateObservationErrorV1::EvidenceLookup(storage) => storage,
+    }
 }
 
 fn inspect_vector<H: OwnedSnapshotHandle>(
     snapshot: &H,
     target: &VectorInspectionTargetV1,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
 ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
     if target
         .after()
@@ -2731,6 +2685,10 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
     {
         return Err(QueryExecutionError::InvalidProgram);
     }
+    let Some(authority) = policy.authority_for(target.entity()) else {
+        return Err(QueryExecutionError::BackendIntegrity);
+    };
+    let protected = authority.is_policy();
     let lower = VectorObservationTargetV1::new(
         target.lineage().clone(),
         target.partition().clone(),
@@ -2744,8 +2702,23 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
         .ok_or(QueryExecutionError::BackendLimitExceeded)?;
     let mut after = target.after().cloned();
     let mut candidates = Vec::new();
-    let mut admission =
-        policy.map(|policy| policy.begin_projected_candidate_admission(target.entity()));
+    let mut admission = if protected {
+        Some(
+            policy
+                .begin_projected_candidate_admission(
+                    target.entity(),
+                    MAX_PROJECTED_POLICY_OBSERVATIONS_V1,
+                )
+                .map_err(|_| QueryExecutionError::BackendIntegrity)?,
+        )
+    } else {
+        None
+    };
+    let requested = if protected {
+        policy.read_field_ids(target.entity())
+    } else {
+        Vec::new()
+    };
     let mut relationship_cache = BTreeMap::new();
     let mut visible = 0usize;
     let mut hidden = 0usize;
@@ -2757,18 +2730,34 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
             .scan_vector_evidence_index(&request)
             .map_err(map_storage_error)?;
         for (index, entry) in page.entries().iter().enumerate() {
-            if let Some((policy, admission)) = policy.zip(admission.as_mut()) {
-                let observation = observe_projected_candidate(
-                    snapshot,
-                    &mut relationship_cache,
-                    policy,
-                    target.entity(),
-                    entry.entity_key(),
-                )
-                .map_err(map_storage_error)?;
-                let allowed = admission
-                    .observe(observation)
+            if let Some(admission) = admission.as_mut() {
+                let entity_target = EntityTarget::new(target.entity(), entry.entity_key().clone())
                     .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+                let row = snapshot
+                    .read_entity(&entity_target)
+                    .map_err(map_storage_error)?
+                    .map(|record| {
+                        record
+                            .project_fields(&requested)
+                            .map_err(|_| QueryExecutionError::BackendIntegrity)
+                    })
+                    .transpose()?;
+                let allowed = admission
+                    .observe_row(entry.entity_key().clone(), row.as_ref(), |lookup| {
+                        cached_indexed_relationship_exists(
+                            snapshot,
+                            &mut relationship_cache,
+                            lookup.clone(),
+                        )
+                    })
+                    .map_err(|error| match error {
+                        ProjectedCandidateObservationErrorV1::Policy(_) => {
+                            QueryExecutionError::BackendIntegrity
+                        }
+                        ProjectedCandidateObservationErrorV1::EvidenceLookup(storage) => {
+                            map_storage_error(storage)
+                        }
+                    })?;
                 visible += usize::from(allowed);
                 hidden += usize::from(!allowed);
                 if hidden == MAX_VECTOR_INSPECTION_HIDDEN_CANDIDATES_V1 {
@@ -2782,7 +2771,7 @@ fn inspect_vector<H: OwnedSnapshotHandle>(
             }
         }
         after = page.continuation().cloned();
-        if policy.is_none() || after.is_none() {
+        if !protected || after.is_none() {
             break after;
         }
     };
@@ -2846,15 +2835,15 @@ enum PolicyTargetAdmission {
 fn admit_policy_target<H: OwnedSnapshotHandle>(
     snapshot: &H,
     relationship_cache: &mut BTreeMap<RelationshipLookupCacheKey, bool>,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
     plan: &RowMaterializePlan,
     target: &EntityTarget,
 ) -> Result<PolicyTargetAdmission, StorageError> {
-    let Some(policy) = policy else {
-        return Ok(PolicyTargetAdmission::Unprotected);
-    };
     let entity = target.entity_type_id();
-    if !policy.protects(entity) {
+    let Some(authority) = policy.authority_for(entity) else {
+        return Err(invariant());
+    };
+    if authority.is_unprotected() {
         return Ok(PolicyTargetAdmission::Unprotected);
     }
     let requested = policy.read_field_ids(entity);
@@ -2865,17 +2854,13 @@ fn admit_policy_target<H: OwnedSnapshotHandle>(
     let null_fill = plan.resolve_null_fill_for_binding(&binding)?;
     let row = riffdb_storage_api::fill_policy_projection_nulls_v1(projected, &requested, null_fill)
         .map_err(|_| corrupt())?;
-    let lookups = policy
-        .relationship_lookups(entity, &row)
-        .map_err(|_| invariant())?;
-    let evidence = lookups
-        .into_iter()
-        .map(|lookup| cached_indexed_relationship_exists(snapshot, relationship_cache, lookup))
-        .collect::<Result<Vec<_>, _>>()?;
-    match policy.allows(entity, &row, &evidence) {
-        RowPolicyVerdictV1::Allow => Ok(PolicyTargetAdmission::Allow(binding)),
-        RowPolicyVerdictV1::Deny => Ok(PolicyTargetAdmission::Deny),
-        RowPolicyVerdictV1::Integrity => Err(invariant()),
+    match decide_row_read_v1(authority, &row, |lookup| {
+        cached_indexed_relationship_exists(snapshot, relationship_cache, lookup.clone())
+    }) {
+        Ok(RowPolicyVerdictV1::Allow) => Ok(PolicyTargetAdmission::Allow(binding)),
+        Ok(RowPolicyVerdictV1::Deny) => Ok(PolicyTargetAdmission::Deny),
+        Ok(RowPolicyVerdictV1::Integrity) | Err(RowDecisionErrorV1::PlanDefect) => Err(invariant()),
+        Err(RowDecisionErrorV1::EvidenceLookup(error)) => Err(error),
     }
 }
 
@@ -4060,7 +4045,7 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
     snapshot: &R,
     entity: EntityTypeId,
     candidates: &[EntityKey],
-    policy: &AuthorizedQueryRowPolicyContextV1,
+    policy: &PolicyScopedView,
     budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
 ) -> Result<
     riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<
@@ -4068,10 +4053,19 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
     >,
     StorageError,
 > {
+    let unavailable = || StorageError::new(riffdb_storage_api::StorageErrorKind::Unavailable, None);
+    if !policy.protects(entity) {
+        let proof = policy
+            .authorize_unprotected_projected_admission(entity)
+            .map_err(map_projected_admission_error)?;
+        let work = budget
+            .reserve(riffdb_types::OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1 + 32 * 1024)
+            .map_err(|_| unavailable())?;
+        return work.settle_owned_value(proof).map_err(|_| unavailable());
+    }
     if candidates.len() > MAX_PROJECTED_POLICY_OBSERVATIONS_V1 {
         return Err(limit_exceeded());
     }
-    let unavailable = || StorageError::new(riffdb_storage_api::StorageErrorKind::Unavailable, None);
     let mut maximum = riffdb_types::OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1 + 32 * 1024;
     for key in candidates {
         let bytes = key
@@ -4092,15 +4086,17 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
     const MAX_CACHED_RELATIONSHIPS: usize = 256;
     let mut work = budget.reserve(maximum).map_err(|_| unavailable())?;
     let mut relationship_cache = BTreeMap::new();
-    let mut admission = policy.begin_projected_candidate_admission(entity);
+    let mut admission = policy
+        .begin_projected_candidate_admission(entity, candidates.len())
+        .map_err(map_projected_admission_error)?;
     let requested = policy.read_field_ids(entity);
     for key in candidates {
         let target = EntityTarget::new(entity, key.clone()).map_err(|_| invariant())?;
         let Some(row) = snapshot.read_provider_policy_fields_v1(&target, &requested, budget)?
         else {
             admission
-                .observe_fields(key.clone(), None)
-                .map_err(map_projected_admission_error)?;
+                .observe_row::<StorageError, _>(key.clone(), None, |_| Ok(false))
+                .map_err(map_projected_observation_error)?;
             continue;
         };
         let additional = policy
@@ -4111,13 +4107,9 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
             )
             .map_err(|_| unavailable())?;
         let _policy_work = budget.reserve(additional).map_err(|_| unavailable())?;
-        let lookups = policy
-            .relationship_lookups(entity, &row)
-            .map_err(|_| invariant())?;
-        let evidence = lookups
-            .into_iter()
-            .map(|lookup| {
-                let cache_key = RelationshipLookupCacheKey(lookup);
+        admission
+            .observe_row(key.clone(), Some(&row), |lookup| {
+                let cache_key = RelationshipLookupCacheKey(lookup.clone());
                 if let Some(exists) = relationship_cache.get(&cache_key) {
                     return Ok(*exists);
                 }
@@ -4135,10 +4127,7 @@ pub fn authorize_provider_projected_candidates_admitted_v1<
                 }
                 Ok(exists)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        admission
-            .observe_fields(key.clone(), Some((&row, &evidence)))
-            .map_err(map_projected_admission_error)?;
+            .map_err(map_projected_observation_error)?;
     }
     let proof = admission.finish();
     // Release query-local lookup scratch while its construction reservation
@@ -4245,7 +4234,27 @@ mod provider_policy_admission_tests {
             ContractBundleHash, ContractLineage, ContractVersion, DatabaseId, EntityKeyBuilder,
             EntityVersion, Environment, TenantScope,
         };
-        let entity = EntityTypeId::first();
+        let bundle = riffdb_contract_compiler::compile_contract_source(
+            r#"
+contract PolicyBudget version 1 {
+  entity Item {
+    key (item_id: u64)
+    field payload: string<262144>
+  }
+  aggregate Items {
+    root Item
+    partition_by item_id
+    conflict_key (item_id)
+  }
+  row policy ItemRead on Item {
+    allow read when true
+  }
+}
+"#,
+        )
+        .unwrap();
+        let entity_schema = &bundle.schema().entities()[0];
+        let entity = entity_schema.id();
         let keys = (1..=2)
             .map(|value| {
                 let mut key = EntityKeyBuilder::new(entity);
@@ -4253,8 +4262,15 @@ mod provider_policy_admission_tests {
                 key.finish().unwrap()
             })
             .collect::<Vec<_>>();
+        let payload_field = entity_schema
+            .record()
+            .fields()
+            .iter()
+            .find(|field| field.name() == "payload")
+            .unwrap()
+            .id();
         let row = riffdb_types::CanonicalRecord::new(vec![(
-            FieldId::first(),
+            payload_field,
             CanonicalValue::string("x".repeat(262144)).unwrap(),
         )])
         .unwrap();
@@ -4263,7 +4279,7 @@ mod provider_policy_admission_tests {
             EntityVersion::new(1).unwrap(),
             ContractVersion::new(1).unwrap(),
             riffdb_storage_api::DurableKeySchemaBindingV1::new(
-                ContractLineage::new("policy-budget").unwrap(),
+                ContractLineage::new("PolicyBudget").unwrap(),
                 ContractVersion::new(1).unwrap(),
                 ContractBundleHash::from_bytes([2; 32]),
             ),
@@ -4291,10 +4307,10 @@ mod provider_policy_admission_tests {
             CapabilityPrincipalFactsV1::empty(),
         )
         .unwrap();
-        let policy = AuthorizedQueryRowPolicyContextV1::test_fixture(
+        let policy = PolicyScopedView::test_fixture(
             principal,
-            vec![],
-            &riffdb_contract_ir::SchemaIr::new(vec![], vec![], vec![], vec![]).unwrap(),
+            bundle.row_policies().policies().to_vec(),
+            bundle.schema(),
         )
         .unwrap();
         let budget = ProviderBudget::new();
@@ -4341,8 +4357,7 @@ mod provider_policy_admission_tests {
         use riffdb_policy::{
             ApplicationExportAuthorizationRequestV1, ApplicationExportDecisionV1,
             ApplicationExportPolicyOperationV1, AuthorizationClock, AuthorizationClockError,
-            CurrentAuthorizer, NoopAuthorizationTelemetry,
-            resolve_authorized_application_export_row_policy_context,
+            CurrentAuthorizer, NoopAuthorizationTelemetry, resolve_application_export_authority,
         };
         use riffdb_storage_api::{
             CapabilityLifecycleV1, CapabilityLookupResult, CapabilityReader, EncodedContentCharge,
@@ -4565,10 +4580,11 @@ contract TeamPolicy version 1 {
         else {
             panic!("expected allow");
         };
-        let policy =
-            resolve_authorized_application_export_row_policy_context(&export_proof, &bundle)
-                .unwrap()
-                .unwrap();
+        let riffdb_policy::ApplicationExportReadAuthorityV1::PolicyScoped(policy) =
+            resolve_application_export_authority(&export_proof, &bundle).unwrap()
+        else {
+            panic!("expected policy-scoped export authority");
+        };
 
         let org_uuid = [0xaa; 16];
         let team_allowed = [0x10; 16];
@@ -4620,12 +4636,14 @@ contract TeamPolicy version 1 {
 
         // Compute the exact index prefix for team_allowed so our mock index reader can match it.
         let allowed_probe_row = make_doc_row(org_uuid, [1; 16], team_allowed);
-        let allowed_lookup = policy
-            .relationship_lookups(doc_entity, &allowed_probe_row)
-            .unwrap()
-            .into_iter()
-            .next()
+        let mut allowed_lookup = None;
+        policy
+            .decide_row_read(doc_entity, &allowed_probe_row, |lookup| {
+                allowed_lookup = Some(lookup.clone());
+                Ok::<bool, ()>(true)
+            })
             .unwrap();
+        let allowed_lookup = allowed_lookup.unwrap();
         let allowed_prefix = allowed_lookup.index_prefix().to_vec();
 
         let member_values = [

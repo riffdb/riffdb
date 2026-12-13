@@ -1,6 +1,6 @@
 //! Protected pages on the redb port share the storage executor's guarantees.
 use riffdb_auth::PrincipalFactBindingV1;
-use riffdb_policy::AuthorizedQueryRowPolicyContextV1;
+use riffdb_policy::PolicyScopedView;
 use riffdb_types::{
     ActorId, ActorKind, Audience, CapabilityId, CapabilityPrincipalFactsV1, Environment,
     TenantScope,
@@ -191,16 +191,15 @@ fn a_protected_page_on_the_redb_port_answers_bounded_progress_at_the_hidden_ceil
         .find(|policy| policy.name() == "DocAccess")
         .expect("policy")
         .clone();
-    let context =
-        AuthorizedQueryRowPolicyContextV1::test_fixture(principal(), vec![policy], bundle.schema())
-            .expect("policy context");
+    let context = PolicyScopedView::test_fixture(principal(), vec![policy], bundle.schema())
+        .expect("policy context");
     let parameters = QueryParameters::checked(BTreeMap::from([
         ("org_id".to_owned(), organization),
         ("limit".to_owned(), CanonicalValue::U64(10)),
     ]))
     .expect("parameters");
     let page = ports
-        .execute_policy_query_page(&program, &parameters, None, &context)
+        .execute_query_page(&program, &parameters, None, &context)
         .expect("a protected page at the ceiling is an answer, not a failure");
     let Some(QueryResultValue::Many(docs)) = page.fields().get("docs") else {
         panic!("doc rows");

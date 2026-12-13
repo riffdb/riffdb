@@ -22,13 +22,13 @@ use riffdb_catalog::{
 };
 use riffdb_contract_ir::ContractBundle;
 use riffdb_policy::{
-    ApplicationExportAuthorizationRequestV1, ApplicationExportDecisionV1,
-    ApplicationReimportAuthorizationRequestV1, ApplicationReimportDecisionV1, AuthorizationClock,
-    AuthorizationError, AuthorizationTelemetry, AuthorizedContractMigration,
-    AuthorizedOfflineMaintenance, AuthorizedQueryRowPolicyContextV1, CapabilityViewCheckpoint,
+    AdministrativeReadAuthorityV1, ApplicationExportAuthorizationRequestV1,
+    ApplicationExportDecisionV1, ApplicationReimportAuthorizationRequestV1,
+    ApplicationReimportDecisionV1, AuthorizationClock, AuthorizationError, AuthorizationTelemetry,
+    AuthorizedContractMigration, AuthorizedOfflineMaintenance, CapabilityViewCheckpoint,
     ContractMigrationAuthorizationRequest, ContractMigrationDecision, CurrentAuthorizer, Decision,
     OfflineMaintenanceAuthorizationRequest, OfflineMaintenanceDecision, OperationRequest,
-    ProvenanceSelector,
+    PolicyScopedView, ProvenanceSelector,
 };
 use riffdb_query_ir::{ExactParameterValueV1, ExactPredicateFamilyMemberV1, QueryAccessStep};
 use riffdb_types::{
@@ -1182,39 +1182,75 @@ pub trait CommitNotificationSource: Send {
     ) -> Result<(), AuthoritativeReadError>;
 }
 
-/// Authoritative entity, outcome, commit, provenance, and capability observations.
-pub trait AuthoritativeReadPort: Send + Sync {
-    /// Reserves one exact maintained vector-observation read.
-    fn reserve_vector_observation<'a>(
-        &'a self,
-        _control: &'a RequestControl,
-    ) -> PortFuture<
-        'a,
-        BoxPortCapacityPermit<
-            AuthoritativeVectorTarget,
-            Option<AuthoritativeVectorObservation>,
-            AuthoritativeReadError,
-        >,
-        PortAdmissionError,
-    > {
-        Box::pin(async { Err(PortAdmissionError::Stopped) })
+/// Non-payload commit metadata for internal invalidation and staleness checks
+/// (`ADR-0428` decision 2). Never carries row values, events, or provenance.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthoritativeCommitMetadata {
+    sequence: CommitSequence,
+    logical_time: riffdb_types::LogicalTime,
+    partition_hash: riffdb_types::PartitionKeyHash,
+    affected_entities: Vec<EntityKey>,
+}
+
+impl AuthoritativeCommitMetadata {
+    /// Constructs commit metadata from verified lower storage fields.
+    #[must_use]
+    pub const fn new(
+        sequence: CommitSequence,
+        logical_time: riffdb_types::LogicalTime,
+        partition_hash: riffdb_types::PartitionKeyHash,
+        affected_entities: Vec<EntityKey>,
+    ) -> Self {
+        Self {
+            sequence,
+            logical_time,
+            partition_hash,
+            affected_entities,
+        }
     }
 
-    /// Reserves one bounded policy-neutral vector evidence page.
-    fn reserve_vector_evidence<'a>(
-        &'a self,
-        _control: &'a RequestControl,
-    ) -> PortFuture<
-        'a,
-        BoxPortCapacityPermit<
-            AuthoritativeVectorEvidenceRequest,
-            AuthoritativeVectorEvidencePage,
-            AuthoritativeReadError,
-        >,
-        PortAdmissionError,
-    > {
-        Box::pin(async { Err(PortAdmissionError::Stopped) })
+    /// Projects non-payload metadata from a full commit snapshot.
+    #[must_use]
+    pub fn from_snapshot(commit: &AuthoritativeCommitSnapshot) -> Self {
+        Self {
+            sequence: commit.sequence(),
+            logical_time: commit.logical_time(),
+            partition_hash: commit.partition_hash(),
+            affected_entities: commit
+                .affected_entities()
+                .iter()
+                .map(|entity| entity.key().clone())
+                .collect(),
+        }
     }
+
+    /// Commit sequence.
+    #[must_use]
+    pub const fn sequence(&self) -> CommitSequence {
+        self.sequence
+    }
+
+    /// Trusted commit logical time.
+    #[must_use]
+    pub const fn logical_time(&self) -> riffdb_types::LogicalTime {
+        self.logical_time
+    }
+
+    /// Partition hash touched by this commit.
+    #[must_use]
+    pub const fn partition_hash(&self) -> riffdb_types::PartitionKeyHash {
+        self.partition_hash
+    }
+
+    /// Affected entity keys for invalidation matching.
+    #[must_use]
+    pub fn affected_entities(&self) -> &[EntityKey] {
+        &self.affected_entities
+    }
+}
+
+/// Authoritative entity, outcome, commit, provenance, and capability observations.
+pub trait AuthoritativeReadPort: Send + Sync {
     /// Synchronously observes a process-local cached application head when
     /// admission control permits and capacity is available.
     fn try_cached_application_head(&self, _control: &RequestControl) -> Option<FrontierPosition> {
@@ -1282,28 +1318,28 @@ pub trait AuthoritativeReadPort: Send + Sync {
         Box::pin(async { Err(PortAdmissionError::Stopped) })
     }
 
-    /// Reserves capacity for one exact authoritative entity observation.
+    /// Reserves capacity for one exact administrative authoritative entity observation.
     fn reserve_read_entity<'a>(
         &'a self,
         control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeEntityRequest,
+            (AuthoritativeEntityRequest, AdministrativeReadAuthorityV1),
             Option<AuthoritativeEntitySnapshot>,
             AuthoritativeReadError,
         >,
         PortAdmissionError,
     >;
 
-    /// Reserves capacity for one bounded, fenced authoritative index page.
+    /// Reserves capacity for one bounded, fenced administrative authoritative index page.
     fn reserve_scan_index<'a>(
         &'a self,
         control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeIndexRequest,
+            (AuthoritativeIndexRequest, AdministrativeReadAuthorityV1),
             AuthoritativeIndexPage,
             AuthoritativeReadError,
         >,
@@ -1324,28 +1360,46 @@ pub trait AuthoritativeReadPort: Send + Sync {
         PortAdmissionError,
     >;
 
-    /// Reserves capacity for one exact application commit observation.
+    /// Reserves capacity for one exact administrative application commit observation.
     fn reserve_read_commit<'a>(
         &'a self,
         control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            riffdb_types::CommitSequence,
+            (riffdb_types::CommitSequence, AdministrativeReadAuthorityV1),
             Option<AuthoritativeCommitSnapshot>,
             AuthoritativeReadError,
         >,
         PortAdmissionError,
     >;
 
-    /// Reserves capacity for one bounded upper-fenced commit page.
+    /// Reserves capacity for non-payload commit metadata (logical time and
+    /// affected entity keys) used by live-query invalidation and staleness checks.
+    fn reserve_read_commit_metadata<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            riffdb_types::CommitSequence,
+            Option<AuthoritativeCommitMetadata>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    >;
+
+    /// Reserves capacity for one bounded upper-fenced administrative commit page.
     fn reserve_scan_commits<'a>(
         &'a self,
         control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeCommitScanRequest,
+            (
+                AuthoritativeCommitScanRequest,
+                AdministrativeReadAuthorityV1,
+            ),
             AuthoritativeCommitPage,
             AuthoritativeReadError,
         >,
@@ -1366,14 +1420,14 @@ pub trait AuthoritativeReadPort: Send + Sync {
         PortAdmissionError,
     >;
 
-    /// Reserves capacity for one provenance trace root and bounded graph observation.
+    /// Reserves capacity for one administrative provenance trace root and bounded graph observation.
     fn reserve_trace_provenance<'a>(
         &'a self,
         control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            ProvenanceSelector,
+            (ProvenanceSelector, AdministrativeReadAuthorityV1),
             Option<AuthoritativeProvenanceSnapshot>,
             AuthoritativeReadError,
         >,
@@ -1643,7 +1697,7 @@ pub struct VectorProjectionRequest {
     k: u32,
     metric: DistanceMetric,
     predicates: Vec<riffdb_columnar::ColumnPredicate>,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
     minimum_epoch: Option<CommitSequence>,
     max_lag_ms: Option<u64>,
     max_lag_commits: Option<u64>,
@@ -1668,7 +1722,7 @@ impl VectorProjectionRequest {
         k: u32,
         metric: DistanceMetric,
         predicates: Vec<riffdb_columnar::ColumnPredicate>,
-        row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+        row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
         minimum_epoch: Option<CommitSequence>,
         max_lag_ms: Option<u64>,
     ) -> Self {
@@ -1759,10 +1813,8 @@ impl VectorProjectionRequest {
         &self.predicates
     }
     /// Current row-policy authority, when protected.
-    pub const fn row_policy(
-        &self,
-    ) -> Option<&riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>> {
-        self.row_policy.as_ref()
+    pub const fn row_policy(&self) -> &riffdb_types::OwnedCapacitySharedV1<PolicyScopedView> {
+        &self.row_policy
     }
     /// Optional causal lower frontier.
     pub const fn minimum_epoch(&self) -> Option<CommitSequence> {
@@ -1869,7 +1921,7 @@ pub struct ExactTextProjectionRequest {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
     needle: riffdb_types::ExactTextNeedleV1,
     filter_value: Option<CanonicalValue>,
     offset: u32,
@@ -1889,7 +1941,7 @@ impl ExactTextProjectionRequest {
         partition_key: PartitionKey,
         partition_value: CanonicalValue,
         policy_shape: ApplicationRoleHash,
-        row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+        row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
         needle: riffdb_types::ExactTextNeedleV1,
         filter_value: Option<CanonicalValue>,
         offset: u32,
@@ -1935,10 +1987,8 @@ impl ExactTextProjectionRequest {
     }
     /// Current compiler-owned row-policy authority, when this query is protected.
     #[must_use]
-    pub const fn row_policy(
-        &self,
-    ) -> Option<&riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>> {
-        self.row_policy.as_ref()
+    pub const fn row_policy(&self) -> &riffdb_types::OwnedCapacitySharedV1<PolicyScopedView> {
+        &self.row_policy
     }
     /// Bounded nonempty exact needle.
     #[must_use]
@@ -2219,7 +2269,7 @@ pub struct LongPatternProjectionRequest {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
     pattern: CompiledLongPatternV1,
     minimum_epoch: Option<CommitSequence>,
     pinned_epoch: Option<CommitSequence>,
@@ -2237,7 +2287,7 @@ impl LongPatternProjectionRequest {
         partition_key: PartitionKey,
         partition_value: CanonicalValue,
         policy_shape: ApplicationRoleHash,
-        row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+        row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
         pattern: CompiledLongPatternV1,
         minimum_epoch: Option<CommitSequence>,
         pinned_epoch: Option<CommitSequence>,
@@ -2306,10 +2356,8 @@ impl LongPatternProjectionRequest {
     }
     /// Current compiler-owned row policy, when protected.
     #[must_use]
-    pub const fn row_policy(
-        &self,
-    ) -> Option<&riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>> {
-        self.row_policy.as_ref()
+    pub const fn row_policy(&self) -> &riffdb_types::OwnedCapacitySharedV1<PolicyScopedView> {
+        &self.row_policy
     }
     /// Fully validated exact pattern machine.
     #[must_use]
@@ -2406,7 +2454,7 @@ pub struct TokenizedTextProjectionRequest {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
     query_text: String,
     query_vector: Option<Vec<f32>>,
     offset: u32,
@@ -2429,7 +2477,7 @@ impl TokenizedTextProjectionRequest {
         partition_key: PartitionKey,
         partition_value: CanonicalValue,
         policy_shape: ApplicationRoleHash,
-        row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+        row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
         query_text: String,
         offset: u32,
         limit: std::num::NonZeroU16,
@@ -2493,10 +2541,8 @@ impl TokenizedTextProjectionRequest {
     }
     /// Current compiler-owned row-policy authority, when protected.
     #[must_use]
-    pub const fn row_policy(
-        &self,
-    ) -> Option<&riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>> {
-        self.row_policy.as_ref()
+    pub const fn row_policy(&self) -> &riffdb_types::OwnedCapacitySharedV1<PolicyScopedView> {
+        &self.row_policy
     }
     /// Bounded text analyzed only by the compiled provider.
     #[must_use]
@@ -2564,7 +2610,7 @@ pub struct ExactPredicateProjectionRequest {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
     parameters: std::collections::BTreeMap<u16, ExactParameterValueV1>,
     member: ExactPredicateFamilyMemberV1,
     offset: u32,
@@ -2584,7 +2630,7 @@ impl ExactPredicateProjectionRequest {
         partition_key: PartitionKey,
         partition_value: CanonicalValue,
         policy_shape: ApplicationRoleHash,
-        row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+        row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
         parameters: std::collections::BTreeMap<u16, ExactParameterValueV1>,
         member: ExactPredicateFamilyMemberV1,
         offset: u32,
@@ -2634,10 +2680,8 @@ impl ExactPredicateProjectionRequest {
 
     #[doc(hidden)]
     #[must_use]
-    pub const fn row_policy(
-        &self,
-    ) -> Option<&riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>> {
-        self.row_policy.as_ref()
+    pub const fn row_policy(&self) -> &riffdb_types::OwnedCapacitySharedV1<PolicyScopedView> {
+        &self.row_policy
     }
 
     #[doc(hidden)]
@@ -2686,7 +2730,7 @@ pub struct NullableExactPredicateProjectionRequest {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
     parameters: std::collections::BTreeMap<u16, ExactParameterValueV1>,
     member: ExactPredicateFamilyMemberV1,
     offset: u32,
@@ -2706,7 +2750,7 @@ impl NullableExactPredicateProjectionRequest {
         partition_key: PartitionKey,
         partition_value: CanonicalValue,
         policy_shape: ApplicationRoleHash,
-        row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+        row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
         parameters: std::collections::BTreeMap<u16, ExactParameterValueV1>,
         member: ExactPredicateFamilyMemberV1,
         offset: u32,
@@ -2757,10 +2801,8 @@ impl NullableExactPredicateProjectionRequest {
 
     #[doc(hidden)]
     #[must_use]
-    pub const fn row_policy(
-        &self,
-    ) -> Option<&riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>> {
-        self.row_policy.as_ref()
+    pub const fn row_policy(&self) -> &riffdb_types::OwnedCapacitySharedV1<PolicyScopedView> {
+        &self.row_policy
     }
 
     #[doc(hidden)]

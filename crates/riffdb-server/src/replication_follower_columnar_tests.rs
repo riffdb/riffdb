@@ -868,7 +868,11 @@ fn embedding_request(
         2,
         riffdb_types::DistanceMetric::Cosine,
         Vec::new(),
-        None,
+        riffdb_types::OwnedCapacitySharedV1::new(
+            riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+                [definition.entity_type_id()],
+            ),
+        ),
         None,
         None,
     )

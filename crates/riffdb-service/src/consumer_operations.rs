@@ -18,10 +18,9 @@ use riffdb_contract_ir::ExecutionClass;
 use riffdb_errors::{ApplicationErrorCode, ValidationCode};
 use riffdb_errors::{ExecutionLimitResource, PublicError};
 use riffdb_policy::{
-    AuditClass, AuthorizedOperation, AuthorizedQueryRowPolicyContextV1, CommandExecutionClass,
-    Decision, EventConsumerOperationTarget, OperationRequest, OperationTenantScope,
-    OutputClassification, PartitionConstraint, resolve_authorized_contextual_row_policy_context,
-    resolve_authorized_event_row_policy_context,
+    AuditClass, AuthorizedOperation, CommandExecutionClass, Decision, EventConsumerOperationTarget,
+    OperationRequest, OperationTenantScope, OutputClassification, PartitionConstraint,
+    PolicyScopedView, resolve_contextual_row_authorities, resolve_event_row_authorities,
 };
 use riffdb_query_executor::{
     EventRankHiddenObservations, QueryExecutionRequest, QueryOwnedSnapshot,
@@ -872,28 +871,11 @@ pub enum EventConsumerPortRequest {
         /// Canonical invocation instant.
         observed_at: Timestamp,
         /// Current capability and compiled row-policy authority.
-        policy: AuthorizedQueryRowPolicyContextV1,
+        policy: PolicyScopedView,
     },
-    /// Validate one exact live lease without mutating durable consumer state.
+    /// Validate one exact live lease under a policy-scoped view without
+    /// mutating durable consumer state.
     ValidateLease {
-        /// Exact immutable consumer identity.
-        identity: EventConsumerPortIdentity,
-        /// Catalog-resolved stream partition.
-        partition_hash: PartitionKeyHash,
-        /// Leased event.
-        event_id: EventId,
-        /// Exact attempt number.
-        attempt: EventDeliveryAttempt,
-        /// Attempt-specific opaque token.
-        token: EventLeaseToken,
-        /// Restore fence.
-        history_incarnation: u64,
-        /// Canonical current time used for exclusive-expiry validation.
-        observed_at: Timestamp,
-    },
-    /// Validate one exact reaction lease together with current trigger-event
-    /// capability and row-policy authority.
-    ProtectedValidateLease {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
         /// Catalog-resolved stream partition.
@@ -908,37 +890,11 @@ pub enum EventConsumerPortRequest {
         history_incarnation: u64,
         /// Canonical current time used for exclusive-expiry validation.
         observed_at: Timestamp,
-        /// Shared server-resolved capability and compiled row-policy authority.
-        policy: std::sync::Arc<AuthorizedQueryRowPolicyContextV1>,
+        /// Shared server-resolved policy-scoped view.
+        policy: std::sync::Arc<PolicyScopedView>,
     },
-    /// Lease a catalog-selected window.
+    /// Atomically lease events visible under the resolved policy-scoped view.
     Lease {
-        /// Exact immutable consumer identity.
-        identity: EventConsumerPortIdentity,
-        /// Canonical selected-stream partition.
-        partition_hash: PartitionKeyHash,
-        /// Authoritative history incarnation observed for the selection.
-        history_incarnation: u64,
-        /// Canonical lease transition time.
-        observed_at: Timestamp,
-        /// Exclusive lease expiration.
-        expires_at: Timestamp,
-        /// Catalog-selected events in exact delivery order.
-        selected_events: Vec<EventId>,
-        /// Verified upper bound of an empty scanned prefix for bounded progress (F-123).
-        scanned_upper: Option<EventId>,
-        /// Fresh opaque tokens corresponding one-to-one with selected events.
-        tokens: Vec<EventLeaseToken>,
-        /// Maximum events that may be returned by this lease operation.
-        batch_limit: u8,
-        /// Maximum concurrent live leases for this consumer.
-        in_flight_limit: u8,
-        /// Prepare a nonempty contextual delivery instead of committing its lease.
-        prepare_contextual: bool,
-    },
-    /// Atomically filter one compiler-anchored window and lease only events
-    /// visible under transaction-current row policy.
-    ProtectedLease {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
         /// Catalog-resolved stream partition.
@@ -967,8 +923,8 @@ pub enum EventConsumerPortRequest {
         in_flight_limit: u8,
         /// Prepare a nonempty contextual delivery instead of committing its lease.
         prepare_contextual: bool,
-        /// Move-only current capability and compiled row-policy authority.
-        policy: AuthorizedQueryRowPolicyContextV1,
+        /// Move-only policy-scoped view resolved for this pull.
+        policy: PolicyScopedView,
     },
     /// Commit the exact candidate after successful shared-snapshot hydration.
     CommitHydratedLease {
@@ -977,47 +933,8 @@ pub enum EventConsumerPortRequest {
         /// Move-only hydration and lease preparation evidence.
         proof: Box<HydratedConsumerPortLease>,
     },
-    /// Acknowledge only if the leased event remains visible under
-    /// transaction-current capability and row-policy authority.
-    ProtectedAcknowledge {
-        /// Exact immutable consumer identity.
-        identity: EventConsumerPortIdentity,
-        /// Event whose lease is acknowledged.
-        event_id: EventId,
-        /// Opaque token proving ownership of the live lease.
-        token: EventLeaseToken,
-        /// Authoritative history incarnation used for prefix validation.
-        history_incarnation: u64,
-        /// Canonical acknowledgement transition time.
-        observed_at: Timestamp,
-        /// Catalog-proven selected prefix ending at the acknowledged event.
-        selected_prefix: Vec<EventId>,
-        /// Policy observations already spent resolving the public rank.
-        rank_observations: EventRankHiddenObservations,
-        /// Move-only current capability and compiled row-policy authority.
-        policy: AuthorizedQueryRowPolicyContextV1,
-    },
-    /// Negative acknowledge only if the leased event remains visible under
-    /// transaction-current capability and row-policy authority.
-    ProtectedNegativeAcknowledge {
-        /// Exact immutable consumer identity.
-        identity: EventConsumerPortIdentity,
-        /// Event whose lease is negatively acknowledged.
-        event_id: EventId,
-        /// Opaque token proving ownership of the live lease.
-        token: EventLeaseToken,
-        /// Canonical negative-acknowledgement transition time.
-        observed_at: Timestamp,
-        /// Earliest canonical instant at which redelivery is eligible.
-        eligible_at: Timestamp,
-        /// Catalog-proven selected prefix ending at the rejected event.
-        selected_prefix: Vec<EventId>,
-        /// Policy observations already spent resolving the public rank.
-        rank_observations: EventRankHiddenObservations,
-        /// Move-only current capability and compiled row-policy authority.
-        policy: AuthorizedQueryRowPolicyContextV1,
-    },
-    /// Acknowledge with selected-prefix evidence.
+    /// Acknowledge with selected-prefix evidence under the resolved
+    /// policy-scoped view.
     Acknowledge {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
@@ -1031,6 +948,10 @@ pub enum EventConsumerPortRequest {
         observed_at: Timestamp,
         /// Catalog-proven selected prefix ending at the acknowledged event.
         selected_prefix: Vec<EventId>,
+        /// For protected leases, policy observations already spent resolving the public rank.
+        rank_observations: Option<EventRankHiddenObservations>,
+        /// Move-only policy-scoped view resolved for this acknowledgement.
+        policy: PolicyScopedView,
     },
     /// Acknowledge 1 to 64 leases as one net transition together with its
     /// `Started` and `Succeeded` service-audit pair (`ADR-0421` decisions 2 to
@@ -1053,15 +974,15 @@ pub enum EventConsumerPortRequest {
         selected_prefix: Vec<EventId>,
         /// For protected leases, hidden observations from their rank lookups.
         rank_observations: Option<EventRankHiddenObservations>,
-        /// For a row-policy-protected consumer, move-only current capability
-        /// and compiled row-policy authority.
-        policy: Option<AuthorizedQueryRowPolicyContextV1>,
+        /// Move-only policy-scoped view resolved for this batch.
+        policy: PolicyScopedView,
         /// Checked `Started` audit input for this acknowledgement.
         started_audit: Box<dyn riffdb_commit::AdministrationAuditInputView>,
         /// Checked `Succeeded` audit input for this acknowledgement.
         succeeded_audit: Box<dyn riffdb_commit::AdministrationAuditInputView>,
     },
-    /// Negative acknowledgement with selected-prefix evidence.
+    /// Negative acknowledgement with selected-prefix evidence under the
+    /// resolved policy-scoped view.
     NegativeAcknowledge {
         /// Exact immutable consumer identity.
         identity: EventConsumerPortIdentity,
@@ -1075,6 +996,10 @@ pub enum EventConsumerPortRequest {
         eligible_at: Timestamp,
         /// Catalog-proven selected prefix ending at the rejected event.
         selected_prefix: Vec<EventId>,
+        /// For protected leases, policy observations already spent resolving the public rank.
+        rank_observations: Option<EventRankHiddenObservations>,
+        /// Move-only policy-scoped view resolved for this negative acknowledgement.
+        policy: PolicyScopedView,
     },
     /// Seek after service-side stream membership proof.
     Seek {
@@ -1096,12 +1021,8 @@ impl EventConsumerPortRequest {
             Self::Inspect { identity }
             | Self::MapVisiblePositions { identity, .. }
             | Self::ValidateLease { identity, .. }
-            | Self::ProtectedValidateLease { identity, .. }
             | Self::Lease { identity, .. }
-            | Self::ProtectedLease { identity, .. }
             | Self::CommitHydratedLease { identity, .. }
-            | Self::ProtectedAcknowledge { identity, .. }
-            | Self::ProtectedNegativeAcknowledge { identity, .. }
             | Self::Acknowledge { identity, .. }
             | Self::AcknowledgeBatch { identity, .. }
             | Self::NegativeAcknowledge { identity, .. }
@@ -2302,15 +2223,12 @@ async fn submit_protected_consumer_lease(
     refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
-    let policy = resolve_authorized_event_row_policy_context(
-        &authorization,
-        prepared.pinned_bundle.bundle(),
-        entities,
-    )
-    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
-    .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+    let (authorities, token) =
+        resolve_event_row_authorities(&authorization, prepared.pinned_bundle.bundle(), entities)
+            .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
+    let policy = PolicyScopedView::new(authorities, token);
     let receipt = permit
-        .submit(EventConsumerPortRequest::ProtectedLease {
+        .submit(EventConsumerPortRequest::Lease {
             identity: prepared.port_identity_for(context, &authorization),
             partition_hash: prepared.partition_hash,
             history_incarnation: service.identity.history_incarnation(),
@@ -2349,7 +2267,7 @@ async fn submit_protected_consumer_lease(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn submit_protected_consumer_resolution(
+async fn submit_consumer_resolution(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     begun: &BegunInvocation,
@@ -2360,7 +2278,7 @@ async fn submit_protected_consumer_resolution(
     history_incarnation: u64,
     observed_at: Timestamp,
     selected_prefix: Vec<EventId>,
-    rank_observations: EventRankHiddenObservations,
+    rank_observations: Option<EventRankHiddenObservations>,
     eligible_at: Option<Timestamp>,
 ) -> ServiceResult<EventConsumerPortResponse> {
     let operation = begun.initial_authorization().operation();
@@ -2380,15 +2298,15 @@ async fn submit_protected_consumer_resolution(
     refresh_consumer_catalog(service, context, prepared).await?;
     let authorization = begun.reauthorize(service, context).await?;
     ensure_consumer_authorization(service, &authorization, operation, prepared)?;
-    let policy = resolve_authorized_event_row_policy_context(
-        &authorization,
-        prepared.pinned_bundle.bundle(),
-        entities,
-    )
-    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
-    .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+    let (authorities, view_token) =
+        resolve_event_row_authorities(&authorization, prepared.pinned_bundle.bundle(), entities)
+            .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
+    let policy = PolicyScopedView::new(authorities, view_token);
+    if policy.has_row_policy_grant() != rank_observations.is_some() {
+        return Err(service.internal_failure(operation, InternalDefect::ProofMismatch));
+    }
     let request = match eligible_at {
-        None => EventConsumerPortRequest::ProtectedAcknowledge {
+        None => EventConsumerPortRequest::Acknowledge {
             identity: prepared.port_identity_for(context, &authorization),
             event_id,
             token,
@@ -2398,7 +2316,7 @@ async fn submit_protected_consumer_resolution(
             rank_observations,
             policy,
         },
-        Some(eligible_at) => EventConsumerPortRequest::ProtectedNegativeAcknowledge {
+        Some(eligible_at) => EventConsumerPortRequest::NegativeAcknowledge {
             identity: prepared.port_identity_for(context, &authorization),
             event_id,
             token,
@@ -2718,30 +2636,37 @@ async fn consume_dispatch(
             )
             .await
         } else {
-            let identity = prepared.port_identity_for(&context, begun.initial_authorization());
-            let partition_hash = prepared.partition_hash;
-            submit_consumer_mutation(
+            let entities = match prepared.resolve_stream() {
+                Ok(stream) => stream.policy_anchor_entities(),
+                Err(failure) => {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            };
+            let scanned_upper = event_ids
+                .is_empty()
+                .then(|| window.observed_upper())
+                .flatten();
+            submit_protected_consumer_lease(
                 &service,
                 &context,
                 &begun,
                 &mut prepared,
-                EventConsumerPortRequest::Lease {
-                    identity,
-                    partition_hash,
-                    history_incarnation: service.identity.history_incarnation(),
-                    observed_at,
-                    expires_at,
-                    scanned_upper: event_ids
-                        .is_empty()
-                        .then(|| window.observed_upper())
-                        .flatten(),
-                    selected_events: event_ids,
-                    tokens,
-                    batch_limit,
-                    in_flight_limit,
-                    prepare_contextual: operation
-                        == ServiceOperationV1::ConsumeContextualSubscription,
-                },
+                &entities,
+                observed_at,
+                expires_at,
+                window
+                    .events()
+                    .iter()
+                    .map(|event| (event.event_id(), event.causing_event_id()))
+                    .collect(),
+                None,
+                ProtectedEventDeliveryProgressV1::default(),
+                scanned_upper,
+                remaining_hidden,
+                tokens,
+                batch_limit,
+                in_flight_limit,
+                operation == ServiceOperationV1::ConsumeContextualSubscription,
             )
             .await
         };
@@ -3322,7 +3247,7 @@ async fn hydrate_contextual_delivery(
         .collect::<Vec<_>>();
     hydration_entities.sort_unstable();
     hydration_entities.dedup();
-    let row_policy = resolve_authorized_contextual_row_policy_context(
+    let (authorities, view_token) = resolve_contextual_row_authorities(
         authorization,
         prepared.pinned_bundle.bundle(),
         &hydration_entities,
@@ -3331,6 +3256,7 @@ async fn hydrate_contextual_delivery(
         service
             .row_policy_resolution_failure(ServiceOperationV1::ConsumeContextualSubscription, error)
     })?;
+    let row_policy = PolicyScopedView::new(authorities, view_token);
     let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
         service.internal_failure(
             ServiceOperationV1::ConsumeContextualSubscription,
@@ -3345,13 +3271,9 @@ async fn hydrate_contextual_delivery(
         .collect::<BTreeMap<_, _>>();
     // A policy's relationship evidence can change membership through another
     // entity type in any partition, so those types are read whole.
-    let mut read_scopes = row_policy
+    let mut read_scopes = hydration_entities
         .iter()
-        .flat_map(|policy| {
-            hydration_entities
-                .iter()
-                .flat_map(|entity| policy.internal_relationship_entities(*entity))
-        })
+        .flat_map(|entity| row_policy.internal_relationship_entities(*entity))
         .map(|entity| (entity, None))
         .collect::<Vec<_>>();
     let mut items = Vec::with_capacity(consumed.len());
@@ -3392,10 +3314,7 @@ async fn hydrate_contextual_delivery(
                 QueryExecutionRequest::new(program.as_ref(), parameters)
             })
             .collect::<Vec<_>>();
-        let executed = match row_policy.as_ref() {
-            Some(policy) => executor.execute_policy_query_group(&requests, policy),
-            None => executor.execute_query_group(&requests),
-        };
+        let executed = executor.execute_query_group(&requests, &row_policy);
         let snapshots = match executed {
             Ok(snapshots) => snapshots,
             Err(riffdb_query_executor::QueryExecutionError::HiddenWorkCeiling) => {
@@ -3814,12 +3733,12 @@ pub(crate) async fn execute_contextual_reaction_operation(
         &prepared,
     )?;
     let stream_entities = prepared.resolve_stream()?.policy_anchor_entities();
-    let row_policy = match resolve_authorized_event_row_policy_context(
+    let (authorities, view_token) = match resolve_event_row_authorities(
         &authorization,
         prepared.pinned_bundle.bundle(),
         &stream_entities,
     ) {
-        Ok(row_policy) => row_policy,
+        Ok(resolved) => resolved,
         Err(error) => {
             let failure = service.row_policy_resolution_failure(
                 ServiceOperationV1::ExecuteContextualReaction,
@@ -3828,6 +3747,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
             return Err(finish_failure(&service, &context, &begun, failure).await);
         }
     };
+    let row_policy = std::sync::Arc::new(PolicyScopedView::new(authorities, view_token));
     let observed_at = service
         .providers
         .consumer_clock
@@ -3840,27 +3760,15 @@ pub(crate) async fn execute_contextual_reaction_operation(
         })?
         .now()
         .map_err(|_| PublicError::storage_unavailable())?;
-    let row_policy = row_policy.map(std::sync::Arc::new);
-    let validation_request = match row_policy.clone() {
-        Some(policy) => EventConsumerPortRequest::ProtectedValidateLease {
-            identity: prepared.port_identity_for(&context, &authorization),
-            partition_hash: prepared.partition_hash,
-            event_id: claims.event_id(),
-            attempt: claims.attempt(),
-            token: claims.lease_token(),
-            history_incarnation: claims.history_incarnation(),
-            observed_at,
-            policy,
-        },
-        None => EventConsumerPortRequest::ValidateLease {
-            identity: prepared.port_identity_for(&context, &authorization),
-            partition_hash: prepared.partition_hash,
-            event_id: claims.event_id(),
-            attempt: claims.attempt(),
-            token: claims.lease_token(),
-            history_incarnation: claims.history_incarnation(),
-            observed_at,
-        },
+    let validation_request = EventConsumerPortRequest::ValidateLease {
+        identity: prepared.port_identity_for(&context, &authorization),
+        partition_hash: prepared.partition_hash,
+        event_id: claims.event_id(),
+        attempt: claims.attempt(),
+        token: claims.lease_token(),
+        history_incarnation: claims.history_incarnation(),
+        observed_at,
+        policy: std::sync::Arc::clone(&row_policy),
     };
     let validation = submit_consumer_mutation(
         &service,
@@ -3904,7 +3812,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
     )?;
     #[cfg(feature = "test-fixtures")]
     if admit_new
-        && row_policy.is_some()
+        && row_policy.has_row_policy_grant()
         && let Some(probe) = BEFORE_PROTECTED_REACTION_COMMAND.get()
     {
         probe();
@@ -3912,7 +3820,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
     let mode = crate::command_operations::CommandInvocationMode::Contextual {
         causation: crate::command_operations::TrustedCommandCausation {
             causing_event_id: claims.event_id(),
-            policy: row_policy,
+            policy: row_policy.has_row_policy_grant().then_some(row_policy),
             partition: prepared.partition_hash,
             observed_at,
             root_request_id: claims.root_request_id(),
@@ -4011,15 +3919,19 @@ fn resolve_consumer_position_policy(
     prepared: &PreparedConsumer,
     authorization: &AuthorizedOperation,
     operation: ServiceOperationV1,
-) -> ServiceResult<AuthorizedQueryRowPolicyContextV1> {
+) -> ServiceResult<PolicyScopedView> {
     let stream_entities = prepared.resolve_stream()?.policy_anchor_entities();
-    resolve_authorized_event_row_policy_context(
+    let (authorities, token) = resolve_event_row_authorities(
         authorization,
         prepared.pinned_bundle.bundle(),
         &stream_entities,
     )
-    .map_err(|error| service.row_policy_resolution_failure(operation, error))?
-    .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))
+    .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
+    let view = PolicyScopedView::new(authorities, token);
+    if !view.has_row_policy_grant() {
+        return Err(service.internal_failure(operation, InternalDefect::ProofMismatch));
+    }
+    Ok(view)
 }
 
 async fn map_visible_consumer_positions(
@@ -4180,7 +4092,7 @@ async fn acknowledge(
                     return Err(finish_failure(&service, &context, &begun, failure).await);
                 }
             };
-        submit_protected_consumer_resolution(
+        submit_consumer_resolution(
             &service,
             &context,
             &begun,
@@ -4191,30 +4103,32 @@ async fn acknowledge(
             history_incarnation,
             observed_at,
             selected_prefix,
-            rank_observations,
+            Some(rank_observations),
             eligible_at,
         )
         .await
     } else {
-        let port_request = match eligible_at {
-            None => EventConsumerPortRequest::Acknowledge {
-                identity: prepared.port_identity_for(&context, begun.initial_authorization()),
-                event_id,
-                token,
-                history_incarnation,
-                observed_at,
-                selected_prefix,
-            },
-            Some(eligible_at) => EventConsumerPortRequest::NegativeAcknowledge {
-                identity: prepared.port_identity_for(&context, begun.initial_authorization()),
-                event_id,
-                token,
-                observed_at,
-                eligible_at,
-                selected_prefix,
-            },
+        let entities = match prepared.resolve_stream() {
+            Ok(stream) => stream.policy_anchor_entities(),
+            Err(failure) => {
+                return Err(finish_failure(&service, &context, &begun, failure).await);
+            }
         };
-        submit_consumer_mutation(&service, &context, &begun, &mut prepared, port_request).await
+        submit_consumer_resolution(
+            &service,
+            &context,
+            &begun,
+            &mut prepared,
+            &entities,
+            event_id,
+            token,
+            history_incarnation,
+            observed_at,
+            selected_prefix,
+            None,
+            eligible_at,
+        )
+        .await
     };
     finish_mutation_response(&service, &context, &begun, response).await
 }
@@ -4513,20 +4427,23 @@ async fn submit_consumer_acknowledgement_batch(
     if identity.principal.is_some() != protected_entities.is_some() {
         return Err(PublicError::authorization_denied().into());
     }
-    let policy = match protected_entities
-        .filter(|_| observation == EventConsumerAcknowledgementObservation::Present)
-    {
-        None => None,
-        Some(entities) => Some(
-            resolve_authorized_event_row_policy_context(
-                &authorization,
-                prepared.pinned_bundle.bundle(),
-                entities,
-            )
-            .map_err(|error| service.row_policy_resolution_failure(operation, error))?
-            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
-        ),
+    let stream_entities = match protected_entities {
+        Some(entities) => entities.to_vec(),
+        None => prepared.resolve_stream()?.policy_anchor_entities(),
     };
+    let (authorities, view_token) = resolve_event_row_authorities(
+        &authorization,
+        prepared.pinned_bundle.bundle(),
+        &stream_entities,
+    )
+    .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
+    let policy = PolicyScopedView::new(authorities, view_token);
+    if protected_entities.is_some()
+        && observation == EventConsumerAcknowledgementObservation::Present
+        && !policy.has_row_policy_grant()
+    {
+        return Err(service.internal_failure(operation, InternalDefect::ProofMismatch));
+    }
     let started_audit = Box::new(
         begun
             .compound_started_input(context)

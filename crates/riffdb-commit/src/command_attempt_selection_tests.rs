@@ -176,7 +176,7 @@ fn relationship_policy_source() -> String {
 
 /// A current capability whose row-policy grant binds `SlotAccess` for read and
 /// update, resolved into the command lane's policy context.
-fn relationship_policy_context(state: &PendingCommandAttempts) -> riffdb_policy::AuthorizedCommandRowPolicyContextV1 {
+fn relationship_policy_context(state: &PendingCommandAttempts) -> riffdb_policy::CommandPolicyView {
     use riffdb_policy::{AgentSessionAdmissionPolicy, AuthorizationClock, AuthorizationClockError, CommandExecutionClass, CurrentAuthorizer, Decision, NoopAuthorizationTelemetry, OperationRequest, UntrustedInvocationClaims};
     use riffdb_testkit::authorization::{AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes};
     use riffdb_types::{ApplicationRoleHash, Audience, CapabilityGrantV1, CapabilityPermissionV1, CapabilityPermissionsV1, CapabilityPrincipalFactsV1, CapabilityRowPolicyBindingV1, CapabilityRowPolicyGrantV1, CapabilityRowPolicyOperationV1, PartitionScopeV1, RowPolicyName};
@@ -235,9 +235,11 @@ fn relationship_policy_context(state: &PendingCommandAttempts) -> riffdb_policy:
     let authorization = proof
         .into_command_execution(UntrustedInvocationClaims::new(None, None, None, None, None), AgentSessionAdmissionPolicy::Discard)
         .expect("command authorization");
-    riffdb_policy::resolve_authorized_command_row_policy_context(&authorization, bundle)
-        .expect("resolved policy")
-        .expect("protected command")
+    let (authorities, token) = riffdb_policy::resolve_command_row_authorities(&authorization, bundle)
+        .expect("resolved policy");
+    let view = riffdb_policy::CommandPolicyView::new(authorities, token);
+    assert!(view.is_protected());
+    view
 }
 
 // req: RAP-009, RAP-011
@@ -245,7 +247,7 @@ fn relationship_policy_context(state: &PendingCommandAttempts) -> riffdb_policy:
 fn a_relationship_plan_defect_at_commit_is_an_integrity_failure_never_a_denial() {
     let (mut state, snapshot) = selection_fixture_from_source(&relationship_policy_source(), Some(8), None);
     let context = relationship_policy_context(&state);
-    state.core.row_policy = Some(context.test_fixture_without_relationship_plans());
+    state.core.row_policy = context.test_fixture_without_relationship_plans();
     let keys = state.raw_conflict_keys.clone();
     let current = TransactionCurrentState::new(&snapshot.validation_request(), snapshot.bindings().to_vec(), vec![], vec![CurrentRangeObservation::new(snapshot.ranges()[0].target().clone(), snapshot.ranges()[0].epoch())]).expect("current");
     let conflicts = manager();
@@ -290,11 +292,11 @@ fn a_relationship_plan_defect_before_a_selected_row_fault_is_an_integrity_failur
     let context = relationship_policy_context(&state);
     let current = TransactionCurrentState::new(&snapshot.validation_request(), snapshot.bindings().to_vec(), vec![], vec![CurrentRangeObservation::new(snapshot.ranges()[0].target().clone(), snapshot.ranges()[0].epoch())]).expect("current");
     // A sound plan derives its lookups and reads their evidence.
-    let sound = crate::command_selection_policy::check_fault(&state.resolved_plan, Some(&context), &PolicyReadMarker, &current);
+    let sound = crate::command_selection_policy::check_fault(&state.resolved_plan, &context, &PolicyReadMarker, &current);
     assert_eq!(sound.expect_err("evidence read").kind(), StorageErrorKind::Unavailable);
     // A plan defect is an integrity failure, not a row the policy hides.
     let defect = context.test_fixture_without_relationship_plans();
-    let decision = crate::command_selection_policy::check_fault(&state.resolved_plan, Some(&defect), &PolicyReadMarker, &current);
+    let decision = crate::command_selection_policy::check_fault(&state.resolved_plan, &defect, &PolicyReadMarker, &current);
     assert_eq!(
         decision.map_err(|error| error.kind()),
         Err(StorageErrorKind::InvariantViolation),
@@ -347,7 +349,7 @@ fn a_selected_row_fault_whose_candidate_became_hidden_reports_changed_never_deni
     let (state, snapshot) =
         selection_fixture_from_source(&relationship_policy_source(), Some(8), None);
     let context = relationship_policy_context(&state);
-    let authority = context.internal_authority();
+    let authority = context.protected_context().expect("protected").internal_authority();
     let principal = authority.internal_principal();
     let plan = state.resolved_plan.plan();
     let reference = state.resolved_plan.reference();
@@ -404,7 +406,7 @@ fn a_selected_row_fault_whose_candidate_became_hidden_reports_changed_never_deni
     assert_eq!(
         crate::command_selection_policy::check_fault(
             &state.resolved_plan,
-            Some(&context),
+            &context,
             &FaultPolicyEvidence {
                 capability: Some(stored_capability.clone()),
                 exists: true,
@@ -417,7 +419,7 @@ fn a_selected_row_fault_whose_candidate_became_hidden_reports_changed_never_deni
     assert_eq!(
         crate::command_selection_policy::check_fault(
             &state.resolved_plan,
-            Some(&context),
+            &context,
             &FaultPolicyEvidence {
                 capability: Some(stored_capability),
                 exists: false,
@@ -430,7 +432,7 @@ fn a_selected_row_fault_whose_candidate_became_hidden_reports_changed_never_deni
     assert_eq!(
         crate::command_selection_policy::check_fault(
             &state.resolved_plan,
-            Some(&context),
+            &context,
             &FaultPolicyEvidence {
                 capability: None,
                 exists: true,
@@ -454,16 +456,17 @@ fn a_command_row_that_does_not_fit_the_plan_is_an_integrity_failure_never_a_deni
         _ => None,
     }).expect("selected slot row");
     let update = riffdb_contract_ir::RowPolicyOperationV1::Update;
+    let policy = context.protected_context().expect("protected");
     // The sound transition derives one relationship lookup for each of its
     // current and successor rows.
-    assert_eq!(context.relationship_lookups(slot.id(), update, Some(&row), Some(&row)).map(|lookups| lookups.len()), Ok(2));
+    assert_eq!(policy.relationship_lookups(slot.id(), update, Some(&row), Some(&row)).map(|lookups| lookups.len()), Ok(2));
     // A row without the field its probe reads, and an update without its
     // successor, are defects in how the request was built, not denials.
     let holder = slot.record().fields().iter().find(|field| field.name() == "holder").expect("holder").id();
     let truncated = riffdb_types::CanonicalRecord::new(row.fields().iter().filter(|(field, _)| *field != holder).cloned().collect()).expect("truncated row");
     for (current, successor) in [(Some(&truncated), Some(&truncated)), (Some(&row), None)] {
         assert_eq!(
-            context.relationship_lookups(slot.id(), update, current, successor).map(|lookups| lookups.len()),
+            policy.relationship_lookups(slot.id(), update, current, successor).map(|lookups| lookups.len()),
             Err(riffdb_policy::CommandRowPolicyContextErrorV1::InvalidRelationshipPlan),
             "a malformed transition must be an integrity failure at commit, never a policy denial"
         );

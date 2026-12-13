@@ -8,8 +8,8 @@ use riffdb_contract_ir::{BindingMode, ExecutionClass};
 use riffdb_idempotency::PreparedIdempotencyRecheckV1;
 use riffdb_invariant::InputDerivedCommandFacts;
 use riffdb_policy::{
-    AuthorizedCommandExecution, AuthorizedCommandRowPolicyContextV1, CommandExecutionClass,
-    resolve_authorized_command_row_policy_context,
+    AuthorizedCommandExecution, CommandExecutionClass, CommandPolicyView, PolicyScopedView,
+    resolve_command_row_authorities,
 };
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, CommandId, DatabaseId, Environment, RequestId,
@@ -246,7 +246,7 @@ pub struct CommandExecutionPreparation {
     idempotency: PreparedIdempotencyRecheckV1,
     input_facts: InputDerivedCommandFacts,
     authorization: AuthorizedCommandExecution,
-    row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    row_policy: CommandPolicyView,
     request_id: RequestId,
     ingress: ServiceIngressKindV1,
     control: CommandRequestControl,
@@ -380,11 +380,14 @@ impl CommandExecutionPreparation {
         ) {
             return Err(CommandExecutionPreparationError::proof_mismatch());
         }
-        let row_policy = resolve_authorized_command_row_policy_context(
-            &authorization,
-            resolved_plan.bundle().bundle(),
-        )
-        .map_err(|_| CommandExecutionPreparationError::proof_mismatch())?;
+        let (authorities, token) =
+            resolve_command_row_authorities(&authorization, resolved_plan.bundle().bundle())
+                .map_err(|_| CommandExecutionPreparationError::proof_mismatch())?;
+        let row_policy = CommandPolicyView::new(authorities, token);
+        #[cfg(feature = "test-fixtures")]
+        if riffdb_policy::defect_fixture::fire_request_defect_for_command(&row_policy) {
+            return Err(CommandExecutionPreparationError::proof_mismatch());
+        }
 
         Ok(Self {
             resolved_plan,
@@ -450,12 +453,11 @@ impl CommandExecutionPreparation {
         {
             return Err(CommandExecutionPreparationError::proof_mismatch());
         }
-        let row_policy = resolve_authorized_command_row_policy_context(
-            &authorization,
-            resolved_plan.bundle().bundle(),
-        )
-        .map_err(|_| CommandExecutionPreparationError::proof_mismatch())?;
-        if row_policy.is_none() {
+        let (authorities, token) =
+            resolve_command_row_authorities(&authorization, resolved_plan.bundle().bundle())
+                .map_err(|_| CommandExecutionPreparationError::proof_mismatch())?;
+        let row_policy = CommandPolicyView::new(authorities, token);
+        if !row_policy.is_protected() {
             return Err(CommandExecutionPreparationError::proof_mismatch());
         }
 
@@ -561,7 +563,7 @@ impl CommandExecutionPreparation {
         root_request_id: RequestId,
         partition: riffdb_types::PartitionKeyHash,
         observed_at: riffdb_types::Timestamp,
-        policy: std::sync::Arc<riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        policy: std::sync::Arc<PolicyScopedView>,
         trigger_bundle: &riffdb_catalog::ValidatedContractBundle,
     ) -> Result<Self, CommandExecutionPreparationError> {
         let mut preparation =
@@ -637,7 +639,7 @@ pub(crate) struct ProtectedCausePolicy {
     pub(crate) partition: riffdb_types::PartitionKeyHash,
     pub(crate) observed_at: riffdb_types::Timestamp,
     pub(crate) trigger_bundle: riffdb_storage_api::DurableKeySchemaBindingV1,
-    pub(crate) policy: std::sync::Arc<riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+    pub(crate) policy: std::sync::Arc<PolicyScopedView>,
 }
 
 pub(crate) struct CommandExecutionPreparationParts {
@@ -646,7 +648,7 @@ pub(crate) struct CommandExecutionPreparationParts {
     pub(crate) idempotency: PreparedIdempotencyRecheckV1,
     pub(crate) input_facts: InputDerivedCommandFacts,
     pub(crate) authorization: AuthorizedCommandExecution,
-    pub(crate) row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    pub(crate) row_policy: CommandPolicyView,
     pub(crate) request_id: RequestId,
     pub(crate) deadline: Instant,
     pub(crate) cancellation: CancellationToken,

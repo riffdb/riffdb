@@ -67,7 +67,7 @@ impl SourceRowsWork {
     }
     pub(super) fn reserve_policy(
         &mut self,
-        policy: &riffdb_policy::AuthorizedQueryRowPolicyContextV1,
+        policy: &riffdb_policy::PolicyScopedView,
         entity: riffdb_types::EntityTypeId,
         row: &riffdb_types::CanonicalRecord,
     ) -> Result<(), RebuildFailure> {

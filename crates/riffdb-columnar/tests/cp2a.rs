@@ -846,6 +846,9 @@ fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
             panic!("row query returns rows");
         };
         assert_eq!(full.rows.len(), 15, "priorities 1..=3 of twenty tickets");
+        let admission = AuthorizedProjectedRowAdmissionV1::test_unprotected_fixture(
+            engine.definition().entity_type_id(),
+        );
         for view in [&snapshot, &slice] {
             let mut paged = Vec::new();
             let mut after = None;
@@ -854,7 +857,7 @@ fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
                     engine.definition(),
                     view,
                     &request(Some(4)),
-                    None,
+                    &admission,
                     after.as_ref(),
                 )
                 .expect("page");
@@ -870,6 +873,9 @@ fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
         }
     }
 
+    let admission = AuthorizedProjectedRowAdmissionV1::test_unprotected_fixture(
+        engine.definition().entity_type_id(),
+    );
     let by_status = ColumnarQueryRequest {
         org_scope: CanonicalValue::Uuid(org),
         select: Vec::new(),
@@ -883,10 +889,11 @@ fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
         aggregate: None,
         budget: QueryBudget::default(),
     };
-    let position = query_snapshot_page(engine.definition(), &snapshot, &by_status, None, None)
-        .expect("one row")
-        .positions
-        .remove(0);
+    let position =
+        query_snapshot_page(engine.definition(), &snapshot, &by_status, &admission, None)
+            .expect("one row")
+            .positions
+            .remove(0);
     let unordered = ColumnarQueryRequest {
         order: Vec::new(),
         ..by_status
@@ -896,7 +903,7 @@ fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
             engine.definition(),
             &snapshot,
             &unordered,
-            None,
+            &admission,
             Some(&position)
         ),
         Err(QueryError::PagePositionMismatch)
@@ -913,7 +920,7 @@ fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
             engine.definition(),
             &snapshot,
             &by_priority,
-            None,
+            &admission,
             Some(&position)
         ),
         Err(QueryError::PagePositionMismatch),

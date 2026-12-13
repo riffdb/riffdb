@@ -4607,7 +4607,9 @@ mod tests {
             None,
             NonZeroU16::new(1).expect("limit"),
         );
-        let snapshot = QueryExecutionPort::inspect_vector_evidence(&ports, &request, None)
+        let policy =
+            riffdb_policy::PolicyScopedView::test_unprotected_fixture([target.entity_type()]);
+        let snapshot = QueryExecutionPort::inspect_vector_evidence(&ports, &request, &policy)
             .expect("inspect snapshot");
         assert_eq!(snapshot.total_entities(), 2);
         assert_eq!(snapshot.stale_entities(), 2);
@@ -4618,7 +4620,11 @@ mod tests {
         assert_eq!(snapshot.candidates().len(), 1);
         assert!(!snapshot.exact_end());
         assert!(snapshot.continuation().is_some());
-        assert!(snapshot.admission().is_none());
+        assert!(
+            snapshot
+                .admission()
+                .is_some_and(riffdb_policy::AuthorizedProjectedRowAdmissionV1::is_unprotected)
+        );
     }
 
     fn generation_target(index: u32) -> PartitionIndexTarget {

@@ -74,7 +74,7 @@ impl QueryReadView for ExpansionView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Err(())
     }
@@ -83,7 +83,7 @@ impl QueryReadView for ExpansionView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         Err(())
     }
@@ -95,7 +95,7 @@ impl QueryReadView for ExpansionView {
         limit: u64,
         _after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         let parent = predicates.iter().find_map(|predicate| {
             (predicate.field() == "parent_id").then(|| match predicate.value() {
@@ -134,7 +134,7 @@ impl QueryReadView for ExpansionView {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         Err(())
     }
@@ -198,8 +198,12 @@ fn expansion_completes_every_driver_before_release_or_refuses_whole() {
         .expect("expansion step");
     assert_eq!(expansion.selected_fields(), &["child_id", "created"]);
     assert_eq!(expansion.result_names(), &["children"]);
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
     let mut view = ExpansionView::default();
-    let snapshot = execute_in_snapshot(&program, &parameters(), &mut view).expect("expansion");
+    let snapshot =
+        execute_in_snapshot(&program, &parameters(), &mut view, &policy).expect("expansion");
     let QueryResultValue::Many(parents) = &snapshot.fields()["parents"] else {
         panic!("parents must retain many cardinality");
     };
@@ -223,7 +227,7 @@ fn expansion_completes_every_driver_before_release_or_refuses_whole() {
         ..ExpansionView::default()
     };
     assert_eq!(
-        execute_in_snapshot(&program, &parameters(), &mut overflow),
+        execute_in_snapshot(&program, &parameters(), &mut overflow, &policy),
         Err(QueryExecutionError::BoundExceeded),
         "a late driver overflow releases no partial snapshot",
     );
@@ -233,7 +237,7 @@ fn expansion_completes_every_driver_before_release_or_refuses_whole() {
         ..ExpansionView::default()
     };
     assert_eq!(
-        execute_in_snapshot(&program, &parameters(), &mut concurrent_mutation),
+        execute_in_snapshot(&program, &parameters(), &mut concurrent_mutation, &policy),
         Err(QueryExecutionError::BackendIntegrity),
         "mixed index epochs cannot release a cross-snapshot expansion",
     );

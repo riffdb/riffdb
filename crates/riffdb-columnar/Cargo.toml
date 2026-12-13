@@ -8,8 +8,9 @@ publish.workspace = true
 
 [features]
 default = []
-# Fixture-only observation of the nearest-graph cache; no normal build enables it.
-test-fixtures = []
+# Fixture-only observation of the nearest-graph cache and test-only snapshot
+# helpers; no normal build enables it.
+test-fixtures = ["riffdb-policy/test-fixtures"]
 
 [dependencies]
 riffdb-contract-ir = { version = "0.2.5", path = "../riffdb-contract-ir", default-features = false }

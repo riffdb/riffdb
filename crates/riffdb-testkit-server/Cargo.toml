@@ -57,7 +57,7 @@ riffdb-service = { path = "../riffdb-service", version = "0.2.5", default-featur
 riffdb-query-module = { path = "../riffdb-query-module", version = "0.2.5", default-features = false }
 riffdb-query-ir = { path = "../riffdb-query-ir", version = "0.2.5", default-features = false }
 riffdb-query-compiler = { path = "../riffdb-query-compiler", version = "0.2.5", default-features = false }
-riffdb-query-executor = { path = "../riffdb-query-executor", version = "0.2.5", default-features = false }
+riffdb-query-executor = { path = "../riffdb-query-executor", version = "0.2.5", default-features = false, features = ["test-fixtures"] }
 riffdb-riffql-syntax = { path = "../riffdb-riffql-syntax", version = "0.2.5", default-features = false }
 riffdb-server = { path = "../riffdb-server", version = "0.2.5", default-features = false, features = ["test-fixtures"] }
 prost = { version = "=0.14.4", default-features = false, features = ["std"] }

@@ -16,6 +16,7 @@ mod mutation;
 mod operation;
 mod provenance;
 mod reimport;
+mod row_authority;
 mod row_policy;
 mod saga_derivation;
 mod secret;
@@ -32,6 +33,7 @@ pub use mutation::*;
 pub use operation::*;
 pub use provenance::*;
 pub use reimport::*;
+pub use row_authority::*;
 pub use row_policy::*;
 pub use saga_derivation::{
     SagaStepDerivationError, decode_saga_input_record, derive_saga_step_invocation,

@@ -10,13 +10,12 @@ use riffdb_catalog::validate_catalog_history;
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_contract_ir::{ContractBundle, RowPolicyOperationV1, RowPolicyPlanV1};
 use riffdb_policy::{
-    AuthorizationClock, AuthorizationClockError, AuthorizedQueryRowPolicyContextV1,
-    CurrentAuthorizer, Decision, EventConsumerOperationTarget, EventPolicyCandidateV1,
-    EventPolicyReleaseDecisionV1, IndexedRelationshipEvidenceV1, NoopAuthorizationTelemetry,
-    OperationRequest, OperationTenantScope, ProjectedPolicyCandidateObservationV1,
+    AuthorizationClock, AuthorizationClockError, CurrentAuthorizer, Decision,
+    EventConsumerOperationTarget, EventPolicyCandidateV1, EventPolicyReleaseDecisionV1,
+    IndexedRelationshipEvidenceV1, NoopAuthorizationTelemetry, OperationRequest,
+    OperationTenantScope, PolicyScopedView, ProjectedPolicyCandidateObservationV1,
     QueryRowPolicyContextErrorV1, RowPolicyDecisionV1, evaluate_row_policy,
-    evaluate_row_transition, resolve_authorized_event_row_policy_context,
-    revalidate_event_release_proof, revalidate_row_policy_proof,
+    evaluate_row_transition, resolve_event_row_authorities, revalidate_row_policy_proof,
 };
 use riffdb_storage_api::{
     DatabaseInitializationResult, EvidencePageLimit, ReadableCapabilityDigestInventory,
@@ -337,7 +336,7 @@ fn event_release_proof_binds_event_key_row_and_capability_revision() {
     let row = document(&bundle, OWNER, Some(TEAM), "Private");
     let key = document_key(&bundle, &row);
     let event_id = EventId::new(CommitSequence::first(), 0);
-    let context = AuthorizedQueryRowPolicyContextV1::test_fixture(
+    let context = PolicyScopedView::test_fixture(
         principal(OWNER, &[]),
         vec![policy.clone()],
         bundle.schema(),
@@ -349,8 +348,9 @@ fn event_release_proof_binds_event_key_row_and_capability_revision() {
         RowPolicyName::new(policy.name()).expect("policy name"),
     );
 
-    let EventPolicyReleaseDecisionV1::Allow(proof) =
-        context.authorize_event_release(&candidate, &row, &[])
+    let EventPolicyReleaseDecisionV1::Allow(proof) = context
+        .decide_event_release(&candidate, &row, |_| Ok::<bool, ()>(false))
+        .expect("no lookup error")
     else {
         panic!("owner receives an event/key-bound proof");
     };
@@ -370,49 +370,56 @@ fn event_release_proof_binds_event_key_row_and_capability_revision() {
         .expect("different document key");
     // A row that is not the event's source row is a caller defect, never a
     // denial that would hide it.
-    let mismatched = context.authorize_event_release(
-        &EventPolicyCandidateV1::new(
-            event_id,
-            wrong_key,
-            RowPolicyName::new(policy.name()).expect("policy name"),
-        ),
-        &row,
-        &[],
-    );
+    let mismatched = context
+        .decide_event_release(
+            &EventPolicyCandidateV1::new(
+                event_id,
+                wrong_key,
+                RowPolicyName::new(policy.name()).expect("policy name"),
+            ),
+            &row,
+            |_| Ok::<bool, ()>(false),
+        )
+        .expect("no lookup error");
     assert!(mismatched.is_integrity_fault());
     assert!(
-        revalidate_event_release_proof(&proof, &context, event_id, &key, &row, &[]).is_allowed()
+        context
+            .revalidate_event_release(&proof, event_id, &key, &row, |_| Ok::<bool, ()>(false))
+            .expect("no lookup error")
+            .is_allowed()
     );
     assert!(
-        revalidate_event_release_proof(
-            &proof,
-            &context,
-            EventId::new(CommitSequence::first(), 1),
-            &key,
-            &row,
-            &[],
-        )
-        .is_denied()
+        context
+            .revalidate_event_release(
+                &proof,
+                EventId::new(CommitSequence::first(), 1),
+                &key,
+                &row,
+                |_| Ok::<bool, ()>(false),
+            )
+            .expect("no lookup error")
+            .is_denied()
     );
 
-    let revised = AuthorizedQueryRowPolicyContextV1::test_fixture(
+    let revised = PolicyScopedView::test_fixture(
         principal_at_revision(OWNER, &[], 2),
         vec![policy.clone()],
         bundle.schema(),
     )
     .expect("revised context");
     assert!(
-        revalidate_event_release_proof(&proof, &revised, event_id, &key, &row, &[]).is_denied()
+        revised
+            .revalidate_event_release(&proof, event_id, &key, &row, |_| Ok::<bool, ()>(false))
+            .expect("no lookup error")
+            .is_denied()
     );
-    let outsider = AuthorizedQueryRowPolicyContextV1::test_fixture(
-        principal(OUTSIDER, &[]),
-        vec![policy],
-        bundle.schema(),
-    )
-    .expect("outsider context");
+    let outsider =
+        PolicyScopedView::test_fixture(principal(OUTSIDER, &[]), vec![policy], bundle.schema())
+            .expect("outsider context");
     assert!(
         outsider
-            .authorize_event_release(&candidate, &row, &[])
+            .decide_event_release(&candidate, &row, |_| Ok::<bool, ()>(false))
+            .expect("no lookup error")
             .is_denied()
     );
 }
@@ -439,13 +446,18 @@ fn a_missing_principal_fact_in_a_relationship_probe_denies_without_reading_evide
     for published in [false, true] {
         let row = relationship_document(&bundle, published);
         let key = document_key(&bundle, &row);
+        let mut lookups = 0usize;
+        let verdict = context
+            .decide_row_read(entity, &row, |_| {
+                lookups += 1;
+                Ok::<bool, ()>(true)
+            })
+            .expect("a missing fact decides the row without plan defect");
         assert_eq!(
-            context
-                .relationship_lookups(entity, &row)
-                .map(|lookups| lookups.len()),
-            Ok(0),
+            lookups, 0,
             "a missing fact decides the row; it reads no evidence and is no defect"
         );
+        assert_eq!(verdict, riffdb_policy::RowPolicyVerdictV1::Deny);
         let admission = context
             .authorize_projected_candidates(
                 entity,
@@ -521,20 +533,20 @@ fn a_request_that_does_not_fit_the_plan_is_an_integrity_failure_never_a_denial()
         "a row that does not fit its plan must not be answered as a hidden row"
     );
 
-    // Event release: observations that do not answer the probes.
+    // Event release: a row missing a field its policy reads is an integrity
+    // fault, never a denied release.
     let candidate = EventPolicyCandidateV1::new(
         EventId::new(CommitSequence::first(), 0),
         key.clone(),
         RowPolicyName::new(policy.name()).expect("policy name"),
     );
-    for evidence in [&[][..], &[true, true][..]] {
-        let release = context.authorize_event_release(&candidate, &row, evidence);
-        assert!(
-            release.is_integrity_fault(),
-            "{} observations for one probe must not be answered as a denied release",
-            evidence.len()
-        );
-    }
+    let release = context
+        .decide_event_release(&candidate, &truncated, |_| Ok::<bool, ()>(true))
+        .expect("no lookup error");
+    assert!(
+        release.is_integrity_fault(),
+        "a row missing a policy field must not be answered as a denied release",
+    );
 
     // The pure evaluator: a read without its current row does not fit the
     // operation class.
@@ -669,10 +681,11 @@ fn protected_reaction_safe_point_denies_when_durable_capability_is_absent() {
     let Decision::Allow(authorization) = decision else {
         panic!("protected reaction is authorized at the service boundary");
     };
-    let policy_context =
-        resolve_authorized_event_row_policy_context(&authorization, &bundle, &[entity.id()])
-            .expect("policy context resolves")
-            .expect("protected policy context");
+    let (authorities, token) =
+        resolve_event_row_authorities(&authorization, &bundle, &[entity.id()])
+            .expect("policy context resolves");
+    let policy_context = PolicyScopedView::new(authorities, token);
+    assert!(policy_context.has_row_policy_grant());
 
     let (_scope, ports) = empty_operational_database(database_id);
     let result = riffdb_query_executor::StorageQueryExecutor::new(ports)
@@ -695,7 +708,7 @@ fn relationship_policy_context(
     bundle: &ContractBundle,
     principal: [u8; 16],
     facts: CapabilityPrincipalFactsV1,
-) -> AuthorizedQueryRowPolicyContextV1 {
+) -> PolicyScopedView {
     let entity = bundle
         .schema()
         .entities()
@@ -796,9 +809,12 @@ fn relationship_policy_context(
     let Decision::Allow(authorization) = decision else {
         panic!("the principal is authorized at the service boundary");
     };
-    resolve_authorized_event_row_policy_context(&authorization, bundle, &[entity.id()])
-        .expect("policy context resolves")
-        .expect("protected policy context")
+    let (authorities, token) =
+        resolve_event_row_authorities(&authorization, bundle, &[entity.id()])
+            .expect("policy context resolves");
+    let view = PolicyScopedView::new(authorities, token);
+    assert!(view.has_row_policy_grant());
+    view
 }
 
 fn policy(bundle: &ContractBundle) -> &RowPolicyPlanV1 {

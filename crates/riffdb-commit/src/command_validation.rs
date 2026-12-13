@@ -496,7 +496,7 @@ where
         }
         let prepared = if transitions.is_empty() {
             PreparedTransitionPolicy::Empty
-        } else if let Some(context) = self.attempt.row_policy() {
+        } else if let Some(context) = self.attempt.row_policy().protected_context() {
             let mut all_lookups = Vec::with_capacity(transitions.len());
             let mut lookup_counts = Vec::with_capacity(transitions.len());
             let mut denied = false;
@@ -584,7 +584,7 @@ where
                 lookup_counts,
             } => (request, lookup_counts),
         };
-        let Some(context) = self.attempt.row_policy() else {
+        let Some(context) = self.attempt.row_policy().protected_context() else {
             return CheckedRowPolicyDecision::Denied(self.reject_row_policy());
         };
         let current_policy = match self.candidate.read_transaction_current_policy(&request) {

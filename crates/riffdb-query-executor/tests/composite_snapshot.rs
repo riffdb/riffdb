@@ -167,7 +167,7 @@ impl QueryReadView for FakeView {
         &mut self,
         step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         self.point_calls += 1;
         Ok(self
@@ -181,7 +181,7 @@ impl QueryReadView for FakeView {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         self.batch_calls += 1;
         if self.fail_batch_before_release {
@@ -207,7 +207,7 @@ impl QueryReadView for FakeView {
         limit: u64,
         after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         self.scan_calls += 1;
         self.last_limit = Some(limit);
@@ -225,7 +225,7 @@ impl QueryReadView for FakeView {
         step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         let rows = self.rows.get(step.binding()).cloned().unwrap_or_default();
         let scanned_rows = rows.len() as u64;
@@ -371,7 +371,11 @@ fn all_accesses_use_one_owned_snapshot_and_respect_cardinality() {
         scan_epoch: 7,
         continue_first_scan: false,
     };
-    let snapshot = execute_in_snapshot(&program, &parameters, &mut view).expect("snapshot");
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    let snapshot =
+        execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("snapshot");
     assert_eq!(snapshot.application_head(), 9);
     assert_eq!(snapshot.outcome(), "Found");
     assert_eq!(view.point_calls, 5);
@@ -390,21 +394,23 @@ fn all_accesses_use_one_owned_snapshot_and_respect_cardinality() {
 
     view.fail_batch_before_release = true;
     assert_eq!(
-        execute_in_snapshot(&program, &parameters, &mut view),
+        execute_in_snapshot(&program, &parameters, &mut view, &policy),
         Err(QueryExecutionError::BackendUnavailable),
         "a cancelled or unavailable batch releases no partial relationship result",
     );
     view.fail_batch_before_release = false;
 
     view.missing_batch_target = true;
-    let missing = execute_in_snapshot(&program, &parameters, &mut view).expect("declared outcome");
+    let missing =
+        execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("declared outcome");
     assert_eq!(missing.outcome(), "IntegrityFailure");
     assert!(missing.fields().is_empty());
 
     view.missing_batch_target = false;
     view.rows.insert("ticket_labels".to_owned(), Vec::new());
     view.rows.insert("labels".to_owned(), Vec::new());
-    let empty = execute_in_snapshot(&program, &parameters, &mut view).expect("empty collection");
+    let empty =
+        execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("empty collection");
     assert!(matches!(
         empty.fields().get("labels"),
         Some(QueryResultValue::Many(rows)) if rows.is_empty()
@@ -428,7 +434,7 @@ fn all_accesses_use_one_owned_snapshot_and_respect_cardinality() {
         ],
     );
     assert!(matches!(
-        execute_in_snapshot(&program, &parameters, &mut view),
+        execute_in_snapshot(&program, &parameters, &mut view, &policy),
         Err(QueryExecutionError::InvalidDependentKey { .. })
     ));
     view.rows.insert(
@@ -436,7 +442,7 @@ fn all_accesses_use_one_owned_snapshot_and_respect_cardinality() {
         vec![ticket_label(CanonicalValue::Null)],
     );
     assert!(matches!(
-        execute_in_snapshot(&program, &parameters, &mut view),
+        execute_in_snapshot(&program, &parameters, &mut view, &policy),
         Err(QueryExecutionError::InvalidDependentKey { .. })
     ));
     view.rows.insert(
@@ -447,7 +453,7 @@ fn all_accesses_use_one_owned_snapshot_and_respect_cardinality() {
         ],
     );
     assert!(matches!(
-        execute_in_snapshot(&program, &parameters, &mut view),
+        execute_in_snapshot(&program, &parameters, &mut view, &policy),
         Err(QueryExecutionError::InvalidDependentKey { .. })
     ));
     view.rows.insert(
@@ -474,7 +480,8 @@ fn all_accesses_use_one_owned_snapshot_and_respect_cardinality() {
             })
             .collect(),
     );
-    let maximum = execute_in_snapshot(&program, &parameters, &mut view).expect("maximum batch");
+    let maximum =
+        execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("maximum batch");
     assert!(matches!(
         maximum.fields().get("labels"),
         Some(QueryResultValue::Many(rows)) if rows.len() == 50
@@ -487,7 +494,7 @@ fn all_accesses_use_one_owned_snapshot_and_respect_cardinality() {
             .collect(),
     );
     assert_eq!(
-        execute_in_snapshot(&program, &parameters, &mut view),
+        execute_in_snapshot(&program, &parameters, &mut view, &policy),
         Err(QueryExecutionError::BoundExceeded)
     );
 }
@@ -525,7 +532,11 @@ fn continuation_resumes_the_named_binding_and_rejects_a_stale_epoch() {
         scan_epoch: 7,
         continue_first_scan: true,
     };
-    let first = execute_in_snapshot(&program, &parameters, &mut first_view).expect("first page");
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    let first =
+        execute_in_snapshot(&program, &parameters, &mut first_view, &policy).expect("first page");
     assert_eq!(first.continuation_binding(), Some("memberships"));
     let cursor = QueryContinuation::checked(
         first
@@ -550,8 +561,14 @@ fn continuation_resumes_the_named_binding_and_rejects_a_stale_epoch() {
         scan_epoch: 7,
         continue_first_scan: false,
     };
-    let second = execute_page_in_snapshot(&program, &parameters, Some(&cursor), &mut second_view)
-        .expect("second page");
+    let second = execute_page_in_snapshot(
+        &program,
+        &parameters,
+        Some(&cursor),
+        &mut second_view,
+        &policy,
+    )
+    .expect("second page");
     assert_eq!(second.application_head(), 12);
     assert_eq!(second_view.last_after.as_deref(), Some(&[0x44][..]));
 
@@ -569,7 +586,13 @@ fn continuation_resumes_the_named_binding_and_rejects_a_stale_epoch() {
         continue_first_scan: false,
     };
     assert_eq!(
-        execute_page_in_snapshot(&program, &parameters, Some(&cursor), &mut stale_view,),
+        execute_page_in_snapshot(
+            &program,
+            &parameters,
+            Some(&cursor),
+            &mut stale_view,
+            &policy
+        ),
         Err(QueryExecutionError::StaleCursor)
     );
 }
@@ -614,7 +637,11 @@ fn exact_enum_symbols_execute_as_internal_canonical_values() {
         scan_epoch: 9,
         continue_first_scan: false,
     };
-    let snapshot = execute_in_snapshot(&program, &parameters, &mut view).expect("snapshot");
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    let snapshot =
+        execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("snapshot");
     assert!(matches!(
         snapshot.fields().get("tickets"),
         Some(QueryResultValue::Many(rows)) if rows.len() == 1
@@ -652,7 +679,7 @@ impl QueryReadView for ReportedWorkView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Err(())
     }
@@ -661,7 +688,7 @@ impl QueryReadView for ReportedWorkView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         Err(())
     }
@@ -673,7 +700,7 @@ impl QueryReadView for ReportedWorkView {
         _limit: u64,
         _after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         QueryScanPage::reported(
             vec![self.row.clone()],
@@ -690,7 +717,7 @@ impl QueryReadView for ReportedWorkView {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         Err(())
     }
@@ -725,13 +752,16 @@ fn backend_work_is_reconciled_with_whole_query_fuel_before_release() {
         ],
     );
 
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
     let mut exact = ReportedWorkView {
         row: ticket.clone(),
         scanned_rows: 5,
         point_reads: 1,
         continuation: false,
     };
-    assert!(execute_in_snapshot(&program, &parameters, &mut exact).is_ok());
+    assert!(execute_in_snapshot(&program, &parameters, &mut exact, &policy).is_ok());
 
     // Legitimate continuation peek: scan limit+1 against plan limit of 5.
     let mut peek = ReportedWorkView {
@@ -741,7 +771,7 @@ fn backend_work_is_reconciled_with_whole_query_fuel_before_release() {
         continuation: true,
     };
     assert!(
-        execute_in_snapshot(&program, &parameters, &mut peek).is_ok(),
+        execute_in_snapshot(&program, &parameters, &mut peek, &policy).is_ok(),
         "limit+1 continuation peek is within runtime scan headroom"
     );
 
@@ -752,7 +782,7 @@ fn backend_work_is_reconciled_with_whole_query_fuel_before_release() {
         continuation: true,
     };
     assert_eq!(
-        execute_in_snapshot(&program, &parameters, &mut one_over),
+        execute_in_snapshot(&program, &parameters, &mut one_over, &policy),
         Err(QueryExecutionError::FuelExhausted)
     );
 
@@ -763,7 +793,7 @@ fn backend_work_is_reconciled_with_whole_query_fuel_before_release() {
         continuation: false,
     };
     assert_eq!(
-        execute_in_snapshot(&program, &parameters, &mut under_report),
+        execute_in_snapshot(&program, &parameters, &mut under_report, &policy),
         Err(QueryExecutionError::BoundExceeded)
     );
 }
@@ -852,7 +882,7 @@ impl QueryReadView for ProbeScanView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Err(())
     }
@@ -861,7 +891,7 @@ impl QueryReadView for ProbeScanView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         Err(())
     }
@@ -873,7 +903,7 @@ impl QueryReadView for ProbeScanView {
         limit: u64,
         _after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         self.scan_calls += 1;
         let page_limit = usize::try_from(limit).expect("limit fits usize");
@@ -916,7 +946,7 @@ impl QueryReadView for ProbeScanView {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         Err(())
     }
@@ -948,7 +978,11 @@ fn page_take_above_legacy_ceiling_executes_with_one_continuation_probe() {
         scan_calls: 0,
         open_status: open_status_value(&catalog),
     };
-    let snapshot = execute_in_snapshot(&program, &parameters, &mut view).expect("execute max take");
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    let snapshot =
+        execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("execute max take");
     assert_eq!(view.scan_calls, 1);
     match snapshot.fields().get("tickets") {
         Some(QueryResultValue::Many(rows)) => {
@@ -979,8 +1013,11 @@ fn parameterized_limit_over_declared_extended_bound_has_zero_scan() {
         scan_calls: 0,
         open_status: open_status_value(&catalog),
     };
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
     assert_eq!(
-        execute_in_snapshot(&program, &parameters, &mut view),
+        execute_in_snapshot(&program, &parameters, &mut view, &policy),
         Err(QueryExecutionError::InvalidParameter {
             parameter: "limit".to_owned(),
         })
@@ -1001,7 +1038,8 @@ fn parameterized_limit_over_declared_extended_bound_has_zero_scan() {
         scan_calls: 0,
         open_status: open_status_value(&catalog),
     };
-    let snapshot = execute_in_snapshot(&program, &parameters, &mut view).expect("at-bound limit");
+    let snapshot =
+        execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("at-bound limit");
     assert_eq!(view.scan_calls, 1);
     match snapshot.fields().get("tickets") {
         Some(QueryResultValue::Many(rows)) => {
@@ -1032,7 +1070,10 @@ fn bounded_limit_executes_one_direct_page_and_rejects_maximum_plus_one_before_sc
         scan_calls: 0,
         open_status: open_status_value(&catalog),
     };
-    let snapshot = execute_in_snapshot(&program, &parameters(100), &mut view)
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    let snapshot = execute_in_snapshot(&program, &parameters(100), &mut view, &policy)
         .expect("declared maximum executes");
     assert_eq!(view.scan_calls, 1);
     assert!(matches!(
@@ -1051,7 +1092,7 @@ fn bounded_limit_executes_one_direct_page_and_rejects_maximum_plus_one_before_sc
         scan_calls: 0,
         open_status: open_status_value(&catalog),
     };
-    let snapshot = execute_in_snapshot(&program, &defaults, &mut defaulted)
+    let snapshot = execute_in_snapshot(&program, &defaults, &mut defaulted, &policy)
         .expect("compiled default executes");
     assert_eq!(defaulted.scan_calls, 1);
     assert!(matches!(
@@ -1076,7 +1117,7 @@ fn bounded_limit_executes_one_direct_page_and_rejects_maximum_plus_one_before_sc
             open_status: open_status_value(&catalog),
         };
         assert_eq!(
-            execute_in_snapshot(&program, &invalid, &mut rejected),
+            execute_in_snapshot(&program, &invalid, &mut rejected, &policy),
             Err(QueryExecutionError::InvalidParameter {
                 parameter: "limit".to_owned(),
             })
@@ -1122,8 +1163,11 @@ fn scan_ceiling_breach_is_bound_exceeded_not_internal() {
         point_reads: 1,
         continuation: true,
     };
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
     assert_eq!(
-        execute_in_snapshot(&program, &parameters, &mut over),
+        execute_in_snapshot(&program, &parameters, &mut over, &policy),
         Err(QueryExecutionError::BoundExceeded)
     );
 }
@@ -1177,8 +1221,11 @@ fn report_only_board_scale_materialize_project_loop() {
         scan_epoch: 1,
         continue_first_scan: false,
     };
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
     let started = Instant::now();
-    let snapshot = execute_in_snapshot(&program, &parameters, &mut view).expect("execute");
+    let snapshot = execute_in_snapshot(&program, &parameters, &mut view, &policy).expect("execute");
     let elapsed = started.elapsed();
     match snapshot.fields().get("tickets") {
         Some(QueryResultValue::Many(rows)) => assert_eq!(rows.len(), 450),
@@ -1250,7 +1297,7 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<Option<QueryRow>, Self::Error> {
             Err(())
         }
@@ -1258,7 +1305,7 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[Vec<BoundPredicate>],
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
             Err(())
         }
@@ -1269,7 +1316,7 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
             limit: u64,
             after: Option<&[u8]>,
             _after_inclusive: bool,
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<QueryScanPage, Self::Error> {
             let start = after.map_or(0, |bytes| usize::from(bytes[0]));
             let end = (start + usize::try_from(limit).unwrap_or(0)).min(self.physical_rows.len());
@@ -1286,7 +1333,7 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
             _k: u32,
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<QueryNearestPage, Self::Error> {
             Err(())
         }
@@ -1333,10 +1380,17 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
     // F-156: asc nulls last -> logical order [10 (id 2), 20 (id 3), NULL (id 1)]
     let asc_program =
         compile_query(&parse_query(asc_nulls_last).expect("asc query"), &catalog).expect("asc");
+    let asc_policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        asc_program
+            .steps()
+            .iter()
+            .map(|step| step.internal_entity_id()),
+    );
     let mut view = PhysicalPresenceView {
         physical_rows: forward_physical.clone(),
     };
-    let page1 = execute_page_in_snapshot(&asc_program, &params, None, &mut view).expect("page1");
+    let page1 = execute_page_in_snapshot(&asc_program, &params, None, &mut view, &asc_policy)
+        .expect("page1");
     assert_eq!(extract_ids(&page1), vec![2, 3]);
     let cursor = QueryContinuation::checked(
         "items".to_owned(),
@@ -1350,8 +1404,14 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
     let mut view2 = PhysicalPresenceView {
         physical_rows: forward_physical,
     };
-    let page2 =
-        execute_page_in_snapshot(&asc_program, &params, Some(&cursor), &mut view2).expect("page2");
+    let page2 = execute_page_in_snapshot(
+        &asc_program,
+        &params,
+        Some(&cursor),
+        &mut view2,
+        &asc_policy,
+    )
+    .expect("page2");
     assert_eq!(extract_ids(&page2), vec![1]);
     assert!(page2.continuation().is_none());
 
@@ -1361,10 +1421,17 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
         &catalog,
     )
     .expect("desc");
+    let desc_policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        desc_program
+            .steps()
+            .iter()
+            .map(|step| step.internal_entity_id()),
+    );
     let mut view3 = PhysicalPresenceView {
         physical_rows: reverse_physical.clone(),
     };
-    let page1 = execute_page_in_snapshot(&desc_program, &params, None, &mut view3).expect("page1");
+    let page1 = execute_page_in_snapshot(&desc_program, &params, None, &mut view3, &desc_policy)
+        .expect("page1");
     assert_eq!(extract_ids(&page1), vec![1, 3]);
     let cursor = QueryContinuation::checked(
         "items".to_owned(),
@@ -1378,8 +1445,14 @@ query ItemsDescNullsFirst($org_id: Item.org_id, $after: Cursor, $limit: Limit<10
     let mut view4 = PhysicalPresenceView {
         physical_rows: reverse_physical,
     };
-    let page2 =
-        execute_page_in_snapshot(&desc_program, &params, Some(&cursor), &mut view4).expect("page2");
+    let page2 = execute_page_in_snapshot(
+        &desc_program,
+        &params,
+        Some(&cursor),
+        &mut view4,
+        &desc_policy,
+    )
+    .expect("page2");
     assert_eq!(extract_ids(&page2), vec![2]);
     assert!(page2.continuation().is_none());
 }

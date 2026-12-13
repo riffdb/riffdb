@@ -1,6 +1,7 @@
 use super::*;
 use riffdb_policy::{
-    EventConsumerOperationTarget, OperationTenantScope, resolve_authorized_event_row_policy_context,
+    EventConsumerOperationTarget, OperationTenantScope, PolicyScopedView,
+    resolve_event_row_authorities,
 };
 use riffdb_storage_api::AuthoritativePointReader;
 use riffdb_types::{
@@ -162,9 +163,10 @@ fn assert_writer_stop_refuses_queued_reaction(split: bool) {
         panic!("fixture must authorize its reaction")
     };
     let source = event.policy_anchor().unwrap().source().entity_type_id();
-    let policy = resolve_authorized_event_row_policy_context(&proof, bundle.bundle(), &[source])
-        .unwrap()
-        .unwrap();
+    let (authorities, token) =
+        resolve_event_row_authorities(&proof, bundle.bundle(), &[source]).unwrap();
+    let policy = PolicyScopedView::new(authorities, token);
+    assert!(policy.has_row_policy_grant());
 
     let (first_command, first_input) = if split {
         // A cascade takes the separate compatibility-group path rather than

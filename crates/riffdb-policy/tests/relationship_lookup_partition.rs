@@ -18,8 +18,9 @@ use riffdb_contract_compiler::compile_contract_source;
 use riffdb_contract_ir::{ContractBundle, RowPolicyOperationV1};
 use riffdb_policy::{
     AgentSessionAdmissionPolicy, AuthorizationClock, AuthorizationClockError,
-    CommandExecutionClass, CurrentAuthorizer, Decision, NoopAuthorizationTelemetry,
-    OperationRequest, UntrustedInvocationClaims, resolve_authorized_command_row_policy_context,
+    CommandExecutionClass, CommandPolicyView, CurrentAuthorizer, Decision,
+    NoopAuthorizationTelemetry, OperationRequest, UntrustedInvocationClaims,
+    resolve_command_row_authorities,
 };
 use riffdb_testkit::authorization::{
     AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
@@ -227,9 +228,12 @@ fn a_relationship_probe_targets_the_partition_storage_derives_for_a_composite_ro
             AgentSessionAdmissionPolicy::Discard,
         )
         .expect("command execution");
-    let context = resolve_authorized_command_row_policy_context(&authorization, &bundle)
-        .expect("row policy context")
-        .expect("a V4 grant resolves a context");
+    let (authorities, token) =
+        resolve_command_row_authorities(&authorization, &bundle).expect("row policy authorities");
+    let view = CommandPolicyView::new(authorities, token);
+    let context = view
+        .protected_context()
+        .expect("a V4 grant resolves a protected command view");
 
     let row = document_row(&bundle);
     let lookups = context

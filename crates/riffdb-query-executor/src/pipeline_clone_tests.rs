@@ -1,9 +1,48 @@
 use super::*;
 use riffdb_contract_compiler::compile_contract_source;
+use riffdb_policy::PolicyScopedView;
 use riffdb_query_compiler::{compile_operational_query_family, compile_query};
 use riffdb_query_ir::{QueryAccessStep, SymbolicCatalog};
 use riffdb_riffql_syntax::parse_query;
 use riffdb_types::CanonicalRecord;
+
+fn execute_in_snapshot<V: QueryReadView>(
+    program: &QueryAccessProgramV1,
+    parameters: &QueryParameters,
+    view: &mut V,
+) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+    let policy = PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    super::execute_in_snapshot(program, parameters, view, &policy)
+}
+
+fn execute_page_in_snapshot<V: QueryReadView>(
+    program: &QueryAccessProgramV1,
+    parameters: &QueryParameters,
+    prior: Option<&QueryContinuation>,
+    view: &mut V,
+) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+    let policy = PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    super::execute_page_in_snapshot(program, parameters, prior, view, &policy)
+}
+
+fn execute_operational_page_in_snapshot<V: QueryReadView>(
+    program: &QueryAccessProgramV1,
+    aggregates: &[riffdb_query_ir::OperationalAggregateV1],
+    parameters: &QueryParameters,
+    prior: Option<&QueryContinuation>,
+    view: &mut V,
+) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+    let policy = PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    super::execute_operational_page_in_snapshot(
+        program, aggregates, parameters, prior, view, &policy,
+    )
+}
 
 const CONTRACT: &str = include_str!("../../../examples/app-baseline/contracts/ticketdesk.riff");
 const OPEN_TICKETS: &str = r#"
@@ -332,7 +371,7 @@ impl QueryReadView for FakeView {
         &mut self,
         step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Ok(self
             .rows
@@ -345,7 +384,7 @@ impl QueryReadView for FakeView {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         Ok(self
             .rows
@@ -365,7 +404,7 @@ impl QueryReadView for FakeView {
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         let route = predicates.iter().find_map(|predicate| {
             (predicate.operator() == QueryPredicateOperator::Equal
@@ -412,7 +451,7 @@ impl QueryReadView for FakeView {
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         let Some(layout) = step.covered_result_layout() else {
             return Ok(None);
@@ -448,7 +487,7 @@ impl QueryReadView for FakeView {
         step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         let rows = self.rows.get(step.binding()).cloned().unwrap_or_default();
         let scanned_rows = rows.len() as u64;
@@ -499,7 +538,7 @@ impl QueryReadView for PagedView {
         &mut self,
         _: &QueryAccessStep,
         _: &[BoundPredicate],
-        _: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, ()> {
         Ok(None)
     }
@@ -507,7 +546,7 @@ impl QueryReadView for PagedView {
         &mut self,
         _: &QueryAccessStep,
         _: &[Vec<BoundPredicate>],
-        _: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _: &PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, ()> {
         Err(())
     }
@@ -516,7 +555,7 @@ impl QueryReadView for PagedView {
         _: &QueryAccessStep,
         _: &[BoundPredicate],
         _: u32,
-        _: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _: &PolicyScopedView,
     ) -> Result<QueryNearestPage, ()> {
         Err(())
     }
@@ -527,7 +566,7 @@ impl QueryReadView for PagedView {
         limit: u64,
         after: Option<&[u8]>,
         _: bool,
-        _: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _: &PolicyScopedView,
     ) -> Result<QueryScanPage, ()> {
         self.limits.push(limit);
         let start = after
@@ -611,7 +650,9 @@ fn review_partition_buffering_preserves_order_and_maximum_point_budget() {
             *scan_ceiling,
             limit,
             None,
-            None,
+            &PolicyScopedView::test_unprotected_fixture(
+                program.steps().iter().map(|step| step.internal_entity_id()),
+            ),
         )
         .unwrap();
         assert_eq!(actual, rows[..limit as usize]);
@@ -2109,7 +2150,7 @@ query RecentTicketsWithAssignees($organization_id: Ticket.organization_id) {
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Option<QueryRow>, Self::Error> {
             Ok(None)
         }
@@ -2118,7 +2159,7 @@ query RecentTicketsWithAssignees($organization_id: Ticket.organization_id) {
             &mut self,
             step: &QueryAccessStep,
             predicates: &[Vec<BoundPredicate>],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
             assert_eq!(step.binding(), "assignees");
             let mut out = Vec::with_capacity(predicates.len());
@@ -2142,7 +2183,7 @@ query RecentTicketsWithAssignees($organization_id: Ticket.organization_id) {
             _limit: u64,
             _after: Option<&[u8]>,
             _after_inclusive: bool,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryScanPage, Self::Error> {
             assert_eq!(step.binding(), "tickets");
             Ok(QueryScanPage::exact_end(self.tickets.clone(), 1))
@@ -2153,7 +2194,7 @@ query RecentTicketsWithAssignees($organization_id: Ticket.organization_id) {
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
             _k: u32,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryNearestPage, Self::Error> {
             Ok(QueryNearestPage {
                 rows: Vec::new(),
@@ -3867,7 +3908,7 @@ query TodosByIds(
             &mut self,
             _step: &QueryAccessStep,
             predicates: &[BoundPredicate],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Option<QueryRow>, Self::Error> {
             self.point_calls += 1;
             let todo_id = predicates
@@ -3891,7 +3932,7 @@ query TodosByIds(
             _limit: u64,
             _after: Option<&[u8]>,
             _after_inclusive: bool,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryScanPage, Self::Error> {
             panic!("point membership plan must not scan an index");
         }
@@ -3900,7 +3941,7 @@ query TodosByIds(
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[Vec<BoundPredicate>],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
             panic!("point membership plan must not use dependent_point_batch");
         }
@@ -3910,7 +3951,7 @@ query TodosByIds(
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
             _k: u32,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryNearestPage, Self::Error> {
             panic!("point membership plan must not use nearest");
         }
@@ -4058,7 +4099,7 @@ query ListTraceSpans(
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Option<QueryRow>, Self::Error> {
             Ok(None)
         }
@@ -4066,7 +4107,7 @@ query ListTraceSpans(
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[Vec<BoundPredicate>],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
             Ok(Vec::new())
         }
@@ -4077,7 +4118,7 @@ query ListTraceSpans(
             limit: u64,
             after: Option<&[u8]>,
             _after_inclusive: bool,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryScanPage, Self::Error> {
             let start_idx = after.map_or(0, |cursor| usize::from(cursor[0]));
             let page_limit = usize::try_from(limit).unwrap();
@@ -4122,7 +4163,7 @@ query ListTraceSpans(
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
             _k: u32,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryNearestPage, Self::Error> {
             Err(())
         }
@@ -4470,7 +4511,7 @@ query SearchRunsComposable(
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Option<QueryRow>, Self::Error> {
             Ok(None)
         }
@@ -4478,7 +4519,7 @@ query SearchRunsComposable(
             &mut self,
             _step: &QueryAccessStep,
             predicates: &[Vec<BoundPredicate>],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
             Ok(predicates
                 .iter()
@@ -4502,7 +4543,7 @@ query SearchRunsComposable(
             _limit: u64,
             _after: Option<&[u8]>,
             _after_inclusive: bool,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryScanPage, Self::Error> {
             self.scans += 1;
             let matched = self
@@ -4519,7 +4560,7 @@ query SearchRunsComposable(
             predicates: &[BoundPredicate],
             _limit: u64,
             _after: Option<&[u8]>,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<Option<CoveredResultBatch>, Self::Error> {
             let layout = step.covered_result_layout().unwrap();
             self.scans += 1;
@@ -4545,7 +4586,7 @@ query SearchRunsComposable(
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
             _k: u32,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &PolicyScopedView,
         ) -> Result<QueryNearestPage, Self::Error> {
             Err(())
         }

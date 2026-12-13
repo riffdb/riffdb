@@ -432,9 +432,14 @@ fn index_scan_keeps_durable_types_out_and_performs_one_lower_scan() {
         .expect("index operation has a closed source boundary")
         .0;
     assert_eq!(operation.matches(".reserve_scan_index(").count(), 1);
-    assert_eq!(operation.matches("permit.submit(lower_request)").count(), 1);
+    assert_eq!(
+        operation
+            .matches("permit.submit((lower_request, authority))")
+            .count(),
+        1
+    );
     let lower = operation
-        .find("permit.submit(lower_request)")
+        .find("permit.submit((lower_request, authority))")
         .expect("one lower request is submitted");
     let historical = operation
         .find("validate_authoritative_index_rows(")
@@ -532,8 +537,10 @@ fn protected_event_replay_uses_authoritative_filtering_and_policy_bound_cursors(
         .split_once("fn replay_policy_entities(")
         .expect("event-page orchestration has a closed boundary")
         .0;
-    assert!(read.contains("resolve_authorized_event_replay_row_policy_context("));
-    assert!(read.contains("AuthoritativeEventReplayRequest::protected("));
+    assert!(read.contains("resolve_event_replay_row_authorities("));
+    assert!(read.contains("PolicyScopedView::new("));
+    assert!(read.contains("AuthoritativeEventReplayRequest::new("));
+    assert!(!read.contains("AuthoritativeEventReplayRequest::unrestricted("));
     assert!(read.contains("protected_binding"));
 
     let publish = EVENT_SOURCE
@@ -560,9 +567,10 @@ fn contextual_hydration_cannot_fall_back_to_an_unprotected_query_group() {
         .split_once("fn validate_contextual_snapshot_head(")
         .expect("contextual hydration has a closed boundary")
         .0;
-    assert!(hydration.contains("resolve_authorized_contextual_row_policy_context("));
-    assert!(hydration.contains("Some(policy) => executor.execute_policy_query_group("));
-    assert!(hydration.contains("None => executor.execute_query_group("));
+    assert!(hydration.contains("resolve_contextual_row_authorities("));
+    assert!(hydration.contains("PolicyScopedView::new("));
+    assert!(hydration.contains("executor.execute_query_group("));
+    assert!(!hydration.contains("execute_policy_query_group"));
 
     let release = CONSUMER_SOURCE
         .split_once("async fn finalize_consumer_delivery(")
@@ -596,8 +604,7 @@ fn protected_projection_admission_is_authoritative_and_pre_shape() {
         .find("query_snapshot_with_policy_admission(")
         .expect("protected columnar execution is mandatory");
     assert!(authorize < execute, "admission must precede shaping");
-    assert!(ready.contains("Some(policy) =>"));
-    assert!(ready.contains("None => query_snapshot("));
+    assert!(!ready.contains("query_snapshot("));
     assert!(!ready.contains("filter(|row|"));
 }
 
@@ -610,8 +617,9 @@ fn contextual_reaction_reuses_the_authoritative_command_policy_path() {
         .split_once("pub(crate) fn bind_reaction_idempotency(")
         .expect("contextual reaction has a closed boundary")
         .0;
-    assert!(reaction.contains("resolve_authorized_event_row_policy_context("));
-    assert!(reaction.contains("EventConsumerPortRequest::ProtectedValidateLease"));
+    assert!(reaction.contains("resolve_event_row_authorities("));
+    assert!(reaction.contains("PolicyScopedView::new("));
+    assert!(!reaction.contains("ProtectedValidateLease"));
     assert!(reaction.contains("EventConsumerPortRequest::ValidateLease"));
     assert!(reaction.contains("CommandInvocationMode::Contextual"));
     assert!(reaction.contains("crate::command_operations::execute_command("));
@@ -1123,10 +1131,10 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
         "consumer operations authorize against pinned_bundle and must never resolve row policy against the active catalog bundle"
     );
     let event_resolutions = CONSUMER_SOURCE
-        .match_indices("resolve_authorized_event_row_policy_context(")
+        .match_indices("resolve_event_row_authorities(")
         .count();
     let contextual_resolutions = CONSUMER_SOURCE
-        .match_indices("resolve_authorized_contextual_row_policy_context(")
+        .match_indices("resolve_contextual_row_authorities(")
         .count();
     assert_eq!(
         (event_resolutions, contextual_resolutions),
@@ -1134,8 +1142,8 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
         "expected five event row-policy resolution sites, including position mapping, and one contextual hydration resolution site"
     );
     for marker in [
-        "resolve_authorized_event_row_policy_context(",
-        "resolve_authorized_contextual_row_policy_context(",
+        "resolve_event_row_authorities(",
+        "resolve_contextual_row_authorities(",
     ] {
         for (offset, _) in CONSUMER_SOURCE.match_indices(marker) {
             let window = &CONSUMER_SOURCE[offset..(offset + 240).min(CONSUMER_SOURCE.len())];
@@ -1173,10 +1181,10 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
         ),
         (
             "async fn submit_protected_consumer_lease(",
-            "async fn submit_protected_consumer_resolution(",
+            "async fn submit_consumer_resolution(",
         ),
         (
-            "async fn submit_protected_consumer_resolution(",
+            "async fn submit_consumer_resolution(",
             "async fn consume_stream(",
         ),
         (
@@ -1247,5 +1255,438 @@ fn pinned_reactive_operations_resolve_row_policy_against_pinned_bundle_and_reche
         event_tail.contains("prepare_catalog_for_active_invocation(")
             && event_tail.contains(".reauthorize_request("),
         "event tail wakeup must refresh the active catalog and reauthorize against the refreshed pointer"
+    );
+}
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root two levels above riffdb-service")
+        .to_path_buf()
+}
+
+fn strip_cfg_test_module(source: &str) -> &str {
+    let bytes = source.as_bytes();
+    let needle = b"\n#[cfg(test)]";
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find("\n#[cfg(test)]") {
+        let start = offset + found;
+        let rest = &source[start + needle.len()..];
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with("mod tests")
+            || trimmed.starts_with("pub mod tests")
+            || trimmed.starts_with("pub(crate) mod tests")
+            || trimmed.starts_with("pub(super) mod tests")
+        {
+            return &source[..start];
+        }
+        offset = start + needle.len();
+        if offset >= bytes.len() {
+            break;
+        }
+    }
+    source
+}
+
+fn production_crate_src_files(root: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut files = Vec::new();
+    let crates_dir = root.join("crates");
+    let mut stack = Vec::new();
+    for entry in std::fs::read_dir(&crates_dir).expect("read crates/") {
+        let entry = entry.expect("crates entry");
+        let src = entry.path().join("src");
+        if src.is_dir() {
+            stack.push(src);
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read src dir") {
+            let entry = entry.expect("src entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("path inside workspace")
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel.ends_with("_tests.rs")
+                    || rel.contains("/tests/")
+                    || rel.ends_with("/tests.rs")
+                    || rel == "crates/riffdb-storage-redb/src/query.rs"
+                {
+                    continue;
+                }
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+}
+
+fn manifest_production_dependencies(cargo_toml: &str) -> String {
+    let mut in_deps = false;
+    let mut section = String::new();
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_deps = trimmed == "[dependencies]";
+            continue;
+        }
+        if in_deps && !trimmed.starts_with('#') {
+            section.push_str(trimmed);
+            section.push('\n');
+        }
+    }
+    section
+}
+
+// req: RAP-006, RAP-007, RAP-008, RAP-011
+#[test]
+fn public_surface_crates_cannot_reach_raw_storage_readers() {
+    let root = workspace_root();
+
+    // 1. Public-surface crates (except offline CLI maintenance's redb admin
+    //    helpers) may not depend on storage crates in production [dependencies].
+    for crate_name in [
+        "riffdb-api-grpc",
+        "riffdb-api-mcp",
+        "riffdb-mcp-stdio",
+        "riffdb-client-rust",
+        "riffdb-driver-host",
+        "riffdb-client-python-native",
+        "riffdb-service",
+    ] {
+        let manifest_path = root.join("crates").join(crate_name).join("Cargo.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", manifest_path.display()));
+        let deps = manifest_production_dependencies(&manifest);
+        assert!(
+            !deps.contains("riffdb-storage-api") && !deps.contains("riffdb-storage-redb"),
+            "public-surface crate `{crate_name}` must not depend on raw storage crates in [dependencies]"
+        );
+    }
+
+    let raw_reader_names = [
+        "AuthoritativePointReader",
+        "AuthoritativeScanReader",
+        "FilteredAuthoritativeScanReader",
+        "CompositeQuerySnapshotReader",
+        "ProviderPolicySourceReaderV1",
+        "PartitionEventRouteReader",
+        "ApplicationExportReader",
+        "EventConsumerCoordinationRepository",
+    ];
+    let view_ctor_names = [
+        "PolicyScopedView::new(",
+        "CommandPolicyView::new(",
+        "AdministrativeReadAuthorityV1::mint(",
+        "ViewConstructionToken::mint(",
+    ];
+    let public_surface_prefixes = [
+        "crates/riffdb-api-grpc/",
+        "crates/riffdb-api-mcp/",
+        "crates/riffdb-cli/",
+        "crates/riffdb-mcp-stdio/",
+        "crates/riffdb-client-rust/",
+        "crates/riffdb-driver-host/",
+        "crates/riffdb-client-python-native/",
+        "crates/riffdb-service/",
+    ];
+
+    let mut raw_reader_files = std::collections::BTreeSet::new();
+    let mut view_ctor_files = std::collections::BTreeSet::new();
+    let mut token_mint_files = std::collections::BTreeSet::new();
+
+    for (rel, path) in production_crate_src_files(&root) {
+        let full = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {rel}: {err}"));
+        let prod = strip_cfg_test_module(&full);
+        for line in prod.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if raw_reader_names.iter().any(|name| trimmed.contains(name)) {
+                assert!(
+                    !public_surface_prefixes
+                        .iter()
+                        .any(|prefix| rel.starts_with(prefix)),
+                    "public-surface file `{rel}` must not name a raw storage reader: {trimmed}"
+                );
+                raw_reader_files.insert(rel.clone());
+            }
+            if view_ctor_names.iter().any(|name| trimmed.contains(name)) {
+                view_ctor_files.insert(rel.clone());
+            }
+            if trimmed.contains("ViewConstructionToken::mint(")
+                || trimmed.contains("AdministrativeReadAuthorityV1::mint(")
+            {
+                token_mint_files.insert(rel.clone());
+            }
+        }
+    }
+
+    // 2. Exact enumeration of every production raw-reader site.
+    let expected_raw_reader_files: std::collections::BTreeSet<String> = [
+        "crates/riffdb-catalog/src/event_replay.rs",
+        "crates/riffdb-catalog/src/event_replay_acknowledgement.rs",
+        "crates/riffdb-columnar/src/apply.rs",
+        "crates/riffdb-columnar/src/engine.rs",
+        "crates/riffdb-columnar/src/generation_v2.rs",
+        "crates/riffdb-columnar/src/streaming_v2.rs",
+        "crates/riffdb-projection/src/recovery.rs",
+        "crates/riffdb-query-executor/src/storage_executor.rs",
+        "crates/riffdb-server/src/columnar_adapter.rs",
+        "crates/riffdb-server/src/columnar_vector_view.rs",
+        "crates/riffdb-server/src/exact_text_adapter.rs",
+        "crates/riffdb-server/src/projection_read_source.rs",
+        "crates/riffdb-server/src/projection_worker.rs",
+        "crates/riffdb-server/src/projection_worker_repository.rs",
+        "crates/riffdb-server/src/read_adapters.rs",
+        "crates/riffdb-server/src/replication_bootstrap.rs",
+        "crates/riffdb-server/src/storage.rs",
+        "crates/riffdb-storage-api/src/authoritative.rs",
+        "crates/riffdb-storage-api/src/event_route.rs",
+        "crates/riffdb-storage-api/src/owned_snapshot.rs",
+        "crates/riffdb-storage-redb/src/consumer.rs",
+        "crates/riffdb-storage-redb/src/maintenance/bootstrap_projection.rs",
+        "crates/riffdb-storage-redb/src/migration_stage.rs",
+        "crates/riffdb-storage-redb/src/owned_snapshot.rs",
+        "crates/riffdb-storage-redb/src/owned_snapshot_provider_read.rs",
+        "crates/riffdb-storage-redb/src/reads.rs",
+        "crates/riffdb-storage-redb/src/shared_ports.rs",
+        "crates/riffdb-storage-redb/src/store_follower_projection.rs",
+        "crates/riffdb-storage-redb/src/store_follower_recovery.rs",
+        "crates/riffdb-testkit/src/inspection.rs",
+        "crates/riffdb-testkit/src/inspection_correlated.rs",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        raw_reader_files, expected_raw_reader_files,
+        "raw storage reader call sites drifted from ADR-0428 decision 2's closed inventory"
+    );
+
+    // 3. Exact enumeration of every production view-constructor site, and
+    //    minting confined strictly to riffdb-policy/src/row_authority.rs.
+    let expected_view_ctor_files: std::collections::BTreeSet<String> = [
+        "crates/riffdb-commit/src/command_attempt.rs",
+        "crates/riffdb-commit/src/command_preparation.rs",
+        "crates/riffdb-commit/src/read_only_execution.rs",
+        "crates/riffdb-policy/src/row_authority.rs",
+        "crates/riffdb-service/src/consumer_operations.rs",
+        "crates/riffdb-service/src/event_operations.rs",
+        "crates/riffdb-service/src/live_query.rs",
+        "crates/riffdb-service/src/projected_query.rs",
+        "crates/riffdb-service/src/query_discovery_operations.rs",
+        "crates/riffdb-service/src/symbolic_query.rs",
+        "crates/riffdb-service/src/symbolic_query_tokenized.rs",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        view_ctor_files, expected_view_ctor_files,
+        "view-constructor call sites drifted from ADR-0428 decision 2's closed inventory"
+    );
+    assert_eq!(
+        token_mint_files,
+        std::collections::BTreeSet::from(["crates/riffdb-policy/src/row_authority.rs".to_owned()]),
+        "ViewConstructionToken and AdministrativeReadAuthorityV1 may only be minted in riffdb-policy/src/row_authority.rs"
+    );
+
+    let row_authority_src =
+        std::fs::read_to_string(root.join("crates/riffdb-policy/src/row_authority.rs"))
+            .expect("read row_authority.rs");
+    assert!(
+        row_authority_src.contains("pub(crate) const fn mint() -> Self"),
+        "ViewConstructionToken::mint must stay pub(crate) in riffdb-policy"
+    );
+}
+
+// req: RAP-006, RAP-007, RAP-008, RAP-011
+#[test]
+fn every_application_read_port_takes_a_policy_scoped_view() {
+    let root = workspace_root();
+
+    // 1. Deleted Option resolvers, unfiltered port fallbacks, and unprotected
+    //    consumer/replay variants may not reappear in production sources.
+    let audited_files = [
+        "crates/riffdb-policy/src/lib.rs",
+        "crates/riffdb-policy/src/row_policy.rs",
+        "crates/riffdb-policy/src/row_authority.rs",
+        "crates/riffdb-columnar/src/lib.rs",
+        "crates/riffdb-columnar/src/query.rs",
+        "crates/riffdb-columnar/src/engine.rs",
+        "crates/riffdb-query-executor/src/lib.rs",
+        "crates/riffdb-query-executor/src/storage_executor.rs",
+        "crates/riffdb-commit/src/command_preparation.rs",
+        "crates/riffdb-commit/src/command_admission.rs",
+        "crates/riffdb-commit/src/command_attempt.rs",
+        "crates/riffdb-commit/src/read_only_execution.rs",
+        "crates/riffdb-service/src/ports.rs",
+        "crates/riffdb-service/src/command_operations.rs",
+        "crates/riffdb-service/src/commit_operations.rs",
+        "crates/riffdb-service/src/query_discovery_operations.rs",
+        "crates/riffdb-service/src/projected_query.rs",
+        "crates/riffdb-service/src/symbolic_query.rs",
+        "crates/riffdb-service/src/symbolic_query_columnar_page.rs",
+        "crates/riffdb-service/src/symbolic_query_tokenized.rs",
+        "crates/riffdb-service/src/live_query.rs",
+        "crates/riffdb-service/src/event_operations.rs",
+        "crates/riffdb-service/src/consumer_operations.rs",
+        "crates/riffdb-server/src/read_adapters.rs",
+        "crates/riffdb-server/src/read_adapters_follower.rs",
+        "crates/riffdb-server/src/consumer_adapter.rs",
+        "crates/riffdb-server/src/application_export_adapter.rs",
+        "crates/riffdb-server/src/columnar_vector_view.rs",
+        "crates/riffdb-server/src/exact_text_adapter.rs",
+        "crates/riffdb-server/src/exact_text_delta.rs",
+        "crates/riffdb-server/src/exact_source_rows.rs",
+    ];
+    for rel in audited_files {
+        let full = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|err| panic!("read {rel}: {err}"));
+        let prod = strip_cfg_test_module(&full);
+        for forbidden in [
+            "AuthorizedQueryRowPolicyContextV1",
+            "Option<PolicyScopedView>",
+            "Option<&PolicyScopedView>",
+            "Option<OwnedCapacitySharedV1<PolicyScopedView>>",
+            "Option<riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>>",
+            "Option<CommandPolicyView>",
+            "Option<&CommandPolicyView>",
+            "resolve_authorized_query_row_policy_context",
+            "resolve_authorized_event_row_policy_context",
+            "resolve_authorized_event_replay_row_policy_context",
+            "resolve_authorized_contextual_row_policy_context",
+            "resolve_authorized_command_row_policy_context",
+            "resolve_authorized_application_export_row_policy_context",
+            "AuthoritativeEventReplayRequest::unrestricted",
+            "execute_policy_query_page",
+            "execute_policy_query_group",
+            "execute_policy_operational_query_page",
+            "execute_policy_provider_query_page",
+            "ProtectedValidateLease",
+            "ProtectedLease",
+            "ProtectedAcknowledge",
+            "ProtectedNegativeAcknowledge",
+            "reserve_vector_observation",
+            "reserve_vector_evidence",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "deleted unfiltered or Option-based policy surface `{forbidden}` reappeared in {rel}"
+            );
+        }
+    }
+
+    // 2. QueryReadView is sealed in shipped builds and every data method takes
+    //    non-optional &PolicyScopedView; QueryExecutionPort takes &PolicyScopedView
+    //    on every execution and inspection method.
+    let qe_lib = std::fs::read_to_string(root.join("crates/riffdb-query-executor/src/lib.rs"))
+        .expect("read query-executor lib.rs");
+    assert!(
+        qe_lib.contains("pub trait QueryReadView: sealed_query_read_view::Sealed"),
+        "QueryReadView must be sealed in shipped builds"
+    );
+    let qrv_trait = qe_lib
+        .split_once("pub trait QueryReadView")
+        .expect("QueryReadView trait")
+        .1
+        .split_once("pub struct QueryContinuation")
+        .expect("QueryReadView end")
+        .0;
+    assert_eq!(
+        qrv_trait.matches("policy: &PolicyScopedView").count(),
+        8,
+        "all eight QueryReadView data methods (point, dependent_point_batch, scan, dependent_point_batch_until_hidden_ceiling, scan_page_without_lookahead, scan_covered, scan_covered_rows, nearest) must take &PolicyScopedView"
+    );
+    let qep_trait = qe_lib
+        .split_once("pub trait QueryExecutionPort")
+        .expect("QueryExecutionPort trait")
+        .1
+        .split_once("pub struct QueryExecutionRequest")
+        .expect("QueryExecutionPort end")
+        .0;
+    assert_eq!(
+        qep_trait.matches("policy: &PolicyScopedView").count(),
+        8,
+        "all eight QueryExecutionPort methods must take non-optional &PolicyScopedView"
+    );
+
+    // 3. AuthoritativeReadPort administrative endpoints require
+    //    AdministrativeReadAuthorityV1, and replay + consumer + projection
+    //    requests carry non-optional PolicyScopedView.
+    let ports_src = std::fs::read_to_string(root.join("crates/riffdb-service/src/ports.rs"))
+        .expect("read service ports.rs");
+    let auth_read_trait = ports_src
+        .split_once("pub trait AuthoritativeReadPort: Send + Sync {")
+        .expect("AuthoritativeReadPort trait")
+        .1
+        .split_once("\n}\n")
+        .expect("AuthoritativeReadPort end")
+        .0;
+    assert_eq!(
+        auth_read_trait
+            .matches("AdministrativeReadAuthorityV1")
+            .count(),
+        5,
+        "all five administrative read methods (entity, index, commit, scan_commits, trace_provenance) must require AdministrativeReadAuthorityV1"
+    );
+    assert!(
+        EVENT_SOURCE.contains("policy: Box<PolicyScopedView>,")
+            || EVENT_SOURCE.contains("policy: PolicyScopedView,"),
+        "AuthoritativeEventReplayRequest must carry non-optional PolicyScopedView"
+    );
+    assert!(
+        CONSUMER_SOURCE.contains("policy: Box<PolicyScopedView>,")
+            || CONSUMER_SOURCE.contains("policy: PolicyScopedView,"),
+        "EventConsumerPortRequest must carry non-optional PolicyScopedView"
+    );
+    assert_eq!(
+        ports_src
+            .matches("row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,")
+            .count(),
+        12,
+        "all six projection request DTOs and constructors must carry non-optional OwnedCapacitySharedV1<PolicyScopedView>"
+    );
+
+    // 4. Columnar public query entry points require AuthorizedProjectedRowAdmissionV1;
+    //    unfiltered helpers exist only under test / test-fixtures.
+    let columnar_query = std::fs::read_to_string(root.join("crates/riffdb-columnar/src/query.rs"))
+        .expect("read columnar query.rs");
+    assert!(
+        columnar_query.contains(
+            "#[cfg(any(test, feature = \"test-fixtures\"))]\n#[doc(hidden)]\npub fn query_snapshot("
+        ),
+        "unfiltered columnar query_snapshot must be gated to test/test-fixtures"
+    );
+    assert!(
+        columnar_query.contains("#[cfg(any(test, feature = \"test-fixtures\"))]\n#[doc(hidden)]\npub fn nearest_query_snapshot("),
+        "unfiltered columnar nearest_query_snapshot must be gated to test/test-fixtures"
+    );
+    assert!(
+        columnar_query.contains("admission: &AuthorizedProjectedRowAdmissionV1,"),
+        "columnar snapshot execution must require &AuthorizedProjectedRowAdmissionV1"
+    );
+
+    // 5. Application export adapter routes exclusively through
+    //    resolve_application_export_authority and PolicyScopedView.
+    let export_adapter = std::fs::read_to_string(
+        root.join("crates/riffdb-server/src/application_export_adapter.rs"),
+    )
+    .expect("read application_export_adapter.rs");
+    assert!(
+        export_adapter.contains("resolve_application_export_authority(")
+            && export_adapter.contains("decide_row_read(")
+            && export_adapter.contains("decide_event_release("),
+        "application export adapter must route row and event decisions through PolicyScopedView"
     );
 }

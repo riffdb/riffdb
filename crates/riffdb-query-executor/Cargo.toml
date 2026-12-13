@@ -31,4 +31,6 @@ workspace = true
 
 [dev-dependencies]
 riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler", default-features = false }
+riffdb-policy = { version = "0.2.5", path = "../riffdb-policy", default-features = false, features = ["test-fixtures"] }
 riffdb-query-compiler = { version = "0.2.5", path = "../riffdb-query-compiler", default-features = false }
+riffdb-query-executor = { version = "0.2.5", path = ".", default-features = false, features = ["test-fixtures"] }

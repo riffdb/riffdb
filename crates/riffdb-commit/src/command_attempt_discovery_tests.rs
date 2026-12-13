@@ -8,8 +8,9 @@ use std::num::NonZeroU16;
 
 use riffdb_policy::{
     AgentSessionAdmissionPolicy, AuthorizationClock, AuthorizationClockError,
-    CommandExecutionClass, CurrentAuthorizer, Decision, NoopAuthorizationTelemetry,
-    OperationRequest, UntrustedInvocationClaims, resolve_authorized_command_row_policy_context,
+    CommandExecutionClass, CommandPolicyView, CurrentAuthorizer, Decision,
+    NoopAuthorizationTelemetry, OperationRequest, UntrustedInvocationClaims,
+    resolve_command_row_authorities,
 };
 use riffdb_storage_api::{
     EntityObservationPosition, IndexRangeEntry, ReadSnapshotBuilder, SnapshotObservationDecider,
@@ -262,7 +263,7 @@ impl DiscoveryFixture {
         let request = crate::command_admission::snapshot_request_for_test(&resolved, &facts);
         let context = Self::row_policy_context(&bundle, plan, facts.partition_key().clone());
         let mut state = pending_attempt(resolved, input, request.clone());
-        state.core.row_policy = Some(context);
+        state.core.row_policy = context;
 
         let schema = bundle.bundle().schema();
         let entity = |name: &str| {
@@ -374,7 +375,7 @@ impl DiscoveryFixture {
         bundle: &ValidatedContractBundle,
         plan: &CommandPlan,
         partition: riffdb_types::PartitionKey,
-    ) -> riffdb_policy::AuthorizedCommandRowPolicyContextV1 {
+    ) -> CommandPolicyView {
         let lineage = bundle.lineage().clone();
         let role = ApplicationRoleHash::from_bytes([0x63; 32]);
         let doc = bundle
@@ -465,9 +466,11 @@ impl DiscoveryFixture {
                 AgentSessionAdmissionPolicy::Discard,
             )
             .expect("command execution");
-        resolve_authorized_command_row_policy_context(&execution, bundle.bundle())
-            .expect("row policy context")
-            .expect("protected context")
+        let (authorities, token) =
+            resolve_command_row_authorities(&execution, bundle.bundle()).expect("row policy context");
+        let view = CommandPolicyView::new(authorities, token);
+        assert!(view.is_protected());
+        view
     }
 
     fn outcome_name(&self, attempt: &EvaluatedCommandAttempt) -> String {
@@ -676,7 +679,7 @@ fn a_read_only_lane_refuses_a_stale_capability_before_any_read_limit() {
     let result = crate::read_only_execution::read_protected_snapshot(
         &StaleCapabilityOverLimitReader,
         &state.resolved_plan,
-        state.row_policy.as_ref(),
+        &state.row_policy,
         state.snapshot_request.clone(),
     );
     assert!(

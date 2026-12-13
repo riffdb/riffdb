@@ -132,10 +132,13 @@ pub use query::{
     ColumnarTimeBucket, GroupBySpec, MAX_COLUMNAR_DISTINCT_VALUES_V1, NearestCandidate,
     NearestCandidateAdmission, NearestQueryAdmissionError, NearestQueryRequest, NearestQueryResult,
     NearestResultRow, NearestSearchKind, OrderSpec, QueryBudget, QueryError, QueryResult, QueryRow,
-    QueryRowPosition, QueryRows, QueryRowsPage, SortDirection, nearest_query_snapshot,
-    nearest_query_snapshot_with_admission, nearest_query_snapshot_with_cache, query_snapshot,
-    query_snapshot_page, query_snapshot_with_policy_admission,
+    QueryRowPosition, QueryRows, QueryRowsPage, SortDirection,
+    nearest_query_snapshot_with_admission, nearest_query_snapshot_with_cache, query_snapshot_page,
+    query_snapshot_with_policy_admission,
 };
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub use query::{nearest_query_snapshot, query_snapshot};
 pub use riffdb_types::ColumnarProjectionSourceV1;
 pub use segment_v2::{
     COLUMNAR_ENCODING_REGISTRY_VERSION_V1, COLUMNAR_MANIFEST_FORMAT_VERSION_V1,

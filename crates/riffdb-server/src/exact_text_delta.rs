@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use riffdb_policy::{AuthorizedQueryRowPolicyContextV1, ProjectedPolicyCandidateObservationV1};
+use riffdb_policy::{PolicyScopedView, ProjectedPolicyCandidateObservationV1, RowAuthorityV1};
 use riffdb_query_ir::QueryAccessProgramV1;
 use riffdb_storage_api::{
     AdmittedProviderEntityRecordV1, AuthoritativeNamespaceV1, ChangelogCursorErrorV3,
@@ -25,7 +25,7 @@ pub(super) struct DeltaPlan<'a> {
     pub(super) program: &'a QueryAccessProgramV1,
     pub(super) partition_value: &'a CanonicalValue,
     pub(super) max_candidates: u32,
-    pub(super) policy: Option<&'a AuthorizedQueryRowPolicyContextV1>,
+    pub(super) policy: &'a PolicyScopedView,
     pub(super) generation: ProjectionGeneration,
 }
 
@@ -75,15 +75,14 @@ impl Delta {
             .internal_entity_key_schema()
             .encode_entity_prefix(std::slice::from_ref(plan.partition_value))
             .map_err(|_| RebuildFailure::Integrity)?;
-        work.reserve_tree::<riffdb_types::EntityTypeId, ()>(plan.policy.map_or(0, |policy| {
-            policy
+        work.reserve_tree::<riffdb_types::EntityTypeId, ()>(
+            plan.policy
                 .internal_relationship_entities(step.internal_entity_id())
-                .count()
-        }))?;
+                .count(),
+        )?;
         let dependencies = plan
             .policy
-            .into_iter()
-            .flat_map(|policy| policy.internal_relationship_entities(step.internal_entity_id()))
+            .internal_relationship_entities(step.internal_entity_id())
             .collect::<BTreeSet<_>>();
         let maximum = usize::try_from(plan.max_candidates)
             .map_err(|_| RebuildFailure::Integrity)?
@@ -221,7 +220,8 @@ impl Delta {
         if head < previous.head || changes.len() > maximum.saturating_mul(2) {
             return Err(RebuildFailure::Integrity);
         }
-        if let Some(policy) = plan.policy {
+        if plan.policy.protects(step.internal_entity_id()) {
+            let policy = plan.policy;
             work.reserve_keys(changes.keys())?;
             let keys = changes
                 .iter()
@@ -282,6 +282,11 @@ impl Delta {
                     *record = None;
                 }
             }
+        } else if !matches!(
+            plan.policy.authority_for(step.internal_entity_id()),
+            Some(RowAuthorityV1::Unprotected(_))
+        ) {
+            return Err(RebuildFailure::Integrity);
         }
         let pin = next
             .at_admitted_v1(point, &captured.budget)

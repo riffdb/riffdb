@@ -30,7 +30,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use riffdb_contract_ir::KeyComponentCodecV1;
-use riffdb_policy::{AuthorizedProjectedRowAdmissionV1, AuthorizedQueryRowPolicyContextV1};
+use riffdb_policy::{AuthorizedProjectedRowAdmissionV1, PolicyScopedView};
 use riffdb_projection::ResultSetEpochProofV1;
 use riffdb_query_ir::{
     AccessDirection, CandidateBindingV1, CoveredResultLayoutV1, NamedTypeSchema,
@@ -1379,8 +1379,17 @@ pub struct QueryNearestPage {
     pub scanned_rows: u64,
 }
 
+mod sealed_query_read_view {
+    pub trait Sealed {}
+    #[cfg(any(test, feature = "test-fixtures"))]
+    impl<T: ?Sized> Sealed for T {}
+}
+
 /// The only operations available while a concrete adapter owns one read transaction.
-pub trait QueryReadView {
+///
+/// Sealed in shipped builds (`ADR-0428` decision 2): every read requires a
+/// [`PolicyScopedView`] constructed with a `riffdb-policy` view token.
+pub trait QueryReadView: sealed_query_read_view::Sealed {
     /// Adapter-internal error retained below the safe public boundary.
     type Error;
 
@@ -1395,7 +1404,7 @@ pub trait QueryReadView {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error>;
 
     /// Executes one ordered bounded set of complete primary-key steps.
@@ -1407,7 +1416,7 @@ pub trait QueryReadView {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error>;
 
     /// Executes one bounded declared-index step.
@@ -1418,7 +1427,7 @@ pub trait QueryReadView {
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error>;
 
     // ADR-0427 Amendment 3 hooks; see `dependent_cut` for their contract.
@@ -1441,7 +1450,7 @@ pub trait QueryReadView {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<(Vec<Option<QueryRow>>, bool), Self::Error> {
         self.dependent_point_batch(step, predicates, policy)
             .map(|rows| (rows, false))
@@ -1454,7 +1463,7 @@ pub trait QueryReadView {
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         self.scan(step, predicates, limit, after, after_inclusive, policy)
     }
@@ -1470,7 +1479,7 @@ pub trait QueryReadView {
         _predicates: &[BoundPredicate],
         _limit: u64,
         _after: Option<&[u8]>,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         Ok(None)
     }
@@ -1483,19 +1492,12 @@ pub trait QueryReadView {
         _predicates: &[BoundPredicate],
         _limit: u64,
         _after: Option<&[u8]>,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<Option<Option<QueryScanPage>>, Self::Error> {
         Ok(None)
     }
 
     /// Executes one nearest-neighbor search step (ADR-0091, VEC-005).
-    ///
-    /// The adapter scans the org-partitioned rows for the vector field,
-    /// applies the bound predicates BEFORE distance computation and top-K
-    /// selection (VEC-006/VEC-007 — the columnar engine's
-    /// `nearest_query_snapshot` enforces this order structurally), runs
-    /// exact KNN, and returns up to `k` rows ordered by distance (closest
-    /// first) together with the honest count of rows examined.
     ///
     /// Implementations that do not support vector queries (row-store adapters)
     /// return an integrity/invariant error.
@@ -1504,7 +1506,7 @@ pub trait QueryReadView {
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
         k: u32,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error>;
 }
 
@@ -1558,18 +1560,19 @@ impl QueryContinuation {
     }
 }
 
-/// Engine-owned one-snapshot execution boundary.
+/// Engine-owned one-snapshot execution boundary (`ADR-0428` decision 2).
 ///
-/// Implementations open one read transaction, invoke the closed executor, copy
-/// the owned result, and close the transaction before returning.
+/// Every method requires a [`PolicyScopedView`] constructed from
+/// `riffdb-policy`'s resolved per-entity authorities and view-construction token.
 pub trait QueryExecutionPort: Send + Sync {
     /// Executes one compiler-produced program page against one checked
-    /// parameter set and optional validated continuation.
+    /// parameter set, optional validated continuation, and policy-scoped view.
     fn execute_query_page(
         &self,
         program: &QueryAccessProgramV1,
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError>;
 
     /// Executes one compiler-produced operational page and its sealed exact
@@ -1580,47 +1583,24 @@ pub trait QueryExecutionPort: Send + Sync {
         aggregates: &[OperationalAggregateV1],
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
         if aggregates.is_empty() {
-            self.execute_query_page(program, parameters, prior)
+            self.execute_query_page(program, parameters, prior, policy)
         } else {
             Err(QueryExecutionError::InvalidProgram)
         }
     }
 
-    /// Executes a query page with compiler-selected transaction-current row policy.
-    ///
-    /// The default denies so an adapter cannot accidentally enable protected
-    /// execution by implementing only the pre-policy port.
-    fn execute_policy_query_page(
-        &self,
-        _program: &QueryAccessProgramV1,
-        _parameters: &QueryParameters,
-        _prior: Option<&QueryContinuation>,
-        _policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        Err(QueryExecutionError::InvalidProgram)
-    }
-
-    /// Executes an operational page with policy applied before aggregation.
-    fn execute_policy_operational_query_page(
-        &self,
-        _program: &QueryAccessProgramV1,
-        _aggregates: &[OperationalAggregateV1],
-        _parameters: &QueryParameters,
-        _prior: Option<&QueryContinuation>,
-        _policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        Err(QueryExecutionError::InvalidProgram)
-    }
-
     /// Executes a provider-participating page against one exact authoritative
-    /// snapshot and one service-negotiated provider epoch proof.
+    /// snapshot, policy-scoped view, and one service-negotiated provider epoch proof.
+    #[allow(clippy::too_many_arguments)]
     fn execute_provider_query_page(
         &self,
         _program: &QueryAccessProgramV1,
         _parameters: &QueryParameters,
         _prior: Option<&QueryContinuation>,
+        _policy: &PolicyScopedView,
         _policy_shape: ApplicationRoleHash,
         _proof: &ResultSetEpochProofV1,
         _batches: &[LongPatternCandidateBatch],
@@ -1628,66 +1608,30 @@ pub trait QueryExecutionPort: Send + Sync {
         Err(QueryExecutionError::InvalidProgram)
     }
 
-    /// Policy-protected provider-participating execution. The default denies.
-    #[allow(clippy::too_many_arguments)]
-    fn execute_policy_provider_query_page(
-        &self,
-        _program: &QueryAccessProgramV1,
-        _parameters: &QueryParameters,
-        _prior: Option<&QueryContinuation>,
-        _policy: &AuthorizedQueryRowPolicyContextV1,
-        _policy_shape: ApplicationRoleHash,
-        _proof: &ResultSetEpochProofV1,
-        _batches: &[LongPatternCandidateBatch],
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        Err(QueryExecutionError::InvalidProgram)
-    }
-
-    /// Executes one bounded group while the engine's same read view remains open.
-    ///
-    /// Implementations must not emulate this with independent transactions.
+    /// Executes one bounded group while the engine's same read view remains open,
+    /// with row authority applied before any result is shaped.
     fn execute_query_group(
         &self,
         requests: &[QueryExecutionRequest<'_>],
+        policy: &PolicyScopedView,
     ) -> Result<Vec<QueryOwnedSnapshot>, QueryExecutionError>;
 
-    /// Executes one bounded hydration group with row policy applied in the
-    /// same authoritative read view before any result is shaped.
-    ///
-    /// The default denies so an adapter that implements only the historical
-    /// unprotected group operation cannot accidentally release protected
-    /// contextual data.
-    fn execute_policy_query_group(
-        &self,
-        _requests: &[QueryExecutionRequest<'_>],
-        _policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<Vec<QueryOwnedSnapshot>, QueryExecutionError> {
-        Err(QueryExecutionError::InvalidProgram)
-    }
-
     /// Evaluates all candidate entity keys against current authoritative rows
-    /// and relationship evidence in one read snapshot.
-    ///
-    /// The default denies. Concrete first-party adapters return a move-only,
-    /// entity/candidate-bound proof; they never return a caller-editable allow
-    /// list and must reject candidate sets above the fixed policy ceiling.
+    /// and relationship evidence (or the view's unprotected proof) in one snapshot.
     fn authorize_projected_candidates(
         &self,
         _entity: EntityTypeId,
         _candidates: &[EntityKey],
-        _policy: &AuthorizedQueryRowPolicyContextV1,
+        _policy: &PolicyScopedView,
     ) -> Result<AuthorizedProjectedRowAdmissionV1, QueryExecutionError> {
         Err(QueryExecutionError::InvalidProgram)
     }
 
-    /// Reads vector observation, evidence, and current-row policy in one snapshot.
-    ///
-    /// The default denies so a policy-neutral evidence repository cannot be
-    /// composed into an application disclosure by accident.
+    /// Reads vector observation, evidence, and current-row authority in one snapshot.
     fn inspect_vector_evidence(
         &self,
         _target: &VectorInspectionTargetV1,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
         Err(QueryExecutionError::InvalidProgram)
     }
@@ -1697,7 +1641,7 @@ pub trait QueryExecutionPort: Send + Sync {
         &self,
         target: &VectorInspectionTargetV1,
         max_candidates: usize,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
         storage_executor::inspect_vector_evidence_bounded_default(
             self,
@@ -1712,8 +1656,9 @@ pub trait QueryExecutionPort: Send + Sync {
         &self,
         program: &QueryAccessProgramV1,
         parameters: &QueryParameters,
+        policy: &PolicyScopedView,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        self.execute_query_page(program, parameters, None)
+        self.execute_query_page(program, parameters, None, policy)
     }
 }
 
@@ -2175,8 +2120,9 @@ pub fn execute_in_snapshot<V: QueryReadView>(
     program: &QueryAccessProgramV1,
     parameters: &QueryParameters,
     view: &mut V,
+    policy: &PolicyScopedView,
 ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-    execute_page_in_snapshot(program, parameters, None, view)
+    execute_page_in_snapshot(program, parameters, None, view, policy)
 }
 
 /// Executes one page with an optional previously validated lower continuation.
@@ -2185,6 +2131,7 @@ pub fn execute_page_in_snapshot<V: QueryReadView>(
     parameters: &QueryParameters,
     prior: Option<&QueryContinuation>,
     view: &mut V,
+    policy: &PolicyScopedView,
 ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
     execute_operational_page_in_snapshot_with_policy(
         program,
@@ -2192,26 +2139,7 @@ pub fn execute_page_in_snapshot<V: QueryReadView>(
         parameters,
         prior,
         view,
-        None,
-        None,
-    )
-}
-
-/// Executes one policy-protected page in an already-open authoritative view.
-pub fn execute_policy_page_in_snapshot<V: QueryReadView>(
-    program: &QueryAccessProgramV1,
-    parameters: &QueryParameters,
-    prior: Option<&QueryContinuation>,
-    view: &mut V,
-    policy: &AuthorizedQueryRowPolicyContextV1,
-) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-    execute_operational_page_in_snapshot_with_policy(
-        program,
-        &[],
-        parameters,
-        prior,
-        view,
-        Some(policy),
+        policy,
         None,
     )
 }
@@ -2224,29 +2152,10 @@ pub fn execute_operational_page_in_snapshot<V: QueryReadView>(
     parameters: &QueryParameters,
     prior: Option<&QueryContinuation>,
     view: &mut V,
+    policy: &PolicyScopedView,
 ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
     execute_operational_page_in_snapshot_with_policy(
-        program, aggregates, parameters, prior, view, None, None,
-    )
-}
-
-/// Executes one operational page with row policy enforced before every shape.
-pub fn execute_policy_operational_page_in_snapshot<V: QueryReadView>(
-    program: &QueryAccessProgramV1,
-    aggregates: &[OperationalAggregateV1],
-    parameters: &QueryParameters,
-    prior: Option<&QueryContinuation>,
-    view: &mut V,
-    policy: &AuthorizedQueryRowPolicyContextV1,
-) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-    execute_operational_page_in_snapshot_with_policy(
-        program,
-        aggregates,
-        parameters,
-        prior,
-        view,
-        Some(policy),
-        None,
+        program, aggregates, parameters, prior, view, policy, None,
     )
 }
 
@@ -2258,6 +2167,7 @@ pub fn execute_provider_page_in_snapshot<V: QueryReadView>(
     parameters: &QueryParameters,
     prior: Option<&QueryContinuation>,
     view: &mut V,
+    policy: &PolicyScopedView,
     policy_shape: ApplicationRoleHash,
     proof: &ResultSetEpochProofV1,
     batches: &[LongPatternCandidateBatch],
@@ -2269,31 +2179,7 @@ pub fn execute_provider_page_in_snapshot<V: QueryReadView>(
         parameters,
         prior,
         view,
-        None,
-        Some(&mut providers),
-    )
-}
-
-/// Policy-protected provider-participating execution in one authoritative view.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_policy_provider_page_in_snapshot<V: QueryReadView>(
-    program: &QueryAccessProgramV1,
-    parameters: &QueryParameters,
-    prior: Option<&QueryContinuation>,
-    view: &mut V,
-    policy: &AuthorizedQueryRowPolicyContextV1,
-    policy_shape: ApplicationRoleHash,
-    proof: &ResultSetEpochProofV1,
-    batches: &[LongPatternCandidateBatch],
-) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-    let mut providers = ProviderExecutionContext::new(program, policy_shape, proof, batches, view)?;
-    execute_operational_page_in_snapshot_with_policy(
-        program,
-        &[],
-        parameters,
-        prior,
-        view,
-        Some(policy),
+        policy,
         Some(&mut providers),
     )
 }
@@ -2371,7 +2257,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
     parameters: &QueryParameters,
     prior: Option<&QueryContinuation>,
     view: &mut V,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
     mut providers: Option<&mut ProviderExecutionContext<'_>>,
 ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
     if !std::ptr::eq(aggregates, program.surface().aggregates())
@@ -2619,7 +2505,7 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                         let key_count = u64::try_from(predicates.len())
                             .map_err(|_| QueryExecutionError::BoundExceeded)?;
                         fuel.dependent_keys(key_count)?;
-                        let observations = if policy.is_some()
+                        let observations = if policy.has_protected_entity()
                             && paged_binding.as_deref() == Some(source_binding.as_str())
                         {
                             dependent_cut::read_dependent_points_in_root_order(
@@ -3624,7 +3510,7 @@ fn execute_covered_page_in_snapshot<V: QueryReadView>(
     parameters: &QueryParameters,
     prior: Option<&QueryContinuation>,
     view: &mut V,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
 ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
     let [step] = program.steps() else {
         return Err(QueryExecutionError::InvalidProgram);
@@ -5974,7 +5860,7 @@ fn execute_expansion_step<V: QueryReadView>(
     after: Option<&[u8]>,
     limit: u64,
     view: &mut V,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
     fuel: &mut QueryExecutionFuel,
     bindings: &BTreeMap<String, QueryStepRows>,
     result_fields: &mut BTreeMap<String, QueryResultValue>,
@@ -8808,7 +8694,7 @@ fn execute_partition_set_uniform_merge<V: QueryReadView>(
     scan_ceiling: u32,
     limit: u64,
     prior_marker: Option<&[CanonicalValue]>,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
 ) -> Result<(Vec<QueryRow>, Vec<u8>, bool), QueryExecutionError> {
     let root_key_order = Some((step.internal_entity_key_schema(), direction));
     let output_limit = usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
@@ -8982,7 +8868,7 @@ fn load_partition_merge_row<V: QueryReadView>(
     root_key_order: PartitionSetRootKeyOrder<'_>,
     scan_ceiling: u32,
     prior_marker: Option<&[CanonicalValue]>,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
     prefetch_spare: &mut u64,
     guaranteed_rows: u64,
     page_target: u64,
@@ -9218,7 +9104,7 @@ fn execute_partition_set_stream<V: QueryReadView>(
     scan_ceiling: u32,
     limit: u64,
     prior_marker: Option<&[CanonicalValue]>,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
 ) -> Result<(Vec<QueryRow>, u64, bool), QueryExecutionError> {
     let pred_positions = prepared_step.and_then(|ps| ps.predicate_positions.as_deref());
     let (first_non_native_nulls, mixed) =

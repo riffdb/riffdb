@@ -86,7 +86,7 @@ pub(in crate::exact_text_adapter) fn prepare_text(
             program,
             partition_value: &registration.partition_value,
             max_candidates: registration.query.binding().family().max_candidates(),
-            policy: registration.row_policy.as_deref(),
+            policy: &registration.row_policy,
             generation,
         },
     )?

@@ -15,7 +15,9 @@ use crate::definition::{DefinitionFingerprint, RegisteredDefinition};
 use crate::error::ColumnarError;
 use crate::hooks::ColumnarTestController;
 use crate::outcome::{ColumnarOutcome, ProjectionBuilding, ProjectionReady};
-use crate::query::{ColumnarQueryRequest, QueryResult, query_snapshot};
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::query::query_snapshot;
+use crate::query::{ColumnarQueryRequest, QueryResult};
 use crate::store::{
     ColumnarSnapshot, LiveRow, OrgKey, PrimaryKeyBytes, WorkingState, project_cells,
 };
@@ -514,14 +516,32 @@ impl ColumnarEngine {
         })
     }
 
-    /// Executes a query against the published snapshot.
-    ///
-    /// Thin wrapper over [`query_snapshot`] after the building-state check.
+    /// Fixture-only unfiltered query against the published snapshot for unit tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
     pub fn query(&self, request: &ColumnarQueryRequest) -> Result<QueryResult, ColumnarError> {
         if !self.has_published {
             return Err(ColumnarError::InvalidState("projection is still building"));
         }
         query_snapshot(&self.definition, &self.apply.published, request).map_err(Into::into)
+    }
+
+    /// Executes a policy-admitted query against the published snapshot.
+    pub fn query_with_admission(
+        &self,
+        request: &ColumnarQueryRequest,
+        admission: &riffdb_policy::AuthorizedProjectedRowAdmissionV1,
+    ) -> Result<QueryResult, ColumnarError> {
+        if !self.has_published {
+            return Err(ColumnarError::InvalidState("projection is still building"));
+        }
+        crate::query::query_snapshot_with_policy_admission(
+            &self.definition,
+            &self.apply.published,
+            request,
+            admission,
+        )
+        .map_err(Into::into)
     }
 
     /// Checkpoints the race-free visible frontier to durable storage.

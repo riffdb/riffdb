@@ -33,7 +33,7 @@ pub(super) fn columnar_projection_page(
     projection_name: &str,
     entity_id: riffdb_types::EntityTypeId,
     source: ColumnarPageSnapshot<'_>,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
 ) -> ServiceResult<crate::symbolic_query_continuation::FreshProjectedTableRows> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
     let ColumnarPageSnapshot {
@@ -95,56 +95,56 @@ pub(super) fn columnar_projection_page(
         )
     })?;
     let mut admitted = None;
-    let admission = match row_policy {
-        Some(policy) => {
-            let merged_keys = snapshot_arc
-                .merged_org_keys_bounded(&org, riffdb_policy::MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
-                .ok_or_else(|| {
-                    application_validation_failure(
-                        ValidationCode::InvalidValue,
-                        ApplicationErrorCode::QueryUnavailable,
-                    )
-                })?;
-            let candidates = merged_keys
-                .into_iter()
-                .map(|key| {
-                    riffdb_types::EntityKey::from_bytes(key.as_bytes().to_vec()).map_err(|_| {
-                        service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
-                    })
+    let admission = if row_policy.protects(definition.entity_type_id()) {
+        let merged_keys = snapshot_arc
+            .merged_org_keys_bounded(&org, riffdb_policy::MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
+            .ok_or_else(|| {
+                application_validation_failure(
+                    ValidationCode::InvalidValue,
+                    ApplicationErrorCode::QueryUnavailable,
+                )
+            })?;
+        let candidates = merged_keys
+            .into_iter()
+            .map(|key| {
+                riffdb_types::EntityKey::from_bytes(key.as_bytes().to_vec()).map_err(|_| {
+                    service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
                 })
-                .collect::<ServiceResult<Vec<_>>>()?;
-            let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
+            })
+            .collect::<ServiceResult<Vec<_>>>()?;
+        let executor =
+            service.providers.query_executor.as_ref().ok_or_else(|| {
                 service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
             })?;
-            let admission = executor
-                .authorize_projected_candidates(definition.entity_type_id(), &candidates, policy)
-                .map_err(|error| {
-                    crate::projected_query::projected_admission_failure(service, OPERATION, error)
-                })?;
-            let bitmap = crate::cursor::ProjectedAdmissionBitmapV1::new(
-                definition.entity_type_id(),
-                candidates.iter().map(|key| admission.admits(key)),
-            );
-            // A continuation serves only the authority its first page had: a
-            // row admitted or refused differently since then ends the cursor.
-            if pin.is_some_and(|pin| pin.admitted.as_ref() != Some(&bitmap)) {
-                return Err(cursor_invalid());
-            }
-            admitted = Some(bitmap);
-            Some(admission)
+        let admission = executor
+            .authorize_projected_candidates(definition.entity_type_id(), &candidates, row_policy)
+            .map_err(|error| {
+                crate::projected_query::projected_admission_failure(service, OPERATION, error)
+            })?;
+        let bitmap = crate::cursor::ProjectedAdmissionBitmapV1::new(
+            definition.entity_type_id(),
+            candidates.iter().map(|key| admission.admits(key)),
+        );
+        // A continuation serves only the authority its first page had: a
+        // row admitted or refused differently since then ends the cursor.
+        if pin.is_some_and(|pin| pin.admitted.as_ref() != Some(&bitmap)) {
+            return Err(cursor_invalid());
         }
-        None => {
-            if pin.is_some_and(|pin| pin.admitted.is_some()) {
-                return Err(cursor_invalid());
-            }
-            None
+        admitted = Some(bitmap);
+        admission
+    } else {
+        if pin.is_some_and(|pin| pin.admitted.is_some()) {
+            return Err(cursor_invalid());
         }
+        row_policy
+            .authorize_unprotected_projected_admission(definition.entity_type_id())
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
     };
     let page = riffdb_columnar::query_snapshot_page(
         &definition,
         snapshot_arc.as_ref(),
         &engine_request,
-        admission.as_ref(),
+        &admission,
         after,
     )
     .map_err(|error| match error {

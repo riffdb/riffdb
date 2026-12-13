@@ -17,8 +17,8 @@ use riffdb_errors::{
     PublicError, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
 };
 use riffdb_policy::{
-    AuthorizedApplicationQuery, AuthorizedQueryRowPolicyContextV1, Decision, OperationRequest,
-    QueryRowPolicyContextErrorV1, resolve_authorized_query_row_policy_context,
+    AuthorizedApplicationQuery, Decision, OperationRequest, PolicyScopedView,
+    QueryRowPolicyContextErrorV1, resolve_query_row_authorities,
 };
 use riffdb_query_executor::{
     BoundLiveQueryDependency, QueryExecutionError, bind_live_query_dependencies,
@@ -40,12 +40,12 @@ use crate::symbolic_query::{
 };
 use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
-    AuthoritativeCommitNotification, AuthoritativeCommitSnapshot,
-    AuthoritativeCommitSubscriptionRequest, AuthoritativeReadError, CommitNotificationSource,
-    ExecuteSymbolicQueryResult, InternalDefect, PageLimit, PortAdmissionError, PortDriverStopped,
-    QueryParameters, RequestContext, RiffDbService, RiffDbServiceInner, ServiceAuditTargetMap,
-    ServiceFailure, ServiceFuture, ServiceResult, SharedEnumVariantNames, SymbolicResultField,
-    SymbolicResultRecord, ensure_response_budget,
+    AuthoritativeCommitNotification, AuthoritativeCommitSubscriptionRequest,
+    AuthoritativeReadError, CommitNotificationSource, ExecuteSymbolicQueryResult, InternalDefect,
+    PageLimit, PortAdmissionError, PortDriverStopped, QueryParameters, RequestContext,
+    RiffDbService, RiffDbServiceInner, ServiceAuditTargetMap, ServiceFailure, ServiceFuture,
+    ServiceResult, SharedEnumVariantNames, SymbolicResultField, SymbolicResultRecord,
+    ensure_response_budget,
 };
 
 /// Maximum simultaneous live watches owned by one selected database.
@@ -318,7 +318,7 @@ impl PreparedLiveQuery {
         }
     }
 
-    fn commit_is_relevant(&self, commit: &AuthoritativeCommitSnapshot) -> bool {
+    fn commit_is_relevant(&self, commit: &crate::AuthoritativeCommitMetadata) -> bool {
         if row_policy_partition_might_be_affected(
             self.row_policy_protected,
             self.dependencies
@@ -335,10 +335,8 @@ impl PreparedLiveQuery {
         self.dependencies.iter().any(|dependency| {
             dependency.partition_hash() == commit.partition_hash()
                 && commit.affected_entities().iter().any(|affected| {
-                    affected.key().entity_type_id() == dependency.entity_type_id()
-                        && dependency
-                            .entity_key()
-                            .is_none_or(|key| key == affected.key())
+                    affected.entity_type_id() == dependency.entity_type_id()
+                        && dependency.entity_key().is_none_or(|key| key == affected)
                 })
         })
     }
@@ -651,7 +649,7 @@ impl ServiceLiveQuerySubscription {
     async fn read_commit(
         &mut self,
         sequence: CommitSequence,
-    ) -> Result<AuthoritativeCommitSnapshot, LiveQueryTerminalReason> {
+    ) -> Result<crate::AuthoritativeCommitMetadata, LiveQueryTerminalReason> {
         if !self.current_definition_matches().await? {
             return Err(LiveQueryTerminalReason::DefinitionChanged);
         }
@@ -663,7 +661,7 @@ impl ServiceLiveQuerySubscription {
             self.service
                 .providers
                 .authoritative
-                .reserve_read_commit(self.context.control()),
+                .reserve_read_commit_metadata(self.context.control()),
         )
         .await
         .map_err(map_live_wait)?
@@ -715,7 +713,7 @@ impl ServiceLiveQuerySubscription {
                 &[],
                 &self.prepared.parameters,
                 None,
-                row_policy.as_ref(),
+                &row_policy,
             ) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
@@ -833,12 +831,11 @@ impl ServiceLiveQuerySubscription {
     fn resolve_row_policy(
         &self,
         authorization: &AuthorizedApplicationQuery,
-    ) -> Result<Option<AuthorizedQueryRowPolicyContextV1>, LiveQueryTerminalReason> {
-        resolve_authorized_query_row_policy_context(
-            authorization,
-            self.prepared.pinned_bundle.bundle(),
-        )
-        .map_err(row_policy_resolution_failure)
+    ) -> Result<PolicyScopedView, LiveQueryTerminalReason> {
+        let (authorities, token) =
+            resolve_query_row_authorities(authorization, self.prepared.pinned_bundle.bundle())
+                .map_err(row_policy_resolution_failure)?;
+        Ok(PolicyScopedView::new(authorities, token))
     }
 
     fn acknowledge(&mut self, sequence: CommitSequence) -> bool {
@@ -927,11 +924,10 @@ async fn establish_live_query(
         }
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-        let row_policy = resolve_authorized_query_row_policy_context(
-            &authorization,
-            prepared.pinned_bundle.bundle(),
-        )
-        .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
+        let (authorities, token) =
+            resolve_query_row_authorities(&authorization, prepared.pinned_bundle.bundle())
+                .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
+        let row_policy = PolicyScopedView::new(authorities, token);
         match execute_authorized_query_page(
             &authorization,
             executor.as_ref(),
@@ -939,7 +935,7 @@ async fn establish_live_query(
             &[],
             &prepared.parameters,
             None,
-            row_policy.as_ref(),
+            &row_policy,
         ) {
             Ok(page) => {
                 snapshot = Some(page);

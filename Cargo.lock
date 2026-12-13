@@ -2323,6 +2323,7 @@ dependencies = [
  "riffdb-policy",
  "riffdb-projection",
  "riffdb-query-compiler",
+ "riffdb-query-executor",
  "riffdb-query-ir",
  "riffdb-riffql-syntax",
  "riffdb-storage-api",

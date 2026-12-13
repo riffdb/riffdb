@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use riffdb_columnar::{
     AggregateOp, ColumnPredicate, ColumnarQueryRequest, DefinitionFingerprint, DegradedReason,
     GroupBySpec, OrderSpec, OrgKey, QueryBudget, QueryError, QueryRow, QueryRows, RebuildingReason,
-    SortDirection, query_snapshot, query_snapshot_with_policy_admission,
+    SortDirection, query_snapshot_with_policy_admission,
 };
 
 pub use riffdb_columnar::{
@@ -33,9 +33,9 @@ use riffdb_errors::{
     ValidationPath,
 };
 use riffdb_policy::{
-    ApplicationQueryAccessRequirement, ApplicationQueryTarget, AuthorizedQueryRowPolicyContextV1,
-    MAX_PROJECTED_POLICY_OBSERVATIONS_V1, OperationRequest, OperationTenantScope,
-    resolve_authorized_query_row_policy_context,
+    ApplicationQueryAccessRequirement, ApplicationQueryTarget,
+    MAX_PROJECTED_POLICY_OBSERVATIONS_V1, OperationRequest, OperationTenantScope, PolicyScopedView,
+    resolve_query_row_authorities,
 };
 use riffdb_types::{
     CanonicalValue, CommitToken, EntityKey, FieldId, FreshnessPolicy, FrontierPosition,
@@ -652,9 +652,10 @@ async fn execute_projected_query(
         .await?
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let row_policy =
-        resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
+    let (authorities, token) =
+        resolve_query_row_authorities(&execution_authorization, bundle.bundle())
             .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
+    let row_policy = PolicyScopedView::new(authorities, token);
 
     // The declared row bound must bound what the caller actually receives.
     // On unordered grouped queries (`order.is_empty()`), clamping
@@ -685,7 +686,7 @@ async fn execute_projected_query(
                 &definition,
                 entity,
                 &engine_request,
-                row_policy.as_ref(),
+                &row_policy,
             )
             .await
         }
@@ -697,7 +698,7 @@ async fn execute_projected_query(
                 &definition,
                 entity,
                 &engine_request,
-                row_policy.as_ref(),
+                &row_policy,
                 *max_lag_sequences,
             )
             .await
@@ -712,7 +713,7 @@ async fn execute_projected_query(
                 &definition,
                 entity,
                 &engine_request,
-                row_policy.as_ref(),
+                &row_policy,
                 token,
                 *max_wait,
             )
@@ -837,7 +838,7 @@ async fn serve_available(
     definition: &riffdb_columnar::RegisteredDefinition,
     entity: &riffdb_contract_ir::EntitySchema,
     engine_request: &ColumnarQueryRequest,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
 ) -> ServiceResult<ExecuteProjectedQueryResult> {
     let observation = observe_projection(service, columnar, projection_name)?;
     if let Some(result) = lifecycle_outcome(&observation) {
@@ -861,7 +862,7 @@ async fn serve_bounded(
     definition: &riffdb_columnar::RegisteredDefinition,
     entity: &riffdb_contract_ir::EntitySchema,
     engine_request: &ColumnarQueryRequest,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
     max_lag_sequences: u64,
 ) -> ServiceResult<ExecuteProjectedQueryResult> {
     let observation = observe_projection(service, columnar, projection_name)?;
@@ -911,7 +912,7 @@ async fn serve_causal(
     definition: &riffdb_columnar::RegisteredDefinition,
     entity: &riffdb_contract_ir::EntitySchema,
     engine_request: &ColumnarQueryRequest,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
     token: &CommitToken,
     max_wait: Duration,
 ) -> ServiceResult<ExecuteProjectedQueryResult> {
@@ -1120,7 +1121,7 @@ fn query_ready(
     definition: &riffdb_columnar::RegisteredDefinition,
     entity: &riffdb_contract_ir::EntitySchema,
     engine_request: &ColumnarQueryRequest,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
     observation: &ColumnarObservation,
 ) -> ServiceResult<ExecuteProjectedQueryResult> {
     if !observation.has_published() {
@@ -1131,53 +1132,57 @@ fn query_ready(
     }
     // Snapshot Arc was taken under the port; never hold an engine lock here.
     let snapshot = observation.snapshot_arc();
-    let result = match row_policy {
-        Some(policy) => {
-            let org = OrgKey::from_value(&engine_request.org_scope)
-                .map_err(|_| map_query_error(service, QueryError::InvalidOrgScope))?;
-            let merged = snapshot
-                .merged_org_bounded(&org, MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
-                .ok_or_else(|| {
-                    application_validation_failure(
-                        ValidationCode::InvalidValue,
-                        ApplicationErrorCode::QueryUnavailable,
-                    )
-                })?;
-            let candidates = merged
-                .keys()
-                .map(|key| {
-                    EntityKey::from_bytes(key.as_bytes().to_vec()).map_err(|_| {
-                        service.internal_failure(
-                            ServiceOperationV1::ExecuteProjectedQuery,
-                            InternalDefect::LowerIntegrity,
-                        )
-                    })
-                })
-                .collect::<ServiceResult<Vec<_>>>()?;
-            let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
-                service.internal_failure(
-                    ServiceOperationV1::ExecuteProjectedQuery,
-                    InternalDefect::LowerIntegrity,
+    let admission = if row_policy.protects(definition.entity_type_id()) {
+        let org = OrgKey::from_value(&engine_request.org_scope)
+            .map_err(|_| map_query_error(service, QueryError::InvalidOrgScope))?;
+        let merged = snapshot
+            .merged_org_bounded(&org, MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
+            .ok_or_else(|| {
+                application_validation_failure(
+                    ValidationCode::InvalidValue,
+                    ApplicationErrorCode::QueryUnavailable,
                 )
             })?;
-            let admission = executor
-                .authorize_projected_candidates(definition.entity_type_id(), &candidates, policy)
-                .map_err(|error| {
-                    projected_admission_failure(
-                        service,
+        let candidates = merged
+            .keys()
+            .map(|key| {
+                EntityKey::from_bytes(key.as_bytes().to_vec()).map_err(|_| {
+                    service.internal_failure(
                         ServiceOperationV1::ExecuteProjectedQuery,
-                        error,
+                        InternalDefect::LowerIntegrity,
                     )
-                })?;
-            query_snapshot_with_policy_admission(
-                definition,
-                snapshot.as_ref(),
-                engine_request,
-                &admission,
+                })
+            })
+            .collect::<ServiceResult<Vec<_>>>()?;
+        let executor = service.providers.query_executor.as_ref().ok_or_else(|| {
+            service.internal_failure(
+                ServiceOperationV1::ExecuteProjectedQuery,
+                InternalDefect::LowerIntegrity,
             )
-        }
-        None => query_snapshot(definition, snapshot.as_ref(), engine_request),
-    }
+        })?;
+        executor
+            .authorize_projected_candidates(definition.entity_type_id(), &candidates, row_policy)
+            .map_err(|error| {
+                projected_admission_failure(
+                    service,
+                    ServiceOperationV1::ExecuteProjectedQuery,
+                    error,
+                )
+            })?
+    } else {
+        row_policy
+            .authorize_unprotected_projected_admission(definition.entity_type_id())
+            .map_err(|error| {
+                service
+                    .row_policy_resolution_failure(ServiceOperationV1::ExecuteProjectedQuery, error)
+            })?
+    };
+    let result = query_snapshot_with_policy_admission(
+        definition,
+        snapshot.as_ref(),
+        engine_request,
+        &admission,
+    )
     .map_err(|error| map_query_error(service, error))?;
     let frontier = observation.published_frontier().clone();
     let head = observation.head().clone();

@@ -420,7 +420,7 @@ impl CheckedOutcomeCatalog {
 pub(crate) struct TrustedCommandCausation {
     pub(crate) causing_event_id: riffdb_types::EventId,
     pub(crate) root_request_id: riffdb_types::RequestId,
-    pub(crate) policy: Option<std::sync::Arc<riffdb_policy::AuthorizedQueryRowPolicyContextV1>>,
+    pub(crate) policy: Option<std::sync::Arc<riffdb_policy::PolicyScopedView>>,
     pub(crate) partition: riffdb_types::PartitionKeyHash,
     pub(crate) observed_at: riffdb_types::Timestamp,
     pub(crate) trigger_bundle: riffdb_catalog::ValidatedContractBundle,

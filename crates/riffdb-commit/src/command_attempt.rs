@@ -16,9 +16,7 @@ use riffdb_catalog::{
 use riffdb_conflict::{CancellationToken, ConflictError, ConflictManager, MutationLease};
 use riffdb_contract_ir::BindingMode;
 use riffdb_invariant::InputDerivedCommandFacts;
-use riffdb_policy::{
-    AuthorizedCommandRowPolicyContextV1, resolve_authorized_command_row_policy_context,
-};
+use riffdb_policy::{CommandPolicyView, resolve_command_row_authorities};
 use riffdb_runtime::{ExecutionFault, ExecutionResult, TransactionContext, execute_command};
 use riffdb_storage_api::{
     AdmissionLookupResultV1, AdmissionRepository, CandidateValidationRejection,
@@ -77,7 +75,7 @@ pub(crate) struct PendingCommandCore {
     audited_lifecycle: Option<AuditedCommandLifecycle>,
     terminal_admission: bool,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
-    row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    pub(crate) row_policy: CommandPolicyView,
     cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
     /// Observation authority decisions of the current attempt (ADR-0424),
     /// retained for the transaction-current verifier.
@@ -177,10 +175,7 @@ impl PendingCommandAttempts {
             .collect::<Result<Vec<_>, _>>()?;
         // ADR-0424 decision 3: refuse before any snapshot read unless the
         // grant covers every operation observation authority needs.
-        if !crate::command_observation_policy::grant_covers_plan(
-            &resolved_plan,
-            row_policy.as_ref(),
-        ) {
+        if !crate::command_observation_policy::grant_covers_plan(&resolved_plan, &row_policy) {
             return Err(CommandAttemptError::PolicyDenied);
         }
         Ok(Self {
@@ -764,8 +759,8 @@ impl ProvenanceBoundCommandAttempt {
         &self.attempt.state.core.observation_decisions
     }
 
-    pub(super) const fn row_policy(&self) -> Option<&AuthorizedCommandRowPolicyContextV1> {
-        self.attempt.state.core.row_policy.as_ref()
+    pub(super) const fn row_policy(&self) -> &CommandPolicyView {
+        &self.attempt.state.core.row_policy
     }
 
     pub(super) fn matches_terminal_outcome(&self, outcome: &StoredOutcomeV1) -> bool {
@@ -1067,12 +1062,11 @@ impl ExecutionFaultAttempt {
         if state.selection_view_changed {
             return Ok(ObservationRecheck::Changed);
         }
-        let observed = recheck_observations(
-            state.row_policy.as_ref(),
-            &state.observation_decisions,
-            |request| awaiting.read_transaction_current_policy(request),
-        )
-        .map_err(ObservationRecheckError::into_storage_error)?;
+        let observed =
+            recheck_observations(&state.row_policy, &state.observation_decisions, |request| {
+                awaiting.read_transaction_current_policy(request)
+            })
+            .map_err(ObservationRecheckError::into_storage_error)?;
         if observed != ObservationRecheck::Unchanged {
             return Ok(observed);
         }
@@ -1103,7 +1097,7 @@ impl ExecutionFaultAttempt {
         };
         super::command_selection_policy::check_fault(
             &state.resolved_plan,
-            state.row_policy.as_ref(),
+            &state.row_policy,
             awaiting,
             normalized
                 .as_ref()
@@ -1298,11 +1292,10 @@ fn authorize_state_after_evaluation(
         return Err(PostEvaluationAuthorizationError::Integrity);
     };
     let authorization = authorizer.authorize()?;
-    let row_policy = resolve_authorized_command_row_policy_context(
-        &authorization,
-        state.resolved_plan.bundle().bundle(),
-    )
-    .map_err(|_| PostEvaluationAuthorizationError::Integrity)?;
+    let (authorities, token) =
+        resolve_command_row_authorities(&authorization, state.resolved_plan.bundle().bundle())
+            .map_err(|_| PostEvaluationAuthorizationError::Integrity)?;
+    let row_policy = CommandPolicyView::new(authorities, token);
     if row_policy != state.row_policy {
         return Err(PostEvaluationAuthorizationError::Integrity);
     }
@@ -1575,12 +1568,7 @@ impl AcquiredCommandAttempt {
                 .into_iter()
                 .zip(deciders.iter_mut())
                 .map(|(request, decider)| {
-                    let decider: Option<&mut dyn SnapshotObservationDecider> = if decider.decides()
-                    {
-                        Some(decider)
-                    } else {
-                        None
-                    };
+                    let decider: Option<&mut dyn SnapshotObservationDecider> = Some(decider);
                     (request, decider)
                 })
                 .collect(),
@@ -1604,7 +1592,7 @@ fn observation_decider<'a>(
 ) -> crate::command_observation_policy::ObservationDecider<'a> {
     crate::command_observation_policy::ObservationDecider::for_mutation(
         &state.resolved_plan,
-        state.row_policy.as_ref(),
+        &state.row_policy,
         &state.normalized_input,
         state.input_facts.partition_key(),
         shown_deletes,
@@ -1636,11 +1624,7 @@ where
     });
     let groups = discovery.unwrap_or(&state.cascade_groups);
     let mut decider = observation_decider(state, shown.as_deref(), groups);
-    let snapshot = if decider.decides() {
-        read(Some(&mut decider))
-    } else {
-        read(None)
-    };
+    let snapshot = read(Some(&mut decider));
     let observation = decider.into_read();
     state.selection_hidden_work = observation.selection_hidden_work;
     state.observation_read = Some(observation);
@@ -3020,7 +3004,7 @@ contract AttemptMaterialization version {version} {{
                 audited_lifecycle: None,
                 terminal_admission: false,
                 post_evaluation_authorizer: None,
-                row_policy: None,
+                row_policy: riffdb_policy::CommandPolicyView::test_unprotected_fixture(),
                 cause_policy: None,
                 completed_attempts: 0,
                 last_rejection: None,
@@ -3191,7 +3175,7 @@ contract AttemptMaterialization version {version} {{
                     audited_lifecycle: None,
                     terminal_admission: false,
                     post_evaluation_authorizer: None,
-                    row_policy: None,
+                    row_policy: riffdb_policy::CommandPolicyView::test_unprotected_fixture(),
                     cause_policy: None,
                     completed_attempts: 0,
                     last_rejection: None,

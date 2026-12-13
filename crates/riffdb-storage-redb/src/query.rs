@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use riffdb_policy::{
     AuthorizedIndexedRelationshipLookupV1, AuthorizedProjectedRowAdmissionV1,
-    AuthorizedQueryRowPolicyContextV1, MAX_PROJECTED_POLICY_CANDIDATES_V1,
-    ProjectedPolicyCandidateObservationV1,
+    MAX_PROJECTED_POLICY_CANDIDATES_V1, PolicyScopedView, ProjectedCandidateObservationErrorV1,
+    RowAuthorityV1, RowDecisionErrorV1, RowPolicyVerdictV1,
 };
 use riffdb_query_executor::{
     BoundPredicate, CoveredResultBatch, LongPatternCandidateBatch, MAX_QUERY_SCANNED_ROWS,
@@ -224,7 +224,16 @@ impl QueryExecutionPort for RedbOperationalPorts {
         program: &QueryAccessProgramV1,
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+        if policy.has_row_policy_grant() {
+            // One protected read path: the storage executor admits policy from
+            // policy fields alone and charges the fixed hidden-work ceilings.
+            return riffdb_query_executor::StorageQueryExecutor::new(Self {
+                shared: Arc::clone(&self.shared),
+            })
+            .execute_query_page(program, parameters, prior, policy);
+        }
         let diagnostics = query_execute_diagnostics_enabled();
         let (transaction, acquire_profile) = if diagnostics {
             self.begin_composite_read_profiled()
@@ -265,7 +274,7 @@ impl QueryExecutionPort for RedbOperationalPorts {
         // Entities / index / epoch tables open on first touch only.
         let mut view = RedbQueryView::new(&transaction, head, program, parameters, profile);
         let drive_started = diagnostics.then(Instant::now);
-        let result = execute_page_in_snapshot(program, parameters, prior, &mut view);
+        let result = execute_page_in_snapshot(program, parameters, prior, &mut view, policy);
         if let Some(mut profile) = view.profile.take() {
             let drive_ns = drive_started.map_or(0, elapsed_nanos);
             let nested_ns = profile.stage_ns[POINT_LOOKUP..NESTED_STAGE_END]
@@ -283,7 +292,14 @@ impl QueryExecutionPort for RedbOperationalPorts {
     fn execute_query_group(
         &self,
         requests: &[QueryExecutionRequest<'_>],
+        policy: &PolicyScopedView,
     ) -> Result<Vec<QueryOwnedSnapshot>, QueryExecutionError> {
+        if policy.has_row_policy_grant() {
+            return riffdb_query_executor::StorageQueryExecutor::new(Self {
+                shared: Arc::clone(&self.shared),
+            })
+            .execute_query_group(requests, policy);
+        }
         validate_query_execution_group(requests)?;
         let transaction = self
             .begin_composite_read()
@@ -303,28 +319,22 @@ impl QueryExecutionPort for RedbOperationalPorts {
                     request.parameters(),
                     None,
                 );
-                execute_in_snapshot(request.program(), request.parameters(), &mut view)
+                execute_in_snapshot(request.program(), request.parameters(), &mut view, policy)
             })
             .collect()
-    }
-
-    fn execute_policy_query_group(
-        &self,
-        requests: &[QueryExecutionRequest<'_>],
-        policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<Vec<QueryOwnedSnapshot>, QueryExecutionError> {
-        riffdb_query_executor::StorageQueryExecutor::new(Self {
-            shared: Arc::clone(&self.shared),
-        })
-        .execute_policy_query_group(requests, policy)
     }
 
     fn authorize_projected_candidates(
         &self,
         entity: EntityTypeId,
         candidates: &[EntityKey],
-        policy: &AuthorizedQueryRowPolicyContextV1,
+        policy: &PolicyScopedView,
     ) -> Result<AuthorizedProjectedRowAdmissionV1, QueryExecutionError> {
+        if !policy.protects(entity) {
+            return policy
+                .authorize_unprotected_projected_admission(entity)
+                .map_err(|_| QueryExecutionError::BackendIntegrity);
+        }
         if candidates.len() > MAX_PROJECTED_POLICY_CANDIDATES_V1 {
             return Err(QueryExecutionError::BoundExceeded);
         }
@@ -334,7 +344,9 @@ impl QueryExecutionPort for RedbOperationalPorts {
         note_query_table_open(QueryTableKind::Entities);
         let mut indexes_opened = false;
         let mut relationship_cache = BTreeMap::new();
-        let mut observations = Vec::with_capacity(candidates.len());
+        let mut admission = policy
+            .begin_projected_candidate_admission(entity, candidates.len())
+            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
         for key in candidates {
             let target = EntityTarget::new(entity, key.clone())
                 .map_err(|_| QueryExecutionError::BackendIntegrity)?;
@@ -342,7 +354,16 @@ impl QueryExecutionPort for RedbOperationalPorts {
                 .read_value(JournalTable::Entities, encode_entity_key(key))
                 .map_err(map_storage_query_error)?
             else {
-                observations.push(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
+                admission
+                    .observe_row(key.clone(), None, |_| Ok::<bool, StorageError>(false))
+                    .map_err(|error| match error {
+                        ProjectedCandidateObservationErrorV1::EvidenceLookup(storage) => {
+                            map_storage_query_error(storage)
+                        }
+                        ProjectedCandidateObservationErrorV1::Policy(_) => {
+                            QueryExecutionError::BackendIntegrity
+                        }
+                    })?;
                 continue;
             };
             let record = decode_entity_record_v1(&encoded)
@@ -352,39 +373,34 @@ impl QueryExecutionPort for RedbOperationalPorts {
             if record.target() != &target {
                 return Err(QueryExecutionError::BackendIntegrity);
             }
-            let lookups = policy
-                .relationship_lookups(entity, record.fields())
-                .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-            if !lookups.is_empty() && !indexes_opened {
-                note_query_table_open(QueryTableKind::Indexes);
-                indexes_opened = true;
-            }
-            let evidence = lookups
-                .into_iter()
-                .map(|lookup| {
+            admission
+                .observe_row(key.clone(), Some(record.fields()), |lookup| {
+                    if !indexes_opened {
+                        note_query_table_open(QueryTableKind::Indexes);
+                        indexes_opened = true;
+                    }
                     cached_authoritative_indexed_relationship_exists(
                         &transaction,
                         &mut relationship_cache,
-                        lookup,
+                        lookup.clone(),
                     )
                 })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_storage_query_error)?;
-            observations.push(ProjectedPolicyCandidateObservationV1::current(
-                key.clone(),
-                record.fields().clone(),
-                evidence,
-            ));
+                .map_err(|error| match error {
+                    ProjectedCandidateObservationErrorV1::EvidenceLookup(storage) => {
+                        map_storage_query_error(storage)
+                    }
+                    ProjectedCandidateObservationErrorV1::Policy(_) => {
+                        QueryExecutionError::BackendIntegrity
+                    }
+                })?;
         }
-        policy
-            .authorize_projected_candidates(entity, observations)
-            .map_err(|_| QueryExecutionError::BackendIntegrity)
+        Ok(admission.finish())
     }
 
     fn inspect_vector_evidence(
         &self,
         target: &VectorInspectionTargetV1,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
         let transaction = self
             .begin_composite_read()
@@ -396,7 +412,7 @@ impl QueryExecutionPort for RedbOperationalPorts {
         &self,
         target: &VectorInspectionTargetV1,
         max_candidates: usize,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Vec<VectorInspectionSnapshotV1>, QueryExecutionError> {
         let transaction = self
             .begin_composite_read()
@@ -437,7 +453,16 @@ impl QueryExecutionPort for RedbOperationalPorts {
         aggregates: &[riffdb_query_ir::OperationalAggregateV1],
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+        if policy.has_row_policy_grant() {
+            // One protected read path: the storage executor admits policy from
+            // policy fields alone and charges the fixed hidden-work ceilings.
+            return riffdb_query_executor::StorageQueryExecutor::new(Self {
+                shared: Arc::clone(&self.shared),
+            })
+            .execute_operational_query_page(program, aggregates, parameters, prior, policy);
+        }
         let transaction = self
             .begin_composite_read()
             .map_err(map_storage_query_error)?;
@@ -448,39 +473,8 @@ impl QueryExecutionPort for RedbOperationalPorts {
             .map_or(0, riffdb_types::CommitSequence::get);
         let mut view = RedbQueryView::new(&transaction, head, program, parameters, None);
         riffdb_query_executor::execute_operational_page_in_snapshot(
-            program, aggregates, parameters, prior, &mut view,
+            program, aggregates, parameters, prior, &mut view, policy,
         )
-    }
-
-    fn execute_policy_query_page(
-        &self,
-        program: &QueryAccessProgramV1,
-        parameters: &QueryParameters,
-        prior: Option<&QueryContinuation>,
-        policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        // One protected read path: the storage executor admits policy from
-        // policy fields alone and charges the fixed hidden-work ceilings.
-        riffdb_query_executor::StorageQueryExecutor::new(Self {
-            shared: Arc::clone(&self.shared),
-        })
-        .execute_policy_query_page(program, parameters, prior, policy)
-    }
-
-    fn execute_policy_operational_query_page(
-        &self,
-        program: &QueryAccessProgramV1,
-        aggregates: &[riffdb_query_ir::OperationalAggregateV1],
-        parameters: &QueryParameters,
-        prior: Option<&QueryContinuation>,
-        policy: &AuthorizedQueryRowPolicyContextV1,
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        // One protected read path: the storage executor admits policy from
-        // policy fields alone and charges the fixed hidden-work ceilings.
-        riffdb_query_executor::StorageQueryExecutor::new(Self {
-            shared: Arc::clone(&self.shared),
-        })
-        .execute_policy_operational_query_page(program, aggregates, parameters, prior, policy)
     }
 
     fn execute_provider_query_page(
@@ -488,10 +482,27 @@ impl QueryExecutionPort for RedbOperationalPorts {
         program: &QueryAccessProgramV1,
         parameters: &QueryParameters,
         prior: Option<&QueryContinuation>,
+        policy: &PolicyScopedView,
         policy_shape: ApplicationRoleHash,
         proof: &riffdb_projection::ResultSetEpochProofV1,
         batches: &[LongPatternCandidateBatch],
     ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+        if policy.has_row_policy_grant() {
+            // One protected read path: the storage executor admits policy from
+            // policy fields alone and charges the fixed hidden-work ceilings.
+            return riffdb_query_executor::StorageQueryExecutor::new(Self {
+                shared: Arc::clone(&self.shared),
+            })
+            .execute_provider_query_page(
+                program,
+                parameters,
+                prior,
+                policy,
+                policy_shape,
+                proof,
+                batches,
+            );
+        }
         let transaction = self
             .begin_composite_read()
             .map_err(map_storage_query_error)?;
@@ -506,31 +517,6 @@ impl QueryExecutionPort for RedbOperationalPorts {
             parameters,
             prior,
             &mut view,
-            policy_shape,
-            proof,
-            batches,
-        )
-    }
-
-    fn execute_policy_provider_query_page(
-        &self,
-        program: &QueryAccessProgramV1,
-        parameters: &QueryParameters,
-        prior: Option<&QueryContinuation>,
-        policy: &AuthorizedQueryRowPolicyContextV1,
-        policy_shape: ApplicationRoleHash,
-        proof: &riffdb_projection::ResultSetEpochProofV1,
-        batches: &[LongPatternCandidateBatch],
-    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
-        // One protected read path: the storage executor admits policy from
-        // policy fields alone and charges the fixed hidden-work ceilings.
-        riffdb_query_executor::StorageQueryExecutor::new(Self {
-            shared: Arc::clone(&self.shared),
-        })
-        .execute_policy_provider_query_page(
-            program,
-            parameters,
-            prior,
             policy,
             policy_shape,
             proof,
@@ -542,7 +528,7 @@ impl QueryExecutionPort for RedbOperationalPorts {
 fn inspect_vector_evidence_in_transaction(
     transaction: &RedbReadAccess,
     target: &VectorInspectionTargetV1,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
 ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
     let lower_target = VectorObservationTargetV1::new(
         target.lineage().clone(),
@@ -633,55 +619,62 @@ fn inspect_vector_evidence_in_transaction(
             .entity_key()
             .clone()
     });
-    let admission = match policy {
-        Some(policy) => {
-            let mut relationship_cache = BTreeMap::new();
-            let mut observations = Vec::with_capacity(candidates.len());
-            for candidate in &candidates {
-                let key = candidate.entity_key();
-                let entity_target = EntityTarget::new(target.entity(), key.clone())
-                    .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-                let Some(encoded) = transaction
-                    .read_value(JournalTable::Entities, encode_entity_key(key))
-                    .map_err(map_storage_query_error)?
-                else {
-                    observations.push(ProjectedPolicyCandidateObservationV1::missing(key.clone()));
-                    continue;
-                };
-                let record = decode_entity_record_v1(&encoded)
-                    .map_err(map_storage_query_error)?
-                    .into_parts()
-                    .0;
-                if record.target() != &entity_target {
-                    return Err(QueryExecutionError::BackendIntegrity);
-                }
-                let lookups = policy
-                    .relationship_lookups(target.entity(), record.fields())
-                    .map_err(|_| QueryExecutionError::BackendIntegrity)?;
-                let evidence = lookups
-                    .into_iter()
-                    .map(|lookup| {
-                        cached_authoritative_indexed_relationship_exists(
-                            transaction,
-                            &mut relationship_cache,
-                            lookup,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(map_storage_query_error)?;
-                observations.push(ProjectedPolicyCandidateObservationV1::current(
-                    key.clone(),
-                    record.fields().clone(),
-                    evidence,
-                ));
+    let admission = if policy.protects(target.entity()) {
+        let mut relationship_cache = BTreeMap::new();
+        let mut admission = policy
+            .begin_projected_candidate_admission(target.entity(), candidates.len())
+            .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+        for candidate in &candidates {
+            let key = candidate.entity_key();
+            let entity_target = EntityTarget::new(target.entity(), key.clone())
+                .map_err(|_| QueryExecutionError::BackendIntegrity)?;
+            let Some(encoded) = transaction
+                .read_value(JournalTable::Entities, encode_entity_key(key))
+                .map_err(map_storage_query_error)?
+            else {
+                admission
+                    .observe_row(key.clone(), None, |_| Ok::<bool, StorageError>(false))
+                    .map_err(|error| match error {
+                        ProjectedCandidateObservationErrorV1::EvidenceLookup(storage) => {
+                            map_storage_query_error(storage)
+                        }
+                        ProjectedCandidateObservationErrorV1::Policy(_) => {
+                            QueryExecutionError::BackendIntegrity
+                        }
+                    })?;
+                continue;
+            };
+            let record = decode_entity_record_v1(&encoded)
+                .map_err(map_storage_query_error)?
+                .into_parts()
+                .0;
+            if record.target() != &entity_target {
+                return Err(QueryExecutionError::BackendIntegrity);
             }
-            Some(
-                policy
-                    .authorize_projected_candidates(target.entity(), observations)
-                    .map_err(|_| QueryExecutionError::BackendIntegrity)?,
-            )
+            admission
+                .observe_row(key.clone(), Some(record.fields()), |lookup| {
+                    cached_authoritative_indexed_relationship_exists(
+                        transaction,
+                        &mut relationship_cache,
+                        lookup.clone(),
+                    )
+                })
+                .map_err(|error| match error {
+                    ProjectedCandidateObservationErrorV1::EvidenceLookup(storage) => {
+                        map_storage_query_error(storage)
+                    }
+                    ProjectedCandidateObservationErrorV1::Policy(_) => {
+                        QueryExecutionError::BackendIntegrity
+                    }
+                })?;
         }
-        None => None,
+        Some(admission.finish())
+    } else {
+        Some(
+            policy
+                .authorize_unprotected_projected_admission(target.entity())
+                .map_err(|_| QueryExecutionError::BackendIntegrity)?,
+        )
     };
     let (total_entities, stale_entities, model_counts, revision) = observation.map_or_else(
         || (0, 0, BTreeMap::new(), None),
@@ -967,7 +960,7 @@ impl QueryReadView for RedbQueryView<'_> {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         let call = self.begin_view_call();
         let result = self.point_inner(step, predicates, policy);
@@ -979,7 +972,7 @@ impl QueryReadView for RedbQueryView<'_> {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         let call = self.begin_view_call();
         let result = self.dependent_point_batch_inner(step, predicates, policy);
@@ -994,7 +987,7 @@ impl QueryReadView for RedbQueryView<'_> {
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         let call = self.begin_view_call();
         let result = self.scan_inner(step, predicates, limit, after, after_inclusive, policy);
@@ -1008,7 +1001,7 @@ impl QueryReadView for RedbQueryView<'_> {
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         let call = self.begin_view_call();
         let result = self.scan_covered_inner(step, predicates, limit, after, policy);
@@ -1021,7 +1014,7 @@ impl QueryReadView for RedbQueryView<'_> {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         // Row-store does not support vector nearest-neighbor search (ADR-0091).
         // Nearest queries must be routed through the columnar projection engine.
@@ -1034,7 +1027,7 @@ impl RedbQueryView<'_> {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, StorageError> {
         self.note_program_step();
         let started = self.profile.as_ref().map(|_| Instant::now());
@@ -1050,7 +1043,7 @@ impl RedbQueryView<'_> {
         &mut self,
         step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, StorageError> {
         if !matches!(
             step.access(),
@@ -1080,7 +1073,7 @@ impl RedbQueryView<'_> {
         limit: u64,
         after: Option<&[u8]>,
         after_inclusive: bool,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<QueryScanPage, StorageError> {
         self.note_program_step();
         let setup_started = self.profile.as_ref().map(|_| Instant::now());
@@ -1221,7 +1214,7 @@ impl RedbQueryView<'_> {
                     let record = self.read_entity(&target)?.ok_or_else(corrupt)?;
                     let null_fill = plan.resolve_null_fill(&record)?;
                     let policy_started = self.profile.as_ref().map(|_| Instant::now());
-                    let allowed = self.allows_policy_record(policy, &record, null_fill)?;
+                    let allowed = self.decide_record_read(policy, &record, null_fill)?;
                     if let (Some(profile), Some(started)) = (self.profile.as_mut(), policy_started)
                     {
                         profile.stage_ns[ROW_POLICY] =
@@ -1300,14 +1293,19 @@ impl RedbQueryView<'_> {
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, StorageError> {
         let Some(layout) = step.covered_result_layout() else {
             return Ok(None);
         };
         self.note_program_step();
         let setup_started = self.profile.as_ref().map(|_| Instant::now());
-        if policy.is_some() {
+        if policy.has_row_policy_grant()
+            || !matches!(
+                policy.authority_for(step.internal_entity_id()),
+                Some(RowAuthorityV1::Unprotected(_))
+            )
+        {
             return Err(invariant());
         }
         let QueryAccessKind::Index { direction, .. } = step.access() else {
@@ -1516,7 +1514,7 @@ impl RedbQueryView<'_> {
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
         plan: &RowMaterializePlan,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
     ) -> Result<Option<QueryRow>, StorageError> {
         let key_fields = match step.access() {
             QueryAccessKind::Point { key_fields }
@@ -1551,7 +1549,7 @@ impl RedbQueryView<'_> {
         };
         let null_fill = plan.resolve_null_fill(&record)?;
         let policy_started = self.profile.as_ref().map(|_| Instant::now());
-        let allowed = self.allows_policy_record(policy, &record, null_fill)?;
+        let allowed = self.decide_record_read(policy, &record, null_fill)?;
         if let (Some(profile), Some(started)) = (self.profile.as_mut(), policy_started) {
             profile.stage_ns[ROW_POLICY] =
                 profile.stage_ns[ROW_POLICY].saturating_add(elapsed_nanos(started));
@@ -1570,40 +1568,38 @@ impl RedbQueryView<'_> {
         result
     }
 
-    fn allows_policy_record(
+    fn decide_record_read(
         &mut self,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
         record: &riffdb_storage_api::StoredEntityRecordV1,
         null_fill: &[FieldId],
     ) -> Result<bool, StorageError> {
-        let Some(policy) = policy else {
-            return Ok(true);
-        };
         let entity = record.target().entity_type_id();
-        if !policy.protects(entity) {
-            return Ok(true);
-        }
-        let row = record
-            .project_fields_with_null_fill(&policy.read_field_ids(entity), null_fill)
-            .map_err(|_| corrupt())?;
-        let lookups = policy
-            .relationship_lookups(entity, &row)
-            .map_err(|_| invariant())?;
-        let mut evidence = Vec::with_capacity(lookups.len());
-        for lookup in lookups {
-            let cache_key = RelationshipLookupCacheKey(lookup);
-            if let Some(exists) = self.relationship_cache.get(&cache_key) {
-                evidence.push(*exists);
-                continue;
-            }
-            let exists = self.indexed_relationship_exists(&cache_key.0)?;
-            self.relationship_cache.insert(cache_key, exists);
-            evidence.push(exists);
-        }
-        match policy.allows(entity, &row, &evidence) {
-            riffdb_policy::RowPolicyVerdictV1::Allow => Ok(true),
-            riffdb_policy::RowPolicyVerdictV1::Deny => Ok(false),
-            riffdb_policy::RowPolicyVerdictV1::Integrity => Err(invariant()),
+        let row = if policy.protects(entity) {
+            record
+                .project_fields_with_null_fill(&policy.read_field_ids(entity), null_fill)
+                .map_err(|_| corrupt())?
+        } else {
+            riffdb_types::CanonicalRecord::new(Vec::new()).map_err(|_| invariant())?
+        };
+        let verdict = policy
+            .decide_row_read(entity, &row, |lookup| {
+                let cache_key = RelationshipLookupCacheKey(lookup.clone());
+                if let Some(exists) = self.relationship_cache.get(&cache_key) {
+                    return Ok(*exists);
+                }
+                let exists = self.indexed_relationship_exists(&cache_key.0)?;
+                self.relationship_cache.insert(cache_key, exists);
+                Ok(exists)
+            })
+            .map_err(|error| match error {
+                RowDecisionErrorV1::EvidenceLookup(storage) => storage,
+                RowDecisionErrorV1::PlanDefect => invariant(),
+            })?;
+        match verdict {
+            RowPolicyVerdictV1::Allow => Ok(true),
+            RowPolicyVerdictV1::Deny => Ok(false),
+            RowPolicyVerdictV1::Integrity => Err(invariant()),
         }
     }
 
@@ -2238,17 +2234,24 @@ query ProjectMembersInRange(
         (records, indexes)
     }
 
+    fn unprotected_view(program: &QueryAccessProgramV1) -> PolicyScopedView {
+        PolicyScopedView::test_unprotected_fixture(
+            program.steps().iter().map(|step| step.internal_entity_id()),
+        )
+    }
+
     fn redb_binary_text_pages(
         ports: &RedbOperationalPorts,
         program: &QueryAccessProgramV1,
         parameters: &QueryParameters,
     ) -> Vec<String> {
+        let view = unprotected_view(program);
         QUERY_MAX_RANGE_READ.set(0);
         let mut prior = None;
         let mut codes = Vec::new();
         loop {
             let snapshot = ports
-                .execute_query_page(program, parameters, prior.as_ref())
+                .execute_query_page(program, parameters, prior.as_ref(), &view)
                 .expect("binary-text page");
             let Some(QueryResultValue::Many(rows)) = snapshot.fields().get("items") else {
                 panic!("items result")
@@ -2401,7 +2404,7 @@ query ProjectMembersInRange(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let snapshot = ports
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &unprotected_view(&program))
             .expect("expansion");
         let Some(QueryResultValue::Many(tickets)) = snapshot.fields().get("tickets") else {
             panic!("ticket rows")
@@ -2551,10 +2554,13 @@ query ProjectMembersInRange(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_query_table_open_counts();
-        let snapshot = ports.execute_query(&program, &parameters).expect("query");
+        let view = unprotected_view(&program);
+        let snapshot = ports
+            .execute_query(&program, &parameters, &view)
+            .expect("query");
         let executor = StorageQueryExecutor::new(&ports);
         let inverted = executor
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &view)
             .expect("executor-over-storage point query");
         assert_eq!(inverted, snapshot);
         capture_snapshot("redb-named-point-found", &inverted);
@@ -2580,20 +2586,20 @@ query ProjectMembersInRange(
         ]))
         .expect("absent parameters");
         let absent = ports
-            .execute_query(&program, &absent_parameters)
+            .execute_query(&program, &absent_parameters, &view)
             .expect("declared NotFound outcome");
         let inverted_absent = executor
-            .execute_query(&program, &absent_parameters)
+            .execute_query(&program, &absent_parameters, &view)
             .expect("inverted declared NotFound outcome");
         assert_eq!(inverted_absent, absent);
         capture_snapshot("redb-named-point-not-found", &inverted_absent);
         let missing_parameters =
             QueryParameters::checked(BTreeMap::new()).expect("empty parameters");
         let missing = ports
-            .execute_query(&program, &missing_parameters)
+            .execute_query(&program, &missing_parameters, &view)
             .expect_err("missing parameter refusal");
         let inverted_missing = executor
-            .execute_query(&program, &missing_parameters)
+            .execute_query(&program, &missing_parameters, &view)
             .expect_err("inverted missing parameter refusal");
         assert_eq!(inverted_missing, missing);
         capture_error("redb-missing-parameter-refusal", &inverted_missing);
@@ -2728,10 +2734,13 @@ query ProjectMembersInRange(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_query_table_open_counts();
-        let snapshot = ports.execute_query(&program, &parameters).expect("query");
+        let view = unprotected_view(&program);
+        let snapshot = ports
+            .execute_query(&program, &parameters, &view)
+            .expect("query");
         let executor = StorageQueryExecutor::new(&ports);
         let inverted = executor
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &view)
             .expect("executor-over-storage first page");
         assert_eq!(inverted, snapshot);
         capture_snapshot("redb-named-page-1", &inverted);
@@ -2782,18 +2791,18 @@ query ProjectMembersInRange(
         )
         .expect("stale cursor");
         let stale_error = ports
-            .execute_query_page(&program, &parameters, Some(&stale))
+            .execute_query_page(&program, &parameters, Some(&stale), &view)
             .expect_err("stale cursor refusal");
         let inverted_stale = executor
-            .execute_query_page(&program, &parameters, Some(&stale))
+            .execute_query_page(&program, &parameters, Some(&stale), &view)
             .expect_err("inverted stale cursor refusal");
         assert_eq!(inverted_stale, stale_error);
         capture_error("redb-stale-cursor-refusal", &inverted_stale);
         let second = ports
-            .execute_query_page(&program, &parameters, Some(&cursor))
+            .execute_query_page(&program, &parameters, Some(&cursor), &view)
             .expect("second page");
         let inverted_second = executor
-            .execute_query_page(&program, &parameters, Some(&cursor))
+            .execute_query_page(&program, &parameters, Some(&cursor), &view)
             .expect("inverted second page");
         assert_eq!(inverted_second, second);
         capture_snapshot("redb-named-page-2", &inverted_second);
@@ -2808,6 +2817,7 @@ query ProjectMembersInRange(
             &catalog,
         )
         .expect("range program");
+        let range_view = unprotected_view(&range_program);
         let range_parameters = QueryParameters::checked(BTreeMap::from([
             ("organization_id".to_owned(), organization),
             ("project_id".to_owned(), project),
@@ -2816,10 +2826,10 @@ query ProjectMembersInRange(
         ]))
         .expect("range parameters");
         let range_first = ports
-            .execute_query_page(&range_program, &range_parameters, None)
+            .execute_query_page(&range_program, &range_parameters, None, &range_view)
             .expect("first range page");
         let inverted_range_first = executor
-            .execute_query_page(&range_program, &range_parameters, None)
+            .execute_query_page(&range_program, &range_parameters, None, &range_view)
             .expect("inverted first range page");
         assert_eq!(inverted_range_first, range_first);
         capture_snapshot("redb-range-page-1", &inverted_range_first);
@@ -2842,10 +2852,20 @@ query ProjectMembersInRange(
         )
         .expect("range cursor");
         let range_second = ports
-            .execute_query_page(&range_program, &range_parameters, Some(&range_cursor))
+            .execute_query_page(
+                &range_program,
+                &range_parameters,
+                Some(&range_cursor),
+                &range_view,
+            )
             .expect("second range page");
         let inverted_range_second = executor
-            .execute_query_page(&range_program, &range_parameters, Some(&range_cursor))
+            .execute_query_page(
+                &range_program,
+                &range_parameters,
+                Some(&range_cursor),
+                &range_view,
+            )
             .expect("inverted second range page");
         assert_eq!(inverted_range_second, range_second);
         capture_snapshot("redb-range-page-2", &inverted_range_second);
@@ -2903,7 +2923,7 @@ query ProjectMembersInRange(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_query_table_open_counts();
         let snapshot = ports
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &unprotected_view(&program))
             .expect("contradictory interval is exact empty");
         assert!(matches!(
             snapshot.fields().get("items"),
@@ -2962,11 +2982,12 @@ query ProjectMembersInRange(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_query_table_open_counts();
+        let view = unprotected_view(&program);
         let error = ports
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &view)
             .expect_err("string<16> endpoint must fail before storage");
         let inverted_error = StorageQueryExecutor::new(&ports)
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &view)
             .expect_err("inverted string<16> endpoint must fail before storage");
         assert_eq!(inverted_error, error);
         capture_error("redb-invalid-parameter-refusal", &inverted_error);
@@ -3207,7 +3228,10 @@ query ProjectMembersInRange(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_query_table_open_counts();
-        let snapshot = ports.execute_query(&program, &parameters).expect("query");
+        let view = unprotected_view(&program);
+        let snapshot = ports
+            .execute_query(&program, &parameters, &view)
+            .expect("query");
         let covered = snapshot
             .covered_result()
             .expect("positional result retained");
@@ -3265,7 +3289,7 @@ query ProjectMembersInRange(
         access_write.commit().expect("commit corrupt cover");
         reset_query_table_open_counts();
         assert_eq!(
-            ports.execute_query(&program, &parameters),
+            ports.execute_query(&program, &parameters, &view),
             Err(QueryExecutionError::BackendIntegrity),
             "a marked plan must fail closed rather than hydrate on incomplete coverage"
         );
@@ -3412,7 +3436,9 @@ query list_members_exact(
         let _serial = QUERY_TABLE_OPEN_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let snapshot = ports.execute_query(&program, &parameters).expect("query");
+        let snapshot = ports
+            .execute_query(&program, &parameters, &unprotected_view(&program))
+            .expect("query");
         assert!(matches!(
             snapshot.fields().get("members"),
             Some(QueryResultValue::Many(rows)) if rows.len() == 2
@@ -3464,11 +3490,12 @@ query list_members_exact(
         let _serial = QUERY_TABLE_OPEN_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let view = unprotected_view(&program);
         let error = ports
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &view)
             .expect_err("missing entities must fail");
         let inverted_error = StorageQueryExecutor::new(&ports)
-            .execute_query(&program, &parameters)
+            .execute_query(&program, &parameters, &view)
             .expect_err("inverted missing entities must fail");
         assert_eq!(inverted_error, error);
         capture_error("redb-backend-integrity-refusal", &inverted_error);
@@ -3624,8 +3651,13 @@ query list_members_exact(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let transaction = ports.begin_composite_read().expect("read snapshot");
         let mut view = RedbQueryView::new(&transaction, 0, &program, &parameters, None);
+        let view_policy = unprotected_view(&program);
         let observed = view
-            .dependent_point_batch(step, &[predicates(2), predicates(1), predicates(3)], None)
+            .dependent_point_batch(
+                step,
+                &[predicates(2), predicates(1), predicates(3)],
+                &view_policy,
+            )
             .expect("batch");
         assert_eq!(observed.len(), 3);
         assert_eq!(
@@ -3805,7 +3837,10 @@ query ListTraceSpans(
         let _serial = QUERY_TABLE_OPEN_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let page1 = ports.execute_query(&program, &parameters).expect("page 1");
+        let view = unprotected_view(&program);
+        let page1 = ports
+            .execute_query(&program, &parameters, &view)
+            .expect("page 1");
         let Some(QueryResultValue::Many(spans1)) = page1.fields().get("spans") else {
             panic!("spans page 1");
         };
@@ -3822,7 +3857,7 @@ query ListTraceSpans(
         )
         .expect("continuation 1");
         let page2 = ports
-            .execute_query_page(&program, &parameters, Some(&continuation1))
+            .execute_query_page(&program, &parameters, Some(&continuation1), &view)
             .expect("page 2");
         let Some(QueryResultValue::Many(spans2)) = page2.fields().get("spans") else {
             panic!("spans page 2");
@@ -3840,7 +3875,7 @@ query ListTraceSpans(
         )
         .expect("continuation 2");
         let page3 = ports
-            .execute_query_page(&program, &parameters, Some(&continuation2))
+            .execute_query_page(&program, &parameters, Some(&continuation2), &view)
             .expect("page 3");
         let Some(QueryResultValue::Many(spans3)) = page3.fields().get("spans") else {
             panic!("spans page 3");

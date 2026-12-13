@@ -20,7 +20,8 @@ use riffdb_policy::{
     AuthorizedOperation, CommandToolCandidate, DiscoveryResource, DiscoveryVisibility,
     EntitySchemaCandidate, FixedToolCandidate, MAX_DISCOVERY_PAGE_ITEMS, NamedQueryToolCandidate,
     OperationRequest, OperationTenantScope, OutputClassification, PartitionConstraint,
-    ResourceDiscoveryVisibility, resolve_authorized_vector_inspection_row_policy_context,
+    PolicyScopedView, ResourceDiscoveryVisibility, resolve_administrative_read_authority,
+    resolve_vector_inspection_row_authorities,
 };
 use riffdb_query_executor::{VectorInspectionSnapshotV1, VectorInspectionTargetV1};
 use riffdb_query_module::{
@@ -372,8 +373,13 @@ async fn get_entity(
         |_attempt| {
             let service = &service;
             let context = &context;
+            let authorization = &authorization;
             let lower_request = lower_request.clone();
             async move {
+                let authority =
+                    resolve_administrative_read_authority(authorization).map_err(|error| {
+                        Err(service.row_policy_resolution_failure(OPERATION, error))
+                    })?;
                 let permit = match wait_with_control(
                     context.control(),
                     service.providers.deadline_scheduler.as_ref(),
@@ -393,7 +399,7 @@ async fn get_entity(
                     }
                     Err(error) => return Err(Err(controlled_wait_failure(error))),
                 };
-                let receipt = match permit.submit(lower_request) {
+                let receipt = match permit.submit((lower_request, authority)) {
                     Ok(receipt) => receipt,
                     Err(PortAdmissionError::Unavailable) => {
                         return Err(Ok(crate::read_retry::RetryableReadFault::PortUnavailable));
@@ -580,10 +586,13 @@ async fn inspect_vector_state(
         let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
         return Err(finish_failure(&service, &context, &begun, failure).await);
     };
-    let row_policy =
-        resolve_authorized_vector_inspection_row_policy_context(&initial, contract, entity.id())
+    let (authorities, token) =
+        resolve_vector_inspection_row_authorities(&initial, contract, entity.id())
             .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    if protected != row_policy.is_some() || counts_requested == row_policy.is_some() {
+    let row_policy = PolicyScopedView::new(authorities, token);
+    if protected != row_policy.protects(entity.id())
+        || counts_requested == row_policy.protects(entity.id())
+    {
         let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }
@@ -641,7 +650,7 @@ async fn inspect_vector_state(
         std::num::NonZeroU16::new(crate::MAX_PAGE_ITEMS)
             .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?,
     );
-    let snapshot = match executor.inspect_vector_evidence(&lower_target, row_policy.as_ref()) {
+    let snapshot = match executor.inspect_vector_evidence(&lower_target, &row_policy) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             let failure = crate::symbolic_query::execution_failure(&service, OPERATION, error);
@@ -934,9 +943,14 @@ async fn scan_index(
         |_attempt| {
             let service = &service;
             let context = &context;
+            let authorization = &authorization;
             let lower_request = lower_request.clone();
             let has_cursor = cursor_state.is_some();
             async move {
+                let authority =
+                    resolve_administrative_read_authority(authorization).map_err(|error| {
+                        Err(service.row_policy_resolution_failure(OPERATION, error))
+                    })?;
                 let permit = match wait_with_control(
                     context.control(),
                     service.providers.deadline_scheduler.as_ref(),
@@ -954,7 +968,7 @@ async fn scan_index(
                     Ok(Err(error)) => return Err(Err(admission_error_failure(error))),
                     Err(error) => return Err(Err(controlled_wait_failure(error))),
                 };
-                let receipt = match permit.submit(lower_request) {
+                let receipt = match permit.submit((lower_request, authority)) {
                     Ok(receipt) => receipt,
                     Err(PortAdmissionError::Unavailable) => {
                         return Err(Ok(crate::read_retry::RetryableReadFault::PortUnavailable));

@@ -18,6 +18,8 @@ pub enum RowPolicyDefectFixtureV1 {
     Integrity,
     /// A relationship-lookup derivation answers an invalid relationship plan.
     PlanDefect,
+    /// A server-built request bound or internal proof defect (`ADR-0428` decision 5).
+    RequestDefect,
 }
 
 static ARMED: Mutex<Option<(ActorId, RowPolicyDefectFixtureV1)>> = Mutex::new(None);
@@ -37,6 +39,25 @@ pub fn disarm_row_policy_defect() -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .is_some()
+}
+
+/// Consumes an armed `RequestDefect` when it matches the principal of `view`.
+pub fn fire_request_defect_for_view(view: &crate::PolicyScopedView) -> bool {
+    view.principal_id()
+        .is_some_and(|principal| fires(principal, RowPolicyDefectFixtureV1::RequestDefect))
+}
+
+/// Consumes an armed `RequestDefect` when it matches the principal of `view`.
+pub fn fire_request_defect_for_command(view: &crate::CommandPolicyView) -> bool {
+    view.protected_context().is_some_and(|context| {
+        fires(
+            context
+                .internal_authority()
+                .internal_principal()
+                .principal_id(),
+            RowPolicyDefectFixtureV1::RequestDefect,
+        )
+    })
 }
 
 /// Consumes the armed defect when it matches `principal` and `defect`.

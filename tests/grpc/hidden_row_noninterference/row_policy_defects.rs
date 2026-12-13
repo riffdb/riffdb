@@ -132,11 +132,12 @@ fn control_command(line: &str, deferred: &Deferred) -> &'static str {
     match verb {
         "integrity" => arm_row_policy_defect(principal, RowPolicyDefectFixtureV1::Integrity),
         "plan" => arm_row_policy_defect(principal, RowPolicyDefectFixtureV1::PlanDefect),
-        "hydration-integrity" | "hydration-plan" => {
-            let defect = if verb == "hydration-plan" {
-                RowPolicyDefectFixtureV1::PlanDefect
-            } else {
-                RowPolicyDefectFixtureV1::Integrity
+        "request" => arm_row_policy_defect(principal, RowPolicyDefectFixtureV1::RequestDefect),
+        "hydration-integrity" | "hydration-plan" | "hydration-request" => {
+            let defect = match verb {
+                "hydration-plan" => RowPolicyDefectFixtureV1::PlanDefect,
+                "hydration-request" => RowPolicyDefectFixtureV1::RequestDefect,
+                _ => RowPolicyDefectFixtureV1::Integrity,
             };
             *deferred.lock().unwrap_or_else(PoisonError::into_inner) = Some((principal, defect));
         }
@@ -191,6 +192,7 @@ impl Surface {
 enum Defect {
     Integrity,
     Plan,
+    Request,
 }
 
 impl Defect {
@@ -198,6 +200,7 @@ impl Defect {
         match self {
             Self::Integrity => "policy integrity",
             Self::Plan => "plan defect",
+            Self::Request => "request defect",
         }
     }
 
@@ -205,8 +208,10 @@ impl Defect {
         let verb = match (surface, self) {
             (Surface::ContextualHydration, Self::Integrity) => "hydration-integrity",
             (Surface::ContextualHydration, Self::Plan) => "hydration-plan",
+            (Surface::ContextualHydration, Self::Request) => "hydration-request",
             (_, Self::Integrity) => "integrity",
             (_, Self::Plan) => "plan",
+            (_, Self::Request) => "request",
         };
         format!("{verb} {CALLER_D}")
     }
@@ -1019,20 +1024,20 @@ fn case_plan() -> Vec<(Surface, Defect, Option<u32>)> {
         Surface::ConsumerPull,
         Surface::ContextualHydration,
     ] {
-        for defect in [Defect::Integrity, Defect::Plan] {
+        for defect in [Defect::Integrity, Defect::Plan, Defect::Request] {
             plan.push((surface, defect, None));
         }
     }
     for repeat in 1..=DEFECT_BUDGET_REPEATS {
-        let defect = if repeat % 2 == 1 {
-            Defect::Integrity
-        } else {
-            Defect::Plan
+        let defect = match repeat % 3 {
+            1 => Defect::Integrity,
+            2 => Defect::Plan,
+            _ => Defect::Request,
         };
         plan.push((Surface::Query, defect, Some(repeat)));
     }
     for surface in [Surface::Replay, Surface::ExportPage, Surface::Command] {
-        for defect in [Defect::Integrity, Defect::Plan] {
+        for defect in [Defect::Integrity, Defect::Plan, Defect::Request] {
             plan.push((surface, defect, None));
         }
     }

@@ -209,16 +209,18 @@ pub(super) async fn execute_tokenized_named_query(
                 .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))
         })
         .transpose()?;
+    let (authorities, token) =
+        resolve_query_row_authorities(&execution_authorization, bundle.bundle())
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let row_policy =
-        resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
-            .map(riffdb_types::OwnedCapacitySharedV1::new);
+        riffdb_types::OwnedCapacitySharedV1::new(PolicyScopedView::new(authorities, token));
     let row_policy_identity =
-        match row_policy.as_deref() {
-            Some(policy) => Some(policy.internal_capability_identity().ok_or_else(|| {
+        if row_policy.has_row_policy_grant() {
+            Some(row_policy.internal_capability_identity().ok_or_else(|| {
                 service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
-            })?),
-            None => None,
+            })?)
+        } else {
+            None
         };
     let Some(policy_shape) = execution_authorization.application_role_hash() else {
         let failure = application_validation_failure(
@@ -344,16 +346,21 @@ pub(super) async fn execute_tokenized_named_query(
         .await?
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let release_row_policy =
-        resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
+    let (release_authorities, release_token) =
+        resolve_query_row_authorities(&release_authorization, bundle.bundle())
             .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    let release_row_policy_identity =
-        match release_row_policy.as_ref() {
-            Some(policy) => Some(policy.internal_capability_identity().ok_or_else(|| {
-                service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
-            })?),
-            None => None,
-        };
+    let release_row_policy = PolicyScopedView::new(release_authorities, release_token);
+    let release_row_policy_identity = if release_row_policy.has_row_policy_grant() {
+        Some(
+            release_row_policy
+                .internal_capability_identity()
+                .ok_or_else(|| {
+                    service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
+                })?,
+        )
+    } else {
+        None
+    };
     if release_authorization.application_role_hash() != Some(policy_shape)
         || release_row_policy_identity != row_policy_identity
     {

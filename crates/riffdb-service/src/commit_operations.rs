@@ -158,7 +158,14 @@ async fn get_commit(
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }
 
-    let receipt = match permit.submit(sequence) {
+    let authority = match riffdb_policy::resolve_administrative_read_authority(&authorization) {
+        Ok(authority) => authority,
+        Err(error) => {
+            let failure = service.row_policy_resolution_failure(OPERATION, error);
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        }
+    };
+    let receipt = match permit.submit((sequence, authority)) {
         Ok(receipt) => receipt,
         Err(error) => {
             return Err(finish_admission_failure(&service, &context, &begun, error).await);
@@ -350,7 +357,14 @@ async fn scan_commits(
         }
     };
 
-    let receipt = match permit.submit(lower_request) {
+    let authority = match riffdb_policy::resolve_administrative_read_authority(&authorization) {
+        Ok(authority) => authority,
+        Err(error) => {
+            let failure = service.row_policy_resolution_failure(OPERATION, error);
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        }
+    };
+    let receipt = match permit.submit((lower_request, authority)) {
         Ok(receipt) => receipt,
         Err(error) => {
             return Err(finish_admission_failure(&service, &context, &begun, error).await);
@@ -681,7 +695,14 @@ async fn trace_provenance(
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }
 
-    let receipt = match permit.submit(selector) {
+    let authority = match riffdb_policy::resolve_administrative_read_authority(&authorization) {
+        Ok(authority) => authority,
+        Err(error) => {
+            let failure = service.row_policy_resolution_failure(OPERATION, error);
+            return Err(finish_failure(&service, &context, &begun, failure).await);
+        }
+    };
+    let receipt = match permit.submit((selector, authority)) {
         Ok(receipt) => receipt,
         Err(error) => {
             return Err(finish_admission_failure(&service, &context, &begun, error).await);
@@ -1403,10 +1424,11 @@ impl ServiceCommitSubscription {
 
         // Capacity waits invalidate the preceding allow. This synchronous check
         // is the final safe point before the held permit is consumed.
-        if let Err(reason) = self.authorize_item() {
-            return self.end_authorization(reason);
-        }
-        let receipt = match permit.submit(sequence) {
+        let authority = match self.authorize_item() {
+            Ok(authority) => authority,
+            Err(reason) => return self.end_authorization(reason),
+        };
+        let receipt = match permit.submit((sequence, authority)) {
             Ok(receipt) => receipt,
             Err(error) => return self.end_port_admission(error),
         };
@@ -1503,7 +1525,9 @@ impl ServiceCommitSubscription {
         Ok(())
     }
 
-    fn authorize_item(&self) -> Result<(), StreamAuthorizationEnd> {
+    fn authorize_item(
+        &self,
+    ) -> Result<riffdb_policy::AdministrativeReadAuthorityV1, StreamAuthorizationEnd> {
         match self
             .service
             .providers
@@ -1518,7 +1542,8 @@ impl ServiceCommitSubscription {
                     false,
                 ) =>
             {
-                Ok(())
+                riffdb_policy::resolve_administrative_read_authority(&authorization)
+                    .map_err(|_| StreamAuthorizationEnd::Denied)
             }
             Ok(Decision::Deny(_)) => Err(StreamAuthorizationEnd::Denied),
             Ok(Decision::Allow(_) | Decision::PrepareCapabilityMutation(_)) => {

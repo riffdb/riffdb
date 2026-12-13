@@ -79,7 +79,7 @@ pub(super) fn execute(
             executor,
             &target,
             candidate_ceiling,
-            request.row_policy().map(|policy| policy.as_ref()),
+            request.row_policy().as_ref(),
         )
         .map_err(map_vector_execution_error)?;
     let mut evidence_frontier: Option<CommitSequence> = None;
@@ -146,7 +146,7 @@ pub(super) fn execute(
                     .map(|candidate| candidate.entity_key().clone()),
             );
             saw_policy_admission = true;
-        } else if saw_policy_admission || request.row_policy().is_some() {
+        } else if saw_policy_admission || request.row_policy().protects(request.entity()) {
             return Err(VectorProjectionPortError::Integrity);
         }
         let exact_end = evidence.exact_end();
@@ -346,8 +346,12 @@ fn graph_context(
     append(observation.definition().fingerprint().as_bytes())?;
     append(request.current_model().model_identity().as_bytes())?;
     append(request.current_model().model_version().as_bytes())?;
-    if let Some(policy) = request.row_policy() {
-        append(&policy.internal_vector_cache_identity(request.entity())?)?;
+    if request.row_policy().protects(request.entity()) {
+        append(
+            &request
+                .row_policy()
+                .internal_vector_cache_identity(request.entity())?,
+        )?;
     } else {
         append(&[])?;
     }
@@ -511,6 +515,7 @@ mod frontier_admission_tests {
             _program: &riffdb_query_ir::QueryAccessProgramV1,
             _parameters: &riffdb_query_executor::QueryParameters,
             _prior: Option<&riffdb_query_executor::QueryContinuation>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<riffdb_query_executor::QueryOwnedSnapshot, QueryExecutionError> {
             Err(QueryExecutionError::InvalidProgram)
         }
@@ -518,6 +523,7 @@ mod frontier_admission_tests {
         fn execute_query_group(
             &self,
             _requests: &[riffdb_query_executor::QueryExecutionRequest<'_>],
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<Vec<riffdb_query_executor::QueryOwnedSnapshot>, QueryExecutionError> {
             Err(QueryExecutionError::InvalidProgram)
         }
@@ -525,7 +531,7 @@ mod frontier_admission_tests {
         fn inspect_vector_evidence(
             &self,
             _target: &VectorInspectionTargetV1,
-            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
             Ok(VectorInspectionSnapshotV1::new(
                 self.candidates.len() as u64,
@@ -615,7 +621,9 @@ mod frontier_admission_tests {
             10,
             DistanceMetric::Cosine,
             Vec::new(),
-            None,
+            riffdb_types::OwnedCapacitySharedV1::new(
+                riffdb_policy::PolicyScopedView::test_unprotected_fixture([entity]),
+            ),
             minimum_epoch.map(sequence),
             None,
         );

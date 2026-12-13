@@ -391,7 +391,7 @@ impl QueryReadView for EavView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Ok(None)
     }
@@ -399,7 +399,7 @@ impl QueryReadView for EavView {
         &mut self,
         _step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         Ok(predicates
             .iter()
@@ -421,7 +421,7 @@ impl QueryReadView for EavView {
         limit: u64,
         after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         let (rows, scanned, next) = self.page(step, predicates, limit, after);
         Ok(match next {
@@ -435,7 +435,7 @@ impl QueryReadView for EavView {
         predicates: &[BoundPredicate],
         limit: u64,
         after: Option<&[u8]>,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         let layout = step.covered_result_layout().ok_or(())?.clone();
         let (rows, scanned, next) = self.page(step, predicates, limit, after);
@@ -458,10 +458,16 @@ impl QueryReadView for EavView {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         Err(())
     }
+}
+
+fn unprotected(program: &QueryAccessProgramV1) -> riffdb_policy::PolicyScopedView {
+    riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    )
 }
 
 // req: RQL-002, RQL-003
@@ -477,11 +483,13 @@ fn joined_order_refuses_a_truncated_helper_population() {
     );
     let family = family(&source);
     for variant in ["MetricAsc", "MetricDesc"] {
+        let program = member(&family, variant, 0);
         let result = execute_page_in_snapshot(
-            member(&family, variant, 0),
+            program,
             &parameters(&[]),
             None,
             &mut view(),
+            &unprotected(program),
         );
         assert_eq!(
             result.map(|snapshot| run_ids(&snapshot)),
@@ -491,11 +499,13 @@ fn joined_order_refuses_a_truncated_helper_population() {
     }
     // The same helper limit is harmless when the order does not join it, and
     // the non-output helper never contaminates the root response continuation.
+    let start_desc = member(&family, "StartTimeDesc", 0);
     let snapshot = execute_page_in_snapshot(
-        member(&family, "StartTimeDesc", 0),
+        start_desc,
         &parameters(&[]),
         None,
         &mut view(),
+        &unprotected(start_desc),
     )
     .expect("StartTimeDesc");
     assert_eq!(run_ids(&snapshot), ids(&["run-3", "run-2", "run-1"]));
@@ -512,7 +522,8 @@ fn joined_order_with_complete_helper_pages_only_on_the_root_cursor() {
         ("MetricDesc", ["run-1", "run-3", "run-2"]),
     ] {
         let program = member(&family, variant, 0);
-        let whole = execute_page_in_snapshot(program, &parameters(&[]), None, &mut view())
+        let policy = unprotected(program);
+        let whole = execute_page_in_snapshot(program, &parameters(&[]), None, &mut view(), &policy)
             .expect("whole page");
         assert_eq!(run_ids(&whole), ids(&expected), "{variant}");
         assert!(whole.continuation().is_none(), "{variant}: complete page");
@@ -521,8 +532,9 @@ fn joined_order_with_complete_helper_pages_only_on_the_root_cursor() {
         let mut seen = Vec::new();
         let mut cursor = None;
         loop {
-            let page = execute_page_in_snapshot(program, &one, cursor.as_ref(), &mut view())
-                .expect("page");
+            let page =
+                execute_page_in_snapshot(program, &one, cursor.as_ref(), &mut view(), &policy)
+                    .expect("page");
             seen.extend(run_ids(&page));
             let Some(lower) = page.continuation() else {
                 break;
@@ -558,6 +570,7 @@ fn joined_order_with_complete_helper_pages_only_on_the_root_cursor() {
 fn absent_optional_guards_remove_only_their_own_candidate_predicates() {
     let family = family(QUERY);
     let asc = member(&family, "MetricAsc", 0);
+    let policy = unprotected(asc);
     let null = || Some(CanonicalValue::Null);
     // Every c2 guard absent: c2 is the intersection identity (run-6 survives).
     let all_absent = [
@@ -567,8 +580,8 @@ fn absent_optional_guards_remove_only_their_own_candidate_predicates() {
         ("c2_max_sort_key", null()),
     ];
     let mut v = view();
-    let snapshot =
-        execute_page_in_snapshot(asc, &parameters(&all_absent), None, &mut v).expect("c2 omitted");
+    let snapshot = execute_page_in_snapshot(asc, &parameters(&all_absent), None, &mut v, &policy)
+        .expect("c2 omitted");
     assert_eq!(
         run_ids(&snapshot),
         ids(&["run-3", "run-6", "run-1", "run-5", "run-2"])
@@ -585,8 +598,9 @@ fn absent_optional_guards_remove_only_their_own_candidate_predicates() {
         ("c2_min_sort_key", null()),
         ("c2_max_sort_key", null()),
     ];
-    let snapshot = execute_page_in_snapshot(asc, &parameters(&kind_only), None, &mut view())
-        .expect("kind only");
+    let snapshot =
+        execute_page_in_snapshot(asc, &parameters(&kind_only), None, &mut view(), &policy)
+            .expect("kind only");
     assert_eq!(
         run_ids(&snapshot),
         ids(&["run-3", "run-1", "run-5", "run-2"])
@@ -594,8 +608,9 @@ fn absent_optional_guards_remove_only_their_own_candidate_predicates() {
 
     // kind and item_key present, ranges absent: any optimizer value matches.
     let no_ranges = [("c2_min_sort_key", null()), ("c2_max_sort_key", null())];
-    let snapshot = execute_page_in_snapshot(asc, &parameters(&no_ranges), None, &mut view())
-        .expect("no ranges");
+    let snapshot =
+        execute_page_in_snapshot(asc, &parameters(&no_ranges), None, &mut view(), &policy)
+            .expect("no ranges");
     assert_eq!(
         run_ids(&snapshot),
         ids(&["run-3", "run-1", "run-5", "run-2"])
@@ -603,8 +618,9 @@ fn absent_optional_guards_remove_only_their_own_candidate_predicates() {
 
     // Only the lower bound absent: the upper bound still excludes run-5 (99).
     let upper_only = [("c2_min_sort_key", null())];
-    let snapshot = execute_page_in_snapshot(asc, &parameters(&upper_only), None, &mut view())
-        .expect("upper only");
+    let snapshot =
+        execute_page_in_snapshot(asc, &parameters(&upper_only), None, &mut view(), &policy)
+            .expect("upper only");
     assert_eq!(run_ids(&snapshot), ids(&["run-3", "run-1", "run-2"]));
 
     // An absent guard ahead of an active one on the index leaves no exact
@@ -621,7 +637,8 @@ fn absent_optional_guards_remove_only_their_own_candidate_predicates() {
             "c2_item_key",
         ),
     ] {
-        let result = execute_page_in_snapshot(asc, &parameters(&absent), None, &mut view());
+        let result =
+            execute_page_in_snapshot(asc, &parameters(&absent), None, &mut view(), &policy);
         assert_eq!(
             result.map(|snapshot| run_ids(&snapshot)),
             Err(QueryExecutionError::InvalidParameter {
@@ -649,7 +666,8 @@ fn absent_optional_guards_retain_unconditional_source_predicates() {
         ("c2_max_sort_key", Some(CanonicalValue::Null)),
     ]);
     let mut v = view();
-    let snapshot = execute_page_in_snapshot(member(&family, "MetricAsc", 0), &params, None, &mut v)
+    let program = member(&family, "MetricAsc", 0);
+    let snapshot = execute_page_in_snapshot(program, &params, None, &mut v, &unprotected(program))
         .expect("MetricAsc");
     assert_eq!(
         run_ids(&snapshot),
@@ -671,8 +689,10 @@ fn compound_presence_guard_on_root_hydration_drops_every_conjunct_when_absent() 
     v.runs
         .insert("run-2".to_owned(), run("run-2", "FAILED", 2000));
     let absent = parameters(&[("filter_status", Some(CanonicalValue::Null))]);
-    let snapshot = execute_page_in_snapshot(member(&family, "MetricAsc", 0), &absent, None, &mut v)
-        .expect("guard absent");
+    let program0 = member(&family, "MetricAsc", 0);
+    let snapshot =
+        execute_page_in_snapshot(program0, &absent, None, &mut v, &unprotected(program0))
+            .expect("guard absent");
     assert_eq!(
         run_ids(&snapshot),
         ids(&["run-3", "run-1", "run-2"]),
@@ -690,8 +710,9 @@ fn compound_presence_guard_on_root_hydration_drops_every_conjunct_when_absent() 
     let mut v = view();
     v.runs
         .insert("run-2".to_owned(), run("run-2", "FAILED", 2000));
+    let program1 = member(&family, "MetricAsc", 1);
     let snapshot =
-        execute_page_in_snapshot(member(&family, "MetricAsc", 1), &present, None, &mut v)
+        execute_page_in_snapshot(program1, &present, None, &mut v, &unprotected(program1))
             .expect("guard present");
     assert_eq!(run_ids(&snapshot), ids(&["run-3", "run-1"]));
 }
@@ -726,11 +747,13 @@ fn compound_presence_guard_on_candidate_source_drops_every_conjunct_when_absent(
         ("c2_min_sort_key", Some(CanonicalValue::Null)),
         ("c2_max_sort_key", Some(CanonicalValue::Null)),
     ];
+    let program0 = member(&family, "MetricAsc", 0);
     let snapshot = execute_page_in_snapshot(
-        member(&family, "MetricAsc", 0),
+        program0,
         &parameters(&base),
         None,
         &mut view(),
+        &unprotected(program0),
     )
     .expect("guard absent");
     assert_eq!(
@@ -740,11 +763,13 @@ fn compound_presence_guard_on_candidate_source_drops_every_conjunct_when_absent(
     );
     let mut present = base.to_vec();
     present.push(("c4_kind", Some(text("param"))));
+    let program1 = member(&family, "MetricAsc", 1);
     let snapshot = execute_page_in_snapshot(
-        member(&family, "MetricAsc", 1),
+        program1,
         &parameters(&present),
         None,
         &mut view(),
+        &unprotected(program1),
     )
     .expect("guard present");
     assert_eq!(
@@ -837,7 +862,7 @@ query ListTraceSpans(
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<Option<QueryRow>, Self::Error> {
             Ok(self.rows.first().cloned())
         }
@@ -845,7 +870,7 @@ query ListTraceSpans(
             &mut self,
             _step: &QueryAccessStep,
             _predicates: &[Vec<BoundPredicate>],
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
             Ok(Vec::new())
         }
@@ -856,7 +881,7 @@ query ListTraceSpans(
             limit: u64,
             after: Option<&[u8]>,
             _after_inclusive: bool,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<QueryScanPage, Self::Error> {
             let start_idx = after.map_or(0, |cursor| usize::from(cursor[0]));
             let page_limit = usize::try_from(limit).expect("limit");
@@ -905,7 +930,7 @@ query ListTraceSpans(
             _step: &QueryAccessStep,
             _predicates: &[BoundPredicate],
             _k: u32,
-            _policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+            _policy: &riffdb_policy::PolicyScopedView,
         ) -> Result<QueryNearestPage, Self::Error> {
             Err(())
         }
@@ -920,9 +945,16 @@ query ListTraceSpans(
     let mut collected = Vec::new();
     let mut current_cursor: Option<crate::QueryContinuation> = None;
     let mut pages = 0usize;
+    let policy = unprotected(&program);
     loop {
-        let page = execute_page_in_snapshot(&program, &params, current_cursor.as_ref(), &mut view)
-            .expect("reserving extra's materialized MCP bytes prevents overflow and FuelExhausted");
+        let page = execute_page_in_snapshot(
+            &program,
+            &params,
+            current_cursor.as_ref(),
+            &mut view,
+            &policy,
+        )
+        .expect("reserving extra's materialized MCP bytes prevents overflow and FuelExhausted");
         pages += 1;
         let Some(QueryResultValue::Many(rows)) = page.fields().get("spans") else {
             panic!("spans");
@@ -961,7 +993,7 @@ query ListTraceSpans(
             .chain(ascii_rows)
             .collect(),
     };
-    let esc_page1 = execute_page_in_snapshot(&program, &params, None, &mut escaped_view)
+    let esc_page1 = execute_page_in_snapshot(&program, &params, None, &mut escaped_view, &policy)
         .expect("escaped sibling page 1");
     let Some(QueryResultValue::Many(esc_rows1)) = esc_page1.fields().get("spans") else {
         panic!("spans");

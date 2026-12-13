@@ -18,7 +18,7 @@ use crate::{
     BoundPredicate, CanonicalValue, QueryExecutionError, QueryReadView, QueryRow, QueryScanPage,
     QueryStepRows, map_view_error, page_budget,
 };
-use riffdb_policy::AuthorizedQueryRowPolicyContextV1;
+use riffdb_policy::PolicyScopedView;
 use riffdb_query_ir::QueryAccessStep;
 
 /// Orders a dependent key batch by the first root row needing each key
@@ -61,7 +61,7 @@ pub(crate) fn read_dependent_points_in_root_order<V: QueryReadView>(
     key_values: &[CanonicalValue],
     source_rows: &QueryStepRows,
     source_field: &str,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
     paged_rows: usize,
     cut: &std::cell::Cell<Option<page_budget::DependentHiddenCut>>,
 ) -> Result<Vec<Option<QueryRow>>, QueryExecutionError> {
@@ -106,12 +106,14 @@ pub(crate) struct PagedDriver<'a> {
 impl<'a> PagedDriver<'a> {
     pub(crate) fn new(
         paged: Option<(&str, usize, &'a CutCell)>,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
         driver_binding: &str,
     ) -> Self {
         Self {
             cut: paged
-                .filter(|(binding, _, _)| policy.is_some() && *binding == driver_binding)
+                .filter(|(binding, _, _)| {
+                    policy.has_protected_entity() && *binding == driver_binding
+                })
                 .map(|(_, paged_rows, cut)| (paged_rows, cut)),
         }
     }
@@ -134,7 +136,7 @@ impl<'a> PagedDriver<'a> {
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
         limit: u64,
-        policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+        policy: &PolicyScopedView,
         driver_index: usize,
     ) -> Result<QueryScanPage, QueryExecutionError> {
         let page = match view.scan(step, predicates, limit, None, false, policy) {

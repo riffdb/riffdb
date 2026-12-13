@@ -29,8 +29,6 @@ use riffdb_service::{
     AuthoritativeOutcomeSnapshot, AuthoritativeProvenanceSnapshot,
     AuthoritativeReactiveAcknowledgementPrefixRequest, AuthoritativeReactiveEventWindow,
     AuthoritativeReactiveEventWindowRequest, AuthoritativeReadError, AuthoritativeReadPort,
-    AuthoritativeVectorEvidencePage, AuthoritativeVectorEvidenceRequest,
-    AuthoritativeVectorEvidenceRow, AuthoritativeVectorObservation, AuthoritativeVectorTarget,
     BoxPortCapacityPermit, CapabilityRevokeTargetSnapshot, CatalogExecutablePlanRequest,
     CatalogReadPort, CommandDurability, CommitNotificationSource, ContractVersionReadPermit,
     DeclaredOutcomeView, DurableEventView, ExactNamedQueryRequest, OutcomeLocatorDigestEvidence,
@@ -51,8 +49,6 @@ use riffdb_storage_api::{
     ReactiveModuleRepository, ReadableDigestKey, ReadableIdempotencyDigestInventory, StorageError,
     StorageErrorKind, StorageScanLimit, StoredAdmissionStateV1, StoredCommitRecordV1,
     StoredEntityRecordV1, StoredPendingAdmissionV1, StoredProvenanceRecordV1,
-    VectorEvidenceIndexRepository, VectorEvidenceIndexScanRequestV1, VectorObservationRepository,
-    VectorObservationTargetV1,
 };
 use riffdb_types::{
     CanonicalValue, CapabilityId, CommitSequence, ContractBundleHash, ContractLineage,
@@ -1134,16 +1130,6 @@ impl<S: CatalogReadSource> fmt::Debug for ServerCatalogReadPort<S> {
 
 /// Authoritative service reads driven through narrow storage and catalog operations.
 pub(crate) struct ServerAuthoritativeReadPort {
-    vector_observation: BlockingPortExecutor<
-        AuthoritativeVectorTarget,
-        Option<AuthoritativeVectorObservation>,
-        AuthoritativeReadError,
-    >,
-    vector_evidence: BlockingPortExecutor<
-        AuthoritativeVectorEvidenceRequest,
-        AuthoritativeVectorEvidencePage,
-        AuthoritativeReadError,
-    >,
     application_head: BlockingPortExecutor<(), FrontierPosition, AuthoritativeReadError>,
     event_replay: BlockingPortExecutor<
         AuthoritativeEventReplayRequest,
@@ -1161,12 +1147,24 @@ pub(crate) struct ServerAuthoritativeReadPort {
         AuthoritativeReadError,
     >,
     entity: BlockingPortExecutor<
-        (AuthoritativeEntityRequest, Option<Arc<SnapshotHeadProbe>>),
+        (
+            (
+                AuthoritativeEntityRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
+            Option<Arc<SnapshotHeadProbe>>,
+        ),
         Option<AuthoritativeEntitySnapshot>,
         AuthoritativeReadError,
     >,
     index: BlockingPortExecutor<
-        (AuthoritativeIndexRequest, Option<Arc<SnapshotHeadProbe>>),
+        (
+            (
+                AuthoritativeIndexRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
+            Option<Arc<SnapshotHeadProbe>>,
+        ),
         AuthoritativeIndexPage,
         AuthoritativeReadError,
     >,
@@ -1176,12 +1174,20 @@ pub(crate) struct ServerAuthoritativeReadPort {
         AuthoritativeReadError,
     >,
     commit: BlockingPortExecutor<
-        CommitSequence,
+        (CommitSequence, riffdb_policy::AdministrativeReadAuthorityV1),
         Option<AuthoritativeCommitSnapshot>,
         AuthoritativeReadError,
     >,
+    commit_metadata: BlockingPortExecutor<
+        CommitSequence,
+        Option<riffdb_service::AuthoritativeCommitMetadata>,
+        AuthoritativeReadError,
+    >,
     commit_scan: BlockingPortExecutor<
-        AuthoritativeCommitScanRequest,
+        (
+            AuthoritativeCommitScanRequest,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
         AuthoritativeCommitPage,
         AuthoritativeReadError,
     >,
@@ -1191,7 +1197,10 @@ pub(crate) struct ServerAuthoritativeReadPort {
         AuthoritativeReadError,
     >,
     provenance: BlockingPortExecutor<
-        ProvenanceSelector,
+        (
+            ProvenanceSelector,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
         Option<AuthoritativeProvenanceSnapshot>,
         AuthoritativeReadError,
     >,
@@ -1211,20 +1220,14 @@ impl ServerAuthoritativeReadPort {
         driver: &BlockingPortDriver,
     ) -> Self {
         let storage = catalog.active_storage.clone();
-        let vector_observation_storage = storage.clone();
-        let vector_observation = driver.executor(move |target| {
-            follower::read_vector_observation(&vector_observation_storage, target)
-        });
-
-        let vector_evidence_storage = storage.clone();
-        let vector_evidence = driver.executor(move |request| {
-            follower::read_vector_evidence(&vector_evidence_storage, request)
-        });
 
         let entity_storage = storage.clone();
         let entity = driver.executor(
-            move |(request, probe): (
-                AuthoritativeEntityRequest,
+            move |((request, _authority), probe): (
+                (
+                    AuthoritativeEntityRequest,
+                    riffdb_policy::AdministrativeReadAuthorityV1,
+                ),
                 Option<Arc<SnapshotHeadProbe>>,
             )| {
                 match probe {
@@ -1236,13 +1239,21 @@ impl ServerAuthoritativeReadPort {
 
         let event_storage = storage.clone();
         let event_replay = driver.executor(move |request: AuthoritativeEventReplayRequest| {
-            let (replay, position, limit, history_incarnation, protected) = request.into_parts();
+            let (replay, position, limit, history_incarnation, policy, protected_work) =
+                request.into_parts();
+            #[cfg(feature = "test-fixtures")]
+            if riffdb_policy::defect_fixture::fire_request_defect_for_view(&policy) {
+                return Err(AuthoritativeReadError::RequestDefect);
+            }
             // These are the adapter's own request bounds: building one out of
             // range is a programming defect, never damaged authoritative state.
             let limit = EventRoutePageLimit::new(limit.get())
                 .map_err(|_| AuthoritativeReadError::RequestDefect)?;
-            if let Some(authority) = protected {
-                let (observed_at, policy, remaining_hidden, seek) = authority.into_parts();
+            if policy.has_row_policy_grant() {
+                let Some(work_params) = protected_work else {
+                    return Err(AuthoritativeReadError::Integrity);
+                };
+                let (observed_at, remaining_hidden, seek) = work_params.into_parts();
                 let one = EventRoutePageLimit::new(std::num::NonZeroU16::MIN)
                     .map_err(|_| AuthoritativeReadError::RequestDefect)?;
                 let scan_request = match position {
@@ -1368,6 +1379,9 @@ impl ServerAuthoritativeReadPort {
                     }
                 };
             }
+            if protected_work.is_some() || policy.has_protected_entity() {
+                return Err(AuthoritativeReadError::Integrity);
+            }
             replay
                 .replay_page(&event_storage, position, limit, history_incarnation)
                 .map(AuthoritativeEventReplayPage::unrestricted)
@@ -1388,7 +1402,13 @@ impl ServerAuthoritativeReadPort {
 
         let index_storage = storage.clone();
         let index = driver.executor(
-            move |(request, probe): (AuthoritativeIndexRequest, Option<Arc<SnapshotHeadProbe>>)| {
+            move |((request, _authority), probe): (
+                (
+                    AuthoritativeIndexRequest,
+                    riffdb_policy::AdministrativeReadAuthorityV1,
+                ),
+                Option<Arc<SnapshotHeadProbe>>,
+            )| {
                 match probe {
                     None => scan_index(&index_storage, request),
                     Some(probe) => scan_index(
@@ -1418,8 +1438,22 @@ impl ServerAuthoritativeReadPort {
 
         let commit_storage = storage.clone();
         let commit_cache = Arc::clone(&catalog.executable_plan_cache);
-        let commit =
-            driver.executor(move |sequence| read_commit(&commit_storage, &commit_cache, sequence));
+        let commit = driver.executor(
+            move |(sequence, _authority): (
+                CommitSequence,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            )| read_commit(&commit_storage, &commit_cache, sequence),
+        );
+
+        let commit_metadata_storage = storage.clone();
+        let commit_metadata_cache = Arc::clone(&catalog.executable_plan_cache);
+        let commit_metadata = driver.executor(move |sequence| {
+            read_commit(&commit_metadata_storage, &commit_metadata_cache, sequence).map(|commit| {
+                commit.map(|commit| {
+                    riffdb_service::AuthoritativeCommitMetadata::from_snapshot(&commit)
+                })
+            })
+        });
 
         let head_inline_storage = storage.clone();
         let head_storage = storage.clone();
@@ -1449,8 +1483,12 @@ impl ServerAuthoritativeReadPort {
 
         let scan_storage = storage.clone();
         let scan_cache = Arc::clone(&catalog.executable_plan_cache);
-        let commit_scan =
-            driver.executor(move |request| scan_commits(&scan_storage, &scan_cache, request));
+        let commit_scan = driver.executor(
+            move |(request, _authority): (
+                AuthoritativeCommitScanRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            )| scan_commits(&scan_storage, &scan_cache, request),
+        );
 
         let subscription =
             driver.executor(move |request: AuthoritativeCommitSubscriptionRequest| {
@@ -1460,16 +1498,18 @@ impl ServerAuthoritativeReadPort {
             });
 
         let provenance_storage = storage.clone();
-        let provenance =
-            driver.executor(move |selector| read_provenance(&provenance_storage, selector));
+        let provenance = driver.executor(
+            move |(selector, _authority): (
+                ProvenanceSelector,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            )| read_provenance(&provenance_storage, selector),
+        );
 
         let revoke_target = driver.executor(move |capability_id| {
             read_revoke_target(&storage, database_id, &environment, capability_id)
         });
 
         Self {
-            vector_observation,
-            vector_evidence,
             application_head,
             event_replay,
             reactive_event_window,
@@ -1478,6 +1518,7 @@ impl ServerAuthoritativeReadPort {
             index,
             outcome,
             commit,
+            commit_metadata,
             commit_scan,
             subscription,
             provenance,
@@ -1487,36 +1528,6 @@ impl ServerAuthoritativeReadPort {
 }
 
 impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
-    fn reserve_vector_observation<'a>(
-        &'a self,
-        control: &'a RequestControl,
-    ) -> PortFuture<
-        'a,
-        BoxPortCapacityPermit<
-            AuthoritativeVectorTarget,
-            Option<AuthoritativeVectorObservation>,
-            AuthoritativeReadError,
-        >,
-        PortAdmissionError,
-    > {
-        ready_port_reservation(self.vector_observation.reserve_async(control))
-    }
-
-    fn reserve_vector_evidence<'a>(
-        &'a self,
-        control: &'a RequestControl,
-    ) -> PortFuture<
-        'a,
-        BoxPortCapacityPermit<
-            AuthoritativeVectorEvidenceRequest,
-            AuthoritativeVectorEvidencePage,
-            AuthoritativeReadError,
-        >,
-        PortAdmissionError,
-    > {
-        ready_port_reservation(self.vector_evidence.reserve_async(control))
-    }
-
     fn try_cached_application_head(&self, control: &RequestControl) -> Option<FrontierPosition> {
         self.application_head.try_inline(control, &())?.ok()
     }
@@ -1583,7 +1594,10 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeEntityRequest,
+            (
+                AuthoritativeEntityRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             Option<AuthoritativeEntitySnapshot>,
             AuthoritativeReadError,
         >,
@@ -1603,7 +1617,10 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeIndexRequest,
+            (
+                AuthoritativeIndexRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             AuthoritativeIndexPage,
             AuthoritativeReadError,
         >,
@@ -1638,7 +1655,7 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            CommitSequence,
+            (CommitSequence, riffdb_policy::AdministrativeReadAuthorityV1),
             Option<AuthoritativeCommitSnapshot>,
             AuthoritativeReadError,
         >,
@@ -1647,13 +1664,31 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
         ready_port_reservation(self.commit.reserve_async(control))
     }
 
+    fn reserve_read_commit_metadata<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            CommitSequence,
+            Option<riffdb_service::AuthoritativeCommitMetadata>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        ready_port_reservation(self.commit_metadata.reserve_async(control))
+    }
+
     fn reserve_scan_commits<'a>(
         &'a self,
         control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeCommitScanRequest,
+            (
+                AuthoritativeCommitScanRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             AuthoritativeCommitPage,
             AuthoritativeReadError,
         >,
@@ -1683,7 +1718,10 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            ProvenanceSelector,
+            (
+                ProvenanceSelector,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             Option<AuthoritativeProvenanceSnapshot>,
             AuthoritativeReadError,
         >,

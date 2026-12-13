@@ -683,24 +683,28 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-/// Public snapshot-query entry: serve reads from an already-published snapshot
-/// without holding the engine apply lock (CP2b read path).
+/// Fixture-only unfiltered snapshot query for unit tests (`ADR-0428` decision 2).
+///
+/// Compiled out of shipped builds; production code must pass an
+/// [`AuthorizedProjectedRowAdmissionV1`] derived from a `PolicyScopedView`.
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
 pub fn query_snapshot(
     definition: &RegisteredDefinition,
     snapshot: &ColumnarSnapshot,
     request: &ColumnarQueryRequest,
 ) -> Result<QueryResult, QueryError> {
-    execute_query(definition, snapshot, request, None)
+    let admission =
+        AuthorizedProjectedRowAdmissionV1::test_unprotected_fixture(definition.entity_type_id());
+    execute_query(definition, snapshot, request, &admission)
 }
 
-/// Executes a protected projected query using one opaque authoritative
-/// admission proof.
+/// Executes a projected query using one opaque authoritative admission proof
+/// (`ADR-0428` decision 2).
 ///
-/// Admission is checked against the complete org-partition candidate set and
-/// applied before caller predicates, scan charging, limits, grouping, or
-/// aggregation. This is an internal first-party boundary used by the
-/// authoritative query adapters; application transports never receive the
-/// proof or an editable allow list.
+/// Admission is checked against the complete org-partition candidate set (or
+/// its unprotected proof) and applied before caller predicates, scan charging,
+/// limits, grouping, or aggregation.
 #[doc(hidden)]
 pub fn query_snapshot_with_policy_admission(
     definition: &RegisteredDefinition,
@@ -708,7 +712,7 @@ pub fn query_snapshot_with_policy_admission(
     request: &ColumnarQueryRequest,
     admission: &AuthorizedProjectedRowAdmissionV1,
 ) -> Result<QueryResult, QueryError> {
-    execute_query(definition, snapshot, request, Some(admission))
+    execute_query(definition, snapshot, request, admission)
 }
 
 /// Executes one page of a row query: the rows strictly after `after` in the
@@ -718,15 +722,15 @@ pub fn query_snapshot_with_policy_admission(
 /// Only the page is retained while the snapshot is scanned, so a page costs
 /// memory in its own size whatever its depth. `after` must be a position this
 /// request's order produced; a position with a different number of ordering
-/// values is refused. Row-policy admission, when given, applies exactly as in
-/// [`query_snapshot_with_policy_admission`]. Grouped and aggregate requests
+/// values is refused. Row-policy admission is mandatory and applies exactly as
+/// in [`query_snapshot_with_policy_admission`]. Grouped and aggregate requests
 /// are refused: they have no row order to resume.
 #[doc(hidden)]
 pub fn query_snapshot_page(
     definition: &RegisteredDefinition,
     snapshot: &ColumnarSnapshot,
     request: &ColumnarQueryRequest,
-    admission: Option<&AuthorizedProjectedRowAdmissionV1>,
+    admission: &AuthorizedProjectedRowAdmissionV1,
     after: Option<&QueryRowPosition>,
 ) -> Result<QueryRowsPage, QueryError> {
     if request.group_by.is_some() || request.aggregate.is_some() {
@@ -947,13 +951,14 @@ pub struct AnnExecutionStats {
     pub maximum_level: usize,
 }
 
-/// Executes a nearest-neighbor query against a published snapshot using only
-/// the request's scalar predicates.
+/// Fixture-only unfiltered nearest-neighbor query for unit tests (`ADR-0428`
+/// decision 2).
 ///
-/// This compatibility entry point does not perform principal-policy
-/// admission. Production composition must use
-/// [`nearest_query_snapshot_with_admission`] when a principal policy applies.
-/// Returns up to `k` rows ordered by distance ascending (closest first).
+/// Compiled out of shipped builds; production code must use
+/// [`nearest_query_snapshot_with_admission`] or
+/// [`nearest_query_snapshot_with_cache`].
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
 pub fn nearest_query_snapshot(
     definition: &RegisteredDefinition,
     snapshot: &ColumnarSnapshot,
@@ -1200,7 +1205,7 @@ pub(crate) fn execute_query(
     definition: &RegisteredDefinition,
     snapshot: &ColumnarSnapshot,
     request: &ColumnarQueryRequest,
-    admission: Option<&AuthorizedProjectedRowAdmissionV1>,
+    admission: &AuthorizedProjectedRowAdmissionV1,
 ) -> Result<QueryResult, QueryError> {
     execute_query_page(definition, snapshot, request, admission, None, None)
 }
@@ -1209,7 +1214,7 @@ fn execute_query_page(
     definition: &RegisteredDefinition,
     snapshot: &ColumnarSnapshot,
     request: &ColumnarQueryRequest,
-    admission: Option<&AuthorizedProjectedRowAdmissionV1>,
+    admission: &AuthorizedProjectedRowAdmissionV1,
     after: Option<&QueryRowPosition>,
     positions: Option<&mut Vec<QueryRowPosition>>,
 ) -> Result<QueryResult, QueryError> {
@@ -1287,38 +1292,40 @@ fn execute_query_page(
         return Err(QueryError::PagePositionMismatch);
     }
 
-    let merged = match admission {
-        Some(_) => snapshot
+    let (merged, enforce_candidates) = if admission.is_unprotected() {
+        if !admission.covers(definition.entity_type_id(), &BTreeSet::new()) {
+            return Err(QueryError::PolicyAdmissionMismatch);
+        }
+        (
+            snapshot
+                .merged_org_ref_bounded_with_segment_filter(
+                    &org,
+                    request.budget.max_scanned_rows,
+                    |segment| segment_may_match(definition, segment, &request.predicates),
+                )
+                .ok_or(QueryError::ScanBudgetExceeded {
+                    max: request.budget.max_scanned_rows,
+                })?,
+            false,
+        )
+    } else {
+        let merged = snapshot
             .merged_org_ref_bounded(&org, MAX_PROJECTED_POLICY_OBSERVATIONS_V1)
             .ok_or(QueryError::ScanBudgetExceeded {
                 max: MAX_PROJECTED_POLICY_OBSERVATIONS_V1,
-            })?,
-        None => snapshot
-            .merged_org_ref_bounded_with_segment_filter(
-                &org,
-                request.budget.max_scanned_rows,
-                |segment| segment_may_match(definition, segment, &request.predicates),
-            )
-            .ok_or(QueryError::ScanBudgetExceeded {
-                max: request.budget.max_scanned_rows,
-            })?,
+            })?;
+        let candidate_keys = merged
+            .keys()
+            .map(|key| {
+                EntityKey::from_bytes(key.as_bytes().to_vec())
+                    .map_err(|_| QueryError::PolicyAdmissionMismatch)
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if !admission.covers(definition.entity_type_id(), &candidate_keys) {
+            return Err(QueryError::PolicyAdmissionMismatch);
+        }
+        (merged, true)
     };
-    let candidate_keys = admission
-        .map(|_| {
-            merged
-                .keys()
-                .map(|key| {
-                    EntityKey::from_bytes(key.as_bytes().to_vec())
-                        .map_err(|_| QueryError::PolicyAdmissionMismatch)
-                })
-                .collect::<Result<BTreeSet<_>, _>>()
-        })
-        .transpose()?;
-    if let (Some(admission), Some(candidate_keys)) = (admission, candidate_keys.as_ref())
-        && !admission.covers(definition.entity_type_id(), candidate_keys)
-    {
-        return Err(QueryError::PolicyAdmissionMismatch);
-    }
     let mut scanned = 0usize;
     let mut matched: Vec<row_order::MatchedRow> = Vec::new();
     let mut top = request
@@ -1326,7 +1333,7 @@ fn execute_query_page(
         .filter(|_| request.group_by.is_none() && request.aggregate.is_none())
         .map(|limit| row_order::TopRows::new(&resolved_order, limit));
     for (key, row) in merged {
-        if let Some(admission) = admission {
+        if enforce_candidates {
             let candidate = EntityKey::from_bytes(key.as_bytes().to_vec())
                 .map_err(|_| QueryError::PolicyAdmissionMismatch)?;
             if !admission.admits(&candidate) {

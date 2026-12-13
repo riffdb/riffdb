@@ -82,7 +82,7 @@ impl QueryReadView for CandidateView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Err(())
     }
@@ -91,7 +91,7 @@ impl QueryReadView for CandidateView {
         &mut self,
         _step: &QueryAccessStep,
         predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         self.root_reads += predicates.len();
         Ok(predicates
@@ -139,7 +139,7 @@ impl QueryReadView for CandidateView {
         _limit: u64,
         _after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         let scope = predicates
             .iter()
@@ -181,10 +181,16 @@ impl QueryReadView for CandidateView {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         _k: u32,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         Err(())
     }
+}
+
+fn unprotected(program: &riffdb_query_ir::QueryAccessProgramV1) -> riffdb_policy::PolicyScopedView {
+    riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    )
 }
 
 #[test]
@@ -214,6 +220,7 @@ fn partition_set_candidates_remain_scoped_before_global_root_order() {
     ]))
     .expect("parameters");
 
+    let policy = unprotected(&program);
     let first = execute_page_in_snapshot(
         &program,
         &parameters,
@@ -222,6 +229,7 @@ fn partition_set_candidates_remain_scoped_before_global_root_order() {
             one_per_partition: true,
             ..CandidateView::default()
         },
+        &policy,
     )
     .expect("first scoped candidate page");
     assert_eq!(page_scopes(&first), vec!["org-a"]);
@@ -239,6 +247,7 @@ fn partition_set_candidates_remain_scoped_before_global_root_order() {
             one_per_partition: true,
             ..CandidateView::default()
         },
+        &policy,
     )
     .expect("second scoped candidate page");
     capture_snapshot("partition-set-page-1", &first);
@@ -260,9 +269,15 @@ fn every_candidate_completes_before_mixed_root_order_and_cursor_selection() {
     ]))
     .expect("parameters");
 
-    let first =
-        execute_page_in_snapshot(&program, &parameters, None, &mut CandidateView::default())
-            .expect("first candidate page");
+    let policy = unprotected(&program);
+    let first = execute_page_in_snapshot(
+        &program,
+        &parameters,
+        None,
+        &mut CandidateView::default(),
+        &policy,
+    )
+    .expect("first candidate page");
     assert_eq!(page_ids(&first), vec![2]);
     let prior = QueryContinuation::checked(
         first.continuation_binding().expect("binding").to_owned(),
@@ -275,6 +290,7 @@ fn every_candidate_completes_before_mixed_root_order_and_cursor_selection() {
         &parameters,
         Some(&prior),
         &mut CandidateView::default(),
+        &policy,
     )
     .expect("second candidate page");
     assert_eq!(page_ids(&second), vec![1]);
@@ -300,7 +316,13 @@ fn incomplete_candidate_source_refuses_before_any_root_hydration() {
         root_reads: 0,
     };
     assert_eq!(
-        execute_page_in_snapshot(&program, &parameters, None, &mut view),
+        execute_page_in_snapshot(
+            &program,
+            &parameters,
+            None,
+            &mut view,
+            &unprotected(&program)
+        ),
         Err(QueryExecutionError::BoundExceeded)
     );
     assert_eq!(view.root_reads, 0, "no partial candidate may hydrate roots");
@@ -328,7 +350,14 @@ fn explicit_null_placement_is_independent_from_descending_direction() {
         one_per_partition: false,
         root_reads: 0,
     };
-    let page = execute_page_in_snapshot(&program, &parameters, None, &mut view).expect("page");
+    let page = execute_page_in_snapshot(
+        &program,
+        &parameters,
+        None,
+        &mut view,
+        &unprotected(&program),
+    )
+    .expect("page");
     assert_eq!(page_ids(&page), vec![2, 1, 3]);
     assert!(page.continuation().is_none());
 }
@@ -400,12 +429,14 @@ fn provider_candidates_share_one_exact_head_before_root_order_and_page() {
         riffdb_projection::ResultSetEpochRequirementV1::Exact(epoch),
     )
     .expect("proof");
+    let policy = unprotected(&program);
     let mut view = CandidateView::default();
     let page = execute_provider_page_in_snapshot(
         &program,
         &parameters,
         None,
         &mut view,
+        &policy,
         policy_shape,
         &proof,
         &[batch],
@@ -439,6 +470,7 @@ fn provider_candidates_share_one_exact_head_before_root_order_and_page() {
         &parameters,
         None,
         &mut CandidateView::default(),
+        &policy,
         policy_shape,
         &stale_proof,
         &[],
@@ -550,6 +582,7 @@ fn partition_provider_batches_merge_before_scoped_candidate_hydration() {
         merged.observation().unwrap(),
         substituted.observation().unwrap()
     );
+    let policy = unprotected(&program);
     assert!(
         matches!(
             execute_provider_page_in_snapshot(
@@ -560,6 +593,7 @@ fn partition_provider_batches_merge_before_scoped_candidate_hydration() {
                     one_per_partition: true,
                     ..CandidateView::default()
                 },
+                &policy,
                 policy_shape,
                 &proof,
                 &[substituted],
@@ -576,6 +610,7 @@ fn partition_provider_batches_merge_before_scoped_candidate_hydration() {
             one_per_partition: true,
             ..CandidateView::default()
         },
+        &policy,
         policy_shape,
         &proof,
         &[merged],

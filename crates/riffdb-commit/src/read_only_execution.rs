@@ -12,7 +12,7 @@ use riffdb_catalog::{
 };
 use riffdb_conflict::CancellationToken;
 use riffdb_invariant::InputDerivedCommandFacts;
-use riffdb_policy::resolve_authorized_command_row_policy_context;
+use riffdb_policy::{CommandPolicyView, resolve_command_row_authorities};
 use riffdb_runtime::{ExecutionFault, ExecutionResult, TransactionContext, execute_command};
 use riffdb_storage_api::{
     DeclaredOutcome, EntityTarget, EvaluationBudget, ExecutablePlanRef, ReadSnapshot,
@@ -232,34 +232,27 @@ where
     // ADR-0424 decision 5: the read-only lane resolves the same row-policy
     // context as the mutating preparation and refuses an uncovered grant
     // before any snapshot read (decision 3).
-    let row_policy = resolve_authorized_command_row_policy_context(
-        &authorization,
-        resolved_plan.bundle().bundle(),
-    )
-    .map_err(|_| {
-        ReadOnlyExecutionCoreError::without_detail(
-            ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
-        )
-    })?;
-    if !crate::command_observation_policy::grant_covers_plan(&resolved_plan, row_policy.as_ref()) {
+    let (authorities, token) =
+        resolve_command_row_authorities(&authorization, resolved_plan.bundle().bundle()).map_err(
+            |_| {
+                ReadOnlyExecutionCoreError::without_detail(
+                    ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
+                )
+            },
+        )?;
+    let row_policy = CommandPolicyView::new(authorities, token);
+    if !crate::command_observation_policy::grant_covers_plan(&resolved_plan, &row_policy) {
         return Err(ReadOnlyExecutionCoreError::without_detail(
             ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
         ));
     }
-    let protected = crate::command_observation_policy::plan_binds_protected(&resolved_plan);
     check_request_control(deadline, &cancellation)?;
-    let read = if protected {
-        read_protected_snapshot(
-            snapshots,
-            &resolved_plan,
-            row_policy.as_ref(),
-            snapshot_request.clone(),
-        )
-    } else {
-        snapshots
-            .read_snapshot(snapshot_request.clone())
-            .map_err(ProtectedReadError::Storage)
-    };
+    let read = read_protected_snapshot(
+        snapshots,
+        &resolved_plan,
+        &row_policy,
+        snapshot_request.clone(),
+    );
     let raw_snapshot = match read {
         Ok(read) => read,
         Err(ProtectedReadError::Storage(error))
@@ -342,7 +335,7 @@ pub(crate) enum ProtectedReadError {
 pub(crate) fn read_protected_snapshot<R>(
     snapshots: &R,
     resolved_plan: &ResolvedExecutablePlan,
-    row_policy: Option<&riffdb_policy::AuthorizedCommandRowPolicyContextV1>,
+    row_policy: &CommandPolicyView,
     request: SnapshotRequest,
 ) -> Result<ReadSnapshot, ProtectedReadError>
 where

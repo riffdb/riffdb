@@ -14,8 +14,8 @@ use riffdb_errors::{
     PublicError, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
 };
 use riffdb_policy::{
-    AuditClass, AuthorizedOperation, AuthorizedQueryRowPolicyContextV1, OperationRequest,
-    OutputClassification, PartitionConstraint, resolve_authorized_event_replay_row_policy_context,
+    AuditClass, AuthorizedOperation, OperationRequest, OutputClassification, PartitionConstraint,
+    PolicyScopedView, resolve_event_replay_row_authorities,
 };
 use riffdb_types::{
     ActorKind, CanonicalValue, ContractBundleHash, ContractLineage, ContractVersion,
@@ -600,34 +600,22 @@ pub struct AuthoritativeEventReplayRequest {
     position: EventReplayPosition,
     limit: PageLimit,
     history_incarnation: u64,
-    protected: Option<ProtectedEventReplayAuthority>,
+    policy: PolicyScopedView,
+    protected_work: Option<ProtectedEventReplayWorkParams>,
 }
 
-/// Move-only transaction-current authority for one protected replay page.
-pub struct ProtectedEventReplayAuthority {
+/// Request-local budget and timestamp parameters for a policy-filtered replay.
+pub struct ProtectedEventReplayWorkParams {
     observed_at: Timestamp,
-    policy: AuthorizedQueryRowPolicyContextV1,
     remaining_hidden: u16,
     seek: Option<EventId>,
 }
 
-impl ProtectedEventReplayAuthority {
-    /// Decomposes the fresh policy proof and this request's remaining work.
+impl ProtectedEventReplayWorkParams {
+    /// Decomposes the protected replay budget and seek parameters.
     #[must_use]
-    pub fn into_parts(
-        self,
-    ) -> (
-        Timestamp,
-        AuthorizedQueryRowPolicyContextV1,
-        u16,
-        Option<EventId>,
-    ) {
-        (
-            self.observed_at,
-            self.policy,
-            self.remaining_hidden,
-            self.seek,
-        )
+    pub const fn into_parts(self) -> (Timestamp, u16, Option<EventId>) {
+        (self.observed_at, self.remaining_hidden, self.seek)
     }
 }
 
@@ -716,47 +704,32 @@ impl AuthoritativeEventReplayPage {
 }
 
 impl AuthoritativeEventReplayRequest {
-    /// Creates one unrestricted operator replay.
-    #[must_use]
-    pub const fn unrestricted(
-        replay: ResolvedEventReplay,
-        position: EventReplayPosition,
-        limit: PageLimit,
-        history_incarnation: u64,
-    ) -> Self {
-        Self {
-            replay,
-            position,
-            limit,
-            history_incarnation,
-            protected: None,
-        }
-    }
-
-    /// Creates one replay whose events require current-row authorization.
+    /// Creates one replay request governed by a resolved [`PolicyScopedView`].
     #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub const fn protected(
+    pub const fn new(
         replay: ResolvedEventReplay,
         position: EventReplayPosition,
         limit: PageLimit,
         history_incarnation: u64,
-        observed_at: Timestamp,
-        policy: AuthorizedQueryRowPolicyContextV1,
-        remaining_hidden: u16,
-        seek: Option<EventId>,
+        policy: PolicyScopedView,
+        protected_work: Option<(Timestamp, u16, Option<EventId>)>,
     ) -> Self {
-        Self {
-            replay,
-            position,
-            limit,
-            history_incarnation,
-            protected: Some(ProtectedEventReplayAuthority {
+        let protected_work = match protected_work {
+            Some((observed_at, remaining_hidden, seek)) => Some(ProtectedEventReplayWorkParams {
                 observed_at,
-                policy,
                 remaining_hidden,
                 seek,
             }),
+            None => None,
+        };
+        Self {
+            replay,
+            position,
+            limit,
+            history_incarnation,
+            policy,
+            protected_work,
         }
     }
 
@@ -769,14 +742,16 @@ impl AuthoritativeEventReplayRequest {
         EventReplayPosition,
         PageLimit,
         u64,
-        Option<ProtectedEventReplayAuthority>,
+        PolicyScopedView,
+        Option<ProtectedEventReplayWorkParams>,
     ) {
         (
             self.replay,
             self.position,
             self.limit,
             self.history_incarnation,
-            self.protected,
+            self.policy,
+            self.protected_work,
         )
     }
 }
@@ -1517,29 +1492,29 @@ async fn read_event_page(
         if protected_binding.as_ref() != initial_protected_binding {
             return Err(begun.finish_authorization_denial(service, context).await);
         }
-        let lower_request = if protected_binding.is_some() {
-            let entities = match replay_policy_entities(catalog, selection.event_name()) {
-                Ok(entities) => entities,
-                Err(failure) => {
-                    return Err(finish_failure(service, context, begun, failure).await);
-                }
-            };
-            let policy = match resolve_authorized_event_replay_row_policy_context(
-                &authorization,
-                catalog.bundle().bundle(),
-                &entities,
-            ) {
-                Ok(Some(policy)) => policy,
-                Ok(None) => {
-                    let failure =
-                        service.internal_failure(operation, InternalDefect::ProofMismatch);
-                    return Err(finish_failure(service, context, begun, failure).await);
-                }
-                Err(error) => {
-                    let failure = service.row_policy_resolution_failure(operation, error);
-                    return Err(finish_failure(service, context, begun, failure).await);
-                }
-            };
+        let entities = match replay_policy_entities(catalog, selection.event_name()) {
+            Ok(entities) => entities,
+            Err(failure) => {
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+        };
+        let (authorities, token) = match resolve_event_replay_row_authorities(
+            &authorization,
+            catalog.bundle().bundle(),
+            &entities,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let failure = service.row_policy_resolution_failure(operation, error);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+        };
+        let policy = PolicyScopedView::new(authorities, token);
+        let protected_work = if protected_binding.is_some() {
+            if !policy.has_row_policy_grant() {
+                let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
             let observed_at = match service.providers.consumer_clock.as_ref() {
                 Some(clock) => match clock.now() {
                     Ok(now) => now,
@@ -1559,24 +1534,22 @@ async fn read_event_page(
                     return Err(finish_failure(service, context, begun, failure).await);
                 }
             };
-            AuthoritativeEventReplayRequest::protected(
-                resolved,
-                position,
-                current_limit,
-                service.identity.history_incarnation(),
-                observed_at,
-                policy,
-                remaining_hidden,
-                seek,
-            )
+            Some((observed_at, remaining_hidden, seek))
         } else {
-            AuthoritativeEventReplayRequest::unrestricted(
-                resolved,
-                position,
-                current_limit,
-                service.identity.history_incarnation(),
-            )
+            if policy.has_row_policy_grant() {
+                let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+                return Err(finish_failure(service, context, begun, failure).await);
+            }
+            None
         };
+        let lower_request = AuthoritativeEventReplayRequest::new(
+            resolved,
+            position,
+            current_limit,
+            service.identity.history_incarnation(),
+            policy,
+            protected_work,
+        );
         let receipt = match permit.submit(lower_request) {
             Ok(receipt) => receipt,
             Err(error) => return Err(finish_admission(service, context, begun, error).await),

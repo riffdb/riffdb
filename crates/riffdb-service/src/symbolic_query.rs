@@ -53,10 +53,10 @@ use riffdb_errors::{
 };
 use riffdb_policy::{
     ApplicationCatalogQueryCandidate, ApplicationQueryAccessRequirement, ApplicationQueryTarget,
-    AuthorizedApplicationQuery, AuthorizedApplicationReimportV1, AuthorizedQueryRowPolicyContextV1,
-    CommandToolCandidate, DiscoveryVisibility, MAX_DISCOVERY_PAGE_ITEMS, NamedQueryToolCandidate,
-    OperationRequest, OperationTenantScope, OutputClassification, PartitionConstraint,
-    resolve_authorized_query_row_policy_context,
+    AuthorizedApplicationQuery, AuthorizedApplicationReimportV1, CommandToolCandidate,
+    DiscoveryVisibility, MAX_DISCOVERY_PAGE_ITEMS, NamedQueryToolCandidate, OperationRequest,
+    OperationTenantScope, OutputClassification, PartitionConstraint, PolicyScopedView,
+    resolve_query_row_authorities,
 };
 use riffdb_projection::{
     ProviderEpochObservationV1, ResultSetEpochContextV1, ResultSetEpochRequirementV1,
@@ -3761,19 +3761,14 @@ async fn execute_projected_vector_named_query(
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
         }
     };
-    let row_policy =
-        resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
-            .map(riffdb_types::OwnedCapacitySharedV1::new);
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view(
+        &service,
+        OPERATION,
+        &execution_authorization,
+        bundle.bundle(),
+    )?);
     let policy_shape = execution_authorization.application_role_hash();
-    let row_policy_identity = row_policy
-        .as_deref()
-        .map(|policy| {
-            policy
-                .internal_capability_identity()
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .transpose()?;
+    let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
     let step = &program.steps()[0];
     let entity = bundle
         .bundle()
@@ -3989,16 +3984,8 @@ async fn execute_projected_vector_named_query(
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_policy =
-        resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    let release_policy_identity = release_policy
-        .as_ref()
-        .map(|policy| {
-            policy
-                .internal_capability_identity()
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .transpose()?;
+        resolve_query_view(&service, OPERATION, &release_authorization, bundle.bundle())?;
+    let release_policy_identity = view_capability_identity(&service, OPERATION, &release_policy)?;
     if release_authorization.application_role_hash() != policy_shape
         || release_policy_identity != row_policy_identity
     {
@@ -4350,19 +4337,14 @@ async fn execute_projected_table_named_query(
             Ok(resolved) => resolved,
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
         };
-    let row_policy =
-        resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
-            .map(Arc::new);
+    let row_policy = Arc::new(resolve_query_view(
+        &service,
+        OPERATION,
+        &execution_authorization,
+        bundle.bundle(),
+    )?);
     let policy_shape = execution_authorization.application_role_hash();
-    let row_policy_identity = row_policy
-        .as_deref()
-        .map(|policy| {
-            policy
-                .internal_capability_identity()
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .transpose()?;
+    let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
     record_read_stage(
         &service,
         ReadPipelineStage::AuthorizePre,
@@ -4399,7 +4381,7 @@ async fn execute_projected_table_named_query(
                     application_head: retained.application_head,
                     pin: Some(pin),
                 },
-                row_policy.as_deref(),
+                &row_policy,
             ) {
                 Ok(rows) => Some(rows),
                 Err(failure) => {
@@ -4468,7 +4450,7 @@ async fn execute_projected_table_named_query(
                     projection_name,
                     *entity_id,
                     freshness,
-                    row_policy.as_deref(),
+                    &row_policy,
                     minimum_application_head,
                     admission_head_fenced,
                 )
@@ -4504,16 +4486,8 @@ async fn execute_projected_table_named_query(
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_policy =
-        resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    let release_policy_identity = release_policy
-        .as_ref()
-        .map(|policy| {
-            policy
-                .internal_capability_identity()
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .transpose()?;
+        resolve_query_view(&service, OPERATION, &release_authorization, bundle.bundle())?;
+    let release_policy_identity = view_capability_identity(&service, OPERATION, &release_policy)?;
     if (protected_event_projection
         && release_authorization
             .internal_row_policy_authority()
@@ -4640,7 +4614,7 @@ async fn fetch_columnar_projection_candidate_rows(
     projection_name: &str,
     entity_id: riffdb_types::EntityTypeId,
     freshness: &ProjectedVectorFreshnessV1,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
     minimum_application_head: Option<u64>,
     admission_head_fenced: bool,
 ) -> ServiceResult<crate::symbolic_query_continuation::FreshProjectedTableRows> {
@@ -4926,7 +4900,7 @@ async fn read_trusted_commit_timestamp(
         service
             .providers
             .authoritative
-            .reserve_read_commit(context.control()),
+            .reserve_read_commit_metadata(context.control()),
     )
     .await
     {
@@ -5184,18 +5158,13 @@ async fn execute_exact_predicate_named_query(
                         .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))
                 })
                 .transpose()?);
-    let row_policy =
-        resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
-            .map(riffdb_types::OwnedCapacitySharedV1::new);
-    let row_policy_identity = row_policy
-        .as_deref()
-        .map(|policy| {
-            policy
-                .internal_capability_identity()
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .transpose()?;
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view(
+        &service,
+        OPERATION,
+        &execution_authorization,
+        bundle.bundle(),
+    )?);
+    let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
     let Some(policy_shape) = execution_authorization.application_role_hash() else {
         let failure = application_validation_failure(
             ValidationCode::InvalidValue,
@@ -5280,16 +5249,9 @@ async fn execute_exact_predicate_named_query(
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_row_policy =
-        resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
-    let release_row_policy_identity = release_row_policy
-        .as_ref()
-        .map(|policy| {
-            policy
-                .internal_capability_identity()
-                .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))
-        })
-        .transpose()?;
+        resolve_query_view(&service, OPERATION, &release_authorization, bundle.bundle())?;
+    let release_row_policy_identity =
+        view_capability_identity(&service, OPERATION, &release_row_policy)?;
     if release_authorization.application_role_hash() != Some(policy_shape)
         || release_row_policy_identity != row_policy_identity
     {
@@ -5448,7 +5410,7 @@ impl ExactPredicateNamedQuery {
         partition_key: riffdb_types::PartitionKey,
         partition_value: CanonicalValue,
         policy_shape: riffdb_types::ApplicationRoleHash,
-        row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+        row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
         parameters: BTreeMap<u16, ExactParameterValueV1>,
         member: riffdb_query_ir::ExactPredicateFamilyMemberV1,
         offset: u32,
@@ -5678,17 +5640,13 @@ async fn execute_exact_named_query(
     // Resolve the exact current row-policy authority before provider selection.
     // The provider applies its opaque candidate-bound proof before it builds
     // count, rank, or ordinal state; public execution never post-filters.
-    let row_policy =
-        resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
-            .map(riffdb_types::OwnedCapacitySharedV1::new);
-    let row_policy_identity =
-        match row_policy.as_deref() {
-            Some(policy) => Some(policy.internal_capability_identity().ok_or_else(|| {
-                service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
-            })?),
-            None => None,
-        };
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view(
+        &service,
+        OPERATION,
+        &execution_authorization,
+        bundle.bundle(),
+    )?);
+    let row_policy_identity = view_capability_identity(&service, OPERATION, &row_policy)?;
     let Some(policy_shape) = execution_authorization.application_role_hash() else {
         let failure = application_validation_failure(
             ValidationCode::InvalidValue,
@@ -5774,15 +5732,9 @@ async fn execute_exact_named_query(
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_row_policy =
-        resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
+        resolve_query_view(&service, OPERATION, &release_authorization, bundle.bundle())?;
     let release_row_policy_identity =
-        match release_row_policy.as_ref() {
-            Some(policy) => Some(policy.internal_capability_identity().ok_or_else(|| {
-                service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
-            })?),
-            None => None,
-        };
+        view_capability_identity(&service, OPERATION, &release_row_policy)?;
     if release_authorization.application_role_hash() != Some(policy_shape)
         || release_row_policy_identity != row_policy_identity
     {
@@ -6342,8 +6294,7 @@ pub(crate) async fn execute_reimport_observation(
     let authorization = authorization
         .into_query_execution(target)
         .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let row_policy = resolve_authorized_query_row_policy_context(&authorization, bundle.bundle())
-        .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
+    let row_policy = resolve_query_view(service, OPERATION, &authorization, bundle.bundle())?;
     let executor = service
         .providers
         .query_executor
@@ -6356,7 +6307,7 @@ pub(crate) async fn execute_reimport_observation(
         &aggregates,
         &parameters,
         None,
-        row_policy.as_ref(),
+        &row_policy,
     )
     .map_err(|error| execution_failure(service, OPERATION, error))?;
     if snapshot.continuation().is_some() {
@@ -6753,7 +6704,7 @@ fn prepare_long_pattern_participants(
     program: &QueryAccessProgramV1,
     parameters: &QueryParameters,
     prior: Option<&QueryCursorState>,
-    row_policy: Option<&riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: &riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
     minimum_application_head: Option<u64>,
 ) -> Result<
     (
@@ -6839,7 +6790,7 @@ fn prepare_long_pattern_participants(
                 partition.partition_key().clone(),
                 partition_value.clone(),
                 policy_shape,
-                row_policy.cloned(),
+                row_policy.clone(),
                 compiled.clone(),
                 minimum_epoch,
                 pinned_epoch,
@@ -7179,10 +7130,12 @@ async fn execute_compiled_query(
             .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?,
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
-    let row_policy =
-        resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
-            .map(riffdb_types::OwnedCapacitySharedV1::new);
+    let row_policy = riffdb_types::OwnedCapacitySharedV1::new(resolve_query_view(
+        &service,
+        OPERATION,
+        &execution_authorization,
+        bundle.bundle(),
+    )?);
     service
         .providers
         .telemetry
@@ -7241,7 +7194,7 @@ async fn execute_compiled_query(
                                 program,
                                 parameters,
                                 prior_state,
-                                row_policy.as_ref(),
+                                row_policy,
                                 captured_minimum_application_head,
                             )
                         },
@@ -7266,7 +7219,7 @@ async fn execute_compiled_query(
                                 aggregates,
                                 parameters,
                                 prior_cont,
-                                row_policy.as_deref(),
+                                row_policy,
                                 policy_shape,
                                 &proof,
                                 &batches,
@@ -7292,7 +7245,7 @@ async fn execute_compiled_query(
                         aggregates,
                         parameters,
                         prior_cont,
-                        row_policy.as_deref(),
+                        row_policy,
                     )
                 };
                 let snapshot = match executed {
@@ -8596,6 +8549,31 @@ fn application_query_target_with_identity(
     Some(result)
 }
 
+pub(crate) fn resolve_query_view(
+    service: &RiffDbServiceInner,
+    operation: ServiceOperationV1,
+    authorization: &AuthorizedApplicationQuery,
+    bundle: &riffdb_contract_ir::ContractBundle,
+) -> ServiceResult<PolicyScopedView> {
+    let (authorities, token) = resolve_query_row_authorities(authorization, bundle)
+        .map_err(|error| service.row_policy_resolution_failure(operation, error))?;
+    Ok(PolicyScopedView::new(authorities, token))
+}
+
+fn view_capability_identity(
+    service: &RiffDbServiceInner,
+    operation: ServiceOperationV1,
+    view: &PolicyScopedView,
+) -> ServiceResult<Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>> {
+    if view.has_row_policy_grant() {
+        view.internal_capability_identity()
+            .map(Some)
+            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) fn execute_authorized_query_page(
     authorization: &AuthorizedApplicationQuery,
     executor: &dyn riffdb_query_executor::QueryExecutionPort,
@@ -8603,7 +8581,7 @@ pub(crate) fn execute_authorized_query_page(
     aggregates: &[riffdb_query_ir::OperationalAggregateV1],
     parameters: &QueryParameters,
     prior: Option<&QueryContinuation>,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
 ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
     if program
         .steps()
@@ -8614,9 +8592,8 @@ pub(crate) fn execute_authorized_query_page(
     }
     let target = authorization.target();
     let obligations = authorization.obligations();
-    let (cost, maximum_rows) = query_invocation_budget(program, parameters, |entity| {
-        row_policy.is_some_and(|policy| policy.protects(entity))
-    });
+    let (cost, maximum_rows) =
+        query_invocation_budget(program, parameters, |entity| row_policy.protects(entity));
     let exact_target = target.lineage() == program.contract().lineage()
         && target.version() == program.contract().version()
         && target.bundle_hash() == program.contract().bundle_hash()
@@ -8636,17 +8613,11 @@ pub(crate) fn execute_authorized_query_page(
         return Err(QueryExecutionError::InvalidProgram);
     }
     riffdb_query_executor::with_ingress_page_budget_v1(target.ingress(), || {
-        match (aggregates.is_empty(), row_policy) {
-            (true, Some(policy)) => {
-                executor.execute_policy_query_page(program, parameters, prior, policy)
-            }
-            (false, Some(policy)) => executor.execute_policy_operational_query_page(
-                program, aggregates, parameters, prior, policy,
-            ),
-            (true, None) => executor.execute_query_page(program, parameters, prior),
-            (false, None) => {
-                executor.execute_operational_query_page(program, aggregates, parameters, prior)
-            }
+        if aggregates.is_empty() {
+            executor.execute_query_page(program, parameters, prior, row_policy)
+        } else {
+            executor
+                .execute_operational_query_page(program, aggregates, parameters, prior, row_policy)
         }
     })
 }
@@ -8687,7 +8658,7 @@ fn execute_authorized_provider_query_page(
     aggregates: &[riffdb_query_ir::OperationalAggregateV1],
     parameters: &QueryParameters,
     prior: Option<&QueryContinuation>,
-    row_policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    row_policy: &PolicyScopedView,
     policy_shape: riffdb_types::ApplicationRoleHash,
     proof: &riffdb_projection::ResultSetEpochProofV1,
     batches: &[LongPatternCandidateBatch],
@@ -8706,24 +8677,16 @@ fn execute_authorized_provider_query_page(
     if !exact_target || !aggregates.is_empty() {
         return Err(QueryExecutionError::InvalidProgram);
     }
-    riffdb_query_executor::with_ingress_page_budget_v1(target.ingress(), || match row_policy {
-        Some(policy) => executor.execute_policy_provider_query_page(
+    riffdb_query_executor::with_ingress_page_budget_v1(target.ingress(), || {
+        executor.execute_provider_query_page(
             program,
             parameters,
             prior,
-            policy,
+            row_policy,
             policy_shape,
             proof,
             batches,
-        ),
-        None => executor.execute_provider_query_page(
-            program,
-            parameters,
-            prior,
-            policy_shape,
-            proof,
-            batches,
-        ),
+        )
     })
 }
 

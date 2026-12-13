@@ -3589,7 +3589,10 @@ pub trait SnapshotReader {
         &self,
         requests: Vec<(SnapshotRequest, Option<&mut dyn SnapshotObservationDecider>)>,
     ) -> Result<Vec<ReadSnapshot>, StorageError> {
-        if requests.iter().any(|(_, decider)| decider.is_some()) {
+        if requests
+            .iter()
+            .any(|(_, decider)| decider.as_ref().is_some_and(|d| d.enforces_row_policy()))
+        {
             return Err(StorageError::new(
                 StorageErrorKind::InvariantViolation,
                 None,
@@ -3631,6 +3634,15 @@ pub trait SnapshotPolicyEvidence {
 /// returns only a visibility: it can neither write storage nor choose what
 /// is read, so it is not a transaction callback.
 pub trait SnapshotObservationDecider {
+    /// Whether this decider enforces row-policy authority on the read view.
+    ///
+    /// Defaults to `true` (fail-closed) so a storage reader that cannot
+    /// execute a decider refuses protected reads. An unprotected command view
+    /// overrides this to `false`.
+    fn enforces_row_policy(&self) -> bool {
+        true
+    }
+
     /// Starts one read of exactly `request` (after any indexed-selection
     /// resolution), before any row is read or decided. A decider that proves
     /// the stored capability reads it here, in the same view, so no later

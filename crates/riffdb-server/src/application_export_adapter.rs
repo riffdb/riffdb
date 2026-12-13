@@ -11,8 +11,8 @@ use riffdb_application::{
 use riffdb_catalog::{ValidatedContractBundle, derive_entity_partition_key};
 use riffdb_contract_ir::{RecordSchema, RecordTypeRef, ValueType};
 use riffdb_policy::{
-    AuthorizedApplicationExportV1, AuthorizedQueryRowPolicyContextV1, EventPolicyCandidateV1,
-    resolve_authorized_application_export_row_policy_context,
+    ApplicationExportReadAuthorityV1, AuthorizedApplicationExportV1, EventPolicyCandidateV1,
+    PolicyScopedView, RowDecisionErrorV1, RowPolicyVerdictV1, resolve_application_export_authority,
 };
 use riffdb_service::{
     ApplicationExportCancelPermitV1, ApplicationExportCoordinatorPort, ApplicationExportCursor,
@@ -587,9 +587,8 @@ fn release_page(
         .ok_or(ApplicationExportMutationPortErrorV1::Integrity)?;
     let bundle = ValidatedContractBundle::decode(snapshot.contract_bundle_bytes())
         .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
-    let row_policy =
-        resolve_authorized_application_export_row_policy_context(&authorization, bundle.bundle())
-            .map_err(|error| match error {
+    let export_authority = resolve_application_export_authority(&authorization, bundle.bundle())
+        .map_err(|error| match error {
             riffdb_policy::QueryRowPolicyContextErrorV1::MissingReadBinding => {
                 ApplicationExportMutationPortErrorV1::MissingReadBinding
             }
@@ -600,6 +599,12 @@ fn release_page(
                 ApplicationExportMutationPortErrorV1::RowPolicyDefect
             }
         })?;
+    #[cfg(feature = "test-fixtures")]
+    if let ApplicationExportReadAuthorityV1::PolicyScoped(view) = &export_authority
+        && riffdb_policy::defect_fixture::fire_request_defect_for_view(view)
+    {
+        return Err(ApplicationExportMutationPortErrorV1::RowPolicyDefect);
+    }
     let target_rows = request
         .max_rows()
         .min(authorization.internal_max_scan_rows().get())
@@ -616,7 +621,10 @@ fn release_page(
     let mut lines = Vec::with_capacity(usize::from(target_rows));
     let mut continuation = state.continuation.clone();
     let mut event_rank = state.event_rank;
-    let protected = row_policy.is_some();
+    let protected = matches!(
+        export_authority,
+        ApplicationExportReadAuthorityV1::PolicyScoped(_)
+    );
     let protected_event_page = protected && class == ApplicationExportClassV1::Event;
     let meter_physical_source = !protected || class == ApplicationExportClassV1::PublicAudit;
     let mut class_complete = continuation.as_deref() == Some(EXHAUSTED_CLASS_RESUME);
@@ -701,7 +709,7 @@ fn release_page(
                 record,
                 &bundle,
                 partition_scope,
-                row_policy.as_ref(),
+                &export_authority,
                 snapshot.as_ref(),
             )?;
             let released_event_id = match record {
@@ -2159,20 +2167,26 @@ fn record_visible(
     record: &ApplicationExportSourceRecordV1,
     bundle: &ValidatedContractBundle,
     partition_scope: &PartitionScopeV1,
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    authority: &ApplicationExportReadAuthorityV1,
     snapshot: &dyn ApplicationExportSnapshotReader,
 ) -> Result<bool, ApplicationExportMutationPortErrorV1> {
     let explicit_partition = matches!(partition_scope, PartitionScopeV1::Explicit(_));
-    if !explicit_partition && policy.is_none() {
-        return Ok(true);
-    }
+    let policy = match authority {
+        ApplicationExportReadAuthorityV1::WholeApplication(_) => {
+            if !explicit_partition {
+                return Ok(true);
+            }
+            None
+        }
+        ApplicationExportReadAuthorityV1::PolicyScoped(view) => Some(view),
+    };
     match record {
         ApplicationExportSourceRecordV1::Entity(record) => {
             if !partition_allows_row(partition_scope, bundle, record)? {
                 return Ok(false);
             }
             match policy {
-                Some(policy) => policy_allows_row(policy, record, snapshot),
+                Some(view) => decide_export_entity_row(view, record, snapshot),
                 None => Ok(true),
             }
         }
@@ -2191,25 +2205,35 @@ fn record_visible(
             if !partition_allows_row(partition_scope, bundle, &row)? {
                 return Ok(false);
             }
-            let Some(policy) = policy else {
+            let Some(view) = policy else {
                 return Ok(true);
             };
-            if !policy.protects(row.target().entity_type_id()) {
+            let entity = row.target().entity_type_id();
+            if !view.protects(entity) {
                 return Ok(false);
             }
             let fields = row
-                .project_fields(&policy.event_anchor_field_ids(row.target().entity_type_id()))
+                .project_fields(&view.event_anchor_field_ids(entity))
                 .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
-            let lookups = policy
-                .relationship_lookups(row.target().entity_type_id(), &fields)
-                .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
-            let evidence = relationship_evidence(snapshot, &lookups)?;
             let candidate = EventPolicyCandidateV1::new(
                 event.event_id(),
                 event.policy_anchor().source().key().clone(),
                 event.policy_anchor().read_policy().clone(),
             );
-            let decision = policy.authorize_event_release(&candidate, &fields, &evidence);
+            let decision = match view.decide_event_release(&candidate, &fields, |lookup| {
+                snapshot
+                    .application_export_indexed_relationship_exists(
+                        lookup.index_prefix(),
+                        lookup.partition(),
+                    )
+                    .map_err(map_mutation_storage)
+            }) {
+                Ok(decision) => decision,
+                Err(RowDecisionErrorV1::PlanDefect) => {
+                    return Err(ApplicationExportMutationPortErrorV1::Integrity);
+                }
+                Err(RowDecisionErrorV1::EvidenceLookup(error)) => return Err(error),
+            };
             if decision.is_integrity_fault() {
                 return Err(ApplicationExportMutationPortErrorV1::Integrity);
             }
@@ -2229,8 +2253,8 @@ fn record_visible(
                 if !partition_allows_row(partition_scope, bundle, &row)? {
                     return Ok(false);
                 }
-                if let Some(policy) = policy
-                    && !policy_allows_row(policy, &row, snapshot)?
+                if let Some(view) = policy
+                    && !decide_export_entity_row(view, &row, snapshot)?
                 {
                     return Ok(false);
                 }
@@ -2244,46 +2268,35 @@ fn record_visible(
     }
 }
 
-fn policy_allows_row(
-    policy: &AuthorizedQueryRowPolicyContextV1,
+fn decide_export_entity_row(
+    view: &PolicyScopedView,
     record: &riffdb_storage_api::StoredEntityRecordV1,
     snapshot: &dyn ApplicationExportSnapshotReader,
 ) -> Result<bool, ApplicationExportMutationPortErrorV1> {
     let entity = record.target().entity_type_id();
-    if !policy.protects(entity) {
-        return Ok(true);
-    }
-    let row = record
-        .project_fields(&policy.read_field_ids(entity))
-        .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
-    let lookups = policy
-        .relationship_lookups(entity, &row)
-        .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?;
-    let evidence = relationship_evidence(snapshot, &lookups)?;
-    match policy.allows(entity, &row, &evidence) {
-        riffdb_policy::RowPolicyVerdictV1::Allow => Ok(true),
-        riffdb_policy::RowPolicyVerdictV1::Deny => Ok(false),
-        riffdb_policy::RowPolicyVerdictV1::Integrity => {
+    let row = if view.protects(entity) {
+        record
+            .project_fields(&view.read_field_ids(entity))
+            .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?
+    } else {
+        riffdb_types::CanonicalRecord::new(Vec::new())
+            .map_err(|_| ApplicationExportMutationPortErrorV1::Integrity)?
+    };
+    match view.decide_row_read(entity, &row, |lookup| {
+        snapshot
+            .application_export_indexed_relationship_exists(
+                lookup.index_prefix(),
+                lookup.partition(),
+            )
+            .map_err(map_mutation_storage)
+    }) {
+        Ok(RowPolicyVerdictV1::Allow) => Ok(true),
+        Ok(RowPolicyVerdictV1::Deny) => Ok(false),
+        Ok(RowPolicyVerdictV1::Integrity) | Err(RowDecisionErrorV1::PlanDefect) => {
             Err(ApplicationExportMutationPortErrorV1::Integrity)
         }
+        Err(RowDecisionErrorV1::EvidenceLookup(error)) => Err(error),
     }
-}
-
-fn relationship_evidence(
-    snapshot: &dyn ApplicationExportSnapshotReader,
-    lookups: &[riffdb_policy::AuthorizedIndexedRelationshipLookupV1],
-) -> Result<Vec<bool>, ApplicationExportMutationPortErrorV1> {
-    lookups
-        .iter()
-        .map(|lookup| {
-            snapshot
-                .application_export_indexed_relationship_exists(
-                    lookup.index_prefix(),
-                    lookup.partition(),
-                )
-                .map_err(map_mutation_storage)
-        })
-        .collect()
 }
 
 fn symbolic_entity_record(

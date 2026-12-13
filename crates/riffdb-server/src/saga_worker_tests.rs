@@ -22,24 +22,25 @@ use riffdb_observability::{
     AuthoritativeComponent, AuthoritativeCondition, MAX_TRACE_RECORDS, Observability,
 };
 use riffdb_policy::{
-    AgentSessionAdmissionPolicy, TrustedAudienceCatalog, UntrustedInvocationClaims,
+    AdministrativeReadAuthorityV1, AgentSessionAdmissionPolicy, TrustedAudienceCatalog,
+    UntrustedInvocationClaims,
 };
 use riffdb_projection::{ProjectionNotifier, ProjectionSchemaRegistry};
 use riffdb_service::{
-    AuthoritativeCommitPage, AuthoritativeCommitScanRequest, AuthoritativeCommitSnapshot,
-    AuthoritativeCommitSubscriptionRequest, AuthoritativeEntityRequest,
-    AuthoritativeEntitySnapshot, AuthoritativeIndexPage, AuthoritativeIndexRequest,
-    AuthoritativeOutcomeRequest, AuthoritativeOutcomeSnapshot, AuthoritativeProvenanceSnapshot,
-    AuthoritativeReadError, AuthoritativeReadPort, AwaitSagaRequest, BoxPortCapacityPermit,
-    BuildInfo, CancelSagaRequest, CapabilityRevokeTargetSnapshot, CapabilityTokenIssuer,
-    CatalogReadPort, CommandApplication, CommitNotificationSource, CurrentPolicyPort,
-    CursorMonotonicClock, CursorTokenGenerator, ExecuteCommandRequest, GetSagaRequest,
-    GetSagaResult, OperationalStatusPort, PortAdmissionError, PortFuture, ProjectionQueryPort,
-    RequestContext, RequestControl, RequestDeadlineScheduler, ResumeSagaRequest, RiffDbService,
-    SagaApplication, ServiceDiagnostics, ServiceExecutors, ServiceHealthHooks, ServiceIdentity,
-    ServiceJobSpawner, ServiceProcessMetadata, ServiceProviders, ServiceTelemetry, SourceName,
-    StartSagaDisposition, StartSagaRequest, SubmittedField, SubmittedFieldIdentity,
-    SubmittedRecord, SubmittedValue,
+    AuthoritativeCommitMetadata, AuthoritativeCommitPage, AuthoritativeCommitScanRequest,
+    AuthoritativeCommitSnapshot, AuthoritativeCommitSubscriptionRequest,
+    AuthoritativeEntityRequest, AuthoritativeEntitySnapshot, AuthoritativeIndexPage,
+    AuthoritativeIndexRequest, AuthoritativeOutcomeRequest, AuthoritativeOutcomeSnapshot,
+    AuthoritativeProvenanceSnapshot, AuthoritativeReadError, AuthoritativeReadPort,
+    AwaitSagaRequest, BoxPortCapacityPermit, BuildInfo, CancelSagaRequest,
+    CapabilityRevokeTargetSnapshot, CapabilityTokenIssuer, CatalogReadPort, CommandApplication,
+    CommitNotificationSource, CurrentPolicyPort, CursorMonotonicClock, CursorTokenGenerator,
+    ExecuteCommandRequest, GetSagaRequest, GetSagaResult, OperationalStatusPort,
+    PortAdmissionError, PortFuture, ProjectionQueryPort, RequestContext, RequestControl,
+    RequestDeadlineScheduler, ResumeSagaRequest, RiffDbService, SagaApplication,
+    ServiceDiagnostics, ServiceExecutors, ServiceHealthHooks, ServiceIdentity, ServiceJobSpawner,
+    ServiceProcessMetadata, ServiceProviders, ServiceTelemetry, SourceName, StartSagaDisposition,
+    StartSagaRequest, SubmittedField, SubmittedFieldIdentity, SubmittedRecord, SubmittedValue,
 };
 use riffdb_storage_api::{
     AuditPrincipalV1, AuthoritativePointReader, BootstrapDigestCandidatesV1,
@@ -107,7 +108,7 @@ impl AuthoritativeReadPort for FaultableOutcomeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeEntityRequest,
+            (AuthoritativeEntityRequest, AdministrativeReadAuthorityV1),
             Option<AuthoritativeEntitySnapshot>,
             AuthoritativeReadError,
         >,
@@ -122,7 +123,7 @@ impl AuthoritativeReadPort for FaultableOutcomeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeIndexRequest,
+            (AuthoritativeIndexRequest, AdministrativeReadAuthorityV1),
             AuthoritativeIndexPage,
             AuthoritativeReadError,
         >,
@@ -155,7 +156,7 @@ impl AuthoritativeReadPort for FaultableOutcomeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            riffdb_types::CommitSequence,
+            (riffdb_types::CommitSequence, AdministrativeReadAuthorityV1),
             Option<AuthoritativeCommitSnapshot>,
             AuthoritativeReadError,
         >,
@@ -164,13 +165,31 @@ impl AuthoritativeReadPort for FaultableOutcomeReadPort {
         self.inner.reserve_read_commit(control)
     }
 
+    fn reserve_read_commit_metadata<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            riffdb_types::CommitSequence,
+            Option<AuthoritativeCommitMetadata>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        self.inner.reserve_read_commit_metadata(control)
+    }
+
     fn reserve_scan_commits<'a>(
         &'a self,
         control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeCommitScanRequest,
+            (
+                AuthoritativeCommitScanRequest,
+                AdministrativeReadAuthorityV1,
+            ),
             AuthoritativeCommitPage,
             AuthoritativeReadError,
         >,
@@ -200,7 +219,10 @@ impl AuthoritativeReadPort for FaultableOutcomeReadPort {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            riffdb_policy::ProvenanceSelector,
+            (
+                riffdb_policy::ProvenanceSelector,
+                AdministrativeReadAuthorityV1,
+            ),
             Option<AuthoritativeProvenanceSnapshot>,
             AuthoritativeReadError,
         >,

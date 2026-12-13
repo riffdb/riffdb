@@ -53,7 +53,7 @@ impl CapturedSource {
         &self,
         entity: riffdb_types::EntityTypeId,
         candidates: &[riffdb_types::EntityKey],
-        policy: &riffdb_policy::AuthorizedQueryRowPolicyContextV1,
+        policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<
         riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<
             riffdb_policy::AuthorizedProjectedRowAdmissionV1,
@@ -341,8 +341,7 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
         value
     }
 
-    #[cfg(feature = "test-fixtures")]
-    fn deny_policy() -> riffdb_policy::AuthorizedQueryRowPolicyContextV1 {
+    fn deny_policy() -> riffdb_policy::PolicyScopedView {
         use riffdb_auth::PrincipalFactBindingV1;
         use riffdb_contract_ir::{
             RowPolicyExpressionNodeV1, RowPolicyOperandV1, RowPolicyOperationV1, RowPolicyPlanV1,
@@ -384,12 +383,8 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
             CapabilityPrincipalFactsV1::empty(),
         )
         .unwrap();
-        riffdb_policy::AuthorizedQueryRowPolicyContextV1::test_fixture(
-            principal,
-            vec![policy],
-            bundle.schema(),
-        )
-        .unwrap()
+        riffdb_policy::PolicyScopedView::test_fixture(principal, vec![policy], bundle.schema())
+            .unwrap()
     }
 
     // req: OQ-040, PRJ-004
@@ -468,6 +463,7 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
         let before = budget.observation().unwrap();
         owner.retire_superseded().unwrap();
         let partition = CanonicalValue::Uuid(uuid(0x41));
+        let unprotected = riffdb_policy::PolicyScopedView::test_unprotected_fixture([entity]);
         assert!(matches!(
             Delta::read(
                 &captured,
@@ -476,7 +472,7 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
                     program,
                     partition_value: &partition,
                     max_candidates: 500,
-                    policy: None,
+                    policy: &unprotected,
                     generation: ProjectionGeneration::first()
                 }
             ),
@@ -674,11 +670,12 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
         let captured =
             CapturedSource::capture(&runtime, head, generation, &test_work(&runtime)).unwrap();
         let partition = CanonicalValue::Uuid(uuid(0x41));
+        let unprotected = riffdb_policy::PolicyScopedView::test_unprotected_fixture([entity]);
         let plan = || DeltaPlan {
             program,
             partition_value: &partition,
             max_candidates: 500,
-            policy: None,
+            policy: &unprotected,
             generation,
         };
         let first = Delta::read(&captured, &previous.source, plan())
@@ -715,14 +712,13 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
             .unwrap()
             .is_none()
         );
-        #[cfg(feature = "test-fixtures")]
         {
             let policy = deny_policy();
             let denied = Delta::read(
                 &captured,
                 &previous.source,
                 DeltaPlan {
-                    policy: Some(&policy),
+                    policy: &policy,
                     ..plan()
                 },
             )
@@ -736,7 +732,7 @@ query Ticket($organization_id: Ticket.organization_id, $ticket_id: Ticket.ticket
                         &captured,
                         &denied.source,
                         DeltaPlan {
-                            policy: Some(&policy),
+                            policy: &policy,
                             max_candidates: 65,
                             ..plan()
                         }

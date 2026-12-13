@@ -10,7 +10,7 @@ use riffdb_idempotency::{
 };
 use riffdb_invariant::InputDerivedCommandFacts;
 use riffdb_policy::AuthorizedCommandExecution;
-use riffdb_policy::AuthorizedCommandRowPolicyContextV1;
+use riffdb_policy::CommandPolicyView;
 use riffdb_storage_api::{
     AdmissionLookupResultV1, AdmissionRepository, AdmissionRequestV1, AuditedAdmissionRepository,
     EntityTarget, IdempotencyLookupCandidatesV1, PreEvaluationCommitContext, SnapshotRequest,
@@ -209,7 +209,7 @@ pub(crate) struct CommandExecutionCandidate {
     terminal_admission: bool,
     lookup_candidates: IdempotencyLookupCandidatesV1,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
-    row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    row_policy: CommandPolicyView,
     cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
 }
 
@@ -227,7 +227,7 @@ pub(crate) struct CommandExecutionCandidateParts {
     pub(crate) terminal_admission: bool,
     pub(crate) lookup_candidates: IdempotencyLookupCandidatesV1,
     pub(crate) post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
-    pub(crate) row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    pub(crate) row_policy: CommandPolicyView,
     pub(crate) cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
 }
 
@@ -281,7 +281,7 @@ struct LoweredPreparation {
     cancellation: CancellationToken,
     audited_lifecycle: Option<AuditedCommandLifecycle>,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
-    row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    row_policy: CommandPolicyView,
     cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
     causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
 }
@@ -296,7 +296,7 @@ struct AdmissionPreparationParts {
     cancellation: CancellationToken,
     audited_lifecycle: Option<AuditedCommandLifecycle>,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
-    row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    row_policy: CommandPolicyView,
     cause_policy: Option<crate::command_preparation::ProtectedCausePolicy>,
     causation: Option<riffdb_storage_api::StoredCommandCausationV1>,
 }

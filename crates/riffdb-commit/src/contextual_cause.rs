@@ -1,6 +1,6 @@
 //! Resolves event release in the command writer's ordered predecessor view.
 
-use riffdb_policy::{AuthorizedQueryRowPolicyContextV1, EventPolicyCandidateV1};
+use riffdb_policy::{EventPolicyCandidateV1, PolicyScopedView, RowDecisionErrorV1};
 use riffdb_storage_api::{
     CapabilityLifecycleV1, CommandCandidateAwaitingValidation, StorageError,
     StoredCommandCausationV1, StoredDurableEventV1, TransactionCurrentPolicyLookupV1,
@@ -89,7 +89,7 @@ pub(super) fn resolve(
 
 fn admits(
     candidate: &impl CommandCandidateAwaitingValidation,
-    policy: &AuthorizedQueryRowPolicyContextV1,
+    policy: &PolicyScopedView,
     event: &StoredDurableEventV1,
 ) -> Result<bool, CauseResolutionError> {
     use CauseResolutionError::Integrity;
@@ -106,28 +106,25 @@ fn admits(
     let row = record
         .project_fields(&policy.event_anchor_field_ids(entity_type))
         .map_err(|_| Integrity)?;
-    let lookups = policy
-        .relationship_lookups(entity_type, &row)
-        .map_err(|_| Integrity)?;
-    let evidence = lookups
-        .into_iter()
-        .map(|lookup| {
-            let lookup = TransactionCurrentPolicyLookupV1::new(
-                lookup.target_entity(),
-                lookup.index_id(),
-                lookup.partition().clone(),
-                lookup.index_prefix().to_vec(),
-            )
-            .map_err(|_| Integrity)?;
-            Ok(candidate.read_transaction_cause_relationship(&lookup)?)
-        })
-        .collect::<Result<Vec<_>, CauseResolutionError>>()?;
     let event = EventPolicyCandidateV1::new(
         event.event_id(),
         anchor.source().key().clone(),
         anchor.read_policy().clone(),
     );
-    let decision = policy.authorize_event_release(&event, &row, &evidence);
+    let decision = match policy.decide_event_release(&event, &row, |lookup| {
+        let lookup = TransactionCurrentPolicyLookupV1::new(
+            lookup.target_entity(),
+            lookup.index_id(),
+            lookup.partition().clone(),
+            lookup.index_prefix().to_vec(),
+        )
+        .map_err(|_| Integrity)?;
+        Ok(candidate.read_transaction_cause_relationship(&lookup)?)
+    }) {
+        Ok(decision) => decision,
+        Err(RowDecisionErrorV1::PlanDefect) => return Err(Integrity),
+        Err(RowDecisionErrorV1::EvidenceLookup(error)) => return Err(error),
+    };
     if decision.is_integrity_fault() {
         return Err(Integrity);
     }

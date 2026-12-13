@@ -17,7 +17,8 @@ use riffdb_contract_ir::{
     BindingMode, DeleteCheckModeV1, RowPolicyExpressionNodeV1, RowPolicyOperationV1,
 };
 use riffdb_policy::{
-    AuthorizedCommandRowPolicyContextV1, CommandRowPolicyContextErrorV1, RowPolicyVerdictV1,
+    AuthorizedCommandRowPolicyContextV1, CommandPolicyView, CommandRowPolicyContextErrorV1,
+    RowPolicyVerdictV1,
 };
 use riffdb_storage_api::{
     EntityObservationPosition, EntityTarget, ExpectedEntityState, IndexEpochPosition,
@@ -201,8 +202,9 @@ pub(crate) fn plan_reads_relationship_evidence(resolved: &ResolvedExecutablePlan
 /// the plan alone, before any snapshot read.
 pub(crate) fn grant_covers_plan(
     resolved: &ResolvedExecutablePlan,
-    context: Option<&AuthorizedCommandRowPolicyContextV1>,
+    view: &CommandPolicyView,
 ) -> bool {
+    let context = view.protected_context();
     let plan = resolved.plan();
     let mut needs = Vec::new();
     for binding in plan.bindings() {
@@ -575,7 +577,7 @@ impl<'a> ObservationDecider<'a> {
     /// bindings that discovery showed.
     pub(crate) fn for_mutation(
         resolved: &'a ResolvedExecutablePlan,
-        context: Option<&'a AuthorizedCommandRowPolicyContextV1>,
+        view: &'a CommandPolicyView,
         input: &'a CanonicalRecord,
         partition: &'a PartitionKey,
         shown_deletes: Option<&'a [usize]>,
@@ -584,7 +586,7 @@ impl<'a> ObservationDecider<'a> {
     ) -> Self {
         let mut decider = Self::new(
             resolved,
-            context,
+            view.protected_context(),
             Some(input),
             Some(partition),
             false,
@@ -602,9 +604,9 @@ impl<'a> ObservationDecider<'a> {
     /// keeps no read set and no recheck, so it retains no row.
     pub(crate) fn for_read_only(
         resolved: &'a ResolvedExecutablePlan,
-        context: Option<&'a AuthorizedCommandRowPolicyContextV1>,
+        view: &'a CommandPolicyView,
     ) -> Self {
-        Self::new(resolved, context, None, None, true, None)
+        Self::new(resolved, view.protected_context(), None, None, true, None)
     }
 
     fn new(
@@ -773,6 +775,10 @@ impl<'a> ObservationDecider<'a> {
 }
 
 impl SnapshotObservationDecider for ObservationDecider<'_> {
+    fn enforces_row_policy(&self) -> bool {
+        self.decides()
+    }
+
     fn begin(
         &mut self,
         request: &SnapshotRequest,
@@ -826,6 +832,9 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         record: &StoredEntityRecordV1,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<SnapshotRowVisibility, StorageError> {
+        if !self.decides() {
+            return Ok(SnapshotRowVisibility::Visible);
+        }
         // A create binding's present row enters as occupancy only, its
         // version retained and its fields unread, so it answers the
         // duplicate outcome whatever its size or visibility (Amendment 2
@@ -1153,7 +1162,7 @@ impl ObservationRecheckError {
 /// retained snapshot rows: unchanged read dependencies, proven by the caller
 /// first, make them the transaction-current rows.
 pub(crate) fn recheck_observations(
-    context: Option<&AuthorizedCommandRowPolicyContextV1>,
+    view: &CommandPolicyView,
     decisions: &ObservationDecisions,
     mut read: impl FnMut(
         &TransactionCurrentPolicyRequestV1,
@@ -1162,7 +1171,7 @@ pub(crate) fn recheck_observations(
     if !decisions.binds_protected {
         return Ok(ObservationRecheck::Unchanged);
     }
-    let Some(context) = context else {
+    let Some(context) = view.protected_context() else {
         return Ok(ObservationRecheck::Denied);
     };
     let capability_id = context

@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use riffdb_policy::{AuthorizedQueryRowPolicyContextV1, MAX_PROJECTED_POLICY_CANDIDATES_V1};
+use riffdb_policy::{MAX_PROJECTED_POLICY_CANDIDATES_V1, PolicyScopedView};
 use riffdb_projection::{
     AdmittedLongPatternBuilderV1, ExactPredicatePartitionIndexV4, ExactPredicatePartitionIndexV5,
     ExactPredicateProviderBindingV1, ExactPredicateProviderBindingV2, ExactPredicateProviderRowV1,
@@ -146,7 +146,7 @@ struct ExactTextRegistration {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: riffdb_types::ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
 }
 
 struct TokenizedTextRegistration {
@@ -155,7 +155,7 @@ struct TokenizedTextRegistration {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: riffdb_types::ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
 }
 
 struct ExactPredicateRegistration {
@@ -164,7 +164,7 @@ struct ExactPredicateRegistration {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: riffdb_types::ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
 }
 
 struct NullableExactPredicateRegistration {
@@ -174,7 +174,7 @@ struct NullableExactPredicateRegistration {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: riffdb_types::ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
 }
 
 struct LongPatternRegistration {
@@ -183,7 +183,7 @@ struct LongPatternRegistration {
     partition_key: PartitionKey,
     partition_value: CanonicalValue,
     policy_shape: riffdb_types::ApplicationRoleHash,
-    row_policy: Option<riffdb_types::OwnedCapacitySharedV1<AuthorizedQueryRowPolicyContextV1>>,
+    row_policy: riffdb_types::OwnedCapacitySharedV1<PolicyScopedView>,
 }
 
 impl LongPatternRegistration {
@@ -202,7 +202,7 @@ impl LongPatternRegistration {
             partition_key: request.partition_key().clone(),
             partition_value: request.partition_value().clone(),
             policy_shape: request.policy_shape(),
-            row_policy: request.row_policy().cloned(),
+            row_policy: request.row_policy().clone(),
         })
     }
 
@@ -218,9 +218,7 @@ impl LongPatternRegistration {
     }
 
     fn row_policy_identity(&self) -> Option<(CapabilityId, NonZeroU64)> {
-        self.row_policy
-            .as_deref()
-            .and_then(AuthorizedQueryRowPolicyContextV1::internal_capability_identity)
+        self.row_policy.internal_capability_identity()
     }
 
     fn synthetic_plan_identity(&self) -> riffdb_types::QueryPlanHash {
@@ -253,10 +251,7 @@ impl LongPatternRegistration {
             && self.partition_key == *request.partition_key()
             && self.partition_value == *request.partition_value()
             && self.policy_shape == request.policy_shape()
-            && self.row_policy_identity()
-                == request
-                    .row_policy()
-                    .and_then(|policy| policy.internal_capability_identity())
+            && self.row_policy_identity() == request.row_policy().internal_capability_identity()
     }
 }
 
@@ -267,7 +262,7 @@ impl NullableExactPredicateRegistration {
             partition_key: request.partition_key().clone(),
             partition_value: request.partition_value().clone(),
             policy_shape: request.policy_shape(),
-            row_policy: request.row_policy().cloned(),
+            row_policy: request.row_policy().clone(),
         }
     }
 
@@ -281,9 +276,7 @@ impl NullableExactPredicateRegistration {
     }
 
     fn row_policy_identity(&self) -> Option<(CapabilityId, NonZeroU64)> {
-        self.row_policy
-            .as_deref()
-            .and_then(AuthorizedQueryRowPolicyContextV1::internal_capability_identity)
+        self.row_policy.internal_capability_identity()
     }
 
     fn matches(&self, request: &NullableExactPredicateProjectionRequest) -> bool {
@@ -291,10 +284,7 @@ impl NullableExactPredicateRegistration {
             && self.partition_key == *request.partition_key()
             && self.partition_value == *request.partition_value()
             && self.policy_shape == request.policy_shape()
-            && self.row_policy_identity()
-                == request
-                    .row_policy()
-                    .and_then(|policy| policy.internal_capability_identity())
+            && self.row_policy_identity() == request.row_policy().internal_capability_identity()
     }
 }
 
@@ -304,7 +294,7 @@ trait ExactPredicateRegistrationView {
     fn access_program(&self) -> &riffdb_query_ir::QueryAccessProgramV1;
     fn partition_key(&self) -> &PartitionKey;
     fn partition_value(&self) -> &CanonicalValue;
-    fn row_policy(&self) -> Option<&AuthorizedQueryRowPolicyContextV1>;
+    fn row_policy(&self) -> &PolicyScopedView;
     fn referenced_profiles(
         &self,
         work: &mut SourceRowsWork,
@@ -332,8 +322,8 @@ impl ExactPredicateRegistrationView for ExactPredicateRegistration {
         &self.partition_value
     }
 
-    fn row_policy(&self) -> Option<&AuthorizedQueryRowPolicyContextV1> {
-        self.row_policy.as_deref()
+    fn row_policy(&self) -> &PolicyScopedView {
+        &self.row_policy
     }
 
     fn referenced_profiles(
@@ -368,8 +358,8 @@ impl ExactPredicateRegistrationView for NullableExactPredicateRegistration {
         &self.partition_value
     }
 
-    fn row_policy(&self) -> Option<&AuthorizedQueryRowPolicyContextV1> {
-        self.row_policy.as_deref()
+    fn row_policy(&self) -> &PolicyScopedView {
+        &self.row_policy
     }
 
     fn referenced_profiles(
@@ -391,7 +381,7 @@ impl ExactPredicateRegistration {
             partition_key: request.partition_key().clone(),
             partition_value: request.partition_value().clone(),
             policy_shape: request.policy_shape(),
-            row_policy: request.row_policy().cloned(),
+            row_policy: request.row_policy().clone(),
         }
     }
 
@@ -405,9 +395,7 @@ impl ExactPredicateRegistration {
     }
 
     fn row_policy_identity(&self) -> Option<(CapabilityId, NonZeroU64)> {
-        self.row_policy
-            .as_deref()
-            .and_then(AuthorizedQueryRowPolicyContextV1::internal_capability_identity)
+        self.row_policy.internal_capability_identity()
     }
 
     fn matches(&self, request: &ExactPredicateProjectionRequest) -> bool {
@@ -415,10 +403,7 @@ impl ExactPredicateRegistration {
             && self.partition_key == *request.partition_key()
             && self.partition_value == *request.partition_value()
             && self.policy_shape == request.policy_shape()
-            && self.row_policy_identity()
-                == request
-                    .row_policy()
-                    .and_then(|policy| policy.internal_capability_identity())
+            && self.row_policy_identity() == request.row_policy().internal_capability_identity()
     }
 }
 
@@ -429,7 +414,7 @@ impl ExactTextRegistration {
             partition_key: request.partition_key().clone(),
             partition_value: request.partition_value().clone(),
             policy_shape: request.policy_shape(),
-            row_policy: request.row_policy().cloned(),
+            row_policy: request.row_policy().clone(),
         }
     }
 
@@ -443,9 +428,7 @@ impl ExactTextRegistration {
     }
 
     fn row_policy_identity(&self) -> Option<(CapabilityId, NonZeroU64)> {
-        self.row_policy
-            .as_deref()
-            .and_then(AuthorizedQueryRowPolicyContextV1::internal_capability_identity)
+        self.row_policy.internal_capability_identity()
     }
 
     fn matches(&self, request: &ExactTextProjectionRequest) -> bool {
@@ -453,10 +436,7 @@ impl ExactTextRegistration {
             && self.partition_key == *request.partition_key()
             && self.partition_value == *request.partition_value()
             && self.policy_shape == request.policy_shape()
-            && self.row_policy_identity()
-                == request
-                    .row_policy()
-                    .and_then(|policy| policy.internal_capability_identity())
+            && self.row_policy_identity() == request.row_policy().internal_capability_identity()
     }
 }
 
@@ -467,7 +447,7 @@ impl TokenizedTextRegistration {
             partition_key: request.partition_key().clone(),
             partition_value: request.partition_value().clone(),
             policy_shape: request.policy_shape(),
-            row_policy: request.row_policy().cloned(),
+            row_policy: request.row_policy().clone(),
         }
     }
 
@@ -481,9 +461,7 @@ impl TokenizedTextRegistration {
     }
 
     fn row_policy_identity(&self) -> Option<(CapabilityId, NonZeroU64)> {
-        self.row_policy
-            .as_deref()
-            .and_then(AuthorizedQueryRowPolicyContextV1::internal_capability_identity)
+        self.row_policy.internal_capability_identity()
     }
 
     fn matches(&self, request: &TokenizedTextProjectionRequest) -> bool {
@@ -491,10 +469,7 @@ impl TokenizedTextRegistration {
             && self.partition_key == *request.partition_key()
             && self.partition_value == *request.partition_value()
             && self.policy_shape == request.policy_shape()
-            && self.row_policy_identity()
-                == request
-                    .row_policy()
-                    .and_then(|policy| policy.internal_capability_identity())
+            && self.row_policy_identity() == request.row_policy().internal_capability_identity()
     }
 }
 
@@ -1183,9 +1158,7 @@ impl ExactTextRuntime {
             plan_identity,
             hash_partition_key(request.partition_key().as_bytes()),
             request.policy_shape(),
-            request
-                .row_policy()
-                .and_then(|policy| policy.internal_capability_identity()),
+            request.row_policy().internal_capability_identity(),
         );
         // At most the complete bounded registry inventory can be reclaimed
         // for one admission. Contention or protected saturation refuses typed.
@@ -1227,9 +1200,7 @@ impl ExactTextRuntime {
                         inspection.visit(request.query())?;
                         inspection.visit(request.partition_key())?;
                         inspection.visit(request.partition_value())?;
-                        if let Some(policy) = request.row_policy() {
-                            inspection.visit(policy)?;
-                        }
+                        inspection.visit(request.row_policy())?;
                         Ok(())
                     });
             let admitted = match admission {
@@ -1317,9 +1288,7 @@ impl ExactTextRuntime {
             plan_identity,
             hash_partition_key(request.partition_key().as_bytes()),
             request.policy_shape(),
-            request
-                .row_policy()
-                .and_then(|policy| policy.internal_capability_identity()),
+            request.row_policy().internal_capability_identity(),
         );
         // At most the complete bounded registry inventory can be reclaimed
         // for one admission. Contention or protected saturation refuses typed.
@@ -1362,9 +1331,7 @@ impl ExactTextRuntime {
                         inspection.visit(request.query())?;
                         inspection.visit(request.partition_key())?;
                         inspection.visit(request.partition_value())?;
-                        if let Some(policy) = request.row_policy() {
-                            inspection.visit(policy)?;
-                        }
+                        inspection.visit(request.row_policy())?;
                         Ok(())
                     });
             let admitted = match admission {
@@ -1455,9 +1422,7 @@ impl ExactTextRuntime {
             plan_identity,
             hash_partition_key(request.partition_key().as_bytes()),
             request.policy_shape(),
-            request
-                .row_policy()
-                .and_then(|policy| policy.internal_capability_identity()),
+            request.row_policy().internal_capability_identity(),
         );
         // At most the complete bounded registry inventory can be reclaimed
         // for one admission. Contention or protected saturation refuses typed.
@@ -1500,9 +1465,7 @@ impl ExactTextRuntime {
                         inspection.visit(request.query())?;
                         inspection.visit(request.partition_key())?;
                         inspection.visit(request.partition_value())?;
-                        if let Some(policy) = request.row_policy() {
-                            inspection.visit(policy)?;
-                        }
+                        inspection.visit(request.row_policy())?;
                         Ok(())
                     });
             let admitted = match admission {
@@ -1633,9 +1596,7 @@ impl ExactTextRuntime {
             plan_identity,
             hash_partition_key(request.partition_key().as_bytes()),
             request.policy_shape(),
-            request
-                .row_policy()
-                .and_then(|policy| policy.internal_capability_identity()),
+            request.row_policy().internal_capability_identity(),
         );
         // At most the complete bounded registry inventory can be reclaimed
         // for one admission. Contention or protected saturation refuses typed.
@@ -1674,9 +1635,7 @@ impl ExactTextRuntime {
                         inspection.visit(request.program())?;
                         inspection.visit(request.partition_key())?;
                         inspection.visit(request.partition_value())?;
-                        if let Some(policy) = request.row_policy() {
-                            inspection.visit(policy)?;
-                        }
+                        inspection.visit(request.row_policy())?;
                         Ok(())
                     });
             let admitted = match admission {
@@ -1739,9 +1698,7 @@ impl ExactTextRuntime {
             plan_identity,
             hash_partition_key(request.partition_key().as_bytes()),
             request.policy_shape(),
-            request
-                .row_policy()
-                .and_then(|policy| policy.internal_capability_identity()),
+            request.row_policy().internal_capability_identity(),
         );
         // At most the complete bounded registry inventory can be reclaimed
         // for one admission. Contention or protected saturation refuses typed.
@@ -1784,9 +1741,7 @@ impl ExactTextRuntime {
                         inspection.visit(request.query())?;
                         inspection.visit(request.partition_key())?;
                         inspection.visit(request.partition_value())?;
-                        if let Some(policy) = request.row_policy() {
-                            inspection.visit(policy)?;
-                        }
+                        inspection.visit(request.row_policy())?;
                         Ok(())
                     });
             let admitted = match admission {
@@ -1859,7 +1814,7 @@ impl ExactTextProjectionPort for ExactTextRuntime {
     ) -> Result<ExactTextProjectionResult, ExactTextProjectionPortError> {
         let policy_binding_is_exact = provider_policy_binding_is_exact(
             request.query().binding().plan().provider().policy_mode(),
-            request.row_policy().is_some(),
+            request.row_policy().has_row_policy_grant(),
         );
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
@@ -2031,7 +1986,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
         };
         if !provider_policy_binding_is_exact(
             pattern.descriptor().policy_mode(),
-            request.row_policy().is_some(),
+            request.row_policy().has_row_policy_grant(),
         ) || request.plan() != request.program().identity().hash()
         {
             return Err(ExactTextProjectionPortError::Integrity);
@@ -2171,7 +2126,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
         let plan = request.query().tokenized_plan();
         let policy_binding_is_exact = provider_policy_binding_is_exact(
             plan.descriptor().policy_mode(),
-            request.row_policy().is_some(),
+            request.row_policy().has_row_policy_grant(),
         );
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
@@ -2358,8 +2313,10 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
             .program()
             .provider_requirement()
             .policy_mode();
-        let policy_binding_is_exact =
-            provider_policy_binding_is_exact(policy_mode, request.row_policy().is_some());
+        let policy_binding_is_exact = provider_policy_binding_is_exact(
+            policy_mode,
+            request.row_policy().has_row_policy_grant(),
+        );
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
         }
@@ -2460,7 +2417,7 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
                 .program()
                 .provider_requirement()
                 .policy_mode(),
-            request.row_policy().is_some(),
+            request.row_policy().has_row_policy_grant(),
         );
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
@@ -2840,7 +2797,7 @@ fn partition_unchanged_since_pin(
     head: CommitSequence,
     entity_id: riffdb_types::EntityTypeId,
     prefix: &[u8],
-    policy: Option<&AuthorizedQueryRowPolicyContextV1>,
+    policy: &PolicyScopedView,
     work: &crate::exact_provider_owner::ProviderPin,
 ) -> Result<Option<riffdb_storage_redb::RedbDerivedSourcePin>, RebuildFailure> {
     work.ensure_active()
@@ -2873,8 +2830,8 @@ fn partition_unchanged_since_pin(
             Err(_) => return Ok(None),
         };
     let dependencies = policy
+        .internal_relationship_entities(entity_id)
         .into_iter()
-        .flat_map(|policy| policy.internal_relationship_entities(entity_id))
         .collect::<BTreeSet<_>>();
     let mut receipts_seen = 0_usize;
     loop {
@@ -2959,7 +2916,7 @@ fn refresh_registered_long_pattern_slots(
                 head,
                 slot.registration.step().internal_entity_id(),
                 &prefix,
-                slot.registration.row_policy.as_deref(),
+                &slot.registration.row_policy,
                 &slot.pin,
             )
         {
@@ -3245,7 +3202,8 @@ fn rebuild_long_pattern_partition(
         };
         after = Some(next);
     }
-    if let Some(policy) = registration.row_policy.as_deref() {
+    let policy: &PolicyScopedView = &registration.row_policy;
+    if policy.protects(registration.step().internal_entity_id()) {
         let candidates = records.keys().cloned().collect::<Vec<_>>();
         let candidate_set = records.keys().cloned().collect::<BTreeSet<_>>();
         let policy_snapshot = storage
@@ -3264,6 +3222,10 @@ fn rebuild_long_pattern_partition(
             return Err(RebuildFailure::Integrity);
         }
         records.retain(|key, _| admission.admits(key));
+    } else {
+        policy
+            .authorize_unprotected_projected_admission(registration.step().internal_entity_id())
+            .map_err(|_| RebuildFailure::Integrity)?;
     }
     let access = registration
         .program
@@ -3362,7 +3324,7 @@ fn refresh_registered_tokenized_slots(
                 head,
                 step.internal_entity_id(),
                 &prefix,
-                slot.registration.row_policy.as_deref(),
+                &slot.registration.row_policy,
                 &slot.pin,
             )
         {
@@ -4295,7 +4257,8 @@ fn read_complete_tokenized_partition(
             limit,
         )
         .map_err(|_| RebuildFailure::Integrity)?;
-        if let Some(policy) = registration.row_policy.as_deref() {
+        let policy: &PolicyScopedView = &registration.row_policy;
+        if policy.protects(step.internal_entity_id()) {
             // Enumerate only keys. Policy evidence and admitted output are
             // read from the same pinned frontier; denied payloads never become
             // an owned source page or contribute to its byte limit.
@@ -4341,6 +4304,9 @@ fn read_complete_tokenized_partition(
             }
             after = Some(keys.last().ok_or(RebuildFailure::Integrity)?.clone());
         } else {
+            policy
+                .authorize_unprotected_projected_admission(step.internal_entity_id())
+                .map_err(|_| RebuildFailure::Integrity)?;
             let page = snapshot
                 .read_provider_entity_partition_records_v1(&request, budget)
                 .map_err(|_| RebuildFailure::Transient)?;
@@ -4646,7 +4612,8 @@ fn read_complete_predicate_partition<R: ExactPredicateRegistrationView>(
             AuthoritativeIndexScanPage::ExactEnd { .. } => break,
         }
     }
-    if let Some(policy) = registration.row_policy() {
+    let policy = registration.row_policy();
+    if policy.protects(step.internal_entity_id()) {
         row_work.reserve_keys(candidates.iter())?;
         let ordered_candidates = candidates.iter().cloned().collect::<Vec<_>>();
         let admission = captured
@@ -4656,6 +4623,10 @@ fn read_complete_predicate_partition<R: ExactPredicateRegistrationView>(
             return Err(RebuildFailure::Integrity);
         }
         rows.retain(|key, _| admission.admits(key));
+    } else {
+        policy
+            .authorize_unprotected_projected_admission(step.internal_entity_id())
+            .map_err(|_| RebuildFailure::Integrity)?;
     }
     Ok((row_work.guard(rows.into_values().collect()), candidates))
 }
@@ -4846,7 +4817,8 @@ fn read_complete_partition(
             AuthoritativeIndexScanPage::ExactEnd { .. } => break,
         }
     }
-    if let Some(policy) = registration.row_policy.as_deref() {
+    let policy: &PolicyScopedView = &registration.row_policy;
+    if policy.protects(step.internal_entity_id()) {
         row_work.reserve_keys(candidates.iter())?;
         let ordered_candidates = candidates.iter().cloned().collect::<Vec<_>>();
         let admission = captured
@@ -4856,6 +4828,10 @@ fn read_complete_partition(
             return Err(RebuildFailure::Integrity);
         }
         rows.retain(|key, _| admission.admits(key));
+    } else {
+        policy
+            .authorize_unprotected_projected_admission(step.internal_entity_id())
+            .map_err(|_| RebuildFailure::Integrity)?;
     }
     Ok((row_work.guard(rows), candidates))
 }
@@ -4877,7 +4853,7 @@ fn authorize_provider_projected_candidates(
     budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     entity: riffdb_types::EntityTypeId,
     candidates: &[EntityKey],
-    policy: &riffdb_policy::AuthorizedQueryRowPolicyContextV1,
+    policy: &PolicyScopedView,
 ) -> Result<
     riffdb_types::exact_provider_budget_v1::ProviderAllocationOwner<
         riffdb_policy::AuthorizedProjectedRowAdmissionV1,
@@ -5797,7 +5773,7 @@ mod tests {
         assert!(execute.contains("execute_exact_predicate_result_set_v1"));
         assert!(execute.contains("execute_nullable_exact_predicate_result_set_v1"));
         assert!(execute.contains("policy_binding_is_exact"));
-        assert!(execute.contains("request.row_policy().is_some()"));
+        assert!(execute.contains("request.row_policy().has_row_policy_grant()"));
     }
 
     // req: OQ-040
@@ -5841,7 +5817,15 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
                 partition.clone(),
                 CanonicalValue::Uuid([0x11; 16]),
                 policy,
-                None,
+                riffdb_types::OwnedCapacitySharedV1::new(
+                    PolicyScopedView::test_unprotected_fixture(
+                        query
+                            .representative_program()
+                            .steps()
+                            .iter()
+                            .map(|step| step.internal_entity_id()),
+                    ),
+                ),
                 "immutable".to_owned(),
                 0,
                 std::num::NonZeroU16::MIN,
@@ -6071,7 +6055,9 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
                 partition.clone(),
                 CanonicalValue::string("scope-a").unwrap(),
                 policy,
-                None,
+                riffdb_types::OwnedCapacitySharedV1::new(
+                    PolicyScopedView::test_unprotected_fixture([step.internal_entity_id()]),
+                ),
                 compiled_pattern.clone(),
                 None,
                 CommitSequence::new(epoch),

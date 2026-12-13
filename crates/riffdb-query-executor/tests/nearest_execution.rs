@@ -184,7 +184,7 @@ impl QueryReadView for NearestView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Option<QueryRow>, Self::Error> {
         Err(())
     }
@@ -193,7 +193,7 @@ impl QueryReadView for NearestView {
         &mut self,
         _step: &QueryAccessStep,
         _predicates: &[Vec<BoundPredicate>],
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<Vec<Option<QueryRow>>, Self::Error> {
         Err(())
     }
@@ -205,7 +205,7 @@ impl QueryReadView for NearestView {
         _limit: u64,
         _after: Option<&[u8]>,
         _after_inclusive: bool,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryScanPage, Self::Error> {
         Err(())
     }
@@ -215,7 +215,7 @@ impl QueryReadView for NearestView {
         _step: &QueryAccessStep,
         _predicates: &[BoundPredicate],
         k: u32,
-        _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
         self.reported_calls += 1;
         self.received_k = Some(k);
@@ -264,6 +264,12 @@ fn result_row() -> QueryRow {
     .expect("row")
 }
 
+fn unprotected(program: &riffdb_query_ir::QueryAccessProgramV1) -> riffdb_policy::PolicyScopedView {
+    riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    )
+}
+
 /// S1 runtime side (within budget): the adapter's honest scan count is
 /// charged against fuel and the query succeeds.
 #[test]
@@ -275,7 +281,7 @@ fn nearest_execution_charges_reported_scan_work_and_succeeds_within_budget() {
         reported_calls: 0,
         received_k: None,
     };
-    let snapshot = execute_in_snapshot(&program, &parameters(), &mut view)
+    let snapshot = execute_in_snapshot(&program, &parameters(), &mut view, &unprotected(&program))
         .expect("a full-ceiling scan is funded by the honest static charge");
     assert_eq!(view.reported_calls, 1);
     assert_eq!(view.received_k, Some(10));
@@ -293,7 +299,7 @@ fn nearest_execution_refuses_scans_beyond_the_ceiling() {
         reported_calls: 0,
         received_k: None,
     };
-    let error = execute_in_snapshot(&program, &parameters(), &mut view)
+    let error = execute_in_snapshot(&program, &parameters(), &mut view, &unprotected(&program))
         .expect_err("an over-ceiling scan must be refused");
     assert!(matches!(error, QueryExecutionError::BoundExceeded));
 }
@@ -308,7 +314,7 @@ fn nearest_execution_refuses_more_rows_than_k() {
         reported_calls: 0,
         received_k: None,
     };
-    let error = execute_in_snapshot(&program, &parameters(), &mut view)
+    let error = execute_in_snapshot(&program, &parameters(), &mut view, &unprotected(&program))
         .expect_err("more rows than K must be refused");
     assert!(matches!(error, QueryExecutionError::BoundExceeded));
 }
@@ -370,8 +376,13 @@ fn parameterized_nearest_k_499_compiles_binds_and_executes() {
         reported_calls: 0,
         received_k: None,
     };
-    execute_in_snapshot(&program, &parameters_with_k(499), &mut view)
-        .expect("k = 499 is accepted and executed");
+    execute_in_snapshot(
+        &program,
+        &parameters_with_k(499),
+        &mut view,
+        &unprotected(&program),
+    )
+    .expect("k = 499 is accepted and executed");
     assert_eq!(view.reported_calls, 1);
     assert_eq!(view.received_k, Some(499));
 }
@@ -388,8 +399,13 @@ fn parameterized_nearest_k_zero_and_500_are_refused_before_backend_work() {
             reported_calls: 0,
             received_k: None,
         };
-        let error = execute_in_snapshot(&program, &parameters_with_k(k), &mut view)
-            .expect_err("an out-of-bound runtime k must be refused");
+        let error = execute_in_snapshot(
+            &program,
+            &parameters_with_k(k),
+            &mut view,
+            &unprotected(&program),
+        )
+        .expect_err("an out-of-bound runtime k must be refused");
         assert_eq!(
             error,
             QueryExecutionError::InvalidParameter {
@@ -414,6 +430,7 @@ fn parameterized_nearest_negative_k_is_a_caller_error_before_backend_work() {
         &program,
         &parameters_with_k_value(CanonicalValue::I64(-1)),
         &mut view,
+        &unprotected(&program),
     )
     .expect_err("negative runtime k must be refused as caller input");
     assert_eq!(
@@ -439,6 +456,7 @@ fn parameterized_nearest_mistyped_k_is_a_caller_error_before_backend_work() {
         &program,
         &parameters_with_k_value(CanonicalValue::Bool(true)),
         &mut view,
+        &unprotected(&program),
     )
     .expect_err("mistyped runtime k must be refused as caller input");
     assert_eq!(

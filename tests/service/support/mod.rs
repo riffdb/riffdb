@@ -4307,6 +4307,10 @@ struct ReadCommitPermit {
     shared: Arc<HarnessPortState>,
 }
 
+struct ReadCommitMetadataPermit {
+    shared: Arc<HarnessPortState>,
+}
+
 struct ApplicationHeadPermit {
     shared: Arc<HarnessPortState>,
 }
@@ -4570,14 +4574,20 @@ impl
 
 impl
     PortCapacityPermit<
-        AuthoritativeEntityRequest,
+        (
+            AuthoritativeEntityRequest,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
         Option<AuthoritativeEntitySnapshot>,
         AuthoritativeReadError,
     > for ReadEntityPermit
 {
     fn submit(
         self: Box<Self>,
-        _request: AuthoritativeEntityRequest,
+        (_request, _authority): (
+            AuthoritativeEntityRequest,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
     ) -> Result<
         PortReceipt<Option<AuthoritativeEntitySnapshot>, AuthoritativeReadError>,
         PortAdmissionError,
@@ -4589,12 +4599,22 @@ impl
     }
 }
 
-impl PortCapacityPermit<AuthoritativeIndexRequest, AuthoritativeIndexPage, AuthoritativeReadError>
-    for ScanIndexPermit
+impl
+    PortCapacityPermit<
+        (
+            AuthoritativeIndexRequest,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
+        AuthoritativeIndexPage,
+        AuthoritativeReadError,
+    > for ScanIndexPermit
 {
     fn submit(
         self: Box<Self>,
-        request: AuthoritativeIndexRequest,
+        (request, _authority): (
+            AuthoritativeIndexRequest,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
     ) -> Result<PortReceipt<AuthoritativeIndexPage, AuthoritativeReadError>, PortAdmissionError>
     {
         record_operation(&self.shared, "index");
@@ -4635,14 +4655,20 @@ impl PortCapacityPermit<AuthoritativeIndexRequest, AuthoritativeIndexPage, Autho
 
 impl
     PortCapacityPermit<
-        AuthoritativeCommitScanRequest,
+        (
+            AuthoritativeCommitScanRequest,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
         AuthoritativeCommitPage,
         AuthoritativeReadError,
     > for ScanCommitsPermit
 {
     fn submit(
         self: Box<Self>,
-        request: AuthoritativeCommitScanRequest,
+        (request, _authority): (
+            AuthoritativeCommitScanRequest,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
     ) -> Result<PortReceipt<AuthoritativeCommitPage, AuthoritativeReadError>, PortAdmissionError>
     {
         record_operation(&self.shared, "commit_scan");
@@ -4680,14 +4706,20 @@ impl
 
 impl
     PortCapacityPermit<
-        ProvenanceSelector,
+        (
+            ProvenanceSelector,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
         Option<AuthoritativeProvenanceSnapshot>,
         AuthoritativeReadError,
     > for TraceProvenancePermit
 {
     fn submit(
         self: Box<Self>,
-        request: ProvenanceSelector,
+        (request, _authority): (
+            ProvenanceSelector,
+            riffdb_policy::AdministrativeReadAuthorityV1,
+        ),
     ) -> Result<
         PortReceipt<Option<AuthoritativeProvenanceSnapshot>, AuthoritativeReadError>,
         PortAdmissionError,
@@ -4921,12 +4953,16 @@ impl
     }
 }
 
-impl PortCapacityPermit<CommitSequence, Option<AuthoritativeCommitSnapshot>, AuthoritativeReadError>
-    for ReadCommitPermit
+impl
+    PortCapacityPermit<
+        (CommitSequence, riffdb_policy::AdministrativeReadAuthorityV1),
+        Option<AuthoritativeCommitSnapshot>,
+        AuthoritativeReadError,
+    > for ReadCommitPermit
 {
     fn submit(
         self: Box<Self>,
-        _request: CommitSequence,
+        (_request, _authority): (CommitSequence, riffdb_policy::AdministrativeReadAuthorityV1),
     ) -> Result<
         PortReceipt<Option<AuthoritativeCommitSnapshot>, AuthoritativeReadError>,
         PortAdmissionError,
@@ -5189,6 +5225,33 @@ impl CatalogReadPort for HarnessPorts {
     }
 }
 
+impl
+    PortCapacityPermit<
+        CommitSequence,
+        Option<riffdb_service::AuthoritativeCommitMetadata>,
+        AuthoritativeReadError,
+    > for ReadCommitMetadataPermit
+{
+    fn submit(
+        self: Box<Self>,
+        _request: CommitSequence,
+    ) -> Result<
+        PortReceipt<Option<riffdb_service::AuthoritativeCommitMetadata>, AuthoritativeReadError>,
+        PortAdmissionError,
+    > {
+        let (sender, receipt) = port_completion_channel();
+        let metadata = self
+            .shared
+            .read_commit_snapshot
+            .lock()
+            .expect("read commit snapshot mutex")
+            .as_ref()
+            .map(riffdb_service::AuthoritativeCommitMetadata::from_snapshot);
+        sender.complete(Ok(metadata));
+        Ok(receipt)
+    }
+}
+
 impl AuthoritativeReadPort for HarnessPorts {
     fn reserve_application_head<'a>(
         &'a self,
@@ -5231,7 +5294,10 @@ impl AuthoritativeReadPort for HarnessPorts {
     ) -> PortFuture<
         'a,
         riffdb_service::BoxPortCapacityPermit<
-            AuthoritativeEntityRequest,
+            (
+                AuthoritativeEntityRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             Option<AuthoritativeEntitySnapshot>,
             AuthoritativeReadError,
         >,
@@ -5247,7 +5313,10 @@ impl AuthoritativeReadPort for HarnessPorts {
     ) -> PortFuture<
         'a,
         riffdb_service::BoxPortCapacityPermit<
-            AuthoritativeIndexRequest,
+            (
+                AuthoritativeIndexRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             AuthoritativeIndexPage,
             AuthoritativeReadError,
         >,
@@ -5282,7 +5351,7 @@ impl AuthoritativeReadPort for HarnessPorts {
     ) -> PortFuture<
         'a,
         riffdb_service::BoxPortCapacityPermit<
-            CommitSequence,
+            (CommitSequence, riffdb_policy::AdministrativeReadAuthorityV1),
             Option<AuthoritativeCommitSnapshot>,
             AuthoritativeReadError,
         >,
@@ -5302,13 +5371,32 @@ impl AuthoritativeReadPort for HarnessPorts {
         Box::pin(async move { Ok(Box::new(ReadCommitPermit { shared }) as _) })
     }
 
+    fn reserve_read_commit_metadata<'a>(
+        &'a self,
+        _control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        riffdb_service::BoxPortCapacityPermit<
+            CommitSequence,
+            Option<riffdb_service::AuthoritativeCommitMetadata>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move { Ok(Box::new(ReadCommitMetadataPermit { shared }) as _) })
+    }
+
     fn reserve_scan_commits<'a>(
         &'a self,
         _control: &'a RequestControl,
     ) -> PortFuture<
         'a,
         riffdb_service::BoxPortCapacityPermit<
-            AuthoritativeCommitScanRequest,
+            (
+                AuthoritativeCommitScanRequest,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             AuthoritativeCommitPage,
             AuthoritativeReadError,
         >,
@@ -5340,7 +5428,10 @@ impl AuthoritativeReadPort for HarnessPorts {
     ) -> PortFuture<
         'a,
         riffdb_service::BoxPortCapacityPermit<
-            riffdb_policy::ProvenanceSelector,
+            (
+                riffdb_policy::ProvenanceSelector,
+                riffdb_policy::AdministrativeReadAuthorityV1,
+            ),
             Option<AuthoritativeProvenanceSnapshot>,
             AuthoritativeReadError,
         >,
@@ -5837,6 +5928,7 @@ impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
         program: &riffdb_query_ir::QueryAccessProgramV1,
         parameters: &riffdb_query_executor::QueryParameters,
         prior: Option<&riffdb_query_executor::QueryContinuation>,
+        policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<riffdb_query_executor::QueryOwnedSnapshot, riffdb_query_executor::QueryExecutionError>
     {
         struct ContinuedEmptyView {
@@ -5857,7 +5949,7 @@ impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Option<riffdb_query_executor::QueryRow>, Self::Error> {
                 Ok(None)
             }
@@ -5866,7 +5958,7 @@ impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 predicates: &[Vec<riffdb_query_executor::BoundPredicate>],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Vec<Option<riffdb_query_executor::QueryRow>>, Self::Error> {
                 Ok(vec![None; predicates.len()])
             }
@@ -5878,7 +5970,7 @@ impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
                 _limit: u64,
                 _after: Option<&[u8]>,
                 _after_inclusive: bool,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryScanPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryScanPage::continued(
                     Vec::new(),
@@ -5894,7 +5986,7 @@ impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
                 _k: u32,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryNearestPage {
                     rows: Vec::new(),
@@ -5908,12 +6000,14 @@ impl riffdb_query_executor::QueryExecutionPort for ContinuedEmptyQueryExecutor {
             parameters,
             prior,
             &mut ContinuedEmptyView { application_head },
+            policy,
         )
     }
 
     fn execute_query_group(
         &self,
         _requests: &[riffdb_query_executor::QueryExecutionRequest<'_>],
+        _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<
         Vec<riffdb_query_executor::QueryOwnedSnapshot>,
         riffdb_query_executor::QueryExecutionError,
@@ -5928,6 +6022,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
         program: &riffdb_query_ir::QueryAccessProgramV1,
         parameters: &riffdb_query_executor::QueryParameters,
         prior: Option<&riffdb_query_executor::QueryContinuation>,
+        policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<riffdb_query_executor::QueryOwnedSnapshot, riffdb_query_executor::QueryExecutionError>
     {
         struct EmptyView;
@@ -5946,7 +6041,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Option<riffdb_query_executor::QueryRow>, Self::Error> {
                 Ok(None)
             }
@@ -5955,7 +6050,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 predicates: &[Vec<riffdb_query_executor::BoundPredicate>],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Vec<Option<riffdb_query_executor::QueryRow>>, Self::Error> {
                 Ok(vec![None; predicates.len()])
             }
@@ -5967,7 +6062,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 _limit: u64,
                 _after: Option<&[u8]>,
                 _after_inclusive: bool,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryScanPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryScanPage::exact_end(
                     Vec::new(),
@@ -5980,7 +6075,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
                 _k: u32,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryNearestPage {
                     rows: Vec::new(),
@@ -5988,12 +6083,19 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 })
             }
         }
-        riffdb_query_executor::execute_page_in_snapshot(program, parameters, prior, &mut EmptyView)
+        riffdb_query_executor::execute_page_in_snapshot(
+            program,
+            parameters,
+            prior,
+            &mut EmptyView,
+            policy,
+        )
     }
 
     fn execute_query_group(
         &self,
         requests: &[riffdb_query_executor::QueryExecutionRequest<'_>],
+        policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<
         Vec<riffdb_query_executor::QueryOwnedSnapshot>,
         riffdb_query_executor::QueryExecutionError,
@@ -6014,7 +6116,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Option<riffdb_query_executor::QueryRow>, Self::Error> {
                 Ok(None)
             }
@@ -6023,7 +6125,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 predicates: &[Vec<riffdb_query_executor::BoundPredicate>],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Vec<Option<riffdb_query_executor::QueryRow>>, Self::Error> {
                 Ok(vec![None; predicates.len()])
             }
@@ -6035,7 +6137,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 _limit: u64,
                 _after: Option<&[u8]>,
                 _after_inclusive: bool,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryScanPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryScanPage::exact_end(
                     Vec::new(),
@@ -6048,7 +6150,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
                 _k: u32,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryNearestPage {
                     rows: Vec::new(),
@@ -6066,6 +6168,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                     request.program(),
                     request.parameters(),
                     &mut view,
+                    policy,
                 )
             })
             .collect()
@@ -6077,6 +6180,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
         aggregates: &[riffdb_query_ir::OperationalAggregateV1],
         parameters: &riffdb_query_executor::QueryParameters,
         prior: Option<&riffdb_query_executor::QueryContinuation>,
+        policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<riffdb_query_executor::QueryOwnedSnapshot, riffdb_query_executor::QueryExecutionError>
     {
         struct EmptyAggregateView;
@@ -6095,7 +6199,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Option<riffdb_query_executor::QueryRow>, Self::Error> {
                 Ok(None)
             }
@@ -6104,7 +6208,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 &mut self,
                 _step: &riffdb_query_ir::QueryAccessStep,
                 predicates: &[Vec<riffdb_query_executor::BoundPredicate>],
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<Vec<Option<riffdb_query_executor::QueryRow>>, Self::Error> {
                 Ok(vec![None; predicates.len()])
             }
@@ -6116,7 +6220,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 _limit: u64,
                 _after: Option<&[u8]>,
                 _after_inclusive: bool,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryScanPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryScanPage::exact_end(
                     Vec::new(),
@@ -6129,7 +6233,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
                 _step: &riffdb_query_ir::QueryAccessStep,
                 _predicates: &[riffdb_query_executor::BoundPredicate],
                 _k: u32,
-                _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+                _policy: &riffdb_policy::PolicyScopedView,
             ) -> Result<riffdb_query_executor::QueryNearestPage, Self::Error> {
                 Ok(riffdb_query_executor::QueryNearestPage {
                     rows: Vec::new(),
@@ -6143,6 +6247,7 @@ impl riffdb_query_executor::QueryExecutionPort for EmptyQueryExecutor {
             parameters,
             prior,
             &mut EmptyAggregateView,
+            policy,
         )
     }
 }
