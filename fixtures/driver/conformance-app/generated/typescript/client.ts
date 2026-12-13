@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type AccountState = "Open" | "Closed";
+
 export const ITEM_PAGE_QUERY_PLAN_HASH = "ced2d0bd943cd7cbe8e2122f14ec3003908192509b61c927eeb787622347718f" as const;
 export interface ItemPageParams {
   readonly organization_id: string;

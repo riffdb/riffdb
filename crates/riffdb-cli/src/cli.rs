@@ -82,6 +82,9 @@ pub(crate) enum TopLevel {
         /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
         #[arg(long, requires = "migrate")]
         offline: bool,
+        /// Protected bearer credential file used exclusively for inline contract migration (`--migrate`).
+        #[arg(long, requires = "migrate", value_name = "PATH")]
+        migration_credential_file: Option<OsString>,
         /// Provisions or reconciles the named application role during deployment.
         #[arg(long, value_name = "ROLE")]
         provision_role: Option<String>,
@@ -774,6 +777,9 @@ pub(crate) enum ApplicationCommand {
         /// Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`).
         #[arg(long, requires = "migrate")]
         offline: bool,
+        /// Protected bearer credential file used exclusively for inline contract migration (`--migrate`).
+        #[arg(long, requires = "migrate", value_name = "PATH")]
+        migration_credential_file: Option<OsString>,
     },
     /// Idempotently deploys and binds one explicit short-lived application role.
     BindDevRole {

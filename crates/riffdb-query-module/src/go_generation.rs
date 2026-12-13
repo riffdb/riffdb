@@ -357,9 +357,10 @@ pub(crate) fn go_named_type(value: &NamedTypeSchema, contract: &ContractBundle) 
             fields
                 .iter()
                 .map(|field| format!(
-                    "{} {}",
+                    "{} {} `json:\"{}\"`",
                     go_public(field.name()),
-                    go_named_type(field.value_type(), contract)
+                    go_named_type(field.value_type(), contract),
+                    field.name(),
                 ))
                 .collect::<Vec<_>>()
                 .join("; ")

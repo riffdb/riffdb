@@ -71,9 +71,9 @@ use crate::cli::{
 };
 use crate::config::{EffectiveConfig, Environment, ProcessEnvironment, resolve};
 use crate::credential::{
-    BootstrapGeneration, CredentialError, bootstrap_material, normal_credential,
-    preflight_new_credential_output, preflight_replace_credential_output, replace_normal_token,
-    retain_normal_token,
+    BootstrapGeneration, CredentialError, bootstrap_material, credential_from_file,
+    normal_credential, preflight_new_credential_output, preflight_replace_credential_output,
+    replace_normal_token, retain_normal_token,
 };
 use crate::input::{
     InputError, MAX_INPUT_BYTES, read_file, read_path_or_stdin, utf8, validate_path,
@@ -639,6 +639,41 @@ pub async fn run() -> ExitCode {
     } = &cli.command
     {
         let path = project_config_path(&cli);
+        let default_app_source = Path::new("riffdb.application.json");
+        if !path.exists()
+            && path == Path::new(DEFAULT_PROJECT_FILE)
+            && default_app_source.is_file()
+        {
+            return match (|| -> Result<(), crate::scaffold::ScaffoldError> {
+                if *sync_manifest || sync_role.is_some() {
+                    sync_application_manifest(default_app_source, sync_role.as_deref())?;
+                }
+                generate_application(default_app_source, true, None)?;
+                Ok(())
+            })() {
+                Ok(()) => success(
+                    CommandIdentity::ProjectGenerate,
+                    "generated",
+                    &serde_json::json!({
+                        "status": "generated",
+                        "source": "riffdb.application.json",
+                    }),
+                )
+                .emit(
+                    cli.output.unwrap_or(OutputMode::Human),
+                    &mut io::stdout().lock(),
+                    &mut io::stderr().lock(),
+                ),
+                Err(error) => {
+                    project_error(CommandIdentity::ProjectGenerate, &ProjectError::Scaffold(error))
+                        .emit(
+                            cli.output.unwrap_or(OutputMode::Human),
+                            &mut io::stdout().lock(),
+                            &mut io::stderr().lock(),
+                        )
+                }
+            };
+        }
         return match crate::project::load(&path).and_then(|project| {
             if *sync_manifest || sync_role.is_some() {
                 sync_application_manifest(project.schema(), sync_role.as_deref())
@@ -1421,6 +1456,7 @@ struct ProjectPushInvocation<'a> {
     generate: bool,
     migrate: bool,
     offline: bool,
+    migration_credential_file: Option<OsString>,
     provision_role: Option<String>,
     tenant: Option<String>,
     lifetime_seconds: String,
@@ -1441,6 +1477,7 @@ async fn project_push(
         generate,
         migrate,
         offline,
+        migration_credential_file,
         provision_role,
         tenant,
         lifetime_seconds,
@@ -1466,6 +1503,11 @@ async fn project_push(
     // development workflow owns its scoped bootstrap and role binding.
     if let Err(error) = normal_credential(config, environment) {
         return project_push_credential_terminal(error);
+    }
+    if let Some(path) = migration_credential_file.as_deref()
+        && let Err(error) = credential_from_file(Path::new(path), config.database.clone())
+    {
+        return credential_terminal(identity, error);
     }
     let source = project.schema();
     let selected = project_artifact_selection(&project);
@@ -1601,6 +1643,7 @@ async fn project_push(
             role_environment,
             migrate,
             offline,
+            migration_credential_file,
         },
         identity,
         Some(&selected),
@@ -2192,6 +2235,7 @@ async fn dispatch(
             generate,
             migrate,
             offline,
+            migration_credential_file,
             provision_role,
             tenant,
             lifetime_seconds,
@@ -2206,6 +2250,7 @@ async fn dispatch(
                     generate,
                     migrate,
                     offline,
+                    migration_credential_file,
                     provision_role,
                     tenant,
                     lifetime_seconds,
@@ -2831,6 +2876,7 @@ async fn application_command(
         role_environment,
         migrate,
         offline,
+        migration_credential_file,
     ) = match command {
         ApplicationCommand::Deploy {
             source,
@@ -2851,6 +2897,7 @@ async fn application_command(
             role_environment,
             migrate,
             offline,
+            migration_credential_file,
         } => (
             deployment_identity,
             source,
@@ -2871,6 +2918,7 @@ async fn application_command(
             role_environment,
             migrate,
             offline,
+            migration_credential_file,
         ),
         ApplicationCommand::BindDevRole {
             source,
@@ -2899,6 +2947,7 @@ async fn application_command(
             None,
             false,
             false,
+            None,
         ),
         ApplicationCommand::Check { .. }
         | ApplicationCommand::Conformance { .. }
@@ -3176,6 +3225,13 @@ async fn application_command(
         Ok(metadata) => metadata,
         Err(terminal) => return terminal,
     };
+    let migration_metadata = match migration_credential_file.as_deref() {
+        Some(path) => match credential_from_file(Path::new(path), config.database.clone()) {
+            Ok(metadata) => Some(metadata),
+            Err(error) => return credential_terminal(identity, error),
+        },
+        None => None,
+    };
     let mut client = match connect(config).await {
         Ok(client) => client,
         Err(error) => return client_error(identity, &error),
@@ -3205,7 +3261,7 @@ async fn application_command(
                 identity,
                 config,
                 &mut client,
-                &metadata,
+                migration_metadata.as_ref().unwrap_or(&metadata),
                 offline,
             )
             .await
@@ -3309,7 +3365,7 @@ async fn application_command(
             match execute_inline_deploy_migration(
                 &mut client,
                 config,
-                &metadata,
+                migration_metadata.as_ref().unwrap_or(&metadata),
                 identity,
                 submission,
                 offline,
@@ -20469,6 +20525,7 @@ mod tests {
                     lock: OsString::from("riffdb.application.lock.json"),
                     migrate: false,
                     offline: false,
+                    migration_credential_file: None,
                     provision_role: Some("MissingRole".to_owned()),
                     tenant: None,
                     lifetime_seconds: "28800".to_owned(),
@@ -20512,6 +20569,7 @@ mod tests {
                     lock: OsString::from("riffdb.application.lock.json"),
                     migrate: false,
                     offline: false,
+                    migration_credential_file: None,
                     provision_role: None,
                     tenant: None,
                     lifetime_seconds: "28800".to_owned(),

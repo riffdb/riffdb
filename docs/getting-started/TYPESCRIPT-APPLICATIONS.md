@@ -59,7 +59,8 @@ serialize as ISO-8601 strings (and provide `.toISOString()` and `.toDate()`),
 serialize as decimal strings, and `u64`/`i64` fields within safe integer range
 serialize as JSON numbers (or decimal strings outside `Number.MAX_SAFE_INTEGER`).
 Timestamp inputs accept `Date`, ISO-8601 `string`, or `{ seconds, nanos }`, and
-`u64`/`i64` inputs accept `bigint`, safe integer `number`, or decimal `string`.
+generated `u64`/`i64` fields are typed as `bigint` (with the runtime also
+normalizing safe integer `number` or decimal `string` values where accepted).
 A `uuid` input or result is any 128-bit value as lowercase 8-4-4-4-12 text,
 including the nil UUID; uppercase, braced, and unhyphenated text is refused
 before sending (see [Values and Identifiers](../reference/VALUES.md)).

@@ -30,164 +30,164 @@ const (
 )
 
 type ScheduledRun struct {
-	State RunState
-	DueAt riffdb.Instant
-	RunId string
-	LeaseFence uint64
-	LeaseOwner *string
-	LeaseAttempts uint64
-	OrganizationId string
-	LeaseExpiresAt *riffdb.Instant
+	State RunState `json:"state"`
+	DueAt riffdb.Instant `json:"due_at"`
+	RunId string `json:"run_id"`
+	LeaseFence uint64 `json:"lease_fence"`
+	LeaseOwner *string `json:"lease_owner"`
+	LeaseAttempts uint64 `json:"lease_attempts"`
+	OrganizationId string `json:"organization_id"`
+	LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`
 }
 
 type DueRunParams struct {
-	OrganizationId string
-	RunId string
+	OrganizationId string `json:"organization_id"`
+	RunId string `json:"run_id"`
 }
 
 type DueRunResult interface { isDueRunResult() }
 type DueRunFound struct {
-	Outcome string
-	Run struct { OrganizationId string; RunId string; State RunState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }
+	Outcome string `json:"outcome"`
+	Run struct { OrganizationId string `json:"organization_id"`; RunId string `json:"run_id"`; State RunState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` } `json:"run"`
 }
 func (DueRunFound) isDueRunResult() {}
 func IsDueRunFound(value DueRunResult) (DueRunFound, bool) { branch, ok := value.(DueRunFound); return branch, ok }
 
 type DueRunMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (DueRunMissing) isDueRunResult() {}
 func IsDueRunMissing(value DueRunResult) (DueRunMissing, bool) { branch, ok := value.(DueRunMissing); return branch, ok }
 
 func UnwrapDueRunFound(value DueRunResult) (DueRunFound, error) { if branch, ok := value.(DueRunFound); ok { return branch, nil }; return DueRunFound{}, errors.New("expected DueRun outcome found") }
 type ClaimRunInput struct {
-	RunId string
-	Duration uint64
-	OwnerId string
-	RequestKey string
-	OrganizationId string
-	ExpectedRevision uint64
+	RunId string `json:"run_id"`
+	Duration uint64 `json:"duration"`
+	OwnerId string `json:"owner_id"`
+	RequestKey string `json:"request_key"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type ClaimRunOutcome interface { isClaimRunOutcome() }
 type ClaimRunClaimStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimRunClaimStale) isClaimRunOutcome() {}
 func IsClaimRunClaimStale(value ClaimRunOutcome) (ClaimRunClaimStale, bool) { branch, ok := value.(ClaimRunClaimStale); return branch, ok }
 
 type ClaimRunRunClaimed struct {
-	Outcome string
-	Run ScheduledRun
+	Outcome string `json:"outcome"`
+	Run ScheduledRun `json:"run"`
 }
 func (ClaimRunRunClaimed) isClaimRunOutcome() {}
 func IsClaimRunRunClaimed(value ClaimRunOutcome) (ClaimRunRunClaimed, bool) { branch, ok := value.(ClaimRunRunClaimed); return branch, ok }
 
 type ClaimRunRunMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimRunRunMissing) isClaimRunOutcome() {}
 func IsClaimRunRunMissing(value ClaimRunOutcome) (ClaimRunRunMissing, bool) { branch, ok := value.(ClaimRunRunMissing); return branch, ok }
 
 type ClaimRunClaimInvalid struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimRunClaimInvalid) isClaimRunOutcome() {}
 func IsClaimRunClaimInvalid(value ClaimRunOutcome) (ClaimRunClaimInvalid, bool) { branch, ok := value.(ClaimRunClaimInvalid); return branch, ok }
 
 type ClaimRunClaimExhausted struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimRunClaimExhausted) isClaimRunOutcome() {}
 func IsClaimRunClaimExhausted(value ClaimRunOutcome) (ClaimRunClaimExhausted, bool) { branch, ok := value.(ClaimRunClaimExhausted); return branch, ok }
 
 type ClaimRunClaimUnavailable struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimRunClaimUnavailable) isClaimRunOutcome() {}
 func IsClaimRunClaimUnavailable(value ClaimRunOutcome) (ClaimRunClaimUnavailable, bool) { branch, ok := value.(ClaimRunClaimUnavailable); return branch, ok }
 
 type CompleteRunInput struct {
-	RunId string
-	OwnerId string
-	RequestKey string
-	FencingToken uint64
-	OrganizationId string
-	ExpectedRevision uint64
+	RunId string `json:"run_id"`
+	OwnerId string `json:"owner_id"`
+	RequestKey string `json:"request_key"`
+	FencingToken uint64 `json:"fencing_token"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type CompleteRunOutcome interface { isCompleteRunOutcome() }
 type CompleteRunFenceStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CompleteRunFenceStale) isCompleteRunOutcome() {}
 func IsCompleteRunFenceStale(value CompleteRunOutcome) (CompleteRunFenceStale, bool) { branch, ok := value.(CompleteRunFenceStale); return branch, ok }
 
 type CompleteRunRunMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CompleteRunRunMissing) isCompleteRunOutcome() {}
 func IsCompleteRunRunMissing(value CompleteRunOutcome) (CompleteRunRunMissing, bool) { branch, ok := value.(CompleteRunRunMissing); return branch, ok }
 
 type CompleteRunFenceExpired struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CompleteRunFenceExpired) isCompleteRunOutcome() {}
 func IsCompleteRunFenceExpired(value CompleteRunOutcome) (CompleteRunFenceExpired, bool) { branch, ok := value.(CompleteRunFenceExpired); return branch, ok }
 
 type CompleteRunFenceInvalid struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CompleteRunFenceInvalid) isCompleteRunOutcome() {}
 func IsCompleteRunFenceInvalid(value CompleteRunOutcome) (CompleteRunFenceInvalid, bool) { branch, ok := value.(CompleteRunFenceInvalid); return branch, ok }
 
 type CompleteRunRunCompleted struct {
-	Outcome string
-	Run ScheduledRun
+	Outcome string `json:"outcome"`
+	Run ScheduledRun `json:"run"`
 }
 func (CompleteRunRunCompleted) isCompleteRunOutcome() {}
 func IsCompleteRunRunCompleted(value CompleteRunOutcome) (CompleteRunRunCompleted, bool) { branch, ok := value.(CompleteRunRunCompleted); return branch, ok }
 
 type CompleteRunCompleteStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CompleteRunCompleteStale) isCompleteRunOutcome() {}
 func IsCompleteRunCompleteStale(value CompleteRunOutcome) (CompleteRunCompleteStale, bool) { branch, ok := value.(CompleteRunCompleteStale); return branch, ok }
 
 type CompleteRunCompleteIllegal struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CompleteRunCompleteIllegal) isCompleteRunOutcome() {}
 func IsCompleteRunCompleteIllegal(value CompleteRunOutcome) (CompleteRunCompleteIllegal, bool) { branch, ok := value.(CompleteRunCompleteIllegal); return branch, ok }
 
 type ReleaseRunInput struct {
-	RunId string
-	OwnerId string
-	RequestKey string
-	FencingToken uint64
-	OrganizationId string
-	ExpectedRevision uint64
+	RunId string `json:"run_id"`
+	OwnerId string `json:"owner_id"`
+	RequestKey string `json:"request_key"`
+	FencingToken uint64 `json:"fencing_token"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type ReleaseRunOutcome interface { isReleaseRunOutcome() }
 type ReleaseRunRunMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReleaseRunRunMissing) isReleaseRunOutcome() {}
 func IsReleaseRunRunMissing(value ReleaseRunOutcome) (ReleaseRunRunMissing, bool) { branch, ok := value.(ReleaseRunRunMissing); return branch, ok }
 
 type ReleaseRunRunReleased struct {
-	Outcome string
-	Run ScheduledRun
+	Outcome string `json:"outcome"`
+	Run ScheduledRun `json:"run"`
 }
 func (ReleaseRunRunReleased) isReleaseRunOutcome() {}
 func IsReleaseRunRunReleased(value ReleaseRunOutcome) (ReleaseRunRunReleased, bool) { branch, ok := value.(ReleaseRunRunReleased); return branch, ok }
 
 type ReleaseRunReleaseStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReleaseRunReleaseStale) isReleaseRunOutcome() {}
 func IsReleaseRunReleaseStale(value ReleaseRunOutcome) (ReleaseRunReleaseStale, bool) { branch, ok := value.(ReleaseRunReleaseStale); return branch, ok }
 
 type ReleaseRunReleaseInvalid struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReleaseRunReleaseInvalid) isReleaseRunOutcome() {}
 func IsReleaseRunReleaseInvalid(value ReleaseRunOutcome) (ReleaseRunReleaseInvalid, bool) { branch, ok := value.(ReleaseRunReleaseInvalid); return branch, ok }
@@ -230,7 +230,7 @@ const DueRunQueryPlanHash = "6c42c7993f37e289d85281bf44f36700e025728a48b0ed8995c
 var DueRunOperation = riffdb.Operation{Name: "mlflow_scheduler_due_run", InputSchemaHash: "9f0567daf98e0420fbc3c101d206c78dd315302aff10473c1e454b2c5ea22776"}
 func decodeDueRunResult(value riffdb.Value) (DueRunResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := DueRunFound{Outcome: outcome}
-raw, err = requiredField(fields, "run"); if err != nil { return nil, err }; result.Run, err = func() (struct { OrganizationId string; RunId string; State RunState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string; RunId string; State RunState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }{}, err }; var result struct { OrganizationId string; RunId string; State RunState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "run_id"); if err != nil { return result, err }; result.RunId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (RunState, error) { raw, err := riffdb.EnumValue(raw); return RunState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "due_at"); if err != nil { return result, err }; result.DueAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_owner"); if err != nil { return result, err }; result.LeaseOwner, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_expires_at"); if err != nil { return result, err }; result.LeaseExpiresAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_fence"); if err != nil { return result, err }; result.LeaseFence, err = riffdb.U64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_attempts"); if err != nil { return result, err }; result.LeaseAttempts, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "run"); if err != nil { return nil, err }; result.Run, err = func() (struct { OrganizationId string `json:"organization_id"`; RunId string `json:"run_id"`; State RunState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string `json:"organization_id"`; RunId string `json:"run_id"`; State RunState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; RunId string `json:"run_id"`; State RunState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "run_id"); if err != nil { return result, err }; result.RunId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (RunState, error) { raw, err := riffdb.EnumValue(raw); return RunState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "due_at"); if err != nil { return result, err }; result.DueAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_owner"); if err != nil { return result, err }; result.LeaseOwner, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_expires_at"); if err != nil { return result, err }; result.LeaseExpiresAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_fence"); if err != nil { return result, err }; result.LeaseFence, err = riffdb.U64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_attempts"); if err != nil { return result, err }; result.LeaseAttempts, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "Missing": result := DueRunMissing{Outcome: outcome}
 return result, nil

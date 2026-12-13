@@ -33,60 +33,60 @@ const (
 )
 
 type Item struct {
-	Title string
-	ItemId string
-	CreatedAt riffdb.Instant
-	TokenDigest string
-	OrganizationId string
+	Title string `json:"title"`
+	ItemId string `json:"item_id"`
+	CreatedAt riffdb.Instant `json:"created_at"`
+	TokenDigest string `json:"token_digest"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type Slot struct {
-	Held int64
-	SlotId string
-	Capacity int64
-	OrganizationId string
+	Held int64 `json:"held"`
+	SlotId string `json:"slot_id"`
+	Capacity int64 `json:"capacity"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type WideNote struct {
-	NoteSeq int64
-	NoteBlob []byte
-	NoteText string
-	OrganizationId string
+	NoteSeq int64 `json:"note_seq"`
+	NoteBlob []byte `json:"note_blob"`
+	NoteText string `json:"note_text"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type OneTimeToken struct {
-	Value string
-	TokenId string
-	IssuedAt riffdb.Instant
-	ExpiresAt riffdb.Instant
-	Identifier string
-	OrganizationId string
+	Value string `json:"value"`
+	TokenId string `json:"token_id"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	Identifier string `json:"identifier"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type BudgetAccount struct {
-	Note string
-	Spent int64
-	State AccountState
-	AccountId string
-	CreditLimit int64
-	OrganizationId string
+	Note string `json:"note"`
+	Spent int64 `json:"spent"`
+	State AccountState `json:"state"`
+	AccountId string `json:"account_id"`
+	CreditLimit int64 `json:"credit_limit"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type ItemPageParams struct {
-	OrganizationId string
-	ItemId string
+	OrganizationId string `json:"organization_id"`
+	ItemId string `json:"item_id"`
 }
 
 type ItemPageResult interface { isItemPageResult() }
 type ItemPageFound struct {
-	Outcome string
-	Item struct { ItemId string; OrganizationId string; Title string; CreatedAt riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Item struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` } `json:"item"`
 }
 func (ItemPageFound) isItemPageResult() {}
 func IsItemPageFound(value ItemPageResult) (ItemPageFound, bool) { branch, ok := value.(ItemPageFound); return branch, ok }
 
 type ItemPageNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ItemPageNotFound) isItemPageResult() {}
 func IsItemPageNotFound(value ItemPageResult) (ItemPageNotFound, bool) { branch, ok := value.(ItemPageNotFound); return branch, ok }
@@ -97,14 +97,14 @@ var ItemSecretSecretOutputs = []QuerySecretOutput{
 }
 
 type ItemSecretParams struct {
-	OrganizationId string
-	ItemId string
+	OrganizationId string `json:"organization_id"`
+	ItemId string `json:"item_id"`
 }
 
 type ItemSecretResult interface { isItemSecretResult() }
 type ItemSecretFound struct {
-	Outcome string
-	Secret struct { TokenDigest string }
+	Outcome string `json:"outcome"`
+	Secret struct { TokenDigest string `json:"token_digest"` } `json:"secret"`
 }
 func (ItemSecretFound) isItemSecretResult() {}
 func IsItemSecretFound(value ItemSecretResult) (ItemSecretFound, bool) { branch, ok := value.(ItemSecretFound); return branch, ok }
@@ -113,7 +113,7 @@ func (ItemSecretFound) String() string { return "ItemSecretFound{<secret outputs
 func (ItemSecretFound) GoString() string { return "ItemSecretFound{<secret outputs redacted>}" }
 
 type ItemSecretNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ItemSecretNotFound) isItemSecretResult() {}
 func IsItemSecretNotFound(value ItemSecretResult) (ItemSecretNotFound, bool) { branch, ok := value.(ItemSecretNotFound); return branch, ok }
@@ -123,70 +123,70 @@ func (ItemSecretNotFound) GoString() string { return "ItemSecretNotFound{<secret
 
 func UnwrapItemSecretFound(value ItemSecretResult) (ItemSecretFound, error) { if branch, ok := value.(ItemSecretFound); ok { return branch, nil }; return ItemSecretFound{}, errors.New("expected ItemSecret outcome found") }
 type ItemsByIdsParams struct {
-	OrganizationId string
-	ItemIds []string
+	OrganizationId string `json:"organization_id"`
+	ItemIds []string `json:"item_ids"`
 }
 
 type ItemsByIdsResult interface { isItemsByIdsResult() }
 type ItemsByIdsFound struct {
-	Outcome string
-	Items []struct { ItemId string; OrganizationId string; Title string }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` } `json:"items"`
 }
 func (ItemsByIdsFound) isItemsByIdsResult() {}
 func IsItemsByIdsFound(value ItemsByIdsResult) (ItemsByIdsFound, bool) { branch, ok := value.(ItemsByIdsFound); return branch, ok }
 
 func UnwrapItemsByIdsFound(value ItemsByIdsResult) (ItemsByIdsFound, error) { if branch, ok := value.(ItemsByIdsFound); ok { return branch, nil }; return ItemsByIdsFound{}, errors.New("expected ItemsByIds outcome found") }
 type ItemsByTitlesParams struct {
-	OrganizationId string
-	Titles []string
-	After *string
+	OrganizationId string `json:"organization_id"`
+	Titles []string `json:"titles"`
+	After *string `json:"after"`
 }
 
 type ItemsByTitlesResult interface { isItemsByTitlesResult() }
 type ItemsByTitlesFound struct {
-	Outcome string
-	Items []struct { ItemId string; OrganizationId string; Title string }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` } `json:"items"`
 }
 func (ItemsByTitlesFound) isItemsByTitlesResult() {}
 func IsItemsByTitlesFound(value ItemsByTitlesResult) (ItemsByTitlesFound, bool) { branch, ok := value.(ItemsByTitlesFound); return branch, ok }
 
 func UnwrapItemsByTitlesFound(value ItemsByTitlesResult) (ItemsByTitlesFound, error) { if branch, ok := value.(ItemsByTitlesFound); ok { return branch, nil }; return ItemsByTitlesFound{}, errors.New("expected ItemsByTitles outcome found") }
 type SearchItemsParams struct {
-	OrganizationId string
-	Needle string
-	ItemId *string
-	Limit *uint32
-	Offset *uint64
+	OrganizationId string `json:"organization_id"`
+	Needle string `json:"needle"`
+	ItemId *string `json:"item_id"`
+	Limit *uint32 `json:"limit"`
+	Offset *uint64 `json:"offset"`
 }
 
 type SearchItemsResult interface { isSearchItemsResult() }
 type SearchItemsFound struct {
-	Outcome string
-	Items []struct { OrganizationId string; ItemId string; Title string; CreatedAt riffdb.Instant }
-	Total struct { Value uint64 }
+	Outcome string `json:"outcome"`
+	Items []struct { OrganizationId string `json:"organization_id"`; ItemId string `json:"item_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` } `json:"items"`
+	Total struct { Value uint64 `json:"value"` } `json:"total"`
 }
 func (SearchItemsFound) isSearchItemsResult() {}
 func IsSearchItemsFound(value SearchItemsResult) (SearchItemsFound, bool) { branch, ok := value.(SearchItemsFound); return branch, ok }
 
 func UnwrapSearchItemsFound(value SearchItemsResult) (SearchItemsFound, error) { if branch, ok := value.(SearchItemsFound); ok { return branch, nil }; return SearchItemsFound{}, errors.New("expected SearchItems outcome found") }
 type WideNotesPageParams struct {
-	OrganizationId string
-	AnchorItemId string
-	Limit *uint32
-	After *string
+	OrganizationId string `json:"organization_id"`
+	AnchorItemId string `json:"anchor_item_id"`
+	Limit *uint32 `json:"limit"`
+	After *string `json:"after"`
 }
 
 type WideNotesPageResult interface { isWideNotesPageResult() }
 type WideNotesPageFound struct {
-	Outcome string
-	Anchor struct { ItemId string; Title string }
-	Notes []struct { OrganizationId string; NoteSeq int64; NoteText string; NoteBlob []byte }
+	Outcome string `json:"outcome"`
+	Anchor struct { ItemId string `json:"item_id"`; Title string `json:"title"` } `json:"anchor"`
+	Notes []struct { OrganizationId string `json:"organization_id"`; NoteSeq int64 `json:"note_seq"`; NoteText string `json:"note_text"`; NoteBlob []byte `json:"note_blob"` } `json:"notes"`
 }
 func (WideNotesPageFound) isWideNotesPageResult() {}
 func IsWideNotesPageFound(value WideNotesPageResult) (WideNotesPageFound, bool) { branch, ok := value.(WideNotesPageFound); return branch, ok }
 
 type WideNotesPageAnchorMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (WideNotesPageAnchorMissing) isWideNotesPageResult() {}
 func IsWideNotesPageAnchorMissing(value WideNotesPageResult) (WideNotesPageAnchorMissing, bool) { branch, ok := value.(WideNotesPageAnchorMissing); return branch, ok }
@@ -197,30 +197,30 @@ var ConsumeTokenSecretOutputs = []struct { Outcome, Field, Entity, SourceField s
 }
 
 type ConsumeTokenInput struct {
-	TokenId string
-	RequestId string
-	OrganizationId string
+	TokenId string `json:"token_id"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type ConsumeTokenOutcome interface { isConsumeTokenOutcome() }
 type ConsumeTokenTokenExpired struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ConsumeTokenTokenExpired) isConsumeTokenOutcome() {}
 func IsConsumeTokenTokenExpired(value ConsumeTokenOutcome) (ConsumeTokenTokenExpired, bool) { branch, ok := value.(ConsumeTokenTokenExpired); return branch, ok }
 
 type ConsumeTokenTokenMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ConsumeTokenTokenMissing) isConsumeTokenOutcome() {}
 func IsConsumeTokenTokenMissing(value ConsumeTokenOutcome) (ConsumeTokenTokenMissing, bool) { branch, ok := value.(ConsumeTokenTokenMissing); return branch, ok }
 
 type ConsumeTokenTokenConsumed struct {
-	Outcome string
-	Value string
-	TokenId string
-	IssuedAt riffdb.Instant
-	ExpiresAt riffdb.Instant
-	Identifier string
+	Outcome string `json:"outcome"`
+	Value string `json:"value"`
+	TokenId string `json:"token_id"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	Identifier string `json:"identifier"`
 }
 func (ConsumeTokenTokenConsumed) isConsumeTokenOutcome() {}
 func IsConsumeTokenTokenConsumed(value ConsumeTokenOutcome) (ConsumeTokenTokenConsumed, bool) { branch, ok := value.(ConsumeTokenTokenConsumed); return branch, ok }
@@ -229,220 +229,220 @@ func (ConsumeTokenTokenConsumed) String() string { return "ConsumeTokenTokenCons
 func (ConsumeTokenTokenConsumed) GoString() string { return "ConsumeTokenTokenConsumed{<secret outputs redacted>}" }
 
 type CreateItemInput struct {
-	Title string
-	ItemId string
-	TokenDigest string
-	IdempotencyKey string
-	OrganizationId string
+	Title string `json:"title"`
+	ItemId string `json:"item_id"`
+	TokenDigest string `json:"token_digest"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateItemOutcome interface { isCreateItemOutcome() }
 type CreateItemCreated struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateItemCreated) isCreateItemOutcome() {}
 func IsCreateItemCreated(value CreateItemOutcome) (CreateItemCreated, bool) { branch, ok := value.(CreateItemCreated); return branch, ok }
 
 type CreateItemItemExists struct {
-	Outcome string
-	ItemId string
+	Outcome string `json:"outcome"`
+	ItemId string `json:"item_id"`
 }
 func (CreateItemItemExists) isCreateItemOutcome() {}
 func IsCreateItemItemExists(value CreateItemOutcome) (CreateItemItemExists, bool) { branch, ok := value.(CreateItemItemExists); return branch, ok }
 
 type HoldSlotInput struct {
-	SlotId string
-	Quantity int64
-	IdempotencyKey string
-	OrganizationId string
+	SlotId string `json:"slot_id"`
+	Quantity int64 `json:"quantity"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type HoldSlotOutcome interface { isHoldSlotOutcome() }
 type HoldSlotSlotHeld struct {
-	Outcome string
-	Quantity int64
+	Outcome string `json:"outcome"`
+	Quantity int64 `json:"quantity"`
 }
 func (HoldSlotSlotHeld) isHoldSlotOutcome() {}
 func IsHoldSlotSlotHeld(value HoldSlotOutcome) (HoldSlotSlotHeld, bool) { branch, ok := value.(HoldSlotSlotHeld); return branch, ok }
 
 type HoldSlotSlotMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (HoldSlotSlotMissing) isHoldSlotOutcome() {}
 func IsHoldSlotSlotMissing(value HoldSlotOutcome) (HoldSlotSlotMissing, bool) { branch, ok := value.(HoldSlotSlotMissing); return branch, ok }
 
 type IssueTokenInput struct {
-	Value string
-	TokenId string
-	ExpiresAt riffdb.Instant
-	Identifier string
-	RequestId string
-	OrganizationId string
+	Value string `json:"value"`
+	TokenId string `json:"token_id"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	Identifier string `json:"identifier"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type IssueTokenOutcome interface { isIssueTokenOutcome() }
 type IssueTokenTokenIssued struct {
-	Outcome string
-	TokenId string
-	IssuedAt riffdb.Instant
+	Outcome string `json:"outcome"`
+	TokenId string `json:"token_id"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
 }
 func (IssueTokenTokenIssued) isIssueTokenOutcome() {}
 func IsIssueTokenTokenIssued(value IssueTokenOutcome) (IssueTokenTokenIssued, bool) { branch, ok := value.(IssueTokenTokenIssued); return branch, ok }
 
 type IssueTokenTokenAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (IssueTokenTokenAlreadyExists) isIssueTokenOutcome() {}
 func IsIssueTokenTokenAlreadyExists(value IssueTokenOutcome) (IssueTokenTokenAlreadyExists, bool) { branch, ok := value.(IssueTokenTokenAlreadyExists); return branch, ok }
 
 type OpenBudgetAccountInput struct {
-	Note string
-	AccountId string
-	RequestId string
-	CreditLimit int64
-	OrganizationId string
+	Note string `json:"note"`
+	AccountId string `json:"account_id"`
+	RequestId string `json:"request_id"`
+	CreditLimit int64 `json:"credit_limit"`
+	OrganizationId string `json:"organization_id"`
 }
 type OpenBudgetAccountOutcome interface { isOpenBudgetAccountOutcome() }
 type OpenBudgetAccountAccountExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (OpenBudgetAccountAccountExists) isOpenBudgetAccountOutcome() {}
 func IsOpenBudgetAccountAccountExists(value OpenBudgetAccountOutcome) (OpenBudgetAccountAccountExists, bool) { branch, ok := value.(OpenBudgetAccountAccountExists); return branch, ok }
 
 type OpenBudgetAccountAccountOpened struct {
-	Outcome string
-	Spent int64
+	Outcome string `json:"outcome"`
+	Spent int64 `json:"spent"`
 }
 func (OpenBudgetAccountAccountOpened) isOpenBudgetAccountOutcome() {}
 func IsOpenBudgetAccountAccountOpened(value OpenBudgetAccountOutcome) (OpenBudgetAccountAccountOpened, bool) { branch, ok := value.(OpenBudgetAccountAccountOpened); return branch, ok }
 
 type OpenSlotInput struct {
-	SlotId string
-	Capacity int64
-	RequestId string
-	OrganizationId string
+	SlotId string `json:"slot_id"`
+	Capacity int64 `json:"capacity"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type OpenSlotOutcome interface { isOpenSlotOutcome() }
 type OpenSlotSlotExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (OpenSlotSlotExists) isOpenSlotOutcome() {}
 func IsOpenSlotSlotExists(value OpenSlotOutcome) (OpenSlotSlotExists, bool) { branch, ok := value.(OpenSlotSlotExists); return branch, ok }
 
 type OpenSlotSlotOpened struct {
-	Outcome string
-	Held int64
+	Outcome string `json:"outcome"`
+	Held int64 `json:"held"`
 }
 func (OpenSlotSlotOpened) isOpenSlotOutcome() {}
 func IsOpenSlotSlotOpened(value OpenSlotOutcome) (OpenSlotSlotOpened, bool) { branch, ok := value.(OpenSlotSlotOpened); return branch, ok }
 
 type RaiseCreditLimitInput struct {
-	AccountId string
-	RequestId string
-	CreditLimit int64
-	OrganizationId string
+	AccountId string `json:"account_id"`
+	RequestId string `json:"request_id"`
+	CreditLimit int64 `json:"credit_limit"`
+	OrganizationId string `json:"organization_id"`
 }
 type RaiseCreditLimitOutcome interface { isRaiseCreditLimitOutcome() }
 type RaiseCreditLimitAccountMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RaiseCreditLimitAccountMissing) isRaiseCreditLimitOutcome() {}
 func IsRaiseCreditLimitAccountMissing(value RaiseCreditLimitOutcome) (RaiseCreditLimitAccountMissing, bool) { branch, ok := value.(RaiseCreditLimitAccountMissing); return branch, ok }
 
 type RaiseCreditLimitCreditLimitRaised struct {
-	Outcome string
-	CreditLimit int64
+	Outcome string `json:"outcome"`
+	CreditLimit int64 `json:"credit_limit"`
 }
 func (RaiseCreditLimitCreditLimitRaised) isRaiseCreditLimitOutcome() {}
 func IsRaiseCreditLimitCreditLimitRaised(value RaiseCreditLimitOutcome) (RaiseCreditLimitCreditLimitRaised, bool) { branch, ok := value.(RaiseCreditLimitCreditLimitRaised); return branch, ok }
 
 type RecordSpendInput struct {
-	Amount int64
-	AccountId string
-	RequestId string
-	OrganizationId string
+	Amount int64 `json:"amount"`
+	AccountId string `json:"account_id"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type RecordSpendOutcome interface { isRecordSpendOutcome() }
 type RecordSpendSpendRecorded struct {
-	Outcome string
-	Spent int64
+	Outcome string `json:"outcome"`
+	Spent int64 `json:"spent"`
 }
 func (RecordSpendSpendRecorded) isRecordSpendOutcome() {}
 func IsRecordSpendSpendRecorded(value RecordSpendOutcome) (RecordSpendSpendRecorded, bool) { branch, ok := value.(RecordSpendSpendRecorded); return branch, ok }
 
 type RecordSpendAccountMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RecordSpendAccountMissing) isRecordSpendOutcome() {}
 func IsRecordSpendAccountMissing(value RecordSpendOutcome) (RecordSpendAccountMissing, bool) { branch, ok := value.(RecordSpendAccountMissing); return branch, ok }
 
 type ReleaseSlotInput struct {
-	SlotId string
-	Quantity int64
-	IdempotencyKey string
-	OrganizationId string
+	SlotId string `json:"slot_id"`
+	Quantity int64 `json:"quantity"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type ReleaseSlotOutcome interface { isReleaseSlotOutcome() }
 type ReleaseSlotSlotMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReleaseSlotSlotMissing) isReleaseSlotOutcome() {}
 func IsReleaseSlotSlotMissing(value ReleaseSlotOutcome) (ReleaseSlotSlotMissing, bool) { branch, ok := value.(ReleaseSlotSlotMissing); return branch, ok }
 
 type ReleaseSlotSlotReleased struct {
-	Outcome string
-	Held int64
+	Outcome string `json:"outcome"`
+	Held int64 `json:"held"`
 }
 func (ReleaseSlotSlotReleased) isReleaseSlotOutcome() {}
 func IsReleaseSlotSlotReleased(value ReleaseSlotOutcome) (ReleaseSlotSlotReleased, bool) { branch, ok := value.(ReleaseSlotSlotReleased); return branch, ok }
 
 type ReviseBudgetNoteInput struct {
-	Note string
-	AccountId string
-	RequestId string
-	OrganizationId string
-	ExpectedRevision uint64
+	Note string `json:"note"`
+	AccountId string `json:"account_id"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type ReviseBudgetNoteOutcome interface { isReviseBudgetNoteOutcome() }
 type ReviseBudgetNoteNoteRevised struct {
-	Outcome string
-	Note string
+	Outcome string `json:"outcome"`
+	Note string `json:"note"`
 }
 func (ReviseBudgetNoteNoteRevised) isReviseBudgetNoteOutcome() {}
 func IsReviseBudgetNoteNoteRevised(value ReviseBudgetNoteOutcome) (ReviseBudgetNoteNoteRevised, bool) { branch, ok := value.(ReviseBudgetNoteNoteRevised); return branch, ok }
 
 type ReviseBudgetNoteAccountClosed struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReviseBudgetNoteAccountClosed) isReviseBudgetNoteOutcome() {}
 func IsReviseBudgetNoteAccountClosed(value ReviseBudgetNoteOutcome) (ReviseBudgetNoteAccountClosed, bool) { branch, ok := value.(ReviseBudgetNoteAccountClosed); return branch, ok }
 
 type ReviseBudgetNoteStaleRevision struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReviseBudgetNoteStaleRevision) isReviseBudgetNoteOutcome() {}
 func IsReviseBudgetNoteStaleRevision(value ReviseBudgetNoteOutcome) (ReviseBudgetNoteStaleRevision, bool) { branch, ok := value.(ReviseBudgetNoteStaleRevision); return branch, ok }
 
 type ReviseBudgetNoteAccountMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReviseBudgetNoteAccountMissing) isReviseBudgetNoteOutcome() {}
 func IsReviseBudgetNoteAccountMissing(value ReviseBudgetNoteOutcome) (ReviseBudgetNoteAccountMissing, bool) { branch, ok := value.(ReviseBudgetNoteAccountMissing); return branch, ok }
 
 type WriteWideNoteInput struct {
-	NoteSeq int64
-	NoteBlob []byte
-	NoteText string
-	RequestId string
-	OrganizationId string
+	NoteSeq int64 `json:"note_seq"`
+	NoteBlob []byte `json:"note_blob"`
+	NoteText string `json:"note_text"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type WriteWideNoteOutcome interface { isWriteWideNoteOutcome() }
 type WriteWideNoteNoteExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (WriteWideNoteNoteExists) isWriteWideNoteOutcome() {}
 func IsWriteWideNoteNoteExists(value WriteWideNoteOutcome) (WriteWideNoteNoteExists, bool) { branch, ok := value.(WriteWideNoteNoteExists); return branch, ok }
 
 type WriteWideNoteWideNoteWritten struct {
-	Outcome string
-	NoteSeq int64
+	Outcome string `json:"outcome"`
+	NoteSeq int64 `json:"note_seq"`
 }
 func (WriteWideNoteWideNoteWritten) isWriteWideNoteOutcome() {}
 func IsWriteWideNoteWideNoteWritten(value WriteWideNoteOutcome) (WriteWideNoteWideNoteWritten, bool) { branch, ok := value.(WriteWideNoteWideNoteWritten); return branch, ok }
@@ -539,7 +539,7 @@ const ItemPageQueryPlanHash = "ced2d0bd943cd7cbe8e2122f14ec3003908192509b61c927e
 var ItemPageOperation = riffdb.Operation{Name: "driver_conformance_item_page", InputSchemaHash: "6c5ac3d8b9ce0d9a07e57a5ea08e5a9cad362f5f3d05377af535436975cb54cb"}
 func decodeItemPageResult(value riffdb.Value) (ItemPageResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemPageFound{Outcome: outcome}
-raw, err = requiredField(fields, "item"); if err != nil { return nil, err }; result.Item, err = func() (struct { ItemId string; OrganizationId string; Title string; CreatedAt riffdb.Instant }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { ItemId string; OrganizationId string; Title string; CreatedAt riffdb.Instant }{}, err }; var result struct { ItemId string; OrganizationId string; Title string; CreatedAt riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "created_at"); if err != nil { return result, err }; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "item"); if err != nil { return nil, err }; result.Item, err = func() (struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "created_at"); if err != nil { return result, err }; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "NotFound": result := ItemPageNotFound{Outcome: outcome}
 return result, nil
@@ -554,7 +554,7 @@ const ItemSecretQueryPlanHash = "072a38bb091e2d488d32c76fe93e2c6784a78582ab29389
 var ItemSecretOperation = riffdb.Operation{Name: "driver_conformance_item_secret", InputSchemaHash: "6c5ac3d8b9ce0d9a07e57a5ea08e5a9cad362f5f3d05377af535436975cb54cb"}
 func decodeItemSecretResult(value riffdb.Value) (ItemSecretResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemSecretFound{Outcome: outcome}
-raw, err = requiredField(fields, "secret"); if err != nil { return nil, err }; result.Secret, err = func() (struct { TokenDigest string }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { TokenDigest string }{}, err }; var result struct { TokenDigest string }; var raw riffdb.Value; raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "secret"); if err != nil { return nil, err }; result.Secret, err = func() (struct { TokenDigest string `json:"token_digest"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { TokenDigest string `json:"token_digest"` }{}, err }; var result struct { TokenDigest string `json:"token_digest"` }; var raw riffdb.Value; raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "NotFound": result := ItemSecretNotFound{Outcome: outcome}
 return result, nil
@@ -570,7 +570,7 @@ const ItemsByIdsItemIdsMaxItems = 2
 var ItemsByIdsOperation = riffdb.Operation{Name: "driver_conformance_items_by_ids", InputSchemaHash: "af684d0ba2127569fcadd93e83d209a29ae86ac2bbc6447d013a5c1da3fa7b79"}
 func decodeItemsByIdsResult(value riffdb.Value) (ItemsByIdsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsByIdsFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; OrganizationId string; Title string }, error) { return func() (struct { ItemId string; OrganizationId string; Title string }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; OrganizationId string; Title string }{}, err }; var result struct { ItemId string; OrganizationId string; Title string }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }, error) { return func() (struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }{}, err }; var result struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsByIds(ctx context.Context, parameters ItemsByIdsParams, optionsList ...QueryOptions) (QueryResult[ItemsByIdsResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsByIdsResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -585,7 +585,7 @@ const ItemsByTitlesTitlesMaxItems = 2
 var ItemsByTitlesOperation = riffdb.Operation{Name: "driver_conformance_items_by_titles", InputSchemaHash: "1f8d49e3cd63ee04bf3369ec7203162182eff7724c420714d7d9c96cacff9803"}
 func decodeItemsByTitlesResult(value riffdb.Value) (ItemsByTitlesResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsByTitlesFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; OrganizationId string; Title string }, error) { return func() (struct { ItemId string; OrganizationId string; Title string }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; OrganizationId string; Title string }{}, err }; var result struct { ItemId string; OrganizationId string; Title string }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }, error) { return func() (struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }{}, err }; var result struct { ItemId string `json:"item_id"`; OrganizationId string `json:"organization_id"`; Title string `json:"title"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsByTitles(ctx context.Context, parameters ItemsByTitlesParams, optionsList ...QueryOptions) (QueryResult[ItemsByTitlesResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsByTitlesResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -601,8 +601,8 @@ const SearchItemsQueryPlanHash = "a3739ee193c9ebb307870b1803e9c3e46ccdbe744a6e3d
 var SearchItemsOperation = riffdb.Operation{Name: "driver_conformance_search_items", InputSchemaHash: "8fd3f186e3f373bef592ce514981482363075a9c6a4c3e3c9ccc348ff3cbb579"}
 func decodeSearchItemsResult(value riffdb.Value) (SearchItemsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := SearchItemsFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { OrganizationId string; ItemId string; Title string; CreatedAt riffdb.Instant }, error) { return func() (struct { OrganizationId string; ItemId string; Title string; CreatedAt riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { OrganizationId string; ItemId string; Title string; CreatedAt riffdb.Instant }{}, err }; var result struct { OrganizationId string; ItemId string; Title string; CreatedAt riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "created_at"); if err != nil { return result, err }; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
-raw, err = requiredField(fields, "total"); if err != nil { return nil, err }; result.Total, err = func() (struct { Value uint64 }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { Value uint64 }{}, err }; var result struct { Value uint64 }; var raw riffdb.Value; raw, err = requiredField(fields, "value"); if err != nil { return result, err }; result.Value, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { OrganizationId string `json:"organization_id"`; ItemId string `json:"item_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` }, error) { return func() (struct { OrganizationId string `json:"organization_id"`; ItemId string `json:"item_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { OrganizationId string `json:"organization_id"`; ItemId string `json:"item_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; ItemId string `json:"item_id"`; Title string `json:"title"`; CreatedAt riffdb.Instant `json:"created_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "created_at"); if err != nil { return result, err }; result.CreatedAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "total"); if err != nil { return nil, err }; result.Total, err = func() (struct { Value uint64 `json:"value"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { Value uint64 `json:"value"` }{}, err }; var result struct { Value uint64 `json:"value"` }; var raw riffdb.Value; raw, err = requiredField(fields, "value"); if err != nil { return result, err }; result.Value, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) SearchItems(ctx context.Context, parameters SearchItemsParams, optionsList ...QueryOptions) (QueryResult[SearchItemsResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[SearchItemsResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -619,8 +619,8 @@ const WideNotesPageQueryPlanHash = "25b49a4f1b03a8bd7a6fc810a425f99c7f1e642afac4
 var WideNotesPageOperation = riffdb.Operation{Name: "driver_conformance_wide_notes_page", InputSchemaHash: "5327de30e35f22700ef3784c8ced02159047481400a105f7452f25c998d38c13"}
 func decodeWideNotesPageResult(value riffdb.Value) (WideNotesPageResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := WideNotesPageFound{Outcome: outcome}
-raw, err = requiredField(fields, "anchor"); if err != nil { return nil, err }; result.Anchor, err = func() (struct { ItemId string; Title string }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { ItemId string; Title string }{}, err }; var result struct { ItemId string; Title string }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
-raw, err = requiredField(fields, "notes"); if err != nil { return nil, err }; result.Notes, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { OrganizationId string; NoteSeq int64; NoteText string; NoteBlob []byte }, error) { return func() (struct { OrganizationId string; NoteSeq int64; NoteText string; NoteBlob []byte }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { OrganizationId string; NoteSeq int64; NoteText string; NoteBlob []byte }{}, err }; var result struct { OrganizationId string; NoteSeq int64; NoteText string; NoteBlob []byte }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "note_seq"); if err != nil { return result, err }; result.NoteSeq, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "note_text"); if err != nil { return result, err }; result.NoteText, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "note_blob"); if err != nil { return result, err }; result.NoteBlob, err = riffdb.BytesValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "anchor"); if err != nil { return nil, err }; result.Anchor, err = func() (struct { ItemId string `json:"item_id"`; Title string `json:"title"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { ItemId string `json:"item_id"`; Title string `json:"title"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Title string `json:"title"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "notes"); if err != nil { return nil, err }; result.Notes, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { OrganizationId string `json:"organization_id"`; NoteSeq int64 `json:"note_seq"`; NoteText string `json:"note_text"`; NoteBlob []byte `json:"note_blob"` }, error) { return func() (struct { OrganizationId string `json:"organization_id"`; NoteSeq int64 `json:"note_seq"`; NoteText string `json:"note_text"`; NoteBlob []byte `json:"note_blob"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { OrganizationId string `json:"organization_id"`; NoteSeq int64 `json:"note_seq"`; NoteText string `json:"note_text"`; NoteBlob []byte `json:"note_blob"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; NoteSeq int64 `json:"note_seq"`; NoteText string `json:"note_text"`; NoteBlob []byte `json:"note_blob"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "note_seq"); if err != nil { return result, err }; result.NoteSeq, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "note_text"); if err != nil { return result, err }; result.NoteText, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "note_blob"); if err != nil { return result, err }; result.NoteBlob, err = riffdb.BytesValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 case "AnchorMissing": result := WideNotesPageAnchorMissing{Outcome: outcome}
 return result, nil

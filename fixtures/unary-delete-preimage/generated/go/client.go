@@ -23,29 +23,29 @@ type BatchItem[T any] struct { Index uint32; Result *CommandResult[T]; Error err
 type BatchResult[T any] struct { Items []BatchItem[T]; Checkpoint uint32; Total uint32 }
 
 type OneTimeToken struct {
-	Value string
-	TokenId string
-	IssuedAt riffdb.Instant
-	ExpiresAt riffdb.Instant
-	Identifier string
-	OrganizationId string
+	Value string `json:"value"`
+	TokenId string `json:"token_id"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	Identifier string `json:"identifier"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type GetTokenParams struct {
-	OrganizationId string
-	TokenId string
+	OrganizationId string `json:"organization_id"`
+	TokenId string `json:"token_id"`
 }
 
 type GetTokenResult interface { isGetTokenResult() }
 type GetTokenTokenFound struct {
-	Outcome string
-	Token struct { OrganizationId string; TokenId string; Identifier string; ExpiresAt riffdb.Instant; IssuedAt riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Token struct { OrganizationId string `json:"organization_id"`; TokenId string `json:"token_id"`; Identifier string `json:"identifier"`; ExpiresAt riffdb.Instant `json:"expires_at"`; IssuedAt riffdb.Instant `json:"issued_at"` } `json:"token"`
 }
 func (GetTokenTokenFound) isGetTokenResult() {}
 func IsGetTokenTokenFound(value GetTokenResult) (GetTokenTokenFound, bool) { branch, ok := value.(GetTokenTokenFound); return branch, ok }
 
 type GetTokenTokenMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (GetTokenTokenMissing) isGetTokenResult() {}
 func IsGetTokenTokenMissing(value GetTokenResult) (GetTokenTokenMissing, bool) { branch, ok := value.(GetTokenTokenMissing); return branch, ok }
@@ -55,30 +55,30 @@ var ConsumeTokenSecretOutputs = []struct { Outcome, Field, Entity, SourceField s
 }
 
 type ConsumeTokenInput struct {
-	TokenId string
-	RequestId string
-	OrganizationId string
+	TokenId string `json:"token_id"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type ConsumeTokenOutcome interface { isConsumeTokenOutcome() }
 type ConsumeTokenTokenExpired struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ConsumeTokenTokenExpired) isConsumeTokenOutcome() {}
 func IsConsumeTokenTokenExpired(value ConsumeTokenOutcome) (ConsumeTokenTokenExpired, bool) { branch, ok := value.(ConsumeTokenTokenExpired); return branch, ok }
 
 type ConsumeTokenTokenMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ConsumeTokenTokenMissing) isConsumeTokenOutcome() {}
 func IsConsumeTokenTokenMissing(value ConsumeTokenOutcome) (ConsumeTokenTokenMissing, bool) { branch, ok := value.(ConsumeTokenTokenMissing); return branch, ok }
 
 type ConsumeTokenTokenConsumed struct {
-	Outcome string
-	Value string
-	TokenId string
-	IssuedAt riffdb.Instant
-	ExpiresAt riffdb.Instant
-	Identifier string
+	Outcome string `json:"outcome"`
+	Value string `json:"value"`
+	TokenId string `json:"token_id"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	Identifier string `json:"identifier"`
 }
 func (ConsumeTokenTokenConsumed) isConsumeTokenOutcome() {}
 func IsConsumeTokenTokenConsumed(value ConsumeTokenOutcome) (ConsumeTokenTokenConsumed, bool) { branch, ok := value.(ConsumeTokenTokenConsumed); return branch, ok }
@@ -87,24 +87,24 @@ func (ConsumeTokenTokenConsumed) String() string { return "ConsumeTokenTokenCons
 func (ConsumeTokenTokenConsumed) GoString() string { return "ConsumeTokenTokenConsumed{<secret outputs redacted>}" }
 
 type IssueTokenInput struct {
-	Value string
-	TokenId string
-	ExpiresAt riffdb.Instant
-	Identifier string
-	RequestId string
-	OrganizationId string
+	Value string `json:"value"`
+	TokenId string `json:"token_id"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	Identifier string `json:"identifier"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type IssueTokenOutcome interface { isIssueTokenOutcome() }
 type IssueTokenTokenIssued struct {
-	Outcome string
-	TokenId string
-	IssuedAt riffdb.Instant
+	Outcome string `json:"outcome"`
+	TokenId string `json:"token_id"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
 }
 func (IssueTokenTokenIssued) isIssueTokenOutcome() {}
 func IsIssueTokenTokenIssued(value IssueTokenOutcome) (IssueTokenTokenIssued, bool) { branch, ok := value.(IssueTokenTokenIssued); return branch, ok }
 
 type IssueTokenTokenAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (IssueTokenTokenAlreadyExists) isIssueTokenOutcome() {}
 func IsIssueTokenTokenAlreadyExists(value IssueTokenOutcome) (IssueTokenTokenAlreadyExists, bool) { branch, ok := value.(IssueTokenTokenAlreadyExists); return branch, ok }
@@ -143,7 +143,7 @@ const GetTokenQueryPlanHash = "b4920313c300155e5d70a1c5aa6c56ec553794dfae316ea43
 var GetTokenOperation = riffdb.Operation{Name: "one_time_tokens_get_token", InputSchemaHash: "d96d7ffb91f0ad68b14d6cd920672dbc0c1a6d735cacaa7f22852ec0de91c9f2"}
 func decodeGetTokenResult(value riffdb.Value) (GetTokenResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "TokenFound": result := GetTokenTokenFound{Outcome: outcome}
-raw, err = requiredField(fields, "token"); if err != nil { return nil, err }; result.Token, err = func() (struct { OrganizationId string; TokenId string; Identifier string; ExpiresAt riffdb.Instant; IssuedAt riffdb.Instant }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string; TokenId string; Identifier string; ExpiresAt riffdb.Instant; IssuedAt riffdb.Instant }{}, err }; var result struct { OrganizationId string; TokenId string; Identifier string; ExpiresAt riffdb.Instant; IssuedAt riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "token_id"); if err != nil { return result, err }; result.TokenId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "identifier"); if err != nil { return result, err }; result.Identifier, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "issued_at"); if err != nil { return result, err }; result.IssuedAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "token"); if err != nil { return nil, err }; result.Token, err = func() (struct { OrganizationId string `json:"organization_id"`; TokenId string `json:"token_id"`; Identifier string `json:"identifier"`; ExpiresAt riffdb.Instant `json:"expires_at"`; IssuedAt riffdb.Instant `json:"issued_at"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string `json:"organization_id"`; TokenId string `json:"token_id"`; Identifier string `json:"identifier"`; ExpiresAt riffdb.Instant `json:"expires_at"`; IssuedAt riffdb.Instant `json:"issued_at"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; TokenId string `json:"token_id"`; Identifier string `json:"identifier"`; ExpiresAt riffdb.Instant `json:"expires_at"`; IssuedAt riffdb.Instant `json:"issued_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "token_id"); if err != nil { return result, err }; result.TokenId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "identifier"); if err != nil { return result, err }; result.Identifier, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "issued_at"); if err != nil { return result, err }; result.IssuedAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "TokenMissing": result := GetTokenTokenMissing{Outcome: outcome}
 return result, nil

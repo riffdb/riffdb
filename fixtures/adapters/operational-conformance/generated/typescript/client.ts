@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type AuthSessionState = "AuthActive" | "AuthRevoked";
+
 export const EXACT_DOCUMENTS_CONTAINS_ASC_QUERY_PLAN_HASH = "3857188025453b822aa328da408d3428c65f3d24dc2f714c0a93e762742547ee" as const;
 export interface ExactDocumentsContainsAscParams {
   readonly site_id: string;
@@ -342,7 +344,7 @@ export interface GetAuthSessionParams {
 
 export interface GetAuthSessionFound {
   readonly outcome: "Found";
-  readonly session: { readonly organization_id: string; readonly user_id: string; readonly session_id: string; readonly state: string; readonly expires_at: { readonly seconds: bigint; readonly nanos: number } };
+  readonly session: { readonly organization_id: string; readonly user_id: string; readonly session_id: string; readonly state: AuthSessionState; readonly expires_at: { readonly seconds: bigint; readonly nanos: number } };
 }
 
 export interface GetAuthSessionMissing {

@@ -2291,7 +2291,7 @@ fn compile_symbolic_application_source_mode(
                 Path::new(DEFAULT_LOCK_PATH),
                 riffdb_query_module::ApplicationLockErrorKind::IdentityMismatch,
                 &format!(
-                    "contract source `{}` (or its lineage/version in `riffdb.application.json`) does not match locked `.riffdb/contract.bundle.bin`",
+                    "contract source `{}` (or its lineage/version in `riffdb.application.json`) does not match locked `{CONTRACT_BUNDLE_ARTIFACT_PATH}`",
                     source.contract().source()
                 ),
                 "contract source or version changed since the lock was written; run `riffdb application lock --write` (and `riffdb generate`) to update the lock".to_owned(),

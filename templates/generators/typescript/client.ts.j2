@@ -242,6 +242,8 @@ export type VectorModelVersionResult = { readonly kind: "model_version_summary";
   return { seconds, nanos: record.nanos as number };
 }
 {% endif %}{% if languages.typescript.compact_helpers.payload %}
+{% endif %}{% for enumeration in languages.typescript.enums %}export type {{ enumeration.name }} = {% for variant in enumeration.variants %}{% if not loop.first %} | {% endif %}{{ variant.literal }}{% endfor %};
+{% endfor %}{% if languages.typescript.enums %}
 {% endif %}{% for query in languages.typescript.queries %}export const {{ query.constant }}_QUERY_PLAN_HASH = "{{ query.plan_hash }}" as const;
 {% if query.set_chunking %}export const {{ query.set_chunking.constant }} = {{ query.set_chunking.maximum }} as const;
 {% endif %}{% if query.secret_outputs %}export const {{ query.constant }}_SECRET_OUTPUTS = [

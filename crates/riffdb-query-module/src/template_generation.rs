@@ -372,6 +372,7 @@ pub fn generate_canonical_generation_model(
                 "row_fields": shape.result_fields.iter().map(|field| json!({
                     "name": go_public(&field.name),
                     "type": go_type(&field.value_type, contract),
+                    "wire_name": format!("{:?}", field.name),
                 })).collect::<Vec<_>>(),
                 "decodes": shape.fields.iter().enumerate().map(|(index, field)| json!({
                     "field": go_public(&field.name),
@@ -430,6 +431,7 @@ pub fn generate_canonical_generation_model(
                     json!({
                         "name": go_public(parameter.name()),
                         "type": value_type,
+                        "wire_name": format!("{:?}", parameter.name()),
                     })
                 }).collect::<Vec<_>>(),
                 "has_found": schemas.results().iter().any(|branch| branch.name().eq_ignore_ascii_case("found")),
@@ -564,6 +566,7 @@ pub fn generate_canonical_generation_model(
                         }).map(|field| json!({
                             "name": go_public(field.name()),
                             "type": go_type(field.value_type(), contract),
+                            "wire_name": format!("{:?}", field.name()),
                         })).collect::<Vec<_>>(),
                         "assignments": command.input().record().fields().iter().map(|field| {
                             let public = go_public(field.name());

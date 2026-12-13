@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type OrderStatus = "Open" | "Reserved" | "Cancelled" | "Fulfilled";
+
 export const CUSTOMER_HISTORY_QUERY_PLAN_HASH = "ff9d80b364a74a7b283b77a708ebc011daddf188e0312d5806a032e4ad73b617" as const;
 export interface CustomerHistoryParams {
   readonly store_id: string;
@@ -221,7 +223,7 @@ export interface CustomerHistoryParams {
 export interface CustomerHistoryFound {
   readonly outcome: "Found";
   readonly customer: { readonly customer_id: string; readonly display_name: string };
-  readonly orders: ReadonlyArray<{ readonly order_id: string; readonly status: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } }>;
+  readonly orders: ReadonlyArray<{ readonly order_id: string; readonly status: OrderStatus; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } }>;
 }
 
 export interface CustomerHistoryNotFound {
@@ -290,14 +292,14 @@ export function inventoryDashboard(parameters: InventoryDashboardParams): NamedQ
 export const OPEN_ORDERS_QUERY_PLAN_HASH = "47e6eb33066fdd9789109b743af632f43808a70109aeb4709bb25273653fde5f" as const;
 export interface OpenOrdersParams {
   readonly store_id: string;
-  readonly status: string;
+  readonly status: OrderStatus;
   readonly after?: string | null;
   readonly limit?: number;
 }
 
 export interface OpenOrdersFound {
   readonly outcome: "Found";
-  readonly orders: ReadonlyArray<{ readonly order_id: string; readonly customer_id: string; readonly status: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } }>;
+  readonly orders: ReadonlyArray<{ readonly order_id: string; readonly customer_id: string; readonly status: OrderStatus; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } }>;
 }
 
 export type OpenOrdersResult = OpenOrdersFound;
@@ -325,7 +327,7 @@ export interface OrderPageParams {
 
 export interface OrderPageFound {
   readonly outcome: "Found";
-  readonly purchase_order: { readonly order_id: string; readonly customer_id: string; readonly status: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
+  readonly purchase_order: { readonly order_id: string; readonly customer_id: string; readonly status: OrderStatus; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
   readonly customer: { readonly customer_id: string; readonly display_name: string };
   readonly lines: ReadonlyArray<{ readonly product_id: string; readonly quantity: bigint; readonly unit_price: { readonly coefficientTwosComplement: Uint8Array; readonly scale: number; readonly precision: number } }>;
   readonly products: ReadonlyArray<{ readonly product_id: string; readonly sku: string; readonly name: string; readonly unit_price: { readonly coefficientTwosComplement: Uint8Array; readonly scale: number; readonly precision: number }; readonly active: boolean }>;
@@ -467,7 +469,7 @@ export interface CreateOrderInput {
   readonly idempotency_key?: string;
 }
 
-export type CreateOrderOutcome = { readonly outcome: "Created"; readonly order: { readonly status: string; readonly order_id: string; readonly store_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly customer_id: string } } | { readonly outcome: "OrderExists"; readonly order_id: string } | { readonly outcome: "CustomerMissing"; readonly customer_id: string };
+export type CreateOrderOutcome = { readonly outcome: "Created"; readonly order: { readonly status: OrderStatus; readonly order_id: string; readonly store_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly customer_id: string } } | { readonly outcome: "OrderExists"; readonly order_id: string } | { readonly outcome: "CustomerMissing"; readonly customer_id: string };
 
 export function isCreateOrderCreated(value: CreateOrderOutcome): value is Extract<CreateOrderOutcome, { readonly outcome: "Created" }> {
   return value.outcome === "Created";
@@ -549,7 +551,7 @@ export interface ReserveInventoryInput {
   readonly idempotency_key?: string;
 }
 
-export type ReserveInventoryOutcome = { readonly outcome: "Reserved"; readonly order: { readonly status: string; readonly order_id: string; readonly store_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly customer_id: string }; readonly inventory: { readonly reserved: bigint; readonly store_id: string; readonly available: bigint; readonly product_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } } } | { readonly outcome: "LineMissing"; readonly order_id: string; readonly product_id: string } | { readonly outcome: "OrderMissing"; readonly order_id: string } | { readonly outcome: "OrderNotOpen"; readonly order_id: string } | { readonly outcome: "InventoryMissing"; readonly product_id: string } | { readonly outcome: "QuantityMismatch"; readonly expected: bigint; readonly requested: bigint } | { readonly outcome: "InsufficientStock"; readonly available: bigint; readonly requested: bigint; readonly product_id: string };
+export type ReserveInventoryOutcome = { readonly outcome: "Reserved"; readonly order: { readonly status: OrderStatus; readonly order_id: string; readonly store_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly customer_id: string }; readonly inventory: { readonly reserved: bigint; readonly store_id: string; readonly available: bigint; readonly product_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } } } | { readonly outcome: "LineMissing"; readonly order_id: string; readonly product_id: string } | { readonly outcome: "OrderMissing"; readonly order_id: string } | { readonly outcome: "OrderNotOpen"; readonly order_id: string } | { readonly outcome: "InventoryMissing"; readonly product_id: string } | { readonly outcome: "QuantityMismatch"; readonly expected: bigint; readonly requested: bigint } | { readonly outcome: "InsufficientStock"; readonly available: bigint; readonly requested: bigint; readonly product_id: string };
 
 export function isReserveInventoryReserved(value: ReserveInventoryOutcome): value is Extract<ReserveInventoryOutcome, { readonly outcome: "Reserved" }> {
   return value.outcome === "Reserved";

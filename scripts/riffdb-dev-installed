@@ -603,10 +603,11 @@ if ((run)); then
             exit 1
         }
         prepare_rust_dependency_lock
+        mkdir -p "$application_root/.riffdb/dev"
         RIFFDB_ENDPOINT="$endpoint" \
             RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
             RIFFDB_DATABASE=default \
-            CARGO_TARGET_DIR="$work_root/application-target" \
+            CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$application_root/.riffdb/dev/cargo-target}" \
             cargo run --quiet --offline --locked \
             "${rust_cargo_config[@]}" \
             --manifest-path "$application_root/Cargo.toml" \
@@ -674,10 +675,11 @@ if ((acceptance)); then
             exit 1
         }
         prepare_rust_dependency_lock
+        mkdir -p "$application_root/.riffdb/dev"
         RIFFDB_ENDPOINT="$endpoint" \
             RIFFDB_CREDENTIAL_FILE="$work_root/profile.credential" \
             RIFFDB_DATABASE=default \
-            CARGO_TARGET_DIR="$work_root/application-target" \
+            CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$application_root/.riffdb/dev/cargo-target}" \
             cargo run --quiet --offline --locked \
             "${rust_cargo_config[@]}" \
             --manifest-path "$application_root/Cargo.toml" \

@@ -30,180 +30,180 @@ const (
 )
 
 type CatalogItem struct {
-	Code string
-	Kind string
-	Score int64
-	ItemId string
-	LabelId string
-	Visibility Visibility
-	PublishedAt *riffdb.Instant
-	WorkspaceId string
+	Code string `json:"code"`
+	Kind string `json:"kind"`
+	Score int64 `json:"score"`
+	ItemId string `json:"item_id"`
+	LabelId string `json:"label_id"`
+	Visibility Visibility `json:"visibility"`
+	PublishedAt *riffdb.Instant `json:"published_at"`
+	WorkspaceId string `json:"workspace_id"`
 }
 
 type CatalogLabel struct {
-	Name string
-	LabelId string
-	WorkspaceId string
+	Name string `json:"name"`
+	LabelId string `json:"label_id"`
+	WorkspaceId string `json:"workspace_id"`
 }
 
 type CatalogAssignment struct {
-	LabelId string
-	ItemCode string
-	WorkspaceId string
+	LabelId string `json:"label_id"`
+	ItemCode string `json:"item_code"`
+	WorkspaceId string `json:"workspace_id"`
 }
 
 type ItemsByCodeParams struct {
-	WorkspaceId string
-	Code string
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	Code string `json:"code"`
+	After *string `json:"after"`
 }
 
 type ItemsByCodeResult interface { isItemsByCodeResult() }
 type ItemsByCodeFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsByCodeFound) isItemsByCodeResult() {}
 func IsItemsByCodeFound(value ItemsByCodeResult) (ItemsByCodeFound, bool) { branch, ok := value.(ItemsByCodeFound); return branch, ok }
 
 func UnwrapItemsByCodeFound(value ItemsByCodeResult) (ItemsByCodeFound, error) { if branch, ok := value.(ItemsByCodeFound); ok { return branch, nil }; return ItemsByCodeFound{}, errors.New("expected ItemsByCode outcome found") }
 type ItemsByCodePrefixParams struct {
-	WorkspaceId string
-	Prefix string
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	Prefix string `json:"prefix"`
+	After *string `json:"after"`
 }
 
 type ItemsByCodePrefixResult interface { isItemsByCodePrefixResult() }
 type ItemsByCodePrefixFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsByCodePrefixFound) isItemsByCodePrefixResult() {}
 func IsItemsByCodePrefixFound(value ItemsByCodePrefixResult) (ItemsByCodePrefixFound, bool) { branch, ok := value.(ItemsByCodePrefixFound); return branch, ok }
 
 func UnwrapItemsByCodePrefixFound(value ItemsByCodePrefixResult) (ItemsByCodePrefixFound, error) { if branch, ok := value.(ItemsByCodePrefixFound); ok { return branch, nil }; return ItemsByCodePrefixFound{}, errors.New("expected ItemsByCodePrefix outcome found") }
 type ItemsByCodesParams struct {
-	WorkspaceId string
-	Codes []string
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	Codes []string `json:"codes"`
+	After *string `json:"after"`
 }
 
 type ItemsByCodesResult interface { isItemsByCodesResult() }
 type ItemsByCodesFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsByCodesFound) isItemsByCodesResult() {}
 func IsItemsByCodesFound(value ItemsByCodesResult) (ItemsByCodesFound, bool) { branch, ok := value.(ItemsByCodesFound); return branch, ok }
 
 func UnwrapItemsByCodesFound(value ItemsByCodesResult) (ItemsByCodesFound, error) { if branch, ok := value.(ItemsByCodesFound); ok { return branch, nil }; return ItemsByCodesFound{}, errors.New("expected ItemsByCodes outcome found") }
 type ItemsByCodesReverseParams struct {
-	WorkspaceId string
-	Codes []string
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	Codes []string `json:"codes"`
+	After *string `json:"after"`
 }
 
 type ItemsByCodesReverseResult interface { isItemsByCodesReverseResult() }
 type ItemsByCodesReverseFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsByCodesReverseFound) isItemsByCodesReverseResult() {}
 func IsItemsByCodesReverseFound(value ItemsByCodesReverseResult) (ItemsByCodesReverseFound, bool) { branch, ok := value.(ItemsByCodesReverseFound); return branch, ok }
 
 func UnwrapItemsByCodesReverseFound(value ItemsByCodesReverseResult) (ItemsByCodesReverseFound, error) { if branch, ok := value.(ItemsByCodesReverseFound); ok { return branch, nil }; return ItemsByCodesReverseFound{}, errors.New("expected ItemsByCodesReverse outcome found") }
 type ItemsByKindsParams struct {
-	WorkspaceId string
-	Kinds []string
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	Kinds []string `json:"kinds"`
+	After *string `json:"after"`
 }
 
 type ItemsByKindsResult interface { isItemsByKindsResult() }
 type ItemsByKindsFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsByKindsFound) isItemsByKindsResult() {}
 func IsItemsByKindsFound(value ItemsByKindsResult) (ItemsByKindsFound, bool) { branch, ok := value.(ItemsByKindsFound); return branch, ok }
 
 func UnwrapItemsByKindsFound(value ItemsByKindsResult) (ItemsByKindsFound, error) { if branch, ok := value.(ItemsByKindsFound); ok { return branch, nil }; return ItemsByKindsFound{}, errors.New("expected ItemsByKinds outcome found") }
 type ItemsInCodeWindowParams struct {
-	WorkspaceId string
-	AfterCode string
-	HorizonCode string
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	AfterCode string `json:"after_code"`
+	HorizonCode string `json:"horizon_code"`
+	After *string `json:"after"`
 }
 
 type ItemsInCodeWindowResult interface { isItemsInCodeWindowResult() }
 type ItemsInCodeWindowFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsInCodeWindowFound) isItemsInCodeWindowResult() {}
 func IsItemsInCodeWindowFound(value ItemsInCodeWindowResult) (ItemsInCodeWindowFound, bool) { branch, ok := value.(ItemsInCodeWindowFound); return branch, ok }
 
 func UnwrapItemsInCodeWindowFound(value ItemsInCodeWindowResult) (ItemsInCodeWindowFound, error) { if branch, ok := value.(ItemsInCodeWindowFound); ok { return branch, nil }; return ItemsInCodeWindowFound{}, errors.New("expected ItemsInCodeWindow outcome found") }
 type ItemsInScoreWindowParams struct {
-	WorkspaceId string
-	Minimum int64
-	Maximum int64
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	Minimum int64 `json:"minimum"`
+	Maximum int64 `json:"maximum"`
+	After *string `json:"after"`
 }
 
 type ItemsInScoreWindowResult interface { isItemsInScoreWindowResult() }
 type ItemsInScoreWindowFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsInScoreWindowFound) isItemsInScoreWindowResult() {}
 func IsItemsInScoreWindowFound(value ItemsInScoreWindowResult) (ItemsInScoreWindowFound, bool) { branch, ok := value.(ItemsInScoreWindowFound); return branch, ok }
 
 func UnwrapItemsInScoreWindowFound(value ItemsInScoreWindowResult) (ItemsInScoreWindowFound, error) { if branch, ok := value.(ItemsInScoreWindowFound); ok { return branch, nil }; return ItemsInScoreWindowFound{}, errors.New("expected ItemsInScoreWindow outcome found") }
 type ItemsOutsideCodeParams struct {
-	WorkspaceId string
-	ExcludedCode string
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	ExcludedCode string `json:"excluded_code"`
+	After *string `json:"after"`
 }
 
 type ItemsOutsideCodeResult interface { isItemsOutsideCodeResult() }
 type ItemsOutsideCodeFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsOutsideCodeFound) isItemsOutsideCodeResult() {}
 func IsItemsOutsideCodeFound(value ItemsOutsideCodeResult) (ItemsOutsideCodeFound, bool) { branch, ok := value.(ItemsOutsideCodeFound); return branch, ok }
 
 func UnwrapItemsOutsideCodeFound(value ItemsOutsideCodeResult) (ItemsOutsideCodeFound, error) { if branch, ok := value.(ItemsOutsideCodeFound); ok { return branch, nil }; return ItemsOutsideCodeFound{}, errors.New("expected ItemsOutsideCode outcome found") }
 type ItemsOutsideScoreParams struct {
-	WorkspaceId string
-	Excluded int64
-	After *string
+	WorkspaceId string `json:"workspace_id"`
+	Excluded int64 `json:"excluded"`
+	After *string `json:"after"`
 }
 
 type ItemsOutsideScoreResult interface { isItemsOutsideScoreResult() }
 type ItemsOutsideScoreFound struct {
-	Outcome string
-	Items []struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Items []struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` } `json:"items"`
 }
 func (ItemsOutsideScoreFound) isItemsOutsideScoreResult() {}
 func IsItemsOutsideScoreFound(value ItemsOutsideScoreResult) (ItemsOutsideScoreFound, bool) { branch, ok := value.(ItemsOutsideScoreFound); return branch, ok }
 
 func UnwrapItemsOutsideScoreFound(value ItemsOutsideScoreResult) (ItemsOutsideScoreFound, error) { if branch, ok := value.(ItemsOutsideScoreFound); ok { return branch, nil }; return ItemsOutsideScoreFound{}, errors.New("expected ItemsOutsideScore outcome found") }
 type ItemsWithLabelsParams struct {
-	WorkspaceId string
+	WorkspaceId string `json:"workspace_id"`
 }
 
 type ItemsWithLabelsResult interface { isItemsWithLabelsResult() }
 type ItemsWithLabelsFound struct {
-	Outcome string
-	Items []struct { LabelId string; ItemCode string }
-	Labels []struct { LabelId string; Name string }
+	Outcome string `json:"outcome"`
+	Items []struct { LabelId string `json:"label_id"`; ItemCode string `json:"item_code"` } `json:"items"`
+	Labels []struct { LabelId string `json:"label_id"`; Name string `json:"name"` } `json:"labels"`
 }
 func (ItemsWithLabelsFound) isItemsWithLabelsResult() {}
 func IsItemsWithLabelsFound(value ItemsWithLabelsResult) (ItemsWithLabelsFound, bool) { branch, ok := value.(ItemsWithLabelsFound); return branch, ok }
 
 type ItemsWithLabelsIntegrityFailure struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ItemsWithLabelsIntegrityFailure) isItemsWithLabelsResult() {}
 func IsItemsWithLabelsIntegrityFailure(value ItemsWithLabelsResult) (ItemsWithLabelsIntegrityFailure, bool) { branch, ok := value.(ItemsWithLabelsIntegrityFailure); return branch, ok }
@@ -269,7 +269,7 @@ const ItemsByCodeQueryPlanHash = "fce5d3696d9e20cf9f9e186339598d92f4fe3084f3d80f
 var ItemsByCodeOperation = riffdb.Operation{Name: "operational_access_corpus_items_by_code", InputSchemaHash: "80f33f85cc14065b66a8ae6f59f6d3740d42386508d442f0b2a6fe451c8270d7"}
 func decodeItemsByCodeResult(value riffdb.Value) (ItemsByCodeResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsByCodeFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsByCode(ctx context.Context, parameters ItemsByCodeParams, optionsList ...QueryOptions) (QueryResult[ItemsByCodeResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsByCodeResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -284,7 +284,7 @@ const ItemsByCodePrefixQueryPlanHash = "bb15dd7fd9465143c4a83336af0a537a1a5da381
 var ItemsByCodePrefixOperation = riffdb.Operation{Name: "operational_access_corpus_items_by_code_prefix", InputSchemaHash: "117cb1d867d3557adb09db8a3713258a610d9862886459067a86c13f5db1e053"}
 func decodeItemsByCodePrefixResult(value riffdb.Value) (ItemsByCodePrefixResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsByCodePrefixFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsByCodePrefix(ctx context.Context, parameters ItemsByCodePrefixParams, optionsList ...QueryOptions) (QueryResult[ItemsByCodePrefixResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsByCodePrefixResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -300,7 +300,7 @@ const ItemsByCodesCodesMaxItems = 200
 var ItemsByCodesOperation = riffdb.Operation{Name: "operational_access_corpus_items_by_codes", InputSchemaHash: "3eb43894d1e1d41f3d3cb50a25a7d72ef4be5231295f74161ad58ab9401e423b"}
 func decodeItemsByCodesResult(value riffdb.Value) (ItemsByCodesResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsByCodesFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsByCodes(ctx context.Context, parameters ItemsByCodesParams, optionsList ...QueryOptions) (QueryResult[ItemsByCodesResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsByCodesResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -317,7 +317,7 @@ const ItemsByCodesReverseCodesMaxItems = 200
 var ItemsByCodesReverseOperation = riffdb.Operation{Name: "operational_access_corpus_items_by_codes_reverse", InputSchemaHash: "3eb43894d1e1d41f3d3cb50a25a7d72ef4be5231295f74161ad58ab9401e423b"}
 func decodeItemsByCodesReverseResult(value riffdb.Value) (ItemsByCodesReverseResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsByCodesReverseFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsByCodesReverse(ctx context.Context, parameters ItemsByCodesReverseParams, optionsList ...QueryOptions) (QueryResult[ItemsByCodesReverseResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsByCodesReverseResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -334,7 +334,7 @@ const ItemsByKindsKindsMaxItems = 200
 var ItemsByKindsOperation = riffdb.Operation{Name: "operational_access_corpus_items_by_kinds", InputSchemaHash: "c4ad8303b5bdc02114be889218870e75392931f029de11a6c386960a8ce957cf"}
 func decodeItemsByKindsResult(value riffdb.Value) (ItemsByKindsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsByKindsFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsByKinds(ctx context.Context, parameters ItemsByKindsParams, optionsList ...QueryOptions) (QueryResult[ItemsByKindsResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsByKindsResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -350,7 +350,7 @@ const ItemsInCodeWindowQueryPlanHash = "cbd844e502056b6bfe9229ccd4a4186f7dfc69a1
 var ItemsInCodeWindowOperation = riffdb.Operation{Name: "operational_access_corpus_items_in_code_window", InputSchemaHash: "0ab880c232f251302745330753d5ae19e55d9d555db3cf79c0b27761c5131d18"}
 func decodeItemsInCodeWindowResult(value riffdb.Value) (ItemsInCodeWindowResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsInCodeWindowFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsInCodeWindow(ctx context.Context, parameters ItemsInCodeWindowParams, optionsList ...QueryOptions) (QueryResult[ItemsInCodeWindowResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsInCodeWindowResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -366,7 +366,7 @@ const ItemsInScoreWindowQueryPlanHash = "b9fe29b0b6bcce2d4df93f1edc4df502fffe78d
 var ItemsInScoreWindowOperation = riffdb.Operation{Name: "operational_access_corpus_items_in_score_window", InputSchemaHash: "30b8a4970793cb573ec6d1fe842f7a23a71d004dcb50a163befe7c5bd69b5adf"}
 func decodeItemsInScoreWindowResult(value riffdb.Value) (ItemsInScoreWindowResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsInScoreWindowFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsInScoreWindow(ctx context.Context, parameters ItemsInScoreWindowParams, optionsList ...QueryOptions) (QueryResult[ItemsInScoreWindowResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsInScoreWindowResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -382,7 +382,7 @@ const ItemsOutsideCodeQueryPlanHash = "f891f2c81f0f206c4b0cdd1a48c956a0f4f48baf0
 var ItemsOutsideCodeOperation = riffdb.Operation{Name: "operational_access_corpus_items_outside_code", InputSchemaHash: "e56bb8f209560205854233348cf60af5e3218e566e1e5af99dd2735f5394a922"}
 func decodeItemsOutsideCodeResult(value riffdb.Value) (ItemsOutsideCodeResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsOutsideCodeFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsOutsideCode(ctx context.Context, parameters ItemsOutsideCodeParams, optionsList ...QueryOptions) (QueryResult[ItemsOutsideCodeResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsOutsideCodeResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -397,7 +397,7 @@ const ItemsOutsideScoreQueryPlanHash = "c2f5048cf586b549abf48abfbc70ba922de684d3
 var ItemsOutsideScoreOperation = riffdb.Operation{Name: "operational_access_corpus_items_outside_score", InputSchemaHash: "5e166a794107cdfd5c72125c86e374fb32378eddd1d4a14190477e02ab4efcce"}
 func decodeItemsOutsideScoreResult(value riffdb.Value) (ItemsOutsideScoreResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsOutsideScoreFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { return func() (struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }{}, err }; var result struct { ItemId string; Code string; Kind string; Score int64; PublishedAt *riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { return func() (struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }{}, err }; var result struct { ItemId string `json:"item_id"`; Code string `json:"code"`; Kind string `json:"kind"`; Score int64 `json:"score"`; PublishedAt *riffdb.Instant `json:"published_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "item_id"); if err != nil { return result, err }; result.ItemId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "code"); if err != nil { return result, err }; result.Code, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "kind"); if err != nil { return result, err }; result.Kind, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "score"); if err != nil { return result, err }; result.Score, err = riffdb.I64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "published_at"); if err != nil { return result, err }; result.PublishedAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ItemsOutsideScore(ctx context.Context, parameters ItemsOutsideScoreParams, optionsList ...QueryOptions) (QueryResult[ItemsOutsideScoreResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ItemsOutsideScoreResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -412,8 +412,8 @@ const ItemsWithLabelsQueryPlanHash = "df52120843cf7e2b5c9492dce7cb2b153d5ae8941e
 var ItemsWithLabelsOperation = riffdb.Operation{Name: "operational_access_corpus_items_with_labels", InputSchemaHash: "13f5ffa2f0f62ea46e73d187236ff4f6b5384ed09504c6aa5415c6965287dd57"}
 func decodeItemsWithLabelsResult(value riffdb.Value) (ItemsWithLabelsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ItemsWithLabelsFound{Outcome: outcome}
-raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { LabelId string; ItemCode string }, error) { return func() (struct { LabelId string; ItemCode string }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { LabelId string; ItemCode string }{}, err }; var result struct { LabelId string; ItemCode string }; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil { return result, err }; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "item_code"); if err != nil { return result, err }; result.ItemCode, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
-raw, err = requiredField(fields, "labels"); if err != nil { return nil, err }; result.Labels, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { LabelId string; Name string }, error) { return func() (struct { LabelId string; Name string }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { LabelId string; Name string }{}, err }; var result struct { LabelId string; Name string }; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil { return result, err }; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "items"); if err != nil { return nil, err }; result.Items, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { LabelId string `json:"label_id"`; ItemCode string `json:"item_code"` }, error) { return func() (struct { LabelId string `json:"label_id"`; ItemCode string `json:"item_code"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { LabelId string `json:"label_id"`; ItemCode string `json:"item_code"` }{}, err }; var result struct { LabelId string `json:"label_id"`; ItemCode string `json:"item_code"` }; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil { return result, err }; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "item_code"); if err != nil { return result, err }; result.ItemCode, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "labels"); if err != nil { return nil, err }; result.Labels, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { LabelId string `json:"label_id"`; Name string `json:"name"` }, error) { return func() (struct { LabelId string `json:"label_id"`; Name string `json:"name"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { LabelId string `json:"label_id"`; Name string `json:"name"` }{}, err }; var result struct { LabelId string `json:"label_id"`; Name string `json:"name"` }; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil { return result, err }; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 case "IntegrityFailure": result := ItemsWithLabelsIntegrityFailure{Outcome: outcome}
 return result, nil

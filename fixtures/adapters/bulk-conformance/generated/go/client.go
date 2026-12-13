@@ -32,264 +32,264 @@ type InputBudgetError struct { Cause InputBudgetCause; Path InputBudgetPath }
 func (error *InputBudgetError) Error() string { return "generated command input exceeds its compiled budget" }
 
 type Metric struct {
-	Name string
-	Step int64
-	MetricId string
-	ValueMicros int64
-	ExperimentId string
+	Name string `json:"name"`
+	Step int64 `json:"step"`
+	MetricId string `json:"metric_id"`
+	ValueMicros int64 `json:"value_micros"`
+	ExperimentId string `json:"experiment_id"`
 }
 
 type Document struct {
-	Title string
-	SiteId string
-	DocumentId string
+	Title string `json:"title"`
+	SiteId string `json:"site_id"`
+	DocumentId string `json:"document_id"`
 }
 
 type FgaTuple struct {
-	Object string
-	Subject string
-	Relation string
-	StoreId string
-	TupleId string
+	Object string `json:"object"`
+	Subject string `json:"subject"`
+	Relation string `json:"relation"`
+	StoreId string `json:"store_id"`
+	TupleId string `json:"tuple_id"`
 }
 
 type Pipeline struct {
-	Name string
-	PipelineId string
-	OrganizationId string
+	Name string `json:"name"`
+	PipelineId string `json:"pipeline_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type PipelineStep struct {
-	StepId string
-	RunText string
-	PipelineId string
-	OrganizationId string
+	StepId string `json:"step_id"`
+	RunText string `json:"run_text"`
+	PipelineId string `json:"pipeline_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type MetricSummary struct {
-	Revision uint64
-	ExperimentId string
+	Revision uint64 `json:"revision"`
+	ExperimentId string `json:"experiment_id"`
 }
 
 type RestrictChild struct {
-	ChildId string
-	ParentId string
-	TenantId string
+	ChildId string `json:"child_id"`
+	ParentId string `json:"parent_id"`
+	TenantId string `json:"tenant_id"`
 }
 
 type PolicyMutation struct {
-	Context *[]byte
-	Relation string
-	MutationId string
-	OrganizationId string
+	Context *[]byte `json:"context"`
+	Relation string `json:"relation"`
+	MutationId string `json:"mutation_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type RestrictParent struct {
-	ParentId string
-	TenantId string
+	ParentId string `json:"parent_id"`
+	TenantId string `json:"tenant_id"`
 }
 
 type DocumentRevision struct {
-	Body string
-	SiteId string
-	DocumentId string
-	RevisionId string
+	Body string `json:"body"`
+	SiteId string `json:"site_id"`
+	DocumentId string `json:"document_id"`
+	RevisionId string `json:"revision_id"`
 }
 
 type DocumentGraphInput struct {
-	Body string
-	Title string
-	SiteId string
-	DocumentId string
-	RevisionId string
+	Body string `json:"body"`
+	Title string `json:"title"`
+	SiteId string `json:"site_id"`
+	DocumentId string `json:"document_id"`
+	RevisionId string `json:"revision_id"`
 }
 
 type PipelineGraphInput struct {
-	Name string
-	StepId string
-	RunText string
-	PipelineId string
-	OrganizationId string
+	Name string `json:"name"`
+	StepId string `json:"step_id"`
+	RunText string `json:"run_text"`
+	PipelineId string `json:"pipeline_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type GetFgaTupleParams struct {
-	StoreId string
-	TupleId string
+	StoreId string `json:"store_id"`
+	TupleId string `json:"tuple_id"`
 }
 
 type GetFgaTupleResult interface { isGetFgaTupleResult() }
 type GetFgaTupleTupleFound struct {
-	Outcome string
-	Tuple struct { StoreId string; TupleId string; Object string; Relation string; Subject string }
+	Outcome string `json:"outcome"`
+	Tuple struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` } `json:"tuple"`
 }
 func (GetFgaTupleTupleFound) isGetFgaTupleResult() {}
 func IsGetFgaTupleTupleFound(value GetFgaTupleResult) (GetFgaTupleTupleFound, bool) { branch, ok := value.(GetFgaTupleTupleFound); return branch, ok }
 
 type GetFgaTupleTupleNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (GetFgaTupleTupleNotFound) isGetFgaTupleResult() {}
 func IsGetFgaTupleTupleNotFound(value GetFgaTupleResult) (GetFgaTupleTupleNotFound, bool) { branch, ok := value.(GetFgaTupleTupleNotFound); return branch, ok }
 
 type CreateDocumentGraphsInput struct {
-	Documents []DocumentGraphInput
-	RequestId string
+	Documents []DocumentGraphInput `json:"documents"`
+	RequestId string `json:"request_id"`
 }
 type CreateDocumentGraphsOutcome interface { isCreateDocumentGraphsOutcome() }
 type CreateDocumentGraphsDocumentAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateDocumentGraphsDocumentAlreadyExists) isCreateDocumentGraphsOutcome() {}
 func IsCreateDocumentGraphsDocumentAlreadyExists(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsDocumentAlreadyExists, bool) { branch, ok := value.(CreateDocumentGraphsDocumentAlreadyExists); return branch, ok }
 
 type CreateDocumentGraphsDocumentGraphsCreated struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateDocumentGraphsDocumentGraphsCreated) isCreateDocumentGraphsOutcome() {}
 func IsCreateDocumentGraphsDocumentGraphsCreated(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsDocumentGraphsCreated, bool) { branch, ok := value.(CreateDocumentGraphsDocumentGraphsCreated); return branch, ok }
 
 type CreateDocumentGraphsRevisionAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateDocumentGraphsRevisionAlreadyExists) isCreateDocumentGraphsOutcome() {}
 func IsCreateDocumentGraphsRevisionAlreadyExists(value CreateDocumentGraphsOutcome) (CreateDocumentGraphsRevisionAlreadyExists, bool) { branch, ok := value.(CreateDocumentGraphsRevisionAlreadyExists); return branch, ok }
 
 type CreatePipelinesWithStepsInput struct {
-	Pipelines []PipelineGraphInput
-	RequestId string
+	Pipelines []PipelineGraphInput `json:"pipelines"`
+	RequestId string `json:"request_id"`
 }
 type CreatePipelinesWithStepsOutcome interface { isCreatePipelinesWithStepsOutcome() }
 type CreatePipelinesWithStepsPipelinesCreated struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreatePipelinesWithStepsPipelinesCreated) isCreatePipelinesWithStepsOutcome() {}
 func IsCreatePipelinesWithStepsPipelinesCreated(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsPipelinesCreated, bool) { branch, ok := value.(CreatePipelinesWithStepsPipelinesCreated); return branch, ok }
 
 type CreatePipelinesWithStepsStepAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreatePipelinesWithStepsStepAlreadyExists) isCreatePipelinesWithStepsOutcome() {}
 func IsCreatePipelinesWithStepsStepAlreadyExists(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsStepAlreadyExists, bool) { branch, ok := value.(CreatePipelinesWithStepsStepAlreadyExists); return branch, ok }
 
 type CreatePipelinesWithStepsPipelineAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreatePipelinesWithStepsPipelineAlreadyExists) isCreatePipelinesWithStepsOutcome() {}
 func IsCreatePipelinesWithStepsPipelineAlreadyExists(value CreatePipelinesWithStepsOutcome) (CreatePipelinesWithStepsPipelineAlreadyExists, bool) { branch, ok := value.(CreatePipelinesWithStepsPipelineAlreadyExists); return branch, ok }
 
 type CreateRestrictChildrenInput struct {
-	Children []RestrictChild
-	RequestId string
+	Children []RestrictChild `json:"children"`
+	RequestId string `json:"request_id"`
 }
 type CreateRestrictChildrenOutcome interface { isCreateRestrictChildrenOutcome() }
 type CreateRestrictChildrenChildAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateRestrictChildrenChildAlreadyExists) isCreateRestrictChildrenOutcome() {}
 func IsCreateRestrictChildrenChildAlreadyExists(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenChildAlreadyExists, bool) { branch, ok := value.(CreateRestrictChildrenChildAlreadyExists); return branch, ok }
 
 type CreateRestrictChildrenRestrictParentRequired struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateRestrictChildrenRestrictParentRequired) isCreateRestrictChildrenOutcome() {}
 func IsCreateRestrictChildrenRestrictParentRequired(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenRestrictParentRequired, bool) { branch, ok := value.(CreateRestrictChildrenRestrictParentRequired); return branch, ok }
 
 type CreateRestrictChildrenRestrictChildrenCreated struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateRestrictChildrenRestrictChildrenCreated) isCreateRestrictChildrenOutcome() {}
 func IsCreateRestrictChildrenRestrictChildrenCreated(value CreateRestrictChildrenOutcome) (CreateRestrictChildrenRestrictChildrenCreated, bool) { branch, ok := value.(CreateRestrictChildrenRestrictChildrenCreated); return branch, ok }
 
 type CreateRestrictParentsInput struct {
-	Parents []RestrictParent
-	RequestId string
+	Parents []RestrictParent `json:"parents"`
+	RequestId string `json:"request_id"`
 }
 type CreateRestrictParentsOutcome interface { isCreateRestrictParentsOutcome() }
 type CreateRestrictParentsParentAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateRestrictParentsParentAlreadyExists) isCreateRestrictParentsOutcome() {}
 func IsCreateRestrictParentsParentAlreadyExists(value CreateRestrictParentsOutcome) (CreateRestrictParentsParentAlreadyExists, bool) { branch, ok := value.(CreateRestrictParentsParentAlreadyExists); return branch, ok }
 
 type CreateRestrictParentsRestrictParentsCreated struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateRestrictParentsRestrictParentsCreated) isCreateRestrictParentsOutcome() {}
 func IsCreateRestrictParentsRestrictParentsCreated(value CreateRestrictParentsOutcome) (CreateRestrictParentsRestrictParentsCreated, bool) { branch, ok := value.(CreateRestrictParentsRestrictParentsCreated); return branch, ok }
 
 type DeleteRestrictParentsInput struct {
-	TenantId string
-	ParentIds []string
-	RequestId string
+	TenantId string `json:"tenant_id"`
+	ParentIds []string `json:"parent_ids"`
+	RequestId string `json:"request_id"`
 }
 type DeleteRestrictParentsOutcome interface { isDeleteRestrictParentsOutcome() }
 type DeleteRestrictParentsParentMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (DeleteRestrictParentsParentMissing) isDeleteRestrictParentsOutcome() {}
 func IsDeleteRestrictParentsParentMissing(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsParentMissing, bool) { branch, ok := value.(DeleteRestrictParentsParentMissing); return branch, ok }
 
 type DeleteRestrictParentsParentReferenced struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (DeleteRestrictParentsParentReferenced) isDeleteRestrictParentsOutcome() {}
 func IsDeleteRestrictParentsParentReferenced(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsParentReferenced, bool) { branch, ok := value.(DeleteRestrictParentsParentReferenced); return branch, ok }
 
 type DeleteRestrictParentsRestrictParentsDeleted struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (DeleteRestrictParentsRestrictParentsDeleted) isDeleteRestrictParentsOutcome() {}
 func IsDeleteRestrictParentsRestrictParentsDeleted(value DeleteRestrictParentsOutcome) (DeleteRestrictParentsRestrictParentsDeleted, bool) { branch, ok := value.(DeleteRestrictParentsRestrictParentsDeleted); return branch, ok }
 
 type LogMetricsInput struct {
-	Metrics []Metric
-	RequestId string
-	ExperimentId string
+	Metrics []Metric `json:"metrics"`
+	RequestId string `json:"request_id"`
+	ExperimentId string `json:"experiment_id"`
 }
 type LogMetricsOutcome interface { isLogMetricsOutcome() }
 type LogMetricsMetricsLogged struct {
-	Outcome string
-	Revision uint64
+	Outcome string `json:"outcome"`
+	Revision uint64 `json:"revision"`
 }
 func (LogMetricsMetricsLogged) isLogMetricsOutcome() {}
 func IsLogMetricsMetricsLogged(value LogMetricsOutcome) (LogMetricsMetricsLogged, bool) { branch, ok := value.(LogMetricsMetricsLogged); return branch, ok }
 
 type LogMetricsMetricAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (LogMetricsMetricAlreadyExists) isLogMetricsOutcome() {}
 func IsLogMetricsMetricAlreadyExists(value LogMetricsOutcome) (LogMetricsMetricAlreadyExists, bool) { branch, ok := value.(LogMetricsMetricAlreadyExists); return branch, ok }
 
 type WritePolicyMutationsInput struct {
-	Mutations []PolicyMutation
-	RequestId string
+	Mutations []PolicyMutation `json:"mutations"`
+	RequestId string `json:"request_id"`
 }
 type WritePolicyMutationsOutcome interface { isWritePolicyMutationsOutcome() }
 type WritePolicyMutationsPolicyMutationExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (WritePolicyMutationsPolicyMutationExists) isWritePolicyMutationsOutcome() {}
 func IsWritePolicyMutationsPolicyMutationExists(value WritePolicyMutationsOutcome) (WritePolicyMutationsPolicyMutationExists, bool) { branch, ok := value.(WritePolicyMutationsPolicyMutationExists); return branch, ok }
 
 type WritePolicyMutationsPolicyMutationsWritten struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (WritePolicyMutationsPolicyMutationsWritten) isWritePolicyMutationsOutcome() {}
 func IsWritePolicyMutationsPolicyMutationsWritten(value WritePolicyMutationsOutcome) (WritePolicyMutationsPolicyMutationsWritten, bool) { branch, ok := value.(WritePolicyMutationsPolicyMutationsWritten); return branch, ok }
 
 type WriteTuplesInput struct {
-	Tuples []FgaTuple
-	RequestId string
+	Tuples []FgaTuple `json:"tuples"`
+	RequestId string `json:"request_id"`
 }
 type WriteTuplesOutcome interface { isWriteTuplesOutcome() }
 type WriteTuplesTuplesWritten struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (WriteTuplesTuplesWritten) isWriteTuplesOutcome() {}
 func IsWriteTuplesTuplesWritten(value WriteTuplesOutcome) (WriteTuplesTuplesWritten, bool) { branch, ok := value.(WriteTuplesTuplesWritten); return branch, ok }
 
 type WriteTuplesTupleAlreadyExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (WriteTuplesTupleAlreadyExists) isWriteTuplesOutcome() {}
 func IsWriteTuplesTupleAlreadyExists(value WriteTuplesOutcome) (WriteTuplesTupleAlreadyExists, bool) { branch, ok := value.(WriteTuplesTupleAlreadyExists); return branch, ok }
@@ -461,7 +461,7 @@ const GetFgaTupleQueryPlanHash = "f54262ddcf7bc4f3d4b397600e8b376caf3de27878ead0
 var GetFgaTupleOperation = riffdb.Operation{Name: "adapter_bulk_conformance_get_fga_tuple", InputSchemaHash: "d1ed12683e4b201d0275a92df8f2ca3800bf0d7659a2f7b87b092134d69555d2"}
 func decodeGetFgaTupleResult(value riffdb.Value) (GetFgaTupleResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "TupleFound": result := GetFgaTupleTupleFound{Outcome: outcome}
-raw, err = requiredField(fields, "tuple"); if err != nil { return nil, err }; result.Tuple, err = func() (struct { StoreId string; TupleId string; Object string; Relation string; Subject string }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { StoreId string; TupleId string; Object string; Relation string; Subject string }{}, err }; var result struct { StoreId string; TupleId string; Object string; Relation string; Subject string }; var raw riffdb.Value; raw, err = requiredField(fields, "store_id"); if err != nil { return result, err }; result.StoreId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "tuple_id"); if err != nil { return result, err }; result.TupleId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "object"); if err != nil { return result, err }; result.Object, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "relation"); if err != nil { return result, err }; result.Relation, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "subject"); if err != nil { return result, err }; result.Subject, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "tuple"); if err != nil { return nil, err }; result.Tuple, err = func() (struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` }{}, err }; var result struct { StoreId string `json:"store_id"`; TupleId string `json:"tuple_id"`; Object string `json:"object"`; Relation string `json:"relation"`; Subject string `json:"subject"` }; var raw riffdb.Value; raw, err = requiredField(fields, "store_id"); if err != nil { return result, err }; result.StoreId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "tuple_id"); if err != nil { return result, err }; result.TupleId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "object"); if err != nil { return result, err }; result.Object, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "relation"); if err != nil { return result, err }; result.Relation, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "subject"); if err != nil { return result, err }; result.Subject, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "TupleNotFound": result := GetFgaTupleTupleNotFound{Outcome: outcome}
 return result, nil

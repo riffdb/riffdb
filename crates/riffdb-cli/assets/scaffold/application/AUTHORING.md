@@ -175,21 +175,42 @@ uncertain response; generated clients recover the original outcome.
 
 ## Construct exact values without wire encoding
 
-TypeScript application code must not use JavaScript floating-point numbers or
-hand-build two's-complement coefficient bytes. The bundled application runtime
-owns exact decimal parsing and generated-schema validation:
+Application code must not use floating-point numbers for money/decimals or
+hand-build two's-complement coefficient bytes. The bundled application runtimes
+own exact decimal parsing and generated-schema validation:
 
-```ts
-import { exactDecimal, exactMoney } from "@riffdb/application";
+- **TypeScript:**
+  ```ts
+  import { exactDecimal, exactMoney } from "@riffdb/application";
 
-const unitPrice = exactMoney("USD", "25.00"); // money<USD>
-const taxRate = exactDecimal("0.0825", 8, 4); // decimal<8,4>
-```
+  const unitPrice = exactMoney("USD", "25.00"); // money<USD>
+  const taxRate = exactDecimal("0.0825", 8, 4); // decimal<8,4>
+  ```
+- **Python:**
+  ```python
+  from decimal import Decimal
+  from riffdb_application import Money
+
+  unit_price = Money("USD", Decimal("25.00"))  # money<USD>
+  tax_rate = Decimal("0.0825")                 # decimal<8,4>
+  ```
+- **Go:** pass `riffdb.ExactMoney` / `riffdb.ExactDecimal` (both implement
+  `String()` and `json.Marshaler` directly for HTTP/JSON responses).
+- **Seed JSONL:** pass natural JSON for scalars (`"item_id":"018f0f8b-..."`),
+  and tagged exact values for money/decimals when needed
+  (`{"$money":{"currency":"USD","amount":"25.00"}}`,
+  `{"$decimal":"0.0825"}`).
 
 Pass those values directly to generated command methods. The generated client
-owns the tagged CLI representation and rejects currency, precision, or scale
-drift. Query results return the same exact shape with `precision`, `scale`, and
+owns the wire representation and rejects currency, precision, or scale drift.
+Query results return the same exact shape with `precision`, `scale`, and
 `coefficientTwosComplement`; application code never decodes transport JSON.
+
+Contract expressions support `+` and `-` on `i64`/`u64`, `decimal<P,S>`, and
+same-currency `money<C>`, not mixed `money<C> * i64` multiplication. Compute
+exact line or order totals in application code with exact `Money`/`Decimal`
+types, pass them as explicit command inputs, and enforce invariants in the
+contract.
 
 ## Model singular routes as primary-key entities
 
@@ -284,13 +305,27 @@ require the field to be spelled `idempotency_key`.
 
 ## Use generated read-after-write helpers
 
-Rust generated clients expose query options from the generated module and a
-direct helper for the common causal read:
+Generated clients expose direct causal-read helpers in every language:
 
-```text
-let page = app.order_detail_after_commit(params, command.commit_sequence).await?;
-```
+- **Rust:** `app.order_detail_after_commit(params, command.commit_sequence).await?`
+- **TypeScript:** `await app.orderDetail(params, { readAfterCommit: command.commitSequence })` or `await app.orderDetailAfterCommit(params, command.commitSequence)`
+- **Go:** `app.OrderDetailAfterCommit(ctx, params, *command.CommitSequence)`
+- **Python:** `app.order_detail_after_commit(params, command.commit_sequence)`
 
-TypeScript query methods accept `{ readAfterCommit: command.commitSequence }`.
-The generated facade owns parameter serialization, exact operation identity,
-result decoding, and cursor handling.
+Generated clients track the highest observed `commit_sequence` per client
+instance by default (`track_causal_writes = true`); for multi-request web
+servers sharing one transport, construct a per-request `causal_session()` or
+pass explicit `read_after_commit` sequences. The generated facade owns
+parameter serialization, exact operation identity, result decoding, and cursor
+handling.
+
+## Schema evolution and `observe_or_initialize`
+
+- Inside a command using `observe_or_initialize ... decide { ... }`, do not
+  re-bind the same entity key with a second `mutate` or `delete` statement
+  (each entity key may be bound for mutation at most once per command).
+- When migrating with separate least-authority credentials, run one command
+  with `--migration-credential-file`:
+  `riffdb --credential-file operator.credential push --accept-lock <hash> --migrate --migration-credential-file migration.credential`
+  (or run `riffdb --credential-file migration.credential migrate up` followed
+  by `riffdb --credential-file operator.credential push`).

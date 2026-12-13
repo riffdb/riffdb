@@ -1340,8 +1340,11 @@ const fn contract_semantic_help(
 ) -> Option<&'static str> {
     use riffdb_contract_compiler::CompilerDiagnosticCode as Code;
     match code {
-        Code::InvalidAggregate | Code::InvalidBinding | Code::CrossPartitionMutation => Some(
+        Code::InvalidAggregate | Code::CrossPartitionMutation => Some(
             "derive every write binding from one complete partition route and choose conflict keys independently; see docs/contracts/AUTHORING.md#choosing-a-partition-route",
+        ),
+        Code::InvalidBinding => Some(
+            "bind each entity key at most once for mutation/deletion (for example, do not add a separate `mutate` or `delete` on an entity already bound by `observe_or_initialize`), and derive every write binding from one complete partition route; see docs/contracts/AUTHORING.md#choosing-a-partition-route",
         ),
         Code::InvalidRelationship | Code::MissingRelationshipRead => Some(
             "read the complete same-partition target key before the create or mutation, declare its missing-target outcome, and store the same input expressions; see docs/contracts/AUTHORING.md#command-declaration-order-and-relationship-proofs",

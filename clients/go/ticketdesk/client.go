@@ -63,86 +63,86 @@ const (
 )
 
 type Label struct {
-	Name           string
-	LabelId        string
-	CreatedAt      riffdb.Instant
-	OrganizationId string
+	Name           string         `json:"name"`
+	LabelId        string         `json:"label_id"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type Ticket struct {
-	Title          string
-	Status         TicketStatus
-	TicketId       string
-	CreatedAt      riffdb.Instant
-	ProjectId      string
-	UpdatedAt      riffdb.Instant
-	AssigneeId     string
-	ReporterId     string
-	OrganizationId string
+	Title          string         `json:"title"`
+	Status         TicketStatus   `json:"status"`
+	TicketId       string         `json:"ticket_id"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	ProjectId      string         `json:"project_id"`
+	UpdatedAt      riffdb.Instant `json:"updated_at"`
+	AssigneeId     string         `json:"assignee_id"`
+	ReporterId     string         `json:"reporter_id"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type AppUser struct {
-	Email          string
-	UserId         string
-	CreatedAt      riffdb.Instant
-	DisplayName    string
-	OrganizationId string
+	Email          string         `json:"email"`
+	UserId         string         `json:"user_id"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	DisplayName    string         `json:"display_name"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type Comment struct {
-	Body           string
-	AuthorId       string
-	TicketId       string
-	CommentId      string
-	CreatedAt      riffdb.Instant
-	OrganizationId string
+	Body           string         `json:"body"`
+	AuthorId       string         `json:"author_id"`
+	TicketId       string         `json:"ticket_id"`
+	CommentId      string         `json:"comment_id"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type Project struct {
-	Name           string
-	CreatedAt      riffdb.Instant
-	ProjectId      string
-	OrganizationId string
+	Name           string         `json:"name"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	ProjectId      string         `json:"project_id"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type TicketLabel struct {
-	LabelId        string
-	TicketId       string
-	CreatedAt      riffdb.Instant
-	OrganizationId string
+	LabelId        string         `json:"label_id"`
+	TicketId       string         `json:"ticket_id"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type Organization struct {
-	Name           string
-	CreatedAt      riffdb.Instant
-	OrganizationId string
+	Name           string         `json:"name"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type ProjectMember struct {
-	Role           string
-	UserId         string
-	CreatedAt      riffdb.Instant
-	ProjectId      string
-	OrganizationId string
+	Role           string         `json:"role"`
+	UserId         string         `json:"user_id"`
+	CreatedAt      riffdb.Instant `json:"created_at"`
+	ProjectId      string         `json:"project_id"`
+	OrganizationId string         `json:"organization_id"`
 }
 
 type BoardPage200Params struct {
-	OrganizationId string
-	ProjectId      string
-	Status         TicketStatus
+	OrganizationId string       `json:"organization_id"`
+	ProjectId      string       `json:"project_id"`
+	Status         TicketStatus `json:"status"`
 }
 
 type BoardPage200Result interface{ isBoardPage200Result() }
 type BoardPage200Found struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Tickets []struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		ReporterId string
-		AssigneeId string
-	}
+		TicketId   string       `json:"ticket_id"`
+		ProjectId  string       `json:"project_id"`
+		Title      string       `json:"title"`
+		Status     TicketStatus `json:"status"`
+		ReporterId string       `json:"reporter_id"`
+		AssigneeId string       `json:"assignee_id"`
+	} `json:"tickets"`
 }
 
 func (BoardPage200Found) isBoardPage200Result() {}
@@ -159,22 +159,22 @@ func UnwrapBoardPage200Found(value BoardPage200Result) (BoardPage200Found, error
 }
 
 type BoardPage450Params struct {
-	OrganizationId string
-	ProjectId      string
-	Status         TicketStatus
+	OrganizationId string       `json:"organization_id"`
+	ProjectId      string       `json:"project_id"`
+	Status         TicketStatus `json:"status"`
 }
 
 type BoardPage450Result interface{ isBoardPage450Result() }
 type BoardPage450Found struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Tickets []struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		ReporterId string
-		AssigneeId string
-	}
+		TicketId   string       `json:"ticket_id"`
+		ProjectId  string       `json:"project_id"`
+		Title      string       `json:"title"`
+		Status     TicketStatus `json:"status"`
+		ReporterId string       `json:"reporter_id"`
+		AssigneeId string       `json:"assignee_id"`
+	} `json:"tickets"`
 }
 
 func (BoardPage450Found) isBoardPage450Result() {}
@@ -191,22 +191,22 @@ func UnwrapBoardPage450Found(value BoardPage450Result) (BoardPage450Found, error
 }
 
 type BoardPage50Params struct {
-	OrganizationId string
-	ProjectId      string
-	Status         TicketStatus
+	OrganizationId string       `json:"organization_id"`
+	ProjectId      string       `json:"project_id"`
+	Status         TicketStatus `json:"status"`
 }
 
 type BoardPage50Result interface{ isBoardPage50Result() }
 type BoardPage50Found struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Tickets []struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		ReporterId string
-		AssigneeId string
-	}
+		TicketId   string       `json:"ticket_id"`
+		ProjectId  string       `json:"project_id"`
+		Title      string       `json:"title"`
+		Status     TicketStatus `json:"status"`
+		ReporterId string       `json:"reporter_id"`
+		AssigneeId string       `json:"assignee_id"`
+	} `json:"tickets"`
 }
 
 func (BoardPage50Found) isBoardPage50Result() {}
@@ -223,21 +223,21 @@ func UnwrapBoardPage50Found(value BoardPage50Result) (BoardPage50Found, error) {
 }
 
 type GetTicketParams struct {
-	OrganizationId string
-	TicketId       string
+	OrganizationId string `json:"organization_id"`
+	TicketId       string `json:"ticket_id"`
 }
 
 type GetTicketResult interface{ isGetTicketResult() }
 type GetTicketFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Ticket  struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		ReporterId string
-		AssigneeId string
-	}
+		TicketId   string       `json:"ticket_id"`
+		ProjectId  string       `json:"project_id"`
+		Title      string       `json:"title"`
+		Status     TicketStatus `json:"status"`
+		ReporterId string       `json:"reporter_id"`
+		AssigneeId string       `json:"assignee_id"`
+	} `json:"ticket"`
 }
 
 func (GetTicketFound) isGetTicketResult() {}
@@ -247,7 +247,7 @@ func IsGetTicketFound(value GetTicketResult) (GetTicketFound, bool) {
 }
 
 type GetTicketNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 
 func (GetTicketNotFound) isGetTicketResult() {}
@@ -264,18 +264,18 @@ func UnwrapGetTicketFound(value GetTicketResult) (GetTicketFound, error) {
 }
 
 type GetUserParams struct {
-	OrganizationId string
-	UserId         string
+	OrganizationId string `json:"organization_id"`
+	UserId         string `json:"user_id"`
 }
 
 type GetUserResult interface{ isGetUserResult() }
 type GetUserFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	User    struct {
-		UserId      string
-		Email       string
-		DisplayName string
-	}
+		UserId      string `json:"user_id"`
+		Email       string `json:"email"`
+		DisplayName string `json:"display_name"`
+	} `json:"user"`
 }
 
 func (GetUserFound) isGetUserResult() {}
@@ -285,7 +285,7 @@ func IsGetUserFound(value GetUserResult) (GetUserFound, bool) {
 }
 
 type GetUserNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 
 func (GetUserNotFound) isGetUserResult() {}
@@ -302,21 +302,21 @@ func UnwrapGetUserFound(value GetUserResult) (GetUserFound, error) {
 }
 
 type ListCommentsParams struct {
-	OrganizationId string
-	TicketId       string
-	After          *string
-	Limit          *uint32
+	OrganizationId string  `json:"organization_id"`
+	TicketId       string  `json:"ticket_id"`
+	After          *string `json:"after"`
+	Limit          *uint32 `json:"limit"`
 }
 
 type ListCommentsResult interface{ isListCommentsResult() }
 type ListCommentsFound struct {
-	Outcome  string
+	Outcome  string `json:"outcome"`
 	Comments []struct {
-		CommentId string
-		Body      string
-		AuthorId  string
-		CreatedAt riffdb.Instant
-	}
+		CommentId string         `json:"comment_id"`
+		Body      string         `json:"body"`
+		AuthorId  string         `json:"author_id"`
+		CreatedAt riffdb.Instant `json:"created_at"`
+	} `json:"comments"`
 }
 
 func (ListCommentsFound) isListCommentsResult() {}
@@ -333,25 +333,25 @@ func UnwrapListCommentsFound(value ListCommentsResult) (ListCommentsFound, error
 }
 
 type ListTicketsParams struct {
-	OrganizationId string
-	ProjectId      string
-	Statuses       []TicketStatus
-	After          *string
-	Limit          *uint32
+	OrganizationId string         `json:"organization_id"`
+	ProjectId      string         `json:"project_id"`
+	Statuses       []TicketStatus `json:"statuses"`
+	After          *string        `json:"after"`
+	Limit          *uint32        `json:"limit"`
 }
 
 type ListTicketsResult interface{ isListTicketsResult() }
 type ListTicketsFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Tickets []struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		UpdatedAt  riffdb.Instant
-		ReporterId string
-		AssigneeId string
-	}
+		TicketId   string         `json:"ticket_id"`
+		ProjectId  string         `json:"project_id"`
+		Title      string         `json:"title"`
+		Status     TicketStatus   `json:"status"`
+		UpdatedAt  riffdb.Instant `json:"updated_at"`
+		ReporterId string         `json:"reporter_id"`
+		AssigneeId string         `json:"assignee_id"`
+	} `json:"tickets"`
 }
 
 func (ListTicketsFound) isListTicketsResult() {}
@@ -368,25 +368,25 @@ func UnwrapListTicketsFound(value ListTicketsResult) (ListTicketsFound, error) {
 }
 
 type ListTicketsByAssigneeParams struct {
-	OrganizationId string
-	AssigneeId     string
-	Statuses       []TicketStatus
-	After          *string
-	Limit          *uint32
+	OrganizationId string         `json:"organization_id"`
+	AssigneeId     string         `json:"assignee_id"`
+	Statuses       []TicketStatus `json:"statuses"`
+	After          *string        `json:"after"`
+	Limit          *uint32        `json:"limit"`
 }
 
 type ListTicketsByAssigneeResult interface{ isListTicketsByAssigneeResult() }
 type ListTicketsByAssigneeFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Tickets []struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		UpdatedAt  riffdb.Instant
-		ReporterId string
-		AssigneeId string
-	}
+		TicketId   string         `json:"ticket_id"`
+		ProjectId  string         `json:"project_id"`
+		Title      string         `json:"title"`
+		Status     TicketStatus   `json:"status"`
+		UpdatedAt  riffdb.Instant `json:"updated_at"`
+		ReporterId string         `json:"reporter_id"`
+		AssigneeId string         `json:"assignee_id"`
+	} `json:"tickets"`
 }
 
 func (ListTicketsByAssigneeFound) isListTicketsByAssigneeResult() {}
@@ -403,18 +403,18 @@ func UnwrapListTicketsByAssigneeFound(value ListTicketsByAssigneeResult) (ListTi
 }
 
 type ProjectMembersParams struct {
-	OrganizationId string
-	ProjectId      string
-	After          *string
+	OrganizationId string  `json:"organization_id"`
+	ProjectId      string  `json:"project_id"`
+	After          *string `json:"after"`
 }
 
 type ProjectMembersResult interface{ isProjectMembersResult() }
 type ProjectMembersFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Members []struct {
-		UserId string
-		Role   string
-	}
+		UserId string `json:"user_id"`
+		Role   string `json:"role"`
+	} `json:"members"`
 }
 
 func (ProjectMembersFound) isProjectMembersResult() {}
@@ -431,24 +431,24 @@ func UnwrapProjectMembersFound(value ProjectMembersResult) (ProjectMembersFound,
 }
 
 type ProjectSummaryParams struct {
-	OrganizationId string
-	ProjectId      string
-	Status         TicketStatus
+	OrganizationId string       `json:"organization_id"`
+	ProjectId      string       `json:"project_id"`
+	Status         TicketStatus `json:"status"`
 }
 
 type ProjectSummaryResult interface{ isProjectSummaryResult() }
 type ProjectSummaryFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Project struct {
-		ProjectId string
-		Name      string
-	}
+		ProjectId string `json:"project_id"`
+		Name      string `json:"name"`
+	} `json:"project"`
 	RecentTickets []struct {
-		TicketId  string
-		Title     string
-		Status    TicketStatus
-		UpdatedAt riffdb.Instant
-	}
+		TicketId  string         `json:"ticket_id"`
+		Title     string         `json:"title"`
+		Status    TicketStatus   `json:"status"`
+		UpdatedAt riffdb.Instant `json:"updated_at"`
+	} `json:"recent_tickets"`
 }
 
 func (ProjectSummaryFound) isProjectSummaryResult() {}
@@ -458,7 +458,7 @@ func IsProjectSummaryFound(value ProjectSummaryResult) (ProjectSummaryFound, boo
 }
 
 type ProjectSummaryNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 
 func (ProjectSummaryNotFound) isProjectSummaryResult() {}
@@ -475,47 +475,47 @@ func UnwrapProjectSummaryFound(value ProjectSummaryResult) (ProjectSummaryFound,
 }
 
 type TicketPageParams struct {
-	OrganizationId string
-	TicketId       string
+	OrganizationId string `json:"organization_id"`
+	TicketId       string `json:"ticket_id"`
 }
 
 type TicketPageResult interface{ isTicketPageResult() }
 type TicketPageFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Ticket  struct {
-		TicketId  string
-		ProjectId string
-		Title     string
-		Status    TicketStatus
-		CreatedAt riffdb.Instant
-		UpdatedAt riffdb.Instant
-	}
+		TicketId  string         `json:"ticket_id"`
+		ProjectId string         `json:"project_id"`
+		Title     string         `json:"title"`
+		Status    TicketStatus   `json:"status"`
+		CreatedAt riffdb.Instant `json:"created_at"`
+		UpdatedAt riffdb.Instant `json:"updated_at"`
+	} `json:"ticket"`
 	Project struct {
-		ProjectId string
-		Name      string
-	}
+		ProjectId string `json:"project_id"`
+		Name      string `json:"name"`
+	} `json:"project"`
 	Organization struct {
-		OrganizationId string
-		Name           string
-	}
+		OrganizationId string `json:"organization_id"`
+		Name           string `json:"name"`
+	} `json:"organization"`
 	Reporter struct {
-		UserId      string
-		DisplayName string
-	}
+		UserId      string `json:"user_id"`
+		DisplayName string `json:"display_name"`
+	} `json:"reporter"`
 	Assignee *struct {
-		UserId      string
-		DisplayName string
-	}
+		UserId      string `json:"user_id"`
+		DisplayName string `json:"display_name"`
+	} `json:"assignee"`
 	Comments []struct {
-		CommentId string
-		Body      string
-		AuthorId  string
-		CreatedAt riffdb.Instant
-	}
+		CommentId string         `json:"comment_id"`
+		Body      string         `json:"body"`
+		AuthorId  string         `json:"author_id"`
+		CreatedAt riffdb.Instant `json:"created_at"`
+	} `json:"comments"`
 	Labels []struct {
-		LabelId string
-		Name    string
-	}
+		LabelId string `json:"label_id"`
+		Name    string `json:"name"`
+	} `json:"labels"`
 }
 
 func (TicketPageFound) isTicketPageResult() {}
@@ -525,7 +525,7 @@ func IsTicketPageFound(value TicketPageResult) (TicketPageFound, bool) {
 }
 
 type TicketPageNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 
 func (TicketPageNotFound) isTicketPageResult() {}
@@ -535,7 +535,7 @@ func IsTicketPageNotFound(value TicketPageResult) (TicketPageNotFound, bool) {
 }
 
 type TicketPageIntegrityFailure struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 
 func (TicketPageIntegrityFailure) isTicketPageResult() {}
@@ -552,48 +552,48 @@ func UnwrapTicketPageFound(value TicketPageResult) (TicketPageFound, error) {
 }
 
 type TicketPagePagedParams struct {
-	OrganizationId string
-	TicketId       string
-	CommentsAfter  *string
+	OrganizationId string  `json:"organization_id"`
+	TicketId       string  `json:"ticket_id"`
+	CommentsAfter  *string `json:"comments_after"`
 }
 
 type TicketPagePagedResult interface{ isTicketPagePagedResult() }
 type TicketPagePagedFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Ticket  struct {
-		TicketId  string
-		ProjectId string
-		Title     string
-		Status    TicketStatus
-		CreatedAt riffdb.Instant
-		UpdatedAt riffdb.Instant
-	}
+		TicketId  string         `json:"ticket_id"`
+		ProjectId string         `json:"project_id"`
+		Title     string         `json:"title"`
+		Status    TicketStatus   `json:"status"`
+		CreatedAt riffdb.Instant `json:"created_at"`
+		UpdatedAt riffdb.Instant `json:"updated_at"`
+	} `json:"ticket"`
 	Project struct {
-		ProjectId string
-		Name      string
-	}
+		ProjectId string `json:"project_id"`
+		Name      string `json:"name"`
+	} `json:"project"`
 	Organization struct {
-		OrganizationId string
-		Name           string
-	}
+		OrganizationId string `json:"organization_id"`
+		Name           string `json:"name"`
+	} `json:"organization"`
 	Reporter struct {
-		UserId      string
-		DisplayName string
-	}
+		UserId      string `json:"user_id"`
+		DisplayName string `json:"display_name"`
+	} `json:"reporter"`
 	Assignee *struct {
-		UserId      string
-		DisplayName string
-	}
+		UserId      string `json:"user_id"`
+		DisplayName string `json:"display_name"`
+	} `json:"assignee"`
 	Comments []struct {
-		CommentId string
-		Body      string
-		AuthorId  string
-		CreatedAt riffdb.Instant
-	}
+		CommentId string         `json:"comment_id"`
+		Body      string         `json:"body"`
+		AuthorId  string         `json:"author_id"`
+		CreatedAt riffdb.Instant `json:"created_at"`
+	} `json:"comments"`
 	Labels []struct {
-		LabelId string
-		Name    string
-	}
+		LabelId string `json:"label_id"`
+		Name    string `json:"name"`
+	} `json:"labels"`
 }
 
 func (TicketPagePagedFound) isTicketPagePagedResult() {}
@@ -603,7 +603,7 @@ func IsTicketPagePagedFound(value TicketPagePagedResult) (TicketPagePagedFound, 
 }
 
 type TicketPagePagedNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 
 func (TicketPagePagedNotFound) isTicketPagePagedResult() {}
@@ -613,7 +613,7 @@ func IsTicketPagePagedNotFound(value TicketPagePagedResult) (TicketPagePagedNotF
 }
 
 type TicketPagePagedIntegrityFailure struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 
 func (TicketPagePagedIntegrityFailure) isTicketPagePagedResult() {}
@@ -630,23 +630,23 @@ func UnwrapTicketPagePagedFound(value TicketPagePagedResult) (TicketPagePagedFou
 }
 
 type TicketQueueParams struct {
-	OrganizationId string
-	ProjectId      string
+	OrganizationId string `json:"organization_id"`
+	ProjectId      string `json:"project_id"`
 }
 
 type TicketQueueResult interface{ isTicketQueueResult() }
 type TicketQueueFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 	Tickets []struct {
-		OrganizationId string
-		TicketId       string
-		ProjectId      string
-		Title          string
-		Status         TicketStatus
-		UpdatedAt      riffdb.Instant
-		ReporterId     string
-		AssigneeId     string
-	}
+		OrganizationId string         `json:"organization_id"`
+		TicketId       string         `json:"ticket_id"`
+		ProjectId      string         `json:"project_id"`
+		Title          string         `json:"title"`
+		Status         TicketStatus   `json:"status"`
+		UpdatedAt      riffdb.Instant `json:"updated_at"`
+		ReporterId     string         `json:"reporter_id"`
+		AssigneeId     string         `json:"assignee_id"`
+	} `json:"tickets"`
 }
 
 func (TicketQueueFound) isTicketQueueResult() {}
@@ -663,16 +663,16 @@ func UnwrapTicketQueueFound(value TicketQueueResult) (TicketQueueFound, error) {
 }
 
 type AddProjectMemberInput struct {
-	Role           string
-	UserId         string
-	ProjectId      string
-	IdempotencyKey string
-	OrganizationId string
+	Role           string `json:"role"`
+	UserId         string `json:"user_id"`
+	ProjectId      string `json:"project_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type AddProjectMemberOutcome interface{ isAddProjectMemberOutcome() }
 type AddProjectMemberCreated struct {
-	Outcome string
-	Member  ProjectMember
+	Outcome string        `json:"outcome"`
+	Member  ProjectMember `json:"member"`
 }
 
 func (AddProjectMemberCreated) isAddProjectMemberOutcome() {}
@@ -682,8 +682,8 @@ func IsAddProjectMemberCreated(value AddProjectMemberOutcome) (AddProjectMemberC
 }
 
 type AddProjectMemberUserMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (AddProjectMemberUserMissing) isAddProjectMemberOutcome() {}
@@ -693,9 +693,9 @@ func IsAddProjectMemberUserMissing(value AddProjectMemberOutcome) (AddProjectMem
 }
 
 type AddProjectMemberMemberExists struct {
-	Outcome   string
-	UserId    string
-	ProjectId string
+	Outcome   string `json:"outcome"`
+	UserId    string `json:"user_id"`
+	ProjectId string `json:"project_id"`
 }
 
 func (AddProjectMemberMemberExists) isAddProjectMemberOutcome() {}
@@ -705,8 +705,8 @@ func IsAddProjectMemberMemberExists(value AddProjectMemberOutcome) (AddProjectMe
 }
 
 type AddProjectMemberProjectMissing struct {
-	Outcome   string
-	ProjectId string
+	Outcome   string `json:"outcome"`
+	ProjectId string `json:"project_id"`
 }
 
 func (AddProjectMemberProjectMissing) isAddProjectMemberOutcome() {}
@@ -716,15 +716,15 @@ func IsAddProjectMemberProjectMissing(value AddProjectMemberOutcome) (AddProject
 }
 
 type AttachLabelInput struct {
-	LabelId        string
-	TicketId       string
-	IdempotencyKey string
-	OrganizationId string
+	LabelId        string `json:"label_id"`
+	TicketId       string `json:"ticket_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type AttachLabelOutcome interface{ isAttachLabelOutcome() }
 type AttachLabelCreated struct {
-	Outcome string
-	Link    TicketLabel
+	Outcome string      `json:"outcome"`
+	Link    TicketLabel `json:"link"`
 }
 
 func (AttachLabelCreated) isAttachLabelOutcome() {}
@@ -734,9 +734,9 @@ func IsAttachLabelCreated(value AttachLabelOutcome) (AttachLabelCreated, bool) {
 }
 
 type AttachLabelLinkExists struct {
-	Outcome  string
-	LabelId  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	LabelId  string `json:"label_id"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (AttachLabelLinkExists) isAttachLabelOutcome() {}
@@ -746,8 +746,8 @@ func IsAttachLabelLinkExists(value AttachLabelOutcome) (AttachLabelLinkExists, b
 }
 
 type AttachLabelLabelMissing struct {
-	Outcome string
-	LabelId string
+	Outcome string `json:"outcome"`
+	LabelId string `json:"label_id"`
 }
 
 func (AttachLabelLabelMissing) isAttachLabelOutcome() {}
@@ -757,8 +757,8 @@ func IsAttachLabelLabelMissing(value AttachLabelOutcome) (AttachLabelLabelMissin
 }
 
 type AttachLabelTicketMissing struct {
-	Outcome  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (AttachLabelTicketMissing) isAttachLabelOutcome() {}
@@ -768,18 +768,18 @@ func IsAttachLabelTicketMissing(value AttachLabelOutcome) (AttachLabelTicketMiss
 }
 
 type CloseTicketWithCommentInput struct {
-	Body           string
-	AuthorId       string
-	TicketId       string
-	CommentId      string
-	IdempotencyKey string
-	OrganizationId string
+	Body           string `json:"body"`
+	AuthorId       string `json:"author_id"`
+	TicketId       string `json:"ticket_id"`
+	CommentId      string `json:"comment_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type CloseTicketWithCommentOutcome interface{ isCloseTicketWithCommentOutcome() }
 type CloseTicketWithCommentClosed struct {
-	Outcome string
-	Ticket  Ticket
-	Comment Comment
+	Outcome string  `json:"outcome"`
+	Ticket  Ticket  `json:"ticket"`
+	Comment Comment `json:"comment"`
 }
 
 func (CloseTicketWithCommentClosed) isCloseTicketWithCommentOutcome() {}
@@ -789,8 +789,8 @@ func IsCloseTicketWithCommentClosed(value CloseTicketWithCommentOutcome) (CloseT
 }
 
 type CloseTicketWithCommentTicketGone struct {
-	Outcome  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (CloseTicketWithCommentTicketGone) isCloseTicketWithCommentOutcome() {}
@@ -800,8 +800,8 @@ func IsCloseTicketWithCommentTicketGone(value CloseTicketWithCommentOutcome) (Cl
 }
 
 type CloseTicketWithCommentAuthorMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (CloseTicketWithCommentAuthorMissing) isCloseTicketWithCommentOutcome() {}
@@ -811,8 +811,8 @@ func IsCloseTicketWithCommentAuthorMissing(value CloseTicketWithCommentOutcome) 
 }
 
 type CloseTicketWithCommentCommentExists struct {
-	Outcome   string
-	CommentId string
+	Outcome   string `json:"outcome"`
+	CommentId string `json:"comment_id"`
 }
 
 func (CloseTicketWithCommentCommentExists) isCloseTicketWithCommentOutcome() {}
@@ -822,8 +822,8 @@ func IsCloseTicketWithCommentCommentExists(value CloseTicketWithCommentOutcome) 
 }
 
 type CloseTicketWithCommentTicketMissing struct {
-	Outcome  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (CloseTicketWithCommentTicketMissing) isCloseTicketWithCommentOutcome() {}
@@ -833,17 +833,17 @@ func IsCloseTicketWithCommentTicketMissing(value CloseTicketWithCommentOutcome) 
 }
 
 type CreateCommentInput struct {
-	Body           string
-	AuthorId       string
-	TicketId       string
-	CommentId      string
-	IdempotencyKey string
-	OrganizationId string
+	Body           string `json:"body"`
+	AuthorId       string `json:"author_id"`
+	TicketId       string `json:"ticket_id"`
+	CommentId      string `json:"comment_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateCommentOutcome interface{ isCreateCommentOutcome() }
 type CreateCommentCreated struct {
-	Outcome string
-	Comment Comment
+	Outcome string  `json:"outcome"`
+	Comment Comment `json:"comment"`
 }
 
 func (CreateCommentCreated) isCreateCommentOutcome() {}
@@ -853,8 +853,8 @@ func IsCreateCommentCreated(value CreateCommentOutcome) (CreateCommentCreated, b
 }
 
 type CreateCommentAuthorMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (CreateCommentAuthorMissing) isCreateCommentOutcome() {}
@@ -864,8 +864,8 @@ func IsCreateCommentAuthorMissing(value CreateCommentOutcome) (CreateCommentAuth
 }
 
 type CreateCommentCommentExists struct {
-	Outcome   string
-	CommentId string
+	Outcome   string `json:"outcome"`
+	CommentId string `json:"comment_id"`
 }
 
 func (CreateCommentCommentExists) isCreateCommentOutcome() {}
@@ -875,8 +875,8 @@ func IsCreateCommentCommentExists(value CreateCommentOutcome) (CreateCommentComm
 }
 
 type CreateCommentTicketMissing struct {
-	Outcome  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (CreateCommentTicketMissing) isCreateCommentOutcome() {}
@@ -886,15 +886,15 @@ func IsCreateCommentTicketMissing(value CreateCommentOutcome) (CreateCommentTick
 }
 
 type CreateLabelInput struct {
-	Name           string
-	LabelId        string
-	IdempotencyKey string
-	OrganizationId string
+	Name           string `json:"name"`
+	LabelId        string `json:"label_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateLabelOutcome interface{ isCreateLabelOutcome() }
 type CreateLabelCreated struct {
-	Outcome string
-	Label   Label
+	Outcome string `json:"outcome"`
+	Label   Label  `json:"label"`
 }
 
 func (CreateLabelCreated) isCreateLabelOutcome() {}
@@ -904,8 +904,8 @@ func IsCreateLabelCreated(value CreateLabelOutcome) (CreateLabelCreated, bool) {
 }
 
 type CreateLabelLabelExists struct {
-	Outcome string
-	LabelId string
+	Outcome string `json:"outcome"`
+	LabelId string `json:"label_id"`
 }
 
 func (CreateLabelLabelExists) isCreateLabelOutcome() {}
@@ -915,8 +915,8 @@ func IsCreateLabelLabelExists(value CreateLabelOutcome) (CreateLabelLabelExists,
 }
 
 type CreateLabelOrganizationMissing struct {
-	Outcome        string
-	OrganizationId string
+	Outcome        string `json:"outcome"`
+	OrganizationId string `json:"organization_id"`
 }
 
 func (CreateLabelOrganizationMissing) isCreateLabelOutcome() {}
@@ -926,14 +926,14 @@ func IsCreateLabelOrganizationMissing(value CreateLabelOutcome) (CreateLabelOrga
 }
 
 type CreateOrganizationInput struct {
-	Name           string
-	IdempotencyKey string
-	OrganizationId string
+	Name           string `json:"name"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateOrganizationOutcome interface{ isCreateOrganizationOutcome() }
 type CreateOrganizationCreated struct {
-	Outcome      string
-	Organization Organization
+	Outcome      string       `json:"outcome"`
+	Organization Organization `json:"organization"`
 }
 
 func (CreateOrganizationCreated) isCreateOrganizationOutcome() {}
@@ -943,8 +943,8 @@ func IsCreateOrganizationCreated(value CreateOrganizationOutcome) (CreateOrganiz
 }
 
 type CreateOrganizationOrganizationExists struct {
-	Outcome        string
-	OrganizationId string
+	Outcome        string `json:"outcome"`
+	OrganizationId string `json:"organization_id"`
 }
 
 func (CreateOrganizationOrganizationExists) isCreateOrganizationOutcome() {}
@@ -954,15 +954,15 @@ func IsCreateOrganizationOrganizationExists(value CreateOrganizationOutcome) (Cr
 }
 
 type CreateProjectInput struct {
-	Name           string
-	ProjectId      string
-	IdempotencyKey string
-	OrganizationId string
+	Name           string `json:"name"`
+	ProjectId      string `json:"project_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateProjectOutcome interface{ isCreateProjectOutcome() }
 type CreateProjectCreated struct {
-	Outcome string
-	Project Project
+	Outcome string  `json:"outcome"`
+	Project Project `json:"project"`
 }
 
 func (CreateProjectCreated) isCreateProjectOutcome() {}
@@ -972,8 +972,8 @@ func IsCreateProjectCreated(value CreateProjectOutcome) (CreateProjectCreated, b
 }
 
 type CreateProjectProjectExists struct {
-	Outcome   string
-	ProjectId string
+	Outcome   string `json:"outcome"`
+	ProjectId string `json:"project_id"`
 }
 
 func (CreateProjectProjectExists) isCreateProjectOutcome() {}
@@ -983,8 +983,8 @@ func IsCreateProjectProjectExists(value CreateProjectOutcome) (CreateProjectProj
 }
 
 type CreateProjectOrganizationMissing struct {
-	Outcome        string
-	OrganizationId string
+	Outcome        string `json:"outcome"`
+	OrganizationId string `json:"organization_id"`
 }
 
 func (CreateProjectOrganizationMissing) isCreateProjectOutcome() {}
@@ -994,19 +994,19 @@ func IsCreateProjectOrganizationMissing(value CreateProjectOutcome) (CreateProje
 }
 
 type CreateTicketInput struct {
-	Title          string
-	Status         TicketStatus
-	TicketId       string
-	ProjectId      string
-	AssigneeId     string
-	ReporterId     string
-	IdempotencyKey string
-	OrganizationId string
+	Title          string       `json:"title"`
+	Status         TicketStatus `json:"status"`
+	TicketId       string       `json:"ticket_id"`
+	ProjectId      string       `json:"project_id"`
+	AssigneeId     string       `json:"assignee_id"`
+	ReporterId     string       `json:"reporter_id"`
+	IdempotencyKey string       `json:"idempotency_key"`
+	OrganizationId string       `json:"organization_id"`
 }
 type CreateTicketOutcome interface{ isCreateTicketOutcome() }
 type CreateTicketCreated struct {
-	Outcome string
-	Ticket  Ticket
+	Outcome string `json:"outcome"`
+	Ticket  Ticket `json:"ticket"`
 }
 
 func (CreateTicketCreated) isCreateTicketOutcome() {}
@@ -1016,8 +1016,8 @@ func IsCreateTicketCreated(value CreateTicketOutcome) (CreateTicketCreated, bool
 }
 
 type CreateTicketTicketExists struct {
-	Outcome  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (CreateTicketTicketExists) isCreateTicketOutcome() {}
@@ -1027,8 +1027,8 @@ func IsCreateTicketTicketExists(value CreateTicketOutcome) (CreateTicketTicketEx
 }
 
 type CreateTicketProjectMissing struct {
-	Outcome   string
-	ProjectId string
+	Outcome   string `json:"outcome"`
+	ProjectId string `json:"project_id"`
 }
 
 func (CreateTicketProjectMissing) isCreateTicketOutcome() {}
@@ -1038,8 +1038,8 @@ func IsCreateTicketProjectMissing(value CreateTicketOutcome) (CreateTicketProjec
 }
 
 type CreateTicketAssigneeMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (CreateTicketAssigneeMissing) isCreateTicketOutcome() {}
@@ -1049,8 +1049,8 @@ func IsCreateTicketAssigneeMissing(value CreateTicketOutcome) (CreateTicketAssig
 }
 
 type CreateTicketReporterMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (CreateTicketReporterMissing) isCreateTicketOutcome() {}
@@ -1060,16 +1060,16 @@ func IsCreateTicketReporterMissing(value CreateTicketOutcome) (CreateTicketRepor
 }
 
 type CreateUserInput struct {
-	Email          string
-	UserId         string
-	DisplayName    string
-	IdempotencyKey string
-	OrganizationId string
+	Email          string `json:"email"`
+	UserId         string `json:"user_id"`
+	DisplayName    string `json:"display_name"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateUserOutcome interface{ isCreateUserOutcome() }
 type CreateUserCreated struct {
-	Outcome string
-	User    AppUser
+	Outcome string  `json:"outcome"`
+	User    AppUser `json:"user"`
 }
 
 func (CreateUserCreated) isCreateUserOutcome() {}
@@ -1079,8 +1079,8 @@ func IsCreateUserCreated(value CreateUserOutcome) (CreateUserCreated, bool) {
 }
 
 type CreateUserUserExists struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (CreateUserUserExists) isCreateUserOutcome() {}
@@ -1090,8 +1090,8 @@ func IsCreateUserUserExists(value CreateUserOutcome) (CreateUserUserExists, bool
 }
 
 type CreateUserOrganizationMissing struct {
-	Outcome        string
-	OrganizationId string
+	Outcome        string `json:"outcome"`
+	OrganizationId string `json:"organization_id"`
 }
 
 func (CreateUserOrganizationMissing) isCreateUserOutcome() {}
@@ -1101,22 +1101,22 @@ func IsCreateUserOrganizationMissing(value CreateUserOutcome) (CreateUserOrganiz
 }
 
 type OpenTicketWithLabelsInput struct {
-	Title          string
-	LabelA         string
-	LabelB         string
-	TicketId       string
-	ProjectId      string
-	AssigneeId     string
-	ReporterId     string
-	IdempotencyKey string
-	OrganizationId string
+	Title          string `json:"title"`
+	LabelA         string `json:"label_a"`
+	LabelB         string `json:"label_b"`
+	TicketId       string `json:"ticket_id"`
+	ProjectId      string `json:"project_id"`
+	AssigneeId     string `json:"assignee_id"`
+	ReporterId     string `json:"reporter_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type OpenTicketWithLabelsOutcome interface{ isOpenTicketWithLabelsOutcome() }
 type OpenTicketWithLabelsCreated struct {
-	Outcome    string
-	Ticket     Ticket
-	FirstLink  TicketLabel
-	SecondLink TicketLabel
+	Outcome    string      `json:"outcome"`
+	Ticket     Ticket      `json:"ticket"`
+	FirstLink  TicketLabel `json:"first_link"`
+	SecondLink TicketLabel `json:"second_link"`
 }
 
 func (OpenTicketWithLabelsCreated) isOpenTicketWithLabelsOutcome() {}
@@ -1126,9 +1126,9 @@ func IsOpenTicketWithLabelsCreated(value OpenTicketWithLabelsOutcome) (OpenTicke
 }
 
 type OpenTicketWithLabelsLinkExists struct {
-	Outcome  string
-	LabelId  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	LabelId  string `json:"label_id"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (OpenTicketWithLabelsLinkExists) isOpenTicketWithLabelsOutcome() {}
@@ -1138,8 +1138,8 @@ func IsOpenTicketWithLabelsLinkExists(value OpenTicketWithLabelsOutcome) (OpenTi
 }
 
 type OpenTicketWithLabelsLabelMissing struct {
-	Outcome string
-	LabelId string
+	Outcome string `json:"outcome"`
+	LabelId string `json:"label_id"`
 }
 
 func (OpenTicketWithLabelsLabelMissing) isOpenTicketWithLabelsOutcome() {}
@@ -1149,8 +1149,8 @@ func IsOpenTicketWithLabelsLabelMissing(value OpenTicketWithLabelsOutcome) (Open
 }
 
 type OpenTicketWithLabelsTicketExists struct {
-	Outcome  string
-	TicketId string
+	Outcome  string `json:"outcome"`
+	TicketId string `json:"ticket_id"`
 }
 
 func (OpenTicketWithLabelsTicketExists) isOpenTicketWithLabelsOutcome() {}
@@ -1160,8 +1160,8 @@ func IsOpenTicketWithLabelsTicketExists(value OpenTicketWithLabelsOutcome) (Open
 }
 
 type OpenTicketWithLabelsProjectMissing struct {
-	Outcome   string
-	ProjectId string
+	Outcome   string `json:"outcome"`
+	ProjectId string `json:"project_id"`
 }
 
 func (OpenTicketWithLabelsProjectMissing) isOpenTicketWithLabelsOutcome() {}
@@ -1171,8 +1171,8 @@ func IsOpenTicketWithLabelsProjectMissing(value OpenTicketWithLabelsOutcome) (Op
 }
 
 type OpenTicketWithLabelsAssigneeMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (OpenTicketWithLabelsAssigneeMissing) isOpenTicketWithLabelsOutcome() {}
@@ -1182,8 +1182,8 @@ func IsOpenTicketWithLabelsAssigneeMissing(value OpenTicketWithLabelsOutcome) (O
 }
 
 type OpenTicketWithLabelsReporterMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (OpenTicketWithLabelsReporterMissing) isOpenTicketWithLabelsOutcome() {}
@@ -1193,19 +1193,19 @@ func IsOpenTicketWithLabelsReporterMissing(value OpenTicketWithLabelsOutcome) (O
 }
 
 type SwapMemberRolesInput struct {
-	RoleA          string
-	RoleB          string
-	UserA          string
-	UserB          string
-	ProjectId      string
-	IdempotencyKey string
-	OrganizationId string
+	RoleA          string `json:"role_a"`
+	RoleB          string `json:"role_b"`
+	UserA          string `json:"user_a"`
+	UserB          string `json:"user_b"`
+	ProjectId      string `json:"project_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	OrganizationId string `json:"organization_id"`
 }
 type SwapMemberRolesOutcome interface{ isSwapMemberRolesOutcome() }
 type SwapMemberRolesSwapped struct {
-	Outcome string
-	MemberA ProjectMember
-	MemberB ProjectMember
+	Outcome string        `json:"outcome"`
+	MemberA ProjectMember `json:"member_a"`
+	MemberB ProjectMember `json:"member_b"`
 }
 
 func (SwapMemberRolesSwapped) isSwapMemberRolesOutcome() {}
@@ -1215,8 +1215,8 @@ func IsSwapMemberRolesSwapped(value SwapMemberRolesOutcome) (SwapMemberRolesSwap
 }
 
 type SwapMemberRolesMemberAMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (SwapMemberRolesMemberAMissing) isSwapMemberRolesOutcome() {}
@@ -1226,8 +1226,8 @@ func IsSwapMemberRolesMemberAMissing(value SwapMemberRolesOutcome) (SwapMemberRo
 }
 
 type SwapMemberRolesMemberBMissing struct {
-	Outcome string
-	UserId  string
+	Outcome string `json:"outcome"`
+	UserId  string `json:"user_id"`
 }
 
 func (SwapMemberRolesMemberBMissing) isSwapMemberRolesOutcome() {}
@@ -1832,35 +1832,35 @@ func decodeBoardPage200Result(value riffdb.Value) (BoardPage200Result, error) {
 			return nil, err
 		}
 		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}, error) { return func() (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				TicketId   string
-				ProjectId  string
-				Title      string
-				Status     TicketStatus
-				ReporterId string
-				AssigneeId string
+				TicketId   string       `json:"ticket_id"`
+				ProjectId  string       `json:"project_id"`
+				Title      string       `json:"title"`
+				Status     TicketStatus `json:"status"`
+				ReporterId string       `json:"reporter_id"`
+				AssigneeId string       `json:"assignee_id"`
 			}{}, err
 		}; var result struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -1905,24 +1905,24 @@ func decodeBoardPage200Compact(value *riffdb.CompactQueryResult) (BoardPage200Re
 		}
 	}
 	rows := make([]struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		ReporterId string
-		AssigneeId string
+		TicketId   string       `json:"ticket_id"`
+		ProjectId  string       `json:"project_id"`
+		Title      string       `json:"title"`
+		Status     TicketStatus `json:"status"`
+		ReporterId string       `json:"reporter_id"`
+		AssigneeId string       `json:"assignee_id"`
 	}, 0, len(value.Rows))
 	for _, rawRow := range value.Rows {
 		if len(rawRow) != len(expected) {
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
 		var row struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}
 		var err error
 		row.AssigneeId, err = riffdb.UUIDValue(rawRow[0])
@@ -2041,35 +2041,35 @@ func decodeBoardPage450Result(value riffdb.Value) (BoardPage450Result, error) {
 			return nil, err
 		}
 		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}, error) { return func() (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				TicketId   string
-				ProjectId  string
-				Title      string
-				Status     TicketStatus
-				ReporterId string
-				AssigneeId string
+				TicketId   string       `json:"ticket_id"`
+				ProjectId  string       `json:"project_id"`
+				Title      string       `json:"title"`
+				Status     TicketStatus `json:"status"`
+				ReporterId string       `json:"reporter_id"`
+				AssigneeId string       `json:"assignee_id"`
 			}{}, err
 		}; var result struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -2114,24 +2114,24 @@ func decodeBoardPage450Compact(value *riffdb.CompactQueryResult) (BoardPage450Re
 		}
 	}
 	rows := make([]struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		ReporterId string
-		AssigneeId string
+		TicketId   string       `json:"ticket_id"`
+		ProjectId  string       `json:"project_id"`
+		Title      string       `json:"title"`
+		Status     TicketStatus `json:"status"`
+		ReporterId string       `json:"reporter_id"`
+		AssigneeId string       `json:"assignee_id"`
 	}, 0, len(value.Rows))
 	for _, rawRow := range value.Rows {
 		if len(rawRow) != len(expected) {
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
 		var row struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}
 		var err error
 		row.AssigneeId, err = riffdb.UUIDValue(rawRow[0])
@@ -2250,35 +2250,35 @@ func decodeBoardPage50Result(value riffdb.Value) (BoardPage50Result, error) {
 			return nil, err
 		}
 		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}, error) { return func() (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				TicketId   string
-				ProjectId  string
-				Title      string
-				Status     TicketStatus
-				ReporterId string
-				AssigneeId string
+				TicketId   string       `json:"ticket_id"`
+				ProjectId  string       `json:"project_id"`
+				Title      string       `json:"title"`
+				Status     TicketStatus `json:"status"`
+				ReporterId string       `json:"reporter_id"`
+				AssigneeId string       `json:"assignee_id"`
 			}{}, err
 		}; var result struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -2323,24 +2323,24 @@ func decodeBoardPage50Compact(value *riffdb.CompactQueryResult) (BoardPage50Resu
 		}
 	}
 	rows := make([]struct {
-		TicketId   string
-		ProjectId  string
-		Title      string
-		Status     TicketStatus
-		ReporterId string
-		AssigneeId string
+		TicketId   string       `json:"ticket_id"`
+		ProjectId  string       `json:"project_id"`
+		Title      string       `json:"title"`
+		Status     TicketStatus `json:"status"`
+		ReporterId string       `json:"reporter_id"`
+		AssigneeId string       `json:"assignee_id"`
 	}, 0, len(value.Rows))
 	for _, rawRow := range value.Rows {
 		if len(rawRow) != len(expected) {
 			return nil, errors.New("RiffDB driver returned invalid compact result")
 		}
 		var row struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}
 		var err error
 		row.AssigneeId, err = riffdb.UUIDValue(rawRow[0])
@@ -2459,28 +2459,28 @@ func decodeGetTicketResult(value riffdb.Value) (GetTicketResult, error) {
 			return nil, err
 		}
 		result.Ticket, err = func() (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				TicketId   string
-				ProjectId  string
-				Title      string
-				Status     TicketStatus
-				ReporterId string
-				AssigneeId string
+				TicketId   string       `json:"ticket_id"`
+				ProjectId  string       `json:"project_id"`
+				Title      string       `json:"title"`
+				Status     TicketStatus `json:"status"`
+				ReporterId string       `json:"reporter_id"`
+				AssigneeId string       `json:"assignee_id"`
 			}{}, err
 		}; var result struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			ReporterId string
-			AssigneeId string
+			TicketId   string       `json:"ticket_id"`
+			ProjectId  string       `json:"project_id"`
+			Title      string       `json:"title"`
+			Status     TicketStatus `json:"status"`
+			ReporterId string       `json:"reporter_id"`
+			AssigneeId string       `json:"assignee_id"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -2581,19 +2581,19 @@ func decodeGetUserResult(value riffdb.Value) (GetUserResult, error) {
 			return nil, err
 		}
 		result.User, err = func() (struct {
-			UserId      string
-			Email       string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			Email       string `json:"email"`
+			DisplayName string `json:"display_name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				UserId      string
-				Email       string
-				DisplayName string
+				UserId      string `json:"user_id"`
+				Email       string `json:"email"`
+				DisplayName string `json:"display_name"`
 			}{}, err
 		}; var result struct {
-			UserId      string
-			Email       string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			Email       string `json:"email"`
+			DisplayName string `json:"display_name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
 			return result, err
 		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -2682,27 +2682,27 @@ func decodeListCommentsResult(value riffdb.Value) (ListCommentsResult, error) {
 			return nil, err
 		}
 		result.Comments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}, error) { return func() (struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				CommentId string
-				Body      string
-				AuthorId  string
-				CreatedAt riffdb.Instant
+				CommentId string         `json:"comment_id"`
+				Body      string         `json:"body"`
+				AuthorId  string         `json:"author_id"`
+				CreatedAt riffdb.Instant `json:"created_at"`
 			}{}, err
 		}; var result struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "comment_id"); if err != nil {
 			return result, err
 		}; result.CommentId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -2838,39 +2838,39 @@ func decodeListTicketsResult(value riffdb.Value) (ListTicketsResult, error) {
 			return nil, err
 		}
 		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			UpdatedAt  riffdb.Instant
-			ReporterId string
-			AssigneeId string
+			TicketId   string         `json:"ticket_id"`
+			ProjectId  string         `json:"project_id"`
+			Title      string         `json:"title"`
+			Status     TicketStatus   `json:"status"`
+			UpdatedAt  riffdb.Instant `json:"updated_at"`
+			ReporterId string         `json:"reporter_id"`
+			AssigneeId string         `json:"assignee_id"`
 		}, error) { return func() (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			UpdatedAt  riffdb.Instant
-			ReporterId string
-			AssigneeId string
+			TicketId   string         `json:"ticket_id"`
+			ProjectId  string         `json:"project_id"`
+			Title      string         `json:"title"`
+			Status     TicketStatus   `json:"status"`
+			UpdatedAt  riffdb.Instant `json:"updated_at"`
+			ReporterId string         `json:"reporter_id"`
+			AssigneeId string         `json:"assignee_id"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				TicketId   string
-				ProjectId  string
-				Title      string
-				Status     TicketStatus
-				UpdatedAt  riffdb.Instant
-				ReporterId string
-				AssigneeId string
+				TicketId   string         `json:"ticket_id"`
+				ProjectId  string         `json:"project_id"`
+				Title      string         `json:"title"`
+				Status     TicketStatus   `json:"status"`
+				UpdatedAt  riffdb.Instant `json:"updated_at"`
+				ReporterId string         `json:"reporter_id"`
+				AssigneeId string         `json:"assignee_id"`
 			}{}, err
 		}; var result struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			UpdatedAt  riffdb.Instant
-			ReporterId string
-			AssigneeId string
+			TicketId   string         `json:"ticket_id"`
+			ProjectId  string         `json:"project_id"`
+			Title      string         `json:"title"`
+			Status     TicketStatus   `json:"status"`
+			UpdatedAt  riffdb.Instant `json:"updated_at"`
+			ReporterId string         `json:"reporter_id"`
+			AssigneeId string         `json:"assignee_id"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3019,39 +3019,39 @@ func decodeListTicketsByAssigneeResult(value riffdb.Value) (ListTicketsByAssigne
 			return nil, err
 		}
 		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			UpdatedAt  riffdb.Instant
-			ReporterId string
-			AssigneeId string
+			TicketId   string         `json:"ticket_id"`
+			ProjectId  string         `json:"project_id"`
+			Title      string         `json:"title"`
+			Status     TicketStatus   `json:"status"`
+			UpdatedAt  riffdb.Instant `json:"updated_at"`
+			ReporterId string         `json:"reporter_id"`
+			AssigneeId string         `json:"assignee_id"`
 		}, error) { return func() (struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			UpdatedAt  riffdb.Instant
-			ReporterId string
-			AssigneeId string
+			TicketId   string         `json:"ticket_id"`
+			ProjectId  string         `json:"project_id"`
+			Title      string         `json:"title"`
+			Status     TicketStatus   `json:"status"`
+			UpdatedAt  riffdb.Instant `json:"updated_at"`
+			ReporterId string         `json:"reporter_id"`
+			AssigneeId string         `json:"assignee_id"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				TicketId   string
-				ProjectId  string
-				Title      string
-				Status     TicketStatus
-				UpdatedAt  riffdb.Instant
-				ReporterId string
-				AssigneeId string
+				TicketId   string         `json:"ticket_id"`
+				ProjectId  string         `json:"project_id"`
+				Title      string         `json:"title"`
+				Status     TicketStatus   `json:"status"`
+				UpdatedAt  riffdb.Instant `json:"updated_at"`
+				ReporterId string         `json:"reporter_id"`
+				AssigneeId string         `json:"assignee_id"`
 			}{}, err
 		}; var result struct {
-			TicketId   string
-			ProjectId  string
-			Title      string
-			Status     TicketStatus
-			UpdatedAt  riffdb.Instant
-			ReporterId string
-			AssigneeId string
+			TicketId   string         `json:"ticket_id"`
+			ProjectId  string         `json:"project_id"`
+			Title      string         `json:"title"`
+			Status     TicketStatus   `json:"status"`
+			UpdatedAt  riffdb.Instant `json:"updated_at"`
+			ReporterId string         `json:"reporter_id"`
+			AssigneeId string         `json:"assignee_id"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3200,19 +3200,19 @@ func decodeProjectMembersResult(value riffdb.Value) (ProjectMembersResult, error
 			return nil, err
 		}
 		result.Members, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			UserId string
-			Role   string
+			UserId string `json:"user_id"`
+			Role   string `json:"role"`
 		}, error) { return func() (struct {
-			UserId string
-			Role   string
+			UserId string `json:"user_id"`
+			Role   string `json:"role"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				UserId string
-				Role   string
+				UserId string `json:"user_id"`
+				Role   string `json:"role"`
 			}{}, err
 		}; var result struct {
-			UserId string
-			Role   string
+			UserId string `json:"user_id"`
+			Role   string `json:"role"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
 			return result, err
 		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3334,16 +3334,16 @@ func decodeProjectSummaryResult(value riffdb.Value) (ProjectSummaryResult, error
 			return nil, err
 		}
 		result.Project, err = func() (struct {
-			ProjectId string
-			Name      string
+			ProjectId string `json:"project_id"`
+			Name      string `json:"name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				ProjectId string
-				Name      string
+				ProjectId string `json:"project_id"`
+				Name      string `json:"name"`
 			}{}, err
 		}; var result struct {
-			ProjectId string
-			Name      string
+			ProjectId string `json:"project_id"`
+			Name      string `json:"name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "project_id"); if err != nil {
 			return result, err
 		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3361,27 +3361,27 @@ func decodeProjectSummaryResult(value riffdb.Value) (ProjectSummaryResult, error
 			return nil, err
 		}
 		result.RecentTickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			TicketId  string
-			Title     string
-			Status    TicketStatus
-			UpdatedAt riffdb.Instant
+			TicketId  string         `json:"ticket_id"`
+			Title     string         `json:"title"`
+			Status    TicketStatus   `json:"status"`
+			UpdatedAt riffdb.Instant `json:"updated_at"`
 		}, error) { return func() (struct {
-			TicketId  string
-			Title     string
-			Status    TicketStatus
-			UpdatedAt riffdb.Instant
+			TicketId  string         `json:"ticket_id"`
+			Title     string         `json:"title"`
+			Status    TicketStatus   `json:"status"`
+			UpdatedAt riffdb.Instant `json:"updated_at"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				TicketId  string
-				Title     string
-				Status    TicketStatus
-				UpdatedAt riffdb.Instant
+				TicketId  string         `json:"ticket_id"`
+				Title     string         `json:"title"`
+				Status    TicketStatus   `json:"status"`
+				UpdatedAt riffdb.Instant `json:"updated_at"`
 			}{}, err
 		}; var result struct {
-			TicketId  string
-			Title     string
-			Status    TicketStatus
-			UpdatedAt riffdb.Instant
+			TicketId  string         `json:"ticket_id"`
+			Title     string         `json:"title"`
+			Status    TicketStatus   `json:"status"`
+			UpdatedAt riffdb.Instant `json:"updated_at"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3475,28 +3475,28 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 			return nil, err
 		}
 		result.Ticket, err = func() (struct {
-			TicketId  string
-			ProjectId string
-			Title     string
-			Status    TicketStatus
-			CreatedAt riffdb.Instant
-			UpdatedAt riffdb.Instant
+			TicketId  string         `json:"ticket_id"`
+			ProjectId string         `json:"project_id"`
+			Title     string         `json:"title"`
+			Status    TicketStatus   `json:"status"`
+			CreatedAt riffdb.Instant `json:"created_at"`
+			UpdatedAt riffdb.Instant `json:"updated_at"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				TicketId  string
-				ProjectId string
-				Title     string
-				Status    TicketStatus
-				CreatedAt riffdb.Instant
-				UpdatedAt riffdb.Instant
+				TicketId  string         `json:"ticket_id"`
+				ProjectId string         `json:"project_id"`
+				Title     string         `json:"title"`
+				Status    TicketStatus   `json:"status"`
+				CreatedAt riffdb.Instant `json:"created_at"`
+				UpdatedAt riffdb.Instant `json:"updated_at"`
 			}{}, err
 		}; var result struct {
-			TicketId  string
-			ProjectId string
-			Title     string
-			Status    TicketStatus
-			CreatedAt riffdb.Instant
-			UpdatedAt riffdb.Instant
+			TicketId  string         `json:"ticket_id"`
+			ProjectId string         `json:"project_id"`
+			Title     string         `json:"title"`
+			Status    TicketStatus   `json:"status"`
+			CreatedAt riffdb.Instant `json:"created_at"`
+			UpdatedAt riffdb.Instant `json:"updated_at"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3530,16 +3530,16 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 			return nil, err
 		}
 		result.Project, err = func() (struct {
-			ProjectId string
-			Name      string
+			ProjectId string `json:"project_id"`
+			Name      string `json:"name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				ProjectId string
-				Name      string
+				ProjectId string `json:"project_id"`
+				Name      string `json:"name"`
 			}{}, err
 		}; var result struct {
-			ProjectId string
-			Name      string
+			ProjectId string `json:"project_id"`
+			Name      string `json:"name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "project_id"); if err != nil {
 			return result, err
 		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3557,16 +3557,16 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 			return nil, err
 		}
 		result.Organization, err = func() (struct {
-			OrganizationId string
-			Name           string
+			OrganizationId string `json:"organization_id"`
+			Name           string `json:"name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				OrganizationId string
-				Name           string
+				OrganizationId string `json:"organization_id"`
+				Name           string `json:"name"`
 			}{}, err
 		}; var result struct {
-			OrganizationId string
-			Name           string
+			OrganizationId string `json:"organization_id"`
+			Name           string `json:"name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil {
 			return result, err
 		}; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3584,16 +3584,16 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 			return nil, err
 		}
 		result.Reporter, err = func() (struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				UserId      string
-				DisplayName string
+				UserId      string `json:"user_id"`
+				DisplayName string `json:"display_name"`
 			}{}, err
 		}; var result struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
 			return result, err
 		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3611,19 +3611,19 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 			return nil, err
 		}
 		result.Assignee, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}, error) { return func() (struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				UserId      string
-				DisplayName string
+				UserId      string `json:"user_id"`
+				DisplayName string `json:"display_name"`
 			}{}, err
 		}; var result struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
 			return result, err
 		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3641,27 +3641,27 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 			return nil, err
 		}
 		result.Comments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}, error) { return func() (struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				CommentId string
-				Body      string
-				AuthorId  string
-				CreatedAt riffdb.Instant
+				CommentId string         `json:"comment_id"`
+				Body      string         `json:"body"`
+				AuthorId  string         `json:"author_id"`
+				CreatedAt riffdb.Instant `json:"created_at"`
 			}{}, err
 		}; var result struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "comment_id"); if err != nil {
 			return result, err
 		}; result.CommentId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3687,19 +3687,19 @@ func decodeTicketPageResult(value riffdb.Value) (TicketPageResult, error) {
 			return nil, err
 		}
 		result.Labels, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			LabelId string
-			Name    string
+			LabelId string `json:"label_id"`
+			Name    string `json:"name"`
 		}, error) { return func() (struct {
-			LabelId string
-			Name    string
+			LabelId string `json:"label_id"`
+			Name    string `json:"name"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				LabelId string
-				Name    string
+				LabelId string `json:"label_id"`
+				Name    string `json:"name"`
 			}{}, err
 		}; var result struct {
-			LabelId string
-			Name    string
+			LabelId string `json:"label_id"`
+			Name    string `json:"name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil {
 			return result, err
 		}; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3787,28 +3787,28 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 			return nil, err
 		}
 		result.Ticket, err = func() (struct {
-			TicketId  string
-			ProjectId string
-			Title     string
-			Status    TicketStatus
-			CreatedAt riffdb.Instant
-			UpdatedAt riffdb.Instant
+			TicketId  string         `json:"ticket_id"`
+			ProjectId string         `json:"project_id"`
+			Title     string         `json:"title"`
+			Status    TicketStatus   `json:"status"`
+			CreatedAt riffdb.Instant `json:"created_at"`
+			UpdatedAt riffdb.Instant `json:"updated_at"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				TicketId  string
-				ProjectId string
-				Title     string
-				Status    TicketStatus
-				CreatedAt riffdb.Instant
-				UpdatedAt riffdb.Instant
+				TicketId  string         `json:"ticket_id"`
+				ProjectId string         `json:"project_id"`
+				Title     string         `json:"title"`
+				Status    TicketStatus   `json:"status"`
+				CreatedAt riffdb.Instant `json:"created_at"`
+				UpdatedAt riffdb.Instant `json:"updated_at"`
 			}{}, err
 		}; var result struct {
-			TicketId  string
-			ProjectId string
-			Title     string
-			Status    TicketStatus
-			CreatedAt riffdb.Instant
-			UpdatedAt riffdb.Instant
+			TicketId  string         `json:"ticket_id"`
+			ProjectId string         `json:"project_id"`
+			Title     string         `json:"title"`
+			Status    TicketStatus   `json:"status"`
+			CreatedAt riffdb.Instant `json:"created_at"`
+			UpdatedAt riffdb.Instant `json:"updated_at"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "ticket_id"); if err != nil {
 			return result, err
 		}; result.TicketId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3842,16 +3842,16 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 			return nil, err
 		}
 		result.Project, err = func() (struct {
-			ProjectId string
-			Name      string
+			ProjectId string `json:"project_id"`
+			Name      string `json:"name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				ProjectId string
-				Name      string
+				ProjectId string `json:"project_id"`
+				Name      string `json:"name"`
 			}{}, err
 		}; var result struct {
-			ProjectId string
-			Name      string
+			ProjectId string `json:"project_id"`
+			Name      string `json:"name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "project_id"); if err != nil {
 			return result, err
 		}; result.ProjectId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3869,16 +3869,16 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 			return nil, err
 		}
 		result.Organization, err = func() (struct {
-			OrganizationId string
-			Name           string
+			OrganizationId string `json:"organization_id"`
+			Name           string `json:"name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				OrganizationId string
-				Name           string
+				OrganizationId string `json:"organization_id"`
+				Name           string `json:"name"`
 			}{}, err
 		}; var result struct {
-			OrganizationId string
-			Name           string
+			OrganizationId string `json:"organization_id"`
+			Name           string `json:"name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil {
 			return result, err
 		}; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3896,16 +3896,16 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 			return nil, err
 		}
 		result.Reporter, err = func() (struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}, error) { fields, err := riffdb.RecordFields(raw); if err != nil {
 			return struct {
-				UserId      string
-				DisplayName string
+				UserId      string `json:"user_id"`
+				DisplayName string `json:"display_name"`
 			}{}, err
 		}; var result struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
 			return result, err
 		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3923,19 +3923,19 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 			return nil, err
 		}
 		result.Assignee, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}, error) { return func() (struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				UserId      string
-				DisplayName string
+				UserId      string `json:"user_id"`
+				DisplayName string `json:"display_name"`
 			}{}, err
 		}; var result struct {
-			UserId      string
-			DisplayName string
+			UserId      string `json:"user_id"`
+			DisplayName string `json:"display_name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "user_id"); if err != nil {
 			return result, err
 		}; result.UserId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3953,27 +3953,27 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 			return nil, err
 		}
 		result.Comments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}, error) { return func() (struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				CommentId string
-				Body      string
-				AuthorId  string
-				CreatedAt riffdb.Instant
+				CommentId string         `json:"comment_id"`
+				Body      string         `json:"body"`
+				AuthorId  string         `json:"author_id"`
+				CreatedAt riffdb.Instant `json:"created_at"`
 			}{}, err
 		}; var result struct {
-			CommentId string
-			Body      string
-			AuthorId  string
-			CreatedAt riffdb.Instant
+			CommentId string         `json:"comment_id"`
+			Body      string         `json:"body"`
+			AuthorId  string         `json:"author_id"`
+			CreatedAt riffdb.Instant `json:"created_at"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "comment_id"); if err != nil {
 			return result, err
 		}; result.CommentId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -3999,19 +3999,19 @@ func decodeTicketPagePagedResult(value riffdb.Value) (TicketPagePagedResult, err
 			return nil, err
 		}
 		result.Labels, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			LabelId string
-			Name    string
+			LabelId string `json:"label_id"`
+			Name    string `json:"name"`
 		}, error) { return func() (struct {
-			LabelId string
-			Name    string
+			LabelId string `json:"label_id"`
+			Name    string `json:"name"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				LabelId string
-				Name    string
+				LabelId string `json:"label_id"`
+				Name    string `json:"name"`
 			}{}, err
 		}; var result struct {
-			LabelId string
-			Name    string
+			LabelId string `json:"label_id"`
+			Name    string `json:"name"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "label_id"); if err != nil {
 			return result, err
 		}; result.LabelId, err = riffdb.UUIDValue(raw); if err != nil {
@@ -4139,43 +4139,43 @@ func decodeTicketQueueResult(value riffdb.Value) (TicketQueueResult, error) {
 			return nil, err
 		}
 		result.Tickets, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct {
-			OrganizationId string
-			TicketId       string
-			ProjectId      string
-			Title          string
-			Status         TicketStatus
-			UpdatedAt      riffdb.Instant
-			ReporterId     string
-			AssigneeId     string
+			OrganizationId string         `json:"organization_id"`
+			TicketId       string         `json:"ticket_id"`
+			ProjectId      string         `json:"project_id"`
+			Title          string         `json:"title"`
+			Status         TicketStatus   `json:"status"`
+			UpdatedAt      riffdb.Instant `json:"updated_at"`
+			ReporterId     string         `json:"reporter_id"`
+			AssigneeId     string         `json:"assignee_id"`
 		}, error) { return func() (struct {
-			OrganizationId string
-			TicketId       string
-			ProjectId      string
-			Title          string
-			Status         TicketStatus
-			UpdatedAt      riffdb.Instant
-			ReporterId     string
-			AssigneeId     string
+			OrganizationId string         `json:"organization_id"`
+			TicketId       string         `json:"ticket_id"`
+			ProjectId      string         `json:"project_id"`
+			Title          string         `json:"title"`
+			Status         TicketStatus   `json:"status"`
+			UpdatedAt      riffdb.Instant `json:"updated_at"`
+			ReporterId     string         `json:"reporter_id"`
+			AssigneeId     string         `json:"assignee_id"`
 		}, error) { fields, err := riffdb.RecordFields(item); if err != nil {
 			return struct {
-				OrganizationId string
-				TicketId       string
-				ProjectId      string
-				Title          string
-				Status         TicketStatus
-				UpdatedAt      riffdb.Instant
-				ReporterId     string
-				AssigneeId     string
+				OrganizationId string         `json:"organization_id"`
+				TicketId       string         `json:"ticket_id"`
+				ProjectId      string         `json:"project_id"`
+				Title          string         `json:"title"`
+				Status         TicketStatus   `json:"status"`
+				UpdatedAt      riffdb.Instant `json:"updated_at"`
+				ReporterId     string         `json:"reporter_id"`
+				AssigneeId     string         `json:"assignee_id"`
 			}{}, err
 		}; var result struct {
-			OrganizationId string
-			TicketId       string
-			ProjectId      string
-			Title          string
-			Status         TicketStatus
-			UpdatedAt      riffdb.Instant
-			ReporterId     string
-			AssigneeId     string
+			OrganizationId string         `json:"organization_id"`
+			TicketId       string         `json:"ticket_id"`
+			ProjectId      string         `json:"project_id"`
+			Title          string         `json:"title"`
+			Status         TicketStatus   `json:"status"`
+			UpdatedAt      riffdb.Instant `json:"updated_at"`
+			ReporterId     string         `json:"reporter_id"`
+			AssigneeId     string         `json:"assignee_id"`
 		}; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil {
 			return result, err
 		}; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil {

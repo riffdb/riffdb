@@ -37,6 +37,15 @@ pub(crate) struct NormalCredential {
     pub(crate) file: Option<PathBuf>,
 }
 
+pub(crate) fn credential_from_file(
+    path: &Path,
+    database: riffdb_types::DatabaseAlias,
+) -> Result<CallMetadata, CredentialError> {
+    let credential = load_protected_bearer_credential_diagnosed(path)
+        .map_err(|failure| CredentialError::File(failure.cause()))?;
+    Ok(CallMetadata::authenticated(credential).with_database(database))
+}
+
 pub(crate) fn normal_credential(
     config: &EffectiveConfig,
     environment: &dyn Environment,

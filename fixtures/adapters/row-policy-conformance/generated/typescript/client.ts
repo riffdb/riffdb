@@ -210,6 +210,10 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type RunState = "Running" | "Finished";
+export type Visibility = "Group" | "Public" | "Private";
+export type DocumentState = "Draft" | "Published";
+
 export const DOCUMENT_SUMMARY_QUERY_PLAN_HASH = "8d34de5a87b8e5c43a367c18777b17cf4ad9d56ad6ae16a28e42f7fbfc19dc8c" as const;
 export interface DocumentSummaryParams {
   readonly organization_id: string;
@@ -217,7 +221,7 @@ export interface DocumentSummaryParams {
 
 export interface DocumentSummaryFound {
   readonly outcome: "Found";
-  readonly summary: ReadonlyArray<{ readonly state: string; readonly document_count: bigint }>;
+  readonly summary: ReadonlyArray<{ readonly state: DocumentState; readonly document_count: bigint }>;
 }
 
 export type DocumentSummaryResult = DocumentSummaryFound;
@@ -244,7 +248,7 @@ export interface GetDocumentParams {
 
 export interface GetDocumentFound {
   readonly outcome: "Found";
-  readonly document: { readonly document_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: string; readonly state: string; readonly title: string; readonly body: string };
+  readonly document: { readonly document_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: Visibility; readonly state: DocumentState; readonly title: string; readonly body: string };
 }
 
 export interface GetDocumentNotFound {
@@ -278,7 +282,7 @@ export interface ListDocumentsParams {
 
 export interface ListDocumentsFound {
   readonly outcome: "Found";
-  readonly documents: ReadonlyArray<{ readonly document_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: string; readonly state: string; readonly title: string; readonly body: string }>;
+  readonly documents: ReadonlyArray<{ readonly document_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: Visibility; readonly state: DocumentState; readonly title: string; readonly body: string }>;
 }
 
 export type ListDocumentsResult = ListDocumentsFound;
@@ -304,7 +308,7 @@ export interface ListDraftDocumentsParams {
 
 export interface ListDraftDocumentsFound {
   readonly outcome: "Found";
-  readonly documents: ReadonlyArray<{ readonly document_id: string; readonly title: string; readonly visibility: string; readonly state: string }>;
+  readonly documents: ReadonlyArray<{ readonly document_id: string; readonly title: string; readonly visibility: Visibility; readonly state: DocumentState }>;
 }
 
 export type ListDraftDocumentsResult = ListDraftDocumentsFound;
@@ -330,7 +334,7 @@ export interface ListExperimentsParams {
 
 export interface ListExperimentsFound {
   readonly outcome: "Found";
-  readonly experiments: ReadonlyArray<{ readonly experiment_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: string; readonly name: string }>;
+  readonly experiments: ReadonlyArray<{ readonly experiment_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: Visibility; readonly name: string }>;
 }
 
 export type ListExperimentsResult = ListExperimentsFound;
@@ -384,7 +388,7 @@ export interface RunPageParams {
 
 export interface RunPageFound {
   readonly outcome: "Found";
-  readonly run: { readonly run_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: string; readonly state: string };
+  readonly run: { readonly run_id: string; readonly owner_id: string; readonly group_id: string | null; readonly visibility: Visibility; readonly state: RunState };
   readonly metrics: ReadonlyArray<{ readonly metric_id: string; readonly name: string; readonly value_micros: bigint }>;
   readonly artifacts: ReadonlyArray<{ readonly artifact_id: string; readonly path: string }>;
 }
@@ -421,7 +425,7 @@ export interface SearchDocumentsParams {
 
 export interface SearchDocumentsFound {
   readonly outcome: "Found";
-  readonly documents: ReadonlyArray<{ readonly document_id: string; readonly title: string; readonly visibility: string; readonly state: string }>;
+  readonly documents: ReadonlyArray<{ readonly document_id: string; readonly title: string; readonly visibility: Visibility; readonly state: DocumentState }>;
 }
 
 export type SearchDocumentsResult = SearchDocumentsFound;
@@ -447,7 +451,7 @@ export interface AttemptDocumentTransferInput {
   readonly organization_id: string;
 }
 
-export type AttemptDocumentTransferOutcome = { readonly outcome: "DocumentMissing" } | { readonly outcome: "DocumentTransferred"; readonly document: { readonly body: string; readonly state: string; readonly title: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: string; readonly document_id: string; readonly organization_id: string } };
+export type AttemptDocumentTransferOutcome = { readonly outcome: "DocumentMissing" } | { readonly outcome: "DocumentTransferred"; readonly document: { readonly body: string; readonly state: DocumentState; readonly title: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: Visibility; readonly document_id: string; readonly organization_id: string } };
 
 export function isAttemptDocumentTransferDocumentMissing(value: AttemptDocumentTransferOutcome): value is Extract<AttemptDocumentTransferOutcome, { readonly outcome: "DocumentMissing" }> {
   return value.outcome === "DocumentMissing";
@@ -467,12 +471,12 @@ export function attemptDocumentTransfer(input: AttemptDocumentTransferInput): Co
 export interface ChangeDocumentAccessInput {
   readonly group_id?: string | null;
   readonly request_id: string;
-  readonly visibility: string;
+  readonly visibility: Visibility;
   readonly document_id: string;
   readonly organization_id: string;
 }
 
-export type ChangeDocumentAccessOutcome = { readonly outcome: "DocumentMissing" } | { readonly outcome: "DocumentAccessChanged"; readonly document: { readonly body: string; readonly state: string; readonly title: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: string; readonly document_id: string; readonly organization_id: string } };
+export type ChangeDocumentAccessOutcome = { readonly outcome: "DocumentMissing" } | { readonly outcome: "DocumentAccessChanged"; readonly document: { readonly body: string; readonly state: DocumentState; readonly title: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: Visibility; readonly document_id: string; readonly organization_id: string } };
 
 export function isChangeDocumentAccessDocumentMissing(value: ChangeDocumentAccessOutcome): value is Extract<ChangeDocumentAccessOutcome, { readonly outcome: "DocumentMissing" }> {
   return value.outcome === "DocumentMissing";
@@ -495,13 +499,13 @@ export interface CreateArtifactInput {
   readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
-  readonly visibility: string;
+  readonly visibility: Visibility;
   readonly artifact_id: string;
   readonly experiment_id: string;
   readonly organization_id: string;
 }
 
-export type CreateArtifactOutcome = { readonly outcome: "ArtifactExists" } | { readonly outcome: "ArtifactCreated"; readonly artifact: { readonly path: string; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: string; readonly artifact_id: string; readonly experiment_id: string; readonly organization_id: string } };
+export type CreateArtifactOutcome = { readonly outcome: "ArtifactExists" } | { readonly outcome: "ArtifactCreated"; readonly artifact: { readonly path: string; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: Visibility; readonly artifact_id: string; readonly experiment_id: string; readonly organization_id: string } };
 
 export function isCreateArtifactArtifactExists(value: CreateArtifactOutcome): value is Extract<CreateArtifactOutcome, { readonly outcome: "ArtifactExists" }> {
   return value.outcome === "ArtifactExists";
@@ -520,17 +524,17 @@ export function createArtifact(input: CreateArtifactInput): CommandRequest<Creat
 
 export interface CreateDocumentInput {
   readonly body: string;
-  readonly state: string;
+  readonly state: DocumentState;
   readonly title: string;
   readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
-  readonly visibility: string;
+  readonly visibility: Visibility;
   readonly document_id: string;
   readonly organization_id: string;
 }
 
-export type CreateDocumentOutcome = { readonly outcome: "DocumentExists" } | { readonly outcome: "DocumentCreated"; readonly document: { readonly body: string; readonly state: string; readonly title: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: string; readonly document_id: string; readonly organization_id: string } };
+export type CreateDocumentOutcome = { readonly outcome: "DocumentExists" } | { readonly outcome: "DocumentCreated"; readonly document: { readonly body: string; readonly state: DocumentState; readonly title: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: Visibility; readonly document_id: string; readonly organization_id: string } };
 
 export function isCreateDocumentDocumentExists(value: CreateDocumentOutcome): value is Extract<CreateDocumentOutcome, { readonly outcome: "DocumentExists" }> {
   return value.outcome === "DocumentExists";
@@ -552,12 +556,12 @@ export interface CreateExperimentInput {
   readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
-  readonly visibility: string;
+  readonly visibility: Visibility;
   readonly experiment_id: string;
   readonly organization_id: string;
 }
 
-export type CreateExperimentOutcome = { readonly outcome: "ExperimentExists" } | { readonly outcome: "ExperimentCreated"; readonly experiment: { readonly name: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: string; readonly experiment_id: string; readonly organization_id: string } };
+export type CreateExperimentOutcome = { readonly outcome: "ExperimentExists" } | { readonly outcome: "ExperimentCreated"; readonly experiment: { readonly name: string; readonly group_id: string | null; readonly owner_id: string; readonly visibility: Visibility; readonly experiment_id: string; readonly organization_id: string } };
 
 export function isCreateExperimentExperimentExists(value: CreateExperimentOutcome): value is Extract<CreateExperimentOutcome, { readonly outcome: "ExperimentExists" }> {
   return value.outcome === "ExperimentExists";
@@ -575,17 +579,17 @@ export function createExperiment(input: CreateExperimentInput): CommandRequest<C
 }
 
 export interface CreateRunInput {
-  readonly state: string;
+  readonly state: RunState;
   readonly run_id: string;
   readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
-  readonly visibility: string;
+  readonly visibility: Visibility;
   readonly experiment_id: string;
   readonly organization_id: string;
 }
 
-export type CreateRunOutcome = { readonly outcome: "RunExists" } | { readonly outcome: "RunCreated"; readonly run: { readonly state: string; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly revision: bigint; readonly visibility: string; readonly experiment_id: string; readonly organization_id: string } };
+export type CreateRunOutcome = { readonly outcome: "RunExists" } | { readonly outcome: "RunCreated"; readonly run: { readonly state: RunState; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly revision: bigint; readonly visibility: Visibility; readonly experiment_id: string; readonly organization_id: string } };
 
 export function isCreateRunRunExists(value: CreateRunOutcome): value is Extract<CreateRunOutcome, { readonly outcome: "RunExists" }> {
   return value.outcome === "RunExists";
@@ -610,7 +614,7 @@ export interface FinishRunInput {
   readonly expected_revision: bigint;
 }
 
-export type FinishRunOutcome = { readonly outcome: "RunMissing" } | { readonly outcome: "FinishStale" } | { readonly outcome: "RunFinished"; readonly run: { readonly state: string; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly revision: bigint; readonly visibility: string; readonly experiment_id: string; readonly organization_id: string } } | { readonly outcome: "FinishIllegal" };
+export type FinishRunOutcome = { readonly outcome: "RunMissing" } | { readonly outcome: "FinishStale" } | { readonly outcome: "RunFinished"; readonly run: { readonly state: RunState; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly revision: bigint; readonly visibility: Visibility; readonly experiment_id: string; readonly organization_id: string } } | { readonly outcome: "FinishIllegal" };
 
 export function isFinishRunRunMissing(value: FinishRunOutcome): value is Extract<FinishRunOutcome, { readonly outcome: "RunMissing" }> {
   return value.outcome === "RunMissing";
@@ -642,13 +646,13 @@ export interface LogMetricInput {
   readonly owner_id: string;
   readonly metric_id: string;
   readonly request_id: string;
-  readonly visibility: string;
+  readonly visibility: Visibility;
   readonly value_micros: bigint;
   readonly experiment_id: string;
   readonly organization_id: string;
 }
 
-export type LogMetricOutcome = { readonly outcome: "MetricExists" } | { readonly outcome: "MetricLogged"; readonly metric: { readonly name: string; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly metric_id: string; readonly visibility: string; readonly value_micros: bigint; readonly experiment_id: string; readonly organization_id: string } };
+export type LogMetricOutcome = { readonly outcome: "MetricExists" } | { readonly outcome: "MetricLogged"; readonly metric: { readonly name: string; readonly run_id: string; readonly group_id: string | null; readonly owner_id: string; readonly metric_id: string; readonly visibility: Visibility; readonly value_micros: bigint; readonly experiment_id: string; readonly organization_id: string } };
 
 export function isLogMetricMetricExists(value: LogMetricOutcome): value is Extract<LogMetricOutcome, { readonly outcome: "MetricExists" }> {
   return value.outcome === "MetricExists";

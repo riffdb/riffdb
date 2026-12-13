@@ -32,48 +32,48 @@ const (
 )
 
 type User struct {
-	Email string
-	UserId string
-	OrganizationId string
+	Email string `json:"email"`
+	UserId string `json:"user_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type Account struct {
-	UserId string
-	Provider string
-	AccountId string
-	OrganizationId string
-	ProviderAccountId string
+	UserId string `json:"user_id"`
+	Provider string `json:"provider"`
+	AccountId string `json:"account_id"`
+	OrganizationId string `json:"organization_id"`
+	ProviderAccountId string `json:"provider_account_id"`
 }
 
 type Session struct {
-	State SessionState
-	UserId string
-	ExpiresAt riffdb.Instant
-	SessionId string
-	TokenDigest string
-	OrganizationId string
+	State SessionState `json:"state"`
+	UserId string `json:"user_id"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	SessionId string `json:"session_id"`
+	TokenDigest string `json:"token_digest"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type SignupGraphInput struct {
-	Email string
-	UserId string
-	Provider string
-	AccountId string
-	ExpiresAt riffdb.Instant
-	SessionId string
-	TokenDigest string
-	OrganizationId string
-	ProviderAccountId string
+	Email string `json:"email"`
+	UserId string `json:"user_id"`
+	Provider string `json:"provider"`
+	AccountId string `json:"account_id"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	SessionId string `json:"session_id"`
+	TokenDigest string `json:"token_digest"`
+	OrganizationId string `json:"organization_id"`
+	ProviderAccountId string `json:"provider_account_id"`
 }
 
 type VerificationToken struct {
-	UserId string
-	Consumed bool
-	IssuedAt riffdb.Instant
-	ExpiresAt riffdb.Instant
-	TokenDigest string
-	OrganizationId string
-	VerificationTokenId string
+	UserId string `json:"user_id"`
+	Consumed bool `json:"consumed"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	TokenDigest string `json:"token_digest"`
+	OrganizationId string `json:"organization_id"`
+	VerificationTokenId string `json:"verification_token_id"`
 }
 
 var GetSessionSecretOutputs = []QuerySecretOutput{
@@ -81,15 +81,15 @@ var GetSessionSecretOutputs = []QuerySecretOutput{
 }
 
 type GetSessionParams struct {
-	OrganizationId string
-	UserId string
-	SessionId string
+	OrganizationId string `json:"organization_id"`
+	UserId string `json:"user_id"`
+	SessionId string `json:"session_id"`
 }
 
 type GetSessionResult interface { isGetSessionResult() }
 type GetSessionFound struct {
-	Outcome string
-	Session struct { OrganizationId string; UserId string; SessionId string; State SessionState; TokenDigest string; ExpiresAt riffdb.Instant }
+	Outcome string `json:"outcome"`
+	Session struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` } `json:"session"`
 }
 func (GetSessionFound) isGetSessionResult() {}
 func IsGetSessionFound(value GetSessionResult) (GetSessionFound, bool) { branch, ok := value.(GetSessionFound); return branch, ok }
@@ -98,7 +98,7 @@ func (GetSessionFound) String() string { return "GetSessionFound{<secret outputs
 func (GetSessionFound) GoString() string { return "GetSessionFound{<secret outputs redacted>}" }
 
 type GetSessionMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (GetSessionMissing) isGetSessionResult() {}
 func IsGetSessionMissing(value GetSessionResult) (GetSessionMissing, bool) { branch, ok := value.(GetSessionMissing); return branch, ok }
@@ -108,137 +108,137 @@ func (GetSessionMissing) GoString() string { return "GetSessionMissing{<secret o
 
 func UnwrapGetSessionFound(value GetSessionResult) (GetSessionFound, error) { if branch, ok := value.(GetSessionFound); ok { return branch, nil }; return GetSessionFound{}, errors.New("expected GetSession outcome found") }
 type GetUserParams struct {
-	OrganizationId string
-	UserId string
+	OrganizationId string `json:"organization_id"`
+	UserId string `json:"user_id"`
 }
 
 type GetUserResult interface { isGetUserResult() }
 type GetUserFound struct {
-	Outcome string
-	User struct { OrganizationId string; UserId string; Email string }
+	Outcome string `json:"outcome"`
+	User struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` } `json:"user"`
 }
 func (GetUserFound) isGetUserResult() {}
 func IsGetUserFound(value GetUserResult) (GetUserFound, bool) { branch, ok := value.(GetUserFound); return branch, ok }
 
 type GetUserMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (GetUserMissing) isGetUserResult() {}
 func IsGetUserMissing(value GetUserResult) (GetUserMissing, bool) { branch, ok := value.(GetUserMissing); return branch, ok }
 
 func UnwrapGetUserFound(value GetUserResult) (GetUserFound, error) { if branch, ok := value.(GetUserFound); ok { return branch, nil }; return GetUserFound{}, errors.New("expected GetUser outcome found") }
 type ConsumeVerificationTokenInput struct {
-	UserId string
-	RequestId string
-	OrganizationId string
-	VerificationTokenId string
+	UserId string `json:"user_id"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
+	VerificationTokenId string `json:"verification_token_id"`
 }
 type ConsumeVerificationTokenOutcome interface { isConsumeVerificationTokenOutcome() }
 type ConsumeVerificationTokenVerificationTokenExpired struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ConsumeVerificationTokenVerificationTokenExpired) isConsumeVerificationTokenOutcome() {}
 func IsConsumeVerificationTokenVerificationTokenExpired(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenExpired, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenExpired); return branch, ok }
 
 type ConsumeVerificationTokenVerificationTokenMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ConsumeVerificationTokenVerificationTokenMissing) isConsumeVerificationTokenOutcome() {}
 func IsConsumeVerificationTokenVerificationTokenMissing(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenMissing, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenMissing); return branch, ok }
 
 type ConsumeVerificationTokenVerificationTokenConsumed struct {
-	Outcome string
-	UserId string
-	VerificationTokenId string
+	Outcome string `json:"outcome"`
+	UserId string `json:"user_id"`
+	VerificationTokenId string `json:"verification_token_id"`
 }
 func (ConsumeVerificationTokenVerificationTokenConsumed) isConsumeVerificationTokenOutcome() {}
 func IsConsumeVerificationTokenVerificationTokenConsumed(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenConsumed, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenConsumed); return branch, ok }
 
 type ConsumeVerificationTokenVerificationTokenAlreadyConsumed struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ConsumeVerificationTokenVerificationTokenAlreadyConsumed) isConsumeVerificationTokenOutcome() {}
 func IsConsumeVerificationTokenVerificationTokenAlreadyConsumed(value ConsumeVerificationTokenOutcome) (ConsumeVerificationTokenVerificationTokenAlreadyConsumed, bool) { branch, ok := value.(ConsumeVerificationTokenVerificationTokenAlreadyConsumed); return branch, ok }
 
 type CreateUserAccountSessionsInput struct {
-	Signups []SignupGraphInput
-	RequestId string
+	Signups []SignupGraphInput `json:"signups"`
+	RequestId string `json:"request_id"`
 }
 type CreateUserAccountSessionsOutcome interface { isCreateUserAccountSessionsOutcome() }
 type CreateUserAccountSessionsSignupUserExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateUserAccountSessionsSignupUserExists) isCreateUserAccountSessionsOutcome() {}
 func IsCreateUserAccountSessionsSignupUserExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupUserExists, bool) { branch, ok := value.(CreateUserAccountSessionsSignupUserExists); return branch, ok }
 
 type CreateUserAccountSessionsSignupAccountExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateUserAccountSessionsSignupAccountExists) isCreateUserAccountSessionsOutcome() {}
 func IsCreateUserAccountSessionsSignupAccountExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupAccountExists, bool) { branch, ok := value.(CreateUserAccountSessionsSignupAccountExists); return branch, ok }
 
 type CreateUserAccountSessionsSignupSessionExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateUserAccountSessionsSignupSessionExists) isCreateUserAccountSessionsOutcome() {}
 func IsCreateUserAccountSessionsSignupSessionExists(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsSignupSessionExists, bool) { branch, ok := value.(CreateUserAccountSessionsSignupSessionExists); return branch, ok }
 
 type CreateUserAccountSessionsUserAccountSessionsCreated struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateUserAccountSessionsUserAccountSessionsCreated) isCreateUserAccountSessionsOutcome() {}
 func IsCreateUserAccountSessionsUserAccountSessionsCreated(value CreateUserAccountSessionsOutcome) (CreateUserAccountSessionsUserAccountSessionsCreated, bool) { branch, ok := value.(CreateUserAccountSessionsUserAccountSessionsCreated); return branch, ok }
 
 type DeleteUsersInput struct {
-	UserIds []string
-	RequestId string
-	OrganizationId string
+	UserIds []string `json:"user_ids"`
+	RequestId string `json:"request_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type DeleteUsersOutcome interface { isDeleteUsersOutcome() }
 type DeleteUsersDeleteUserMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (DeleteUsersDeleteUserMissing) isDeleteUsersOutcome() {}
 func IsDeleteUsersDeleteUserMissing(value DeleteUsersOutcome) (DeleteUsersDeleteUserMissing, bool) { branch, ok := value.(DeleteUsersDeleteUserMissing); return branch, ok }
 
 type DeleteUsersUserAccountsDeleted struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (DeleteUsersUserAccountsDeleted) isDeleteUsersOutcome() {}
 func IsDeleteUsersUserAccountsDeleted(value DeleteUsersOutcome) (DeleteUsersUserAccountsDeleted, bool) { branch, ok := value.(DeleteUsersUserAccountsDeleted); return branch, ok }
 
 type DeleteUsersCascadeLimitExceeded struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (DeleteUsersCascadeLimitExceeded) isDeleteUsersOutcome() {}
 func IsDeleteUsersCascadeLimitExceeded(value DeleteUsersOutcome) (DeleteUsersCascadeLimitExceeded, bool) { branch, ok := value.(DeleteUsersCascadeLimitExceeded); return branch, ok }
 
 type IssueVerificationTokenInput struct {
-	UserId string
-	ExpiresAt riffdb.Instant
-	RequestId string
-	TokenDigest string
-	OrganizationId string
-	VerificationTokenId string
+	UserId string `json:"user_id"`
+	ExpiresAt riffdb.Instant `json:"expires_at"`
+	RequestId string `json:"request_id"`
+	TokenDigest string `json:"token_digest"`
+	OrganizationId string `json:"organization_id"`
+	VerificationTokenId string `json:"verification_token_id"`
 }
 type IssueVerificationTokenOutcome interface { isIssueVerificationTokenOutcome() }
 type IssueVerificationTokenVerificationTokenExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (IssueVerificationTokenVerificationTokenExists) isIssueVerificationTokenOutcome() {}
 func IsIssueVerificationTokenVerificationTokenExists(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenExists, bool) { branch, ok := value.(IssueVerificationTokenVerificationTokenExists); return branch, ok }
 
 type IssueVerificationTokenVerificationTokenIssued struct {
-	Outcome string
-	IssuedAt riffdb.Instant
-	IssuanceId string
-	VerificationTokenId string
+	Outcome string `json:"outcome"`
+	IssuedAt riffdb.Instant `json:"issued_at"`
+	IssuanceId string `json:"issuance_id"`
+	VerificationTokenId string `json:"verification_token_id"`
 }
 func (IssueVerificationTokenVerificationTokenIssued) isIssueVerificationTokenOutcome() {}
 func IsIssueVerificationTokenVerificationTokenIssued(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenIssued, bool) { branch, ok := value.(IssueVerificationTokenVerificationTokenIssued); return branch, ok }
 
 type IssueVerificationTokenVerificationTokenUserMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (IssueVerificationTokenVerificationTokenUserMissing) isIssueVerificationTokenOutcome() {}
 func IsIssueVerificationTokenVerificationTokenUserMissing(value IssueVerificationTokenOutcome) (IssueVerificationTokenVerificationTokenUserMissing, bool) { branch, ok := value.(IssueVerificationTokenVerificationTokenUserMissing); return branch, ok }
@@ -248,17 +248,17 @@ var RefreshSessionSecretOutputs = []struct { Outcome, Field, Entity, SourceField
 }
 
 type RefreshSessionInput struct {
-	UserId string
-	RequestId string
-	SessionId string
-	OrganizationId string
-	ExpectedRevision uint64
-	SuccessorTokenDigest string
+	UserId string `json:"user_id"`
+	RequestId string `json:"request_id"`
+	SessionId string `json:"session_id"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
+	SuccessorTokenDigest string `json:"successor_token_digest"`
 }
 type RefreshSessionOutcome interface { isRefreshSessionOutcome() }
 type RefreshSessionSessionRefreshed struct {
-	Outcome string
-	Session Session
+	Outcome string `json:"outcome"`
+	Session Session `json:"session"`
 }
 func (RefreshSessionSessionRefreshed) isRefreshSessionOutcome() {}
 func IsRefreshSessionSessionRefreshed(value RefreshSessionOutcome) (RefreshSessionSessionRefreshed, bool) { branch, ok := value.(RefreshSessionSessionRefreshed); return branch, ok }
@@ -267,25 +267,25 @@ func (RefreshSessionSessionRefreshed) String() string { return "RefreshSessionSe
 func (RefreshSessionSessionRefreshed) GoString() string { return "RefreshSessionSessionRefreshed{<secret outputs redacted>}" }
 
 type RefreshSessionRefreshSessionStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RefreshSessionRefreshSessionStale) isRefreshSessionOutcome() {}
 func IsRefreshSessionRefreshSessionStale(value RefreshSessionOutcome) (RefreshSessionRefreshSessionStale, bool) { branch, ok := value.(RefreshSessionRefreshSessionStale); return branch, ok }
 
 type RefreshSessionRefreshSessionExpired struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RefreshSessionRefreshSessionExpired) isRefreshSessionOutcome() {}
 func IsRefreshSessionRefreshSessionExpired(value RefreshSessionOutcome) (RefreshSessionRefreshSessionExpired, bool) { branch, ok := value.(RefreshSessionRefreshSessionExpired); return branch, ok }
 
 type RefreshSessionRefreshSessionMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RefreshSessionRefreshSessionMissing) isRefreshSessionOutcome() {}
 func IsRefreshSessionRefreshSessionMissing(value RefreshSessionOutcome) (RefreshSessionRefreshSessionMissing, bool) { branch, ok := value.(RefreshSessionRefreshSessionMissing); return branch, ok }
 
 type RefreshSessionRefreshSessionRevoked struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RefreshSessionRefreshSessionRevoked) isRefreshSessionOutcome() {}
 func IsRefreshSessionRefreshSessionRevoked(value RefreshSessionOutcome) (RefreshSessionRefreshSessionRevoked, bool) { branch, ok := value.(RefreshSessionRefreshSessionRevoked); return branch, ok }
@@ -295,16 +295,16 @@ var RevokeSessionSecretOutputs = []struct { Outcome, Field, Entity, SourceField 
 }
 
 type RevokeSessionInput struct {
-	UserId string
-	RequestId string
-	SessionId string
-	OrganizationId string
-	ExpectedRevision uint64
+	UserId string `json:"user_id"`
+	RequestId string `json:"request_id"`
+	SessionId string `json:"session_id"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type RevokeSessionOutcome interface { isRevokeSessionOutcome() }
 type RevokeSessionSessionRevoked struct {
-	Outcome string
-	Session Session
+	Outcome string `json:"outcome"`
+	Session Session `json:"session"`
 }
 func (RevokeSessionSessionRevoked) isRevokeSessionOutcome() {}
 func IsRevokeSessionSessionRevoked(value RevokeSessionOutcome) (RevokeSessionSessionRevoked, bool) { branch, ok := value.(RevokeSessionSessionRevoked); return branch, ok }
@@ -313,19 +313,19 @@ func (RevokeSessionSessionRevoked) String() string { return "RevokeSessionSessio
 func (RevokeSessionSessionRevoked) GoString() string { return "RevokeSessionSessionRevoked{<secret outputs redacted>}" }
 
 type RevokeSessionRevokeSessionStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RevokeSessionRevokeSessionStale) isRevokeSessionOutcome() {}
 func IsRevokeSessionRevokeSessionStale(value RevokeSessionOutcome) (RevokeSessionRevokeSessionStale, bool) { branch, ok := value.(RevokeSessionRevokeSessionStale); return branch, ok }
 
 type RevokeSessionRevokeSessionMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RevokeSessionRevokeSessionMissing) isRevokeSessionOutcome() {}
 func IsRevokeSessionRevokeSessionMissing(value RevokeSessionOutcome) (RevokeSessionRevokeSessionMissing, bool) { branch, ok := value.(RevokeSessionRevokeSessionMissing); return branch, ok }
 
 type RevokeSessionSessionAlreadyRevoked struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RevokeSessionSessionAlreadyRevoked) isRevokeSessionOutcome() {}
 func IsRevokeSessionSessionAlreadyRevoked(value RevokeSessionOutcome) (RevokeSessionSessionAlreadyRevoked, bool) { branch, ok := value.(RevokeSessionSessionAlreadyRevoked); return branch, ok }
@@ -432,7 +432,7 @@ const GetSessionQueryPlanHash = "b1f7609e9c9ab7b7c7740375ab261ea4cccb5e0db310120
 var GetSessionOperation = riffdb.Operation{Name: "better_auth_acceptance_get_session", InputSchemaHash: "a55572d0b3289623e7ca9f5303a08fe2ab6d96a74525e9cd89996d56b0335eb9"}
 func decodeGetSessionResult(value riffdb.Value) (GetSessionResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := GetSessionFound{Outcome: outcome}
-raw, err = requiredField(fields, "session"); if err != nil { return nil, err }; result.Session, err = func() (struct { OrganizationId string; UserId string; SessionId string; State SessionState; TokenDigest string; ExpiresAt riffdb.Instant }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string; UserId string; SessionId string; State SessionState; TokenDigest string; ExpiresAt riffdb.Instant }{}, err }; var result struct { OrganizationId string; UserId string; SessionId string; State SessionState; TokenDigest string; ExpiresAt riffdb.Instant }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "session_id"); if err != nil { return result, err }; result.SessionId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (SessionState, error) { raw, err := riffdb.EnumValue(raw); return SessionState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "session"); if err != nil { return nil, err }; result.Session, err = func() (struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; SessionId string `json:"session_id"`; State SessionState `json:"state"`; TokenDigest string `json:"token_digest"`; ExpiresAt riffdb.Instant `json:"expires_at"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "session_id"); if err != nil { return result, err }; result.SessionId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (SessionState, error) { raw, err := riffdb.EnumValue(raw); return SessionState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "token_digest"); if err != nil { return result, err }; result.TokenDigest, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "expires_at"); if err != nil { return result, err }; result.ExpiresAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "Missing": result := GetSessionMissing{Outcome: outcome}
 return result, nil
@@ -448,7 +448,7 @@ const GetUserQueryPlanHash = "9a69862ff21a6b286ef70498f48fdd96a58a0f9f0055744336
 var GetUserOperation = riffdb.Operation{Name: "better_auth_acceptance_get_user", InputSchemaHash: "55fc1b8b0854edb2d5cffb1ed6f3ac0f4b562e81f48c8dac7cd955339ebb0a60"}
 func decodeGetUserResult(value riffdb.Value) (GetUserResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := GetUserFound{Outcome: outcome}
-raw, err = requiredField(fields, "user"); if err != nil { return nil, err }; result.User, err = func() (struct { OrganizationId string; UserId string; Email string }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string; UserId string; Email string }{}, err }; var result struct { OrganizationId string; UserId string; Email string }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "email"); if err != nil { return result, err }; result.Email, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "user"); if err != nil { return nil, err }; result.User, err = func() (struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; UserId string `json:"user_id"`; Email string `json:"email"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "user_id"); if err != nil { return result, err }; result.UserId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "email"); if err != nil { return result, err }; result.Email, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "Missing": result := GetUserMissing{Outcome: outcome}
 return result, nil

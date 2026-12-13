@@ -38,164 +38,164 @@ const (
 )
 
 type ScheduledPipeline struct {
-	State PipelineState
-	DueAt riffdb.Instant
-	LeaseFence uint64
-	LeaseOwner *string
-	PipelineId string
-	LeaseAttempts uint64
-	OrganizationId string
-	LeaseExpiresAt *riffdb.Instant
+	State PipelineState `json:"state"`
+	DueAt riffdb.Instant `json:"due_at"`
+	LeaseFence uint64 `json:"lease_fence"`
+	LeaseOwner *string `json:"lease_owner"`
+	PipelineId string `json:"pipeline_id"`
+	LeaseAttempts uint64 `json:"lease_attempts"`
+	OrganizationId string `json:"organization_id"`
+	LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`
 }
 
 type GetPipelineParams struct {
-	OrganizationId string
-	PipelineId string
+	OrganizationId string `json:"organization_id"`
+	PipelineId string `json:"pipeline_id"`
 }
 
 type GetPipelineResult interface { isGetPipelineResult() }
 type GetPipelineFound struct {
-	Outcome string
-	Pipeline struct { OrganizationId string; PipelineId string; State PipelineState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }
+	Outcome string `json:"outcome"`
+	Pipeline struct { OrganizationId string `json:"organization_id"`; PipelineId string `json:"pipeline_id"`; State PipelineState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` } `json:"pipeline"`
 }
 func (GetPipelineFound) isGetPipelineResult() {}
 func IsGetPipelineFound(value GetPipelineResult) (GetPipelineFound, bool) { branch, ok := value.(GetPipelineFound); return branch, ok }
 
 type GetPipelineMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (GetPipelineMissing) isGetPipelineResult() {}
 func IsGetPipelineMissing(value GetPipelineResult) (GetPipelineMissing, bool) { branch, ok := value.(GetPipelineMissing); return branch, ok }
 
 func UnwrapGetPipelineFound(value GetPipelineResult) (GetPipelineFound, error) { if branch, ok := value.(GetPipelineFound); ok { return branch, nil }; return GetPipelineFound{}, errors.New("expected GetPipeline outcome found") }
 type ClaimPipelineInput struct {
-	Duration uint64
-	OwnerId string
-	PipelineId string
-	RequestKey string
-	OrganizationId string
-	ExpectedRevision uint64
+	Duration uint64 `json:"duration"`
+	OwnerId string `json:"owner_id"`
+	PipelineId string `json:"pipeline_id"`
+	RequestKey string `json:"request_key"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type ClaimPipelineOutcome interface { isClaimPipelineOutcome() }
 type ClaimPipelineClaimStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimPipelineClaimStale) isClaimPipelineOutcome() {}
 func IsClaimPipelineClaimStale(value ClaimPipelineOutcome) (ClaimPipelineClaimStale, bool) { branch, ok := value.(ClaimPipelineClaimStale); return branch, ok }
 
 type ClaimPipelineClaimInvalid struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimPipelineClaimInvalid) isClaimPipelineOutcome() {}
 func IsClaimPipelineClaimInvalid(value ClaimPipelineOutcome) (ClaimPipelineClaimInvalid, bool) { branch, ok := value.(ClaimPipelineClaimInvalid); return branch, ok }
 
 type ClaimPipelineClaimExhausted struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimPipelineClaimExhausted) isClaimPipelineOutcome() {}
 func IsClaimPipelineClaimExhausted(value ClaimPipelineOutcome) (ClaimPipelineClaimExhausted, bool) { branch, ok := value.(ClaimPipelineClaimExhausted); return branch, ok }
 
 type ClaimPipelinePipelineClaimed struct {
-	Outcome string
-	Pipeline ScheduledPipeline
+	Outcome string `json:"outcome"`
+	Pipeline ScheduledPipeline `json:"pipeline"`
 }
 func (ClaimPipelinePipelineClaimed) isClaimPipelineOutcome() {}
 func IsClaimPipelinePipelineClaimed(value ClaimPipelineOutcome) (ClaimPipelinePipelineClaimed, bool) { branch, ok := value.(ClaimPipelinePipelineClaimed); return branch, ok }
 
 type ClaimPipelinePipelineMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimPipelinePipelineMissing) isClaimPipelineOutcome() {}
 func IsClaimPipelinePipelineMissing(value ClaimPipelineOutcome) (ClaimPipelinePipelineMissing, bool) { branch, ok := value.(ClaimPipelinePipelineMissing); return branch, ok }
 
 type ClaimPipelineClaimUnavailable struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ClaimPipelineClaimUnavailable) isClaimPipelineOutcome() {}
 func IsClaimPipelineClaimUnavailable(value ClaimPipelineOutcome) (ClaimPipelineClaimUnavailable, bool) { branch, ok := value.(ClaimPipelineClaimUnavailable); return branch, ok }
 
 type ReleasePipelineInput struct {
-	OwnerId string
-	PipelineId string
-	RequestKey string
-	FencingToken uint64
-	OrganizationId string
-	ExpectedRevision uint64
+	OwnerId string `json:"owner_id"`
+	PipelineId string `json:"pipeline_id"`
+	RequestKey string `json:"request_key"`
+	FencingToken uint64 `json:"fencing_token"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type ReleasePipelineOutcome interface { isReleasePipelineOutcome() }
 type ReleasePipelineReleaseStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReleasePipelineReleaseStale) isReleasePipelineOutcome() {}
 func IsReleasePipelineReleaseStale(value ReleasePipelineOutcome) (ReleasePipelineReleaseStale, bool) { branch, ok := value.(ReleasePipelineReleaseStale); return branch, ok }
 
 type ReleasePipelineReleaseInvalid struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReleasePipelineReleaseInvalid) isReleasePipelineOutcome() {}
 func IsReleasePipelineReleaseInvalid(value ReleasePipelineOutcome) (ReleasePipelineReleaseInvalid, bool) { branch, ok := value.(ReleasePipelineReleaseInvalid); return branch, ok }
 
 type ReleasePipelinePipelineMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ReleasePipelinePipelineMissing) isReleasePipelineOutcome() {}
 func IsReleasePipelinePipelineMissing(value ReleasePipelineOutcome) (ReleasePipelinePipelineMissing, bool) { branch, ok := value.(ReleasePipelinePipelineMissing); return branch, ok }
 
 type ReleasePipelinePipelineReleased struct {
-	Outcome string
-	Pipeline ScheduledPipeline
+	Outcome string `json:"outcome"`
+	Pipeline ScheduledPipeline `json:"pipeline"`
 }
 func (ReleasePipelinePipelineReleased) isReleasePipelineOutcome() {}
 func IsReleasePipelinePipelineReleased(value ReleasePipelineOutcome) (ReleasePipelinePipelineReleased, bool) { branch, ok := value.(ReleasePipelinePipelineReleased); return branch, ok }
 
 type StartPipelineInput struct {
-	OwnerId string
-	PipelineId string
-	RequestKey string
-	FencingToken uint64
-	OrganizationId string
-	ExpectedRevision uint64
+	OwnerId string `json:"owner_id"`
+	PipelineId string `json:"pipeline_id"`
+	RequestKey string `json:"request_key"`
+	FencingToken uint64 `json:"fencing_token"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type StartPipelineOutcome interface { isStartPipelineOutcome() }
 type StartPipelineFenceStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (StartPipelineFenceStale) isStartPipelineOutcome() {}
 func IsStartPipelineFenceStale(value StartPipelineOutcome) (StartPipelineFenceStale, bool) { branch, ok := value.(StartPipelineFenceStale); return branch, ok }
 
 type StartPipelineStartStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (StartPipelineStartStale) isStartPipelineOutcome() {}
 func IsStartPipelineStartStale(value StartPipelineOutcome) (StartPipelineStartStale, bool) { branch, ok := value.(StartPipelineStartStale); return branch, ok }
 
 type StartPipelineFenceExpired struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (StartPipelineFenceExpired) isStartPipelineOutcome() {}
 func IsStartPipelineFenceExpired(value StartPipelineOutcome) (StartPipelineFenceExpired, bool) { branch, ok := value.(StartPipelineFenceExpired); return branch, ok }
 
 type StartPipelineFenceInvalid struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (StartPipelineFenceInvalid) isStartPipelineOutcome() {}
 func IsStartPipelineFenceInvalid(value StartPipelineOutcome) (StartPipelineFenceInvalid, bool) { branch, ok := value.(StartPipelineFenceInvalid); return branch, ok }
 
 type StartPipelineStartIllegal struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (StartPipelineStartIllegal) isStartPipelineOutcome() {}
 func IsStartPipelineStartIllegal(value StartPipelineOutcome) (StartPipelineStartIllegal, bool) { branch, ok := value.(StartPipelineStartIllegal); return branch, ok }
 
 type StartPipelinePipelineMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (StartPipelinePipelineMissing) isStartPipelineOutcome() {}
 func IsStartPipelinePipelineMissing(value StartPipelineOutcome) (StartPipelinePipelineMissing, bool) { branch, ok := value.(StartPipelinePipelineMissing); return branch, ok }
 
 type StartPipelinePipelineStarted struct {
-	Outcome string
-	Pipeline ScheduledPipeline
+	Outcome string `json:"outcome"`
+	Pipeline ScheduledPipeline `json:"pipeline"`
 }
 func (StartPipelinePipelineStarted) isStartPipelineOutcome() {}
 func IsStartPipelinePipelineStarted(value StartPipelineOutcome) (StartPipelinePipelineStarted, bool) { branch, ok := value.(StartPipelinePipelineStarted); return branch, ok }
@@ -238,7 +238,7 @@ const GetPipelineQueryPlanHash = "45f039f582544f0f255e25c4de27ee35e31e200ac372dc
 var GetPipelineOperation = riffdb.Operation{Name: "woodpecker_scheduler_get_pipeline", InputSchemaHash: "530d432fc561c6c5ec7e683df26e43c26a1c4d30066906196c13eaef0356c28c"}
 func decodeGetPipelineResult(value riffdb.Value) (GetPipelineResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := GetPipelineFound{Outcome: outcome}
-raw, err = requiredField(fields, "pipeline"); if err != nil { return nil, err }; result.Pipeline, err = func() (struct { OrganizationId string; PipelineId string; State PipelineState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string; PipelineId string; State PipelineState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }{}, err }; var result struct { OrganizationId string; PipelineId string; State PipelineState; DueAt riffdb.Instant; LeaseOwner *string; LeaseExpiresAt *riffdb.Instant; LeaseFence uint64; LeaseAttempts uint64 }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "pipeline_id"); if err != nil { return result, err }; result.PipelineId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (PipelineState, error) { raw, err := riffdb.EnumValue(raw); return PipelineState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "due_at"); if err != nil { return result, err }; result.DueAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_owner"); if err != nil { return result, err }; result.LeaseOwner, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_expires_at"); if err != nil { return result, err }; result.LeaseExpiresAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_fence"); if err != nil { return result, err }; result.LeaseFence, err = riffdb.U64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_attempts"); if err != nil { return result, err }; result.LeaseAttempts, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "pipeline"); if err != nil { return nil, err }; result.Pipeline, err = func() (struct { OrganizationId string `json:"organization_id"`; PipelineId string `json:"pipeline_id"`; State PipelineState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { OrganizationId string `json:"organization_id"`; PipelineId string `json:"pipeline_id"`; State PipelineState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` }{}, err }; var result struct { OrganizationId string `json:"organization_id"`; PipelineId string `json:"pipeline_id"`; State PipelineState `json:"state"`; DueAt riffdb.Instant `json:"due_at"`; LeaseOwner *string `json:"lease_owner"`; LeaseExpiresAt *riffdb.Instant `json:"lease_expires_at"`; LeaseFence uint64 `json:"lease_fence"`; LeaseAttempts uint64 `json:"lease_attempts"` }; var raw riffdb.Value; raw, err = requiredField(fields, "organization_id"); if err != nil { return result, err }; result.OrganizationId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "pipeline_id"); if err != nil { return result, err }; result.PipelineId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (PipelineState, error) { raw, err := riffdb.EnumValue(raw); return PipelineState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "due_at"); if err != nil { return result, err }; result.DueAt, err = riffdb.TimestampValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_owner"); if err != nil { return result, err }; result.LeaseOwner, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_expires_at"); if err != nil { return result, err }; result.LeaseExpiresAt, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (riffdb.Instant, error) { return riffdb.TimestampValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_fence"); if err != nil { return result, err }; result.LeaseFence, err = riffdb.U64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "lease_attempts"); if err != nil { return result, err }; result.LeaseAttempts, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "Missing": result := GetPipelineMissing{Outcome: outcome}
 return result, nil

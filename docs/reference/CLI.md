@@ -250,28 +250,30 @@ Options:
           [possible values: human, json, json-v2]
       --max-attempts <1..10>
 
-      --provision-role <ROLE>
-          Provisions or reconciles the named application role during deployment
+      --migration-credential-file <PATH>
+          Protected bearer credential file used exclusively for inline contract migration (`--migrate`)
       --credential-file <PATH>
 
+      --provision-role <ROLE>
+          Provisions or reconciles the named application role during deployment
       --tenant <TENANT>
           Tenant identifier for a tenant-scoped provisioned role
+      --tls-trust-root <PATH>
+
       --lifetime-seconds <SECONDS>
           Requested bearer credential lifetime in seconds when provisioning a role [default: 2592000]
-      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
 
       --replace-role-credential
           Rotates the retained application credential when the lock or role identity changed
-      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
 
       --deployment-dir <PATH>
           External directory for per-database deployment state and credentials
-      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
 
       --credential-output <PATH>
           Explicit output path for the provisioned role bearer credential file (mode 0600)
-      --tls-client-key <PATH>
-
       --environment <ENVIRONMENT>
           Target deployment environment override for the provisioned role
   -h, --help
@@ -1880,6 +1882,8 @@ Options:
           Runs online catch-up contract migration through cutover before deploying modules and roles (`MIG-024`)
       --offline
           Uses an explicit offline database drain instead of online catch-up migration (`MIG-007`)
+      --migration-credential-file <PATH>
+          Protected bearer credential file used exclusively for inline contract migration (`--migrate`)
   -h, --help
           Print help
 ```

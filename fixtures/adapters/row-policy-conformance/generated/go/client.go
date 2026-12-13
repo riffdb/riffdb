@@ -53,374 +53,374 @@ const (
 )
 
 type Run struct {
-	State RunState
-	RunId string
-	GroupId *string
-	OwnerId string
-	Revision uint64
-	Visibility Visibility
-	ExperimentId string
-	OrganizationId string
+	State RunState `json:"state"`
+	RunId string `json:"run_id"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	Revision uint64 `json:"revision"`
+	Visibility Visibility `json:"visibility"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type Metric struct {
-	Name string
-	RunId string
-	GroupId *string
-	OwnerId string
-	MetricId string
-	Visibility Visibility
-	ValueMicros int64
-	ExperimentId string
-	OrganizationId string
+	Name string `json:"name"`
+	RunId string `json:"run_id"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	MetricId string `json:"metric_id"`
+	Visibility Visibility `json:"visibility"`
+	ValueMicros int64 `json:"value_micros"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type Artifact struct {
-	Path string
-	RunId string
-	GroupId *string
-	OwnerId string
-	Visibility Visibility
-	ArtifactId string
-	ExperimentId string
-	OrganizationId string
+	Path string `json:"path"`
+	RunId string `json:"run_id"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	Visibility Visibility `json:"visibility"`
+	ArtifactId string `json:"artifact_id"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type Document struct {
-	Body string
-	State DocumentState
-	Title string
-	GroupId *string
-	OwnerId string
-	Visibility Visibility
-	DocumentId string
-	OrganizationId string
+	Body string `json:"body"`
+	State DocumentState `json:"state"`
+	Title string `json:"title"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	Visibility Visibility `json:"visibility"`
+	DocumentId string `json:"document_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type Experiment struct {
-	Name string
-	GroupId *string
-	OwnerId string
-	Visibility Visibility
-	ExperimentId string
-	OrganizationId string
+	Name string `json:"name"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	Visibility Visibility `json:"visibility"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 
 type DocumentSummaryParams struct {
-	OrganizationId string
+	OrganizationId string `json:"organization_id"`
 }
 
 type DocumentSummaryResult interface { isDocumentSummaryResult() }
 type DocumentSummaryFound struct {
-	Outcome string
-	Summary []struct { State DocumentState; DocumentCount uint64 }
+	Outcome string `json:"outcome"`
+	Summary []struct { State DocumentState `json:"state"`; DocumentCount uint64 `json:"document_count"` } `json:"summary"`
 }
 func (DocumentSummaryFound) isDocumentSummaryResult() {}
 func IsDocumentSummaryFound(value DocumentSummaryResult) (DocumentSummaryFound, bool) { branch, ok := value.(DocumentSummaryFound); return branch, ok }
 
 func UnwrapDocumentSummaryFound(value DocumentSummaryResult) (DocumentSummaryFound, error) { if branch, ok := value.(DocumentSummaryFound); ok { return branch, nil }; return DocumentSummaryFound{}, errors.New("expected DocumentSummary outcome found") }
 type GetDocumentParams struct {
-	OrganizationId string
-	DocumentId string
+	OrganizationId string `json:"organization_id"`
+	DocumentId string `json:"document_id"`
 }
 
 type GetDocumentResult interface { isGetDocumentResult() }
 type GetDocumentFound struct {
-	Outcome string
-	Document struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }
+	Outcome string `json:"outcome"`
+	Document struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` } `json:"document"`
 }
 func (GetDocumentFound) isGetDocumentResult() {}
 func IsGetDocumentFound(value GetDocumentResult) (GetDocumentFound, bool) { branch, ok := value.(GetDocumentFound); return branch, ok }
 
 type GetDocumentNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (GetDocumentNotFound) isGetDocumentResult() {}
 func IsGetDocumentNotFound(value GetDocumentResult) (GetDocumentNotFound, bool) { branch, ok := value.(GetDocumentNotFound); return branch, ok }
 
 func UnwrapGetDocumentFound(value GetDocumentResult) (GetDocumentFound, error) { if branch, ok := value.(GetDocumentFound); ok { return branch, nil }; return GetDocumentFound{}, errors.New("expected GetDocument outcome found") }
 type ListDocumentsParams struct {
-	OrganizationId string
+	OrganizationId string `json:"organization_id"`
 }
 
 type ListDocumentsResult interface { isListDocumentsResult() }
 type ListDocumentsFound struct {
-	Outcome string
-	Documents []struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }
+	Outcome string `json:"outcome"`
+	Documents []struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` } `json:"documents"`
 }
 func (ListDocumentsFound) isListDocumentsResult() {}
 func IsListDocumentsFound(value ListDocumentsResult) (ListDocumentsFound, bool) { branch, ok := value.(ListDocumentsFound); return branch, ok }
 
 func UnwrapListDocumentsFound(value ListDocumentsResult) (ListDocumentsFound, error) { if branch, ok := value.(ListDocumentsFound); ok { return branch, nil }; return ListDocumentsFound{}, errors.New("expected ListDocuments outcome found") }
 type ListDraftDocumentsParams struct {
-	OrganizationId string
+	OrganizationId string `json:"organization_id"`
 }
 
 type ListDraftDocumentsResult interface { isListDraftDocumentsResult() }
 type ListDraftDocumentsFound struct {
-	Outcome string
-	Documents []struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }
+	Outcome string `json:"outcome"`
+	Documents []struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` } `json:"documents"`
 }
 func (ListDraftDocumentsFound) isListDraftDocumentsResult() {}
 func IsListDraftDocumentsFound(value ListDraftDocumentsResult) (ListDraftDocumentsFound, bool) { branch, ok := value.(ListDraftDocumentsFound); return branch, ok }
 
 func UnwrapListDraftDocumentsFound(value ListDraftDocumentsResult) (ListDraftDocumentsFound, error) { if branch, ok := value.(ListDraftDocumentsFound); ok { return branch, nil }; return ListDraftDocumentsFound{}, errors.New("expected ListDraftDocuments outcome found") }
 type ListExperimentsParams struct {
-	OrganizationId string
+	OrganizationId string `json:"organization_id"`
 }
 
 type ListExperimentsResult interface { isListExperimentsResult() }
 type ListExperimentsFound struct {
-	Outcome string
-	Experiments []struct { ExperimentId string; OwnerId string; GroupId *string; Visibility Visibility; Name string }
+	Outcome string `json:"outcome"`
+	Experiments []struct { ExperimentId string `json:"experiment_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; Name string `json:"name"` } `json:"experiments"`
 }
 func (ListExperimentsFound) isListExperimentsResult() {}
 func IsListExperimentsFound(value ListExperimentsResult) (ListExperimentsFound, bool) { branch, ok := value.(ListExperimentsFound); return branch, ok }
 
 func UnwrapListExperimentsFound(value ListExperimentsResult) (ListExperimentsFound, error) { if branch, ok := value.(ListExperimentsFound); ok { return branch, nil }; return ListExperimentsFound{}, errors.New("expected ListExperiments outcome found") }
 type MetricDashboardParams struct {
-	OrganizationId string
+	OrganizationId string `json:"organization_id"`
 }
 
 type MetricDashboardResult interface { isMetricDashboardResult() }
 type MetricDashboardFound struct {
-	Outcome string
-	Summary []struct { Name string; SampleCount uint64; TotalMicros riffdb.ExactDecimal; MinimumMicros *int64; MaximumMicros *int64 }
+	Outcome string `json:"outcome"`
+	Summary []struct { Name string `json:"name"`; SampleCount uint64 `json:"sample_count"`; TotalMicros riffdb.ExactDecimal `json:"total_micros"`; MinimumMicros *int64 `json:"minimum_micros"`; MaximumMicros *int64 `json:"maximum_micros"` } `json:"summary"`
 }
 func (MetricDashboardFound) isMetricDashboardResult() {}
 func IsMetricDashboardFound(value MetricDashboardResult) (MetricDashboardFound, bool) { branch, ok := value.(MetricDashboardFound); return branch, ok }
 
 func UnwrapMetricDashboardFound(value MetricDashboardResult) (MetricDashboardFound, error) { if branch, ok := value.(MetricDashboardFound); ok { return branch, nil }; return MetricDashboardFound{}, errors.New("expected MetricDashboard outcome found") }
 type RunPageParams struct {
-	OrganizationId string
-	ExperimentId string
-	RunId string
+	OrganizationId string `json:"organization_id"`
+	ExperimentId string `json:"experiment_id"`
+	RunId string `json:"run_id"`
 }
 
 type RunPageResult interface { isRunPageResult() }
 type RunPageFound struct {
-	Outcome string
-	Run struct { RunId string; OwnerId string; GroupId *string; Visibility Visibility; State RunState }
-	Metrics []struct { MetricId string; Name string; ValueMicros int64 }
-	Artifacts []struct { ArtifactId string; Path string }
+	Outcome string `json:"outcome"`
+	Run struct { RunId string `json:"run_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State RunState `json:"state"` } `json:"run"`
+	Metrics []struct { MetricId string `json:"metric_id"`; Name string `json:"name"`; ValueMicros int64 `json:"value_micros"` } `json:"metrics"`
+	Artifacts []struct { ArtifactId string `json:"artifact_id"`; Path string `json:"path"` } `json:"artifacts"`
 }
 func (RunPageFound) isRunPageResult() {}
 func IsRunPageFound(value RunPageResult) (RunPageFound, bool) { branch, ok := value.(RunPageFound); return branch, ok }
 
 type RunPageNotFound struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (RunPageNotFound) isRunPageResult() {}
 func IsRunPageNotFound(value RunPageResult) (RunPageNotFound, bool) { branch, ok := value.(RunPageNotFound); return branch, ok }
 
 func UnwrapRunPageFound(value RunPageResult) (RunPageFound, error) { if branch, ok := value.(RunPageFound); ok { return branch, nil }; return RunPageFound{}, errors.New("expected RunPage outcome found") }
 type SearchDocumentsParams struct {
-	OrganizationId string
-	TitlePrefix string
+	OrganizationId string `json:"organization_id"`
+	TitlePrefix string `json:"title_prefix"`
 }
 
 type SearchDocumentsResult interface { isSearchDocumentsResult() }
 type SearchDocumentsFound struct {
-	Outcome string
-	Documents []struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }
+	Outcome string `json:"outcome"`
+	Documents []struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` } `json:"documents"`
 }
 func (SearchDocumentsFound) isSearchDocumentsResult() {}
 func IsSearchDocumentsFound(value SearchDocumentsResult) (SearchDocumentsFound, bool) { branch, ok := value.(SearchDocumentsFound); return branch, ok }
 
 func UnwrapSearchDocumentsFound(value SearchDocumentsResult) (SearchDocumentsFound, error) { if branch, ok := value.(SearchDocumentsFound); ok { return branch, nil }; return SearchDocumentsFound{}, errors.New("expected SearchDocuments outcome found") }
 type AttemptDocumentTransferInput struct {
-	RequestId string
-	DocumentId string
-	NewOwnerId string
-	OrganizationId string
+	RequestId string `json:"request_id"`
+	DocumentId string `json:"document_id"`
+	NewOwnerId string `json:"new_owner_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type AttemptDocumentTransferOutcome interface { isAttemptDocumentTransferOutcome() }
 type AttemptDocumentTransferDocumentMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (AttemptDocumentTransferDocumentMissing) isAttemptDocumentTransferOutcome() {}
 func IsAttemptDocumentTransferDocumentMissing(value AttemptDocumentTransferOutcome) (AttemptDocumentTransferDocumentMissing, bool) { branch, ok := value.(AttemptDocumentTransferDocumentMissing); return branch, ok }
 
 type AttemptDocumentTransferDocumentTransferred struct {
-	Outcome string
-	Document Document
+	Outcome string `json:"outcome"`
+	Document Document `json:"document"`
 }
 func (AttemptDocumentTransferDocumentTransferred) isAttemptDocumentTransferOutcome() {}
 func IsAttemptDocumentTransferDocumentTransferred(value AttemptDocumentTransferOutcome) (AttemptDocumentTransferDocumentTransferred, bool) { branch, ok := value.(AttemptDocumentTransferDocumentTransferred); return branch, ok }
 
 type ChangeDocumentAccessInput struct {
-	GroupId *string
-	RequestId string
-	Visibility Visibility
-	DocumentId string
-	OrganizationId string
+	GroupId *string `json:"group_id"`
+	RequestId string `json:"request_id"`
+	Visibility Visibility `json:"visibility"`
+	DocumentId string `json:"document_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type ChangeDocumentAccessOutcome interface { isChangeDocumentAccessOutcome() }
 type ChangeDocumentAccessDocumentMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (ChangeDocumentAccessDocumentMissing) isChangeDocumentAccessOutcome() {}
 func IsChangeDocumentAccessDocumentMissing(value ChangeDocumentAccessOutcome) (ChangeDocumentAccessDocumentMissing, bool) { branch, ok := value.(ChangeDocumentAccessDocumentMissing); return branch, ok }
 
 type ChangeDocumentAccessDocumentAccessChanged struct {
-	Outcome string
-	Document Document
+	Outcome string `json:"outcome"`
+	Document Document `json:"document"`
 }
 func (ChangeDocumentAccessDocumentAccessChanged) isChangeDocumentAccessOutcome() {}
 func IsChangeDocumentAccessDocumentAccessChanged(value ChangeDocumentAccessOutcome) (ChangeDocumentAccessDocumentAccessChanged, bool) { branch, ok := value.(ChangeDocumentAccessDocumentAccessChanged); return branch, ok }
 
 type CreateArtifactInput struct {
-	Path string
-	RunId string
-	GroupId *string
-	OwnerId string
-	RequestId string
-	Visibility Visibility
-	ArtifactId string
-	ExperimentId string
-	OrganizationId string
+	Path string `json:"path"`
+	RunId string `json:"run_id"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	RequestId string `json:"request_id"`
+	Visibility Visibility `json:"visibility"`
+	ArtifactId string `json:"artifact_id"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateArtifactOutcome interface { isCreateArtifactOutcome() }
 type CreateArtifactArtifactExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateArtifactArtifactExists) isCreateArtifactOutcome() {}
 func IsCreateArtifactArtifactExists(value CreateArtifactOutcome) (CreateArtifactArtifactExists, bool) { branch, ok := value.(CreateArtifactArtifactExists); return branch, ok }
 
 type CreateArtifactArtifactCreated struct {
-	Outcome string
-	Artifact Artifact
+	Outcome string `json:"outcome"`
+	Artifact Artifact `json:"artifact"`
 }
 func (CreateArtifactArtifactCreated) isCreateArtifactOutcome() {}
 func IsCreateArtifactArtifactCreated(value CreateArtifactOutcome) (CreateArtifactArtifactCreated, bool) { branch, ok := value.(CreateArtifactArtifactCreated); return branch, ok }
 
 type CreateDocumentInput struct {
-	Body string
-	State DocumentState
-	Title string
-	GroupId *string
-	OwnerId string
-	RequestId string
-	Visibility Visibility
-	DocumentId string
-	OrganizationId string
+	Body string `json:"body"`
+	State DocumentState `json:"state"`
+	Title string `json:"title"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	RequestId string `json:"request_id"`
+	Visibility Visibility `json:"visibility"`
+	DocumentId string `json:"document_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateDocumentOutcome interface { isCreateDocumentOutcome() }
 type CreateDocumentDocumentExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateDocumentDocumentExists) isCreateDocumentOutcome() {}
 func IsCreateDocumentDocumentExists(value CreateDocumentOutcome) (CreateDocumentDocumentExists, bool) { branch, ok := value.(CreateDocumentDocumentExists); return branch, ok }
 
 type CreateDocumentDocumentCreated struct {
-	Outcome string
-	Document Document
+	Outcome string `json:"outcome"`
+	Document Document `json:"document"`
 }
 func (CreateDocumentDocumentCreated) isCreateDocumentOutcome() {}
 func IsCreateDocumentDocumentCreated(value CreateDocumentOutcome) (CreateDocumentDocumentCreated, bool) { branch, ok := value.(CreateDocumentDocumentCreated); return branch, ok }
 
 type CreateExperimentInput struct {
-	Name string
-	GroupId *string
-	OwnerId string
-	RequestId string
-	Visibility Visibility
-	ExperimentId string
-	OrganizationId string
+	Name string `json:"name"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	RequestId string `json:"request_id"`
+	Visibility Visibility `json:"visibility"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateExperimentOutcome interface { isCreateExperimentOutcome() }
 type CreateExperimentExperimentExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateExperimentExperimentExists) isCreateExperimentOutcome() {}
 func IsCreateExperimentExperimentExists(value CreateExperimentOutcome) (CreateExperimentExperimentExists, bool) { branch, ok := value.(CreateExperimentExperimentExists); return branch, ok }
 
 type CreateExperimentExperimentCreated struct {
-	Outcome string
-	Experiment Experiment
+	Outcome string `json:"outcome"`
+	Experiment Experiment `json:"experiment"`
 }
 func (CreateExperimentExperimentCreated) isCreateExperimentOutcome() {}
 func IsCreateExperimentExperimentCreated(value CreateExperimentOutcome) (CreateExperimentExperimentCreated, bool) { branch, ok := value.(CreateExperimentExperimentCreated); return branch, ok }
 
 type CreateRunInput struct {
-	State RunState
-	RunId string
-	GroupId *string
-	OwnerId string
-	RequestId string
-	Visibility Visibility
-	ExperimentId string
-	OrganizationId string
+	State RunState `json:"state"`
+	RunId string `json:"run_id"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	RequestId string `json:"request_id"`
+	Visibility Visibility `json:"visibility"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type CreateRunOutcome interface { isCreateRunOutcome() }
 type CreateRunRunExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (CreateRunRunExists) isCreateRunOutcome() {}
 func IsCreateRunRunExists(value CreateRunOutcome) (CreateRunRunExists, bool) { branch, ok := value.(CreateRunRunExists); return branch, ok }
 
 type CreateRunRunCreated struct {
-	Outcome string
-	Run Run
+	Outcome string `json:"outcome"`
+	Run Run `json:"run"`
 }
 func (CreateRunRunCreated) isCreateRunOutcome() {}
 func IsCreateRunRunCreated(value CreateRunOutcome) (CreateRunRunCreated, bool) { branch, ok := value.(CreateRunRunCreated); return branch, ok }
 
 type FinishRunInput struct {
-	RunId string
-	RequestId string
-	ExperimentId string
-	OrganizationId string
-	ExpectedRevision uint64
+	RunId string `json:"run_id"`
+	RequestId string `json:"request_id"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
+	ExpectedRevision uint64 `json:"expected_revision"`
 }
 type FinishRunOutcome interface { isFinishRunOutcome() }
 type FinishRunRunMissing struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (FinishRunRunMissing) isFinishRunOutcome() {}
 func IsFinishRunRunMissing(value FinishRunOutcome) (FinishRunRunMissing, bool) { branch, ok := value.(FinishRunRunMissing); return branch, ok }
 
 type FinishRunFinishStale struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (FinishRunFinishStale) isFinishRunOutcome() {}
 func IsFinishRunFinishStale(value FinishRunOutcome) (FinishRunFinishStale, bool) { branch, ok := value.(FinishRunFinishStale); return branch, ok }
 
 type FinishRunRunFinished struct {
-	Outcome string
-	Run Run
+	Outcome string `json:"outcome"`
+	Run Run `json:"run"`
 }
 func (FinishRunRunFinished) isFinishRunOutcome() {}
 func IsFinishRunRunFinished(value FinishRunOutcome) (FinishRunRunFinished, bool) { branch, ok := value.(FinishRunRunFinished); return branch, ok }
 
 type FinishRunFinishIllegal struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (FinishRunFinishIllegal) isFinishRunOutcome() {}
 func IsFinishRunFinishIllegal(value FinishRunOutcome) (FinishRunFinishIllegal, bool) { branch, ok := value.(FinishRunFinishIllegal); return branch, ok }
 
 type LogMetricInput struct {
-	Name string
-	RunId string
-	GroupId *string
-	OwnerId string
-	MetricId string
-	RequestId string
-	Visibility Visibility
-	ValueMicros int64
-	ExperimentId string
-	OrganizationId string
+	Name string `json:"name"`
+	RunId string `json:"run_id"`
+	GroupId *string `json:"group_id"`
+	OwnerId string `json:"owner_id"`
+	MetricId string `json:"metric_id"`
+	RequestId string `json:"request_id"`
+	Visibility Visibility `json:"visibility"`
+	ValueMicros int64 `json:"value_micros"`
+	ExperimentId string `json:"experiment_id"`
+	OrganizationId string `json:"organization_id"`
 }
 type LogMetricOutcome interface { isLogMetricOutcome() }
 type LogMetricMetricExists struct {
-	Outcome string
+	Outcome string `json:"outcome"`
 }
 func (LogMetricMetricExists) isLogMetricOutcome() {}
 func IsLogMetricMetricExists(value LogMetricOutcome) (LogMetricMetricExists, bool) { branch, ok := value.(LogMetricMetricExists); return branch, ok }
 
 type LogMetricMetricLogged struct {
-	Outcome string
-	Metric Metric
+	Outcome string `json:"outcome"`
+	Metric Metric `json:"metric"`
 }
 func (LogMetricMetricLogged) isLogMetricOutcome() {}
 func IsLogMetricMetricLogged(value LogMetricOutcome) (LogMetricMetricLogged, bool) { branch, ok := value.(LogMetricMetricLogged); return branch, ok }
@@ -545,7 +545,7 @@ const DocumentSummaryQueryPlanHash = "8d34de5a87b8e5c43a367c18777b17cf4ad9d56ad6
 var DocumentSummaryOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_document_summary", InputSchemaHash: "799a4599acee58236808699c68fa11a389a5a96af21833264790bb3f8492760f"}
 func decodeDocumentSummaryResult(value riffdb.Value) (DocumentSummaryResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := DocumentSummaryFound{Outcome: outcome}
-raw, err = requiredField(fields, "summary"); if err != nil { return nil, err }; result.Summary, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { State DocumentState; DocumentCount uint64 }, error) { return func() (struct { State DocumentState; DocumentCount uint64 }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { State DocumentState; DocumentCount uint64 }{}, err }; var result struct { State DocumentState; DocumentCount uint64 }; var raw riffdb.Value; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "document_count"); if err != nil { return result, err }; result.DocumentCount, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "summary"); if err != nil { return nil, err }; result.Summary, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { State DocumentState `json:"state"`; DocumentCount uint64 `json:"document_count"` }, error) { return func() (struct { State DocumentState `json:"state"`; DocumentCount uint64 `json:"document_count"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { State DocumentState `json:"state"`; DocumentCount uint64 `json:"document_count"` }{}, err }; var result struct { State DocumentState `json:"state"`; DocumentCount uint64 `json:"document_count"` }; var raw riffdb.Value; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "document_count"); if err != nil { return result, err }; result.DocumentCount, err = riffdb.U64Value(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) DocumentSummary(ctx context.Context, parameters DocumentSummaryParams, optionsList ...QueryOptions) (QueryResult[DocumentSummaryResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[DocumentSummaryResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -557,7 +557,7 @@ const GetDocumentQueryPlanHash = "b4d8dc1648ba795b4c46ddc07c49c3a3bb236658c785ec
 var GetDocumentOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_get_document", InputSchemaHash: "774f267abc584279881797cd97a69b096dbc12f50323460f78cdedb049a69b0d"}
 func decodeGetDocumentResult(value riffdb.Value) (GetDocumentResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := GetDocumentFound{Outcome: outcome}
-raw, err = requiredField(fields, "document"); if err != nil { return nil, err }; result.Document, err = func() (struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }{}, err }; var result struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "body"); if err != nil { return result, err }; result.Body, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "document"); if err != nil { return nil, err }; result.Document, err = func() (struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` }{}, err }; var result struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "body"); if err != nil { return result, err }; result.Body, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
 return result, nil
 case "NotFound": result := GetDocumentNotFound{Outcome: outcome}
 return result, nil
@@ -572,7 +572,7 @@ const ListDocumentsQueryPlanHash = "ca4f78b87725756147383c04b015f888210d01134d71
 var ListDocumentsOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_list_documents", InputSchemaHash: "799a4599acee58236808699c68fa11a389a5a96af21833264790bb3f8492760f"}
 func decodeListDocumentsResult(value riffdb.Value) (ListDocumentsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ListDocumentsFound{Outcome: outcome}
-raw, err = requiredField(fields, "documents"); if err != nil { return nil, err }; result.Documents, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }, error) { return func() (struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }{}, err }; var result struct { DocumentId string; OwnerId string; GroupId *string; Visibility Visibility; State DocumentState; Title string; Body string }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "body"); if err != nil { return result, err }; result.Body, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "documents"); if err != nil { return nil, err }; result.Documents, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` }, error) { return func() (struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` }{}, err }; var result struct { DocumentId string `json:"document_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"`; Title string `json:"title"`; Body string `json:"body"` }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "body"); if err != nil { return result, err }; result.Body, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ListDocuments(ctx context.Context, parameters ListDocumentsParams, optionsList ...QueryOptions) (QueryResult[ListDocumentsResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ListDocumentsResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -584,7 +584,7 @@ const ListDraftDocumentsQueryPlanHash = "767cfe6e09f5c7287e5598a1dfb7b3341d02cf2
 var ListDraftDocumentsOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_list_draft_documents", InputSchemaHash: "799a4599acee58236808699c68fa11a389a5a96af21833264790bb3f8492760f"}
 func decodeListDraftDocumentsResult(value riffdb.Value) (ListDraftDocumentsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ListDraftDocumentsFound{Outcome: outcome}
-raw, err = requiredField(fields, "documents"); if err != nil { return nil, err }; result.Documents, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }, error) { return func() (struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }{}, err }; var result struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "documents"); if err != nil { return nil, err }; result.Documents, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }, error) { return func() (struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }{}, err }; var result struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ListDraftDocuments(ctx context.Context, parameters ListDraftDocumentsParams, optionsList ...QueryOptions) (QueryResult[ListDraftDocumentsResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ListDraftDocumentsResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -596,7 +596,7 @@ const ListExperimentsQueryPlanHash = "ec5f0c286d849d325cd32fca809788628f18c78832
 var ListExperimentsOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_list_experiments", InputSchemaHash: "799a4599acee58236808699c68fa11a389a5a96af21833264790bb3f8492760f"}
 func decodeListExperimentsResult(value riffdb.Value) (ListExperimentsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := ListExperimentsFound{Outcome: outcome}
-raw, err = requiredField(fields, "experiments"); if err != nil { return nil, err }; result.Experiments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ExperimentId string; OwnerId string; GroupId *string; Visibility Visibility; Name string }, error) { return func() (struct { ExperimentId string; OwnerId string; GroupId *string; Visibility Visibility; Name string }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ExperimentId string; OwnerId string; GroupId *string; Visibility Visibility; Name string }{}, err }; var result struct { ExperimentId string; OwnerId string; GroupId *string; Visibility Visibility; Name string }; var raw riffdb.Value; raw, err = requiredField(fields, "experiment_id"); if err != nil { return result, err }; result.ExperimentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "experiments"); if err != nil { return nil, err }; result.Experiments, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ExperimentId string `json:"experiment_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; Name string `json:"name"` }, error) { return func() (struct { ExperimentId string `json:"experiment_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; Name string `json:"name"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ExperimentId string `json:"experiment_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; Name string `json:"name"` }{}, err }; var result struct { ExperimentId string `json:"experiment_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; Name string `json:"name"` }; var raw riffdb.Value; raw, err = requiredField(fields, "experiment_id"); if err != nil { return result, err }; result.ExperimentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) ListExperiments(ctx context.Context, parameters ListExperimentsParams, optionsList ...QueryOptions) (QueryResult[ListExperimentsResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[ListExperimentsResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -608,7 +608,7 @@ const MetricDashboardQueryPlanHash = "99e0cad44a2a75d7b3b8afe63e7617ca3ed299e3ac
 var MetricDashboardOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_metric_dashboard", InputSchemaHash: "799a4599acee58236808699c68fa11a389a5a96af21833264790bb3f8492760f"}
 func decodeMetricDashboardResult(value riffdb.Value) (MetricDashboardResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := MetricDashboardFound{Outcome: outcome}
-raw, err = requiredField(fields, "summary"); if err != nil { return nil, err }; result.Summary, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { Name string; SampleCount uint64; TotalMicros riffdb.ExactDecimal; MinimumMicros *int64; MaximumMicros *int64 }, error) { return func() (struct { Name string; SampleCount uint64; TotalMicros riffdb.ExactDecimal; MinimumMicros *int64; MaximumMicros *int64 }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { Name string; SampleCount uint64; TotalMicros riffdb.ExactDecimal; MinimumMicros *int64; MaximumMicros *int64 }{}, err }; var result struct { Name string; SampleCount uint64; TotalMicros riffdb.ExactDecimal; MinimumMicros *int64; MaximumMicros *int64 }; var raw riffdb.Value; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "sample_count"); if err != nil { return result, err }; result.SampleCount, err = riffdb.U64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "total_micros"); if err != nil { return result, err }; result.TotalMicros, err = riffdb.DecimalValueWithSchema(raw, 39, 0); if err != nil { return result, err }; raw, err = requiredField(fields, "minimum_micros"); if err != nil { return result, err }; result.MinimumMicros, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (int64, error) { return riffdb.I64Value(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "maximum_micros"); if err != nil { return result, err }; result.MaximumMicros, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (int64, error) { return riffdb.I64Value(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "summary"); if err != nil { return nil, err }; result.Summary, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { Name string `json:"name"`; SampleCount uint64 `json:"sample_count"`; TotalMicros riffdb.ExactDecimal `json:"total_micros"`; MinimumMicros *int64 `json:"minimum_micros"`; MaximumMicros *int64 `json:"maximum_micros"` }, error) { return func() (struct { Name string `json:"name"`; SampleCount uint64 `json:"sample_count"`; TotalMicros riffdb.ExactDecimal `json:"total_micros"`; MinimumMicros *int64 `json:"minimum_micros"`; MaximumMicros *int64 `json:"maximum_micros"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { Name string `json:"name"`; SampleCount uint64 `json:"sample_count"`; TotalMicros riffdb.ExactDecimal `json:"total_micros"`; MinimumMicros *int64 `json:"minimum_micros"`; MaximumMicros *int64 `json:"maximum_micros"` }{}, err }; var result struct { Name string `json:"name"`; SampleCount uint64 `json:"sample_count"`; TotalMicros riffdb.ExactDecimal `json:"total_micros"`; MinimumMicros *int64 `json:"minimum_micros"`; MaximumMicros *int64 `json:"maximum_micros"` }; var raw riffdb.Value; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "sample_count"); if err != nil { return result, err }; result.SampleCount, err = riffdb.U64Value(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "total_micros"); if err != nil { return result, err }; result.TotalMicros, err = riffdb.DecimalValueWithSchema(raw, 39, 0); if err != nil { return result, err }; raw, err = requiredField(fields, "minimum_micros"); if err != nil { return result, err }; result.MinimumMicros, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (int64, error) { return riffdb.I64Value(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "maximum_micros"); if err != nil { return result, err }; result.MaximumMicros, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (int64, error) { return riffdb.I64Value(item) }); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) MetricDashboard(ctx context.Context, parameters MetricDashboardParams, optionsList ...QueryOptions) (QueryResult[MetricDashboardResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[MetricDashboardResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}
@@ -620,9 +620,9 @@ const RunPageQueryPlanHash = "5aa13ce902bfa508da27b4878bdefc4dad675ad3d5dd7e6554
 var RunPageOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_run_page", InputSchemaHash: "f190422959264010043261e2e729bd70f0f42bb76d8eba4fc8ce28401c6697dd"}
 func decodeRunPageResult(value riffdb.Value) (RunPageResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := RunPageFound{Outcome: outcome}
-raw, err = requiredField(fields, "run"); if err != nil { return nil, err }; result.Run, err = func() (struct { RunId string; OwnerId string; GroupId *string; Visibility Visibility; State RunState }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { RunId string; OwnerId string; GroupId *string; Visibility Visibility; State RunState }{}, err }; var result struct { RunId string; OwnerId string; GroupId *string; Visibility Visibility; State RunState }; var raw riffdb.Value; raw, err = requiredField(fields, "run_id"); if err != nil { return result, err }; result.RunId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (RunState, error) { raw, err := riffdb.EnumValue(raw); return RunState(raw), err }(); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
-raw, err = requiredField(fields, "metrics"); if err != nil { return nil, err }; result.Metrics, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { MetricId string; Name string; ValueMicros int64 }, error) { return func() (struct { MetricId string; Name string; ValueMicros int64 }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { MetricId string; Name string; ValueMicros int64 }{}, err }; var result struct { MetricId string; Name string; ValueMicros int64 }; var raw riffdb.Value; raw, err = requiredField(fields, "metric_id"); if err != nil { return result, err }; result.MetricId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "value_micros"); if err != nil { return result, err }; result.ValueMicros, err = riffdb.I64Value(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
-raw, err = requiredField(fields, "artifacts"); if err != nil { return nil, err }; result.Artifacts, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ArtifactId string; Path string }, error) { return func() (struct { ArtifactId string; Path string }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ArtifactId string; Path string }{}, err }; var result struct { ArtifactId string; Path string }; var raw riffdb.Value; raw, err = requiredField(fields, "artifact_id"); if err != nil { return result, err }; result.ArtifactId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "path"); if err != nil { return result, err }; result.Path, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "run"); if err != nil { return nil, err }; result.Run, err = func() (struct { RunId string `json:"run_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State RunState `json:"state"` }, error) { fields, err := riffdb.RecordFields(raw); if err != nil { return struct { RunId string `json:"run_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State RunState `json:"state"` }{}, err }; var result struct { RunId string `json:"run_id"`; OwnerId string `json:"owner_id"`; GroupId *string `json:"group_id"`; Visibility Visibility `json:"visibility"`; State RunState `json:"state"` }; var raw riffdb.Value; raw, err = requiredField(fields, "run_id"); if err != nil { return result, err }; result.RunId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "owner_id"); if err != nil { return result, err }; result.OwnerId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "group_id"); if err != nil { return result, err }; result.GroupId, err = riffdb.DecodeOptional(raw, func(item riffdb.Value) (string, error) { return riffdb.UUIDValue(item) }); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (RunState, error) { raw, err := riffdb.EnumValue(raw); return RunState(raw), err }(); if err != nil { return result, err }; return result, nil }(); if err != nil { return nil, err }
+raw, err = requiredField(fields, "metrics"); if err != nil { return nil, err }; result.Metrics, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { MetricId string `json:"metric_id"`; Name string `json:"name"`; ValueMicros int64 `json:"value_micros"` }, error) { return func() (struct { MetricId string `json:"metric_id"`; Name string `json:"name"`; ValueMicros int64 `json:"value_micros"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { MetricId string `json:"metric_id"`; Name string `json:"name"`; ValueMicros int64 `json:"value_micros"` }{}, err }; var result struct { MetricId string `json:"metric_id"`; Name string `json:"name"`; ValueMicros int64 `json:"value_micros"` }; var raw riffdb.Value; raw, err = requiredField(fields, "metric_id"); if err != nil { return result, err }; result.MetricId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "name"); if err != nil { return result, err }; result.Name, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "value_micros"); if err != nil { return result, err }; result.ValueMicros, err = riffdb.I64Value(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "artifacts"); if err != nil { return nil, err }; result.Artifacts, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { ArtifactId string `json:"artifact_id"`; Path string `json:"path"` }, error) { return func() (struct { ArtifactId string `json:"artifact_id"`; Path string `json:"path"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { ArtifactId string `json:"artifact_id"`; Path string `json:"path"` }{}, err }; var result struct { ArtifactId string `json:"artifact_id"`; Path string `json:"path"` }; var raw riffdb.Value; raw, err = requiredField(fields, "artifact_id"); if err != nil { return result, err }; result.ArtifactId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "path"); if err != nil { return result, err }; result.Path, err = riffdb.StringValue(raw); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 case "NotFound": result := RunPageNotFound{Outcome: outcome}
 return result, nil
@@ -638,7 +638,7 @@ const SearchDocumentsQueryPlanHash = "e53247c563e8033f5bad6ad8689dadc38103f4a743
 var SearchDocumentsOperation = riffdb.Operation{Name: "adapter_row_policy_conformance_search_documents", InputSchemaHash: "0aeccd17cb9e9e8b16c378bc690069e2399e0697d2f834714edbfaa933f88478"}
 func decodeSearchDocumentsResult(value riffdb.Value) (SearchDocumentsResult, error) { fields, err := riffdb.RecordFields(value); if err != nil { return nil, err }; outcomeValue, err := requiredField(fields, "outcome"); if err != nil { return nil, err }; outcome, err := riffdb.EnumValue(outcomeValue); if err != nil { return nil, err }; var raw riffdb.Value; switch outcome {
 case "Found": result := SearchDocumentsFound{Outcome: outcome}
-raw, err = requiredField(fields, "documents"); if err != nil { return nil, err }; result.Documents, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }, error) { return func() (struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }{}, err }; var result struct { DocumentId string; Title string; Visibility Visibility; State DocumentState }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
+raw, err = requiredField(fields, "documents"); if err != nil { return nil, err }; result.Documents, err = riffdb.DecodeValues(raw, func(item riffdb.Value) (struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }, error) { return func() (struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }, error) { fields, err := riffdb.RecordFields(item); if err != nil { return struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }{}, err }; var result struct { DocumentId string `json:"document_id"`; Title string `json:"title"`; Visibility Visibility `json:"visibility"`; State DocumentState `json:"state"` }; var raw riffdb.Value; raw, err = requiredField(fields, "document_id"); if err != nil { return result, err }; result.DocumentId, err = riffdb.UUIDValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "title"); if err != nil { return result, err }; result.Title, err = riffdb.StringValue(raw); if err != nil { return result, err }; raw, err = requiredField(fields, "visibility"); if err != nil { return result, err }; result.Visibility, err = func() (Visibility, error) { raw, err := riffdb.EnumValue(raw); return Visibility(raw), err }(); if err != nil { return result, err }; raw, err = requiredField(fields, "state"); if err != nil { return result, err }; result.State, err = func() (DocumentState, error) { raw, err := riffdb.EnumValue(raw); return DocumentState(raw), err }(); if err != nil { return result, err }; return result, nil }() }); if err != nil { return nil, err }
 return result, nil
 default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
 func (client *Client) SearchDocuments(ctx context.Context, parameters SearchDocumentsParams, optionsList ...QueryOptions) (QueryResult[SearchDocumentsResult], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[SearchDocumentsResult]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}

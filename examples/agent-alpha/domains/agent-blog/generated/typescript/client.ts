@@ -210,17 +210,20 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type PostStatus = "Draft" | "Archived" | "Published";
+export type CommentStatus = "Pending" | "Approved" | "Rejected";
+
 export const MODERATION_QUEUE_QUERY_PLAN_HASH = "b6df12214f093e85b29374c33499086772a9e7628fe94f19c282979d57d425a7" as const;
 export interface ModerationQueueParams {
   readonly site_id: string;
-  readonly status: string;
+  readonly status: CommentStatus;
   readonly after?: string | null;
   readonly limit?: number;
 }
 
 export interface ModerationQueueFound {
   readonly outcome: "Found";
-  readonly comments: ReadonlyArray<{ readonly comment_id: string; readonly post_id: string; readonly author_id: string; readonly body: string; readonly status: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number } }>;
+  readonly comments: ReadonlyArray<{ readonly comment_id: string; readonly post_id: string; readonly author_id: string; readonly body: string; readonly status: CommentStatus; readonly created_at: { readonly seconds: bigint; readonly nanos: number } }>;
 }
 
 export type ModerationQueueResult = ModerationQueueFound;
@@ -248,7 +251,7 @@ export interface PostBySlugParams {
 
 export interface PostBySlugFound {
   readonly outcome: "Found";
-  readonly post: { readonly post_id: string; readonly author_id: string; readonly slug: string; readonly title: string; readonly body: string; readonly status: string; readonly published_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
+  readonly post: { readonly post_id: string; readonly author_id: string; readonly slug: string; readonly title: string; readonly body: string; readonly status: PostStatus; readonly published_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
 }
 
 export interface PostBySlugNotFound {
@@ -292,9 +295,9 @@ export interface PostPageParams {
 
 export interface PostPageFound {
   readonly outcome: "Found";
-  readonly post: { readonly post_id: string; readonly slug: string; readonly title: string; readonly body: string; readonly status: string; readonly published_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
+  readonly post: { readonly post_id: string; readonly slug: string; readonly title: string; readonly body: string; readonly status: PostStatus; readonly published_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
   readonly author: { readonly author_id: string; readonly display_name: string };
-  readonly comments: ReadonlyArray<{ readonly comment_id: string; readonly author_id: string; readonly body: string; readonly status: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number } }>;
+  readonly comments: ReadonlyArray<{ readonly comment_id: string; readonly author_id: string; readonly body: string; readonly status: CommentStatus; readonly created_at: { readonly seconds: bigint; readonly nanos: number } }>;
   readonly tags: ReadonlyArray<{ readonly tag_id: string; readonly name: string }>;
 }
 
@@ -333,7 +336,7 @@ export function postPage(parameters: PostPageParams): NamedQueryRequest<PostPage
 export const PUBLIC_FEED_QUERY_PLAN_HASH = "c7f92a190f15990260ee6c11950eeeaba2d0f1187190d7c84e8e11ff62189fe3" as const;
 export interface PublicFeedParams {
   readonly site_id: string;
-  readonly status: string;
+  readonly status: PostStatus;
   readonly after?: string | null;
   readonly limit?: number;
 }
@@ -422,7 +425,7 @@ export function createAuthor(input: CreateAuthorInput): CommandRequest<CreateAut
 
 export interface CreateCommentInput {
   readonly body: string;
-  readonly status: string;
+  readonly status: CommentStatus;
   readonly post_id: string;
   readonly site_id: string;
   readonly author_id: string;
@@ -430,7 +433,7 @@ export interface CreateCommentInput {
   readonly idempotency_key?: string;
 }
 
-export type CreateCommentOutcome = { readonly outcome: "Created"; readonly comment: { readonly body: string; readonly status: string; readonly post_id: string; readonly site_id: string; readonly author_id: string; readonly comment_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number } } } | { readonly outcome: "PostMissing"; readonly post_id: string } | { readonly outcome: "AuthorMissing"; readonly author_id: string } | { readonly outcome: "CommentExists"; readonly comment_id: string };
+export type CreateCommentOutcome = { readonly outcome: "Created"; readonly comment: { readonly body: string; readonly status: CommentStatus; readonly post_id: string; readonly site_id: string; readonly author_id: string; readonly comment_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number } } } | { readonly outcome: "PostMissing"; readonly post_id: string } | { readonly outcome: "AuthorMissing"; readonly author_id: string } | { readonly outcome: "CommentExists"; readonly comment_id: string };
 
 export function isCreateCommentCreated(value: CreateCommentOutcome): value is Extract<CreateCommentOutcome, { readonly outcome: "Created" }> {
   return value.outcome === "Created";
@@ -459,14 +462,14 @@ export interface CreatePostInput {
   readonly body: string;
   readonly slug: string;
   readonly title: string;
-  readonly status: string;
+  readonly status: PostStatus;
   readonly post_id: string;
   readonly site_id: string;
   readonly author_id: string;
   readonly idempotency_key?: string;
 }
 
-export type CreatePostOutcome = { readonly outcome: "Created"; readonly post: { readonly body: string; readonly slug: string; readonly title: string; readonly status: string; readonly post_id: string; readonly site_id: string; readonly author_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly published_at: { readonly seconds: bigint; readonly nanos: number } } } | { readonly outcome: "PostExists"; readonly post_id: string } | { readonly outcome: "SiteMissing"; readonly site_id: string } | { readonly outcome: "AuthorMissing"; readonly author_id: string };
+export type CreatePostOutcome = { readonly outcome: "Created"; readonly post: { readonly body: string; readonly slug: string; readonly title: string; readonly status: PostStatus; readonly post_id: string; readonly site_id: string; readonly author_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly published_at: { readonly seconds: bigint; readonly nanos: number } } } | { readonly outcome: "PostExists"; readonly post_id: string } | { readonly outcome: "SiteMissing"; readonly site_id: string } | { readonly outcome: "AuthorMissing"; readonly author_id: string };
 
 export function isCreatePostCreated(value: CreatePostOutcome): value is Extract<CreatePostOutcome, { readonly outcome: "Created" }> {
   return value.outcome === "Created";

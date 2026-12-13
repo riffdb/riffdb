@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type SessionState = "Active" | "Revoked";
+
 export const GET_SESSION_QUERY_PLAN_HASH = "b1f7609e9c9ab7b7c7740375ab261ea4cccb5e0db3101208415bc6e1832ca3af" as const;
 export const GET_SESSION_SECRET_OUTPUTS = [
   { query: "GetSession", entity: "Session", field: "token_digest" },
@@ -222,7 +224,7 @@ export interface GetSessionParams {
 
 export interface GetSessionFound {
   readonly outcome: "Found";
-  readonly session: { readonly organization_id: string; readonly user_id: string; readonly session_id: string; readonly state: string; readonly token_digest: string; readonly expires_at: { readonly seconds: bigint; readonly nanos: number } };
+  readonly session: { readonly organization_id: string; readonly user_id: string; readonly session_id: string; readonly state: SessionState; readonly token_digest: string; readonly expires_at: { readonly seconds: bigint; readonly nanos: number } };
 }
 
 export interface GetSessionMissing {
@@ -420,7 +422,7 @@ export const REFRESH_SESSION_SECRET_OUTPUTS = [
   { outcome: "SessionRefreshed", field: "session", entity: "Session", sourceField: "token_digest" },
 ] as const;
 
-export type RefreshSessionOutcome = { readonly outcome: "SessionRefreshed"; readonly session: { readonly state: string; readonly user_id: string; readonly expires_at: { readonly seconds: bigint; readonly nanos: number }; readonly session_id: string; readonly token_digest: string; readonly organization_id: string } } | { readonly outcome: "RefreshSessionStale" } | { readonly outcome: "RefreshSessionExpired" } | { readonly outcome: "RefreshSessionMissing" } | { readonly outcome: "RefreshSessionRevoked" };
+export type RefreshSessionOutcome = { readonly outcome: "SessionRefreshed"; readonly session: { readonly state: SessionState; readonly user_id: string; readonly expires_at: { readonly seconds: bigint; readonly nanos: number }; readonly session_id: string; readonly token_digest: string; readonly organization_id: string } } | { readonly outcome: "RefreshSessionStale" } | { readonly outcome: "RefreshSessionExpired" } | { readonly outcome: "RefreshSessionMissing" } | { readonly outcome: "RefreshSessionRevoked" };
 
 export function isRefreshSessionSessionRefreshed(value: RefreshSessionOutcome): value is Extract<RefreshSessionOutcome, { readonly outcome: "SessionRefreshed" }> {
   return value.outcome === "SessionRefreshed";
@@ -465,7 +467,7 @@ export const REVOKE_SESSION_SECRET_OUTPUTS = [
   { outcome: "SessionRevoked", field: "session", entity: "Session", sourceField: "token_digest" },
 ] as const;
 
-export type RevokeSessionOutcome = { readonly outcome: "SessionRevoked"; readonly session: { readonly state: string; readonly user_id: string; readonly expires_at: { readonly seconds: bigint; readonly nanos: number }; readonly session_id: string; readonly token_digest: string; readonly organization_id: string } } | { readonly outcome: "RevokeSessionStale" } | { readonly outcome: "RevokeSessionMissing" } | { readonly outcome: "SessionAlreadyRevoked" };
+export type RevokeSessionOutcome = { readonly outcome: "SessionRevoked"; readonly session: { readonly state: SessionState; readonly user_id: string; readonly expires_at: { readonly seconds: bigint; readonly nanos: number }; readonly session_id: string; readonly token_digest: string; readonly organization_id: string } } | { readonly outcome: "RevokeSessionStale" } | { readonly outcome: "RevokeSessionMissing" } | { readonly outcome: "SessionAlreadyRevoked" };
 
 export function isRevokeSessionSessionRevoked(value: RevokeSessionOutcome): value is Extract<RevokeSessionOutcome, { readonly outcome: "SessionRevoked" }> {
   return value.outcome === "SessionRevoked";

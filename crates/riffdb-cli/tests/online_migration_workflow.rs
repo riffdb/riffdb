@@ -1724,6 +1724,167 @@ async fn unified_deploy_migrates_a_database_holding_aggregate_child_rows() -> Te
     Ok(())
 }
 
+/// `riffdb push --migrate --migration-credential-file <path>` separates migration
+/// authority (`migrate_contract`) from deployment authority (`deploy_contract`,
+/// `create_capability`) and fails closed when the migration credential is missing
+/// or lacks migration authority (`ADR-0432`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_migrate_with_separate_migration_credential_file_separates_authority() -> TestResult<()>
+{
+    let successor = DESK_V1_CONTRACT
+        .replace("version 1", "version 2")
+        .replace("    commands (Append)\n", "    commands (Append, Touch)\n");
+    let migration = "migration ChildDesk from 1 to 2 {\n  acknowledge role DeskAgent\n}\n";
+
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-push-mig-cred-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let bins = WorkspaceBinaries::resolve(work.path())?;
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let admin_cred = work.path().join("admin.credential");
+    bootstrap_operator_with_migration(
+        &bins.riffdb,
+        work.path(),
+        &endpoint,
+        &certs.ca_pem,
+        "default",
+        DESK_LINEAGE,
+        &admin_cred,
+    )?;
+
+    // Issue two least-authority credentials:
+    // 1. deploy_only_cred: contract/module/role deployment, NO migrate_contract.
+    // 2. mig_only_cred: migrate_contract + read_contract ONLY, NO deploy_contract.
+    let deploy_only_cred = work.path().join("deploy-only.credential");
+    create_non_migration_credential(
+        &bins.riffdb,
+        work.path(),
+        &endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &deploy_only_cred,
+    )?;
+    let mig_only_req = work.path().join("mig-only-cap.json");
+    let mig_only_cred = work.path().join("migration-only.credential");
+    write_mode_0600(
+        &mig_only_req,
+        &serde_json::to_vec(&json!({
+            "principal_id": "migration-only-operator",
+            "actor_kind": "service",
+            "requested_lifetime_seconds": 3600,
+            "audiences": [SERVER_AUDIENCE],
+            "grant": {
+                "tenant_scope": {"type": "global"},
+                "partition_scope": {"type": "all"},
+                "permissions": [
+                    {"type": "read_contract"},
+                    {"type": "migrate_contract", "contract_lineage": DESK_LINEAGE}
+                ],
+                "field_visibility": [],
+                "max_scan_rows": 1000,
+                "approval_required": []
+            }
+        }))?,
+    )?;
+    let created = run_admin_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &endpoint,
+        &certs.ca_pem,
+        &admin_cred,
+        &[
+            "capability",
+            "create",
+            "--request",
+            path_str(&mig_only_req)?,
+            "--credential-output",
+            path_str(&mig_only_cred)?,
+        ],
+    )?;
+    assert_eq!(created["ok"], true, "{created}");
+
+    let app_dir = work.path().join("app");
+    for dir in ["riffdb/migrations", "riffdb/parents", "generated"] {
+        fs::create_dir_all(app_dir.join(dir))?;
+    }
+    write_project_toml(&app_dir, server_port, &deploy_only_cred, &certs.ca_pem)?;
+    stage_desk_app_version(&app_dir, 1, DESK_V1_CONTRACT, None)?;
+    let initial_push = run_cli_json(&bins.riffdb, &app_dir, &["push"])?;
+    assert_eq!(initial_push["ok"], true, "{initial_push}");
+
+    // Stage v2 + lock with the deploy-only credential.
+    stage_desk_app_version(&app_dir, 2, &successor, Some(("0001_v2", migration)))?;
+    let lock = run_admin_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &deploy_only_cred,
+        &["application", "lock", "--write"],
+    )?;
+    assert_eq!(lock["ok"], true, "{lock}");
+
+    // 1. Missing --migration-credential-file with deploy-only credential fails closed.
+    let missing_file = run_cli(
+        &bins.riffdb,
+        &app_dir,
+        &[
+            "--output",
+            "json",
+            "push",
+            "--migrate",
+            "--migration-credential-file",
+            path_str(&work.path().join("does-not-exist.credential"))?,
+        ],
+    )?;
+    assert!(
+        !missing_file.status.success(),
+        "missing migration credential file must fail closed: {}",
+        String::from_utf8_lossy(&missing_file.stdout)
+    );
+
+    // 2. Without --migration-credential-file, deploy-only credential cannot migrate.
+    let without_mig_cred = run_cli(
+        &bins.riffdb,
+        &app_dir,
+        &["--output", "json", "push", "--migrate"],
+    )?;
+    assert!(
+        !without_mig_cred.status.success(),
+        "deploy-only credential must not be able to run migration without --migration-credential-file"
+    );
+
+    // 3. With --migration-credential-file, migration runs under mig_only_cred while
+    //    contract activation & query module deployment run under deploy_only_cred.
+    let split_push = run_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &[
+            "--output",
+            "json",
+            "push",
+            "--migrate",
+            "--migration-credential-file",
+            path_str(&mig_only_cred)?,
+        ],
+    )?;
+    assert_eq!(split_push["ok"], true, "{split_push}");
+    assert_eq!(
+        split_push["result"]["contract_version"], "2",
+        "{split_push}"
+    );
+
+    server.stop()?;
+    Ok(())
+}
+
 /// `application deploy --migrate` and `push --migrate` must never treat a
 /// locked migration they cannot load as "no migration". Here the lock names
 /// two direct-parent migrations into v3 (from v1 and from v2), which the

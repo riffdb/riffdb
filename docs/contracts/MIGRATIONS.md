@@ -736,9 +736,21 @@ riffdb migrate status
 Because `riffdb push --migrate` performs both contract migration and module/role
 deployment under a single credential, its capability must carry
 `migrate_contract` alongside the deployment permissions (`deploy_contract`,
-`deploy_query_module`, and `administer_capabilities` when provisioning roles).
+`read_contract`, and `administer_capabilities` when provisioning roles).
 When separating duties with the `migrate_contract`-only `migration.credential`
-shown above, run the cutover and module deployment in two steps:
+shown above, pass `--migration-credential-file` to `riffdb push --migrate` (or
+`riffdb application deploy --migrate`) so the migration credential governs only
+the migration preflight, apply, and progress RPCs while `--credential-file`
+governs contract activation, module deployment, and role binding:
+
+```bash
+riffdb --credential-file "$HOME/.config/riffdb/operator.credential" \
+  push --accept-lock "$proposed_lock_hash" \
+  --migrate \
+  --migration-credential-file "$HOME/.config/riffdb/migration.credential"
+```
+
+You can also run the cutover and module deployment in two explicit steps:
 
 ```bash
 riffdb --credential-file "$HOME/.config/riffdb/migration.credential" migrate up

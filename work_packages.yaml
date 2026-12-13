@@ -47601,3 +47601,64 @@ work_packages:
       which exists only between a lost successor secret and the retry. Credentials issued by
       role bind without --rotates, by application bind-dev-role or by a first deployment binding
       still start new lineages, as ADR-0431 decision 4 states.
+- id: WP-1038
+  name: Generated SDK ergonomics, split migration credentials, and authoring diagnostics
+  tier: surface
+  depends_on: [WP-1037]
+  objective: Implement ADR-0432. Export closed TypeScript string-literal union types for contract
+    enums (decision 1), emit snake_case json struct tags on generated Go structs (decision 2),
+    switch generated Rust wire_uuid decoding to as_chunks::<2>() for zero-warning Clippy
+    (decision 3), add --migration-credential-file to riffdb push --migrate and riffdb application
+    deploy --migrate (decision 4), and fix RDB-AL008, RDB-C009, riffdb generate fallback for
+    riffdb new workspaces, persistent Rust dev Cargo cache, and scaffold/handbook docs (decision 5).
+  requirements: []
+  required_adrs: [ADR-0432]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0432-generated-sdk-ergonomics-cli-migration-credentials-and-authoring-diagnostics.md
+  - clients/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-diagnostics/src/authoring.rs
+  - crates/riffdb-query-module/**
+  - docs/contracts/MIGRATIONS.md
+  - docs/getting-started/TYPESCRIPT-APPLICATIONS.md
+  - docs/reference/CLI.md
+  - examples/**
+  - fixtures/**
+  - scripts/check-application-boundary
+  - scripts/riffdb-dev-installed
+  - templates/**
+  deliverables:
+  - "Generated TypeScript enum union types, Go snake_case json struct tags, and Clippy-clean Rust wire_uuid decoding proven by OBL-0432-1..3."
+  - "riffdb push --migrate --migration-credential-file and riffdb application deploy --migrate --migration-credential-file proven end-to-end against riffdbd (OBL-0432-4)."
+  - "riffdb generate support for riffdb.application.json workspaces, persistent Rust dev cargo-target, updated RDB-AL008/RDB-C009 diagnostics, scaffold templates, handbook updates, and regenerated fixtures."
+  acceptance_commands:
+  - ./scripts/check-generated
+  - ./scripts/check-sdk-runtimes
+  - ./scripts/handbook check
+  - ./scripts/check-adr-obligations
+  exit_gate: All four ADR-0432 obligation proofs, check-generated, check-sdk-runtimes, handbook
+    check, and all five fresh-context sealed agent DX evaluations pass above 9.0 / 10.
+  standing_design_tests:
+    interface_safety: Narrowing TypeScript enums to string-literal unions strengthens compile-time safety; --migration-credential-file requires --migrate, validates protected bearer files fail-closed before RPCs, and governs only migration RPCs.
+    scale: O(1) compile-time metadata per declared enum variant or struct field with no additional runtime scans or round trips.
+  human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-13'
+    requirements_satisfied: []
+    evidence: >-
+      RED-then-GREEN public-boundary proofs in crates/riffdb-query-module/tests/dx_ergonomics.rs
+      (OBL-0432-1..3) and crates/riffdb-cli/tests/online_migration_workflow.rs (OBL-0432-4) pass.
+      check-generated, check-sdk-runtimes (all four SDKs and 9 feature-matrix apps), handbook check,
+      check-adr-obligations (458/458 proven), clippy -D warnings, and five fresh sealed agent
+      evaluations all passed (Blog/Rust 9.1, Blog/Go 9.2, Orders/TS 9.2, Orders/Python 9.2,
+      Evolution v1->v2 9.4).
+    decisions_taken:
+    - Compact TypeScript enum decoders narrow to the exported union type only after runtime variant-list validation.
+    - Go compact row decoders emit matching json struct tags so anonymous row slices remain assignable to query result fields.
+    - --migration-credential-file is validated before lock writes or RPCs in both project_push and application_command and never replaces the primary credential on deploy_contract or module/role operations.
+    hazards: >-
+      Regenerated client files update content hashes across checked-in application locks and
+      conformance fixtures; all affected fixtures were regenerated and verified via check-generated.

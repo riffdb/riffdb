@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type Visibility = "Public" | "Private";
+
 export const ITEMS_BY_CODE_QUERY_PLAN_HASH = "fce5d3696d9e20cf9f9e186339598d92f4fe3084f3d80f0db39087c47933b856" as const;
 export interface ItemsByCodeParams {
   readonly workspace_id: string;

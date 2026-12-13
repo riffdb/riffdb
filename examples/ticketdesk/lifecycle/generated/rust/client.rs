@@ -2689,7 +2689,7 @@ fn wire_uuid(value: &str) -> Result<v1::Value, GeneratedCommandError> {
     let nibble = |byte: u8| match byte { b'0'..=b'9' => Ok(byte - b'0'), b'a'..=b'f' => Ok(byte - b'a' + 10), _ => Err(GeneratedCommandError::InvalidInputShape) };
     let digits = text.iter().copied().filter(|byte| *byte != b'-').collect::<Vec<_>>();
     if digits.len() != 32 { return Err(GeneratedCommandError::InvalidInputShape); }
-    let bytes = digits.chunks_exact(2).map(|pair| Ok((nibble(pair[0])? << 4) | nibble(pair[1])?)).collect::<Result<Vec<_>, GeneratedCommandError>>()?;
+    let bytes = digits.as_chunks::<2>().0.iter().map(|&[hi, lo]| Ok((nibble(hi)? << 4) | nibble(lo)?)).collect::<Result<Vec<_>, GeneratedCommandError>>()?;
     Ok(v1::Value { kind: Some(WireKind::UuidValue(bytes)) })
 }
 #[allow(dead_code, reason = "generated prelude helper; an application may not use every value kind or feature")]

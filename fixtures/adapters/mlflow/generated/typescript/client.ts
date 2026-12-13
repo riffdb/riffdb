@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type RunState = "Pending" | "Complete";
+
 export const DUE_RUN_QUERY_PLAN_HASH = "6c42c7993f37e289d85281bf44f36700e025728a48b0ed8995c0ce6728f92202" as const;
 export interface DueRunParams {
   readonly organization_id: string;
@@ -218,7 +220,7 @@ export interface DueRunParams {
 
 export interface DueRunFound {
   readonly outcome: "Found";
-  readonly run: { readonly organization_id: string; readonly run_id: string; readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_owner: string | null; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null; readonly lease_fence: bigint; readonly lease_attempts: bigint };
+  readonly run: { readonly organization_id: string; readonly run_id: string; readonly state: RunState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_owner: string | null; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null; readonly lease_fence: bigint; readonly lease_attempts: bigint };
 }
 
 export interface DueRunMissing {
@@ -254,7 +256,7 @@ export interface ClaimRunInput {
   readonly expected_revision: bigint;
 }
 
-export type ClaimRunOutcome = { readonly outcome: "ClaimStale" } | { readonly outcome: "RunClaimed"; readonly run: { readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly run_id: string; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "RunMissing" } | { readonly outcome: "ClaimInvalid" } | { readonly outcome: "ClaimExhausted" } | { readonly outcome: "ClaimUnavailable" };
+export type ClaimRunOutcome = { readonly outcome: "ClaimStale" } | { readonly outcome: "RunClaimed"; readonly run: { readonly state: RunState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly run_id: string; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "RunMissing" } | { readonly outcome: "ClaimInvalid" } | { readonly outcome: "ClaimExhausted" } | { readonly outcome: "ClaimUnavailable" };
 
 export function isClaimRunClaimStale(value: ClaimRunOutcome): value is Extract<ClaimRunOutcome, { readonly outcome: "ClaimStale" }> {
   return value.outcome === "ClaimStale";
@@ -296,7 +298,7 @@ export interface CompleteRunInput {
   readonly expected_revision: bigint;
 }
 
-export type CompleteRunOutcome = { readonly outcome: "FenceStale" } | { readonly outcome: "RunMissing" } | { readonly outcome: "FenceExpired" } | { readonly outcome: "FenceInvalid" } | { readonly outcome: "RunCompleted"; readonly run: { readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly run_id: string; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "CompleteStale" } | { readonly outcome: "CompleteIllegal" };
+export type CompleteRunOutcome = { readonly outcome: "FenceStale" } | { readonly outcome: "RunMissing" } | { readonly outcome: "FenceExpired" } | { readonly outcome: "FenceInvalid" } | { readonly outcome: "RunCompleted"; readonly run: { readonly state: RunState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly run_id: string; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "CompleteStale" } | { readonly outcome: "CompleteIllegal" };
 
 export function isCompleteRunFenceStale(value: CompleteRunOutcome): value is Extract<CompleteRunOutcome, { readonly outcome: "FenceStale" }> {
   return value.outcome === "FenceStale";
@@ -342,7 +344,7 @@ export interface ReleaseRunInput {
   readonly expected_revision: bigint;
 }
 
-export type ReleaseRunOutcome = { readonly outcome: "RunMissing" } | { readonly outcome: "RunReleased"; readonly run: { readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly run_id: string; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "ReleaseStale" } | { readonly outcome: "ReleaseInvalid" };
+export type ReleaseRunOutcome = { readonly outcome: "RunMissing" } | { readonly outcome: "RunReleased"; readonly run: { readonly state: RunState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly run_id: string; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "ReleaseStale" } | { readonly outcome: "ReleaseInvalid" };
 
 export function isReleaseRunRunMissing(value: ReleaseRunOutcome): value is Extract<ReleaseRunOutcome, { readonly outcome: "RunMissing" }> {
   return value.outcome === "RunMissing";

@@ -49,7 +49,7 @@ const (
 {% endfor %})
 
 {% endfor %}{% for entity in languages.go.entities %}type {{ entity.name }} struct {
-{% for field in entity.fields %}	{{ field.name }} {{ field.type }}
+{% for field in entity.fields %}	{{ field.name }} {{ field.type }} `json:{{ field.wire_literal }}`
 {% endfor %}}
 
 {% endfor %}{% for query in languages.go.queries %}{% if query.secret_outputs %}var {{ query.name }}SecretOutputs = []QuerySecretOutput{
@@ -57,13 +57,13 @@ const (
 {% endfor %}}
 
 {% endif %}type {{ query.name }}Params struct {
-{% for field in query.params %}	{{ field.name }} {{ field.type }}
+{% for field in query.params %}	{{ field.name }} {{ field.type }} `json:{{ field.wire_name }}`
 {% endfor %}}
 
 type {{ query.name }}Result interface { is{{ query.name }}Result() }
 {% for result in query.results %}type {{ result.name }} struct {
-	Outcome string
-{% for field in result.fields %}	{{ field.name }} {{ field.type }}
+	Outcome string `json:"outcome"`
+{% for field in result.fields %}	{{ field.name }} {{ field.type }} `json:{{ field.wire_name }}`
 {% endfor %}}
 func ({{ result.name }}) is{{ query.name }}Result() {}
 func Is{{ result.name }}(value {{ query.name }}Result) ({{ result.name }}, bool) { branch, ok := value.({{ result.name }}); return branch, ok }
@@ -77,12 +77,12 @@ func ({{ result.name }}) GoString() string { return "{{ result.name }}{<secret o
 {% endfor %}}
 
 {% endif %}type {{ command.name }}Input struct {
-{% for field in command.inputs %}	{{ field.name }} {{ field.type }}
+{% for field in command.inputs %}	{{ field.name }} {{ field.type }} `json:{{ field.wire_name }}`
 {% endfor %}}
 {% for facade in command.facades %}const {{ facade.identity_constant }} = {{ facade.model_identity }}
 const {{ facade.version_constant }} = {{ facade.model_version }}
 type {{ facade.declared_name }} struct {
-{% for field in facade.fields %}	{{ field.name }} {{ field.type }}
+{% for field in facade.fields %}	{{ field.name }} {{ field.type }} `json:{{ field.wire_name }}`
 {% endfor %}}
 func New{{ command.name }}For{{ facade.field_name }}(input {{ facade.declared_name }}) {{ command.name }}Input {
 	return {{ command.name }}Input{
@@ -93,8 +93,8 @@ func (input {{ command.name }}Input) {{ facade.field_name }}ModelIdentity() stri
 func (input {{ command.name }}Input) {{ facade.field_name }}ModelVersion() string { return input.{{ facade.version_input }} }
 {% endfor %}type {{ command.name }}Outcome interface { is{{ command.name }}Outcome() }
 {% for outcome in command.outcomes %}type {{ outcome.name }} struct {
-	Outcome string
-{% for field in outcome.fields %}	{{ field.name }} {{ field.type }}
+	Outcome string `json:"outcome"`
+{% for field in outcome.fields %}	{{ field.name }} {{ field.type }} `json:{{ field.wire_name }}`
 {% endfor %}}
 func ({{ outcome.name }}) is{{ command.name }}Outcome() {}
 func Is{{ outcome.name }}(value {{ command.name }}Outcome) ({{ outcome.name }}, bool) { branch, ok := value.({{ outcome.name }}); return branch, ok }
@@ -130,7 +130,7 @@ func decode{{ query.name }}Result(value riffdb.Value) ({{ query.name }}Result, e
 {% for field in result.fields %}raw, err = requiredField(fields, {{ field.wire_name }}); if err != nil { return nil, err }; result.{{ field.name }}, err = {{ field.decode }}; if err != nil { return nil, err }
 {% endfor %}return result, nil
 {% endfor %}default: return nil, errors.New("RiffDB driver returned unknown query outcome") } }
-{% if query.compact %}func decode{{ query.name }}Compact(value *riffdb.CompactQueryResult) ({{ query.name }}Result, error) { if value == nil || value.Outcome != {{ query.compact.outcome }} || value.ResultName != {{ query.compact.result_name }} || value.Entity != {{ query.compact.entity }} || len(value.Fields) != {{ query.compact.width }} || len(value.Rows) > {{ query.compact.maximum_rows }} { return nil, errors.New("RiffDB driver returned invalid compact result") }; expected := []string{{ "{" }}{% for field in query.compact.expected %}{{ field }}{% if not loop.last %}, {% endif %}{% endfor %}{{ "}" }}; for index := range expected { if value.Fields[index] != expected[index] { return nil, errors.New("RiffDB driver returned invalid compact result") } }; rows := make([]struct { {% for field in query.compact.row_fields %}{{ field.name }} {{ field.type }}{% if not loop.last %}; {% endif %}{% endfor %} }, 0, len(value.Rows)); for _, rawRow := range value.Rows { if len(rawRow) != len(expected) { return nil, errors.New("RiffDB driver returned invalid compact result") }; var row struct { {% for field in query.compact.row_fields %}{{ field.name }} {{ field.type }}{% if not loop.last %}; {% endif %}{% endfor %} }; var err error
+{% if query.compact %}func decode{{ query.name }}Compact(value *riffdb.CompactQueryResult) ({{ query.name }}Result, error) { if value == nil || value.Outcome != {{ query.compact.outcome }} || value.ResultName != {{ query.compact.result_name }} || value.Entity != {{ query.compact.entity }} || len(value.Fields) != {{ query.compact.width }} || len(value.Rows) > {{ query.compact.maximum_rows }} { return nil, errors.New("RiffDB driver returned invalid compact result") }; expected := []string{{ "{" }}{% for field in query.compact.expected %}{{ field }}{% if not loop.last %}, {% endif %}{% endfor %}{{ "}" }}; for index := range expected { if value.Fields[index] != expected[index] { return nil, errors.New("RiffDB driver returned invalid compact result") } }; rows := make([]struct { {% for field in query.compact.row_fields %}{{ field.name }} {{ field.type }} `json:{{ field.wire_name }}`{% if not loop.last %}; {% endif %}{% endfor %} }, 0, len(value.Rows)); for _, rawRow := range value.Rows { if len(rawRow) != len(expected) { return nil, errors.New("RiffDB driver returned invalid compact result") }; var row struct { {% for field in query.compact.row_fields %}{{ field.name }} {{ field.type }} `json:{{ field.wire_name }}`{% if not loop.last %}; {% endif %}{% endfor %} }; var err error
 {% for decode in query.compact.decodes %}row.{{ decode.field }}, err = {{ decode.expression }}; if err != nil { return nil, err }
 {% endfor %}rows = append(rows, row) }; return {{ query.compact.branch }}{Outcome: {{ query.compact.outcome }}, {{ query.compact.result_field }}: rows}, nil }
 {% endif %}func (client *Client) {{ query.name }}(ctx context.Context, parameters {{ query.name }}Params, optionsList ...QueryOptions) (QueryResult[{{ query.name }}Result], error) { var options QueryOptions; if len(optionsList) > 1 { return QueryResult[{{ query.name }}Result]{}, errors.New("invalid generated RiffDB query options") } else if len(optionsList) == 1 { options = optionsList[0] }; if options.ReadAfterCommit == nil { options.ReadAfterCommit = client.LastCommitSequence() }; input := map[string]riffdb.Value{}

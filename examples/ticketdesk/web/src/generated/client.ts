@@ -223,16 +223,18 @@ function compactString(value: CompactApplicationValue, expected: string, maximum
   return payload;
 }
 
+export type TicketStatus = "Open" | "Closed" | "InProgress";
+
 export const BOARD_PAGE200_QUERY_PLAN_HASH = "da84eeaf4236bfb56cecf6054fe53811224702e06e65131c6eaab73f2cdfa446" as const;
 export interface BoardPage200Params {
   readonly organization_id: string;
   readonly project_id: string;
-  readonly status: string;
+  readonly status: TicketStatus;
 }
 
 export interface BoardPage200Found {
   readonly outcome: "Found";
-  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly reporter_id: string; readonly assignee_id: string }>;
+  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly reporter_id: string; readonly assignee_id: string }>;
 }
 
 export type BoardPage200Result = BoardPage200Found;
@@ -257,7 +259,7 @@ return {
       assignee_id: (() => { const value = compactString(row[0]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       project_id: (() => { const value = compactString(row[1]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       reporter_id: (() => { const value = compactString(row[2]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
-      status: (() => { const value = compactString(row[3]!, "enum", 256); if (!["Open", "Closed", "InProgress"].includes(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
+      status: (() => { const value = compactString(row[3]!, "enum", 256); if (!["Open", "Closed", "InProgress"].includes(value)) throw new Error("invalid RiffDB compact value"); return value as TicketStatus; })(),
       ticket_id: (() => { const value = compactString(row[4]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       title: compactString(row[5]!, "string", 128),
     };
@@ -272,12 +274,12 @@ export const BOARD_PAGE450_QUERY_PLAN_HASH = "007055227f3f668176e112feea998644a3
 export interface BoardPage450Params {
   readonly organization_id: string;
   readonly project_id: string;
-  readonly status: string;
+  readonly status: TicketStatus;
 }
 
 export interface BoardPage450Found {
   readonly outcome: "Found";
-  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly reporter_id: string; readonly assignee_id: string }>;
+  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly reporter_id: string; readonly assignee_id: string }>;
 }
 
 export type BoardPage450Result = BoardPage450Found;
@@ -302,7 +304,7 @@ return {
       assignee_id: (() => { const value = compactString(row[0]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       project_id: (() => { const value = compactString(row[1]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       reporter_id: (() => { const value = compactString(row[2]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
-      status: (() => { const value = compactString(row[3]!, "enum", 256); if (!["Open", "Closed", "InProgress"].includes(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
+      status: (() => { const value = compactString(row[3]!, "enum", 256); if (!["Open", "Closed", "InProgress"].includes(value)) throw new Error("invalid RiffDB compact value"); return value as TicketStatus; })(),
       ticket_id: (() => { const value = compactString(row[4]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       title: compactString(row[5]!, "string", 128),
     };
@@ -317,12 +319,12 @@ export const BOARD_PAGE50_QUERY_PLAN_HASH = "96b58ab739ce2389ecb8f45e24518943333
 export interface BoardPage50Params {
   readonly organization_id: string;
   readonly project_id: string;
-  readonly status: string;
+  readonly status: TicketStatus;
 }
 
 export interface BoardPage50Found {
   readonly outcome: "Found";
-  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly reporter_id: string; readonly assignee_id: string }>;
+  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly reporter_id: string; readonly assignee_id: string }>;
 }
 
 export type BoardPage50Result = BoardPage50Found;
@@ -347,7 +349,7 @@ return {
       assignee_id: (() => { const value = compactString(row[0]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       project_id: (() => { const value = compactString(row[1]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       reporter_id: (() => { const value = compactString(row[2]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
-      status: (() => { const value = compactString(row[3]!, "enum", 256); if (!["Open", "Closed", "InProgress"].includes(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
+      status: (() => { const value = compactString(row[3]!, "enum", 256); if (!["Open", "Closed", "InProgress"].includes(value)) throw new Error("invalid RiffDB compact value"); return value as TicketStatus; })(),
       ticket_id: (() => { const value = compactString(row[4]!, "uuid", 36); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new Error("invalid RiffDB compact value"); return value; })(),
       title: compactString(row[5]!, "string", 128),
     };
@@ -366,7 +368,7 @@ export interface GetTicketParams {
 
 export interface GetTicketFound {
   readonly outcome: "Found";
-  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly reporter_id: string; readonly assignee_id: string };
+  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly reporter_id: string; readonly assignee_id: string };
 }
 
 export interface GetTicketNotFound {
@@ -462,14 +464,14 @@ export const LIST_TICKETS_QUERY_PLAN_HASH = "7fed7c289e2486706606f8037b28126600b
 export interface ListTicketsParams {
   readonly organization_id: string;
   readonly project_id: string;
-  readonly statuses: ReadonlyArray<string>;
+  readonly statuses: ReadonlyArray<TicketStatus>;
   readonly after?: string | null;
   readonly limit?: number;
 }
 
 export interface ListTicketsFound {
   readonly outcome: "Found";
-  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
+  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
 }
 
 export type ListTicketsResult = ListTicketsFound;
@@ -493,14 +495,14 @@ export const LIST_TICKETS_BY_ASSIGNEE_QUERY_PLAN_HASH = "f4b6ab2de9ae63b720f94de
 export interface ListTicketsByAssigneeParams {
   readonly organization_id: string;
   readonly assignee_id: string;
-  readonly statuses: ReadonlyArray<string>;
+  readonly statuses: ReadonlyArray<TicketStatus>;
   readonly after?: string | null;
   readonly limit?: number;
 }
 
 export interface ListTicketsByAssigneeFound {
   readonly outcome: "Found";
-  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
+  readonly tickets: ReadonlyArray<{ readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
 }
 
 export type ListTicketsByAssigneeResult = ListTicketsByAssigneeFound;
@@ -552,13 +554,13 @@ export const PROJECT_SUMMARY_QUERY_PLAN_HASH = "9c60b3cc6235f177482c0a46e06134c8
 export interface ProjectSummaryParams {
   readonly organization_id: string;
   readonly project_id: string;
-  readonly status: string;
+  readonly status: TicketStatus;
 }
 
 export interface ProjectSummaryFound {
   readonly outcome: "Found";
   readonly project: { readonly project_id: string; readonly name: string };
-  readonly recent_tickets: ReadonlyArray<{ readonly ticket_id: string; readonly title: string; readonly status: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } }>;
+  readonly recent_tickets: ReadonlyArray<{ readonly ticket_id: string; readonly title: string; readonly status: TicketStatus; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } }>;
 }
 
 export interface ProjectSummaryNotFound {
@@ -593,7 +595,7 @@ export interface TicketPageParams {
 
 export interface TicketPageFound {
   readonly outcome: "Found";
-  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
+  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
   readonly project: { readonly project_id: string; readonly name: string };
   readonly organization: { readonly organization_id: string; readonly name: string };
   readonly reporter: { readonly user_id: string; readonly display_name: string };
@@ -643,7 +645,7 @@ export interface TicketPagePagedParams {
 
 export interface TicketPagePagedFound {
   readonly outcome: "Found";
-  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
+  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly updated_at: { readonly seconds: bigint; readonly nanos: number } };
   readonly project: { readonly project_id: string; readonly name: string };
   readonly organization: { readonly organization_id: string; readonly name: string };
   readonly reporter: { readonly user_id: string; readonly display_name: string };
@@ -692,7 +694,7 @@ export interface TicketQueueParams {
 
 export interface TicketQueueFound {
   readonly outcome: "Found";
-  readonly tickets: ReadonlyArray<{ readonly organization_id: string; readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
+  readonly tickets: ReadonlyArray<{ readonly organization_id: string; readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
 }
 
 export type TicketQueueResult = TicketQueueFound;
@@ -785,7 +787,7 @@ export interface CloseTicketWithCommentInput {
   readonly organization_id: string;
 }
 
-export type CloseTicketWithCommentOutcome = { readonly outcome: "Closed"; readonly ticket: { readonly title: string; readonly status: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly comment: { readonly body: string; readonly author_id: string; readonly ticket_id: string; readonly comment_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "TicketGone"; readonly ticket_id: string } | { readonly outcome: "AuthorMissing"; readonly user_id: string } | { readonly outcome: "CommentExists"; readonly comment_id: string } | { readonly outcome: "TicketMissing"; readonly ticket_id: string };
+export type CloseTicketWithCommentOutcome = { readonly outcome: "Closed"; readonly ticket: { readonly title: string; readonly status: TicketStatus; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly comment: { readonly body: string; readonly author_id: string; readonly ticket_id: string; readonly comment_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "TicketGone"; readonly ticket_id: string } | { readonly outcome: "AuthorMissing"; readonly user_id: string } | { readonly outcome: "CommentExists"; readonly comment_id: string } | { readonly outcome: "TicketMissing"; readonly ticket_id: string };
 
 export function isCloseTicketWithCommentClosed(value: CloseTicketWithCommentOutcome): value is Extract<CloseTicketWithCommentOutcome, { readonly outcome: "Closed" }> {
   return value.outcome === "Closed";
@@ -929,7 +931,7 @@ export function createProject(input: CreateProjectInput): CommandRequest<CreateP
 
 export interface CreateTicketInput {
   readonly title: string;
-  readonly status: string;
+  readonly status: TicketStatus;
   readonly ticket_id: string;
   readonly project_id: string;
   readonly assignee_id: string;
@@ -938,7 +940,7 @@ export interface CreateTicketInput {
   readonly organization_id: string;
 }
 
-export type CreateTicketOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string } } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
+export type CreateTicketOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: TicketStatus; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string } } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
 
 export function isCreateTicketCreated(value: CreateTicketOutcome): value is Extract<CreateTicketOutcome, { readonly outcome: "Created" }> {
   return value.outcome === "Created";
@@ -1008,7 +1010,7 @@ export interface OpenTicketWithLabelsInput {
   readonly organization_id: string;
 }
 
-export type OpenTicketWithLabelsOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly first_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string }; readonly second_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "LinkExists"; readonly label_id: string; readonly ticket_id: string } | { readonly outcome: "LabelMissing"; readonly label_id: string } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
+export type OpenTicketWithLabelsOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: TicketStatus; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly first_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string }; readonly second_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "LinkExists"; readonly label_id: string; readonly ticket_id: string } | { readonly outcome: "LabelMissing"; readonly label_id: string } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
 
 export function isOpenTicketWithLabelsCreated(value: OpenTicketWithLabelsOutcome): value is Extract<OpenTicketWithLabelsOutcome, { readonly outcome: "Created" }> {
   return value.outcome === "Created";

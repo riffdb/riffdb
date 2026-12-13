@@ -2910,6 +2910,7 @@ fn ts_decode_compact_wire_expr(
                 .schema()
                 .enumeration(value_type.enum_type_id().expect("enum identity"))
                 .expect("validated enum identity");
+            let enum_name = enumeration.name();
             let variants = enumeration
                 .variants()
                 .iter()
@@ -2917,7 +2918,7 @@ fn ts_decode_compact_wire_expr(
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "(() => {{ const value = compactString({access}, \"enum\", 256); if (![{variants}].includes(value)) throw new Error(\"invalid RiffDB compact value\"); return value; }})()"
+                "(() => {{ const value = compactString({access}, \"enum\", 256); if (![{variants}].includes(value)) throw new Error(\"invalid RiffDB compact value\"); return value as {enum_name}; }})()"
             )
         }
         ValueTypeTag::Optional => unreachable!("handled above"),
@@ -3593,7 +3594,7 @@ pub(crate) fn typescript_generation_model(
                     "name": ts_identifier(parameter.name()),
                     "optional": parameter.has_default()
                         || is_optional_type(parameter.value_type()),
-                    "type": ts_query_parameter_type(query, parameter),
+                    "type": ts_query_parameter_type(query, parameter, contract),
                 })).collect::<Vec<_>>(),
                 "found_outcome": schemas.results().iter().find(|branch| branch.name().eq_ignore_ascii_case("found")).map(|branch| branch.name()),
                 "results": schemas.results().iter().map(|branch| json!({
@@ -3603,7 +3604,7 @@ pub(crate) fn typescript_generation_model(
                     "is_found": branch.name().eq_ignore_ascii_case("found"),
                     "fields": branch.fields().iter().map(|field| json!({
                         "name": ts_identifier(field.name()),
-                        "type": ts_query_type(field.value_type()),
+                        "type": ts_query_type(field.value_type(), contract),
                     })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
                 "compact": compact,
@@ -3815,6 +3816,19 @@ pub(crate) fn typescript_generation_model(
             })
         })
         .collect::<Vec<_>>();
+    let ts_enums = contract
+        .schema()
+        .enums()
+        .iter()
+        .map(|enumeration| {
+            json!({
+                "name": enumeration.name(),
+                "variants": enumeration.variants().iter().map(|variant| json!({
+                    "literal": format!("{:?}", variant.name()),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect::<Vec<_>>();
     let reactive_models = typescript_reactive_generation_model(module, contract, reactive_modules);
     json!({
         "compact_helpers": {
@@ -3823,6 +3837,7 @@ pub(crate) fn typescript_generation_model(
             "string": compact_helpers.string,
             "timestamp": compact_helpers.timestamp,
         },
+        "enums": ts_enums,
         "queries": queries,
         "commands": command_models,
         "client": {
@@ -4067,6 +4082,18 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
     )
     .infallible();
     emit_typescript_compact_helpers(&mut output, compact_helper_usage);
+    if !contract.schema().enums().is_empty() {
+        for enumeration in contract.schema().enums() {
+            let variants = enumeration
+                .variants()
+                .iter()
+                .map(|variant| format!("{:?}", variant.name()))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            writeln!(output, "export type {} = {};", enumeration.name(), variants).infallible();
+        }
+        writeln!(output).infallible();
+    }
     for query in module.queries() {
         let name = query.name();
         let schemas = query.plan().schemas();
@@ -4132,7 +4159,7 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
                 "  readonly {}{}: {};",
                 ts_identifier(parameter.name()),
                 optional,
-                ts_query_parameter_type(query, parameter)
+                ts_query_parameter_type(query, parameter, contract)
             )
             .infallible();
         }
@@ -4146,7 +4173,7 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
                     output,
                     "  readonly {}: {};",
                     ts_identifier(field.name()),
-                    ts_query_type(field.value_type())
+                    ts_query_type(field.value_type(), contract)
                 )
                 .infallible();
             }
@@ -5723,6 +5750,7 @@ pub(crate) fn rust_contract_type(value_type: &ValueType, contract: &ContractBund
 fn ts_query_parameter_type(
     query: &crate::CompiledNamedQuery,
     parameter: &riffdb_query_ir::NamedParameterSchema,
+    contract: &ContractBundle,
 ) -> String {
     if let Some(family) = query.order_family()
         && family.selector_parameter() == parameter.name()
@@ -5734,10 +5762,10 @@ fn ts_query_parameter_type(
             .collect::<Vec<_>>()
             .join(" | ");
     }
-    ts_query_type(parameter.value_type())
+    ts_query_type(parameter.value_type(), contract)
 }
 
-fn ts_query_type(value_type: &NamedTypeSchema) -> String {
+fn ts_query_type(value_type: &NamedTypeSchema, contract: &ContractBundle) -> String {
     match value_type {
         NamedTypeSchema::Scalar(name) => match name.as_str() {
             "bool" => "boolean".to_owned(),
@@ -5752,13 +5780,18 @@ fn ts_query_type(value_type: &NamedTypeSchema) -> String {
             value if value.starts_with("money<") => {
                 "{ readonly currency: string; readonly amount: { readonly coefficientTwosComplement: Uint8Array; readonly scale: number; readonly precision: number } }".to_owned()
             }
-            _ => "string".to_owned(),
+            value => contract
+                .schema()
+                .enums()
+                .iter()
+                .find(|enumeration| enumeration.name() == value)
+                .map_or_else(|| "string".to_owned(), |enumeration| enumeration.name().to_owned()),
         },
-        NamedTypeSchema::Optional(inner) => format!("{} | null", ts_query_type(inner)),
+        NamedTypeSchema::Optional(inner) => format!("{} | null", ts_query_type(inner, contract)),
         NamedTypeSchema::Set(inner)
         | NamedTypeSchema::BoundedSet { element: inner, .. }
         | NamedTypeSchema::List { element: inner, .. } => {
-            format!("ReadonlyArray<{}>", ts_query_type(inner))
+            format!("ReadonlyArray<{}>", ts_query_type(inner, contract))
         }
         NamedTypeSchema::Record(fields) => {
             let body = fields
@@ -5767,7 +5800,7 @@ fn ts_query_type(value_type: &NamedTypeSchema) -> String {
                     format!(
                         "readonly {}: {}",
                         ts_identifier(field.name()),
-                        ts_query_type(field.value_type())
+                        ts_query_type(field.value_type(), contract)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -6028,6 +6061,12 @@ pub(crate) fn ts_contract_type(value_type: &ValueType, contract: &ContractBundle
         }
         ValueTypeTag::Money => {
             "{ readonly currency: string; readonly amount: { readonly coefficientTwosComplement: Uint8Array; readonly scale: number; readonly precision: number } }"
+        }
+        ValueTypeTag::Enum => {
+            return value_type
+                .enum_type_id()
+                .and_then(|id| contract.schema().enumeration(id))
+                .map_or_else(|| "string".to_owned(), |enumeration| enumeration.name().to_owned());
         }
         ValueTypeTag::Record => match value_type.record_ref() {
             Some(RecordTypeRef::Entity(entity_id)) => {

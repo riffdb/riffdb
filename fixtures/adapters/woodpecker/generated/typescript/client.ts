@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type PipelineState = "Queued" | "Running";
+
 export const GET_PIPELINE_QUERY_PLAN_HASH = "45f039f582544f0f255e25c4de27ee35e31e200ac372dc8108984c4d46e653fe" as const;
 export interface GetPipelineParams {
   readonly organization_id: string;
@@ -218,7 +220,7 @@ export interface GetPipelineParams {
 
 export interface GetPipelineFound {
   readonly outcome: "Found";
-  readonly pipeline: { readonly organization_id: string; readonly pipeline_id: string; readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_owner: string | null; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null; readonly lease_fence: bigint; readonly lease_attempts: bigint };
+  readonly pipeline: { readonly organization_id: string; readonly pipeline_id: string; readonly state: PipelineState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_owner: string | null; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null; readonly lease_fence: bigint; readonly lease_attempts: bigint };
 }
 
 export interface GetPipelineMissing {
@@ -254,7 +256,7 @@ export interface ClaimPipelineInput {
   readonly expected_revision: bigint;
 }
 
-export type ClaimPipelineOutcome = { readonly outcome: "ClaimStale" } | { readonly outcome: "ClaimInvalid" } | { readonly outcome: "ClaimExhausted" } | { readonly outcome: "PipelineClaimed"; readonly pipeline: { readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly pipeline_id: string; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "PipelineMissing" } | { readonly outcome: "ClaimUnavailable" };
+export type ClaimPipelineOutcome = { readonly outcome: "ClaimStale" } | { readonly outcome: "ClaimInvalid" } | { readonly outcome: "ClaimExhausted" } | { readonly outcome: "PipelineClaimed"; readonly pipeline: { readonly state: PipelineState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly pipeline_id: string; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } } | { readonly outcome: "PipelineMissing" } | { readonly outcome: "ClaimUnavailable" };
 
 export function isClaimPipelineClaimStale(value: ClaimPipelineOutcome): value is Extract<ClaimPipelineOutcome, { readonly outcome: "ClaimStale" }> {
   return value.outcome === "ClaimStale";
@@ -296,7 +298,7 @@ export interface ReleasePipelineInput {
   readonly expected_revision: bigint;
 }
 
-export type ReleasePipelineOutcome = { readonly outcome: "ReleaseStale" } | { readonly outcome: "ReleaseInvalid" } | { readonly outcome: "PipelineMissing" } | { readonly outcome: "PipelineReleased"; readonly pipeline: { readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly pipeline_id: string; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } };
+export type ReleasePipelineOutcome = { readonly outcome: "ReleaseStale" } | { readonly outcome: "ReleaseInvalid" } | { readonly outcome: "PipelineMissing" } | { readonly outcome: "PipelineReleased"; readonly pipeline: { readonly state: PipelineState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly pipeline_id: string; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } };
 
 export function isReleasePipelineReleaseStale(value: ReleasePipelineOutcome): value is Extract<ReleasePipelineOutcome, { readonly outcome: "ReleaseStale" }> {
   return value.outcome === "ReleaseStale";
@@ -330,7 +332,7 @@ export interface StartPipelineInput {
   readonly expected_revision: bigint;
 }
 
-export type StartPipelineOutcome = { readonly outcome: "FenceStale" } | { readonly outcome: "StartStale" } | { readonly outcome: "FenceExpired" } | { readonly outcome: "FenceInvalid" } | { readonly outcome: "StartIllegal" } | { readonly outcome: "PipelineMissing" } | { readonly outcome: "PipelineStarted"; readonly pipeline: { readonly state: string; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly pipeline_id: string; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } };
+export type StartPipelineOutcome = { readonly outcome: "FenceStale" } | { readonly outcome: "StartStale" } | { readonly outcome: "FenceExpired" } | { readonly outcome: "FenceInvalid" } | { readonly outcome: "StartIllegal" } | { readonly outcome: "PipelineMissing" } | { readonly outcome: "PipelineStarted"; readonly pipeline: { readonly state: PipelineState; readonly due_at: { readonly seconds: bigint; readonly nanos: number }; readonly lease_fence: bigint; readonly lease_owner: string | null; readonly pipeline_id: string; readonly lease_attempts: bigint; readonly organization_id: string; readonly lease_expires_at: { readonly seconds: bigint; readonly nanos: number } | null } };
 
 export function isStartPipelineFenceStale(value: StartPipelineOutcome): value is Extract<StartPipelineOutcome, { readonly outcome: "FenceStale" }> {
   return value.outcome === "FenceStale";

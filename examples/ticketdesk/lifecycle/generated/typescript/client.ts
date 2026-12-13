@@ -210,6 +210,8 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
+export type TicketStatus = "Open" | "Closed" | "InProgress";
+
 export const GET_TICKET_QUERY_PLAN_HASH = "2b9e480e1d7c53d715ec429743e5716ab6e04b5962ea0d852990b8ba648dd8ef" as const;
 export interface GetTicketParams {
   readonly organization_id: string;
@@ -218,7 +220,7 @@ export interface GetTicketParams {
 
 export interface GetTicketFound {
   readonly outcome: "Found";
-  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly revision: bigint; readonly reporter_id: string; readonly assignee_id: string };
+  readonly ticket: { readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly revision: bigint; readonly reporter_id: string; readonly assignee_id: string };
 }
 
 export interface GetTicketNotFound {
@@ -253,7 +255,7 @@ export interface TicketQueueParams {
 
 export interface TicketQueueFound {
   readonly outcome: "Found";
-  readonly tickets: ReadonlyArray<{ readonly organization_id: string; readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
+  readonly tickets: ReadonlyArray<{ readonly organization_id: string; readonly ticket_id: string; readonly project_id: string; readonly title: string; readonly status: TicketStatus; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly reporter_id: string; readonly assignee_id: string }>;
 }
 
 export type TicketQueueResult = TicketQueueFound;
@@ -346,7 +348,7 @@ export interface CloseTicketWithCommentInput {
   readonly organization_id: string;
 }
 
-export type CloseTicketWithCommentOutcome = { readonly outcome: "Closed"; readonly ticket: { readonly title: string; readonly status: string; readonly revision: bigint; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly comment: { readonly body: string; readonly author_id: string; readonly ticket_id: string; readonly comment_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "TicketGone"; readonly ticket_id: string } | { readonly outcome: "AuthorMissing"; readonly user_id: string } | { readonly outcome: "CommentExists"; readonly comment_id: string } | { readonly outcome: "TicketMissing"; readonly ticket_id: string };
+export type CloseTicketWithCommentOutcome = { readonly outcome: "Closed"; readonly ticket: { readonly title: string; readonly status: TicketStatus; readonly revision: bigint; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly comment: { readonly body: string; readonly author_id: string; readonly ticket_id: string; readonly comment_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "TicketGone"; readonly ticket_id: string } | { readonly outcome: "AuthorMissing"; readonly user_id: string } | { readonly outcome: "CommentExists"; readonly comment_id: string } | { readonly outcome: "TicketMissing"; readonly ticket_id: string };
 
 export function isCloseTicketWithCommentClosed(value: CloseTicketWithCommentOutcome): value is Extract<CloseTicketWithCommentOutcome, { readonly outcome: "Closed" }> {
   return value.outcome === "Closed";
@@ -490,7 +492,7 @@ export function createProject(input: CreateProjectInput): CommandRequest<CreateP
 
 export interface CreateTicketInput {
   readonly title: string;
-  readonly status: string;
+  readonly status: TicketStatus;
   readonly ticket_id: string;
   readonly project_id: string;
   readonly assignee_id: string;
@@ -499,7 +501,7 @@ export interface CreateTicketInput {
   readonly organization_id: string;
 }
 
-export type CreateTicketOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: string; readonly revision: bigint; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string } } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
+export type CreateTicketOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: TicketStatus; readonly revision: bigint; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string } } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
 
 export function isCreateTicketCreated(value: CreateTicketOutcome): value is Extract<CreateTicketOutcome, { readonly outcome: "Created" }> {
   return value.outcome === "Created";
@@ -569,7 +571,7 @@ export interface OpenTicketWithLabelsInput {
   readonly organization_id: string;
 }
 
-export type OpenTicketWithLabelsOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: string; readonly revision: bigint; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly first_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string }; readonly second_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "LinkExists"; readonly label_id: string; readonly ticket_id: string } | { readonly outcome: "LabelMissing"; readonly label_id: string } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
+export type OpenTicketWithLabelsOutcome = { readonly outcome: "Created"; readonly ticket: { readonly title: string; readonly status: TicketStatus; readonly revision: bigint; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly project_id: string; readonly updated_at: { readonly seconds: bigint; readonly nanos: number }; readonly assignee_id: string; readonly reporter_id: string; readonly organization_id: string }; readonly first_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string }; readonly second_link: { readonly label_id: string; readonly ticket_id: string; readonly created_at: { readonly seconds: bigint; readonly nanos: number }; readonly organization_id: string } } | { readonly outcome: "LinkExists"; readonly label_id: string; readonly ticket_id: string } | { readonly outcome: "LabelMissing"; readonly label_id: string } | { readonly outcome: "TicketExists"; readonly ticket_id: string } | { readonly outcome: "ProjectMissing"; readonly project_id: string } | { readonly outcome: "AssigneeMissing"; readonly user_id: string } | { readonly outcome: "ReporterMissing"; readonly user_id: string };
 
 export function isOpenTicketWithLabelsCreated(value: OpenTicketWithLabelsOutcome): value is Extract<OpenTicketWithLabelsOutcome, { readonly outcome: "Created" }> {
   return value.outcome === "Created";
@@ -638,14 +640,14 @@ export function swapMemberRoles(input: SwapMemberRolesInput): CommandRequest<Swa
 }
 
 export interface UpdateTicketInput {
-  readonly status: string;
+  readonly status: TicketStatus;
   readonly ticket_id: string;
   readonly idempotency_key?: string;
   readonly organization_id: string;
   readonly expected_revision: bigint;
 }
 
-export type UpdateTicketOutcome = { readonly outcome: "Stale" } | { readonly outcome: "Updated"; readonly status: string; readonly revision: bigint } | { readonly outcome: "TicketMissing"; readonly ticket_id: string };
+export type UpdateTicketOutcome = { readonly outcome: "Stale" } | { readonly outcome: "Updated"; readonly status: TicketStatus; readonly revision: bigint } | { readonly outcome: "TicketMissing"; readonly ticket_id: string };
 
 export function isUpdateTicketStale(value: UpdateTicketOutcome): value is Extract<UpdateTicketOutcome, { readonly outcome: "Stale" }> {
   return value.outcome === "Stale";

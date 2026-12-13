@@ -50,7 +50,10 @@ const server = createServer(async (request, response) => {
       title: "TypeScript generated web application",
     });
     assertCommandOutcome(command.outcome);
-    const page = await application.itemPage({ item_id: ITEM_ID });
+    const page = await application.itemPage(
+      { item_id: ITEM_ID },
+      { readAfterCommit: command.commitSequence },
+    );
     assertPage(page.value);
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
