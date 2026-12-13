@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 default = []
-test-fixtures = []
+test-fixtures = ["riffdb-policy/test-fixtures"]
 
 [dependencies]
 riffdb-observability = { version = "0.2.5", path = "../riffdb-observability", default-features = false }

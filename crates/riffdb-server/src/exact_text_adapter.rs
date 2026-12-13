@@ -4242,7 +4242,14 @@ fn read_complete_tokenized_partition(
         // admitted within the visible allowance. Admission must not probe a
         // key after this pull's final hidden candidate or after the one probe
         // that detects visible overflow.
-        let page_rows = (MAX_PROJECTED_POLICY_CANDIDATES_V1 - hidden_candidates)
+        #[cfg(feature = "test-fixtures")]
+        let projected_hidden_limit =
+            riffdb_policy::ceiling_fixture::effective_projected_hidden_ceiling(
+                MAX_PROJECTED_POLICY_CANDIDATES_V1,
+            );
+        #[cfg(not(feature = "test-fixtures"))]
+        let projected_hidden_limit = MAX_PROJECTED_POLICY_CANDIDATES_V1;
+        let page_rows = (projected_hidden_limit.saturating_sub(hidden_candidates))
             .min(MAX_PROJECTED_POLICY_CANDIDATES_V1 - visible_candidates + 1)
             .min(usize::from(REBUILD_PAGE_ROWS));
         let limit = u16::try_from(page_rows)
@@ -4277,7 +4284,7 @@ fn read_complete_tokenized_partition(
             for key in keys {
                 if !admission.admits(key) {
                     hidden_candidates += 1;
-                    if hidden_candidates == MAX_PROJECTED_POLICY_CANDIDATES_V1 {
+                    if hidden_candidates == projected_hidden_limit {
                         return Err(RebuildFailure::BoundExceeded(generation));
                     }
                     continue;

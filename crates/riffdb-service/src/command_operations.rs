@@ -476,7 +476,14 @@ pub(crate) async fn execute_command(
     })?;
 
     #[cfg(feature = "test-fixtures")]
-    let _ = riffdb_policy::leak_fixture::take_hidden_row_denied(context.principal().principal_id());
+    let (fixture_is_mutation, fixture_is_delete) = {
+        let _ =
+            riffdb_policy::leak_fixture::take_hidden_row_denied(context.principal().principal_id());
+        (
+            active.resolved.plan().execution_class() == ExecutionClass::IdempotentMutation,
+            active.resolved.plan().name().starts_with("Delete"),
+        )
+    };
 
     let result = match active.resolved.plan().execution_class() {
         ExecutionClass::ReadOnly => {
@@ -503,11 +510,15 @@ pub(crate) async fn execute_command(
     };
 
     #[cfg(feature = "test-fixtures")]
-    if riffdb_policy::leak_fixture::take_hidden_row_denied(context.principal().principal_id()) {
-        if riffdb_policy::leak_fixture::is_armed(
-            context.principal().principal_id(),
-            riffdb_policy::leak_fixture::LeakClassFixtureV1::DeleteDenied,
-        ) {
+    if fixture_is_mutation
+        && riffdb_policy::leak_fixture::take_hidden_row_denied(context.principal().principal_id())
+    {
+        if fixture_is_delete
+            && riffdb_policy::leak_fixture::is_armed(
+                context.principal().principal_id(),
+                riffdb_policy::leak_fixture::LeakClassFixtureV1::DeleteDenied,
+            )
+        {
             return Err(PublicError::authorization_denied().into());
         }
         if riffdb_policy::leak_fixture::is_armed(

@@ -1932,6 +1932,8 @@ fn run_columnar_pass(
 
     let head = read_head(runtime)?;
     let mut max_lag = 0u64;
+    #[cfg(feature = "test-fixtures")]
+    let mut all_settled = true;
     for (_, slot) in runtime
         .engines()
         .map_err(|_| ColumnarWorkerError::Unavailable)?
@@ -1942,10 +1944,15 @@ fn run_columnar_pass(
         let published = slot
             .with_engine(riffdb_columnar::ColumnarEngine::published_frontier_position)
             .map_err(map_port_error)?;
-        if let Some(published) = published
-            && let Some(lag) = frontier_lag_sequences(published, head)
-        {
-            max_lag = max_lag.max(lag);
+        if let Some(published) = published {
+            if let Some(lag) = frontier_lag_sequences(published, head) {
+                max_lag = max_lag.max(lag);
+            }
+        } else {
+            #[cfg(feature = "test-fixtures")]
+            if slot.lifecycle().map_err(map_port_error)? != ColumnarSlotLifecycle::Cold {
+                all_settled = false;
+            }
         }
     }
 
@@ -1953,7 +1960,7 @@ fn run_columnar_pass(
         metrics.set_required_gauge(RequiredGauge::ProjectionLagCommits, max_lag);
     }
     #[cfg(feature = "test-fixtures")]
-    if max_lag == 0 {
+    if all_settled && max_lag == 0 {
         let settled = match head {
             riffdb_types::FrontierPosition::BeforeFirst => 0,
             riffdb_types::FrontierPosition::AppliedThrough(sequence) => sequence.get(),

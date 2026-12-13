@@ -626,6 +626,12 @@ pub(crate) const MCP_NOTIFICATIONS: &[RegisteredOperation] = &[
 pub(crate) const CLI_COMMANDS: &[RegisteredOperation] = &[
     no_rows(SurfaceKind::CliCommand, "Lsp"),
     tpl(SurfaceKind::CliCommand, "Saga", "cli_commands"),
+    tpl(SurfaceKind::CliCommand, "Saga.Start", "cli_commands"),
+    tpl(SurfaceKind::CliCommand, "Saga.Get", "cli_commands"),
+    tpl(SurfaceKind::CliCommand, "Saga.Await", "cli_commands"),
+    tpl(SurfaceKind::CliCommand, "Saga.Cancel", "cli_commands"),
+    tpl(SurfaceKind::CliCommand, "Saga.Resume", "cli_commands"),
+    tpl(SurfaceKind::CliCommand, "Saga.Abandon", "cli_commands"),
     admin(SurfaceKind::CliCommand, "Outbox"),
     admin(SurfaceKind::CliCommand, "Outbox.Archive"),
     admin(SurfaceKind::CliCommand, "Outbox.Archive.Inspect"),
@@ -641,6 +647,15 @@ pub(crate) const CLI_COMMANDS: &[RegisteredOperation] = &[
     tpl(SurfaceKind::CliCommand, "Status", "cli_commands"),
     no_rows(SurfaceKind::CliCommand, "Diff"),
     admin(SurfaceKind::CliCommand, "Migrate"),
+    admin(SurfaceKind::CliCommand, "Migrate.Plan"),
+    admin(SurfaceKind::CliCommand, "Migrate.Check"),
+    admin(SurfaceKind::CliCommand, "Migrate.Apply"),
+    admin(SurfaceKind::CliCommand, "Migrate.Up"),
+    admin(SurfaceKind::CliCommand, "Migrate.Status"),
+    admin(SurfaceKind::CliCommand, "Migrate.Pause"),
+    admin(SurfaceKind::CliCommand, "Migrate.Resume"),
+    admin(SurfaceKind::CliCommand, "Migrate.Abort"),
+    admin(SurfaceKind::CliCommand, "Migrate.Operation"),
     no_rows(SurfaceKind::CliCommand, "New"),
     admin(SurfaceKind::CliCommand, "Application"),
     admin(SurfaceKind::CliCommand, "Application.Conformance"),
@@ -1241,6 +1256,353 @@ pub(crate) const SDK_CALLS: &[RegisteredOperation] = &[
         SurfaceKind::SdkCall,
         "RiffDbClient::execute_generated",
         "grpc_command_and_outcome",
+    ),
+    // Rust SDK: RiffDbClient TLS constructors, application helpers, and unary RPC wrappers
+    no_rows(SurfaceKind::SdkCall, "RiffDbClient::connect_https"),
+    no_rows(SurfaceKind::SdkCall, "RiffDbClient::connect_verified_tls"),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_application_command",
+        "grpc_command_and_outcome",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_idempotent_transport_batch_with_retry",
+        "grpc_command_and_outcome",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_named_application_query",
+        "grpc_query",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_projected_query",
+        "grpc_projected_query",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_projected_query_raw",
+        "grpc_projected_query",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::start_saga",
+        "grpc_saga",
+    ),
+    tpl(SurfaceKind::SdkCall, "RiffDbClient::get_saga", "grpc_saga"),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::await_saga",
+        "grpc_saga",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::cancel_saga",
+        "grpc_saga",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::resume_saga",
+        "grpc_saga",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::abandon_saga",
+        "grpc_saga",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::describe_contract",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_application_catalog",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::check_query",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::explain_query",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_query",
+        "grpc_query",
+    ),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::deploy_query_module"),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::deploy_reactive_module"),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_query_module",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::inspect_vector_state",
+        "grpc_vector_inspection",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::validate_contract",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::explain_command",
+        "grpc_metadata_and_discovery",
+    ),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::deploy_contract"),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_active_contract",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_contract_version",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::discover_command_tools",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::discover_resources",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_reactive_wakeup",
+        "grpc_refused_with_row_policy_grant",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute",
+        "grpc_command_and_outcome",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_batch",
+        "grpc_command_and_outcome",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_outcome",
+        "grpc_command_and_outcome",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_entity",
+        "grpc_refused_with_row_policy_grant",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::scan_index",
+        "grpc_refused_with_row_policy_grant",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::query_projection",
+        "grpc_refused_with_row_policy_grant",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_projection_status",
+        "grpc_projection_status",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::trace_provenance",
+        "grpc_refused_with_row_policy_grant",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::describe_event",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::consume_event_stream",
+        "grpc_event_consumer",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::acknowledge_event_stream",
+        "grpc_event_consumer",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::negative_acknowledge_event_stream",
+        "grpc_event_consumer",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::seek_event_stream_consumer",
+        "grpc_event_consumer",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::retire_event_stream_consumer",
+        "grpc_event_consumer",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_event_stream_consumer_status",
+        "grpc_event_consumer",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::consume_contextual_subscription",
+        "grpc_contextual_subscription",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::acknowledge_contextual_subscription",
+        "grpc_contextual_subscription",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::negative_acknowledge_contextual_subscription",
+        "grpc_contextual_subscription",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_contextual_subscription_status",
+        "grpc_contextual_subscription",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::execute_contextual_reaction",
+        "grpc_contextual_subscription",
+    ),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::register_follower"),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::promote_follower"),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::demote_primary_to_follower",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::acknowledge_promotion_receipt_loss",
+    ),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::get_cluster_status"),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::change_cluster"),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::retire_follower"),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::fence_replication_primary",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::health",
+        "grpc_metadata_and_discovery",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::stats",
+        "grpc_refused_with_row_policy_grant",
+    ),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::revoke_capability"),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::list_pending_outbox_deliveries",
+        "grpc_refused_with_row_policy_grant",
+    ),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::create_offline_backup"),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::restore_offline_backup"),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::restore_archived_backup",
+    ),
+    admin(SurfaceKind::SdkCall, "RiffDbClient::retire_offline_backup"),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::start_offline_storage_scrub",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_offline_maintenance_operation",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::check_contract_migration",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::apply_contract_migration",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_contract_migration_operation",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::pause_contract_migration",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::resume_contract_migration",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::abort_contract_migration",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::start_application_installation",
+    ),
+    admin(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_application_installation",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::start_application_export",
+        "grpc_application_export",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_application_export_page",
+        "grpc_application_export",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_application_export",
+        "grpc_application_export",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::cancel_application_export",
+        "grpc_application_export",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::start_application_reimport",
+        "grpc_application_reimport",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::apply_application_reimport_page",
+        "grpc_application_reimport",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::get_application_reimport",
+        "grpc_application_reimport",
+    ),
+    tpl(
+        SurfaceKind::SdkCall,
+        "RiffDbClient::cancel_application_reimport",
+        "grpc_application_reimport",
     ),
 ];
 

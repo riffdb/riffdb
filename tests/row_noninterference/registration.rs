@@ -199,79 +199,131 @@ fn discover_mcp_notifications(repo_root: &Path) -> TestResult<BTreeSet<String>> 
     Ok(notifications)
 }
 
-fn discover_cli_commands(repo_root: &Path) -> TestResult<BTreeSet<String>> {
-    let source = fs::read_to_string(repo_root.join("crates/riffdb-cli/src/cli.rs"))?;
-    let top_level = parse_rust_enum_variants(&source, "pub(crate) enum TopLevel {")?;
-
-    // Map each `*Command` enum name -> its variants.
-    let mut subcommand_enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("pub(crate) enum ")
-            && let Some((name, _)) = rest.split_once(" {")
-            && name.ends_with("Command")
-        {
-            let header = format!("pub(crate) enum {name} {{");
-            subcommand_enums.insert(name.to_owned(), parse_rust_enum_variants(&source, &header)?);
+fn parse_rust_enum_variants_with_subcommands(
+    source: &str,
+    header: &str,
+) -> TestResult<Vec<(String, Option<String>)>> {
+    let (_, after) = source
+        .split_once(header)
+        .ok_or_else(|| format!("missing enum header `{header}`"))?;
+    let mut depth = 1_usize;
+    let mut end_offset = None;
+    for (idx, ch) in after.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_offset = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
         }
     }
-
-    // Explicit parent-to-child wiring mirroring clap's `#[command(subcommand)]` links.
-    let top_children: BTreeMap<&str, &str> = BTreeMap::from([
-        ("Outbox", "OutboxCommand"),
-        ("Telemetry", "TelemetryCommand"),
-        ("Tls", "TlsCommand"),
-        ("Agent", "AgentCommand"),
-        ("Application", "ApplicationCommand"),
-        ("Migration", "MigrationCommand"),
-        ("Contract", "ContractCommand"),
-        ("Command", "CommandCommand"),
-        ("Entity", "EntityCommand"),
-        ("Commit", "CommitCommand"),
-        ("Event", "EventCommand"),
-        ("Contextual", "ContextualCommand"),
-        ("Projection", "ProjectionCommand"),
-        ("Query", "QueryCommand"),
-        ("Role", "RoleCommand"),
-        ("Capability", "CapabilityCommand"),
-        ("Follower", "FollowerCommand"),
-        ("Cluster", "ClusterCommand"),
-        ("Server", "ServerCommand"),
-        ("Backup", "BackupCommand"),
-        ("Export", "ExportCommand"),
-        ("Reimport", "ReimportCommand"),
-        ("Storage", "StorageCommand"),
-        ("Retention", "RetentionCommand"),
-        ("Demo", "DemoCommand"),
-    ]);
-    let nested_children: BTreeMap<&str, &str> = BTreeMap::from([
-        ("Outbox.Archive", "LocalArchiveCommand"),
-        ("Cluster.Member", "ClusterMemberCommand"),
-        ("Retention.Hold", "RetentionHoldCommand"),
-    ]);
-
-    let mut discovered = BTreeSet::new();
-    for top in top_level {
-        discovered.insert(top.clone());
-        if let Some(child_enum) = top_children.get(top.as_str()) {
-            let variants = subcommand_enums
-                .get(*child_enum)
-                .ok_or_else(|| format!("missing CLI subcommand enum `{child_enum}`"))?;
-            for sub in variants {
-                let path = format!("{top}.{sub}");
-                discovered.insert(path.clone());
-                if let Some(grandchild_enum) = nested_children.get(path.as_str()) {
-                    let grand_variants =
-                        subcommand_enums.get(*grandchild_enum).ok_or_else(|| {
-                            format!("missing CLI subcommand enum `{grandchild_enum}`")
-                        })?;
-                    for grand in grand_variants {
-                        discovered.insert(format!("{path}.{grand}"));
-                    }
+    let body = &after[..end_offset.ok_or_else(|| format!("unterminated enum `{header}`"))?];
+    let mut variants: Vec<(String, Option<String>)> = Vec::new();
+    let mut brace_depth = 0_usize;
+    let mut paren_depth = 0_usize;
+    let mut expect_subcommand_field = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let at_top = brace_depth == 0 && paren_depth == 0;
+        if at_top
+            && !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with('#')
+            && trimmed
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+        {
+            let ident: String = trimmed
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if !ident.is_empty() {
+                variants.push((ident, None));
+                expect_subcommand_field = false;
+            }
+        } else if !at_top && trimmed.starts_with("#[command(subcommand)]") {
+            expect_subcommand_field = true;
+        } else if !at_top
+            && expect_subcommand_field
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with('#')
+        {
+            if let Some((_, ty_part)) = trimmed.split_once(':') {
+                let raw_ty = ty_part.trim().trim_end_matches(',').trim();
+                let short_ty = raw_ty.rsplit("::").next().unwrap_or(raw_ty).to_owned();
+                if let Some(last) = variants.last_mut() {
+                    last.1 = Some(short_ty);
+                }
+            }
+            expect_subcommand_field = false;
+        }
+        if !trimmed.starts_with("//") {
+            for ch in trimmed.chars() {
+                match ch {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth = brace_depth.saturating_sub(1),
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth = paren_depth.saturating_sub(1),
+                    _ => {}
                 }
             }
         }
     }
+    Ok(variants)
+}
+
+fn discover_cli_commands(repo_root: &Path) -> TestResult<BTreeSet<String>> {
+    let mut all_enums: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    for rel in [
+        "crates/riffdb-cli/src/cli.rs",
+        "crates/riffdb-cli/src/saga.rs",
+    ] {
+        let source = fs::read_to_string(repo_root.join(rel))?;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            for prefix in ["pub(crate) enum ", "pub enum ", "enum "] {
+                if let Some(rest) = trimmed.strip_prefix(prefix)
+                    && let Some((name, _)) = rest.split_once(" {")
+                {
+                    let header = format!("{prefix}{name} {{");
+                    all_enums.insert(
+                        name.to_owned(),
+                        parse_rust_enum_variants_with_subcommands(&source, &header)?,
+                    );
+                }
+            }
+        }
+    }
+
+    fn walk(
+        enum_name: &str,
+        prefix: Option<&str>,
+        enums: &BTreeMap<String, Vec<(String, Option<String>)>>,
+        out: &mut BTreeSet<String>,
+    ) -> TestResult<()> {
+        let variants = enums
+            .get(enum_name)
+            .ok_or_else(|| format!("missing CLI subcommand enum `{enum_name}`"))?;
+        for (variant, child_enum) in variants {
+            let path = match prefix {
+                Some(p) => format!("{p}.{variant}"),
+                None => variant.clone(),
+            };
+            out.insert(path.clone());
+            if let Some(child) = child_enum {
+                walk(child, Some(&path), enums, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut discovered = BTreeSet::new();
+    walk("TopLevel", None, &all_enums, &mut discovered)?;
     Ok(discovered)
 }
 
@@ -299,8 +351,10 @@ fn discover_impl_pub_async_methods(source: &str, type_name: &str) -> Vec<String>
                 }
             }
             let block = &after[..end];
-            for line in block.lines() {
-                let trimmed = line.trim();
+            let lines: Vec<&str> = block.lines().collect();
+            let mut i = 0_usize;
+            while i < lines.len() {
+                let trimmed = lines[i].trim();
                 if let Some(rest) = trimmed.strip_prefix("pub async fn ") {
                     let name: String = rest
                         .chars()
@@ -309,12 +363,42 @@ fn discover_impl_pub_async_methods(source: &str, type_name: &str) -> Vec<String>
                     if !name.is_empty() {
                         methods.push(name);
                     }
+                } else {
+                    for macro_prefix in ["unary!(", "unary_exchange!(", "unary_application!("] {
+                        if let Some(rest) = trimmed.strip_prefix(macro_prefix) {
+                            let arg_src = if rest.trim().is_empty() && i + 1 < lines.len() {
+                                lines[i + 1].trim()
+                            } else {
+                                rest.trim()
+                            };
+                            let name: String = arg_src
+                                .chars()
+                                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                                .collect();
+                            if !name.is_empty() {
+                                methods.push(name);
+                            }
+                        }
+                    }
                 }
+                i += 1;
             }
             cursor = &after[end..];
         }
     }
     methods
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> TestResult<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn discover_sdk_calls(repo_root: &Path) -> TestResult<BTreeSet<String>> {
@@ -342,34 +426,20 @@ fn discover_sdk_calls(repo_root: &Path) -> TestResult<BTreeSet<String>> {
         discovered.insert(format!("OperatorDriverRequest::{v}"));
     }
 
-    // Rust SDK StableApplicationClient public async methods
-    for rel in [
-        "crates/riffdb-client-rust/src/application.rs",
-        "crates/riffdb-client-rust/src/projected.rs",
-        "crates/riffdb-client-rust/src/reactive.rs",
-        "crates/riffdb-client-rust/src/saga.rs",
-    ] {
-        let src = fs::read_to_string(repo_root.join(rel))?;
+    // Scan EVERY `.rs` file under `crates/riffdb-client-rust/src/` so no
+    // `StableApplicationClient` or `RiffDbClient` method (direct or macro-generated)
+    // can ever escape discovery!
+    let mut rs_files = Vec::new();
+    collect_rs_files(
+        &repo_root.join("crates/riffdb-client-rust/src"),
+        &mut rs_files,
+    )?;
+    rs_files.sort();
+    for path in rs_files {
+        let src = fs::read_to_string(&path)?;
         for method in discover_impl_pub_async_methods(&src, "StableApplicationClient") {
             discovered.insert(format!("StableApplicationClient::{method}"));
         }
-    }
-
-    // Rust SDK RiffDbClient public async methods
-    for rel in [
-        "crates/riffdb-client-rust/src/generated/client.rs",
-        "crates/riffdb-client-rust/src/command.rs",
-        "crates/riffdb-client-rust/src/export.rs",
-        "crates/riffdb-client-rust/src/installation.rs",
-        "crates/riffdb-client-rust/src/maintenance.rs",
-        "crates/riffdb-client-rust/src/reimport.rs",
-        "crates/riffdb-client-rust/src/status.rs",
-    ] {
-        let path = repo_root.join(rel);
-        if !path.exists() {
-            continue;
-        }
-        let src = fs::read_to_string(&path)?;
         for method in discover_impl_pub_async_methods(&src, "RiffDbClient") {
             discovered.insert(format!("RiffDbClient::{method}"));
         }
@@ -504,6 +574,41 @@ fn verify_exemptions_match_decision_4_classes() -> TestResult<()> {
     Ok(())
 }
 
+fn verify_all_registered_templates_are_implemented() -> TestResult<()> {
+    let implemented: BTreeSet<&str> = crate::operations::IMPLEMENTED_TEMPLATES
+        .iter()
+        .copied()
+        .collect();
+    let mut used = BTreeSet::new();
+    for (label, list) in [
+        ("GRPC_OPERATIONS", GRPC_OPERATIONS),
+        ("MCP_TOOLS", MCP_TOOLS),
+        ("MCP_RESOURCES", MCP_RESOURCES),
+        ("MCP_NOTIFICATIONS", MCP_NOTIFICATIONS),
+        ("CLI_COMMANDS", CLI_COMMANDS),
+        ("SDK_CALLS", SDK_CALLS),
+        ("STREAM_KINDS", STREAM_KINDS),
+    ] {
+        for entry in list {
+            if let RegistrationKind::Template(template_name) = entry.registration {
+                if !implemented.contains(template_name) {
+                    return Err(format!(
+                        "{label}: entry `{}` references unimplemented template `{template_name}`",
+                        entry.name
+                    )
+                    .into());
+                }
+                used.insert(template_name);
+            }
+        }
+    }
+    let unused: Vec<&&str> = implemented.difference(&used).collect();
+    if !unused.is_empty() {
+        return Err(format!("IMPLEMENTED_TEMPLATES contains unused entries: {unused:?}").into());
+    }
+    Ok(())
+}
+
 // req: RAP-006, RAP-007, RAP-008, RAP-011, RAP-018
 pub(crate) fn every_public_operation_is_registered_with_the_noninterference_harness(
     repo_root: &Path,
@@ -559,5 +664,6 @@ pub(crate) fn every_public_operation_is_registered_with_the_noninterference_harn
     )?;
 
     verify_exemptions_match_decision_4_classes()?;
+    verify_all_registered_templates_are_implemented()?;
     Ok(())
 }

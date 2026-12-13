@@ -494,6 +494,10 @@ pub(crate) fn render_generated_contract(
   watch ItemListWatch(
     $org_id: Item.org_id
   ) query ListItemsByScore updates reset;
+  stream ItemEvents($org_id: Item.org_id) {
+    partition (org_id = $org_id);
+    event ItemRecorded select (org_id, item_id, score);
+  }
 }
 "#
     .to_owned();

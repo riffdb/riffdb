@@ -2919,14 +2919,45 @@ fn admit_policy_target<H: OwnedSnapshotHandle>(
         Ok(RowPolicyVerdictV1::Deny) => {
             #[cfg(feature = "test-fixtures")]
             {
-                use riffdb_policy::leak_fixture::{LeakClassFixtureV1, is_armed_for_view};
-                if is_armed_for_view(policy, LeakClassFixtureV1::ReadStateBytes)
-                    || is_armed_for_view(policy, LeakClassFixtureV1::CountBounds)
+                use riffdb_policy::leak_fixture::{
+                    LeakClassFixtureV1, charge_denied_row_bytes, charge_denied_row_count,
+                    is_armed_for_view,
+                };
+                if is_armed_for_view(policy, LeakClassFixtureV1::ReadStateBytes) {
+                    // Reintroduce WP-1022 read_state_bytes: read full denied record
+                    // payload and charge its bytes against a bounded read-state budget.
+                    let payload_bytes = snapshot
+                        .read_entity(target)?
+                        .map_or(0_u64, |rec| rec.fields_encoded_len() as u64);
+                    if charge_denied_row_bytes(policy, payload_bytes) >= 256 {
+                        return Err(limit_exceeded());
+                    }
+                }
+                if is_armed_for_view(policy, LeakClassFixtureV1::CountBounds)
+                    && charge_denied_row_count(policy) >= 3
                 {
+                    // Reintroduce WP-1022 count_bounds: charge denied hidden rows
+                    // against the visible target count bound.
                     return Err(limit_exceeded());
                 }
                 if is_armed_for_view(policy, LeakClassFixtureV1::MissingBindingOrFieldReadiness) {
-                    return Err(corrupt());
+                    let has_absent_optional_field = !null_fill.is_empty()
+                        || row
+                            .fields()
+                            .iter()
+                            .any(|(_, v)| matches!(v, CanonicalValue::Null))
+                        || snapshot.read_entity(target)?.is_some_and(|rec| {
+                            rec.fields()
+                                .fields()
+                                .iter()
+                                .any(|(_, v)| matches!(v, CanonicalValue::Null))
+                        });
+                    if has_absent_optional_field {
+                        // Reintroduce WP-1022 missing_binding_or_field_readiness: treat an
+                        // absent optional field or null-fill migration on a hidden row as
+                        // storage corruption (`InternalDefect`) instead of clean denial.
+                        return Err(corrupt());
+                    }
                 }
             }
             Ok(PolicyTargetAdmission::Deny)

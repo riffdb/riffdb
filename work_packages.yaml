@@ -47067,12 +47067,14 @@ work_packages:
       code in 8332e9293 before turning GREEN. scripts/check-row-noninterference
       is wired into scripts/ci-all (CI + --self-test), scripts/release-poc
       (--real-ceilings), and governance/tiers.yaml, and completes well within
-      the 15-minute CI ceiling (~26s for all 7 proofs including the 8-class
-      self-test). OBL-0428-9 proves bijective registration of every gRPC RPC
-      (84), MCP tool (17), MCP resource (12), MCP notification (5), CLI
-      command/subcommand (150), SDK call (100), and stream kind (9) as either a
-      differential template or a closed-reason exemption (Administrative or
-      NoApplicationRows). OBL-0428-11 proves exact equality between
+      the 15-minute CI ceiling (~35s for all 7 proofs including the 8-class
+      self-test, and ~21s for --real-ceilings exercising the production 256
+      selector ceiling). OBL-0428-9 proves bijective registration of every gRPC
+      RPC (84), MCP tool (17), MCP resource (12), MCP notification (5), CLI
+      command/subcommand (165), SDK call (184), and stream kind (9) as either a
+      differential template (all 25 templates verified implemented and live) or a
+      closed-reason exemption (Administrative or NoApplicationRows). OBL-0428-11
+      proves exact equality between
       docs/security/ROW-SECURITY.md's hidden-data classes, observable channels,
       and accepted inferences and tests/row_noninterference/registries.rs.
       OBL-0428-10 proves --self-test fails the gate against every committed

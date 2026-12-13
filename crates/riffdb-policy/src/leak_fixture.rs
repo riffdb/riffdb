@@ -73,11 +73,15 @@ impl LeakClassFixtureV1 {
 struct LeakFixtureState {
     armed: Option<(ActorId, LeakClassFixtureV1)>,
     hidden_denied_principals: BTreeSet<ActorId>,
+    denied_row_count: u64,
+    denied_row_bytes: u64,
 }
 
 static STATE: Mutex<LeakFixtureState> = Mutex::new(LeakFixtureState {
     armed: None,
     hidden_denied_principals: BTreeSet::new(),
+    denied_row_count: 0,
+    denied_row_bytes: 0,
 });
 
 /// Arms `leak` for `principal`, clearing any prior hidden-denial latch.
@@ -87,6 +91,8 @@ pub fn arm_leak_class(principal: ActorId, leak: LeakClassFixtureV1) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.armed = Some((principal, leak));
     guard.hidden_denied_principals.clear();
+    guard.denied_row_count = 0;
+    guard.denied_row_bytes = 0;
 }
 
 /// Disarms any active leak injector and clears latches.
@@ -95,6 +101,8 @@ pub fn disarm_leak_class() -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.hidden_denied_principals.clear();
+    guard.denied_row_count = 0;
+    guard.denied_row_bytes = 0;
     guard.armed.take().is_some()
 }
 
@@ -137,4 +145,46 @@ pub fn take_hidden_row_denied(principal: &ActorId) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.hidden_denied_principals.remove(principal)
+}
+
+/// Accumulates `bytes` from a denied hidden row under `ReadStateBytes` and
+/// returns the new total denied byte count for the armed principal.
+#[must_use]
+pub fn charge_denied_row_bytes(view: &PolicyScopedView, bytes: u64) -> u64 {
+    let Some(principal) = view.principal_id() else {
+        return 0;
+    };
+    let mut guard = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(
+        guard.armed.as_ref(),
+        Some((armed_principal, LeakClassFixtureV1::ReadStateBytes)) if armed_principal == principal
+    ) {
+        guard.denied_row_bytes = guard.denied_row_bytes.saturating_add(bytes);
+        guard.denied_row_bytes
+    } else {
+        0
+    }
+}
+
+/// Increments the denied hidden-row counter under `CountBounds` and returns
+/// the new total denied row count for the armed principal.
+#[must_use]
+pub fn charge_denied_row_count(view: &PolicyScopedView) -> u64 {
+    let Some(principal) = view.principal_id() else {
+        return 0;
+    };
+    let mut guard = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(
+        guard.armed.as_ref(),
+        Some((armed_principal, LeakClassFixtureV1::CountBounds)) if armed_principal == principal
+    ) {
+        guard.denied_row_count = guard.denied_row_count.saturating_add(1);
+        guard.denied_row_count
+    } else {
+        0
+    }
 }

@@ -135,7 +135,15 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
   # noninterference gate and 8-class leak-detection self-test.
   - when: [tests/row_noninterference/**, scripts/check-row-noninterference,
       docs/security/ROW-SECURITY.md, crates/riffdb-policy/src/row_authority.rs,
-      crates/riffdb-policy/src/leak_fixture.rs, crates/riffdb-policy/src/ceiling_fixture.rs]
+      crates/riffdb-policy/src/row_policy.rs, crates/riffdb-policy/src/leak_fixture.rs,
+      crates/riffdb-policy/src/ceiling_fixture.rs,
+      crates/riffdb-query-executor/src/storage_executor.rs,
+      crates/riffdb-server/src/application_export_adapter.rs,
+      crates/riffdb-server/src/consumer_adapter.rs,
+      crates/riffdb-server/src/exact_text_adapter.rs,
+      crates/riffdb-service/src/event_operations.rs,
+      crates/riffdb-service/src/consumer_operations.rs,
+      crates/riffdb-service/src/command_operations.rs]
     run: [./scripts/check-row-noninterference, ./scripts/check-row-noninterference --self-test]
   # The cutover readiness bounds and swap budget the server compiles must be
   # the ones the committed write-park evidence derives (ADR-0380, CQA-009).

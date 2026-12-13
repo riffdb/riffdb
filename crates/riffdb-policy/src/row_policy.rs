@@ -147,8 +147,11 @@ impl AuthorizedProjectedRowAdmissionV1 {
     ) -> Option<Self> {
         let candidates = candidates.into_iter().collect::<BTreeSet<_>>();
         let admitted = admitted.into_iter().collect::<BTreeSet<_>>();
+        let projected_ceiling = crate::ceiling_fixture::effective_projected_hidden_ceiling(
+            MAX_PROJECTED_POLICY_CANDIDATES_V1,
+        );
         (admitted.len() <= MAX_PROJECTED_POLICY_CANDIDATES_V1
-            && candidates.len().saturating_sub(admitted.len()) < MAX_PROJECTED_POLICY_CANDIDATES_V1
+            && candidates.len().saturating_sub(admitted.len()) < projected_ceiling
             && candidates
                 .iter()
                 .all(|candidate| candidate.entity_type_id() == entity)
@@ -228,8 +231,14 @@ impl ProjectedCandidateAdmissionState {
     ) -> Result<(), QueryRowPolicyContextErrorV1> {
         let visible = self.admitted.admitted_count;
         let hidden = self.admitted.candidates.len() - visible;
+        #[cfg(feature = "test-fixtures")]
+        let hidden_limit = crate::ceiling_fixture::effective_projected_hidden_ceiling(
+            MAX_PROJECTED_POLICY_CANDIDATES_V1,
+        );
+        #[cfg(not(feature = "test-fixtures"))]
+        let hidden_limit = MAX_PROJECTED_POLICY_CANDIDATES_V1;
         if (allowed && visible == MAX_PROJECTED_POLICY_CANDIDATES_V1)
-            || (!allowed && hidden + 1 == MAX_PROJECTED_POLICY_CANDIDATES_V1)
+            || (!allowed && hidden + 1 == hidden_limit)
         {
             return Err(QueryRowPolicyContextErrorV1::ProjectedAdmissionLimit);
         }

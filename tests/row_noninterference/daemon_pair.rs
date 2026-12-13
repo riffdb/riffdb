@@ -625,6 +625,7 @@ impl RunningFixtureDaemon {
         group_ids: &[&str],
         named_queries: &[&str],
         watch_operations: &[&str],
+        stream_operations: &[&str],
         partition_values: Option<&[&str]>,
     ) -> TestResult<String> {
         use v1::capability_permission::Permission;
@@ -674,6 +675,15 @@ impl RunningFixtureDaemon {
         if let Some(rm_hash) = self.deployed.reactive_module_hash {
             for op_name in watch_operations {
                 perms.push(Permission::WatchNamedQuery(
+                    v1::ReactiveOperationPermission {
+                        contract_lineage: lineage.clone(),
+                        reactive_module_hash: rm_hash.to_vec(),
+                        operation_name: (*op_name).to_owned(),
+                    },
+                ));
+            }
+            for op_name in stream_operations {
+                perms.push(Permission::ConsumeEventStream(
                     v1::ReactiveOperationPermission {
                         contract_lineage: lineage.clone(),
                         reactive_module_hash: rm_hash.to_vec(),
@@ -1083,12 +1093,15 @@ async fn connect_raw_client(addr: SocketAddr, ca_cert_path: &Path) -> TestResult
     }
 }
 
-/// Converts a `ClientError` into a closed `CanonicalAnswer::Error` using typed
-/// public error codes, classifications, and retryability (`ADR-0428` decision 7.4).
+/// Converts a `ClientError` into a closed `CanonicalAnswer::Error` preserving
+/// typed public error codes, classifications, details/diagnostics, execution
+/// resources, and retryability (`ADR-0428` decision 7.4).
 pub(crate) fn canonicalise_client_error(
     error: &riffdb_client_rust::ClientError,
 ) -> crate::canonical::CanonicalAnswer {
-    use riffdb_client_rust::{ApplicationErrorCode, ClientError, PublicErrorKind};
+    use riffdb_client_rust::{
+        ApplicationErrorCode, ClientError, PublicErrorDetails, PublicErrorKind,
+    };
     match error {
         ClientError::Public(pub_err) => {
             let kind = pub_err.kind();
@@ -1099,7 +1112,29 @@ pub(crate) fn canonicalise_client_error(
                 PublicErrorKind::StorageUnavailable => "StorageUnavailable",
                 _ => "Public",
             };
-            let code = format!("{kind:?}");
+            let resource = match pub_err.details() {
+                PublicErrorDetails::ResourceLimit(res) => Some(format!("{res:?}")),
+                PublicErrorDetails::CommandExecutionFailed { code } => Some(format!("{code:?}")),
+                PublicErrorDetails::Validation(issues) => Some(format!(
+                    "Validation({:?})",
+                    issues
+                        .as_slice()
+                        .iter()
+                        .map(|i| i.code())
+                        .collect::<Vec<_>>()
+                )),
+                PublicErrorDetails::ContractMismatch {
+                    active_contract_version,
+                } => Some(format!("ContractMismatch({active_contract_version:?})")),
+                PublicErrorDetails::None => None,
+            };
+            let code = format!(
+                "{kind:?}|class={:?}|auth={:?}|idemp={:?}|remedy={:?}",
+                pub_err.class(),
+                pub_err.authorization_diagnostic(),
+                pub_err.idempotency_diagnostic(),
+                pub_err.operator_remedy(),
+            );
             crate::canonical::CanonicalAnswer::Error {
                 code,
                 classification: classification.to_owned(),
@@ -1107,7 +1142,7 @@ pub(crate) fn canonicalise_client_error(
                     pub_err.class() == riffdb_client_rust::ErrorClass::Unavailable
                         || pub_err.class() == riffdb_client_rust::ErrorClass::DeadlineExceeded,
                 ),
-                resource: None,
+                resource,
             }
         }
         ClientError::Application(app_err) => {
@@ -1119,14 +1154,22 @@ pub(crate) fn canonicalise_client_error(
                 ApplicationErrorCode::StorageUnavailable => "StorageUnavailable",
                 _ => "Application",
             };
+            let ctx = app_err.context();
+            let code = format!(
+                "{app_code:?}|cat={:?}|auth={:?}|idemp={:?}|path={:?}",
+                app_err.category(),
+                ctx.authorization_diagnostic(),
+                ctx.idempotency_diagnostic(),
+                ctx.symbol_path(),
+            );
             crate::canonical::CanonicalAnswer::Error {
-                code: format!("{app_code:?}"),
+                code,
                 classification: classification.to_owned(),
                 retryable: Some(
                     app_err.recovery_action()
                         == riffdb_client_rust::ApplicationRecoveryAction::Retry,
                 ),
-                resource: None,
+                resource: app_err.execution_resource().map(|r| format!("{r:?}")),
             }
         }
         ClientError::DetailsFree(df) => crate::canonical::CanonicalAnswer::Error {

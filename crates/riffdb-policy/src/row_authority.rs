@@ -386,6 +386,7 @@ where
     .verdict();
     #[cfg(feature = "test-fixtures")]
     if verdict == RowPolicyVerdictV1::Deny
+        && !evidence.is_empty()
         && crate::leak_fixture::is_armed(
             selected.principal.principal_id(),
             crate::leak_fixture::LeakClassFixtureV1::PartitionWidth,
