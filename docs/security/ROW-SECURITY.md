@@ -45,8 +45,12 @@ position. The commits that change them may differ in interleaving.
 - Rendering of these answers in gRPC, MCP text, structured content,
   resources, notifications, CLI output and exit status, and SDK values.
 
-Whole-database administration, including backups, operator metrics, and
-whole-application export, uses separate authority. Contract visibility follows
+Whole-database administration, including backups, operator metrics, server
+statistics (`Stats`), commit subscriptions (`SubscribeCommits`), pending outbox
+inspection (`ListPendingOutboxDeliveries`), unfiltered kernel reads, and
+whole-application export, uses separate authority without a row-policy grant;
+capabilities carrying a row-policy grant are refused those operations on gRPC
+and MCP alike. Contract visibility follows
 the rules for symbolic names. Lifecycle answers require authentication when
 the database has a security context.
 

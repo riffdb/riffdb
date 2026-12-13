@@ -1612,6 +1612,19 @@ impl AuthorizedDiscovery {
     }
 
     fn fixed_tool_visibility(&self, candidate: FixedToolCandidate) -> DiscoveryVisibility {
+        let refused_with_row_policy = matches!(
+            candidate,
+            FixedToolCandidate::GetEntity
+                | FixedToolCandidate::ScanIndex
+                | FixedToolCandidate::QueryProjection
+                | FixedToolCandidate::GetCommit
+                | FixedToolCandidate::ScanCommits
+                | FixedToolCandidate::TraceProvenance
+                | FixedToolCandidate::ListPendingOutboxDeliveries
+        );
+        if self.grant.internal_row_policy().is_some() && refused_with_row_policy {
+            return DiscoveryVisibility::Hidden;
+        }
         let kind = fixed_tool_permission_kind(candidate);
         let has_permission = self.grant.permissions().contains_kind(kind);
         let needs_approval = self.grant.approval_required().binary_search(&kind).is_ok();
@@ -1809,6 +1822,16 @@ fn resource_scope_is_discoverable(
     grant: &CapabilityGrantV1,
     candidate: &DiscoveryResource,
 ) -> bool {
+    if grant.internal_row_policy().is_some()
+        && matches!(
+            candidate,
+            DiscoveryResource::Commit
+                | DiscoveryResource::Provenance
+                | DiscoveryResource::ReactiveWakeup
+        )
+    {
+        return false;
+    }
     match candidate {
         DiscoveryResource::CommandOutcome { .. }
         | DiscoveryResource::Commit

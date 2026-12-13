@@ -1094,12 +1094,15 @@ fn evaluate_grant(
     request: &OperationRequest,
     delegated_saga_command: bool,
 ) -> Result<Obligations, PolicyCode> {
-    // WP-572 staged rollout: V4 can be persisted and reloaded before any
-    // protected surface is enabled. Each arm is removed only when that surface
-    // consumes the transaction-current policy authority before disclosure or
-    // at the final commit safe point.
+    // ADR-0428 decision 4: every ServiceOperationV1 variant has one explicit
+    // row-policy class. Any operation classified as refused with a row-policy
+    // grant fails closed before permission or scope evaluation on gRPC and MCP
+    // alike.
     if current.grant.internal_row_policy().is_some()
-        && unanchored_event_policy_surface(request.operation())
+        && matches!(
+            row_policy_operation_class(request.operation()),
+            RowPolicyOperationClassV1::RefusedWithRowPolicyGrant
+        )
     {
         return Err(PolicyCode::MissingPermission);
     }
@@ -1215,22 +1218,107 @@ fn evaluate_grant(
     ))
 }
 
-/// Surfaces that do not evaluate row-policy predicates must fail closed when
-/// invoked with a row-policy-bound capability (F-77):
-/// - `GetReactiveWakeup` has no stream, partition, or consumer identity.
-/// - Kernel/administrative reads (`GetEntity`, `ScanIndex`, `QueryProjection`,
-///   `GetCommit`, `ScanCommits`, `TraceProvenance`) bypass row-policy evaluation.
-const fn unanchored_event_policy_surface(operation: ServiceOperationV1) -> bool {
-    matches!(
-        operation,
-        ServiceOperationV1::GetReactiveWakeup
-            | ServiceOperationV1::GetEntity
-            | ServiceOperationV1::ScanIndex
-            | ServiceOperationV1::QueryProjection
-            | ServiceOperationV1::GetCommit
-            | ServiceOperationV1::ScanCommits
-            | ServiceOperationV1::TraceProvenance
-    )
+/// Closed row-policy classification of every [`ServiceOperationV1`] variant
+/// (`ADR-0428` decision 4).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum RowPolicyOperationClassV1 {
+    /// Application read, delivery, or command operation governed by a
+    /// `PolicyScopedView` or command policy view (`ADR-0428` decisions 1-3).
+    PolicyScoped,
+    /// Application export operation whose scope is policy-scoped for
+    /// principal-filtered export and administrative for V5 whole-application
+    /// export, by the scope its receipt binds (`RAP-015`).
+    ByBoundScope,
+    /// Operation refused to any capability carrying a row-policy grant on gRPC
+    /// and MCP alike because its answers bypass row-policy evaluation or count
+    /// or name every commit and delivery (`RAP-017`).
+    RefusedWithRowPolicyGrant,
+    /// Whole-database administrative operation outside `ADR-0427`.
+    Administrative,
+    /// Metadata, validation, planning, or discovery operation returning no
+    /// application rows.
+    NoApplicationRows,
+}
+
+/// Exhaustive row-policy classification of every [`ServiceOperationV1`] variant
+/// with no default arm (`ADR-0428` decision 4).
+#[must_use]
+pub const fn row_policy_operation_class(
+    operation: ServiceOperationV1,
+) -> RowPolicyOperationClassV1 {
+    match operation {
+        ServiceOperationV1::ExecuteCommand
+        | ServiceOperationV1::ResolveCommandOutcome
+        | ServiceOperationV1::RecoverCommandOutcome
+        | ServiceOperationV1::ExecuteQuery
+        | ServiceOperationV1::ExecuteProjectedQuery
+        | ServiceOperationV1::WatchNamedQuery
+        | ServiceOperationV1::InspectVectorState
+        | ServiceOperationV1::ReplayEvents
+        | ServiceOperationV1::TailEvents
+        | ServiceOperationV1::ConsumeEventStream
+        | ServiceOperationV1::AcknowledgeEventStream
+        | ServiceOperationV1::NegativeAcknowledgeEventStream
+        | ServiceOperationV1::SeekEventStreamConsumer
+        | ServiceOperationV1::RetireEventStreamConsumer
+        | ServiceOperationV1::GetEventStreamConsumerStatus
+        | ServiceOperationV1::ConsumeContextualSubscription
+        | ServiceOperationV1::AcknowledgeContextualSubscription
+        | ServiceOperationV1::NegativeAcknowledgeContextualSubscription
+        | ServiceOperationV1::GetContextualSubscriptionStatus
+        | ServiceOperationV1::ExecuteContextualReaction
+        | ServiceOperationV1::AbandonSaga
+        | ServiceOperationV1::StartApplicationReimport
+        | ServiceOperationV1::ApplyApplicationReimportPage
+        | ServiceOperationV1::GetApplicationReimport
+        | ServiceOperationV1::CancelApplicationReimport
+        | ServiceOperationV1::GetProjectionStatus => RowPolicyOperationClassV1::PolicyScoped,
+
+        ServiceOperationV1::StartApplicationExport
+        | ServiceOperationV1::GetApplicationExportPage
+        | ServiceOperationV1::GetApplicationExport
+        | ServiceOperationV1::CancelApplicationExport => RowPolicyOperationClassV1::ByBoundScope,
+
+        ServiceOperationV1::GetEntity
+        | ServiceOperationV1::ScanIndex
+        | ServiceOperationV1::QueryProjection
+        | ServiceOperationV1::GetCommit
+        | ServiceOperationV1::ScanCommits
+        | ServiceOperationV1::TraceProvenance
+        | ServiceOperationV1::GetReactiveWakeup
+        | ServiceOperationV1::SubscribeToCommits
+        | ServiceOperationV1::ListPendingOutboxDeliveries
+        | ServiceOperationV1::GetStatistics => RowPolicyOperationClassV1::RefusedWithRowPolicyGrant,
+
+        ServiceOperationV1::DeployContract
+        | ServiceOperationV1::DeployQueryModule
+        | ServiceOperationV1::DeployReactiveModule
+        | ServiceOperationV1::ApplyContractMigration
+        | ServiceOperationV1::CreateCapability
+        | ServiceOperationV1::RevokeCapability
+        | ServiceOperationV1::StartApplicationInstallation
+        | ServiceOperationV1::GetApplicationInstallation
+        | ServiceOperationV1::RegisterFollower
+        | ServiceOperationV1::RetireFollower
+        | ServiceOperationV1::FenceReplicationPrimary
+        | ServiceOperationV1::StreamChangelog
+        | ServiceOperationV1::PromoteFollower
+        | ServiceOperationV1::AcknowledgePromotionReceiptLoss
+        | ServiceOperationV1::GetClusterStatus
+        | ServiceOperationV1::ChangeCluster => RowPolicyOperationClassV1::Administrative,
+
+        ServiceOperationV1::ValidateContract
+        | ServiceOperationV1::ExplainCommand
+        | ServiceOperationV1::GetActiveContract
+        | ServiceOperationV1::GetContractVersion
+        | ServiceOperationV1::GetHealth
+        | ServiceOperationV1::DiscoverCommandTools
+        | ServiceOperationV1::DiscoverResources
+        | ServiceOperationV1::DescribeContract
+        | ServiceOperationV1::CheckQuery
+        | ServiceOperationV1::ExplainQuery
+        | ServiceOperationV1::DescribeEvent => RowPolicyOperationClassV1::NoApplicationRows,
+    }
 }
 
 fn grant_covers_application_query_budget(
@@ -2521,13 +2609,19 @@ mod tests {
             ServiceOperationV1::ScanCommits,
             ServiceOperationV1::TraceProvenance,
             ServiceOperationV1::GetReactiveWakeup,
+            ServiceOperationV1::SubscribeToCommits,
+            ServiceOperationV1::ListPendingOutboxDeliveries,
+            ServiceOperationV1::GetStatistics,
         ];
 
         for operation in ServiceOperationV1::ALL {
             assert_eq!(
-                unanchored_event_policy_surface(operation),
+                matches!(
+                    row_policy_operation_class(operation),
+                    RowPolicyOperationClassV1::RefusedWithRowPolicyGrant
+                ),
                 denied.contains(&operation),
-                "staged event-policy inventory drifted for {operation:?}"
+                "refused row-policy operation inventory drifted for {operation:?}"
             );
         }
     }

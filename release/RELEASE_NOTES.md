@@ -25,6 +25,17 @@ This release writes durable epoch 2, writer 8. Stores, backups, and archives
 from writer 7 or earlier are refused before engine open with
 `RDB-FORMAT-0101 unsupported_format` and action `create_new_database`.
 
+## Row-policy operation refusals
+
+Capabilities carrying a row-policy grant are now refused `SubscribeCommits`,
+`ListPendingOutboxDeliveries`, and `Stats` (`GetStatistics`) on gRPC and MCP
+alike, in addition to the existing kernel and untargeted wakeup refusals
+(`GetEntity`, `ScanIndex`, `QueryProjection`, `GetCommit`, `ScanCommits`,
+`TraceProvenance`, and `GetReactiveWakeup`), because those operations count or
+name commits and outbox deliveries across hidden rows (amending `ADR-0040` via
+`ADR-0428`). Callers that need commit streams, outbox inspection, or server
+statistics must use an operator capability without a row-policy grant.
+
 # RiffDB v0.2.5
 
 ## Deferred-Pipeline Idempotency Disjointness, Commit-Check Diagnostics, and 7-Surface Remote Conformance (`0.2.5`)

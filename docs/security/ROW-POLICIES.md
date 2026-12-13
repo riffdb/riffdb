@@ -204,7 +204,12 @@ candidates so hidden history cannot force unbounded work or disclose its
 cardinality. Cursors bind capability revision and application-role policy
 identity. The untargeted global reactive-wakeup resource remains denied for V4
 credentials because it has no subscription identity with which to suppress
-hidden commit timing.
+hidden commit timing. Capabilities carrying a row-policy grant are also refused
+`SubscribeCommits`, `ListPendingOutboxDeliveries`, and `Stats` on gRPC and MCP
+alike (in addition to `GetEntity`, `ScanIndex`, `QueryProjection`, `GetCommit`,
+`ScanCommits`, `TraceProvenance`, and `GetReactiveWakeup`), because those
+operations bypass row-policy evaluation or count and name commits and
+deliveries across hidden rows.
 
 Export additionally requires a distinct current Capability V5 grant; V4 row
 policy alone never implies it. Event policy is never guessed from payload field
@@ -315,10 +320,13 @@ role-identity substitution. Current authorization reconstructs facts only from
 the transaction-current retained record. Authoritative RiffQL, native projected
 queries, compiled commands, live named RiffQL watches, compiler-anchored event
 replay/streams, protected consumer state, and contextual subscriptions/reactions
-are enabled protected surfaces. The generic database-wide reactive wakeup
-remains unavailable because it cannot prove subscription-specific visibility.
-Other protected surfaces remain unavailable until their shared policy and
-final-safe-point enforcement lands.
+are enabled protected surfaces. The generic database-wide reactive wakeup, commit stream (`SubscribeCommits`),
+pending outbox listing (`ListPendingOutboxDeliveries`), server statistics
+(`Stats`), and unfiltered kernel read operations (`GetEntity`, `ScanIndex`,
+`QueryProjection`, `GetCommit`, `ScanCommits`, `TraceProvenance`) are refused
+to any capability carrying a row-policy grant on gRPC and MCP alike; operator
+callers without a row-policy grant continue to access them under their ordinary
+permissions.
 
 ## Binding a protected role
 

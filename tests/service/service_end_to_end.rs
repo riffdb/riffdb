@@ -3964,3 +3964,156 @@ reactive RaceBudgetLive version 1 {
         assert!(harness.health.failures().is_empty());
     });
 }
+
+// req: RAP-017
+#[test]
+fn row_policy_capability_is_refused_commits_outbox_and_statistics_on_grpc_and_mcp() {
+    use std::time::{Duration, Instant};
+
+    use riffdb_policy::UntrustedInvocationClaims;
+    use riffdb_service::{
+        CommandToolDiscoveryItem, FixedToolKind, RequestContext, RequestControl,
+        SubscribeToCommitsRequest,
+    };
+    use riffdb_types::ServiceIngressKindV1;
+
+    run_async(async {
+        let mut harness = ServiceHarness::operations();
+        let bundle = harness.active_validated_bundle();
+        let budget_entity = bundle.bundle().schema().entities()[0].id();
+        let row_policy_principal = harness.policy.install_row_policy_principal(
+            bundle.bundle(),
+            [0x77; 16],
+            "BudgetAccess",
+            budget_entity,
+            Vec::new(),
+        );
+
+        let context_for = |seed: u8,
+                           principal: riffdb_auth::AuthenticatedPrincipal,
+                           ingress: ServiceIngressKindV1| {
+            let (control, cancellation) =
+                RequestControl::new(Instant::now() + Duration::from_secs(30));
+            (
+                RequestContext::new(
+                    support::request_id(seed),
+                    principal,
+                    ingress,
+                    UntrustedInvocationClaims::new(None, None, None, None, None),
+                    control,
+                    None,
+                ),
+                cancellation,
+            )
+        };
+
+        for (base_seed, ingress) in [
+            (0xd1, ServiceIngressKindV1::Grpc),
+            (0xd8, ServiceIngressKindV1::McpHttp),
+        ] {
+            let (sub_ctx, _cancel) = context_for(base_seed, row_policy_principal.clone(), ingress);
+            let sub_err = harness
+                .service
+                .subscribe_to_commits(
+                    sub_ctx,
+                    SubscribeToCommitsRequest::new(None, Duration::from_secs(5))
+                        .expect("subscribe request"),
+                )
+                .await
+                .expect_err("row-policy capability must be refused SubscribeToCommits");
+            assert_eq!(
+                sub_err.public_error().map(|e| e.kind()),
+                Some(PublicErrorKind::AuthorizationDenied),
+                "expected AuthorizationDenied for SubscribeToCommits over {ingress:?}, got {:?} ({:?})",
+                sub_err.public_error().map(|e| e.kind()),
+                sub_err.public_error().map(|e| e.code()),
+            );
+
+            let (outbox_ctx, _cancel) =
+                context_for(base_seed + 1, row_policy_principal.clone(), ingress);
+            let outbox_err = harness
+                .service
+                .list_pending_outbox_deliveries(outbox_ctx, harness.outbox_request())
+                .await
+                .expect_err("row-policy capability must be refused ListPendingOutboxDeliveries");
+            assert_eq!(
+                outbox_err.public_error().map(|e| e.kind()),
+                Some(PublicErrorKind::AuthorizationDenied),
+                "expected AuthorizationDenied for ListPendingOutboxDeliveries over {ingress:?}, got {:?} ({:?})",
+                outbox_err.public_error().map(|e| e.kind()),
+                outbox_err.public_error().map(|e| e.code()),
+            );
+
+            let (stats_ctx, _cancel) =
+                context_for(base_seed + 2, row_policy_principal.clone(), ingress);
+            let stats_err = harness
+                .service
+                .statistics(stats_ctx, StatisticsRequest)
+                .await
+                .expect_err("row-policy capability must be refused GetStatistics");
+            assert_eq!(
+                stats_err.public_error().map(|e| e.kind()),
+                Some(PublicErrorKind::AuthorizationDenied),
+                "expected AuthorizationDenied for GetStatistics over {ingress:?}, got {:?} ({:?})",
+                stats_err.public_error().map(|e| e.kind()),
+                stats_err.public_error().map(|e| e.code()),
+            );
+        }
+
+        // MCP tool discovery hides refused fixed tools from row-policy callers.
+        let (tools_ctx, _cancel) = context_for(
+            0xe0,
+            row_policy_principal.clone(),
+            ServiceIngressKindV1::McpHttp,
+        );
+        let tools = harness
+            .service
+            .discover_command_tools(tools_ctx, DiscoverCommandToolsRequest::default())
+            .await
+            .expect("row-policy caller may still discover allowed tools");
+        let DiscoverCommandToolsResultRef::Page { page, .. } = tools.result() else {
+            panic!("default command discovery must return a full page");
+        };
+        assert!(
+            !page.items().iter().any(|item| matches!(
+                item,
+                CommandToolDiscoveryItem::Fixed(
+                    FixedToolKind::ListPendingOutboxDeliveries
+                        | FixedToolKind::GetEntity
+                        | FixedToolKind::ScanIndex
+                        | FixedToolKind::QueryProjection
+                        | FixedToolKind::GetCommit
+                        | FixedToolKind::ScanCommits
+                        | FixedToolKind::TraceProvenance
+                )
+            )),
+            "MCP discovery must hide fixed tools refused to row-policy capabilities"
+        );
+
+        // Operator without a row-policy grant continues to succeed on all three.
+        let (op_outbox_ctx, _cancel) = harness.context(0xe1);
+        harness
+            .service
+            .list_pending_outbox_deliveries(op_outbox_ctx, harness.outbox_request())
+            .await
+            .expect("operator without row policy may list pending outbox deliveries");
+        let (op_stats_ctx, _cancel) = harness.context(0xe2);
+        harness
+            .service
+            .statistics(op_stats_ctx, StatisticsRequest)
+            .await
+            .expect("operator without row policy may read statistics");
+        let (op_sub_ctx, _cancel) = harness.context(0xe3);
+        harness
+            .service
+            .subscribe_to_commits(
+                op_sub_ctx,
+                SubscribeToCommitsRequest::new(None, Duration::from_secs(5))
+                    .expect("subscribe request"),
+            )
+            .await
+            .expect("operator without row policy may subscribe to commits");
+
+        harness.stop_coordinator();
+    });
+}
