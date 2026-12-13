@@ -286,23 +286,37 @@ pub(crate) async fn diff_command_batch_and_outcome_recovery(
         };
     let canon_batch = |res: Result<v1::ExecuteCommandBatchResponse, _>| -> CanonicalAnswer {
         match res {
-            Ok(resp) => CanonicalAnswer::Ok(serde_json::json!({
-                "items_len": resp.items.len(),
-                "items": resp.items.iter().map(|it| match &it.result {
-                    Some(v1::execute_command_batch_item::Result::Response(r)) => serde_json::json!({
-                        "kind": "Response",
-                        "status": r.status,
-                        "outcome": format!("{:?}", r.outcome),
-                    }),
-                    Some(v1::execute_command_batch_item::Result::Error(e)) => serde_json::json!({
-                        "kind": "Error",
-                        "code": e.code,
-                        "category": e.category,
-                        "recovery_action": e.recovery_action,
-                    }),
-                    None => serde_json::json!({ "kind": "None" }),
-                }).collect::<Vec<_>>(),
-            })),
+            Ok(resp) => {
+                for it in &resp.items {
+                    if let Some(v1::execute_command_batch_item::Result::Error(e)) = &it.result
+                        && e.code == app_v1::ApplicationErrorCode::InternalDefect as i32
+                    {
+                        return CanonicalAnswer::Error {
+                            code: format!("BatchItemInternalDefect({})", e.code),
+                            classification: "InternalDefect".to_owned(),
+                            retryable: Some(false),
+                            resource: None,
+                        };
+                    }
+                }
+                CanonicalAnswer::Ok(serde_json::json!({
+                    "items_len": resp.items.len(),
+                    "items": resp.items.iter().map(|it| match &it.result {
+                        Some(v1::execute_command_batch_item::Result::Response(r)) => serde_json::json!({
+                            "kind": "Response",
+                            "status": r.status,
+                            "outcome": format!("{:?}", r.outcome),
+                        }),
+                        Some(v1::execute_command_batch_item::Result::Error(e)) => serde_json::json!({
+                            "kind": "Error",
+                            "code": e.code,
+                            "category": e.category,
+                            "recovery_action": e.recovery_action,
+                        }),
+                        None => serde_json::json!({ "kind": "None" }),
+                    }).collect::<Vec<_>>(),
+                }))
+            }
             Err(err) => canonicalise_client_error(&err),
         }
     };
