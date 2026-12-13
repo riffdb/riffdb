@@ -360,12 +360,22 @@ const TEXT_SELECTION_SOCKET: &str = "text-selected.sock";
 
 /// Runs a text query until its provider is fresh, waiting for each provider
 /// selection the daemon signals instead of polling a wall clock.
+///
+/// Under concurrent load, an earlier registered slot whose relationship entity
+/// changed may be rebuilding and holding the fixture's `policy_read_reservation`
+/// (which squeezes `ProviderBudget` to <= 1 MiB free) at the exact moment this
+/// query pins the application head (`ProviderSnapshotOwnership::admit`),
+/// causing a transient `RDB-QUERY-0102 QueryUnavailable`. Waiting on the
+/// concurrent rebuild's `AfterSelection` signal retries that transient budget
+/// contention up to a bounded count without masking a permanent `Unavailable`
+/// slot (where no selection arrives).
 async fn query_after_text_selection(
     h: &mut Harness,
     selections: &tokio::net::UnixListener,
     query: &NamedQuery,
     caller: &CallMetadata,
 ) -> TestResult<riffdb_client_rust::NamedQueryResult> {
+    let mut transient_unavailable = 0_u32;
     for _ in 0..64 {
         match h.stable.execute_named_query(query.clone(), caller).await {
             Err(error)
@@ -376,6 +386,19 @@ async fn query_after_text_selection(
                 tokio::time::timeout(Duration::from_secs(60), selections.accept())
                     .await
                     .map_err(|_| "no text provider selection within 60 seconds")??;
+            }
+            Err(error)
+                if transient_unavailable < 8
+                    && error.semantic_error().is_some_and(|error| {
+                        error.code() == riffdb_errors::ApplicationErrorCode::QueryUnavailable
+                    }) =>
+            {
+                transient_unavailable += 1;
+                match tokio::time::timeout(Duration::from_secs(5), selections.accept()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(io_error)) => return Err(io_error.into()),
+                    Err(_) => return Err(error.into()),
+                }
             }
             result => {
                 if h.temp

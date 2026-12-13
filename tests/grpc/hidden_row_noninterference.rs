@@ -50,6 +50,8 @@ mod regressions;
 mod row_policy_defects;
 #[path = "hidden_row_noninterference/storage_corruption_readiness.rs"]
 mod storage_corruption_readiness;
+#[path = "hidden_row_noninterference/tokenized_rebuild_budget.rs"]
+mod tokenized_rebuild_budget;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -403,6 +405,23 @@ contract HiddenRowNoninterference version 1 {
       set item.unrelated_payload = payload
     }
     return SeededPayloadItems {}
+  }
+
+  bulk command SeedItemsCompact {
+    input request_key: string<128>
+    input org_id: uuid
+    input owner_id: uuid
+    input title: string<64>
+    input row_ids: list<u64, 1..1024>
+    idempotency_key request_key
+    for row_id in row_ids {
+      create Item(org_id, row_id) as item else Exists {}
+      set item.owner_id = owner_id
+      set item.title = title
+      set item.tag = "a"
+      set item.score = 1
+    }
+    return SeededItemsCompact {}
   }
 
   command SeedTextPayloadGrant {
@@ -1031,11 +1050,22 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        let _fixture_provider_work = match regressions::reserve_fixture_provider_work() {
-            Ok(work) => work,
+        let wp1033_owned = match tokenized_rebuild_budget::install_child_wp1033_probes() {
+            Ok(owned) => owned,
             Err(error) => {
-                eprintln!("fixture provider work: {error}");
+                eprintln!("wp1033 probes: {error}");
                 return ExitCode::FAILURE;
+            }
+        };
+        let _fixture_provider_work = if wp1033_owned {
+            None
+        } else {
+            match regressions::reserve_fixture_provider_work() {
+                Ok(work) => work,
+                Err(error) => {
+                    eprintln!("fixture provider work: {error}");
+                    return ExitCode::FAILURE;
+                }
             }
         };
         return riffdb_server::riffdbd_main();
@@ -1081,7 +1111,7 @@ fn main() -> ExitCode {
     }
 }
 
-const PROOFS: [&str; 31] = [
+const PROOFS: [&str; 35] = [
     "a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress",
     "hidden_candidates_charge_no_visible_bound",
     "protected_event_pulls_charge_hidden_and_visible_work_separately",
@@ -1096,6 +1126,10 @@ const PROOFS: [&str; 31] = [
     "ordinary_commit_wakeups_do_not_report_hidden_progress",
     "protected_text_rebuild_ignores_hidden_payload_size",
     "protected_text_relationship_ignores_unrelated_cover",
+    "tokenized_over_budget_partition_answers_query_unavailable_in_bounded_attempts",
+    "tokenized_transient_budget_pressure_completes_after_release",
+    "protected_text_visible_cutoff_stops_at_exact_boundary",
+    "protected_text_relationship_transient_budget_contention_repro",
     "contextual_reaction_persists_the_commit_time_cause_rank",
     "principal_filtered_export_resumes_at_the_hidden_ceiling",
     "principal_filtered_event_export_releases_visible_ranks",
@@ -1218,6 +1252,51 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         executed += 1;
         if let Err(err) = regressions::protected_text_relationship_ignores_unrelated_cover().await {
             failures.push(format!("protected text relationship cover: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "tokenized_over_budget_partition_answers_query_unavailable_in_bounded_attempts",
+    ) {
+        executed += 1;
+        if let Err(err) = tokenized_rebuild_budget::tokenized_over_budget_partition_answers_query_unavailable_in_bounded_attempts().await {
+            failures.push(format!("WP-1033 over-budget tokenized rebuild: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "tokenized_transient_budget_pressure_completes_after_release",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            tokenized_rebuild_budget::tokenized_transient_budget_pressure_completes_after_release()
+                .await
+        {
+            failures.push(format!("WP-1033 transient budget pressure: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "protected_text_visible_cutoff_stops_at_exact_boundary",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            tokenized_rebuild_budget::protected_text_visible_cutoff_stops_at_exact_boundary().await
+        {
+            failures.push(format!("WP-1033 visible-cutoff boundary: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "protected_text_relationship_transient_budget_contention_repro",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            tokenized_rebuild_budget::protected_text_relationship_transient_budget_contention_repro(
+            )
+            .await
+        {
+            failures.push(format!("WP-1033 contention repro: {err}"));
         }
     }
 

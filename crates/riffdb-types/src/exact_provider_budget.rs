@@ -180,6 +180,18 @@ impl ProviderBudget {
         }
         Ok(accounting.counters)
     }
+
+    /// Total non-fixed capacity in this budget, independent of bytes currently
+    /// held by other reservations or owned allocations.
+    pub fn usable_limit_bytes(&self) -> Result<u64, BudgetUnavailable> {
+        let accounting = self.0.lock().map_err(|_| BudgetUnavailable)?;
+        if accounting.refused {
+            return Err(BudgetUnavailable);
+        }
+        Ok(accounting
+            .limit
+            .saturating_sub(accounting.counters.fixed_owner_bytes))
+    }
 }
 
 /// Cancellation releases this caller's unpublished work only.
@@ -190,6 +202,10 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    /// Bytes currently held by this reservation.
+    pub const fn reserved_bytes(&self) -> u64 {
+        if self.live { self.bytes } else { 0 }
+    }
     /// Borrow the existing full census allowance; no capacity is admitted here.
     pub fn inspection_scope(
         &mut self,
@@ -1272,6 +1288,25 @@ mod tests {
             1
         );
         assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn usable_limit_and_reserved_bytes_ignore_other_live_work() {
+        let budget = ProviderBudget::with_limit_and_owner(1024, 128);
+        assert_eq!(budget.usable_limit_bytes().unwrap(), 896);
+        let other = budget.reserve(600).unwrap();
+        assert_eq!(other.reserved_bytes(), 600);
+        // Other work holding 600 bytes does not reduce the whole usable limit.
+        assert_eq!(budget.usable_limit_bytes().unwrap(), 896);
+        let mut ours = budget.reserve(200).unwrap();
+        assert_eq!(ours.reserved_bytes(), 200);
+        let piece = ours.split(50).unwrap();
+        assert_eq!(ours.reserved_bytes(), 150);
+        assert_eq!(piece.reserved_bytes(), 50);
+        ours.absorb(piece).unwrap();
+        assert_eq!(ours.reserved_bytes(), 200);
+        drop(ours);
+        drop(other);
     }
 }
 

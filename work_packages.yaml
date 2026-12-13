@@ -47567,6 +47567,56 @@ work_packages:
     interface_safety: No request, contract or configuration surface is added; the only public change replaces an indefinite FreshnessUnsatisfied with the existing typed QueryUnavailable refusal.
     scale: Rebuild attempts per head are bounded, and classification compares one rebuild's admitted requirement against the fixed provider budget without scanning other providers.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-13'
+    requirements_satisfied: [FTS-007]
+    evidence: >-
+      Real-daemon Group-durability regressions in
+      tests/grpc/hidden_row_noninterference/tokenized_rebuild_budget.rs (tagged
+      FTS-007) prove all five deliverables:
+      (1) tokenized_over_budget_partition_answers_query_unavailable_in_bounded_attempts
+      was proven RED on unpatched code (indefinite FreshnessUnsatisfied) and
+      passes GREEN, settling to QueryUnavailable within <= 2 rebuild attempts;
+      (2) tokenized_transient_budget_pressure_completes_after_release proves
+      transient refusal under other live provider work backs off (>= 20 ms
+      daemon-side inter-attempt gap), stays FreshnessUnsatisfied, and completes
+      to Found once the competing reservation releases;
+      (3) unit tests in exact_provider_budget.rs and exact_source_rows_tests.rs
+      prove whole-budget classification against ProviderBudget::usable_limit_bytes()
+      and sole-rebuild exhaustion (excluding fixed CUSTODY_WORK_BYTES), plus
+      OwnedCapacityInspectionV1 bounds for reserve_tokenized_row and reachability
+      of 100,000 tiny rows under 1 GiB;
+      (4) protected_text_visible_cutoff_stops_at_exact_boundary was unreachable
+      pre-WP-1033, proven RED against a reverted pre-WP-1026 fixed page cap
+      (probed hidden row_id=100001 past visible cutoff via policy-probe), and
+      passes GREEN with the WP-1026 page cap;
+      (5) protected_text_relationship_transient_budget_contention_repro
+      deterministically reproduces RDB-QUERY-0102 QueryUnavailable when Slot 1's
+      background rebuild holds policy_read_reservation while Iteration 2's
+      foreground query calls read_application_head -> pin_admitted_v1, and proves
+      recovery to Found row 500 on release, confirming unrelated hidden cover
+      never changes availability and justifying query_after_text_selection's
+      bounded AfterSelection-synchronized retry of transient QueryUnavailable.
+    decisions_taken:
+    - Add ProviderBudget::usable_limit_bytes() and Reservation::reserved_bytes() in riffdb-types so SourceRowsWork classifies reservation failures against the whole provider budget in O(1) without scanning other providers.
+    - Add SourceRowsWork::new_for_generation, SourceRowsWork::reserve_tokenized_row (tightening tokenized per-row reservations to the actual BTreeMap + Vec<TokenizedTextMutationV1> + 3x inspected-heap structures while preserving conservative native bounds), and SourceRowsWork::classify_storage_admission_error so sole-rebuild whole-budget exhaustion (accounting for the fixed CUSTODY_WORK_BYTES runtime reservation) classifies as RebuildFailure::Capacity(generation) while competing work stays RebuildFailure::Transient.
+    - Add per-slot exponential backoff (TokenizedTransientBackoff, 25 ms initial doubling up to 1,000 ms, reset on head advance or non-transient settlement) on TokenizedTextSlot, and reject rows.len() > MAX_TOKENIZED_DOCUMENTS_V1 before rebuild_admitted_v1 after the visible-cutoff scan completes.
+    - Update query_after_text_selection in hidden_row_noninterference_regressions.rs to retry transient QueryUnavailable up to 8 times synchronized on AfterSelection (failing immediately if no concurrent selection arrives within 5 s so permanent Unavailable is never masked).
+    hazards: >-
+      Discovered during protected_text_visible_cutoff_stops_at_exact_boundary
+      that crates/riffdb-service/src/symbolic_query_tokenized.rs (outside
+      WP-1033 allowed_paths) routes ExactTextProjectionPortError::ResponseTooLarge
+      through application_validation_failure, where
+      PublicError::validation(..).with_application_code_hint(ResponseTooLarge)
+      rejects the hint and falls back to ApplicationErrorCode::InputInvalid
+      (RDB-INPUT-0101). Follow-up work should map
+      ExactTextProjectionPortError::ResponseTooLarge directly to
+      ServiceFailure::ResponseTooLarge so the public code is RDB-LIMIT-0102.
+      Also, no public handbook page changes because no request, contract, or
+      configuration surface changed (indefinite FreshnessUnsatisfied on an
+      unfit tokenized partition is replaced by the existing FTS-007
+      QueryUnavailable refusal).
 - id: WP-1034
   name: ADR-0387 control-plane promotion and rebootstrap answers stay deterministic under load
   tier: internal
