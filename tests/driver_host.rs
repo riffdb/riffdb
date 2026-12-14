@@ -376,7 +376,13 @@ fn generated_go_results_carry_exact_compiler_owned_operation_identity() {
 
     assert!(generated.contains("type QueryIdentity struct"));
     assert!(generated.contains("Identity QueryIdentity"));
-    assert!(generated.contains("ContractVersion uint64; PlanHash string"));
+    let command_result = generated
+        .lines()
+        .find(|line| line.starts_with("type CommandResult[T any] struct {"))
+        .expect("generated command result");
+    assert!(command_result.contains(
+        r#"ContractVersion uint64 `json:"contract_version"`; PlanHash string `json:"plan_hash"`"#
+    ));
     assert!(generated.contains(&format!("const ItemPageQueryPlanHash = \"{query_hash}\"")));
     assert!(generated.contains(&format!("const CreateItemPlanHash = \"{command_hash}\"")));
     assert!(generated.contains("PlanHash: ItemPageQueryPlanHash"));
