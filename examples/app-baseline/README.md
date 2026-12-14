@@ -214,8 +214,7 @@ across points — only concurrency changes. The suite JSON includes:
 
 This is the evidence for concurrency scaling claims (e.g. how p50/throughput
 move from 1 → 128 clients). A two-point inference is not enough; use the curve.
-Incompatible with `--load-clients` and `--load-saturate`. Ephemeral Docker
-Postgres is started with `max_connections=200` so the c=128 point is reachable.
+Incompatible with `--load-clients` and `--load-saturate`. Native PostgreSQL starts with `max_connections=200` so the c=128 point is reachable.
 
 Default report path: `target/app-baseline/load-concurrency-sweep-v1.json`.
 
@@ -244,37 +243,25 @@ PostgreSQL. It refuses to judge a busy preflight host and writes
 PostgreSQL comparison or an alpha gate. Continue to use the 90-second,
 three-repetition, idle-host suite for retained milestone evidence.
 
-**Backend isolation:** dual-backend load runs use **sequential exclusive phases**
-in `benchmarks/run-app-baseline`: finish every PostgreSQL measure point, then
-`docker rm` the harness Postgres, then run RiffDB. The engines never load at
-the same time, so CPU/IO do not compete. Reports are merged into one suite JSON
-with `comparison.backend_isolation = sequential_exclusive_phases`.
+### Native PostgreSQL and backend isolation
 
-**PostgreSQL client path (measurement integrity):** the harness must **not**
-publish Postgres as `-p 127.0.0.1::5432`. That path forces every client byte
-through Docker’s userland `docker-proxy` (extra copies, latency, and multi-core
-CPU inside the PG window). Instead:
+The Rust, Go, Python and TypeScript launchers start fresh native PostgreSQL
+18 clusters on loopback. Use an unprivileged account. Set `PG_BIN_DIR` to
+the server bin directory if it is outside PATH. The launchers stop with a
+diagnostic when native tools are missing. RiffDB-only runs skip PostgreSQL.
+WP-674 qualification preserves the exact PostgreSQL 18.4 pin.
 
-1. Prefer **`--network=host`** with a free loopback port (`postgres -c port=N`,
-   URL `postgres://…@127.0.0.1:N/…`) — no proxy, no NAT.
-2. If host network is unavailable (e.g. restricted/rootless Docker), fall back
-   to the container **bridge IP with no port publish** — still proxy-free.
-3. Operators may also set Docker `"userland-proxy": false`, but the harness does
-   not rely on that.
+Rust dual-backend load runs stop PostgreSQL before handing the machine to
+RiffDB. Multiple repetitions counterbalance backend order. The harness checks
+the live data directory and durability settings and removes only the cluster
+created for that phase. Reports mark this path as `native_loopback`.
+Older `host_network_loopback` and `bridge_ip_no_publish` runs used containers.
+Keep them separate from new measurements.
 
-`comparison.postgres_connect_path` records which path was used
-(`host_network_loopback` or `bridge_ip_no_publish`).
-
-**Docker leak hygiene:** harness Postgres containers are labeled
-`riffdb.app-baseline.postgres=1` and named `riffdb-app-baseline-*`. On every
-start (and stop), the runner sweeps **all** matching containers — including
-orphans left when a prior shell was `SIGKILL`ed and never ran its EXIT trap.
-Manual reclaim anytime:
-
-```bash
-docker ps -aq --filter label=riffdb.app-baseline.postgres=1 | xargs -r docker rm -f
-docker ps -aq --filter name=riffdb-app-baseline- | xargs -r docker rm -f
-```
+An explicit `RIFFDB_APP_BASELINE_POSTGRES_URL` points at a caller-managed
+database. Use a disposable database for these diagnostics because the
+harness resets the schema. Exclusive phases and qualification require a
+harness-owned server.
 
 ### Open-loop, journeys, and data shapes
 
@@ -427,13 +414,15 @@ memory availability—never command arguments. Preflight interference produces a
 typed `riffdb.app-baseline-non-evidentiary/v1` receipt and performs no database
 measurement; postflight interference marks the completed report ineligible.
 
-Or directly after provisioning:
+For a diagnostic against an existing disposable database, set
+`RIFFDB_APP_BASELINE_POSTGRES_URL` in the environment and run the binary
+directly. This produces an external-server report. The runner resets its
+test schema.
 
 ```bash
 cargo +1.99.1 build --locked --release -p riffdb-server --bin riffdbd
 cargo +1.99.1 build --release --manifest-path examples/app-baseline/Cargo.toml
 
-export RIFFDB_APP_BASELINE_POSTGRES_URL=postgres://riffdb:riffdb@127.0.0.1:55432/riffdb_app_baseline
 export RIFFDB_APP_BASELINE_RIFFDBD_BIN=$PWD/target/release/riffdbd
 
 examples/app-baseline/target/release/riffdb-app-baseline \

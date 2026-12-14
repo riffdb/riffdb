@@ -10,6 +10,7 @@ def nonnegative_decimal:
 | ($lines[25:]
    | map(capture("^sample\\t(?<workload>[^\\t]+)\\t(?<ordinal>[^\\t]+)\\t(?<elapsed>[^\\t]+)\\t(?<database_size>[^\\t]+)$")))
     as $samples
+| ($metadata[12].key == "postgres_execution") as $native
 | ($metadata | map(.key)) == [
   "riffdb_budget_benchmark_capture_format",
   "git_revision",
@@ -23,8 +24,8 @@ def nonnegative_decimal:
   "database_root",
   "filesystem",
   "mount_options",
-  "postgres_image",
-  "postgres_image_id",
+  (if $native then "postgres_execution", "postgres_binary_sha256"
+   else "postgres_image", "postgres_image_id" end),
   "postgres_server_version_num",
   "postgres_synchronous_commit",
   "postgres_fsync",
@@ -41,16 +42,22 @@ and $metadata[0].value == "1"
 and ($metadata[1].value | test("^[0-9a-f]{40,64}$"))
 and $metadata[2].value == "false"
 and all($metadata[3:22][]; .value | length > 0 and length <= 4096)
-and $metadata[12].value
-    == "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818"
-and ($metadata[13].value | test("^sha256:[0-9a-f]{64}$"))
+and (if $native then
+       $metadata[12].value == "native"
+       and ($metadata[13].value | test("^[0-9a-f]{64}$"))
+       and $metadata[21].value == "native TCP loopback"
+     else
+       $metadata[12].value
+           == "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818"
+       and ($metadata[13].value | test("^sha256:[0-9a-f]{64}$"))
+       and $metadata[21].value
+           == "loopback-only ephemeral Docker publication"
+     end)
 and $metadata[14].value == "180004"
 and $metadata[15].value == "on"
 and $metadata[16].value == "on"
 and $metadata[17].value == "on"
 and ($metadata[18].value == "sync" or $metadata[18].value == "group")
-and $metadata[21].value
-    == "loopback-only ephemeral Docker publication"
 and $metadata[22].value == "passed"
 and ($metadata[23].value | nonnegative_decimal)
 and ($metadata[24].value | positive_decimal)

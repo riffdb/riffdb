@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Native control for the three checkout harnesses. Never reset a supplied database.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source benchmarks/lib/native-postgres.sh
+trap benchmark_pg_stop EXIT
+benchmark_pg_start "${RIFFDB_BENCH_DB_ROOT:-$PWD/target/perf-db/checkout}" postgres shop 100
+benchmark_pg_sql -qf examples/checkout-comparison/postgres/schema.sql
+RIFFDB_CHECKOUT_POSTGRES_URL="$benchmark_pg_url" \
+    cargo run --locked --manifest-path examples/checkout-comparison/postgres/Cargo.toml

@@ -106,6 +106,8 @@ def verify_receipt(report: dict[str, Any], label: str, kind: str) -> dict[str, A
     candidate = report.get("qualification_candidate") or {}
     if candidate.get("schema") != CANDIDATE_SCHEMA or candidate.get("source_tree_clean") is not True:
         raise ValueError(f"{label}: qualification candidate is absent or the tree was not clean")
+    if report.get("postgres_connect_path") != "native_loopback":
+        raise ValueError(f"{label}: expected native PostgreSQL")
     if (candidate.get("method") or {}).get("stability_rule_binds") != "gated_backend":
         raise ValueError(f"{label}: candidate stability rule is not bound to the gated backend")
     identity = {key: candidate.get(key) for key in IDENTITY_KEYS}
@@ -179,6 +181,8 @@ def verify_bank(bank: Path, unary_manifest: Path, unary_baseline: Path) -> dict[
             raise ValueError("unary baseline schema is invalid")
         if (baseline.get("method") or {}).get("stability_rule_binds") != "gated_backend":
             raise ValueError("unary baseline stability rule is not bound to the gated backend")
+        if (baseline.get("method") or {}).get("postgres_execution") != "native_loopback":
+            raise ValueError("unary baseline must measure native PostgreSQL")
         result["unary"] = {"manifest": str(unary_manifest), "baseline": str(unary_baseline),
                            "profiles": sorted(present)}
     except ValueError as exc:
@@ -232,6 +236,7 @@ def self_test() -> bool:
                                      "reason_codes": [], "missing_required_fields": []},
             "correctness": {"clean": True, "failures": []},
             "host_validity": {"preflight": {"valid": True}, "postflight": {"valid": True}},
+            "postgres_connect_path": "native_loopback",
             "qualification_candidate": {"schema": CANDIDATE_SCHEMA, "source_tree_clean": True,
                                         "method": {"stability_rule_binds": "gated_backend"}, **identity},
             "load_rep_summaries": summaries, "backends": backends,
@@ -251,7 +256,7 @@ def self_test() -> bool:
         baseline = Path(tmp) / "baseline.json"
         manifest.write_text(json.dumps({"schema": UNARY_MANIFEST_SCHEMA, "stability_rule_binds": "gated_backend",
                                         "profiles": [{"id": "n1"}, {"id": "e2"}], **identity}))
-        baseline.write_text(json.dumps({"schema": UNARY_BASELINE_SCHEMA, "method": {"stability_rule_binds": "gated_backend"}}))
+        baseline.write_text(json.dumps({"schema": UNARY_BASELINE_SCHEMA, "method": {"stability_rule_binds": "gated_backend", "postgres_execution": "native_loopback"}}))
         good = verify_bank(bank, manifest, baseline)
         if good["errors"]:
             failures.append(f"complete bank must pass: {good['errors']}")
@@ -265,6 +270,12 @@ def self_test() -> bool:
         if not any("identities differ" in e for e in verify_bank(bank, manifest, baseline)["errors"]):
             failures.append("a differing daemon digest must fail")
         (bank / "e2" / RECEIPTS["write_only"]).write_text(json.dumps(receipt("write_only", identity)))
+
+        bad = receipt("interactive", identity)
+        bad.pop("postgres_connect_path")
+        (bank / "n1" / RECEIPTS["interactive"]).write_text(json.dumps(bad))
+        if not any("native PostgreSQL" in e for e in verify_bank(bank, manifest, baseline)["errors"]):
+            failures.append("a receipt without native PostgreSQL evidence must fail")
 
         bad = receipt("interactive", identity)
         bad["qualification_candidate"]["method"]["stability_rule_binds"] = "gated_backend_only"

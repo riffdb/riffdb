@@ -5,10 +5,10 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+
 from .histogram import LatencyHistogram
 from .ids import NS_LOAD_WRITE, STATUS_OPEN, uuid_from_ordinal
-from .riffdb_app import classify_riffdb
-from .safe_app import SafeAppError, classify_error
+from .safe_app import SafeAppBackend, SafeAppError, classify_error
 from .seed import (
     CloseTicketWithCommentSeed,
     CommentRow,
@@ -454,7 +454,10 @@ def _execute(
     except SafeAppError as exc:
         return classify_error(exc), str(exc)[:240]
     except Exception as exc:
-        from .riffdb_app import RiffDbError
+        # PostgreSQL-only runs do not install the native RiffDB client.
+        if isinstance(backend, SafeAppBackend):
+            raise
+        from .riffdb_app import RiffDbError, classify_riffdb
 
         if isinstance(exc, RiffDbError) or exc.__class__.__name__ in {
             "RiffDbApplicationError",

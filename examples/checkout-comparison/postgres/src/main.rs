@@ -15,7 +15,6 @@ use tokio_postgres::{Client, NoTls, Statement};
 
 const LINES: usize = 3;
 const TENANT: &str = "018f5f7e-7b0c-7d9a-8f14-77f42f53c851";
-const CONNECTION: &str = "host=127.0.0.1 port=45432 user=postgres password=bench dbname=shop";
 
 /// Seeded product identity, matching `gen_seeds.py`.
 fn product_id(index: usize) -> String {
@@ -44,8 +43,10 @@ struct Prepared {
     insert_line: Statement,
 }
 
-async fn connect() -> Result<(Client, Prepared), Box<dyn std::error::Error + Send + Sync>> {
-    let (client, connection) = tokio_postgres::connect(CONNECTION, NoTls).await?;
+async fn connect(
+    url: &str,
+) -> Result<(Client, Prepared), Box<dyn std::error::Error + Send + Sync>> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -114,6 +115,8 @@ async fn checkout(
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("RIFFDB_CHECKOUT_POSTGRES_URL")
+        .map_err(|_| "run benchmarks/run-checkout-postgres to provision the checkout database")?;
     let rounds: usize = std::env::var("BENCH_ROUNDS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -127,8 +130,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|line| product_id(client_index * LINES + line))
                     .collect(),
             );
+            let url = url.clone();
             tasks.push(tokio::spawn(async move {
-                let (client, prepared) = connect().await.expect("connect");
+                let (client, prepared) = connect(&url).await.expect("connect");
                 checkout(&client, &prepared, &products).await.expect("warm");
                 let mut samples = Vec::with_capacity(rounds);
                 for _ in 0..rounds {

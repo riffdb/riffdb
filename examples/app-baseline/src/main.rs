@@ -618,6 +618,10 @@ fn run() -> Result<(), String> {
         report["environment"] = environment;
     }
     if let Some(settings) = &postgres_durability {
+        report["postgres_connect_path"] = json!(
+            env::var("RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH")
+                .unwrap_or_else(|_| "external".to_owned())
+        );
         report["postgres_durability"] = json!({
             "server_version_num": settings.server_version_num,
             "synchronous_commit": settings.synchronous_commit,
@@ -1805,6 +1809,10 @@ fn attach_load_evidence(
         suite["postgres_storage_medium"] = medium.clone();
     }
     if let Some(settings) = &evidence.postgres_durability {
+        suite["postgres_connect_path"] = json!(
+            env::var("RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH")
+                .unwrap_or_else(|_| "external".to_owned())
+        );
         suite["postgres_durability"] = json!({
             "server_version_num": settings.server_version_num,
             "synchronous_commit": settings.synchronous_commit,
@@ -2034,7 +2042,7 @@ fn run_load(args: Args) -> Result<(), String> {
 
     // Sequential exclusive backends: complete every PostgreSQL rep/point first,
     // then every RiffDB rep/point. Never interleave — concurrent dual load
-    // competes for CPU/IO (and with harness Docker, docker-proxy). Prefer the
+    // competes for CPU/IO. Prefer the
     // outer `run-app-baseline` dual-phase path, which also tears down Postgres
     // before starting RiffDB.
     if !skip_postgres {
@@ -2067,7 +2075,7 @@ fn run_load(args: Args) -> Result<(), String> {
             if max_clients > capacity {
                 return Err(format!(
                     "concurrency sweep/load clients max {max_clients} exceeds live PostgreSQL safe \
-                     session capacity {capacity}; raise max_connections (e.g. docker -c max_connections=200) \
+                     session capacity {capacity}; raise max_connections (e.g. max_connections=200) \
                      or lower the client set"
                 ));
             }
@@ -2219,7 +2227,7 @@ fn run_load(args: Args) -> Result<(), String> {
             }
         }
         // Final phase gate: no foreign clients before we hand off (or before the
-        // outer harness tears down Docker PG).
+        // outer harness tears down native PostgreSQL).
         let mut phase_control =
             PostgresAppBackend::new_with_profile(&url, args.postgres_comparator)
                 .map_err(|error| error.to_string())?;
@@ -2227,7 +2235,7 @@ fn run_load(args: Args) -> Result<(), String> {
         eprintln!(
             "PostgreSQL load phase complete and server-verified quiesced \
              (pg_stat_activity: no foreign client backends). \
-             RiffDB phase begins next (outer harness should stop Docker PG first)."
+             RiffDB phase begins next (outer harness should stop native PostgreSQL first)."
         );
     }
 

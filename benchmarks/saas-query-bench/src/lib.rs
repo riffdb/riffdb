@@ -3513,6 +3513,9 @@ pub struct ConcurrentComparisonCell {
 pub struct SaasQueryBenchReport {
     /// Schema version (`riffdb.saas-query-bench/v1`).
     pub schema_version: String,
+    /// Provisioning recorded by the launcher. Older reports omit this field.
+    #[serde(default)]
+    pub postgres_connect_path: Option<String>,
     /// Scale preset (`smoke` or `full`).
     pub scale: SeedScale,
     /// Number of exact parity checks verified before timing.
@@ -3698,6 +3701,15 @@ pub fn run_saas_query_benchmark(
 
     Ok(SaasQueryBenchReport {
         schema_version: SAAS_QUERY_BENCH_SCHEMA_VERSION.to_owned(),
+        postgres_connect_path: Some(
+            match std::env::var("RIFFDB_SAAS_POSTGRES_PATH").as_deref() {
+                Ok("native_loopback") => "native_loopback",
+                Ok("paired_native") => "paired_native",
+                Ok("paired_docker") => "paired_docker",
+                _ => "external",
+            }
+            .to_owned(),
+        ),
         scale,
         verified_parity_checks,
         riffdb_seed_ms: u64::try_from(riffdb_seed_dur.as_millis()).unwrap_or(u64::MAX),
@@ -3904,6 +3916,11 @@ pub fn format_markdown_summary(report: &SaasQueryBenchReport) -> String {
         report.postgres_seed_ms
     );
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "PostgreSQL connection path `{}`",
+        report.postgres_connect_path.as_deref().unwrap_or("unknown")
+    );
     let _ = writeln!(
         out,
         "## 1. Unary Query Latency (`c = 1`, microseconds — lower is better)"

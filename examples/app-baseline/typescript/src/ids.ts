@@ -1,5 +1,7 @@
 /** Deterministic UUIDv7-shaped identifiers matching the Rust seed. */
 
+import type { TicketStatus } from "./ticketdesk-client.js";
+
 export type UuidBytes = Uint8Array;
 
 export const NS_ORG = 0x10;
@@ -33,10 +35,13 @@ export function encodeShort(value: UuidBytes): string {
   return Buffer.from(value.subarray(12, 16)).toString("hex");
 }
 
-export function sqlStatusToRiff(status: string): string {
-  const mapped = { open: "Open", closed: "Closed", in_progress: "InProgress" }[status];
-  if (mapped === undefined) throw new Error(`unknown ticket status ${status}`);
-  return mapped;
+export function sqlStatusToRiff(status: string): TicketStatus {
+  switch (status) {
+    case "open": return "Open";
+    case "closed": return "Closed";
+    case "in_progress": return "InProgress";
+    default: throw new Error(`unknown ticket status ${status}`);
+  }
 }
 
 export function uuidEquals(left: UuidBytes, right: UuidBytes): boolean {

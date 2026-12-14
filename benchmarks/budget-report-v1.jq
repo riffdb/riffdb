@@ -54,9 +54,12 @@ def summarize($id; $samples; $database_sizes; $description; $guarantees):
       filesystem: $capture.metadata.filesystem,
       mount_options: $capture.metadata.mount_options,
       database_root: $capture.metadata.database_root,
-      postgres_server: {
-        image: $capture.metadata.postgres_image,
-        image_id: $capture.metadata.postgres_image_id,
+      postgres_server: ((if $capture.metadata.postgres_execution then
+        {execution: $capture.metadata.postgres_execution,
+         binary_sha256: $capture.metadata.postgres_binary_sha256}
+      else
+        {image: $capture.metadata.postgres_image, image_id: $capture.metadata.postgres_image_id}
+      end) + {
         server_version_num: $capture.metadata.postgres_server_version_num,
         synchronous_commit: $capture.metadata.postgres_synchronous_commit,
         fsync: $capture.metadata.postgres_fsync,
@@ -64,7 +67,7 @@ def summarize($id; $samples; $database_sizes; $description; $guarantees):
         network: $capture.metadata.postgres_network,
         filesystem: $capture.metadata.postgres_filesystem,
         mount_options: $capture.metadata.postgres_mount_options
-      }
+      })
     },
     methodology: {
       build_profile: "test executables prebuilt once; timed child invocations only",

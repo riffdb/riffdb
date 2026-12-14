@@ -60,12 +60,17 @@ and deliberately does not run the substrate timing harness.
 
 `benchmarks/run-budget-comparison` is the dependency-free repeated-run wrapper
 around the frozen canonical PostgreSQL and public RiffDB adapters. It launches
-the digest-pinned PostgreSQL 18.4 image on loopback with its data bind-mounted
-beneath the declared benchmark root. Both correctness preflights run before
-timing, and the wrapper cannot import or execute any unsafe PostgreSQL control.
-Its small `std`-only process helper uses Rust `Instant`; no OS wall-clock value
-is a duration source. Docker is therefore a required host tool for this
-publication runner; arbitrary remote PostgreSQL servers are not accepted.
+native PostgreSQL 18.4 on loopback with a fresh data directory beneath
+the benchmark root. Set `PG_BIN_DIR` to the absolute PostgreSQL 18.4 bin
+directory. The benchmark checks the live version and durability before
+timing. Both correctness preflights must pass. Only the canonical safe
+adapter participates. The process timer uses Rust `Instant`.
+
+New records identify native execution and the SHA-256 of the PostgreSQL
+executable. The verifier also recognizes the original pinned Docker image
+and network fields as a separate historical format. It rejects mixed fields.
+Keep the existing container results as historical evidence until a fresh
+native run qualifies for publication.
 
 `status-v1.json` points to each checked summary and raw artifact by path and
 SHA-256. Each summary is bounded at 1 MiB and each raw artifact at 64 MiB. The

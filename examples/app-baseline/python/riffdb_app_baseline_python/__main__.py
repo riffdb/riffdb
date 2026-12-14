@@ -10,7 +10,6 @@ import time
 from pathlib import Path
 
 from .load import LoadConfig, SWEEP_CLIENTS, print_load_summary, run_closed_loop
-from .riffdb_app import RiffDbDriver
 from .safe_app import PostgresDriver
 from .schema import OBLIGATIONS
 from .seed import Scale, SeedDataset
@@ -58,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         drivers.append(PostgresDriver(url))
     if args.backend in {"riffdb", "both"}:
+        from .riffdb_app import RiffDbDriver
+
         endpoint = args.riffdb_endpoint or os.environ.get("RIFFDB_PYTHON_BRIDGE_ENDPOINT")
         credential_path = args.riffdb_credential or os.environ.get("RIFFDB_PYTHON_BRIDGE_CREDENTIAL")
         if not endpoint or not credential_path:
@@ -108,6 +109,7 @@ def main(argv: list[str] | None = None) -> int:
         "schema": "riffdb.app-baseline-python-safe-app/v1",
         "evidentiary": False,
         "language": "python",
+        "postgres_connect_path": os.environ.get("RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH", "external"),
         "postgres_obligations": list(OBLIGATIONS),
         "scale": {
             "organizations": scale.organizations,

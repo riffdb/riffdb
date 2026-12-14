@@ -76,7 +76,7 @@ canonical_count "$samples" || usage
 canonical_count "$warmup" || usage
 canonical_count "$commands" || usage
 
-for tool in cargo docker jq rustc; do
+for tool in cargo jq rustc; do
     command -v "$tool" >/dev/null 2>&1 || {
         printf 'required tool is missing: %s\n' "$tool" >&2
         exit 1
@@ -88,39 +88,17 @@ mkdir -p "$target_root"
 layered_report="$repo_root/$target_root/layered-report-v1.json"
 public_report="$repo_root/$target_root/public-path-report-v1.json"
 summary_report="$repo_root/$target_root/summary-v1.txt"
-postgres_container="riffdb-budget-diagnostics-$$"
-postgres_started=0
-cleanup() {
-    if ((postgres_started)); then
-        docker rm -f "$postgres_container" >/dev/null 2>&1 || true
-    fi
-}
-trap cleanup EXIT
-
+source benchmarks/lib/native-postgres.sh
+trap benchmark_pg_stop EXIT
+export RIFFDB_BUDGET_POSTGRES_PATH=disabled
 if ((skip_postgres == 0)); then
     if [[ -z "${RIFFDB_BUDGET_POSTGRES_URL:-}" ]]; then
-        postgres_image='postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818'
-        docker pull "$postgres_image" >/dev/null
-        docker run -d --rm --name "$postgres_container" \
-            -e POSTGRES_USER=riffdb \
-            -e POSTGRES_PASSWORD=riffdb \
-            -e POSTGRES_DB=riffdb_budget \
-            -p 127.0.0.1::5432 \
-            "$postgres_image" >/dev/null
-        postgres_started=1
-        # Map the ephemeral host port.
-        for _ in $(seq 1 60); do
-            host_port="$(docker port "$postgres_container" 5432/tcp 2>/dev/null | head -n1 | awk -F: '{print $NF}')"
-            if [[ -n "$host_port" ]] && docker exec "$postgres_container" pg_isready -U riffdb -d riffdb_budget >/dev/null 2>&1; then
-                export RIFFDB_BUDGET_POSTGRES_URL="postgres://riffdb:riffdb@127.0.0.1:${host_port}/riffdb_budget"
-                break
-            fi
-            sleep 0.25
-        done
-        [[ -n "${RIFFDB_BUDGET_POSTGRES_URL:-}" ]] || {
-            printf 'failed to start digest-pinned PostgreSQL for diagnostics\n' >&2
-            exit 1
-        }
+        benchmark_pg_start "$target_root" riffdb riffdb_budget 100
+        export RIFFDB_BUDGET_POSTGRES_PATH=native_loopback
+        export RIFFDB_BUDGET_POSTGRES_URL="$benchmark_pg_url"
+    else
+        export RIFFDB_BUDGET_POSTGRES_PATH=external
+        echo 'External PostgreSQL override (diagnostic only)' >&2
     fi
     export RIFFDB_BUDGET_DIAGNOSTICS_POSTGRES_REQUIRED=true
 else
@@ -190,6 +168,7 @@ fi
 
 {
     printf 'RiffDB budget diagnostics summary\n'
+    printf 'postgres_connect_path=%s\n' "$RIFFDB_BUDGET_POSTGRES_PATH"
     printf 'mode=%s samples=%s warmup=%s amortized_commands=%s\n\n' \
         "$mode" "$samples" "$warmup" "$commands"
 

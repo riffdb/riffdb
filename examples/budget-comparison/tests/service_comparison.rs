@@ -27,9 +27,9 @@ use riffdb_budget_comparison_riffdb_service::{
     riffdb_service_guarantee_profile,
 };
 use riffdb_catalog::{
-    ActiveCatalogSnapshot, CatalogError, CatalogErrorKind, CatalogHistoryOutcome,
-    CatalogPreparationResult, ResolvedExecutablePlan, ValidatedContractBundle,
-    resolve_executable_plan, validate_catalog_history,
+    ActiveCatalogSnapshot, CatalogError, CatalogErrorKind, CatalogPreparationResult,
+    ResolvedExecutablePlan, ValidatedContractBundle, resolve_executable_plan,
+    validate_catalog_history,
 };
 use riffdb_commit::{
     AdministrationClock, AdministrationClockError, AdmissionClock, AdmissionClockError,
@@ -45,9 +45,10 @@ use riffdb_idempotency::{
     IdempotencyDigestCandidatesV1, IdempotencyDigestError, IdempotencyDigestProvider,
 };
 use riffdb_policy::{
-    AgentSessionAdmissionPolicy, AuthorizationClock, AuthorizationClockError, AuthorizationError,
-    CurrentAuthorizer, Decision, NoopAuthorizationTelemetry, OperationRequest,
-    TrustedAudienceCatalog, UntrustedInvocationClaims,
+    AdministrativeReadAuthorityV1, AgentSessionAdmissionPolicy, AuthorizationClock,
+    AuthorizationClockError, AuthorizationError, CurrentAuthorizer, Decision,
+    NoopAuthorizationTelemetry, OperationRequest, TrustedAudienceCatalog,
+    UntrustedInvocationClaims,
 };
 use riffdb_service::{
     AbsentCapabilityRevokeTargetSnapshot, AuthoritativeCommitPage, AuthoritativeCommitScanRequest,
@@ -74,12 +75,11 @@ use riffdb_service::{
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AdministrationAuditReader, AdministrationAuditScan,
     AdministrationAuditScanRequest, AuditPrincipalV1, CatalogActivationIntentV1,
-    CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationPort,
-    DatabaseInitializationResult, EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    StartupValidationInputs, StorageScanLimit, StoredAdministrationAuditRecordV1,
-    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession, StructuralOpenOutcome,
+    CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationResult,
+    EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest, ReadableCapabilityDigestInventory,
+    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
+    StorageScanLimit, StoredAdministrationAuditRecordV1, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore};
 use riffdb_testkit::authorization::{
@@ -414,6 +414,8 @@ impl BudgetServiceHarness {
                 | StoredAdministrationAuditRecordV1::Retention(_)
                 | StoredAdministrationAuditRecordV1::Replication(_)
                 | StoredAdministrationAuditRecordV1::PrimaryFence(_)
+                | StoredAdministrationAuditRecordV1::PromotionRetirement(_)
+                | StoredAdministrationAuditRecordV1::EpochStep(_)
                 | StoredAdministrationAuditRecordV1::Promotion(_)
                 | StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
                 | StoredAdministrationAuditRecordV1::SourceInheritance(_) => None,
@@ -1028,14 +1030,14 @@ struct EntityReadPermit {
 
 impl
     PortCapacityPermit<
-        AuthoritativeEntityRequest,
+        (AuthoritativeEntityRequest, AdministrativeReadAuthorityV1),
         Option<AuthoritativeEntitySnapshot>,
         AuthoritativeReadError,
     > for EntityReadPermit
 {
     fn submit(
         self: Box<Self>,
-        request: AuthoritativeEntityRequest,
+        (request, _authority): (AuthoritativeEntityRequest, AdministrativeReadAuthorityV1),
     ) -> Result<
         PortReceipt<Option<AuthoritativeEntitySnapshot>, AuthoritativeReadError>,
         PortAdmissionError,
@@ -1068,7 +1070,7 @@ impl AuthoritativeReadPort for BudgetAuthoritativeReads {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeEntityRequest,
+            (AuthoritativeEntityRequest, AdministrativeReadAuthorityV1),
             Option<AuthoritativeEntitySnapshot>,
             AuthoritativeReadError,
         >,
@@ -1084,7 +1086,7 @@ impl AuthoritativeReadPort for BudgetAuthoritativeReads {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeIndexRequest,
+            (AuthoritativeIndexRequest, AdministrativeReadAuthorityV1),
             AuthoritativeIndexPage,
             AuthoritativeReadError,
         >,
@@ -1114,7 +1116,7 @@ impl AuthoritativeReadPort for BudgetAuthoritativeReads {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            riffdb_types::CommitSequence,
+            (riffdb_types::CommitSequence, AdministrativeReadAuthorityV1),
             Option<AuthoritativeCommitSnapshot>,
             AuthoritativeReadError,
         >,
@@ -1129,7 +1131,10 @@ impl AuthoritativeReadPort for BudgetAuthoritativeReads {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            AuthoritativeCommitScanRequest,
+            (
+                AuthoritativeCommitScanRequest,
+                AdministrativeReadAuthorityV1,
+            ),
             AuthoritativeCommitPage,
             AuthoritativeReadError,
         >,
@@ -1159,8 +1164,26 @@ impl AuthoritativeReadPort for BudgetAuthoritativeReads {
     ) -> PortFuture<
         'a,
         BoxPortCapacityPermit<
-            riffdb_policy::ProvenanceSelector,
+            (
+                riffdb_policy::ProvenanceSelector,
+                AdministrativeReadAuthorityV1,
+            ),
             Option<AuthoritativeProvenanceSnapshot>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        unavailable_port()
+    }
+
+    fn reserve_read_commit_metadata<'a>(
+        &'a self,
+        _control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            riffdb_types::CommitSequence,
+            Option<riffdb_service::AuthoritativeCommitMetadata>,
             AuthoritativeReadError,
         >,
         PortAdmissionError,
@@ -1383,16 +1406,6 @@ fn open_operational(store: RedbStore) -> RedbOperationalPorts {
     let opened = session
         .finish(structural_end, historical_end)
         .expect("finish structural validation");
-    let history = match history {
-        CatalogHistoryOutcome::Ready(history) => Ok(history),
-        CatalogHistoryOutcome::MigrationRequired(context) => Err(context),
-    };
-    let opened = match opened {
-        StructuralOpenOutcome::Clean(opened) => Ok(opened),
-        StructuralOpenOutcome::MigrationRequired(port) => Err(port),
-    };
-    let (history, opened) = join_v2_only_startup(history, opened)
-        .expect("comparison fixture requires matching Ready and Clean startup outcomes");
     assert!(history.matches(opened.database_id(), opened.open_session_id()));
     let (_, _, _, dormant): (_, _, _, RedbDormantPorts) = opened.into_parts();
     let ports = dormant
@@ -1417,41 +1430,12 @@ fn open_operational(store: RedbStore) -> RedbOperationalPorts {
     ports
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ComparisonStartupJoinError {
-    MigrationRequired,
-    CrossedOutcomes,
-}
-
-fn join_v2_only_startup<CatalogReady, CatalogMigration, StorageClean, StorageMigration>(
-    catalog: Result<CatalogReady, CatalogMigration>,
-    storage: Result<StorageClean, StorageMigration>,
-) -> Result<(CatalogReady, StorageClean), ComparisonStartupJoinError> {
-    match (catalog, storage) {
-        (Ok(catalog), Ok(storage)) => Ok((catalog, storage)),
-        (Err(_), Err(_)) => Err(ComparisonStartupJoinError::MigrationRequired),
-        (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(ComparisonStartupJoinError::CrossedOutcomes),
-    }
-}
-
+// Only validated catalog history and a finished structural session can now
+// produce operational ports. Exercise the actual database across a reopen.
 #[test]
 fn service_comparison_startup_accepts_only_ready_with_clean() {
-    assert_eq!(
-        join_v2_only_startup::<_, (), _, ()>(Ok("ready"), Ok("clean")),
-        Ok(("ready", "clean"))
-    );
-    assert_eq!(
-        join_v2_only_startup::<(), _, (), _>(Err("catalog migration"), Err("storage migration")),
-        Err(ComparisonStartupJoinError::MigrationRequired)
-    );
-    assert_eq!(
-        join_v2_only_startup::<_, (), (), _>(Ok("ready"), Err("storage migration")),
-        Err(ComparisonStartupJoinError::CrossedOutcomes)
-    );
-    assert_eq!(
-        join_v2_only_startup::<(), _, _, ()>(Err("catalog migration"), Ok("clean")),
-        Err(ComparisonStartupJoinError::CrossedOutcomes)
-    );
+    let database = BudgetDatabase::create();
+    let _ports = database.open();
 }
 
 fn startup_inputs() -> StartupValidationInputs {

@@ -605,8 +605,22 @@ def verify_process_evidence(
 
 
 def verify_postgres_durability(report: dict[str, Any], label: str) -> None:
+    root = report.get("postgres_data_host_path")
+    durability = report.get("postgres_durability")
+    if not isinstance(durability, dict):
+        fail(f"{label}: missing PostgreSQL durability evidence")
+    directory = durability.get("data_directory")
+    if (
+        report.get("postgres_connect_path") != "native_loopback"
+        or not isinstance(root, str)
+        or not Path(root).is_absolute()
+        or not isinstance(directory, str)
+        or str(Path(directory).parent) != root
+        or not re.fullmatch(r"pg\.[A-Za-z0-9]{8}", Path(directory).name)
+    ):
+        fail(f"{label}: expected a private native PostgreSQL cluster on the measured filesystem")
     expected = {
-        "data_directory": "/var/lib/postgresql/18/docker",
+        "data_directory": directory,
         "fsync": "on",
         "full_page_writes": "on",
         "server_version_num": "180004",
@@ -1454,6 +1468,7 @@ def verify_corpus(
             # silently comparable.
             "stability_rule_binds": "gated_backend",
             "comparator_spread_treatment": "published_disclosure",
+            "postgres_execution": "native_loopback",
         },
         "scenario_classes": {
             class_name: {
@@ -1696,8 +1711,10 @@ def fake_report(manifest: dict[str, Any], profile: str, scenario: str) -> dict[s
             "process_generations": REPETITIONS,
         },
         "same_device": True,
+        "postgres_data_host_path": "/fixture/postgres",
+        "postgres_connect_path": "native_loopback",
         "postgres_durability": {
-            "data_directory": "/var/lib/postgresql/18/docker",
+            "data_directory": "/fixture/postgres/pg.a1234567",
             "synchronous_commit": "on",
             "fsync": "on",
             "full_page_writes": "on",
@@ -2467,6 +2484,16 @@ def run_self_test(root: Path) -> None:
             "storage device mismatch",
             ("postgres_storage_medium", "device_model"),
             "other-device",
+        ),
+        (
+            "containerized PostgreSQL receipt",
+            ("postgres_connect_path",),
+            "host_network_loopback",
+        ),
+        (
+            "PostgreSQL outside the measured volume",
+            ("postgres_durability", "data_directory"),
+            "/other/pg.a1234567",
         ),
         (
             "PostgreSQL major version drift",

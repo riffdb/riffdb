@@ -50,7 +50,7 @@ if [[ -n "$(git status --porcelain=v1)" ]]; then
     printf '%s\n' 'budget benchmark publication requires a clean checkout' >&2
     exit 1
 fi
-for tool in awk cargo docker env findmnt git jq rustc sha256sum stat uname; do
+for tool in awk cargo env findmnt git jq rustc sha256sum stat uname; do
     command -v "$tool" >/dev/null 2>&1 || {
         printf 'required benchmark tool is missing: %s\n' "$tool" >&2
         exit 1
@@ -73,7 +73,9 @@ for path in "$target_root" "$database_root" "$riffdb_database_root" \
         exit 1
     }
 done
-rm -rf "$database_root"
+# Only reset the fixed RiffDB and timer scratch paths. Each native cluster
+# owns a unique child and may still be running if another run was interrupted.
+rm -rf -- "$riffdb_database_root" "$postgres_timer_root"
 mkdir -p \
     "$riffdb_database_root" \
     "$riffdb_process_cwd" \
@@ -94,57 +96,14 @@ rustc +1.99.1 \
     benchmarks/process-timer.rs \
     -o "$process_timer"
 
-postgres_image='postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818'
-# The exact release server built below selects the accepted production group
-# path. The public adapter independently rejects every response/commit mismatch.
+source benchmarks/lib/native-postgres.sh
+trap benchmark_pg_stop EXIT
+benchmark_pg_start "$postgres_database_root" riffdb riffdb_budget 100 18.4
+postgres_url=$benchmark_pg_url
+postgres_binary_sha256=$(sha256sum "$benchmark_pg_bin/postgres" | cut -d' ' -f1)
 riffdb_durability_mode=group
-postgres_container="riffdb-wp200-budget-benchmark-$$"
-cleanup() {
-    docker exec "$postgres_container" \
-        chmod -R a+rwx /var/lib/postgresql >/dev/null 2>&1 || true
-    docker rm -f "$postgres_container" >/dev/null 2>&1 || true
-    rm -rf "$postgres_database_root" || true
-}
-trap cleanup EXIT INT TERM
-docker run --detach --rm --name "$postgres_container" \
-    --env POSTGRES_USER=riffdb \
-    --env POSTGRES_PASSWORD=riffdb-benchmark-local \
-    --env POSTGRES_DB=riffdb_budget \
-    --mount "type=bind,source=$repo_root/$postgres_database_root,target=/var/lib/postgresql" \
-    --publish 127.0.0.1::5432 \
-    "$postgres_image" >/dev/null
-for _ in {1..60}; do
-    if docker exec "$postgres_container" \
-        pg_isready -U riffdb -d riffdb_budget >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-if ! docker exec "$postgres_container" \
-    pg_isready -U riffdb -d riffdb_budget >/dev/null 2>&1; then
-    printf '%s\n' 'local pinned PostgreSQL did not become ready' >&2
-    exit 1
-fi
-postgres_port="$(
-    docker port "$postgres_container" 5432/tcp \
-        | awk -F: 'NR == 1 {print $NF}'
-)"
-[[ "$postgres_port" =~ ^[0-9]+$ ]] || {
-    printf '%s\n' 'Docker returned an invalid PostgreSQL loopback port' >&2
-    exit 1
-}
-postgres_url="postgres://riffdb:riffdb-benchmark-local@127.0.0.1:$postgres_port/riffdb_budget"
-postgres_image_id="$(docker inspect --format '{{.Image}}' "$postgres_container")"
-if [[ "$postgres_image_id" =~ ^[0-9a-f]{64}$ ]]; then
-    postgres_image_id="sha256:$postgres_image_id"
-fi
-[[ "$postgres_image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-    printf '%s\n' 'Docker returned an invalid PostgreSQL image identity' >&2
-    exit 1
-}
 postgres_settings="$(
-    docker exec "$postgres_container" \
-        psql -X -A -t -F $'\t' -U riffdb -d riffdb_budget \
+    benchmark_pg_sql -A -t -F $'\t' \
         -c "SELECT current_setting('server_version_num'), current_setting('synchronous_commit'), current_setting('fsync'), current_setting('full_page_writes')"
 )"
 IFS=$'\t' read -r \
@@ -226,8 +185,7 @@ run_riffdb() {
 }
 
 postgres_database_size() {
-    docker exec "$postgres_container" \
-        psql -X -A -t -U riffdb -d riffdb_budget \
+    benchmark_pg_sql -A -t \
         -c 'SELECT pg_database_size(current_database())'
 }
 
@@ -272,10 +230,11 @@ measure_process() {
 run_postgres
 run_riffdb
 
-riffdb_mount_options="$(findmnt -T "$riffdb_database_root" -n -o OPTIONS)"
-riffdb_filesystem="$(findmnt -T "$riffdb_database_root" -n -o FSTYPE,SOURCE)"
-postgres_mount_options="$(findmnt -T "$postgres_database_root" -n -o OPTIONS)"
-postgres_filesystem="$(findmnt -T "$postgres_database_root" -n -o FSTYPE,SOURCE)"
+source benchmarks/lib/budget-mount.sh
+riffdb_mount_options="$(budget_mount_field "$riffdb_database_root" OPTIONS)"
+riffdb_filesystem="$(budget_mount_field "$riffdb_database_root" FSTYPE,SOURCE)"
+postgres_mount_options="$(budget_mount_field "$postgres_database_root" OPTIONS)"
+postgres_filesystem="$(budget_mount_field "$postgres_database_root" FSTYPE,SOURCE)"
 rust_verbose="$(rustc -vV)"
 {
     printf '%s\n' 'riffdb_budget_benchmark_capture_format=1'
@@ -287,11 +246,11 @@ rust_verbose="$(rustc -vV)"
     printf 'memory=%s\n' "$(awk -F: '/^MemTotal/ {sub(/^ /, "", $2); print $2; exit}' /proc/meminfo)"
     printf 'storage_medium=%s\n' "$storage_medium"
     printf 'operating_system=%s\n' "$(uname -srmo)"
-    printf 'database_root=%s\n' "$repo_root/$database_root"
+    printf 'database_root=%s\n' "$database_root"
     printf 'filesystem=%s\n' "$riffdb_filesystem"
     printf 'mount_options=%s\n' "$riffdb_mount_options"
-    printf 'postgres_image=%s\n' "$postgres_image"
-    printf 'postgres_image_id=%s\n' "$postgres_image_id"
+    printf 'postgres_execution=native\n'
+    printf 'postgres_binary_sha256=%s\n' "$postgres_binary_sha256"
     printf 'postgres_server_version_num=%s\n' "$postgres_version_num"
     printf 'postgres_synchronous_commit=%s\n' "$postgres_synchronous_commit"
     printf 'postgres_fsync=%s\n' "$postgres_fsync"
@@ -299,7 +258,7 @@ rust_verbose="$(rustc -vV)"
     printf 'riffdb_durability_mode=%s\n' "$riffdb_durability_mode"
     printf 'postgres_filesystem=%s\n' "$postgres_filesystem"
     printf 'postgres_mount_options=%s\n' "$postgres_mount_options"
-    printf '%s\n' 'postgres_network=loopback-only ephemeral Docker publication'
+    printf '%s\n' 'postgres_network=native TCP loopback'
     printf '%s\n' 'correctness_preflight=passed'
     printf 'warmup_runs=%s\n' "$warmup"
     printf 'sample_count_per_workload=%s\n' "$samples"
@@ -338,8 +297,8 @@ for ((iteration = 1; iteration <= samples; iteration++)); do
         --test-threads=1
 done
 
-install -m 0644 "$raw" "$published_raw"
-raw_hash="$(sha256sum "$published_raw" | awk '{print $1}')"
+jq -Rs -e -f benchmarks/validate-budget-raw-v1.jq "$raw" >/dev/null
+raw_hash="$(sha256sum "$raw" | awk '{print $1}')"
 analysis_command="$(jq -cn \
     --arg storage_medium "$storage_medium" \
     --arg samples "$samples" \
@@ -363,6 +322,7 @@ jq -e \
     --arg report_id budget-postgresql-riffdb \
     -f benchmarks/validate-benchmark-report-v1.jq \
     "$report" >/dev/null
+install -m 0644 "$raw" "$published_raw"
 install -m 0644 "$report" "$published_report"
 
 printf 'budget comparison benchmark captured: %s\n' "$published_report"

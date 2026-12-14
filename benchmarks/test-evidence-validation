@@ -19,6 +19,23 @@ trap 'rm -rf "$fixture_root"' EXIT HUP INT TERM
 
 revision="$(git rev-parse HEAD)"
 
+# req: PERF-008
+# A read-only mount may be hidden by a writable one at the same path.
+# The capture must emit exactly one value for the visible mount.
+(
+    source benchmarks/lib/budget-mount.sh
+    visible=$(awk '/^mnt_id:/ {print $2}' /proc/self/fdinfo/9 9<"$fixture_root")
+    findmnt() {
+        printf '0 ro\n%s rw,noatime\n1 ro,noatime\n' "$visible"
+    }
+    [[ $(budget_mount_field "$fixture_root" OPTIONS) == rw,noatime ]]
+    findmnt() { printf '0 ro\n'; }
+    if budget_mount_field "$fixture_root" OPTIONS; then
+        echo 'accepted an unrelated mount' >&2
+        exit 1
+    fi
+)
+
 timer="$repo_root/$fixture_root/process-timer"
 timer_root="$repo_root/$fixture_root/process-timer-root"
 timer_result="$repo_root/$fixture_root/process-timer-result.tsv"
@@ -244,6 +261,22 @@ expect_failure 'a budget summary with a fabricated sample' \
     --reports-root "$fixture_root" \
     --release-revision HEAD
 cp "$fixture_root/budget-valid.json" "$budget_report"
+
+# Native evidence carries an executable fingerprint. The historical image
+# format above remains independently verifiable but cannot be mixed with it.
+sed -i -e 's/^postgres_image=.*/postgres_execution=native/' \
+    -e 's/^postgres_image_id=sha256:/postgres_binary_sha256=/' \
+    -e 's/^postgres_network=.*/postgres_network=native TCP loopback/' "$budget_raw"
+write_budget_report
+benchmarks/verify-evidence --kind budget --reports-root "$fixture_root" --release-revision HEAD >/dev/null
+jq -e '.environment.postgres_server | .execution == "native" and (has("image") | not)' "$budget_report" >/dev/null
+for mutation in 's/^postgres_binary_sha256=.*/postgres_binary_sha256=bad/' \
+    's/^postgres_network=.*/postgres_network=loopback-only ephemeral Docker publication/' \
+    's/^postgres_fsync=on/postgres_fsync=off/' 's/^postgres_execution=native/postgres_execution=docker/'; do
+    sed "$mutation" "$budget_raw" > "$fixture_root/invalid.tsv"
+    expect_failure 'invalid native PostgreSQL evidence' \
+        jq -Rs -e -f benchmarks/validate-budget-raw-v1.jq "$fixture_root/invalid.tsv"
+done
 
 fjall_raw="$fixture_root/storage-fjall/raw-v1.txt"
 fjall_report="$fixture_root/storage-fjall/report-v1.json"

@@ -107,7 +107,12 @@ RUSTDOCFLAGS='-D warnings' cargo doc \
 To regenerate reviewed fixtures, replace `--check` with `--write` and review the
 full diff.
 
-For a live local run, start a dedicated database with the exact accepted image:
+For performance runs, use `benchmarks/run-budget-comparison` with native
+PostgreSQL 18.4 or `benchmarks/run-budget-diagnostics` with PostgreSQL 18.
+Set `PG_BIN_DIR` to the absolute server bin directory.
+
+The following image is pinned for the live correctness preflight only.
+Start a dedicated database for that check.
 
 ```bash
 docker run --rm --name riffdb-wp045-postgres \

@@ -72,7 +72,7 @@ fn budget_layered_diagnostics_report() {
         ));
     } else if required_environment("RIFFDB_BUDGET_DIAGNOSTICS_POSTGRES_REQUIRED") == "true" {
         panic!(
-            "PostgreSQL diagnostics required but RIFFDB_BUDGET_POSTGRES_URL is unset and Docker auto-provision is not available in this test process"
+            "PostgreSQL diagnostics require RIFFDB_BUDGET_POSTGRES_URL. Use benchmarks/run-budget-diagnostics to start a native cluster."
         );
     }
 
@@ -81,6 +81,11 @@ fn budget_layered_diagnostics_report() {
     let report = json!({
         "schema": REPORT_SCHEMA,
         "report_id": REPORT_ID,
+        "postgres_connect_path": match std::env::var("RIFFDB_BUDGET_POSTGRES_PATH").as_deref() {
+            Ok("native_loopback") => "native_loopback",
+            _ if layers.len() == 1 => "disabled",
+            _ => "external",
+        },
         "mode": config.mode.as_str(),
         "configuration": {
             "warmup_iterations": config.warmup_iterations,

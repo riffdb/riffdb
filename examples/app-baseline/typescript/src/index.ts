@@ -104,6 +104,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     schema: "riffdb.app-baseline-typescript-safe-app/v1",
     evidentiary: false,
     language: "typescript",
+    postgres_connect_path: process.env.RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH ?? "external",
     postgres_obligations: [...OBLIGATIONS],
     scale: {
       organizations: scale.organizations,

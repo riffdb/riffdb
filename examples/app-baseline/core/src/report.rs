@@ -166,7 +166,6 @@ pub fn build_report(
             "Not the frozen WP-200 budget-comparison publication suite.",
             "Results are architectural feedback for optimization prioritization, not marketing claims.",
             "Write scenarios execute one new durable write per measured sample on both backends (no idempotent replays).",
-            "PostgreSQL runs behind a Docker userland port proxy; RiffDB listens directly on loopback.",
             "Board scenarios skip under --smoke (board_dense_open=0); full profile densifies org-0/project-0 open tickets.",
             "seed_generation 2 (board-density layout) supersedes pre-B1 full baselines; do not compare ticket counts or probe keys across generations.",
             "RiffDB board pages use static-compiled take 50/200/450 (BoardPage50/200/450). take 500 + continuation probe exceeds MAX_QUERY_SCANNED_ROWS=500 (RDB-INTERNAL-0001; incident 019fbf5b-1a64-7877-94c3-47d7a0763539). Larger boards need cursor pagination. PostgreSQL uses parameterized LIMIT $4.",

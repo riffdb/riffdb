@@ -24,33 +24,9 @@ task_tmp_root="${RIFFDB_TMP_ROOT:-$HOME/tmp}"
 mkdir -p "$task_tmp_root" "$(dirname "$venv_root")"
 export TMPDIR="$task_tmp_root"
 
-backend="both"
-want_postgres=1
-want_riffdb=1
-filtered_args=()
-prev=""
-for arg in "$@"; do
-    if [[ "$prev" == "--backend" ]]; then
-        backend="$arg"
-        prev=""
-        continue
-    fi
-    if [[ "$arg" == "--backend" ]]; then
-        prev="$arg"
-        continue
-    fi
-    if [[ "$arg" == --backend=* ]]; then
-        backend="${arg#--backend=}"
-        continue
-    fi
-    filtered_args+=("$arg")
-done
-case "$backend" in
-    postgres) want_riffdb=0 ;;
-    riffdb) want_postgres=0 ;;
-    both) ;;
-    *) usage ;;
-esac
+source benchmarks/lib/native-postgres.sh
+source benchmarks/lib/app-baseline-client.sh
+benchmark_client_options "$@"
 
 if [[ ! -x "$venv_root/bin/python" ]]; then
     uv venv "$venv_root"
@@ -65,11 +41,6 @@ if ((want_riffdb)); then
     )
 fi
 
-postgres_url="${RIFFDB_APP_BASELINE_POSTGRES_URL:-}"
-own_postgres=0
-postgres_container=""
-postgres_label="riffdb.app-baseline.python=1"
-image='postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818'
 bridge_pid=""
 credential_path="$task_tmp_root/riffdb-python-bridge.credential"
 keepalive_path="$task_tmp_root/riffdb-python-bridge.alive"
@@ -86,65 +57,13 @@ cleanup() {
         kill "$bridge_pid" >/dev/null 2>&1 || true
         wait "$bridge_pid" >/dev/null 2>&1 || true
     fi
-    if ((own_postgres)) && [[ -n "$postgres_container" ]]; then
-        docker rm -f "$postgres_container" >/dev/null 2>&1 || true
-    fi
+    benchmark_pg_stop
     rm -f "$credential_path"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 
-pick_free_loopback_port() {
-    python3 - <<'PY'
-import socket
-sock = socket.socket()
-sock.bind(("127.0.0.1", 0))
-print(sock.getsockname()[1])
-sock.close()
-PY
-}
-
-if ((want_postgres)) && [[ -z "$postgres_url" ]]; then
-    command -v docker >/dev/null 2>&1 || {
-        printf 'docker required when --postgres-url / RIFFDB_APP_BASELINE_POSTGRES_URL is unset\n' >&2
-        exit 1
-    }
-    docker pull "$image" >/dev/null
-    host_port="$(pick_free_loopback_port)"
-    postgres_container="riffdb-app-baseline-python-$$"
-    postgres_data="$repo_root/target/perf-db/app-baseline-python"
-    mkdir -p "$postgres_data"
-    extra_pg=()
-    for arg in "${filtered_args[@]+"${filtered_args[@]}"}"; do
-        if [[ "$arg" == "--load-concurrency-sweep" ]]; then
-            extra_pg+=(-c max_connections=200)
-        fi
-    done
-    set +e
-    docker run -d --rm \
-        --name "$postgres_container" \
-        --label "$postgres_label" \
-        --network=host \
-        -e POSTGRES_USER=riffdb \
-        -e POSTGRES_PASSWORD=riffdb \
-        -e POSTGRES_DB=riffdb_app_baseline \
-        --mount "type=bind,source=$postgres_data,target=/var/lib/postgresql" \
-        "$image" -c "port=${host_port}" "${extra_pg[@]}" >/dev/null
-    run_rc=$?
-    set -e
-    if ((run_rc != 0)); then
-        printf 'failed to start host-network Postgres for the Python load\n' >&2
-        exit 1
-    fi
-    own_postgres=1
-    postgres_url="postgres://riffdb:riffdb@127.0.0.1:${host_port}/riffdb_app_baseline"
-    printf 'postgres connect path: host network loopback (no docker-proxy) port=%s\n' "$host_port" >&2
-    for _ in $(seq 1 80); do
-        if docker exec "$postgres_container" pg_isready -h 127.0.0.1 -p "$host_port" -U riffdb >/dev/null 2>&1; then
-            break
-        fi
-        sleep 0.25
-    done
-fi
+benchmark_client_postgres python
 
 py_args=()
 if ((want_postgres)); then

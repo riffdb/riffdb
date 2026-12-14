@@ -17,7 +17,7 @@ use riffdb_app_baseline_core::{
 };
 use sha2::{Digest, Sha256};
 
-/// Digest-pinned image used by the baseline runner.
+/// Digest-pinned image used by historical container baselines.
 pub const POSTGRES_IMAGE: &str = "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818";
 
 /// Low-cardinality server resource counters sampled outside timed operations.

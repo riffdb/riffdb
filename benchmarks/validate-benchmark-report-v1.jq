@@ -222,29 +222,26 @@ elif $report_id == "budget-postgresql-riffdb" then
     nonempty_bounded(4096)
   )
   and (
-    .environment.postgres_server | exact_keys([
-      "filesystem",
-      "fsync",
-      "full_page_writes",
-      "image",
-      "image_id",
-      "mount_options",
-      "network",
-      "server_version_num",
-      "synchronous_commit"
-    ])
+    .environment.postgres_server
+    | ["filesystem", "fsync", "full_page_writes", "mount_options", "network",
+       "server_version_num", "synchronous_commit"] as $common
+    | if has("execution") then
+        exact_keys($common + ["execution", "binary_sha256"])
+        and .execution == "native"
+        and (.binary_sha256 | test("^[0-9a-f]{64}$"))
+        and .network == "native TCP loopback"
+      else
+        exact_keys($common + ["image", "image_id"])
+        and .image == "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818"
+        and (.image_id | test("^sha256:[0-9a-f]{64}$"))
+        and .network == "loopback-only ephemeral Docker publication"
+      end
   )
   and all(.environment.postgres_server[]; nonempty_bounded(4096))
-  and .environment.postgres_server.image
-      == "postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818"
-  and (.environment.postgres_server.image_id
-       | test("^sha256:[0-9a-f]{64}$"))
   and .environment.postgres_server.server_version_num == "180004"
   and .environment.postgres_server.synchronous_commit == "on"
   and .environment.postgres_server.fsync == "on"
   and .environment.postgres_server.full_page_writes == "on"
-  and .environment.postgres_server.network
-      == "loopback-only ephemeral Docker publication"
   and .methodology.build_profile
       == "test executables prebuilt once; timed child invocations only"
   and .methodology.features == []

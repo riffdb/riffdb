@@ -381,8 +381,22 @@ surface as a process defect rather than as diligence.
 
 ## Performance measurements
 
-Read [measurement-host selection](performance/benchmark-host-selection.md) before
-choosing a host or reusing a baseline. ADR-0245 requires hardware SHA-2 and the
+Run PostgreSQL **natively on the benchmark host** for performance comparisons.
+Use the shared launcher in `benchmarks/lib/native-postgres.sh` for new
+comparators. It starts an isolated PostgreSQL 18 cluster over TCP loopback,
+checks durability and removes its own data directory at shutdown. Set
+`PG_BIN_DIR` to the absolute server bin directory if needed. A private build
+can supply `PG_LIB_DIR` for its runtime libraries. Budget publication and
+WP-674 unary qualification require PostgreSQL 18.4. Use an unprivileged
+account and place both engines on the same persistent device.
+
+Keep Docker and external-server results separate from native baselines.
+Rerun the same workload on both engines before making a new comparison.
+Historical receipts retain their original method. Pinned correctness
+services can still use containers. See the [benchmark report guide](../benchmarks/reports/README.md)
+for the publication format and verification commands.
+
+ADR-0245 requires hardware SHA-2 and the
 other named accelerators; N1 results are historical and testing there has stopped.
 WP-797 owns profile validation and N1's replacement. Coordinate
 exclusive use and compare matching toolchains and build profiles. Keep P99 as a

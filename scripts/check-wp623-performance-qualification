@@ -52,6 +52,7 @@ EXPECTED_UNARY_METHOD = {
     "qualified_statistic": "median_of_five_with_central_three_stability",
     "stability_rule_binds": "gated_backend",
     "comparator_spread_treatment": "published_disclosure",
+    "postgres_execution": "native_loopback",
 }
 COMMON_SCENARIOS = {
     "point_get_ticket",
@@ -225,6 +226,8 @@ def verify_candidate(report: dict[str, Any], manifest: dict[str, Any], label: st
 
 
 def verify_durability(report: dict[str, Any], label: str) -> None:
+    if report.get("postgres_connect_path") != "native_loopback":
+        fail(f"{label}: native PostgreSQL evidence is required")
     durability = report.get("postgres_durability") or {}
     if durability.get("fsync") != "on":
         fail(f"{label}: PostgreSQL fsync is not on")
@@ -731,6 +734,7 @@ def fake_common(manifest: dict[str, Any]) -> dict[str, Any]:
     return {
         "scale": {"profile": "full"},
         "same_device": True,
+        "postgres_connect_path": "native_loopback",
         "postgres_durability": {
             "fsync": "on",
             "synchronous_commit": "on",
@@ -967,6 +971,9 @@ def run_self_test() -> None:
 
     mutations = {
         "missing_profile": lambda m, r: m["profiles"].pop(),
+        "external_postgres": lambda m, r: r["c3d"]["interactive"].update(
+            postgres_connect_path="external"
+        ),
         "host_interference": lambda m, r: r["c3d"]["interactive"]["host_validity"][
             "postflight"
         ].update(valid=False),

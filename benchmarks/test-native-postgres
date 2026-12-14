@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# req: PERF-008, PERF-018
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Timed benchmark launchers must never fall back to containers.
+for script in benchmarks/run-{app-baseline,app-baseline-{golang,python,typescript},budget-comparison,budget-diagnostics,saas-query-bench,checkout-postgres}; do
+    bash -n "$script"
+    if grep -Eq '(^|[[:space:]])(docker|podman)[[:space:]]+(run|pull|rm)' "$script"; then
+        echo "$script still manages containerized PostgreSQL" >&2
+        exit 1
+    fi
+    grep -q 'lib/native-postgres.sh' "$script"
+done
+source benchmarks/lib/app-baseline-client.sh
+unset RIFFDB_APP_BASELINE_POSTGRES_URL
+benchmark_client_options --backend=riffdb --smoke
+benchmark_client_postgres python
+[[ $RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH == disabled && ${filtered_args[*]} == --smoke ]]
+benchmark_client_options --backend postgres --postgres-url diagnostic --full
+benchmark_client_postgres golang
+[[ $RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH == external && $postgres_url == diagnostic ]]
+[[ $want_riffdb == 0 && ${filtered_args[*]} == --full ]]
+if [[ ${1:-} == --policy-only ]]; then exit 0; fi
+
+source benchmarks/lib/native-postgres.sh
+work=$(mktemp -d)
+trap 'benchmark_pg_stop && rm -rf -- "$work"' EXIT
+mkdir "$work/unrelated"
+touch "$work/unrelated/keep"
+benchmark_pg_start "$work" riffdb riffdb_app_baseline 200
+cluster=$benchmark_pg_data
+port=$benchmark_pg_port
+[[ $(benchmark_pg_sql -Atc 'SELECT current_database(), current_user') == 'riffdb_app_baseline|riffdb' ]]
+[[ $(benchmark_pg_sql -Atc 'SHOW max_connections') == 200 ]]
+[[ $(benchmark_pg_sql -Atc 'SHOW listen_addresses') == 127.0.0.1 ]]
+[[ $(benchmark_pg_sql -Atc 'SHOW data_directory') == "$cluster" ]]
+benchmark_pg_stop
+[[ ! -e $cluster && -f $work/unrelated/keep ]]
+if benchmark_pg_tool pg_isready -h 127.0.0.1 -p "$port" -t 1 >/dev/null; then exit 1; fi
+benchmark_pg_start "$work" postgres postgres 128
+[[ $benchmark_pg_data != "$cluster" ]]
+benchmark_pg_stop
+if (set -e; PG_BIN_DIR="$work/missing"; benchmark_pg_start "$work" postgres postgres 128) 2>"$work/error"; then
+    echo 'missing PostgreSQL unexpectedly succeeded' >&2
+    exit 1
+fi
+grep -q PG_BIN_DIR "$work/error"
+# A failed client must still release its server and preserve sibling paths.
+set +e
+(
+    set -e
+    trap benchmark_pg_stop EXIT
+    benchmark_pg_start "$work" postgres postgres 100
+    echo "$benchmark_pg_data" > "$work/failed-cluster"
+    exit 23
+)
+status=$?
+set -e
+[[ $status == 23 && ! -e $(cat "$work/failed-cluster") && -f $work/unrelated/keep ]]
+echo "Native PostgreSQL lifecycle passed"

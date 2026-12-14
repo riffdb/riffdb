@@ -101,17 +101,21 @@ them.
 
 Each run prints three `BENCH` lines on stderr, one per concurrency.
 
-For the Postgres control, start a server and apply `postgres/schema.sql`.
-Re-apply it before every run: it drops and recreates the tables, and a control
-carrying rows from a previous run is 15–30% slower than a fresh RiffDB
-database.
+For the PostgreSQL control, use an unprivileged account with native
+PostgreSQL 18. The launcher creates a fresh cluster, loads
+`postgres/schema.sql`, runs the control and stops that cluster. Reusing
+rows from a previous run made the control 15–30% slower in earlier tests.
+The original container measurements are historical.
 
 ```sh
-podman run -d --name checkout-bench -e POSTGRES_PASSWORD=bench \
-    -e POSTGRES_DB=shop -p 45432:5432 docker.io/library/postgres:18
-psql -h 127.0.0.1 -p 45432 -U postgres -d shop -f postgres/schema.sql
-cargo run --manifest-path postgres/Cargo.toml
+export PG_BIN_DIR="$(pg_config --bindir)"
+../../benchmarks/run-checkout-postgres
 ```
+
+The standalone Rust control requires `RIFFDB_CHECKOUT_POSTGRES_URL` for
+manual diagnostics against an already seeded database. The launcher supplies
+it automatically. Set `RIFFDB_BENCH_DB_ROOT` to choose the parent directory
+for the launcher's temporary cluster.
 
 Put the Postgres data directory on the same device as the RiffDB work root. The
 first version of this measurement had them on different NVMe devices, one 96%

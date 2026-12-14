@@ -175,11 +175,16 @@ func run(argv []string) int {
 	for _, report := range allReports {
 		curve = append(curve, report.json())
 	}
+	connectPath := os.Getenv("RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH")
+	if connectPath == "" {
+		connectPath = "external"
+	}
 	payload := map[string]any{
-		"schema":               reportSchema,
-		"evidentiary":          false,
-		"language":             "golang",
-		"postgres_obligations": obligations,
+		"postgres_connect_path": connectPath,
+		"schema":                reportSchema,
+		"evidentiary":           false,
+		"language":              "golang",
+		"postgres_obligations":  obligations,
 		"scale": map[string]any{
 			"organizations":       s.organizations,
 			"users_per_org":       s.usersPerOrg,
