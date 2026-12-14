@@ -202,6 +202,11 @@ fn production_shaped_postflight_host_invalid_receipt(relative: &str) -> String {
         .as_object_mut()
         .expect("retained report object")
         .remove("qualification_candidate");
+    // Model a new host-invalid attempt in memory. The retained evidence
+    // keeps its original container layout and is verified separately.
+    receipt["postgres_connect_path"] = json!("native_loopback");
+    receipt["postgres_data_host_path"] = json!("/fixture/postgres");
+    receipt["postgres_durability"]["data_directory"] = json!("/fixture/postgres/pg.a1234567");
     let before_total = receipt["host_validity"]["preflight"]["cpu_accounting"]["total_ticks"]
         .as_u64()
         .expect("preflight total ticks");
@@ -688,6 +693,12 @@ fn wp674_host_invalid_validator_refuses_non_host_method_and_topology_drift() {
         ("/configuration/warmup_iterations", json!(20.0)),
         ("/configuration/distribution_method", json!("average")),
         ("/backends/0/scenarios/0/timing/sample_count", json!(1000.0)),
+        ("/postgres_connect_path", json!("external")),
+        (
+            "/postgres_durability/data_directory",
+            json!("/var/lib/postgresql/18/docker"),
+        ),
+        ("/postgres_data_host_path", json!("/fixture/other")),
         ("/postgres_durability/server_version_num", json!("170006")),
         (
             "/postgres_durability/wal_sync_method",
