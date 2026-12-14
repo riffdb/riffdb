@@ -33706,7 +33706,10 @@ work_packages:
     - cargo test -p riffdb-columnar -p riffdb-service -p riffdb-query-executor -p riffdb-query-compiler -p riffdb-query-ir -p riffdb-contract-syntax -p riffdb-contract-ir -p riffdb-contract-compiler
     - cargo test -p riffdb-query-executor --test nearest_execution
     - All 1631 tests across the eight affected crates passed. All 33 generators passed with the pinned Rustup toolchain.
-    - Package acceptance ran across 34 crates. The hidden-row cursor resumption test timed out and passed on isolated rerun. Full acceptance remains outstanding.
+    - ./scripts/acceptance --wp WP-910 --range 3efa4f03..HEAD --no-tests passed all 19 steps.
+    - Full package acceptance remains pending. Nextest ran 8547 tests with 8510 passes, 19 failures and 18 timeouts.
+    - Across both worktrees and the WP-909 merge checks, all 54 distinct failing or timed-out cases passed on separate reruns.
+    - A combined WP-910 and WP-911 tree passed 105 targeted tests covering both search paths.
     known_limitations: Joined queries share the compiled scan budget. The vector step contributes 500 rows to that budget.
     deferred: []
     follow_ups: [WP-911]
