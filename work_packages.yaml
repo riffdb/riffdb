@@ -40968,6 +40968,8 @@ work_packages:
   - work_packages.yaml
   - adr/README.md
   - adr/0387-raft-control-plane-for-leadership-membership-and-fencing.md
+  - crates/riffdb-server/src/control_plane_host.rs
+  - crates/riffdb-sim/tests/**
   - crates/riffdb-testkit-server/**
   - tests/**
   - scripts/**
