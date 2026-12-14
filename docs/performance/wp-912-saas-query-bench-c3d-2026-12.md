@@ -1,5 +1,7 @@
 # SaaS query performance on C3D, 14 December 2026
 
+> **PostgreSQL ran in Docker in this comparison.** RiffDB ran directly on the host. Use the [paired native and Docker measurements](wp-912-native-postgresql-c3d-2026-12.md) for the comparison with both databases running natively.
+
 The public RiffDB client sustained **11,916 queries per second** at 32 workers across seven reads. PostgreSQL reached **10,343** with individual statements and **8,198** with read-only repeatable-read transactions. At one worker PostgreSQL minimal led the mix. At eight workers the two fastest paths were close, with only four queries per second separating them in the third run.
 
 The single-workload results depend on the query. RiffDB had lower median latency than both PostgreSQL profiles for fuzzy text and hybrid search. PostgreSQL minimal had lower median latency for the other five reads. The four-page cursor scan had the highest public RiffDB p50 at 1,023 µs. At 32 workers the mixed workload's median p99 was 9.60 ms for public RiffDB, 12.76 ms for PostgreSQL minimal and 12.85 ms for safe-app.

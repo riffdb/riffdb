@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# req: QRY-001, QRY-002, PRJ-001, VEC-006, VEC-010
+# Provision one fresh PostgreSQL cluster for the existing SaaS query benchmark.
+# Run only on an isolated benchmark host. Both listeners use local trust.
+set -euo pipefail
+umask 077
+if [[ $# != 3 || ! $1 =~ ^(native|docker)$ || ! $2 =~ ^(smoke|full)$ ]]; then
+    echo "usage: $0 native|docker smoke|full NEW_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+mode=$1
+scale=$2
+: "${PG_BIN_DIR:?set PG_BIN_DIR to the absolute PostgreSQL 18 bin directory}"
+[[ $PG_BIN_DIR == /* && -x $PG_BIN_DIR/postgres && $(id -u) != 0 ]]
+if [[ -n ${POSTGRES_URL:-} ]]; then
+    echo "unset POSTGRES_URL to use a fresh database" >&2
+    exit 2
+fi
+mkdir -- "$3"
+out=$(cd "$3" && pwd)
+cd "$(dirname "$0")/.."
+native() {
+    local tool=$1
+    shift
+    if [[ -n ${PG_LIB_DIR:-} ]]; then
+        LD_LIBRARY_PATH="$PG_LIB_DIR" "$PG_BIN_DIR/$tool" "$@"
+    else
+        "$PG_BIN_DIR/$tool" "$@"
+    fi
+}
+native postgres --version > "$out/version"
+grep -q 'PostgreSQL) 18\.' "$out/version"
+sha256sum "$PG_BIN_DIR/postgres" | cut -d' ' -f1 > "$out/server.sha256"
+root=${RIFFDB_BENCH_DB_ROOT:-$PWD/target/perf-db/saas-query-bench}
+mkdir -p -- "$root"
+cluster=$(mktemp -d "$root/pg.XXXXXXXX")
+container=
+cleanup() {
+    if [[ -n $container ]]; then
+        docker rm -f -v "$container" >/dev/null || return 1
+    elif [[ -f $cluster/postmaster.pid ]]; then
+        native pg_ctl -D "$cluster" -m fast -w stop >/dev/null || return 1
+    fi
+    rm -rf -- "$cluster"
+}
+trap cleanup EXIT
+settings=(-c fsync=on -c synchronous_commit=on -c full_page_writes=on
+          -c shared_buffers=256MB -c max_connections=128 -c work_mem=4MB
+          -c timezone=UTC -c jit=on)
+if [[ $mode == native ]]; then
+    port=$(python3 -c 'import socket
+with socket.socket() as s:
+    s.bind(("127.0.0.1",0))
+    print(s.getsockname()[1])')
+    native initdb -D "$cluster" -U postgres --auth=trust --locale=C.UTF-8 --encoding=UTF8 --no-instructions > "$out/init.log"
+    native pg_ctl -D "$cluster" -l "$out/server.log" -w start \
+        -o "-p $port -c listen_addresses=127.0.0.1 -c unix_socket_directories='' ${settings[*]}"
+else
+    image=$(docker image inspect --format '{{.Id}}' "${PG_IMAGE:-postgres:18}")
+    printf '%s\n' "$image" > "$out/image"
+    container=$(docker run --pull=never -d -p 127.0.0.1::5432 \
+        -e POSTGRES_HOST_AUTH_METHOD=trust \
+        -e POSTGRES_INITDB_ARGS='--locale=C.UTF-8 --encoding=UTF8' \
+        "$image" postgres "${settings[@]}")
+    port=$(docker port "$container" 5432/tcp | cut -d: -f2)
+    [[ $port =~ ^[0-9]+$ ]]
+    docker exec "$container" sh -ec 'sha256sum "$(command -v postgres)"' | cut -d' ' -f1 > "$out/docker.sha256"
+    cmp "$out/server.sha256" "$out/docker.sha256"
+fi
+export POSTGRES_URL="postgresql://postgres@127.0.0.1:$port/postgres"
+for _ in {1..60}; do
+    if native pg_isready -d "$POSTGRES_URL" -t 1 >/dev/null; then break; fi
+    sleep 1
+done
+native psql -X -v ON_ERROR_STOP=1 -At -d "$POSTGRES_URL" > "$out/settings" <<'SQL'
+SELECT name, setting, unit FROM pg_settings WHERE name IN
+ ('fsync','full_page_writes','synchronous_commit','work_mem','shared_buffers',
+  'max_connections','server_version','server_encoding','TimeZone','jit',
+  'data_checksums','default_transaction_isolation','wal_sync_method')
+ ORDER BY name;
+SELECT datcollate, datctype FROM pg_database WHERE datname=current_database();
+SELECT name, default_version FROM pg_available_extensions
+ WHERE name IN ('pg_trgm','fuzzystrmatch') ORDER BY name;
+SQL
+for setting in 'fsync|on|' 'full_page_writes|on|' 'synchronous_commit|on|' \
+    'work_mem|4096|kB' 'shared_buffers|32768|8kB' 'C.UTF-8|C.UTF-8'; do
+    grep -Fxq "$setting" "$out/settings"
+done
+./benchmarks/run-saas-query-bench "--$scale" --json-out "$out/report.json" --markdown-out "$out/report.md"
