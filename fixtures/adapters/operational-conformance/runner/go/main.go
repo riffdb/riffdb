@@ -289,8 +289,8 @@ func run() error {
 }
 
 func documentTitles(documents []struct {
-	DocumentId string
-	Title      string
+	DocumentId string `json:"document_id"`
+	Title      string `json:"title"`
 }) string {
 	titles := make([]string, 0, len(documents))
 	for _, document := range documents {
