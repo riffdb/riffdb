@@ -48249,3 +48249,109 @@ work_packages:
       enum type across workspace callers and fixtures; PartialEq<str>/PartialEq<&str>/PartialEq<String>
       preserves equality comparisons, and all workspace callers and 33 fixture generators were
       updated and verified via check-generated.
+- id: WP-1040
+  name: Compressed journal extent frames, fallocate preparation, and bounded overlay memory
+  tier: guarantee
+  depends_on: []
+  objective: Implement ADR-0435 decisions 1 to 5. Add pure-Rust deterministic LZ4 block compression
+    for version-2 physical journal extent frames (preserving logical frame hashes, receipts, and
+    StubLocator alignment), coalesce flush batches into a single write_all_at, reduce Standard
+    extent capacity to 128 MiB with safe rustix::fs::fallocate preparation (chunked zero-fill
+    fallback and C3D A/B gate), tighten overlay and deferred-row memory watermarks (32 MiB overlay,
+    64 MiB checkpoint/wait, 65,536-entry fold), and drain queued frames without stalling c=1 writers.
+  requirements: [STO-032, REC-001, REC-002, EFF-002, PERF-008]
+  required_adrs: [ADR-0435, ADR-0263, ADR-0280, ADR-0317, ADR-0417, ADR-0420]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0435-compressed-journal-extent-frames-fallocate-preparation-and-bounded-overlay-memory.md
+  - docs/**
+  - fixtures/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/**
+  - tests/**
+  deliverables:
+  - Pure-Rust LZ4 block codec and EXTENT_FRAME_VERSION_V2 encoding/decoding with V1 compatibility and fail-closed corruption tests (OBL-0435-1).
+  - Coalesced single-write flush batches and 128 MiB fallocate-prepared extents with lossless 320 MiB capacity transition and crash recovery tests (OBL-0435-2).
+  - Tightened overlay/deferred-row memory watermarks verified under sustained writes (OBL-0435-3) and C3D native-PostgreSQL A/B measurements.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1040
+  - ./scripts/ci-all
+  exit_gate: OBL-0435-1..3 pass, check-generated and handbook checks pass, and C3D native-PostgreSQL
+    A/B measurements confirm reduced journal write I/O and bounded RSS with fallocate vs zero-fill
+    decision recorded.
+  standing_design_tests:
+    interface_safety: No public surface or configuration flag can disable frame checksums, alignment, durability syncs, or bounded decompression; corrupt frames fail closed.
+    scale: Decompression is bounded by MAX_JOURNAL_FRAME_BYTES and overlay/deferred-row memory stays bounded at 32 MiB / 64 MiB watermarks independent of retained history.
+  human_review_triggers: *id001
+- id: WP-1041
+  name: Bounded server-streaming named query cursor RPC (StreamQuery)
+  tier: surface
+  depends_on: []
+  objective: Implement ADR-0436 decisions 1 to 5. Add StreamQueryRequest and server-streaming
+    ApplicationQueryService::StreamQuery to proto/riffdb/app/v1/application.proto with mandatory
+    fail-closed max_pages bound (1..=256), route through ApplicationService authorization and
+    ADR-0428 row policy with a single pinned snapshot and immediate cancellation release, and wire
+    NamedQueryPageStream/GeneratedQueryPageStream (Rust client) and riffdb-driver-host to stream
+    multi-page queries in one RPC round-trip.
+  requirements: [QRY-001, QRY-002, QRY-004]
+  required_adrs: [ADR-0436, ADR-0040, ADR-0339, ADR-0428]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0436-bounded-server-streaming-named-query-cursor-rpc.md
+  - proto/**
+  - fixtures/**
+  - docs/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-observability/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-driver-host/**
+  - crates/riffdb-server/**
+  - tests/**
+  deliverables:
+  - Additive StreamQuery RPC and regenerated protobuf descriptors, package assets, and fixtures.
+  - Server-side ApplicationQueryService::stream_query with single-snapshot pinning, fail-closed max_pages validation, and cancellation release (OBL-0436-1).
+  - Rust client NamedQueryPageStream/GeneratedQueryPageStream and driver-host integration plus handbook updates.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1041
+  - ./scripts/ci-all
+  exit_gate: OBL-0436-1 passes at the public gRPC boundary, check-generated and handbook checks
+    pass, and C3D multi_page_cursor_scan shows single-RPC streaming speedup against native PostgreSQL.
+  standing_design_tests:
+    interface_safety: Unbounded streams are unexpressible (max_pages == 0 or > 256 fail closed before storage open), and row-policy and capability checks match ExecuteQuery identically.
+    scale: Each stream pins at most one snapshot bounded by GRPC_REQUEST_DURATION_LIMIT, max_pages <= 256, 65,534 rows/page, and 4 MiB/page.
+  human_review_triggers: *id001
+- id: WP-1042
+  name: Public gRPC read-path overhead reduction and WP-910 vector join benchmark alignment
+  tier: internal
+  depends_on: []
+  objective: Update benchmarks/saas-query-bench HnswVectorMultiSourceJoin public gRPC path to use
+    WP-910 server-side post-nearest joins instead of two sequential RPCs plus client-side join, and
+    profile and trim avoidable unary read-path overhead in riffdb-api-grpc, riffdb-service,
+    riffdb-server, and riffdb-client-rust (duplicate request ID generation, redundant allocations,
+    transport_adapt, and fast-path snapshot read dispatch).
+  requirements: []
+  required_adrs: []
+  allowed_paths:
+  - work_packages.yaml
+  - benchmarks/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-proto/**
+  - tests/**
+  deliverables:
+  - Updated HnswVectorMultiSourceJoin public gRPC benchmark using WP-910 server-side post-nearest join with exact parity checks.
+  - Trimmed unary read-path allocations, duplicate request-id generation, and dispatch overhead verified on C3D native-PostgreSQL benchmarks.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1042
+  exit_gate: All query/gRPC tests pass with zero regressions and C3D unary public gRPC read
+    latencies improve across saas-query-bench and app-baseline.
+  standing_design_tests:
+    interface_safety: Internal optimization only; no public API, wire semantics, authorization, or freshness check is weakened.
+    scale: Reduces per-RPC allocations and dispatch latency linearly with read concurrency.
+  human_review_triggers: *id001
