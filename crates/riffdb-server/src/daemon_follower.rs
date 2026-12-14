@@ -1964,20 +1964,28 @@ pub(super) fn spawn_deposed_probe(
     }
     let (alias, events) = (alias.clone(), events.clone());
     Some(tokio::spawn(async move {
+        let mut last_sent_epoch: Option<riffdb_types::LeadershipEpochV1> = None;
         loop {
             tokio::time::sleep(DEPOSED_PROBE_INITIAL).await;
-            let Some(source) = crate::control_plane_host::deposed_source(&alias) else {
+            let Some((source, epoch)) = crate::control_plane_host::deposed_source(&alias) else {
                 continue;
             };
+            if last_sent_epoch == Some(epoch) {
+                continue;
+            }
+            last_sent_epoch = Some(epoch);
             #[cfg(feature = "test-fixtures")]
             crate::control_plane_host::fixture::observe("deposed-at-runtime");
-            let _ = events
+            if events
                 .send(MultiDatabaseEvent::Deposed(
                     database_index,
                     Box::new(DeposedRestart { source }),
                 ))
-                .await;
-            return;
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
     }))
 }

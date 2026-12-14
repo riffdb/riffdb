@@ -86,6 +86,11 @@ const REPORT_FRAMES: u8 = 32;
 /// open stream, the durable frames it has not yet acknowledged. Frames that
 /// arrive within it coalesce into one acknowledgement (ADR-0413 decision 1).
 const ACKNOWLEDGEMENT_QUIET: Duration = Duration::from_millis(20);
+/// How often an idle control-plane follower checks whether a new primary was
+/// designated so a half-open stream to a paused or silently blackholed former
+/// primary is dropped and re-targeted promptly instead of waiting for the
+/// 15-minute stream lifetime.
+const DESIGNEE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 impl BootstrapReceiverBuildJob {
     /// Retains the same construction slot and sole validated applier through
@@ -296,6 +301,13 @@ struct TailStream {
     frames: u8,
     /// The latest durable point not yet acknowledged on this stream.
     owed: Option<Point>,
+    /// The control-plane designee `(node_id, epoch)` active when this stream
+    /// opened, so an idle follower drops a half-open stream to a paused or
+    /// silently partitioned predecessor as soon as a new designation applies.
+    designee: Option<(
+        riffdb_storage_api::control_store::ControlNodeIdV1,
+        riffdb_types::LeadershipEpochV1,
+    )>,
     /// Items already taken from the transport but not yet applied: a frame
     /// that ended a batch, or one a batch left for the next (ADR-0415). In
     /// production it holds at most one batch's frames and one further item;
@@ -764,6 +776,14 @@ impl FollowerReceiver {
         );
         let base_deadline = stream.deadline;
         let result = loop {
+            if self.under_control_plane()
+                && crate::control_plane_host::designee_identity() != stream.designee
+            {
+                self.reopen_to_acknowledge = true;
+                self.owner = Some(owner);
+                publication_attempt.complete();
+                return Ok(None);
+            }
             // ADR-0413 decision 1: at most 32 durable frames wait for one
             // acknowledgement, sent on this open stream.
             if stream.frames >= REPORT_FRAMES
@@ -784,6 +804,11 @@ impl FollowerReceiver {
                 base_deadline.min(Instant::now() + Duration::from_millis(200))
             } else {
                 base_deadline
+            };
+            let item_deadline = if self.under_control_plane() {
+                item_deadline.min(Instant::now() + DESIGNEE_CHECK_INTERVAL)
+            } else {
+                item_deadline
             };
             let item_deadline = if acknowledgement_owed || reopen_owed {
                 item_deadline.min(Instant::now() + ACKNOWLEDGEMENT_QUIET)
@@ -817,6 +842,14 @@ impl FollowerReceiver {
                 None => break None,
                 Some(None) => {}
             }
+            if self.under_control_plane()
+                && crate::control_plane_host::designee_identity() != stream.designee
+            {
+                self.reopen_to_acknowledge = true;
+                self.owner = Some(owner);
+                publication_attempt.complete();
+                return Ok(None);
+            }
             // The window ended quiet: acknowledge on the open stream, never
             // by reopening it, and keep receiving.
             if acknowledgement_owed {
@@ -835,6 +868,13 @@ impl FollowerReceiver {
                 self.owner = Some(owner);
                 publication_attempt.complete();
                 return Ok(None);
+            } else if self.under_control_plane()
+                && !has_pending_backfill
+                && Instant::now() < base_deadline
+            {
+                // The designee check fired while the stream is still bound to
+                // the current designee: keep the healthy stream open.
+                continue;
             }
             break None;
         };
@@ -1701,6 +1741,7 @@ impl FollowerReceiver {
         // acknowledgement the stream cannot carry; never on a timer of its
         // own, so delivery never waits on a reopen's acknowledgement.
         let deadline = owner.deadline;
+        let opened_designee = crate::control_plane_host::designee_identity();
         let open_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
         let opened = match stop
             .network(async { tokio::time::timeout_at(open_deadline, peer.open(request)).await })
@@ -1718,6 +1759,7 @@ impl FollowerReceiver {
                 claim_pending: reports_position,
                 frames: 0,
                 owed: None,
+                designee: opened_designee,
                 lookahead: VecDeque::new(),
             })),
             Some(Ok(Err(error))) => Opened::Failed(error),

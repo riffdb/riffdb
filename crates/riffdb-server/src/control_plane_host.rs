@@ -1918,7 +1918,10 @@ pub(crate) fn deposed_fork_point() -> Option<(
 /// `None` otherwise; a designation of this node ends it.
 pub(crate) fn deposed_source(
     alias: &riffdb_types::DatabaseAlias,
-) -> Option<crate::config::FollowerSourceConfig> {
+) -> Option<(
+    crate::config::FollowerSourceConfig,
+    riffdb_types::LeadershipEpochV1,
+)> {
     let settings = SETTINGS.get()?;
     if settings.database != alias.as_str() || deposed_restart_pending() {
         return None;
@@ -1938,13 +1941,17 @@ pub(crate) fn deposed_source(
         .and_then(|record| record.registration_hold)
         .or(settings.own.registration_hold)
         .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new)?;
-    Some(crate::config::FollowerSourceConfig {
-        tls: None,
-        credential: riffdb_config::ProtectedFilePath::new(settings.credential_file.clone()).ok()?,
-        database: alias.clone(),
-        lineage: history.lineage(),
-        hold,
-    })
+    Some((
+        crate::config::FollowerSourceConfig {
+            tls: None,
+            credential: riffdb_config::ProtectedFilePath::new(settings.credential_file.clone())
+                .ok()?,
+            database: alias.clone(),
+            lineage: history.lineage(),
+            hold,
+        },
+        designation.epoch,
+    ))
 }
 
 /// Whether this node starts from its join file into an empty directory:
@@ -2105,6 +2112,22 @@ pub(crate) fn suffix_member(
                 .all(|link| link.policy.mode == Mode::Quorum)
         });
     Some((*node, quorum))
+}
+
+/// The currently applied control-plane designee `(node_id, epoch)`, or `None`
+/// without a running control plane or before any designation is applied.
+/// Follower streams compare this against the designee they opened to so a
+/// half-open TCP stream to a paused or silently partitioned former primary is
+/// dropped and re-targeted promptly when a new primary is designated.
+pub(crate) fn designee_identity() -> Option<(
+    riffdb_storage_api::control_store::ControlNodeIdV1,
+    riffdb_types::LeadershipEpochV1,
+)> {
+    let plane = running()?;
+    let applied = plane.applied();
+    applied
+        .designation
+        .map(|designation| (designation.node_id, designation.epoch))
 }
 
 /// The cluster listener endpoint of the member this node streams from: the

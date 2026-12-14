@@ -57,9 +57,10 @@ impl RedbMaintenanceStorage {
     ) -> Result<ChangelogHistoryPointV3, StorageError> {
         self.verify_path_custody()?;
         let anchor = SwitchoverAnchor::decode(new_lineage, encoded_promotion_anchor_receipt)?;
-        let (file, mut marker) = self.pin_admissible_store()?;
+        let (file, marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
-        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let (file, mut marker, inspection) =
+            self.replay_unfolded_journal(file, marker, inspection)?;
 
         let (plan, _extent_resolver) = {
             let read = inspection.begin_read()?;
@@ -129,7 +130,7 @@ impl RedbMaintenanceStorage {
         for mutation in anchor.receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
         }
-        retire_source_state(&transaction, &tables, ValidatedPrefix::Retire)?;
+        retire_source_state(&transaction, &tables, plan.validated_prefix)?;
         {
             let mut meta = transaction.open_table(META).map_err(table_error)?;
             for (meta_key, value) in [
@@ -223,9 +224,10 @@ impl RedbMaintenanceStorage {
         }
         let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
         let new_lineage = anchor.successor;
-        let (file, mut marker) = self.pin_admissible_store()?;
+        let (file, marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
-        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let (file, mut marker, inspection) =
+            self.replay_unfolded_journal(file, marker, inspection)?;
         edge("replayed");
         let (plan, _extent_resolver) = {
             let read = inspection.begin_read()?;
@@ -346,9 +348,10 @@ impl RedbMaintenanceStorage {
     /// must see the replayed state.
     fn replay_unfolded_journal(
         &self,
-        file: &File,
+        file: File,
+        marker: File,
         inspection: InspectionEngine,
-    ) -> Result<InspectionEngine, StorageError> {
+    ) -> Result<(File, File, InspectionEngine), StorageError> {
         let has_journal_sidecar = [
             crate::journal::journal_path(&self.database_file),
             crate::journal::checkpoint_journal_path(&self.database_file),
@@ -358,9 +361,16 @@ impl RedbMaintenanceStorage {
         .iter()
         .any(|p| p.exists());
         if !has_journal_sidecar || inspection.journal_at_engine_frontier(&self.database_file)? {
-            return Ok(inspection);
+            return Ok((file, marker, inspection));
         }
+        // Release both `inspection` and the pinned `file` before opening
+        // `RedbStore` by path: when `InspectionEngine` opened in `Repairing`
+        // mode over `file.try_clone()`, the kernel `flock` is bound to the
+        // shared open file description, so keeping `file` open would cause
+        // `RedbStore::open_with_commit_profile` to fail with `Unavailable`.
         drop(inspection);
+        drop(file);
+        drop(marker);
         #[cfg(any(test, feature = "test-fixtures"))]
         if let Ok(mut replayed) = DEMOTION_JOURNAL_REPLAYS.lock() {
             replayed.push(self.database_file.clone());
@@ -370,7 +380,9 @@ impl RedbMaintenanceStorage {
             crate::RedbCommitProfile::Hardened,
         )?;
         drop(store);
-        self.inspect_pinned_store(file)
+        let (file, marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        Ok((file, marker, inspection))
     }
 
     fn cleanup_demoted_follower_artifacts(&mut self) -> Result<(), StorageError> {
@@ -476,14 +488,15 @@ impl RedbMaintenanceStorage {
         &self,
     ) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
         self.verify_path_custody()?;
-        let (file, _marker) = self.pin_admissible_store()?;
+        let (file, marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
         // An attached follower is answered before any replay: a primary
         // journal beside it is a converted store's, awaiting retirement.
         if Self::inspected_attached(&inspection)? {
             return Ok(None);
         }
-        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let (_file, _marker, inspection) =
+            self.replay_unfolded_journal(file, marker, inspection)?;
         let read = inspection.begin_read()?;
         // A killed primary's tail can be a stub over its sealed extents.
         let _resolver =
@@ -503,12 +516,13 @@ impl RedbMaintenanceStorage {
         fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
     ) -> Result<Option<PrimarySuffixV1>, StorageError> {
         self.verify_path_custody()?;
-        let (file, _marker) = self.pin_admissible_store()?;
+        let (file, marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
         if Self::inspected_attached(&inspection)? {
             return Ok(None);
         }
-        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let (_file, _marker, inspection) =
+            self.replay_unfolded_journal(file, marker, inspection)?;
         let read = inspection.begin_read()?;
         let Some(history) = crate::changelog_v3_roots::read_checkpoint_roots(&read)? else {
             return Ok(None);
@@ -1077,6 +1091,10 @@ struct Plan {
     rewind: Rewind,
     /// COMMITS history stubs with their resolved segments, to inline.
     hydrated: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Keep replicated validated-prefix state when no rewound receipt past the
+    /// handoff touched it, so a later failover's validated-prefix receipt finds
+    /// the prior it names (ADR-0410 Amendment 9 decision 3).
+    validated_prefix: ValidatedPrefix,
 }
 
 /// Decides every refusal of a demotion on a read transaction.
@@ -1102,6 +1120,7 @@ fn plan_demotion(
     // the stream-audit receipt of `authenticated_primary_fence` or `CleanClose`),
     // failing closed if any application, contract, or capability state changed.
     let mut rewind = Rewind::default();
+    let mut rewind_touched_validated_prefix = false;
     if before.tail().sequence() > handoff.sequence() {
         let mut audit_locators = Vec::new();
         let mut cursor_point = before.tail();
@@ -1128,6 +1147,11 @@ fn plan_demotion(
                     Some(&mut rewind.audit_by_request)
                 } else if ns == AuthoritativeNamespaceV3::from(N::AuditByRequestLocators) {
                     Some(&mut audit_locators)
+                } else if ns.table() == redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS)
+                    || ns.metadata_key() == Some(META_VALIDATED_PREFIX_CHECKPOINT)
+                {
+                    rewind_touched_validated_prefix = true;
+                    None
                 } else if ns == AuthoritativeNamespaceV3::from(N::NextAdministrationSequence)
                     || ns == AuthoritativeNamespaceV3::from(N::NextChangelogTransaction)
                     || ns == AuthoritativeNamespaceV3::from(N::ChangelogHistoryState)
@@ -1135,11 +1159,7 @@ fn plan_demotion(
                         == ReplicationAuthorityClassV1::ReplicationControl(
                             ReplicationTransferV1::SourceOnly,
                         )
-                    || ns.table() == redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS)
-                    || matches!(
-                        ns.metadata_key(),
-                        Some(META_CLEAN_CLOSE_LIFECYCLE | META_VALIDATED_PREFIX_CHECKPOINT)
-                    )
+                    || ns.metadata_key() == Some(META_CLEAN_CLOSE_LIFECYCLE)
                 {
                     None
                 } else {
@@ -1178,10 +1198,16 @@ fn plan_demotion(
         }
         rewind.check_predecessor(read, mutation)?;
     }
+    let validated_prefix = if rewind_touched_validated_prefix {
+        ValidatedPrefix::Retire
+    } else {
+        ValidatedPrefix::Keep
+    };
     Ok(Plan {
         before,
         rewind,
         hydrated,
+        validated_prefix,
     })
 }
 
@@ -1319,6 +1345,7 @@ fn plan_fork_demotion(
         before,
         rewind,
         hydrated: hydrated_commits(read, &tables)?,
+        validated_prefix: ValidatedPrefix::Keep,
     })
 }
 
@@ -1531,6 +1558,7 @@ fn plan_anchor_advance(
         before,
         rewind,
         hydrated: Vec::new(),
+        validated_prefix: ValidatedPrefix::Keep,
     })
 }
 
