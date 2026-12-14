@@ -3565,15 +3565,15 @@ impl SchemaIr {
         partition: &riffdb_types::PartitionKey,
         destination: AggregateTypeId,
     ) -> Option<riffdb_types::PartitionKey> {
-        if destination == partition.aggregate_type_id() {
-            return Some(partition.clone());
-        }
         let source = self.aggregate(partition.aggregate_type_id())?;
         let route = source
             .keys()
             .partition_schema()
             .decode_partition(partition)
             .ok()?;
+        if destination == partition.aggregate_type_id() {
+            return Some(partition.clone());
+        }
         let destination = self.aggregate(destination)?.keys().partition_schema();
         let rebound = destination.encode_partition(&route).ok()?;
         (destination.decode_partition(&rebound).ok()? == route).then_some(rebound)
@@ -4804,5 +4804,159 @@ mod tests {
             .expect("partitioned event");
 
         assert!(SchemaIr::new(vec![], vec![event], vec![], vec![]).is_err());
+    }
+
+    // req: TXN-001, TXN-042, ID-002
+    #[test]
+    fn rebind_partition_key_preserves_route_and_fails_closed_on_missing_owner_or_inconsistent_codec()
+     {
+        let uuid_component = KeyComponentSchema::new(ValueType::uuid(), vec![]).expect("uuid");
+        let u64_component = KeyComponentSchema::new(ValueType::u64(), vec![]).expect("u64");
+        let field_id = FieldId::first();
+
+        let make_entity = |raw_id: u32, name: &str, ty: ValueType, comp: KeyComponentSchema| {
+            let entity_id = EntityTypeId::new(raw_id).expect("entity id");
+            let record = RecordSchema::new(
+                RecordTypeRef::Entity(entity_id),
+                vec![FieldSchema::new(field_id, "route_id", ty).expect("field")],
+            )
+            .expect("record");
+            EntitySchema::new(
+                entity_id,
+                name,
+                record,
+                vec![field_id],
+                KeySchema::new(KeyPurpose::Entity(entity_id), vec![comp]).expect("key"),
+                vec![],
+                vec![],
+            )
+            .expect("entity")
+        };
+
+        let vehicle = make_entity(1, "Vehicle", ValueType::uuid(), uuid_component.clone());
+        let work_order = make_entity(2, "WorkOrder", ValueType::uuid(), uuid_component.clone());
+        let mismatch = make_entity(3, "Mismatch", ValueType::u64(), u64_component.clone());
+
+        let make_aggregate = |raw_id: u32,
+                              name: &str,
+                              root: EntityTypeId,
+                              ty: ValueType,
+                              comp: KeyComponentSchema| {
+            let agg_id = AggregateTypeId::new(raw_id).expect("agg id");
+            let exprs = ExpressionArena::new(vec![(
+                ExpressionKind::SchemaField {
+                    entity_type: root,
+                    field: field_id,
+                },
+                ty,
+            )])
+            .expect("exprs");
+            AggregateSchema::new(
+                agg_id,
+                name,
+                root,
+                vec![],
+                AggregateKeyPlan::new(
+                    exprs,
+                    ExprId::new(0),
+                    vec![ExprId::new(0)],
+                    KeySchema::new(KeyPurpose::Partition(agg_id), vec![comp.clone()])
+                        .expect("partition"),
+                    KeySchema::new(KeyPurpose::Conflict(agg_id), vec![comp]).expect("conflict"),
+                )
+                .expect("keys"),
+                vec![],
+            )
+            .expect("aggregate")
+        };
+
+        let vehicles = make_aggregate(
+            1,
+            "Vehicles",
+            vehicle.id(),
+            ValueType::uuid(),
+            uuid_component.clone(),
+        );
+        let work_orders = make_aggregate(
+            2,
+            "WorkOrders",
+            work_order.id(),
+            ValueType::uuid(),
+            uuid_component,
+        );
+        let mismatched = make_aggregate(
+            3,
+            "Mismatched",
+            mismatch.id(),
+            ValueType::u64(),
+            u64_component,
+        );
+
+        let schema = SchemaIr::new(
+            vec![vehicle, work_order, mismatch],
+            vec![],
+            vec![],
+            vec![vehicles.clone(), work_orders.clone(), mismatched.clone()],
+        )
+        .expect("schema");
+
+        let route_value = CanonicalValue::Uuid([0x42; 16]);
+        let vehicle_partition = vehicles
+            .keys()
+            .partition_schema()
+            .encode_partition(std::slice::from_ref(&route_value))
+            .expect("vehicle partition");
+
+        // Same-route cross-aggregate rebinding preserves the route in the owner's namespace.
+        let rebound = schema
+            .rebind_partition_key(&vehicle_partition, work_orders.id())
+            .expect("same-route rebind");
+        assert_eq!(rebound.aggregate_type_id(), work_orders.id());
+        assert_eq!(
+            work_orders
+                .keys()
+                .partition_schema()
+                .decode_partition(&rebound)
+                .expect("decode rebound"),
+            vec![route_value.clone()]
+        );
+
+        // Same-aggregate valid partition succeeds.
+        assert_eq!(
+            schema.rebind_partition_key(&vehicle_partition, vehicles.id()),
+            Some(vehicle_partition.clone())
+        );
+
+        // Inconsistent destination codec fails closed.
+        assert_eq!(
+            schema.rebind_partition_key(&vehicle_partition, mismatched.id()),
+            None
+        );
+
+        // Unknown destination aggregate fails closed.
+        let unknown = AggregateTypeId::new(99).expect("unknown id");
+        assert_eq!(
+            schema.rebind_partition_key(&vehicle_partition, unknown),
+            None
+        );
+
+        // Malformed partition bytes fail closed even when source == destination.
+        let malformed = riffdb_types::PartitionKeyBuilder::new(vehicles.id())
+            .finish()
+            .expect("empty partition");
+        assert_eq!(schema.rebind_partition_key(&malformed, vehicles.id()), None);
+        assert_eq!(
+            schema.rebind_partition_key(&malformed, work_orders.id()),
+            None
+        );
+
+        // Unknown source aggregate fails closed even when source == destination.
+        let unknown_partition = riffdb_types::PartitionKeyBuilder::new(unknown)
+            .finish()
+            .expect("unknown partition");
+        assert_eq!(
+            schema.rebind_partition_key(&unknown_partition, unknown),
+            None
+        );
     }
 }

@@ -252,10 +252,10 @@ pub(super) fn derive_delete_range_target(
     if prefix.as_bytes() != ir_prefix.as_bytes() {
         return Err(CommandIndexError::internal_defect());
     }
-    let source_partition = match schema.aggregate_for_entity(source_entity) {
-        Some(owner) => owning_partition_key(schema, partition_key, owner)?,
-        None => partition_key.clone(),
-    };
+    let owner = schema
+        .aggregate_for_entity(source_entity)
+        .ok_or_else(CommandIndexError::internal_defect)?;
+    let source_partition = owning_partition_key(schema, partition_key, owner)?;
     Ok(IndexRangeTarget::new(source_partition, prefix))
 }
 
@@ -2772,6 +2772,11 @@ contract ScalarPrefixes version 1 {
     field text: string<16>
     index by_all (flag, unsigned, signed, at, day, status, other_id, blob, text)
   }
+  aggregate Scalars {
+    root Scalar
+    partition_by id
+    conflict_key (id)
+  }
 }
 "#;
 
@@ -4697,8 +4702,10 @@ contract ReimportEraRows version 1 {
             string("exact"),
         ];
         let mut builder = IndexDerivationBuilder::new(0, 0, 0).expect("builder");
-        let partition = PartitionKeyBuilder::new(AggregateTypeId::first())
-            .finish()
+        let partition = schema.aggregates()[0]
+            .keys()
+            .partition_schema()
+            .encode_partition(&[CanonicalValue::Uuid([0x12; 16])])
             .expect("partition key");
         for length in 1..=values.len() {
             let target = derive_delete_range_target(
@@ -4814,6 +4821,138 @@ contract ReimportEraRows version 1 {
                 facts.partition_key()
             );
         }
+    }
+
+    // req: TXN-001, TXN-042, ID-002
+    #[test]
+    fn derive_delete_range_target_rebinds_owner_namespace_and_fails_closed_on_missing_owner_or_inconsistent_codec()
+     {
+        const CROSS_AGGREGATE_SOURCE: &str = r#"
+contract FleetCrossAggregate version 1 {
+  entity Vehicle {
+    key (fleet_id: uuid, vehicle_id: uuid)
+  }
+  entity WorkOrder {
+    key (fleet_id: uuid, work_order_id: uuid)
+    field vehicle_id: uuid
+    index by_vehicle (fleet_id, vehicle_id)
+  }
+  entity Orphan {
+    key (fleet_id: uuid, orphan_id: uuid)
+    field vehicle_id: uuid
+    index by_vehicle (fleet_id, vehicle_id)
+  }
+  entity Mismatched {
+    key (numeric_route: u64, row_id: uuid)
+    field fleet_id: uuid
+    field vehicle_id: uuid
+    index by_vehicle (fleet_id, vehicle_id)
+  }
+  aggregate Vehicles {
+    root Vehicle
+    partition_by fleet_id
+    conflict_key (fleet_id)
+  }
+  aggregate WorkOrders {
+    root WorkOrder
+    partition_by fleet_id
+    conflict_key (fleet_id)
+  }
+  aggregate MismatchedAgg {
+    root Mismatched
+    partition_by numeric_route
+    conflict_key (numeric_route)
+  }
+}
+"#;
+        let compiled =
+            compile_contract_source(CROSS_AGGREGATE_SOURCE).expect("cross-aggregate compiles");
+        let bundle = ValidatedContractBundle::from_compiler_bundle(compiled)
+            .expect("cross-aggregate validates");
+        let schema = bundle.bundle().schema();
+
+        let vehicles_agg = schema
+            .aggregates()
+            .iter()
+            .find(|agg| agg.name() == "Vehicles")
+            .expect("Vehicles aggregate");
+        let work_orders_agg = schema
+            .aggregates()
+            .iter()
+            .find(|agg| agg.name() == "WorkOrders")
+            .expect("WorkOrders aggregate");
+        let work_order = schema
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == "WorkOrder")
+            .expect("WorkOrder entity");
+        let orphan = schema
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == "Orphan")
+            .expect("Orphan entity");
+        let mismatched = schema
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == "Mismatched")
+            .expect("Mismatched entity");
+
+        let fleet = CanonicalValue::Uuid(uuid_bytes(0x51));
+        let vehicle = CanonicalValue::Uuid(uuid_bytes(0x52));
+        let vehicle_partition = vehicles_agg
+            .keys()
+            .partition_schema()
+            .encode_partition(std::slice::from_ref(&fleet))
+            .expect("vehicle partition");
+        let expected_work_order_partition = work_orders_agg
+            .keys()
+            .partition_schema()
+            .encode_partition(std::slice::from_ref(&fleet))
+            .expect("work-order partition");
+
+        // Same-route cross-aggregate lookup rebinds to WorkOrders' namespace.
+        let target = derive_delete_range_target(
+            schema,
+            &vehicle_partition,
+            work_order.id(),
+            work_order.indexes()[0].id(),
+            &[fleet.clone(), vehicle.clone()],
+        )
+        .expect("cross-aggregate delete range derives in owner namespace");
+        assert_eq!(
+            target.generation_target().partition_key(),
+            &expected_work_order_partition
+        );
+        assert_ne!(
+            target.generation_target().partition_key(),
+            &vehicle_partition
+        );
+
+        // Missing owner fails closed (ADR-0363).
+        assert_eq!(
+            derive_delete_range_target(
+                schema,
+                &vehicle_partition,
+                orphan.id(),
+                orphan.indexes()[0].id(),
+                &[fleet.clone(), vehicle.clone()],
+            ),
+            Err(CommandIndexError::internal_defect()),
+            "missing aggregate owner must fail closed"
+        );
+
+        // Inconsistent partition codec fails closed (ADR-0363).
+        assert_eq!(
+            derive_delete_range_target(
+                schema,
+                &vehicle_partition,
+                mismatched.id(),
+                mismatched.indexes()[0].id(),
+                &[fleet, vehicle],
+            ),
+            Err(CommandIndexError::internal_defect()),
+            "inconsistent partition codec must fail closed"
+        );
     }
 
     #[test]

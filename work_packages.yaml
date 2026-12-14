@@ -36553,6 +36553,34 @@ work_packages:
     scale: Partition routing and index lookup retain their existing bounds.
   human_review_triggers:
   - A reverse index can be read under an unchecked partition route.
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied: [TXN-001, TXN-042, ID-002]
+    evidence: >-
+      Closed ADR-0363's remaining fail-closed gaps and recorded package closure
+      alongside the earlier `a87320d0c` cross-aggregate rebinding work:
+      `SchemaIr::rebind_partition_key` (`crates/riffdb-contract-ir/src/schema.rs`)
+      now decodes and validates the source partition key even when the
+      destination aggregate matches the source, rejecting missing owners and
+      malformed/inconsistent partition encodings rather than returning the input
+      unchecked; `derive_delete_range_target`
+      (`crates/riffdb-commit/src/command_index.rs`) now fails closed with an
+      internal defect when `schema.aggregate_for_entity(source_entity)` is
+      `None` instead of silently falling back to the command's partition key.
+      Verified RED then GREEN with
+      `rebind_partition_key_preserves_route_and_fails_closed_on_missing_owner_or_inconsistent_codec`
+      and
+      `derive_delete_range_target_rebinds_owner_namespace_and_fails_closed_on_missing_owner_or_inconsistent_codec`,
+      verified the ADR-0363 daemon obligation proof
+      `restrict_delete_checks_the_referencing_aggregate_and_replays_its_refusal`
+      in `tests/grpc/p1_riffdbd_restart.rs`, and verified `./scripts/acceptance
+      --wp WP-947`, clippy, and `cargo deny check`.
+    decisions_taken:
+    - "Always decode and validate the source partition key in `SchemaIr::rebind_partition_key` before returning even when `destination == partition.aggregate_type_id()`, and fail closed in `derive_delete_range_target` when `source_entity` has no owning aggregate, honoring ADR-0363's fail-closed Decision without changing IR or durable key encodings."
+    - "Updated the `command_index.rs` `SCALAR_SOURCE` unit-test contract and `storage_prefix_builder_matches_ir_for_every_v1_key_scalar` fixture to declare an owning aggregate (`aggregate Scalars`) and encode a valid partition key so unit tests exercise the same invariant as compiled contracts."
+    known_limitations: null
+    follow_ups: []
 
 - id: WP-948
   closure:
