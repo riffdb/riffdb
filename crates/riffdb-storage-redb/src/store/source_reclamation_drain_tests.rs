@@ -1136,7 +1136,7 @@ fn runtime(path: &std::path::Path, value_bytes: usize) -> JournalRuntime {
         JournalLane::open(path, &JournalFileHeader::new(database_id, None, [0; 32])).unwrap(),
     );
     let length = encoded.as_bytes().len();
-    let physical = crate::journal::extent_frame_bytes(length).unwrap();
+    let physical = encoded.physical_frame_bytes().unwrap();
     let frame = ValidatedCheckpointFrame {
         source_reclamation: None,
         changelog_binding: None,

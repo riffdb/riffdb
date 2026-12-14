@@ -2097,11 +2097,10 @@ fn journal_checkpoint_start_transitions() -> usize {
         JOURNAL_CHECKPOINT_START_TRANSITIONS
     }
 }
-const JOURNAL_CHECKPOINT_START_BYTES: usize = crate::journal::MAX_JOURNAL_SUFFIX_BYTES / 2;
-const JOURNAL_CHECKPOINT_START_OVERLAY_BYTES: usize =
-    riffdb_storage_api::MAX_COMPOSITE_OVERLAY_BYTES / 2;
-const JOURNAL_STAGE_OVERLAY_MAX_PREDECESSOR_BYTES: usize =
-    riffdb_storage_api::MAX_COMPOSITE_OVERLAY_BYTES * 3 / 4;
+// ADR-0435 Decision 4: tightened Standard in-place checkpoint and overlay watermarks.
+const JOURNAL_CHECKPOINT_START_BYTES: usize = 64 * 1024 * 1024;
+const JOURNAL_CHECKPOINT_START_OVERLAY_BYTES: usize = 32 * 1024 * 1024;
+const JOURNAL_STAGE_OVERLAY_MAX_PREDECESSOR_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(test)]
 fn journal_checkpoint_start_physical_bytes() -> Option<usize> {
@@ -5070,7 +5069,8 @@ impl RedbDurabilityEpoch {
                     .rebuild_composite_stage_for_frame(&self.composite_predecessor, &frame)?;
                 composite_stage.restore_segments(segments);
             }
-            let physical_bytes = crate::journal::extent_frame_bytes(encoded_bytes)
+            let physical_bytes = frame
+                .physical_frame_bytes()
                 .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
             let audit_count = usize::from(frame.audit_count());
             let next_transitions = runtime

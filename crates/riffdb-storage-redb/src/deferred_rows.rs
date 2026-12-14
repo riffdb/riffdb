@@ -33,15 +33,15 @@ use crate::journal::JournalTable;
 pub(crate) const FOLD_START_ENTRIES: usize = 65_536;
 /// At most this many entries of committed runs fold in one transaction.
 pub(crate) const FOLD_BATCH_MAX_ENTRIES: usize = 131_072;
-/// ADR-0420 Amendment 7 item 2: a Standard store folds its checkpoints'
-/// locator rows once the map holds this many, about four checkpoint batches.
-pub(crate) const STANDARD_FOLD_START_ENTRIES: usize = 524_288;
+/// ADR-0435 Decision 4 (amending ADR-0420 Amendment 7): a Standard store folds
+/// its checkpoints' locator rows once the map holds 65,536 entries.
+pub(crate) const STANDARD_FOLD_START_ENTRIES: usize = 65_536;
 /// A Standard fold writes everything the start bound admits in one sorted
 /// transaction: a run is at most half a batch, so twice the bound.
 pub(crate) const STANDARD_FOLD_BATCH_MAX_ENTRIES: usize = 2 * STANDARD_FOLD_START_ENTRIES;
-/// ADR-0417's overlay trigger (ADR-0420 decision 3): at this many map bytes
-/// a direct writer waits for the fold before it begins.
-pub(crate) const WRITER_WAIT_BYTES: usize = 128 * 1024 * 1024;
+/// ADR-0435 Decision 4 (amending ADR-0420 decision 3): at 64 MiB of deferred
+/// map bytes a direct writer waits for the fold before it begins.
+pub(crate) const WRITER_WAIT_BYTES: usize = 64 * 1024 * 1024;
 /// The longest a writer waits for the fold before its begin is unavailable.
 const WRITER_WAIT_LIMIT: Duration = Duration::from_secs(30);
 /// Accounted bytes per entry beyond its key: the entry, its run slot and

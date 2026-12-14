@@ -214,7 +214,7 @@ fn recycled_spare_zero_fill_syncs_each_bounded_chunk_and_keeps_allocated_frames(
     let spare = spare_journal_path(&database_path.0);
     let reused = std::fs::read(&spare).unwrap();
     assert_eq!(reused.len(), extent_file_bytes(EXTENT_DATA_BYTES));
-    let first_end = EXTENT_DATA_OFFSET + extent_frame_bytes(first.as_bytes().len()).unwrap();
+    let first_end = EXTENT_DATA_OFFSET + first.physical_frame_bytes().unwrap();
     assert_eq!(
         &reused[EXTENT_DATA_OFFSET..first_end],
         &old[EXTENT_DATA_OFFSET..first_end]

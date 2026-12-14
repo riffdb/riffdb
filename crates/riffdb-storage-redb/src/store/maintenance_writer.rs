@@ -440,7 +440,8 @@ impl RedbWriteAccess {
                     .shared
                     .rebuild_composite_stage_for_frame(&composite_predecessor, &frame)?;
             }
-            let physical_bytes = crate::journal::extent_frame_bytes(encoded_bytes)
+            let physical_bytes = frame
+                .physical_frame_bytes()
                 .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
             let next_transitions = runtime
                 .suffix_transitions

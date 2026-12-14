@@ -914,7 +914,7 @@ idle_hibernate_seconds = 300
   `max_coordinator_capacity` (`1..=4_096`): override the per-database blocking pool
   and commit coordinator queue bounds.
 - `extent_profile` (`"standard"` or `"compact"`, default `"standard"`): selects
-  the per-database journal extent profile. `"standard"` uses `320 MiB` extents;
+  the per-database journal extent profile. `"standard"` uses `128 MiB` extents;
   `"compact"` uses `8 MiB` extents. A follower keeps no journal; once promoted,
   live or at a restart, it journals in its own configured profile. Every
   checkpoint, scheduled or requested when a demoted or failed-over member

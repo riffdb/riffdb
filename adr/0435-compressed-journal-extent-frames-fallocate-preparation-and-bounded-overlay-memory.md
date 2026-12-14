@@ -16,9 +16,19 @@ amends:
 supersedes: []
 requirements: [STO-032, REC-001, REC-002, EFF-002, PERF-008]
 packages: [WP-1040]
-# Obligations OBL-0435-1..3 (listed in Checks) are declared in this front matter
-# alongside their proof tests when WP-1040 lands, per the 2026-09-21 cutover.
-obligations: []
+obligations:
+  - id: OBL-0435-1
+    statement: Compressed V4 physical journal extent frames preserve logical frame hashes and V3/V4 read compatibility while failing closed on payload, codec, or oversized-length corruption.
+    package: WP-1040
+    proof: compressed_extent_frames_round_trip_preserve_hashes_and_refuse_corruption
+  - id: OBL-0435-2
+    statement: Coalesced batch flushes and fallocate-prepared extents preserve tail sentinels and recover cleanly across abrupt crashes and reopens.
+    package: WP-1040
+    proof: coalesced_batch_flush_and_fallocate_extent_recover_cleanly_across_reopens
+  - id: OBL-0435-3
+    statement: Tightened overlay and deferred-row memory watermarks preserve all committed records without loss, duplication, or misordering across checkpoints and reopens.
+    package: WP-1040
+    proof: tightened_overlay_and_deferred_row_watermarks_bound_memory_under_sustained_writes
 review_triggers:
   - Any logical journal frame hash, V3 changelog receipt, history hash, or StubLocator offset alignment changes for identical logical mutations.
   - Compression introduces unsafe Rust, a non-deterministic encoder, an unbounded decompression allocation, or a new external dependency without review.
@@ -35,11 +45,11 @@ These parameters sit inside guarantee-tier durability, crash recovery, and exten
 
 ## Decision
 
-1. **Versioned compressed physical extent frames (`EXTENT_FRAME_VERSION_V2 = 2`).**
-   - `EncodedExtentFrame` introduces physical format version `2` using a deterministic, `#![forbid(unsafe_code)]`, first-party LZ4 block codec inside `riffdb-storage-redb` (zero new dependencies).
+1. **Versioned compressed physical extent frames (`EXTENT_FRAME_VERSION_V4 = 4`; prior uncompressed `EXTENT_FRAME_VERSION_V3 = 3`).**
+   - `EncodedExtentFrame` introduces physical format version `4` (the next strictly increasing version above existing `RDBJPF03` version `3`) using a deterministic, `#![forbid(unsafe_code)]`, first-party LZ4 block codec inside `riffdb-storage-redb` (zero new dependencies).
    - Reserved header bytes `100..105` in the existing 128-byte physical header carry a closed 1-byte codec tag (`0 = uncompressed`, `1 = lz4_block_v1`) and big-endian `uncompressed_len_u32`. The writer selects `lz4_block_v1` strictly when compressed length `< uncompressed_len`, else `0`.
    - `logical.frame_hash()` remains the SHA-256 of the *uncompressed* canonical `EncodedJournalFrame` bytes; `extent_frame_checksum` covers the complete physical frame bytes. Every V3 changelog receipt, history hash, replication frame, and `StubLocator` offset remains bit-for-bit identical.
-   - Readers accept both `EXTENT_FRAME_VERSION = 1` and `2`. Decompression enforces `uncompressed_len <= MAX_JOURNAL_FRAME_BYTES`, exact decoded length, zero trailing bytes, and hash verification, failing closed as `JournalIoError::Corrupt`.
+   - Readers accept both `EXTENT_FRAME_VERSION_V3 = 3` and `EXTENT_FRAME_VERSION_V4 = 4`. Decompression enforces `uncompressed_len <= MAX_JOURNAL_FRAME_BYTES`, exact decoded length, zero trailing bytes, and hash verification, failing closed as `JournalIoError::Corrupt`.
    - `writer_frame_census` reports the actual physical compression ratio (`complete_frame_reduction_ratio`).
 2. **Coalesced single-write flush batches.**
    - A journal flush batch packs all encoded physical frames in the batch (each starting on a `4 KiB` `EXTENT_FRAME_ALIGNMENT` boundary for sector torn-write isolation and `StubLocator` compatibility) plus the trailing 128-byte zero-header sentinel into one contiguous buffer and issues a single `write_all_at` before `sync_data`.
@@ -65,7 +75,7 @@ These parameters sit inside guarantee-tier durability, crash recovery, and exten
 - Physical journal I/O and extent fill rate drop significantly for small/medium commands without changing any logical hash, receipt, or replication wire format.
 - Standard databases drop from `640 MiB` (`2 × 320 MiB`) to `256 MiB` (`2 × 128 MiB`) for active+spare extents while holding comparable logical command history under compression.
 - Steady-state per-database RSS under write load drops sharply via `32 MiB` overlay checkpoints and `65,536`-entry locator folds.
-- Earlier binaries cannot read `EXTENT_FRAME_VERSION_V2` extents; new binaries read both V1 and V2 extents losslessly.
+- Earlier binaries cannot read `EXTENT_FRAME_VERSION_V4` extents; new binaries read both V3 and V4 extents losslessly.
 
 ## Standing design tests
 

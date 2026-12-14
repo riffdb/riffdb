@@ -154,7 +154,7 @@ fn raw_source_bounds_refuse_oversized_payload_and_padding_after_only_a_header_re
         let length = if oversized_payload {
             SOURCE_SUFFIX_BYTES + 1
         } else {
-            encoded.as_bytes().len()
+            encoded.physical_payload_len()
         };
         let padding = extent_frame_bytes(length).unwrap()
             + if oversized_payload {
@@ -164,6 +164,10 @@ fn raw_source_bounds_refuse_oversized_payload_and_padding_after_only_a_header_re
             };
         header[28..32].copy_from_slice(&u32::try_from(length).unwrap().to_be_bytes());
         header[32..36].copy_from_slice(&u32::try_from(padding).unwrap().to_be_bytes());
+        if oversized_payload {
+            header[100] = EXTENT_FRAME_CODEC_UNCOMPRESSED;
+            header[101..105].copy_from_slice(&u32::try_from(length).unwrap().to_be_bytes());
+        }
         let reads = Arc::new(Mutex::new(Vec::new()));
         let mut file = MediaFile::Port(Box::new(HeaderOnly {
             header,

@@ -124,7 +124,7 @@ fn recycled_extent_preserves_allocated_frames_but_fences_every_stale_byte() {
     assert_eq!(tail.transition_count, 0);
     assert!(!tail.incomplete_tail);
     let reused = std::fs::read(&spare).unwrap();
-    let first_end = EXTENT_DATA_OFFSET + extent_frame_bytes(first.as_bytes().len()).unwrap();
+    let first_end = EXTENT_DATA_OFFSET + first.physical_frame_bytes().unwrap();
     assert_eq!(
         &reused[EXTENT_DATA_OFFSET..first_end],
         &old[EXTENT_DATA_OFFSET..first_end]
@@ -283,7 +283,7 @@ fn physical_recovery_admission_hashes_the_same_logical_bytes_once() {
         &physical.bytes,
         1,
         EXTENT_DATA_OFFSET,
-        encoded.as_bytes().len(),
+        encoded.physical_payload_len(),
         None,
         true,
     )
@@ -471,6 +471,15 @@ fn frame_with_padded_len(
     padded: usize,
 ) -> EncodedJournalFrame {
     let build = |value_len: usize| {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ ordinal.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let value: Vec<u8> = (0..value_len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xff) as u8
+            })
+            .collect();
         JournalFrame::new(
             database_id,
             sequence(ordinal),
@@ -481,7 +490,7 @@ fn frame_with_padded_len(
                 JournalMutation::put(
                     JournalTable::Commits,
                     crate::keys::encode_application_sequence_key(sequence(ordinal)).to_vec(),
-                    vec![0x5a; value_len],
+                    value,
                 )
                 .expect("commit mutation"),
             ],

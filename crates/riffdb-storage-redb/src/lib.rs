@@ -161,6 +161,7 @@ mod history_stub;
 mod hooks;
 mod joined_maintenance_worker;
 mod journal;
+mod journal_lz4;
 mod keys;
 mod layout;
 mod native_initial_dependency;

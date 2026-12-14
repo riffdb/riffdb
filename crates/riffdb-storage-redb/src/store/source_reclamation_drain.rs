@@ -180,7 +180,7 @@ fn published_suffix_counts(runtime: &JournalRuntime) -> Option<[usize; 4]> {
             || length == 0
             || length > MAX_JOURNAL_FRAME_BYTES
             || frame.database_id != runtime.database_id
-            || crate::journal::extent_frame_bytes(length) != Some(frame.placement.padded_len)
+            || frame.encoded.physical_frame_bytes() != Some(frame.placement.padded_len)
         {
             return None;
         }
@@ -246,7 +246,7 @@ fn unpublished_suffix_is_accounted(runtime: &JournalRuntime) -> bool {
                 frame.predecessor_administration_sequence,
                 frame.previous_hash,
             ) != tip
-            || crate::journal::extent_frame_bytes(length) != Some(frame.placement.padded_len)
+            || frame.encoded.physical_frame_bytes() != Some(frame.placement.padded_len)
         {
             return false;
         }

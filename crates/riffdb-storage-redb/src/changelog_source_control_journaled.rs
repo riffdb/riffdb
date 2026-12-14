@@ -435,8 +435,7 @@ impl ReplicationSourceControl {
                 .map_err(journal_storage_error)?
                 .encode()
                 .map_err(journal_storage_error)?;
-        let physical =
-            crate::journal::extent_frame_bytes(frame.as_bytes().len()).ok_or_else(invariant)?;
+        let physical = frame.physical_frame_bytes().ok_or_else(invariant)?;
         if !self
             .shared
             .has_journal_frame_headroom(1, frame.as_bytes().len(), physical)?

@@ -156,8 +156,7 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
         suffix_commands: 0,
         suffix_audits: 1,
         suffix_bytes: encoded.as_bytes().len(),
-        suffix_physical_bytes: crate::journal::extent_frame_bytes(encoded.as_bytes().len())
-            .unwrap(),
+        suffix_physical_bytes: encoded.physical_frame_bytes().unwrap(),
         extent_frames: batch.frames.len(),
         suffix_frames: batch.frames.clone(),
         unpublished_transitions: 0,

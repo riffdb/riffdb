@@ -521,16 +521,18 @@ fn journal_bounds_keep_one_frame_and_unpublished_prefix_independent() {
     assert_eq!(MAX_JOURNAL_FRAME_BYTES, 16 * 1024 * 1024);
     assert_eq!(MAX_JOURNAL_SUFFIX_TRANSITIONS, 65_536);
     assert_eq!(MAX_JOURNAL_SUFFIX_BYTES, 256 * 1024 * 1024);
-    assert_eq!(PRODUCTION_EXTENT_DATA_BYTES, 320 * 1024 * 1024);
+    assert_eq!(LEGACY_PRODUCTION_EXTENT_DATA_BYTES, 320 * 1024 * 1024);
+    assert_eq!(PRODUCTION_EXTENT_DATA_BYTES, 128 * 1024 * 1024);
     assert_eq!(LEGACY_EXTENT_DATA_BYTES, 40 * 1024 * 1024);
     assert_eq!(EXTENT_DATA_BYTES, LEGACY_EXTENT_DATA_BYTES, "test builds");
     let maximum_physical_frame =
         extent_frame_bytes(MAX_JOURNAL_FRAME_BYTES).expect("maximum frame fits extent");
     assert!(maximum_physical_frame > MAX_JOURNAL_FRAME_BYTES);
     assert!(maximum_physical_frame < LEGACY_EXTENT_DATA_BYTES);
-    // Decision 7's extent holds its 256 MiB suffix ceiling plus one maximum
-    // padded frame, so a full suffix never forces an early checkpoint.
-    assert!(MAX_JOURNAL_SUFFIX_BYTES + maximum_physical_frame <= PRODUCTION_EXTENT_DATA_BYTES);
+    // ADR-0435 Decision 3 & 4: the 128 MiB extent holds the 64 MiB checkpoint
+    // start threshold plus one maximum padded frame without forcing an early
+    // rotation.
+    assert!(64 * 1024 * 1024 + maximum_physical_frame <= PRODUCTION_EXTENT_DATA_BYTES);
 }
 
 #[test]
@@ -1727,7 +1729,7 @@ fn a_torn_anchored_header_falls_back_to_the_previous_revision() {
 }
 
 fn frame_physical_bytes(frame: &EncodedJournalFrame) -> usize {
-    extent_frame_bytes(frame.as_bytes().len()).expect("frame fits an extent")
+    frame.physical_frame_bytes().expect("frame fits an extent")
 }
 
 #[test]

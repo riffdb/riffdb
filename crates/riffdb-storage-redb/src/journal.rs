@@ -57,7 +57,14 @@ const EXTENT_FRAME_MAGIC: [u8; 8] = *b"RDBJPF03";
 const EXTENT_FRAME_FOOTER_MAGIC: [u8; 8] = *b"RDBJPE03";
 /// Physical frame format inside an extent. It is independent of the extent
 /// header format: header version 4 changed only the header slots.
-const EXTENT_FRAME_VERSION: u16 = 3;
+/// Version 3 is uncompressed (`bytes[100..128]` zero-reserved).
+const EXTENT_FRAME_VERSION_V3: u16 = 3;
+/// Version 4 (ADR-0435): `bytes[100]` carries the closed codec tag
+/// (`0 = uncompressed`, `1 = lz4_block_v1`), `bytes[101..105]` carries
+/// big-endian `uncompressed_len_u32`, and `bytes[105..128]` are zero-reserved.
+const EXTENT_FRAME_VERSION_V4: u16 = 4;
+const EXTENT_FRAME_CODEC_UNCOMPRESSED: u8 = 0;
+const EXTENT_FRAME_CODEC_LZ4_BLOCK_V1: u8 = 1;
 /// Header version 3: no revision and no anchor; every frame is suffix.
 const EXTENT_HEADER_VERSION_V3: u16 = 3;
 /// Magic of a sealed extent's footer, written at its anchor (ADR-0263).
@@ -83,9 +90,12 @@ pub const COMPACT_LAZY_SPARE_THRESHOLD_BYTES: usize = COMPACT_EXTENT_DATA_BYTES 
 /// path replaces a recovered extent of another size with one of the configured
 /// capacity (`normalize_extent_capacity_to`).
 pub(crate) const LEGACY_EXTENT_DATA_BYTES: usize = 40 * 1024 * 1024;
-/// ADR-0263 Decision 7's extent capacity, configured together with the raised
-/// suffix ceilings now that command history has left redb.
-pub(crate) const PRODUCTION_EXTENT_DATA_BYTES: usize = 320 * 1024 * 1024;
+/// ADR-0263 Decision 7's prior Standard extent capacity, retained in
+/// `known_extent_data_bytes` so existing 320 MiB stores open and transition
+/// losslessly to 128 MiB (`ADR-0435` Decision 3).
+pub(crate) const LEGACY_PRODUCTION_EXTENT_DATA_BYTES: usize = 320 * 1024 * 1024;
+/// ADR-0435 Decision 3 Standard extent capacity (128 MiB).
+pub(crate) const PRODUCTION_EXTENT_DATA_BYTES: usize = 128 * 1024 * 1024;
 /// Configured extent data capacity. Test builds keep the legacy capacity:
 /// every test database zero-fills an active and a spare extent, and the
 /// physical ceiling then selects checkpoints before the suffix ceilings do.
@@ -101,7 +111,7 @@ const EXTENT_FILE_BYTES: usize = EXTENT_DATA_OFFSET + EXTENT_DATA_BYTES;
 /// quarter, and pace it to be ready at seven eighths (Amendment 1).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum JournalExtentProfile {
-    /// Standard extent capacity (`320 MiB` in production, `40 MiB` in test builds).
+    /// Standard extent capacity (`128 MiB` in production, `40 MiB` in test builds).
     #[default]
     Standard,
     /// Compact `8 MiB` extent capacity with a `4 MiB` physical checkpoint threshold.
@@ -224,7 +234,7 @@ pub(crate) fn frame_placement_after(
 ) -> Option<FramePlacement> {
     Some(FramePlacement {
         position: EXTENT_DATA_OFFSET.checked_add(used_bytes)?,
-        padded_len: extent_frame_bytes(frame.as_bytes().len())?,
+        padded_len: frame.physical_frame_bytes()?,
         frame_hash: frame.frame_hash(),
     })
 }
@@ -240,6 +250,7 @@ fn known_extent_data_bytes(data_bytes: usize) -> bool {
         || data_bytes == EXTENT_DATA_BYTES
         || data_bytes == LEGACY_EXTENT_DATA_BYTES
         || data_bytes == PRODUCTION_EXTENT_DATA_BYTES
+        || data_bytes == LEGACY_PRODUCTION_EXTENT_DATA_BYTES
 }
 /// Most zero-fill bytes an extent preparation leaves unsynced.
 ///
@@ -516,7 +527,7 @@ fn record_command_frame_census(frame: &EncodedJournalFrame) {
     }
     saturating_atomic_add(&COMMAND_FRAME_COUNT, 1);
     saturating_atomic_add(&COMMAND_FRAME_COMMANDS, usize::from(frame.command_count()));
-    saturating_atomic_add(&COMMAND_FRAME_SELECTED_BYTES, frame.as_bytes().len());
+    saturating_atomic_add(&COMMAND_FRAME_SELECTED_BYTES, frame.physical_payload_len());
     saturating_atomic_add(
         &COMMAND_FRAME_RAW_EQUIVALENT_BYTES,
         frame.raw_equivalent_frame_bytes(),
@@ -559,7 +570,7 @@ fn record_command_flush_census(
         }
         frames = frames.saturating_add(1);
         commands = commands.saturating_add(command_count);
-        bytes = bytes.saturating_add(submission.frame.as_bytes().len());
+        bytes = bytes.saturating_add(submission.frame.physical_payload_len());
     }
     if frames == 0 {
         return;
@@ -1396,9 +1407,11 @@ impl JournalMutationBuffer {
                 .to_be_bytes(),
         );
         self.bytes.extend_from_slice(&frame_hash);
+        let physical_payload = crate::journal_lz4::compress_block(&self.bytes).map(Arc::from);
         Ok(EncodedJournalFrame {
             kind,
             bytes: Arc::from(self.bytes),
+            physical_payload,
             frame_hash,
             transition_count,
             command_count,
@@ -2499,9 +2512,11 @@ impl JournalFrame {
         );
         bytes.extend_from_slice(&frame_hash);
         debug_assert_eq!(bytes.len(), total_len);
+        let physical_payload = crate::journal_lz4::compress_block(&bytes).map(Arc::from);
         Ok(EncodedJournalFrame {
             kind: self.kind,
             bytes: Arc::from(bytes),
+            physical_payload,
             frame_hash,
             transition_count: self.transition_count,
             command_count: self.command_count,
@@ -3419,6 +3434,9 @@ impl JournalFrame {
 pub(crate) struct EncodedJournalFrame {
     kind: JournalFrameKind,
     bytes: Arc<[u8]>,
+    /// Deterministic LZ4 block payload (`ADR-0435`) strictly when shorter than
+    /// `bytes`; `None` stores `bytes` uncompressed.
+    physical_payload: Option<Arc<[u8]>>,
     frame_hash: [u8; HASH_BYTES],
     transition_count: u16,
     command_count: u16,
@@ -3444,6 +3462,26 @@ impl EncodedJournalFrame {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Physical extent payload bytes and closed codec tag (`ADR-0435`).
+    pub(crate) fn physical_payload_bytes(&self) -> (&[u8], u8) {
+        match &self.physical_payload {
+            Some(compressed) => (compressed, EXTENT_FRAME_CODEC_LZ4_BLOCK_V1),
+            None => (&self.bytes, EXTENT_FRAME_CODEC_UNCOMPRESSED),
+        }
+    }
+
+    /// Byte length of the physical payload written into an extent frame.
+    pub(crate) fn physical_payload_len(&self) -> usize {
+        self.physical_payload
+            .as_deref()
+            .map_or(self.bytes.len(), |payload| payload.len())
+    }
+
+    /// Aligned physical frame bytes occupied inside an extent.
+    pub(crate) fn physical_frame_bytes(&self) -> Option<usize> {
+        extent_frame_bytes(self.physical_payload_len())
     }
 
     pub(crate) fn frame_hash(&self) -> [u8; HASH_BYTES] {
@@ -3483,6 +3521,13 @@ impl EncodedJournalFrame {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only encode_into_for_extent runs in production; struct fields are read by journal tests"
+    )
+)]
 struct EncodedExtentFrame {
     bytes: Vec<u8>,
     position: usize,
@@ -3498,20 +3543,35 @@ impl EncodedExtentFrame {
         Self::encode_for_extent(generation, position, EXTENT_DATA_BYTES, logical)
     }
 
+    #[cfg(test)]
     fn encode_for_extent(
         generation: u64,
         position: usize,
         extent_data_bytes: usize,
         logical: &EncodedJournalFrame,
     ) -> Result<Self, JournalIoError> {
+        let mut bytes = Vec::new();
+        Self::encode_into_for_extent(generation, position, extent_data_bytes, logical, &mut bytes)?;
+        Ok(Self { bytes, position })
+    }
+
+    fn encode_into_for_extent(
+        generation: u64,
+        position: usize,
+        extent_data_bytes: usize,
+        logical: &EncodedJournalFrame,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, JournalIoError> {
         if generation == 0
             || position < EXTENT_DATA_OFFSET
             || !position.is_multiple_of(EXTENT_FRAME_ALIGNMENT)
         {
             return Err(JournalIoError::Corrupt);
         }
-        let encoded_len = logical.as_bytes().len();
-        let padded_len = extent_frame_bytes(encoded_len).ok_or(JournalIoError::Capacity)?;
+        let (payload, codec) = logical.physical_payload_bytes();
+        let stored_len = payload.len();
+        let uncompressed_len = logical.as_bytes().len();
+        let padded_len = extent_frame_bytes(stored_len).ok_or(JournalIoError::Capacity)?;
         let file_bytes = extent_file_bytes(extent_data_bytes);
         if padded_len > extent_data_bytes
             || position
@@ -3521,32 +3581,36 @@ impl EncodedExtentFrame {
         {
             return Err(JournalIoError::Capacity);
         }
-        let encoded_len_u32 = u32::try_from(encoded_len).map_err(|_| JournalIoError::Capacity)?;
+        let stored_len_u32 = u32::try_from(stored_len).map_err(|_| JournalIoError::Capacity)?;
+        let uncompressed_len_u32 =
+            u32::try_from(uncompressed_len).map_err(|_| JournalIoError::Capacity)?;
         let padded_len_u32 = u32::try_from(padded_len).map_err(|_| JournalIoError::Capacity)?;
         let position_u64 = u64::try_from(position).map_err(|_| JournalIoError::Capacity)?;
-        let mut bytes = vec![0_u8; padded_len];
+        let header_bytes_u16 =
+            u16::try_from(EXTENT_FRAME_HEADER_BYTES).map_err(|_| JournalIoError::Capacity)?;
+        let start = out.len();
+        out.resize(start + padded_len, 0);
+        let bytes = &mut out[start..start + padded_len];
         bytes[..8].copy_from_slice(&EXTENT_FRAME_MAGIC);
-        bytes[8..10].copy_from_slice(&EXTENT_FRAME_VERSION.to_be_bytes());
-        bytes[10..12].copy_from_slice(
-            &u16::try_from(EXTENT_FRAME_HEADER_BYTES)
-                .expect("physical frame header is bounded")
-                .to_be_bytes(),
-        );
+        bytes[8..10].copy_from_slice(&EXTENT_FRAME_VERSION_V4.to_be_bytes());
+        bytes[10..12].copy_from_slice(&header_bytes_u16.to_be_bytes());
         bytes[12..20].copy_from_slice(&generation.to_be_bytes());
         bytes[20..28].copy_from_slice(&position_u64.to_be_bytes());
-        bytes[28..32].copy_from_slice(&encoded_len_u32.to_be_bytes());
+        bytes[28..32].copy_from_slice(&stored_len_u32.to_be_bytes());
         bytes[32..36].copy_from_slice(&padded_len_u32.to_be_bytes());
         bytes[36..68].copy_from_slice(&logical.frame_hash());
-        bytes[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + encoded_len]
-            .copy_from_slice(logical.as_bytes());
+        bytes[100] = codec;
+        bytes[101..105].copy_from_slice(&uncompressed_len_u32.to_be_bytes());
+        bytes[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + stored_len]
+            .copy_from_slice(payload);
         let footer = padded_len - EXTENT_FRAME_FOOTER_BYTES;
         bytes[footer..footer + 8].copy_from_slice(&EXTENT_FRAME_FOOTER_MAGIC);
         bytes[footer + 8..footer + 16].copy_from_slice(&generation.to_be_bytes());
         bytes[footer + 16..footer + 24].copy_from_slice(&position_u64.to_be_bytes());
         bytes[footer + 24..footer + 56].copy_from_slice(&logical.frame_hash());
-        let checksum = extent_frame_checksum(&bytes);
+        let checksum = extent_frame_checksum(bytes);
         bytes[68..100].copy_from_slice(&checksum);
-        Ok(Self { bytes, position })
+        Ok(padded_len)
     }
 }
 
@@ -3960,6 +4024,7 @@ fn journal_worker(
     let hold_enabled = std::env::var_os("RIFFDB_TEST_DISABLE_TRANSITION_HOLD").is_none();
     #[cfg(not(feature = "test-fixtures"))]
     let hold_enabled = true;
+    let mut coalesced = Vec::new();
     loop {
         let first = match deferred.take() {
             Some(value) => value,
@@ -4023,24 +4088,25 @@ fn journal_worker(
             crate::outbox_frame_census::FRAMES.transition_hold(waited);
         }
         let encode_started = Instant::now();
-        let mut physical = Vec::with_capacity(batch.len());
+        let batch_start = next_position;
+        coalesced.clear();
         let mut encode_error = None;
         for submission in &batch {
-            match EncodedExtentFrame::encode_for_extent(
+            match EncodedExtentFrame::encode_into_for_extent(
                 generation,
                 next_position,
                 state.header.data_bytes,
                 &submission.frame,
+                &mut coalesced,
             ) {
-                Ok(frame) => {
-                    next_position = match next_position.checked_add(frame.bytes.len()) {
+                Ok(padded_len) => {
+                    next_position = match next_position.checked_add(padded_len) {
                         Some(position) => position,
                         None => {
                             encode_error = Some(JournalIoError::Capacity);
                             break;
                         }
                     };
-                    physical.push(frame);
                 }
                 Err(error) => {
                     encode_error = Some(error);
@@ -4048,31 +4114,26 @@ fn journal_worker(
                 }
             }
         }
-        let encode_elapsed = encode_started.elapsed();
         let tail_position = next_position;
+        if encode_error.is_none() && tail_position < file_bytes {
+            // A recycled extent can retain an older, differently sized
+            // frame beyond this generation's shorter suffix. Seal one
+            // zero header at the new tail in the same coalesced write and
+            // durability fence so recovery cannot mistake stale frame
+            // interior bytes for a torn current-generation frame.
+            coalesced.extend_from_slice(&[0_u8; EXTENT_FRAME_HEADER_BYTES]);
+        }
+        let encode_elapsed = encode_started.elapsed();
         let write_started = Instant::now();
         let positional_write = if let Some(error) = encode_error {
             Err(error)
         } else {
-            physical
-                .iter()
-                .try_for_each(|frame| {
-                    file.write_all_at(&frame.bytes, frame.position)
-                        .map_err(|error| classify_journal_write_error(&error))
-                })
-                .and_then(|()| {
-                    // A recycled extent can retain an older, differently sized
-                    // frame beyond this generation's shorter suffix. Seal one
-                    // zero header at the new tail in the same durability fence
-                    // so recovery cannot mistake stale frame interior bytes for
-                    // a torn current-generation frame.
-                    if tail_position < file_bytes {
-                        file.write_all_at(&[0_u8; EXTENT_FRAME_HEADER_BYTES], tail_position)
-                            .map_err(|error| classify_journal_write_error(&error))?;
-                    }
-                    Ok(())
-                })
+            file.write_all_at(&coalesced, batch_start)
+                .map_err(|error| classify_journal_write_error(&error))
         };
+        if coalesced.capacity() > 1024 * 1024 {
+            coalesced = Vec::new();
+        }
         let write_elapsed = write_started.elapsed();
         #[cfg(feature = "test-fixtures")]
         if let Some(controller) = &controller {
@@ -5318,21 +5379,31 @@ fn prepare_recycled_extent_with_media_and_capacity(
     // Preserve already allocated frame blocks. Only the trimmed tail needs
     // allocation, on the background preparation thread, never the writer. A
     // recycled extent's shorter fill is paced like a fresh one.
-    let zeros = [0_u8; 64 * 1024];
     let mut offset = length.min(full);
     let first = offset;
     let mut pace = PreparationPace::begin(media, path, pacing, full - first)?;
-    let mut unsynced = 0_usize;
-    while offset < full {
-        let bytes = zeros.len().min(full - offset);
-        file.write_all_at(&zeros[..bytes], offset)
-            .map_err(|_| JournalIoError::Io)?;
-        offset += bytes;
-        unsynced += bytes;
-        if unsynced >= EXTENT_ZERO_FILL_SYNC_BYTES {
-            file.sync_data().map_err(|_| JournalIoError::Io)?;
-            unsynced = 0;
-            pace.chunk_synced(offset - first);
+    let preallocated = if offset < full {
+        let offset_u64 = u64::try_from(offset).map_err(|_| JournalIoError::Corrupt)?;
+        let len_u64 = u64::try_from(full - offset).map_err(|_| JournalIoError::Corrupt)?;
+        file.preallocate(offset_u64, len_u64)
+            .map_err(|error| classify_journal_write_error(&error))?
+    } else {
+        true
+    };
+    if !preallocated {
+        let zeros = [0_u8; 64 * 1024];
+        let mut unsynced = 0_usize;
+        while offset < full {
+            let bytes = zeros.len().min(full - offset);
+            file.write_all_at(&zeros[..bytes], offset)
+                .map_err(|_| JournalIoError::Io)?;
+            offset += bytes;
+            unsynced += bytes;
+            if unsynced >= EXTENT_ZERO_FILL_SYNC_BYTES {
+                file.sync_data().map_err(|_| JournalIoError::Io)?;
+                unsynced = 0;
+                pace.chunk_synced(offset - first);
+            }
         }
     }
     file.set_len(u64::try_from(full).map_err(|_| JournalIoError::Corrupt)?)
@@ -5465,10 +5536,42 @@ fn create_extent_file_with_media(
     let mut file = media
         .create_new_read_write(path)
         .map_err(|_| JournalIoError::Io)?;
-    let zeroes = vec![0_u8; 1024 * 1024];
     let total = extent_file_bytes(header.data_bytes);
-    let mut remaining = total;
+    let total_u64 = u64::try_from(total).map_err(|_| JournalIoError::Capacity)?;
     let mut pace = PreparationPace::begin(media, path, pacing, total)?;
+    let preallocated = match file.preallocate(0, total_u64) {
+        Ok(value) => value,
+        Err(error) => {
+            drop(file);
+            let _ = media.remove_file(path);
+            return Err(classify_journal_write_error(&error));
+        }
+    };
+    if preallocated {
+        // Reserve physical blocks without writing zeros, then seal the initial
+        // 128-byte zero-header tail sentinel at `EXTENT_DATA_OFFSET` before
+        // syncing the extent header (`ADR-0435` Decision 3).
+        if let Err(error) = file
+            .write_all_at(&[0_u8; EXTENT_FRAME_HEADER_BYTES], EXTENT_DATA_OFFSET)
+            .and_then(|()| file.sync_data())
+        {
+            drop(file);
+            let _ = media.remove_file(path);
+            return Err(classify_journal_write_error(&error));
+        }
+        pace.before_header();
+        if let Err(error) = file
+            .write_all_at(&header.encode(), 0)
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = media.remove_file(path);
+            return Err(classify_journal_write_error(&error));
+        }
+        return sync_parent_with_media(media, path);
+    }
+    let zeroes = vec![0_u8; 1024 * 1024];
+    let mut remaining = total;
     let mut unsynced = 0_usize;
     while remaining != 0 {
         let count = remaining.min(zeroes.len());
@@ -5761,20 +5864,98 @@ struct ExtentWalkResult {
     footer: bool,
 }
 
-/// Validates one complete padded physical frame read at `position` of an
-/// extent of `generation`. `None` means its footer is not current: a torn tail.
-fn decode_physical_frame(
-    physical: &[u8],
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ParsedPhysicalFrameHeader {
+    stored_len: usize,
+    padded_len: usize,
+    codec: u8,
+    uncompressed_len: usize,
+}
+
+fn parse_physical_frame_header(
+    header: &[u8],
+    expected_generation: u64,
+    expected_position: usize,
+) -> Result<ParsedPhysicalFrameHeader, JournalIoError> {
+    if header.len() < EXTENT_FRAME_HEADER_BYTES || header[..8] != EXTENT_FRAME_MAGIC {
+        return Err(JournalIoError::Corrupt);
+    }
+    let version = read_u16(header, 8).map_err(|_| JournalIoError::Corrupt)?;
+    let header_bytes = usize::from(read_u16(header, 10).map_err(|_| JournalIoError::Corrupt)?);
+    let generation = read_u64(header, 12).map_err(|_| JournalIoError::Corrupt)?;
+    let position = usize::try_from(read_u64(header, 20).map_err(|_| JournalIoError::Corrupt)?)
+        .map_err(|_| JournalIoError::Corrupt)?;
+    if header_bytes != EXTENT_FRAME_HEADER_BYTES
+        || generation != expected_generation
+        || position != expected_position
+    {
+        return Err(JournalIoError::Corrupt);
+    }
+    let stored_len = usize::try_from(read_u32(header, 28).map_err(|_| JournalIoError::Corrupt)?)
+        .map_err(|_| JournalIoError::Corrupt)?;
+    let padded_len = usize::try_from(read_u32(header, 32).map_err(|_| JournalIoError::Corrupt)?)
+        .map_err(|_| JournalIoError::Corrupt)?;
+    let minimum = EXTENT_FRAME_HEADER_BYTES
+        .checked_add(stored_len)
+        .and_then(|value| value.checked_add(EXTENT_FRAME_FOOTER_BYTES))
+        .ok_or(JournalIoError::Corrupt)?;
+    if stored_len == 0
+        || stored_len > MAX_JOURNAL_FRAME_BYTES
+        || padded_len < minimum
+        || !padded_len.is_multiple_of(EXTENT_FRAME_ALIGNMENT)
+    {
+        return Err(JournalIoError::Corrupt);
+    }
+    match version {
+        EXTENT_FRAME_VERSION_V3 => Ok(ParsedPhysicalFrameHeader {
+            stored_len,
+            padded_len,
+            codec: EXTENT_FRAME_CODEC_UNCOMPRESSED,
+            uncompressed_len: stored_len,
+        }),
+        EXTENT_FRAME_VERSION_V4 => {
+            let codec = header[100];
+            let uncompressed_len =
+                usize::try_from(read_u32(header, 101).map_err(|_| JournalIoError::Corrupt)?)
+                    .map_err(|_| JournalIoError::Corrupt)?;
+            if uncompressed_len == 0 || uncompressed_len > MAX_JOURNAL_FRAME_BYTES {
+                return Err(JournalIoError::Corrupt);
+            }
+            match codec {
+                EXTENT_FRAME_CODEC_UNCOMPRESSED if stored_len == uncompressed_len => {}
+                EXTENT_FRAME_CODEC_LZ4_BLOCK_V1 if stored_len < uncompressed_len => {}
+                _ => return Err(JournalIoError::Corrupt),
+            }
+            Ok(ParsedPhysicalFrameHeader {
+                stored_len,
+                padded_len,
+                codec,
+                uncompressed_len,
+            })
+        }
+        _ => Err(JournalIoError::Corrupt),
+    }
+}
+
+/// Validates a complete padded physical frame (V3 or V4) and returns its
+/// uncompressed logical frame bytes (`Ok(None)` when the footer is not current).
+fn extract_physical_frame_logical<'a>(
+    physical: &'a [u8],
     generation: u64,
     position: usize,
-    encoded_len: usize,
-    proven: Option<&[u8; HASH_BYTES]>,
-    retain_mutations: bool,
-) -> Result<Option<(JournalFrame, [u8; HASH_BYTES])>, JournalIoError> {
+    stored_len: usize,
+    verify_padding: bool,
+    verify_checksum: bool,
+    scratch: &'a mut Vec<u8>,
+) -> Result<Option<&'a [u8]>, JournalIoError> {
+    let parsed = parse_physical_frame_header(physical, generation, position)?;
+    if parsed.stored_len != stored_len || parsed.padded_len != physical.len() {
+        return Err(JournalIoError::Corrupt);
+    }
     let padded_len = physical.len();
     let frame_footer = padded_len
         .checked_sub(EXTENT_FRAME_FOOTER_BYTES)
-        .filter(|footer| *footer >= EXTENT_FRAME_HEADER_BYTES + encoded_len)
+        .filter(|footer| *footer >= EXTENT_FRAME_HEADER_BYTES + stored_len)
         .ok_or(JournalIoError::Corrupt)?;
     let footer_is_current = physical[frame_footer..frame_footer + 8] == EXTENT_FRAME_FOOTER_MAGIC
         && read_u64(physical, frame_footer + 8).ok() == Some(generation)
@@ -5787,18 +5968,65 @@ fn decode_physical_frame(
     if !footer_is_current {
         return Ok(None);
     }
-    if physical[100..EXTENT_FRAME_HEADER_BYTES]
-        .iter()
-        .any(|byte| *byte != 0)
-        || physical[EXTENT_FRAME_HEADER_BYTES + encoded_len..frame_footer]
+    let version = read_u16(physical, 8).map_err(|_| JournalIoError::Corrupt)?;
+    let reserved_start = if version == EXTENT_FRAME_VERSION_V4 {
+        105
+    } else {
+        100
+    };
+    if verify_padding
+        && (physical[reserved_start..EXTENT_FRAME_HEADER_BYTES]
             .iter()
             .any(|byte| *byte != 0)
-        || ((proven.is_none() || cfg!(test))
-            && extent_frame_checksum(physical).as_slice() != &physical[68..100])
+            || physical[EXTENT_FRAME_HEADER_BYTES + stored_len..frame_footer]
+                .iter()
+                .any(|byte| *byte != 0))
     {
         return Err(JournalIoError::Corrupt);
     }
-    let logical = &physical[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + encoded_len];
+    if verify_checksum && extent_frame_checksum(physical).as_slice() != &physical[68..100] {
+        return Err(JournalIoError::Corrupt);
+    }
+    let stored = &physical[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + stored_len];
+    match parsed.codec {
+        EXTENT_FRAME_CODEC_UNCOMPRESSED => Ok(Some(stored)),
+        EXTENT_FRAME_CODEC_LZ4_BLOCK_V1 => {
+            crate::journal_lz4::decompress_block_into(
+                stored,
+                parsed.uncompressed_len,
+                MAX_JOURNAL_FRAME_BYTES,
+                scratch,
+            )
+            .map_err(|_| JournalIoError::Corrupt)?;
+            Ok(Some(scratch.as_slice()))
+        }
+        _ => Err(JournalIoError::Corrupt),
+    }
+}
+
+/// Validates one complete padded physical frame read at `position` of an
+/// extent of `generation`. `None` means its footer is not current: a torn tail.
+fn decode_physical_frame(
+    physical: &[u8],
+    generation: u64,
+    position: usize,
+    encoded_len: usize,
+    proven: Option<&[u8; HASH_BYTES]>,
+    retain_mutations: bool,
+) -> Result<Option<(JournalFrame, [u8; HASH_BYTES])>, JournalIoError> {
+    let mut scratch = Vec::new();
+    let Some(logical) = extract_physical_frame_logical(
+        physical,
+        generation,
+        position,
+        encoded_len,
+        true,
+        proven.is_none() || cfg!(test),
+        &mut scratch,
+    )?
+    else {
+        return Ok(None);
+    };
     let admitted = if proven.is_none() {
         recovery_memory::admit_physical_recovery(
             logical,
@@ -5875,39 +6103,22 @@ fn decode_physical_history_summary(
     encoded_len: usize,
     frame_hash: &[u8; HASH_BYTES],
 ) -> Result<Option<(crate::changelog_v3::ValidatedReceiptSummaryV3, DatabaseId)>, JournalIoError> {
-    let padded_len = physical.len();
-    let frame_footer = padded_len
-        .checked_sub(EXTENT_FRAME_FOOTER_BYTES)
-        .filter(|footer| *footer >= EXTENT_FRAME_HEADER_BYTES + encoded_len)
-        .ok_or(JournalIoError::Corrupt)?;
-    let footer_is_current = physical[frame_footer..frame_footer + 8] == EXTENT_FRAME_FOOTER_MAGIC
-        && read_u64(physical, frame_footer + 8).ok() == Some(generation)
-        && usize::try_from(read_u64(physical, frame_footer + 16).unwrap_or(0)).ok()
-            == Some(position)
-        && physical[frame_footer + 24..frame_footer + 56] == physical[36..68]
-        && physical[frame_footer + 56..frame_footer + 64]
-            .iter()
-            .all(|byte| *byte == 0);
-    if !footer_is_current {
-        return Ok(None);
-    }
-    if physical[100..EXTENT_FRAME_HEADER_BYTES]
-        .iter()
-        .any(|byte| *byte != 0)
-        || physical[EXTENT_FRAME_HEADER_BYTES + encoded_len..frame_footer]
-            .iter()
-            .any(|byte| *byte != 0)
-    {
-        return Err(JournalIoError::Corrupt);
-    }
-    #[cfg(test)]
-    if extent_frame_checksum(physical).as_slice() != &physical[68..100] {
-        return Err(JournalIoError::Corrupt);
-    }
     if frame_hash.as_slice() != &physical[36..68] {
         return Err(JournalIoError::Corrupt);
     }
-    let logical = &physical[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + encoded_len];
+    let mut scratch = Vec::new();
+    let Some(logical) = extract_physical_frame_logical(
+        physical,
+        generation,
+        position,
+        encoded_len,
+        true,
+        cfg!(test),
+        &mut scratch,
+    )?
+    else {
+        return Ok(None);
+    };
     let (frame_db, summary) = JournalFrame::decode_proven_history_summary(logical, frame_hash)
         .map_err(|_| JournalIoError::Corrupt)?;
     Ok(Some((summary, frame_db)))
@@ -5933,23 +6144,14 @@ pub(crate) fn read_retained_frame_from_with_cached_fs(
         physical_buf.resize(placement.padded_len, 0);
         let physical = physical_buf.as_mut_slice();
         if read_exact_at(file, physical, placement.position).is_ok()
-            && physical[..8] == EXTENT_FRAME_MAGIC
-            && read_u64(physical, 12).ok() == Some(generation)
-            && read_u16(physical, 8).ok() == Some(EXTENT_FRAME_VERSION)
-            && usize::try_from(read_u64(physical, 20).unwrap_or(0)).ok() == Some(placement.position)
-            && usize::try_from(read_u32(physical, 32).unwrap_or(0)).ok()
-                == Some(placement.padded_len)
-            && let Ok(raw_encoded_len) = read_u32(physical, 28)
-            && let Ok(encoded_len) = usize::try_from(raw_encoded_len)
-            && let Some(logical_end) = EXTENT_FRAME_HEADER_BYTES.checked_add(encoded_len)
-            && physical
-                .get(EXTENT_FRAME_HEADER_BYTES..logical_end)
-                .is_some()
+            && let Ok(parsed) =
+                parse_physical_frame_header(physical, generation, placement.position)
+            && parsed.padded_len == placement.padded_len
             && let Ok(Some((summary, frame_db))) = decode_physical_history_summary(
                 physical,
                 generation,
                 placement.position,
-                encoded_len,
+                parsed.stored_len,
                 &placement.frame_hash,
             )
             && frame_db == database_id
@@ -5985,32 +6187,15 @@ pub(crate) fn read_retained_frame_from_with_cached_fs(
         let physical = physical_buf.as_mut_slice();
         file.read_exact_at(physical, placement.position)
             .map_err(|_| JournalIoError::Corrupt)?;
-        if physical[..8] != EXTENT_FRAME_MAGIC
-            || read_u64(physical, 12).ok() != Some(generation)
-            || read_u16(physical, 8).ok() != Some(EXTENT_FRAME_VERSION)
-            || usize::try_from(read_u64(physical, 20).unwrap_or(0)).ok() != Some(placement.position)
-            || usize::try_from(read_u32(physical, 32).unwrap_or(0)).ok()
-                != Some(placement.padded_len)
-        {
-            return Err(JournalIoError::Corrupt);
-        }
-        let encoded_len =
-            usize::try_from(read_u32(physical, 28).map_err(|_| JournalIoError::Corrupt)?)
-                .map_err(|_| JournalIoError::Corrupt)?;
-        let logical_end = EXTENT_FRAME_HEADER_BYTES
-            .checked_add(encoded_len)
-            .ok_or(JournalIoError::Corrupt)?;
-        if physical
-            .get(EXTENT_FRAME_HEADER_BYTES..logical_end)
-            .is_none()
-        {
+        let parsed = parse_physical_frame_header(physical, generation, placement.position)?;
+        if parsed.padded_len != placement.padded_len {
             return Err(JournalIoError::Corrupt);
         }
         let (summary, frame_db) = decode_physical_history_summary(
             physical,
             generation,
             placement.position,
-            encoded_len,
+            parsed.stored_len,
             &placement.frame_hash,
         )?
         .ok_or(JournalIoError::Corrupt)?;
@@ -6065,39 +6250,10 @@ pub(crate) fn read_retained_commits_value_from_with_media(
         placement,
         generation,
         |_| Ok(()),
-        |physical, encoded_len, verified_sealed| {
-            let padded_len = physical.len();
-            let frame_footer = padded_len
-                .checked_sub(EXTENT_FRAME_FOOTER_BYTES)
-                .filter(|footer| *footer >= EXTENT_FRAME_HEADER_BYTES + encoded_len)
-                .ok_or(JournalIoError::Corrupt)?;
-            let footer_is_current = physical[frame_footer..frame_footer + 8]
-                == EXTENT_FRAME_FOOTER_MAGIC
-                && read_u64(physical, frame_footer + 8).ok() == Some(generation)
-                && usize::try_from(read_u64(physical, frame_footer + 16).unwrap_or(0)).ok()
-                    == Some(placement.position)
-                && physical[frame_footer + 24..frame_footer + 56] == physical[36..68]
-                && physical[frame_footer + 56..frame_footer + 64]
-                    .iter()
-                    .all(|byte| *byte == 0);
-            if !footer_is_current {
-                return Ok(None);
-            }
-            if physical[100..EXTENT_FRAME_HEADER_BYTES]
-                .iter()
-                .any(|byte| *byte != 0)
-                || physical[EXTENT_FRAME_HEADER_BYTES + encoded_len..frame_footer]
-                    .iter()
-                    .any(|byte| *byte != 0)
-            {
+        |physical, logical, verified_sealed| {
+            if placement.frame_hash.as_slice() != &physical[36..68] {
                 return Err(JournalIoError::Corrupt);
             }
-            #[cfg(test)]
-            if extent_frame_checksum(physical).as_slice() != &physical[68..100] {
-                return Err(JournalIoError::Corrupt);
-            }
-            let logical =
-                &physical[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + encoded_len];
             let (frame_db, value) = JournalFrame::decode_proven_commits_value_with_options(
                 logical,
                 &placement.frame_hash,
@@ -6105,9 +6261,6 @@ pub(crate) fn read_retained_commits_value_from_with_media(
                 verified_sealed,
             )
             .map_err(|_| JournalIoError::Corrupt)?;
-            if placement.frame_hash.as_slice() != &physical[36..68] {
-                return Err(JournalIoError::Corrupt);
-            }
             Ok(Some((value, placement.frame_hash, frame_db)))
         },
     )
@@ -6149,48 +6302,16 @@ pub(crate) fn read_retained_history_summary_from_with_media(
         placement,
         generation,
         |_| Ok(()),
-        |physical, encoded_len, verified_sealed| {
-            let padded_len = physical.len();
-            let frame_footer = padded_len
-                .checked_sub(EXTENT_FRAME_FOOTER_BYTES)
-                .filter(|footer| *footer >= EXTENT_FRAME_HEADER_BYTES + encoded_len)
-                .ok_or(JournalIoError::Corrupt)?;
-            let footer_is_current = physical[frame_footer..frame_footer + 8]
-                == EXTENT_FRAME_FOOTER_MAGIC
-                && read_u64(physical, frame_footer + 8).ok() == Some(generation)
-                && usize::try_from(read_u64(physical, frame_footer + 16).unwrap_or(0)).ok()
-                    == Some(placement.position)
-                && physical[frame_footer + 24..frame_footer + 56] == physical[36..68]
-                && physical[frame_footer + 56..frame_footer + 64]
-                    .iter()
-                    .all(|byte| *byte == 0);
-            if !footer_is_current {
-                return Ok(None);
-            }
-            if physical[100..EXTENT_FRAME_HEADER_BYTES]
-                .iter()
-                .any(|byte| *byte != 0)
-                || physical[EXTENT_FRAME_HEADER_BYTES + encoded_len..frame_footer]
-                    .iter()
-                    .any(|byte| *byte != 0)
-            {
+        |physical, logical, verified_sealed| {
+            if placement.frame_hash.as_slice() != &physical[36..68] {
                 return Err(JournalIoError::Corrupt);
             }
-            #[cfg(test)]
-            if extent_frame_checksum(physical).as_slice() != &physical[68..100] {
-                return Err(JournalIoError::Corrupt);
-            }
-            let logical =
-                &physical[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + encoded_len];
             let (frame_db, summary) = JournalFrame::decode_proven_history_summary_with_options(
                 logical,
                 &placement.frame_hash,
                 verified_sealed,
             )
             .map_err(|_| JournalIoError::Corrupt)?;
-            if placement.frame_hash.as_slice() != &physical[36..68] {
-                return Err(JournalIoError::Corrupt);
-            }
             Ok(Some((summary, placement.frame_hash, frame_db)))
         },
     )
@@ -6307,40 +6428,11 @@ pub(crate) fn copy_retained_logical_frame_from_with_media(
         placement,
         generation,
         |_| Ok(()),
-        |physical, encoded_len, verified_sealed| {
+        |physical, logical, verified_sealed| {
             out.truncate(start_len);
-            let padded_len = physical.len();
-            let frame_footer = padded_len
-                .checked_sub(EXTENT_FRAME_FOOTER_BYTES)
-                .filter(|footer| *footer >= EXTENT_FRAME_HEADER_BYTES + encoded_len)
-                .ok_or(JournalIoError::Corrupt)?;
-            let footer_is_current = physical[frame_footer..frame_footer + 8]
-                == EXTENT_FRAME_FOOTER_MAGIC
-                && read_u64(physical, frame_footer + 8).ok() == Some(generation)
-                && usize::try_from(read_u64(physical, frame_footer + 16).unwrap_or(0)).ok()
-                    == Some(placement.position)
-                && physical[frame_footer + 24..frame_footer + 56] == physical[36..68]
-                && physical[frame_footer + 56..frame_footer + 64]
-                    .iter()
-                    .all(|byte| *byte == 0);
-            if !footer_is_current {
-                return Ok(None);
-            }
-            if (!verified_sealed || cfg!(test))
-                && (physical[100..EXTENT_FRAME_HEADER_BYTES]
-                    .iter()
-                    .any(|byte| *byte != 0)
-                    || physical[EXTENT_FRAME_HEADER_BYTES + encoded_len..frame_footer]
-                        .iter()
-                        .any(|byte| *byte != 0))
-            {
-                return Err(JournalIoError::Corrupt);
-            }
             if placement.frame_hash.as_slice() != &physical[36..68] {
                 return Err(JournalIoError::Corrupt);
             }
-            let logical =
-                &physical[EXTENT_FRAME_HEADER_BYTES..EXTENT_FRAME_HEADER_BYTES + encoded_len];
             let frame_db = read_array::<16>(logical, 10)
                 .ok()
                 .and_then(|bytes| DatabaseId::from_bytes(bytes).ok())
@@ -6410,19 +6502,14 @@ fn read_retained_frame_from_with_admission<R>(
         placement,
         generation,
         admit,
-        |physical, encoded_len, _verified_sealed| {
-            Ok(decode_physical_frame(
-                physical,
-                generation,
-                placement.position,
-                encoded_len,
-                Some(&placement.frame_hash),
-                true,
-            )?
-            .map(|(frame, frame_hash)| {
-                let db = frame.database_id();
-                (frame, frame_hash, db)
-            }))
+        |physical, logical, _verified_sealed| {
+            if placement.frame_hash.as_slice() != &physical[36..68] {
+                return Err(JournalIoError::Corrupt);
+            }
+            let frame = JournalFrame::decode_proven(logical, &placement.frame_hash)
+                .map_err(|_| JournalIoError::Corrupt)?;
+            let db = frame.database_id();
+            Ok(Some((frame, placement.frame_hash, db)))
         },
     )
 }
@@ -6436,7 +6523,7 @@ fn read_retained_frame_from_with_decoder<R, T>(
     mut admit: impl FnMut(&[u8]) -> Result<R, JournalIoError>,
     mut decode: impl FnMut(
         &[u8],
-        usize,
+        &[u8],
         bool,
     ) -> Result<Option<(T, [u8; HASH_BYTES], DatabaseId)>, JournalIoError>,
 ) -> Result<(T, R), JournalIoError> {
@@ -6548,34 +6635,32 @@ fn read_retained_frame_from_with_decoder<R, T>(
             return_scratch(physical);
             return Err(JournalIoError::Corrupt);
         }
-        if physical[..8] != EXTENT_FRAME_MAGIC
-            || read_u64(&physical, 12).ok() != Some(generation)
-            || read_u16(&physical, 8).ok() != Some(EXTENT_FRAME_VERSION)
-            || usize::try_from(read_u64(&physical, 20).unwrap_or(0)).ok()
-                != Some(placement.position)
-            || usize::try_from(read_u32(&physical, 32).unwrap_or(0)).ok()
-                != Some(placement.padded_len)
-        {
-            return_scratch(physical);
-            return Err(JournalIoError::Corrupt);
-        }
-        let encoded_len = match read_u32(&physical, 28)
-            .ok()
-            .and_then(|v| usize::try_from(v).ok())
-        {
-            Some(v) => v,
-            None => {
+        let parsed = match parse_physical_frame_header(&physical, generation, placement.position) {
+            Ok(parsed) if parsed.padded_len == placement.padded_len => parsed,
+            _ => {
                 return_scratch(physical);
                 return Err(JournalIoError::Corrupt);
             }
         };
-        let Some(logical_end) = EXTENT_FRAME_HEADER_BYTES.checked_add(encoded_len) else {
-            return_scratch(physical);
-            return Err(JournalIoError::Corrupt);
-        };
-        let Some(logical) = physical.get(EXTENT_FRAME_HEADER_BYTES..logical_end) else {
-            return_scratch(physical);
-            return Err(JournalIoError::Corrupt);
+        let mut logical_scratch = Vec::new();
+        let logical = match extract_physical_frame_logical(
+            &physical,
+            generation,
+            placement.position,
+            parsed.stored_len,
+            !verified_sealed || cfg!(test),
+            cfg!(test),
+            &mut logical_scratch,
+        ) {
+            Ok(Some(logical)) => logical,
+            Ok(None) => {
+                return_scratch(physical);
+                return Err(JournalIoError::Corrupt);
+            }
+            Err(err) => {
+                return_scratch(physical);
+                return Err(err);
+            }
         };
         let admitted = match admit(logical) {
             Ok(admitted) => admitted,
@@ -6585,7 +6670,7 @@ fn read_retained_frame_from_with_decoder<R, T>(
             }
         };
         let (decoded, frame_hash, frame_database_id) =
-            match decode(&physical, encoded_len, verified_sealed) {
+            match decode(&physical, logical, verified_sealed) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
                     return_scratch(physical);
@@ -6672,35 +6757,14 @@ fn walk_extent_frames_with_limits(
         if generation < extent.generation {
             break;
         }
-        if generation != extent.generation
-            || read_u16(&physical_header, 8).map_err(|_| JournalIoError::Corrupt)?
-                != EXTENT_FRAME_VERSION
-            || usize::from(read_u16(&physical_header, 10).map_err(|_| JournalIoError::Corrupt)?)
-                != EXTENT_FRAME_HEADER_BYTES
-            || usize::try_from(read_u64(&physical_header, 20).map_err(|_| JournalIoError::Corrupt)?)
-                .ok()
-                != Some(position)
-        {
-            return Err(JournalIoError::Corrupt);
-        }
-        let encoded_len =
-            usize::try_from(read_u32(&physical_header, 28).map_err(|_| JournalIoError::Corrupt)?)
-                .map_err(|_| JournalIoError::Corrupt)?;
-        let padded_len =
-            usize::try_from(read_u32(&physical_header, 32).map_err(|_| JournalIoError::Corrupt)?)
-                .map_err(|_| JournalIoError::Corrupt)?;
-        let minimum = EXTENT_FRAME_HEADER_BYTES
-            .checked_add(encoded_len)
-            .and_then(|value| value.checked_add(EXTENT_FRAME_FOOTER_BYTES))
-            .ok_or(JournalIoError::Corrupt)?;
-        if encoded_len == 0
-            || encoded_len > MAX_JOURNAL_FRAME_BYTES
-            || padded_len < minimum
-            || padded_len % EXTENT_FRAME_ALIGNMENT != 0
-            || position
-                .checked_add(padded_len)
-                .filter(|end| *end <= file_bytes)
-                .is_none()
+        let parsed = parse_physical_frame_header(&physical_header, extent.generation, position)?;
+        let stored_len = parsed.stored_len;
+        let encoded_len = parsed.uncompressed_len;
+        let padded_len = parsed.padded_len;
+        if position
+            .checked_add(padded_len)
+            .filter(|end| *end <= file_bytes)
+            .is_none()
         {
             return Err(JournalIoError::Corrupt);
         }
@@ -6712,7 +6776,7 @@ fn walk_extent_frames_with_limits(
                 || encoded_byte_count
                     .checked_add(encoded_len)
                     .is_none_or(|bytes| bytes > SOURCE_SUFFIX_BYTES)
-                || extent_frame_bytes(encoded_len).is_none_or(|maximum| padded_len > maximum))
+                || extent_frame_bytes(stored_len).is_none_or(|maximum| padded_len > maximum))
         {
             return Err(JournalIoError::Corrupt);
         }
@@ -6728,7 +6792,7 @@ fn walk_extent_frames_with_limits(
                 &origin_physical,
                 extent.generation,
                 position,
-                encoded_len,
+                stored_len,
                 proven,
                 retain_mutations,
             )?
@@ -6743,7 +6807,7 @@ fn walk_extent_frames_with_limits(
                 &physical,
                 extent.generation,
                 position,
-                encoded_len,
+                stored_len,
                 proven,
                 retain_mutations,
             )?;
