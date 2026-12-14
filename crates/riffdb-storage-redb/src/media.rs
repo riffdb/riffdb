@@ -80,13 +80,6 @@ pub trait JournalMediaFile: std::fmt::Debug + Send {
     /// Truncates or extends the file to `len` bytes (sealing trims a retained
     /// extent to its frames and footer). Durable only after `sync_all`.
     fn set_len(&mut self, len: u64) -> io::Result<()>;
-    /// Reserves physical disk blocks for `[offset, offset + len)` without
-    /// writing zeros where supported (`fallocate` on Linux, ADR-0435).
-    /// Returns `Ok(true)` if blocks were reserved, `Ok(false)` when
-    /// unsupported so the caller falls back to 2 MiB chunked zero-fill.
-    fn preallocate(&mut self, _offset: u64, _len: u64) -> io::Result<bool> {
-        Ok(false)
-    }
 }
 
 /// One open media file: a real [`File`] on the production path, a boxed
@@ -124,14 +117,6 @@ impl MediaFile {
         match self {
             Self::Fs(file) => file.set_len(len),
             Self::Port(file) => file.set_len(len),
-        }
-    }
-
-    /// Reserves physical disk blocks for `[offset, offset + len)` where supported.
-    pub(crate) fn preallocate(&mut self, offset: u64, len: u64) -> io::Result<bool> {
-        match self {
-            Self::Fs(file) => preallocate_fs_file(file, offset, len),
-            Self::Port(file) => file.preallocate(offset, len),
         }
     }
 
@@ -561,23 +546,4 @@ impl redb::StorageBackend for DynStorageBackend {
     fn close(&self) -> core::result::Result<(), redb::BackendError> {
         self.0.close()
     }
-}
-
-#[cfg(target_os = "linux")]
-fn preallocate_fs_file(file: &File, offset: u64, len: u64) -> io::Result<bool> {
-    if len == 0 {
-        return Ok(true);
-    }
-    match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), offset, len) {
-        Ok(()) => Ok(true),
-        Err(err) if err == rustix::io::Errno::OPNOTSUPP || err == rustix::io::Errno::NOSYS => {
-            Ok(false)
-        }
-        Err(err) => Err(io::Error::from_raw_os_error(err.raw_os_error())),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn preallocate_fs_file(_file: &File, _offset: u64, _len: u64) -> io::Result<bool> {
-    Ok(false)
 }

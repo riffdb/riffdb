@@ -5379,31 +5379,24 @@ fn prepare_recycled_extent_with_media_and_capacity(
     // Preserve already allocated frame blocks. Only the trimmed tail needs
     // allocation, on the background preparation thread, never the writer. A
     // recycled extent's shorter fill is paced like a fresh one.
+    // ADR-0435 Decision 3 C3D ext4 A/B gate retained 2 MiB chunked zero-fill
+    // over `fallocate` because unwritten-extent conversion on `fdatasync`
+    // inflated `sync_data` 2.95x and reduced interactive throughput by 15.2%.
     let mut offset = length.min(full);
     let first = offset;
     let mut pace = PreparationPace::begin(media, path, pacing, full - first)?;
-    let preallocated = if offset < full {
-        let offset_u64 = u64::try_from(offset).map_err(|_| JournalIoError::Corrupt)?;
-        let len_u64 = u64::try_from(full - offset).map_err(|_| JournalIoError::Corrupt)?;
-        file.preallocate(offset_u64, len_u64)
-            .map_err(|error| classify_journal_write_error(&error))?
-    } else {
-        true
-    };
-    if !preallocated {
-        let zeros = [0_u8; 64 * 1024];
-        let mut unsynced = 0_usize;
-        while offset < full {
-            let bytes = zeros.len().min(full - offset);
-            file.write_all_at(&zeros[..bytes], offset)
-                .map_err(|_| JournalIoError::Io)?;
-            offset += bytes;
-            unsynced += bytes;
-            if unsynced >= EXTENT_ZERO_FILL_SYNC_BYTES {
-                file.sync_data().map_err(|_| JournalIoError::Io)?;
-                unsynced = 0;
-                pace.chunk_synced(offset - first);
-            }
+    let zeros = [0_u8; 64 * 1024];
+    let mut unsynced = 0_usize;
+    while offset < full {
+        let bytes = zeros.len().min(full - offset);
+        file.write_all_at(&zeros[..bytes], offset)
+            .map_err(|_| JournalIoError::Io)?;
+        offset += bytes;
+        unsynced += bytes;
+        if unsynced >= EXTENT_ZERO_FILL_SYNC_BYTES {
+            file.sync_data().map_err(|_| JournalIoError::Io)?;
+            unsynced = 0;
+            pace.chunk_synced(offset - first);
         }
     }
     file.set_len(u64::try_from(full).map_err(|_| JournalIoError::Corrupt)?)
@@ -5537,39 +5530,10 @@ fn create_extent_file_with_media(
         .create_new_read_write(path)
         .map_err(|_| JournalIoError::Io)?;
     let total = extent_file_bytes(header.data_bytes);
-    let total_u64 = u64::try_from(total).map_err(|_| JournalIoError::Capacity)?;
     let mut pace = PreparationPace::begin(media, path, pacing, total)?;
-    let preallocated = match file.preallocate(0, total_u64) {
-        Ok(value) => value,
-        Err(error) => {
-            drop(file);
-            let _ = media.remove_file(path);
-            return Err(classify_journal_write_error(&error));
-        }
-    };
-    if preallocated {
-        // Reserve physical blocks without writing zeros, then seal the initial
-        // 128-byte zero-header tail sentinel at `EXTENT_DATA_OFFSET` before
-        // syncing the extent header (`ADR-0435` Decision 3).
-        if let Err(error) = file
-            .write_all_at(&[0_u8; EXTENT_FRAME_HEADER_BYTES], EXTENT_DATA_OFFSET)
-            .and_then(|()| file.sync_data())
-        {
-            drop(file);
-            let _ = media.remove_file(path);
-            return Err(classify_journal_write_error(&error));
-        }
-        pace.before_header();
-        if let Err(error) = file
-            .write_all_at(&header.encode(), 0)
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = media.remove_file(path);
-            return Err(classify_journal_write_error(&error));
-        }
-        return sync_parent_with_media(media, path);
-    }
+    // ADR-0435 Decision 3 C3D ext4 A/B gate selected 2 MiB chunked zero-fill
+    // for 128 MiB extents so initialized blocks avoid ext4 unwritten-extent
+    // conversion metadata commits during `fdatasync` on the commit hot path.
     let zeroes = vec![0_u8; 1024 * 1024];
     let mut remaining = total;
     let mut unsynced = 0_usize;

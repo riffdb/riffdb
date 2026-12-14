@@ -48284,6 +48284,28 @@ work_packages:
     interface_safety: No public surface or configuration flag can disable frame checksums, alignment, durability syncs, or bounded decompression; corrupt frames fail closed.
     scale: Decompression is bounded by MAX_JOURNAL_FRAME_BYTES and overlay/deferred-row memory stays bounded at 32 MiB / 64 MiB watermarks independent of retained history.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied: [STO-032, REC-001, REC-002, EFF-002, PERF-008]
+    evidence: >-
+      OBL-0435-1..3 proven by public-boundary tests in
+      crates/riffdb-storage-redb/tests/adr_0435_compressed_journal_extents.rs (4/4 pass,
+      including process-crash recovery, corruption fail-closed vectors, and lossless 320 MiB
+      to 128 MiB transition), plus riffdb-storage-redb journal (183/183), store (17/17), and
+      architecture (59/59) suites. Mandatory ADR-0435 Decision 3 A/B gate on 8 vCPU AMD EPYC
+      9B14 (ext4, native PostgreSQL 18.7, TicketDesk interactive c=8 15s) measured fallocate
+      at 5,733 ops/s (sync_data 3.986 ms/flush due to ext4 unwritten-extent metadata commits
+      on fdatasync, create_comment p50 7.340 ms) vs 2 MiB chunked zero-fill at 7,116 ops/s
+      (sync_data 1.349 ms/flush, create_comment p50 5.243 ms, +5.3% over 6,757 ops/s baseline).
+      With 2 MiB chunked zero-fill retained for 128 MiB extents, V4 LZ4 compressed frames
+      reduced interactive complete_frame_bytes by 65.9% (2.93x, 96.2 -> 34.9 MB) and
+      perf-surface all frame_bytes_per_doc by 74.4% (9,794.7 -> 2,506.3 B/doc), cut durable
+      disk growth by 40.0% (382.7 -> 229.7 MB), cut process write bytes by 48.2% (541.1 ->
+      280.5 MB), and cut end RSS by 53.4% (401.7 -> 187.1 MB).
+    decisions_taken:
+    - Used EXTENT_FRAME_VERSION_V4 = 4 (because EXTENT_FRAME_VERSION was already 3) while reading both V3 and V4 frames losslessly and preserving logical frame hashes, receipts, and StubLocator alignment bit-for-bit.
+    - Retained 2 MiB chunked zero-fill for 128 MiB extents per ADR-0435 Decision 3 after the 8 vCPU AMD EPYC 9B14 ext4 A/B gate showed fallocate caused 2.95x slower fdatasync and a 15.2% throughput regression.
 - id: WP-1041
   name: Bounded server-streaming named query cursor RPC (StreamQuery)
   tier: surface
@@ -48324,6 +48346,22 @@ work_packages:
     interface_safety: Unbounded streams are unexpressible (max_pages == 0 or > 256 fail closed before storage open), and row-policy and capability checks match ExecuteQuery identically.
     scale: Each stream pins at most one snapshot bounded by GRPC_REQUEST_DURATION_LIMIT, max_pages <= 256, 65,534 rows/page, and 4 MiB/page.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied: [QRY-001, QRY-002, QRY-004]
+    evidence: >-
+      OBL-0436-1 proven by real-daemon public-boundary test tests/grpc/stream_query_rpc.rs
+      (fail-closed max_pages 0 and 257 rejection over the wire, 100% multi-page parity with
+      unary ExecuteQuery, max_pages=2 truncation with unary cursor resumption, ADR-0428 row
+      policy and authorization parity, and mid-stream cancellation cleanup) plus
+      crates/riffdb-client-rust/tests/query_stream.rs (6/6 pass), check-generated, handbook
+      check (docs/sdks/RUST.md), and clippy -D warnings. On 8 vCPU AMD EPYC 9B14 native
+      PostgreSQL 18.7 benchmarks, multi_page_cursor_scan (4 pages, 128 rows) over public gRPC
+      dropped from 1,230 us (848 QPS) to 466 us (2,141 QPS, 2.64x faster, -62.1% latency).
+    decisions_taken:
+    - Implemented QueryPageStream in riffdb-service as a runtime-agnostic pull state machine (zero tokio dependency or background tasks) that resolves contract, parameters, authorization, and ADR-0428 row policy once and pins pages 2..=max_pages to page 1's snapshot head.
+    - Preserved the Rust client's 1,024-page total stream budget by capping each StreamQuery RPC batch to min(remaining, 256) and falling back to unary ExecuteQuery only on UNIMPLEMENTED or scripted test mocks.
 - id: WP-1042
   name: Public gRPC read-path overhead reduction and WP-910 vector join benchmark alignment
   tier: internal
@@ -48355,3 +48393,22 @@ work_packages:
     interface_safety: Internal optimization only; no public API, wire semantics, authorization, or freshness check is weakened.
     scale: Reduces per-RPC allocations and dispatch latency linearly with read concurrency.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied: []
+    evidence: >-
+      benchmarks/saas-query-bench live-daemon parity suite (2/2 pass, including 40 concurrent
+      public gRPC ops across 8 workers), riffdb-service cursor and service tests,
+      riffdb-client-rust query_stream (6/6), riffdb-server stream_query_rpc (1/1),
+      check-generated, and clippy -D warnings all passed. On 8 vCPU AMD EPYC 9B14 native
+      PostgreSQL 18.7 benchmarks, hnsw_vector_multi_source_join public gRPC dropped from
+      701 us to 500 us (-28.7%, 1.40x faster), adr_0339_public_client_grpc_mix jumped +36.9%
+      at c=1 (1,711 -> 2,343 QPS), +25.0% at c=8 (8,039 -> 10,052 QPS), and +23.3% at c=32
+      (10,826 -> 13,353 QPS, matching PostgreSQL 18.7 safe-app 13,384 QPS with 41% lower p99
+      5,153 vs 8,715 us), saas_analytics_mix improved across c=1/8/32 (+12.0%/+7.3%/+3.3%),
+      and app-baseline unary public gRPC reads improved 7.5% to 16.5% (ticket_detail_page
+      373.8 -> 313.2 us, server_handler 96.7 -> 89.0 us).
+    decisions_taken:
+    - Added bounded (256-entry) immutable-key read-through cache for ActiveCatalogSnapshot::bind_query_program inside RiffDbServiceInner to avoid per-RPC QueryAccessProgramV1 deep clones without changing riffdb-catalog public APIs.
+    - Used a composite key (org_id, project_id, rev) with covering index by_org_project on benchmark AdvProject so SearchTasksVectorJoin plans as a single-RPC WP-910 projected nearest + covering ExpansionIndex join.
