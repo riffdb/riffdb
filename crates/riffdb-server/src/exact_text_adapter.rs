@@ -4090,7 +4090,7 @@ struct TokenizedRebuildWeight {
 /// internal reservation (independent of `active_owners` or `has_prior_epoch`).
 /// Mirrors the unconditional `allocation_upper_bound` terms in
 /// `riffdb_projection::tokenized_text_admission::rebuild_maximum`:
-/// - `StandardV1 | EnglishStemV1`: `2 * 256 * (len * UNICODE_FOLD_V1_MAXIMUM_EXPANSION)`
+/// - `StandardV1 | EnglishStemV1 | EnglishStemV2`: `2 * 256 * (len * UNICODE_FOLD_V1_MAXIMUM_EXPANSION)`
 /// - `KeywordV1`: `2 * 6 * len`
 /// - `output`: `2 * output_len + 2 * (4 * output_len) = 10 * output_len`
 fn tokenized_rebuild_lower_bound(
@@ -4099,12 +4099,12 @@ fn tokenized_rebuild_lower_bound(
 ) -> Option<u64> {
     let text_lower = match analyzer {
         riffdb_types::TextAnalyzerV1::KeywordV1 => weight.total_text_bytes.checked_mul(12)?,
-        riffdb_types::TextAnalyzerV1::StandardV1 | riffdb_types::TextAnalyzerV1::EnglishStemV1 => {
-            weight
-                .total_text_bytes
-                .checked_mul(u64::try_from(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION).ok()?)?
-                .checked_mul(512)?
-        }
+        riffdb_types::TextAnalyzerV1::StandardV1
+        | riffdb_types::TextAnalyzerV1::EnglishStemV1
+        | riffdb_types::TextAnalyzerV1::EnglishStemV2 => weight
+            .total_text_bytes
+            .checked_mul(u64::try_from(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION).ok()?)?
+            .checked_mul(512)?,
     };
     let output_lower = weight.total_output_bytes.checked_mul(10)?;
     text_lower.checked_add(output_lower)
@@ -6606,6 +6606,30 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
             saturated.retry_after.duration_since(base),
             TOKENIZED_TRANSIENT_BACKOFF_MAX
         );
+    }
+
+    #[test]
+    // req: FTS-002, FTS-007
+    fn both_english_analyzers_charge_folded_bytes_and_refuse_overflow() {
+        use riffdb_types::TextAnalyzerV1::{EnglishStemV1, EnglishStemV2};
+        let folded = u64::try_from(riffdb_types::UNICODE_FOLD_V1_MAXIMUM_EXPANSION).unwrap();
+        for analyzer in [EnglishStemV1, EnglishStemV2] {
+            let cost = |total_text_bytes| {
+                tokenized_rebuild_lower_bound(
+                    analyzer,
+                    TokenizedRebuildWeight {
+                        total_text_bytes,
+                        total_output_bytes: 7,
+                    },
+                )
+            };
+            assert_eq!(cost(3), Some(3 * folded * 512 + 70));
+            assert!(
+                cost(10 * 1024 * 1024).unwrap()
+                    > riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES
+            );
+            assert_eq!(cost(u64::MAX), None);
+        }
     }
 
     // req: FTS-007
