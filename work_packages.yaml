@@ -41207,6 +41207,11 @@ work_packages:
   - work_packages.yaml
   - adr/**
   - docs/**
+  - proto/**
+  - fixtures/**
+  - crates/riffdb-proto/**
+  - crates/riffdb-observability/**
+  - crates/riffdb-api-grpc/**
   - crates/riffdb-replication/**
   - crates/riffdb-storage-api/**
   - crates/riffdb-storage-redb/**
