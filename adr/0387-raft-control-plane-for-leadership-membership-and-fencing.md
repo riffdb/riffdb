@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef; Amendment 7 accepted in session, 2026-12-04, exact text as it stands at 683d69dd0 on the WP-984 branch; Amendment 8 accepted in session, 2026-12-05, exact text as it stands at 006a67405; Amendment 9 accepted in session, 2026-12-06, exact text as it stands at 7954dda09'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef; Amendment 7 accepted in session, 2026-12-04, exact text as it stands at 683d69dd0 on the WP-984 branch; Amendment 8 accepted in session, 2026-12-05, exact text as it stands at 006a67405; Amendment 9 accepted in session, 2026-12-06, exact text as it stands at 7954dda09; Amendment 10 accepted in session, 2026-12-14'
 requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366, ADR-0374, ADR-0375, ADR-0376, ADR-0384]
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
@@ -1011,6 +1011,170 @@ Options considered:
   has not acknowledged within L.
 - **A keepalive acknowledgement:** this adds traffic to every idle cluster to
   serve a rare command, and still races the `Started` row.
+
+### Amendment 10: out-of-band rollback detection for a control-plane member (accepted 2026-12-14)
+
+ADR-0387 assumption A1 assumes no out-of-band rollback of a member's data
+directory or disk image (file backup restore, volume snapshot, or VM snapshot).
+Restoring an earlier copy of `<database>.control.redb` (with or without
+`<database>.redb`) could let a member forget a persisted vote or a durable
+changelog acknowledgement it already sent. This amendment replaces silent
+assumption A1 with two complementary detection layers that run on a single-disk
+deployment with no second volume and no external service, refusing start with a
+typed remedy (`riffdb cluster member replace`) before the member votes,
+acknowledges, or serves.
+
+1. **Same-disk external monotonic counter (directory-level rollback).**
+   - `<database>.control.redb` `META` gains `rollback_counter` (`u64`, starting
+     at `1` on creation) and `RedbMaintenanceStorage` owns a sibling durable
+     file `<backup_root>/.maintenance/control-rollback.v1` outside the database
+     data directory on the same disk (next to `control-join.v1`, under
+     `ControlStoreCustody`), carrying canonical checksummed
+     `{ version: 1, cluster_id, node_id, counter: u64, max_acked_epoch: u64, max_acked_sequence: u64 }`.
+   - **Crash-safe write order:** Every durable control-store mutation (`create`,
+     `save_vote`, `append`, `install_snapshot`) increments `rollback_counter` in
+     `<database>.control.redb` first (immediate durability), then durably writes
+     and fsyncs `control-rollback.v1` with the new counter *before* returning or
+     sending any control reply (`VoteReply`, `AppendResponse`,
+     `InstallSnapshot`, `FrontierReport`). Clean shutdown and `FrontierReport`
+     likewise advance `(max_acked_epoch, max_acked_sequence)` in
+     `control-rollback.v1` without adding any per-write fsync to the data hot
+     path.
+   - **Start check (before opening Raft, replication, or serving):**
+     - If `control-rollback.v1` exists with a different `(cluster_id, node_id)`
+       than `<database>.control.redb`, or exists without a control store, or has
+       `counter > store.rollback_counter`, or has
+       `(max_acked_epoch, max_acked_sequence) > store_durable_tail` (with
+       `max_acked_epoch > 0`), start MUST fail closed with
+       `ControlRollbackDetected` naming `riffdb cluster member replace`.
+     - If `store.rollback_counter > file.counter` (crash between committing the
+       control store and updating the sibling file, before any reply was sent),
+       startup advances `control-rollback.v1` forward to
+       `store.rollback_counter` (fsynced) and proceeds with zero false
+       positives.
+     - If a durable quarantine marker
+       `<backup_root>/.maintenance/control-rollback-quarantine.v1` exists for
+       this identity, start MUST fail closed with `ControlRollbackDetected`
+       immediately even offline.
+2. **Peer-held per-member high-water marks (whole-disk / VM snapshot rollback).**
+   - Each voter's `<database>.control.redb` `META` stores a bounded map
+     `peer_high_water` (keyed by `ControlNodeIdV1`, strictly bounded by current
+     membership `<= MAX_CONTROL_MEMBERS_V1`), recording per member
+     `(counter: u64, voted_term: u64, acked_epoch: u64, acked_sequence: u64)`.
+   - **Updates (zero hot-path fsyncs):**
+     - Every voter durably advances `peer_high_water[m].voted_term` and
+       `peer_high_water[m].counter` in `<database>.control.redb` when it
+       observes a persisted vote or control RPC from `m` (`Vote`, `VoteReply`,
+       `Append`, `InstallSnapshot`, `FrontierReport`; `PreVote` never advances
+       `voted_term`). A candidate persists `m`'s `VoteReply` high-water mark
+       before counting `m`'s vote toward winning the term.
+     - The primary updates `peer_high_water[m].(acked_epoch, acked_sequence)` in
+       memory immediately upon receiving follower `m`'s changelog
+       acknowledgement (before counting it for quorum release), piggybacks the
+       bounded `peer_high_water` map on `Append` heartbeats and
+       `InstallSnapshot` so every voter persists it at heartbeat cadence (and on
+       clean shutdown, leadership yield, or before answering `RollbackCheck`),
+       with zero extra fsyncs on the commit hot path.
+     - Entries for members removed from committed membership are pruned when
+       membership commits (such members are already refused `NOT_MEMBER`).
+   - **Pre-participation startup check (`ControlPlaneService/RollbackCheck`):**
+     - Every multi-voter member starting over an existing control store MUST run
+       an authenticated `RollbackCheck` RPC (same member-CA mTLS, replication
+       capability, and `ControlPeerV1` header checks as existing control RPCs)
+       to every other voter in its membership *before* accepting votes, starting
+       its follower receiver, or opening serving admission.
+     - The request carries
+       `(local_counter, local_vote_term, local_durable_epoch, local_durable_sequence)`.
+       Each peer answers with the component-wise maximum of its durable
+       `peer_high_water[m]` and its live in-memory high-water for `m`, plus
+       whether `m` has been removed from a newer membership.
+     - If **any** voter reports `observed_counter > local_counter`,
+       `observed_voted_term > local_vote_term`,
+       `(observed_acked_epoch, observed_acked_sequence) > (local_durable_epoch, local_durable_sequence)`,
+       or that `m` was removed from membership, `m` writes
+       `control-rollback-quarantine.v1` (fsynced) and fails closed with
+       `ControlRollbackDetected` naming `riffdb cluster member replace`.
+     - `m` begins normal control-plane participation only once either (a) every
+       other voter has answered clean, or (b) at least `Q - 1` other voters
+       (forming a majority of every voter configuration with `m`, preserving
+       single-fault restart liveness at `N = 3`) have answered clean and one
+       lease duration `L` has elapsed for remaining unreachable peers to reply.
+   - **Ongoing peer enforcement:** `ControlPeerV1` carries optional additive
+     `sender_rollback_counter` (field 4), and `ControlRpcRefusalV1` adds
+     `MEMBER_ROLLED_BACK` (field 8). If any peer later receives a control RPC
+     from `m` with a `rollback_counter` or `vote_term` strictly below
+     `peer_high_water[m]`, it refuses with `MEMBER_ROLLED_BACK`; receiving
+     `MEMBER_ROLLED_BACK` from any authenticated voter causes `m` to close
+     admission synchronously, write `control-rollback-quarantine.v1`, and halt
+     with `ControlRollbackDetected`.
+3. **Safety proof sketch (no double-vote and no forgotten acknowledgement).**
+   - **Directory-level restore (any fault count, including offline peers):**
+     Write order (1) guarantees that before `m` sends any `VoteReply` for term
+     `t`, `control-rollback.v1` is fsynced at `counter >= K_t`. Any restored
+     `<database>.control.redb` lacking that vote holds
+     `counter < K_t <= file.counter`, so Layer 1 refuses start before `m` can
+     vote, acknowledge, or serve.
+   - **Whole-disk / VM snapshot restore (single-fault model: at most one voter
+     rolled back while remaining voters are intact):**
+     - *No double-vote in term `t`:* Any vote `m` granted in term `t` that
+       elected candidate `C` (or was observed by any peer) was durably recorded
+       in `peer_high_water[m].voted_term >= t` on `C` (and propagated to live
+       voters via heartbeats) before `C` won term `t`. When rolled-back `m`
+       restarts, `m` cannot cast a vote until `RollbackCheck` receives clean
+       replies from all live voters (or a majority after `L`). Since `C` (and
+       any voter that received `C`'s heartbeats) is live and holds
+       `voted_term >= t > local_vote_term`, `m` is refused with
+       `ControlRollbackDetected` before voting; if `C` was transiently
+       partitioned during `L`, `C` refuses `m`'s next RPC with
+       `MEMBER_ROLLED_BACK` and `m` halts.
+     - *No forgotten acknowledgement `(e, s)`:* Any follower acknowledgement
+       `(e, s)` that `m` sent to primary `P` was recorded in `P`'s
+       `peer_high_water[m]` before `P` released the quorum write (and propagated
+       to voters on heartbeats). On restart, `P` (or any voter holding the
+       propagated mark) reports `(e, s) > local_durable_tail`, refusing `m`
+       before it can report a rolled-back frontier, vote, or serve. Legitimate
+       truncation/re-bootstrap under ADR-0387 decision 10 never trips this check
+       because truncation never discards a quorum-acknowledged frame and moves
+       `m` to a strictly higher epoch `e' > e` (so `(e', s') > (e, s)`). (Two
+       simultaneous failures — e.g. permanently destroying `P` while also
+       whole-disk rolling back `m` before heartbeat propagation at `N = 3` —
+       exceeds single-fault tolerance, which is information-theoretically
+       undetectable without external state.)
+4. **Design tests.**
+   - **Interface safety:** Adds refusals only (`ControlRollbackDetected`,
+     `MEMBER_ROLLED_BACK`). Zero override, force, reset-counter, or unfence
+     commands or flags are added; the sole operator remedy is
+     `riffdb cluster member replace` onto an empty data directory.
+   - **Scale:** One fixed-size `control-rollback.v1` record per member; one
+     `peer_high_water` map per voter strictly bounded by
+     `MAX_CONTROL_MEMBERS_V1`; zero per-write fsyncs on the data hot path.
+   - **Single-disk compatibility:** `control-rollback.v1` lives in
+     `<backup_root>/.maintenance/` beside `control-join.v1` on the same single
+     disk; no second volume or external service is required.
+5. **Proof** (real-daemon tests in `tests/replication_control_plane/`, RED then
+   GREEN, tagged `REP-005`):
+   - `directory_rollback_of_a_member_is_refused_before_it_votes_acknowledges_or_serves`
+     (copy a voter's data directory, advance terms and writes, restore only the
+     data directory leaving `<backup_root>/.maintenance/` intact, restart, and
+     prove refusal with `member replace` remedy and zero votes/acks/serving).
+   - `whole_node_rollback_of_a_member_is_refused_by_peer_high_water_marks_before_it_votes_acknowledges_or_serves`
+     (copy the voter's entire directory tree including
+     `<backup_root>/.maintenance/`, advance terms and quorum-acknowledged writes,
+     restore the whole node, restart on a single-disk layout, and prove refusal
+     via peer high-water marks before voting, acknowledging, or serving,
+     followed by clean recovery via `member replace`).
+
+Options considered:
+- **External counter alone:** fails on whole-disk / VM snapshot rollback because
+  `<backup_root>/.maintenance/` rolls back with `<data_dir>`. Rejected.
+- **Synchronous per-ack `control.redb` fsync on the primary:** adds a second
+  fsync to every quorum write (violating ADR-0178/ADR-0387) without improving
+  the 2-fault permanent-primary-loss case. Rejected.
+- **Require all `N - 1` peers unconditionally at startup:** deadlocks a clean
+  reboot of a healthy voter at `N = 3` whenever one peer is permanently dead,
+  preventing `member replace`. Rejected in favor of querying all voters with the
+  `L`-bounded majority completion rule plus ongoing runtime `MEMBER_ROLLED_BACK`
+  enforcement.
 
 ## Options considered
 
