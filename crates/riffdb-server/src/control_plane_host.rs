@@ -2225,6 +2225,7 @@ fn check_join(
     settings: &ControlPlaneSettings,
     existing: Option<&riffdb_storage_redb::RedbControlStore>,
     follower: bool,
+    opened_tail: Option<(u64, u64)>,
 ) -> Result<(), ControlPlaneStartError> {
     use crate::config::{ControlPlaneJoinRefusal as Refusal, ServerConfigError};
     let refuse = |refusal| {
@@ -2232,10 +2233,19 @@ fn check_join(
             ServerConfigError::ControlPlaneJoin(refusal),
         ))
     };
+    // ADR-0387 Amendment 10 item 1: durable rollback quarantine refuses start
+    // immediately even offline.
+    if owner.read_control_rollback_quarantine()?.is_some() {
+        return refuse(Refusal::ControlRollbackDetected);
+    }
+    let rollback_marker = owner.read_control_rollback_marker()?;
     let marker = owner.read_control_join_marker()?;
     let Some(store) = existing else {
         if marker.is_some() {
             return refuse(Refusal::JoinMarkerWithoutStore);
+        }
+        if rollback_marker.is_some() {
+            return refuse(Refusal::ControlRollbackDetected);
         }
         if settings.joins_from_file {
             if let Some(refusal) = settings.join_refusal {
@@ -2252,6 +2262,18 @@ fn check_join(
     let identity = store.identity();
     if marker.is_some_and(|marker| marker != identity) {
         return refuse(Refusal::JoinOfAnotherIdentity);
+    }
+    let store_counter = store.read_rollback_counter()?;
+    if let Some(rollback) = rollback_marker {
+        if rollback.identity != identity || rollback.counter > store_counter {
+            return refuse(Refusal::ControlRollbackDetected);
+        }
+        if rollback.max_acked_epoch > 0 {
+            let local_tail = read_local_durable_tail(owner, opened_tail);
+            if (rollback.max_acked_epoch, rollback.max_acked_sequence) > local_tail {
+                return refuse(Refusal::ControlRollbackDetected);
+            }
+        }
     }
     let state = store.read_state_machine()?;
     let initial = store.read_initial_membership()?;
@@ -2289,6 +2311,38 @@ pub(crate) fn install(settings: ControlPlaneSettings) -> bool {
 /// Set once a control store has been opened in this process.
 static OPENED: OnceLock<()> = OnceLock::new();
 
+/// Handle for advancing the external same-disk rollback marker's acknowledged
+/// tail (at `FrontierReport` and clean shutdown) or writing the durable
+/// quarantine marker if rollback is detected at runtime.
+static ROLLBACK_WRITER: Mutex<
+    Option<(
+        riffdb_storage_api::control_store::ControlStoreIdentityV1,
+        riffdb_storage_redb::ControlRollbackWriter,
+    )>,
+> = Mutex::new(None);
+
+fn advance_external_acked_tail(epoch: u64, sequence: u64) {
+    let writer = ROLLBACK_WRITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some((identity, writer)) = writer {
+        let _ = writer.advance_acked_tail(identity, epoch, sequence);
+    }
+}
+
+fn write_external_quarantine(
+    quarantine: riffdb_storage_api::control_store::ControlRollbackQuarantineV1,
+) {
+    let writer = ROLLBACK_WRITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some((_, writer)) = writer {
+        let _ = writer.write_quarantine(quarantine);
+    }
+}
+
 /// Opens, or on first start creates and seeds, the node's control store
 /// through the exclusive maintenance owner, when a control plane is
 /// configured. The store lives as long as the owner. A configured control
@@ -2297,6 +2351,7 @@ pub(crate) fn open_store(
     owner: &riffdb_storage_redb::RedbMaintenanceStorage,
     replication: &crate::config::ReplicationQuorumConfig,
     follower: bool,
+    opened_tail: Option<(u64, u64)>,
 ) -> Result<(), ControlPlaneStartError> {
     use riffdb_storage_api::{StorageError, StorageErrorKind};
     let Some(settings) = SETTINGS.get() else {
@@ -2332,7 +2387,7 @@ pub(crate) fn open_store(
         Err(error) if error.kind() == StorageErrorKind::InvariantViolation => None,
         Err(error) => return Err(error.into()),
     };
-    check_join(owner, settings, existing.as_ref(), follower)?;
+    check_join(owner, settings, existing.as_ref(), follower, opened_tail)?;
     // A node with no store that neither seeds a cluster nor joins one awaits
     // `cluster init`: it builds no cells, so it admits as the standalone
     // primary it was and runs no plane until it restarts after the init.
@@ -2373,6 +2428,18 @@ pub(crate) fn open_store(
     // ADR-0414 decision 4(d): the marker follows the durable store; a store
     // without one gains it from its identity.
     owner.write_control_join_marker(store.identity())?;
+    // ADR-0387 Amendment 10 item 1: forward-repair the external same-disk
+    // rollback counter if a prior crash landed after committing the control
+    // store and before updating `control-rollback.v1` (before any reply was
+    // sent).
+    let store_counter = store.read_rollback_counter()?;
+    if store_counter > 0 {
+        owner.advance_control_rollback_marker(store.identity(), store_counter, 0, 0)?;
+    }
+    *ROLLBACK_WRITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        Some((store.identity(), owner.control_rollback_writer()));
     let _ = ACTIVE.set(store.identity().cluster_id);
     // The persisted vote fences this member's received frames from now on,
     // before any follower receiver starts and whether or not the plane ever
@@ -2443,6 +2510,329 @@ pub(crate) type EpochStepper = Arc<
 /// serves from then on selects it. The registry is held weakly: it owns the
 /// generation's lifecycle and through it the store, which a stopping
 /// generation must release so the store closes cleanly.
+/// Reads `(leadership_epoch, transaction_sequence)` of this node's durable
+/// data store (follower or primary), or `(0, 0)` when no data store exists yet.
+fn read_local_durable_tail(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    opened_tail: Option<(u64, u64)>,
+) -> (u64, u64) {
+    if let Some(tail) = opened_tail {
+        return tail;
+    }
+    if let Ok(Some(history)) = owner.read_attached_follower_history_state() {
+        return (
+            history.lineage().leadership_epoch().get(),
+            history.tail().sequence().get(),
+        );
+    }
+    if let Ok(Some(history)) = owner.recover_primary_history_state() {
+        return (
+            history.lineage().leadership_epoch().get(),
+            history.tail().sequence().get(),
+        );
+    }
+    (0, 0)
+}
+
+/// Whether this process's opened control store holds an applied multi-voter
+/// membership and therefore must complete the Layer 2 pre-participation peer
+/// rollback check before voting, acknowledging, or serving (ADR-0387 Amendment
+/// 10 item 2).
+pub(crate) fn needs_peer_rollback_check() -> bool {
+    let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return false;
+    };
+    let Ok(state) = store.read_state_machine() else {
+        return false;
+    };
+    if state.membership_log_id.is_none() {
+        return false;
+    }
+    let me = store.identity().node_id;
+    state
+        .membership
+        .configurations()
+        .iter()
+        .flat_map(|voters| voters.iter().copied())
+        .any(|voter| voter != me)
+}
+
+/// Runs the Layer 2 pre-participation peer rollback check (`RollbackCheck`
+/// RPCs against peer voters) BEFORE OpenRaft starts, BEFORE follower
+/// replication opens, and BEFORE application serving opens (ADR-0387 Amendment
+/// 10 item 2). While waiting, installs a `RollbackCheck`-only pre-participation
+/// endpoint on the cluster listener so simultaneously-restarting peers can
+/// verify each other without deadlocking and without casting any vote,
+/// acknowledging any frame, or serving any traffic.
+pub(crate) async fn verify_peers_before_start(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    opened_tail: Option<(u64, u64)>,
+) -> Result<(), ControlPlaneStartError> {
+    use crate::config::{ControlPlaneJoinRefusal as Refusal, ServerConfigError};
+    let Some(settings) = active() else {
+        return Ok(());
+    };
+    if !needs_peer_rollback_check() {
+        return Ok(());
+    }
+    let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return Ok(());
+    };
+    let Some(transport) = GrpcControlTransport::load(settings).await else {
+        return Ok(());
+    };
+    let tls = Arc::clone(&transport.tls);
+    let alias = riffdb_types::DatabaseAlias::new(settings.database.as_str()).map_err(|_| {
+        ControlPlaneStartError::Store(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    })?;
+    let proxy = install_endpoint_proxy(
+        alias,
+        ControlEndpointPhase::PreParticipation {
+            store: Arc::clone(&store),
+            tls,
+            capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
+        },
+    );
+    let local_tail = read_local_durable_tail(owner, opened_tail);
+    let outcome = ControlPlane::check_peers_before_start(
+        store.as_ref(),
+        local_tail,
+        settings.config.lease_duration,
+        &transport,
+    )
+    .await;
+    match outcome {
+        Ok(riffdb_replication::ControlRollbackCheckOutcome::Clean) => Ok(()),
+        Ok(riffdb_replication::ControlRollbackCheckOutcome::Detected(quarantine)) => {
+            proxy.set_phase(ControlEndpointPhase::Stopped);
+            owner.write_control_rollback_quarantine(quarantine)?;
+            Err(ControlPlaneStartError::Config(
+                ServerConfigError::ControlPlaneJoin(Refusal::ControlRollbackDetected),
+            ))
+        }
+        Err(_) => {
+            proxy.set_phase(ControlEndpointPhase::Stopped);
+            Err(ControlPlaneStartError::Store(
+                riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::Unavailable,
+                    None,
+                ),
+            ))
+        }
+    }
+}
+
+/// Opens the control store, binds the cluster listener when needed, runs the
+/// Layer 2 pre-participation peer rollback check before Raft or replication
+/// opens, and starts a held follower plane (ADR-0387 Amendment 10).
+pub(crate) async fn prepare_multi_control_plane(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    replication: &crate::config::ReplicationQuorumConfig,
+    follower: bool,
+    opened_tail: Option<(u64, u64)>,
+    bind: impl FnOnce() -> Result<(), crate::daemon::DaemonError>,
+) -> Result<(), crate::daemon::DaemonError> {
+    open_store(owner, replication, follower, opened_tail).map_err(start_error_to_daemon)?;
+    let needs_check = if follower {
+        hosted()
+    } else {
+        needs_peer_rollback_check()
+    };
+    if needs_check {
+        bind()?;
+        verify_peers_before_start(owner, opened_tail)
+            .await
+            .map_err(start_error_to_daemon)?;
+        if follower {
+            start_held();
+        }
+    }
+    Ok(())
+}
+
+/// Maps a control-plane startup refusal into its `DaemonError`.
+pub(crate) fn start_error_to_daemon(error: ControlPlaneStartError) -> crate::daemon::DaemonError {
+    match error {
+        ControlPlaneStartError::Config(config) => crate::daemon::DaemonError::Config(config),
+        _ => crate::daemon::DaemonError::MaintenanceDriver,
+    }
+}
+
+/// Records a follower changelog acknowledgement `(epoch, seq)` for the member
+/// owning `hold` in the running control plane's in-memory peer high-water map
+/// (zero hot-path fsyncs; ADR-0387 Amendment 10 item 2).
+pub(crate) fn record_hold_ack(
+    hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    epoch: u64,
+    seq: u64,
+) {
+    let Some(plane) = running() else {
+        return;
+    };
+    let hold_bytes = *hold.as_bytes();
+    let membership = plane.applied().membership;
+    if let Some((&node_id, _)) = membership
+        .members()
+        .iter()
+        .find(|(_, member)| member.registration_hold == Some(hold_bytes))
+    {
+        plane.record_member_ack(node_id, epoch, seq);
+    }
+}
+
+/// Holds the process-wide `ControlEndpointProxy` so the cluster listener route
+/// transitions atomically from `PreParticipation` (`RollbackCheck`-only) to
+/// `Running` (full control plane) without re-registering the alias.
+enum ControlEndpointPhase {
+    PreParticipation {
+        store: Arc<dyn ControlStorePort>,
+        tls: Arc<MemberTlsSource>,
+        capacity: Arc<Semaphore>,
+    },
+    Running(Arc<ControlPlaneEndpoint>),
+    Stopped,
+}
+
+struct ControlEndpointProxy {
+    phase: std::sync::RwLock<ControlEndpointPhase>,
+}
+
+impl ControlEndpointProxy {
+    fn new(phase: ControlEndpointPhase) -> Self {
+        Self {
+            phase: std::sync::RwLock::new(phase),
+        }
+    }
+
+    fn set_phase(&self, phase: ControlEndpointPhase) {
+        *self.phase.write().unwrap_or_else(PoisonError::into_inner) = phase;
+    }
+}
+
+impl ControlPlaneRpcHandler for ControlEndpointProxy {
+    fn peer_valid_now(&self, peer: &VerifiedPeerCertificate) -> bool {
+        let guard = self.phase.read().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            ControlEndpointPhase::PreParticipation { tls, .. } => {
+                tls.current().client_leaf_valid_now(peer.der())
+            }
+            ControlEndpointPhase::Running(endpoint) => endpoint.peer_valid_now(peer),
+            ControlEndpointPhase::Stopped => false,
+        }
+    }
+
+    fn bind_member_stream(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        hold: Option<[u8; 16]>,
+        peer: Option<&VerifiedPeerCertificate>,
+    ) -> MemberStreamBinding {
+        let guard = self.phase.read().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            ControlEndpointPhase::Running(endpoint) => {
+                endpoint.bind_member_stream(principal, hold, peer)
+            }
+            ControlEndpointPhase::PreParticipation { .. } | ControlEndpointPhase::Stopped => {
+                MemberStreamBinding::Unavailable
+            }
+        }
+    }
+
+    fn designee_standing(&self) -> DesigneeStanding {
+        let guard = self.phase.read().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            ControlEndpointPhase::Running(endpoint) => endpoint.designee_standing(),
+            ControlEndpointPhase::PreParticipation { .. } | ControlEndpointPhase::Stopped => {
+                DesigneeStanding::Unsettled
+            }
+        }
+    }
+
+    fn handle_control_rpc(
+        &self,
+        peer: VerifiedPeerCertificate,
+        method: ControlRpcMethodV1,
+        request: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send + '_>> {
+        enum Dispatch {
+            Running(Arc<ControlPlaneEndpoint>),
+            PreParticipation {
+                store: Arc<dyn ControlStorePort>,
+                capacity: Arc<Semaphore>,
+            },
+            Stopped,
+        }
+        let dispatch = {
+            let guard = self.phase.read().unwrap_or_else(PoisonError::into_inner);
+            match &*guard {
+                ControlEndpointPhase::Running(endpoint) => Dispatch::Running(Arc::clone(endpoint)),
+                ControlEndpointPhase::PreParticipation {
+                    store, capacity, ..
+                } => Dispatch::PreParticipation {
+                    store: Arc::clone(store),
+                    capacity: Arc::clone(capacity),
+                },
+                ControlEndpointPhase::Stopped => Dispatch::Stopped,
+            }
+        };
+        Box::pin(async move {
+            let refuse = |refusal| wire::encode_reply(method, &Err(refusal));
+            match dispatch {
+                Dispatch::Running(endpoint) => {
+                    endpoint.handle_control_rpc(peer, method, request).await
+                }
+                Dispatch::PreParticipation { store, capacity } => {
+                    let Ok(_permit) = capacity.try_acquire_owned() else {
+                        return refuse(ControlRpcRefusal::Overloaded);
+                    };
+                    let decoded = match wire::decode_request(method, &request) {
+                        Ok(req) => req,
+                        Err(refusal) => return refuse(refusal),
+                    };
+                    let peer = PeerCertificate(peer);
+                    let reply = ControlPlane::handle_pre_participation_rollback_check(
+                        store.as_ref(),
+                        decoded,
+                        &peer,
+                    );
+                    wire::encode_reply(method, &reply)
+                }
+                Dispatch::Stopped => refuse(ControlRpcRefusal::Unavailable),
+            }
+        })
+    }
+}
+
+static ENDPOINT_PROXY: Mutex<Option<Arc<ControlEndpointProxy>>> = Mutex::new(None);
+
+fn install_endpoint_proxy(
+    alias: riffdb_types::DatabaseAlias,
+    phase: ControlEndpointPhase,
+) -> Arc<ControlEndpointProxy> {
+    let mut slot = ENDPOINT_PROXY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = slot.as_ref() {
+        existing.set_phase(phase);
+        let hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        hold.register();
+        return Arc::clone(existing);
+    }
+    let proxy = Arc::new(ControlEndpointProxy::new(phase));
+    *slot = Some(Arc::clone(&proxy));
+    drop(slot);
+    let mut hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    hold.endpoint = Some((
+        alias,
+        Arc::clone(&proxy) as Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>,
+    ));
+    hold.register();
+    proxy
+}
+
 static ENDPOINT_HOLD: Mutex<EndpointHold> = Mutex::new(EndpointHold {
     routes: None,
     endpoint: None,
@@ -2632,6 +3022,12 @@ pub(crate) struct ControlGraphBinding {
 
 impl Drop for ControlGraphBinding {
     fn drop(&mut self) {
+        if let Some((history, _, _)) = GRAPH.history_handoff_and_prepared() {
+            advance_external_acked_tail(
+                history.lineage().leadership_epoch().get(),
+                history.tail().sequence().get(),
+            );
+        }
         if let Some(registrations) = self.registrations.take() {
             registrations.abort();
         }
@@ -2703,22 +3099,18 @@ async fn start(
     // The process-held endpoint: one, for the life of the process, beside
     // the lifecycle routes (Amendment 1 decision 1).
     let alias = riffdb_types::DatabaseAlias::new(settings.database.as_str()).ok()?;
-    {
-        let mut hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
-        hold.endpoint = Some((
-            alias,
-            Arc::new(ControlPlaneEndpoint {
-                plane: Arc::clone(&plane),
-                cluster_id,
-                tls: Arc::clone(&tls),
-                policy: None,
-                capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
-                #[cfg(test)]
-                route_override: None,
-            }),
-        ));
-        hold.register();
-    }
+    install_endpoint_proxy(
+        alias,
+        ControlEndpointPhase::Running(Arc::new(ControlPlaneEndpoint {
+            plane: Arc::clone(&plane),
+            cluster_id,
+            tls: Arc::clone(&tls),
+            policy: None,
+            capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
+            #[cfg(test)]
+            route_override: None,
+        })),
+    );
     *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
     let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
     installer.running = Some((Arc::downgrade(&plane), cluster_id, tls));
@@ -2726,6 +3118,30 @@ async fn start(
     // graph's attach installs the endpoint into its own.
     let _ = installer.install();
     drop(installer);
+    // ADR-0387 Amendment 10 item 2: if a peer detects our rollback at runtime,
+    // quarantine durably, stop serving control RPCs, and halt OpenRaft.
+    let mut rollback_rx = plane.rollback_watch();
+    let quarantine_plane = Arc::clone(&plane);
+    tokio::spawn(async move {
+        loop {
+            let detected = *rollback_rx.borrow_and_update();
+            if let Some(quarantine) = detected {
+                if let Some(proxy) = ENDPOINT_PROXY
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                {
+                    proxy.set_phase(ControlEndpointPhase::Stopped);
+                }
+                write_external_quarantine(quarantine);
+                quarantine_plane.halt_for_quarantine().await;
+                break;
+            }
+            if rollback_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
     Some(plane)
 }
 
@@ -2750,6 +3166,7 @@ impl ControlFrontierSource for HistoryFrontier {
         })?;
         let lineage = history.lineage();
         let tail = history.tail();
+        advance_external_acked_tail(lineage.leadership_epoch().get(), tail.sequence().get());
         Some(ControlFrontierPosition {
             leadership_epoch: lineage.leadership_epoch().get(),
             transaction_sequence: tail.sequence().get(),
@@ -5146,6 +5563,7 @@ mod tests {
                 cluster_id: cluster,
                 sender: node1_id,
                 target: node2_id,
+                sender_rollback_counter: 0,
             },
             body: ControlRpc::Append(riffdb_replication::rpc::ControlAppendRequest {
                 vote: ControlVoteV1 {
@@ -5156,6 +5574,7 @@ mod tests {
                 prev_log_id: None,
                 entries: Vec::new(),
                 leader_commit: None,
+                peer_high_water: std::collections::BTreeMap::new(),
             }),
         };
         let (method, encoded) = super::wire::encode_request(&append_request).unwrap();
@@ -5176,6 +5595,7 @@ mod tests {
                 cluster_id: cluster,
                 sender: node1_id,
                 target: node2_id,
+                sender_rollback_counter: 0,
             },
             body: ControlRpc::Vote(ControlVoteRequest {
                 vote: ControlVoteV1 {

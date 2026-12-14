@@ -629,12 +629,13 @@ messages
     4 slo_breached optional bool
   riffdb.control.v1.ControlAppendAcceptedV1 fields=1
     1 last_log_id optional .riffdb.control.v1.ControlLogIdV1
-  riffdb.control.v1.ControlAppendRequestV1 fields=5
+  riffdb.control.v1.ControlAppendRequestV1 fields=6
     1 peer optional .riffdb.control.v1.ControlPeerV1
     2 vote optional .riffdb.control.v1.ControlVoteV1
     3 prev_log_id optional .riffdb.control.v1.ControlLogIdV1
     4 entries repeated .riffdb.control.v1.ControlLogEntryV1
     5 leader_commit optional .riffdb.control.v1.ControlLogIdV1
+    6 peer_high_water repeated .riffdb.control.v1.ControlPeerHighWaterV1
   riffdb.control.v1.ControlAppendResponseV1 fields=4
     1 accepted optional .riffdb.control.v1.ControlAppendAcceptedV1 oneof=result
     2 conflict optional .riffdb.control.v1.ControlLogIdV1 oneof=result
@@ -685,10 +686,11 @@ messages
   riffdb.control.v1.ControlInitialMembershipV1 fields=2
     1 cluster_id optional bytes
     2 membership optional .riffdb.control.v1.ControlMembershipV1
-  riffdb.control.v1.ControlInstallSnapshotRequestV1 fields=3
+  riffdb.control.v1.ControlInstallSnapshotRequestV1 fields=4
     1 peer optional .riffdb.control.v1.ControlPeerV1
     2 vote optional .riffdb.control.v1.ControlVoteV1
     3 snapshot optional .riffdb.control.v1.ControlSnapshotV1
+    4 peer_high_water repeated .riffdb.control.v1.ControlPeerHighWaterV1
   riffdb.control.v1.ControlInstallSnapshotResponseV1 fields=2
     1 vote optional .riffdb.control.v1.ControlVoteV1 oneof=result
     2 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
@@ -712,10 +714,17 @@ messages
   riffdb.control.v1.ControlMembershipV1 fields=2
     1 configurations repeated .riffdb.control.v1.ControlVoterConfigurationV1
     2 members repeated .riffdb.control.v1.ControlMemberV1
-  riffdb.control.v1.ControlPeerV1 fields=3
+  riffdb.control.v1.ControlPeerHighWaterV1 fields=5
+    1 node_id optional uint64
+    2 rollback_counter optional uint64
+    3 voted_term optional uint64
+    4 acked_epoch optional uint64
+    5 acked_sequence optional uint64
+  riffdb.control.v1.ControlPeerV1 fields=4
     1 cluster_id optional bytes
     2 sender_node_id optional uint64
     3 target_node_id optional uint64
+    4 sender_rollback_counter optional uint64
   riffdb.control.v1.ControlPreparedCutoverRankV1 fields=2
     1 attempt optional uint64
     2 cutover_hash optional bytes
@@ -723,6 +732,18 @@ messages
     1 mode optional .riffdb.control.v1.ControlAcknowledgementModeV1
     2 acknowledgement_count optional uint32
     3 auto_failover optional bool
+  riffdb.control.v1.ControlRollbackCheckReplyV1 fields=2
+    1 observed optional .riffdb.control.v1.ControlPeerHighWaterV1
+    2 member_removed optional bool
+  riffdb.control.v1.ControlRollbackCheckRequestV1 fields=5
+    1 peer optional .riffdb.control.v1.ControlPeerV1
+    2 local_counter optional uint64
+    3 local_vote_term optional uint64
+    4 local_durable_epoch optional uint64
+    5 local_durable_sequence optional uint64
+  riffdb.control.v1.ControlRollbackCheckResponseV1 fields=2
+    1 reply optional .riffdb.control.v1.ControlRollbackCheckReplyV1 oneof=result
+    2 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
   riffdb.control.v1.ControlSnapshotV1 fields=3
     1 last_log_id optional .riffdb.control.v1.ControlLogIdV1
     2 snapshot_id optional string
@@ -4177,7 +4198,7 @@ enums
     0 CONTROL_MEMBER_ROLE_V1_UNSPECIFIED
     1 CONTROL_MEMBER_ROLE_V1_VOTER
     2 CONTROL_MEMBER_ROLE_V1_LEARNER
-  riffdb.control.v1.ControlRpcRefusalV1 values=8
+  riffdb.control.v1.ControlRpcRefusalV1 values=9
     0 CONTROL_RPC_REFUSAL_V1_UNSPECIFIED
     1 CONTROL_RPC_REFUSAL_V1_AUTHORIZATION_DENIED
     2 CONTROL_RPC_REFUSAL_V1_FOREIGN_CLUSTER
@@ -4186,6 +4207,7 @@ enums
     5 CONTROL_RPC_REFUSAL_V1_UNAVAILABLE
     6 CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST
     7 CONTROL_RPC_REFUSAL_V1_OVERLOADED
+    8 CONTROL_RPC_REFUSAL_V1_MEMBER_ROLLED_BACK
   riffdb.storage.v1.ActorKindV1 values=4
     0 ACTOR_KIND_UNSPECIFIED
     1 ACTOR_KIND_HUMAN

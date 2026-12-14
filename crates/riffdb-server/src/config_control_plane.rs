@@ -152,6 +152,10 @@ pub(crate) enum ControlPlaneJoinRefusal {
     /// incarnation the designee does not serve (ADR-0414 Amendments 1 and
     /// 2).
     JoinFileStale,
+    /// Out-of-band rollback of this member's data directory or disk state was
+    /// detected by the same-disk rollback counter, quarantine marker, or peer
+    /// high-water marks (ADR-0387 Amendment 10).
+    ControlRollbackDetected,
 }
 
 impl ControlPlaneJoinRefusal {
@@ -166,6 +170,7 @@ impl ControlPlaneJoinRefusal {
             Self::JoinMarkerWithoutStore => "control_plane_join_marker_without_store",
             Self::ControlStoreWithoutMembership => "control_store_without_membership",
             Self::JoinFileStale => "control_plane_join_file_stale",
+            Self::ControlRollbackDetected => "control_plane_rollback_detected",
         }
     }
 }
@@ -193,6 +198,9 @@ impl fmt::Display for ControlPlaneJoinRefusal {
             }
             Self::JoinFileStale => {
                 "the join file names a member that is no longer the designated primary, or a history incarnation the cluster no longer serves; regenerate it with `riffdb cluster status --join-file`, set join_file to it and start again"
+            }
+            Self::ControlRollbackDetected => {
+                "out-of-band rollback of this control-plane member was detected before voting, acknowledging or serving; replace this member with `riffdb cluster member replace` onto an empty data directory (this refusal cannot be overridden)"
             }
         })
     }

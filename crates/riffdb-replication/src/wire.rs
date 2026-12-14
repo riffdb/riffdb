@@ -10,20 +10,23 @@
 
 mod bounds;
 
+use std::collections::BTreeMap;
+
 use prost::Message;
 use riffdb_proto::control::v1 as wire;
 use riffdb_storage_api::control_store::{
     CONTROL_RECORD_VERSION_V1, ControlClusterIdV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlNodeIdV1, ControlSnapshotV1, ControlVoteV1, decode_control_log_entry,
-    decode_control_snapshot, encode_control_log_entry, encode_control_snapshot,
+    ControlNodeIdV1, ControlPeerHighWaterV1, ControlSnapshotV1, ControlVoteV1,
+    MAX_CONTROL_MEMBERS_V1, decode_control_log_entry, decode_control_snapshot,
+    encode_control_log_entry, encode_control_snapshot,
 };
 
 use crate::rpc::{
     ControlAppendRequest, ControlAppendResponse, ControlFrontierPosition, ControlFrontierReport,
-    ControlPreparedCutoverRank, ControlRpc, ControlRpcHeader, ControlRpcMethod, ControlRpcRefusal,
-    ControlRpcReply, ControlRpcRequest, ControlSnapshotRequest, ControlTransferRequest,
-    ControlTransferResponse, ControlTransportError, ControlVoteRequest, ControlVoteResponse,
-    MAX_CONTROL_APPEND_ENTRIES,
+    ControlPreparedCutoverRank, ControlRollbackCheckReply, ControlRollbackCheckRequest, ControlRpc,
+    ControlRpcHeader, ControlRpcMethod, ControlRpcRefusal, ControlRpcReply, ControlRpcRequest,
+    ControlSnapshotRequest, ControlTransferRequest, ControlTransferResponse, ControlTransportError,
+    ControlVoteRequest, ControlVoteResponse, MAX_CONTROL_APPEND_ENTRIES,
 };
 
 /// The method that carries `body`.
@@ -36,6 +39,7 @@ pub const fn method_of(body: &ControlRpc) -> ControlRpcMethod {
         ControlRpc::InstallSnapshot(_) => ControlRpcMethod::InstallSnapshot,
         ControlRpc::TransferLeader(_) => ControlRpcMethod::TransferLeader,
         ControlRpc::FrontierReport { .. } => ControlRpcMethod::FrontierReport,
+        ControlRpc::RollbackCheck(_) => ControlRpcMethod::RollbackCheck,
     }
 }
 
@@ -125,6 +129,7 @@ fn peer_to_wire(header: ControlRpcHeader) -> wire::ControlPeerV1 {
         cluster_id: header.cluster_id.as_bytes().to_vec(),
         sender_node_id: header.sender.get(),
         target_node_id: header.target.get(),
+        sender_rollback_counter: header.sender_rollback_counter,
     }
 }
 
@@ -139,7 +144,60 @@ fn peer_from_wire(peer: Option<wire::ControlPeerV1>) -> Decoded<ControlRpcHeader
         cluster_id: ControlClusterIdV1::new(cluster).ok_or(Malformed)?,
         sender: node(peer.sender_node_id)?,
         target: node(peer.target_node_id)?,
+        sender_rollback_counter: peer.sender_rollback_counter,
     })
+}
+
+fn high_water_entry_to_wire(
+    node_id: ControlNodeIdV1,
+    mark: ControlPeerHighWaterV1,
+) -> wire::ControlPeerHighWaterV1 {
+    wire::ControlPeerHighWaterV1 {
+        node_id: node_id.get(),
+        rollback_counter: mark.rollback_counter,
+        voted_term: mark.voted_term,
+        acked_epoch: mark.acked_epoch,
+        acked_sequence: mark.acked_sequence,
+    }
+}
+
+fn high_water_map_to_wire(
+    map: &BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
+) -> Decoded<Vec<wire::ControlPeerHighWaterV1>> {
+    if map.len() > MAX_CONTROL_MEMBERS_V1 {
+        return Err(Malformed);
+    }
+    Ok(map
+        .iter()
+        .map(|(&node_id, &mark)| high_water_entry_to_wire(node_id, mark))
+        .collect())
+}
+
+fn high_water_map_from_wire(
+    entries: Vec<wire::ControlPeerHighWaterV1>,
+) -> Decoded<BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>> {
+    if entries.len() > MAX_CONTROL_MEMBERS_V1 {
+        return Err(Malformed);
+    }
+    let mut map = BTreeMap::new();
+    let mut prev: Option<ControlNodeIdV1> = None;
+    for entry in entries {
+        let node_id = node(entry.node_id)?;
+        if prev.is_some_and(|previous| node_id <= previous) {
+            return Err(Malformed);
+        }
+        prev = Some(node_id);
+        map.insert(
+            node_id,
+            ControlPeerHighWaterV1 {
+                rollback_counter: entry.rollback_counter,
+                voted_term: entry.voted_term,
+                acked_epoch: entry.acked_epoch,
+                acked_sequence: entry.acked_sequence,
+            },
+        );
+    }
+    Ok(map)
 }
 
 const fn refusal_to_wire(refusal: ControlRpcRefusal) -> i32 {
@@ -151,6 +209,7 @@ const fn refusal_to_wire(refusal: ControlRpcRefusal) -> i32 {
         ControlRpcRefusal::Unavailable => wire::ControlRpcRefusalV1::Unavailable,
         ControlRpcRefusal::InvalidRequest => wire::ControlRpcRefusalV1::InvalidRequest,
         ControlRpcRefusal::Overloaded => wire::ControlRpcRefusalV1::Overloaded,
+        ControlRpcRefusal::MemberRolledBack => wire::ControlRpcRefusalV1::MemberRolledBack,
     }) as i32
 }
 
@@ -167,6 +226,7 @@ fn refusal_from_wire(value: i32) -> Decoded<ControlRpcRefusal> {
             wire::ControlRpcRefusalV1::Unavailable => ControlRpcRefusal::Unavailable,
             wire::ControlRpcRefusalV1::InvalidRequest => ControlRpcRefusal::InvalidRequest,
             wire::ControlRpcRefusalV1::Overloaded => ControlRpcRefusal::Overloaded,
+            wire::ControlRpcRefusalV1::MemberRolledBack => ControlRpcRefusal::MemberRolledBack,
         },
     )
 }
@@ -257,6 +317,7 @@ fn encode_request_body(request: &ControlRpcRequest) -> Decoded<Vec<u8>> {
                     .map(entry_to_wire)
                     .collect::<Decoded<Vec<_>>>()?,
                 leader_commit: append.leader_commit.map(log_id_to_wire),
+                peer_high_water: high_water_map_to_wire(&append.peer_high_water)?,
             }
             .encode_to_vec()
         }
@@ -267,6 +328,7 @@ fn encode_request_body(request: &ControlRpcRequest) -> Decoded<Vec<u8>> {
             peer,
             vote: Some(vote_to_wire(install.vote)),
             snapshot: Some(snapshot_to_wire(&install.snapshot)?),
+            peer_high_water: high_water_map_to_wire(&install.peer_high_water)?,
         }
         .encode_to_vec(),
         ControlRpc::TransferLeader(transfer) => wire::ControlTransferLeaderRequestV1 {
@@ -279,6 +341,14 @@ fn encode_request_body(request: &ControlRpcRequest) -> Decoded<Vec<u8>> {
         ControlRpc::FrontierReport { term } => {
             wire::ControlFrontierReportRequestV1 { peer, term: *term }.encode_to_vec()
         }
+        ControlRpc::RollbackCheck(check) => wire::ControlRollbackCheckRequestV1 {
+            peer,
+            local_counter: check.local_counter,
+            local_vote_term: check.local_vote_term,
+            local_durable_epoch: check.local_durable_epoch,
+            local_durable_sequence: check.local_durable_sequence,
+        }
+        .encode_to_vec(),
     })
 }
 
@@ -300,6 +370,7 @@ fn decode_request_body(method: ControlRpcMethod, bytes: &[u8]) -> Decoded<Contro
                         .map(entry_from_wire)
                         .collect::<Decoded<Vec<_>>>()?,
                     leader_commit: request.leader_commit.map(log_id_from_wire),
+                    peer_high_water: high_water_map_from_wire(request.peer_high_water)?,
                 }),
             )
         }
@@ -321,6 +392,7 @@ fn decode_request_body(method: ControlRpcMethod, bytes: &[u8]) -> Decoded<Contro
                 ControlRpc::InstallSnapshot(Box::new(ControlSnapshotRequest {
                     vote: vote_from_wire(required(request.vote)?)?,
                     snapshot: snapshot_from_wire(&required(request.snapshot)?)?,
+                    peer_high_water: high_water_map_from_wire(request.peer_high_water)?,
                 })),
             )
         }
@@ -342,6 +414,19 @@ fn decode_request_body(method: ControlRpcMethod, bytes: &[u8]) -> Decoded<Contro
             (
                 peer_from_wire(request.peer)?,
                 ControlRpc::FrontierReport { term: request.term },
+            )
+        }
+        ControlRpcMethod::RollbackCheck => {
+            let request =
+                wire::ControlRollbackCheckRequestV1::decode(bytes).map_err(|_| Malformed)?;
+            (
+                peer_from_wire(request.peer)?,
+                ControlRpc::RollbackCheck(ControlRollbackCheckRequest {
+                    local_counter: request.local_counter,
+                    local_vote_term: request.local_vote_term,
+                    local_durable_epoch: request.local_durable_epoch,
+                    local_durable_sequence: request.local_durable_sequence,
+                }),
             )
         }
     };
@@ -376,7 +461,8 @@ pub fn decode_request(
         ControlRpcMethod::Vote
         | ControlRpcMethod::PreVote
         | ControlRpcMethod::TransferLeader
-        | ControlRpcMethod::FrontierReport => Ok(()),
+        | ControlRpcMethod::FrontierReport
+        | ControlRpcMethod::RollbackCheck => Ok(()),
     };
     counted.map_err(|_| ControlRpcRefusal::InvalidRequest)?;
     let request =
@@ -413,6 +499,7 @@ pub fn encode_reply(
     use wire::control_append_response_v1::Result as Append;
     use wire::control_frontier_report_response_v1::Result as Frontier;
     use wire::control_install_snapshot_response_v1::Result as Snapshot;
+    use wire::control_rollback_check_response_v1::Result as RollbackCheck;
     use wire::control_transfer_leader_response_v1::Result as Transfer;
     use wire::control_vote_response_v1::Result as Vote;
 
@@ -490,6 +577,24 @@ pub fn encode_reply(
             }),
         }
         .encode_to_vec(),
+        ControlRpcMethod::RollbackCheck => wire::ControlRollbackCheckResponseV1 {
+            result: Some(match reply {
+                Ok(ControlRpcReply::RollbackCheck(check)) => {
+                    RollbackCheck::Reply(wire::ControlRollbackCheckReplyV1 {
+                        observed: check.observed.map(|mark| wire::ControlPeerHighWaterV1 {
+                            node_id: 0,
+                            rollback_counter: mark.rollback_counter,
+                            voted_term: mark.voted_term,
+                            acked_epoch: mark.acked_epoch,
+                            acked_sequence: mark.acked_sequence,
+                        }),
+                        member_removed: check.member_removed,
+                    })
+                }
+                _ => RollbackCheck::Refusal(refused),
+            }),
+        }
+        .encode_to_vec(),
     }
 }
 
@@ -500,6 +605,7 @@ fn decode_reply_body(
     use wire::control_append_response_v1::Result as Append;
     use wire::control_frontier_report_response_v1::Result as Frontier;
     use wire::control_install_snapshot_response_v1::Result as Snapshot;
+    use wire::control_rollback_check_response_v1::Result as RollbackCheck;
     use wire::control_transfer_leader_response_v1::Result as Transfer;
     use wire::control_vote_response_v1::Result as Vote;
 
@@ -584,6 +690,35 @@ fn decode_reply_body(
                     ControlRpcReply::FrontierReport(frontier_from_wire(report)?)
                 }
                 Frontier::Refusal(refusal) => return Ok(Err(refusal_from_wire(refusal)?)),
+            }
+        }
+        ControlRpcMethod::RollbackCheck => {
+            match required(
+                wire::ControlRollbackCheckResponseV1::decode(bytes)
+                    .map_err(decode_err)?
+                    .result,
+            )? {
+                RollbackCheck::Reply(reply) => {
+                    let observed = reply
+                        .observed
+                        .map(|mark| {
+                            if mark.node_id != 0 {
+                                return Err(Malformed);
+                            }
+                            Ok(ControlPeerHighWaterV1 {
+                                rollback_counter: mark.rollback_counter,
+                                voted_term: mark.voted_term,
+                                acked_epoch: mark.acked_epoch,
+                                acked_sequence: mark.acked_sequence,
+                            })
+                        })
+                        .transpose()?;
+                    ControlRpcReply::RollbackCheck(ControlRollbackCheckReply {
+                        observed,
+                        member_removed: reply.member_removed,
+                    })
+                }
+                RollbackCheck::Refusal(refusal) => return Ok(Err(refusal_from_wire(refusal)?)),
             }
         }
     }))

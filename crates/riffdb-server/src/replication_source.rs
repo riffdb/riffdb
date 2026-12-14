@@ -153,6 +153,11 @@ impl AcknowledgedPoints {
         let changed = merge_point(&mut points, hold, received_under, point);
         if changed {
             fixture_counted_points(&points);
+            crate::control_plane_host::record_hold_ack(
+                hold,
+                received_under.leadership_epoch().get(),
+                point.sequence().get(),
+            );
         }
         changed
     }

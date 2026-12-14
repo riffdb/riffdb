@@ -241,6 +241,7 @@ fn header(sender: ControlNodeIdV1, target: ControlNodeIdV1) -> ControlRpcHeader 
         cluster_id: cluster(),
         sender,
         target,
+        sender_rollback_counter: 0,
     }
 }
 
@@ -423,6 +424,7 @@ async fn a_restarted_plane_refuses_a_non_member_before_its_membership_loads() {
             prev_log_id: None,
             entries: Vec::new(),
             leader_commit: None,
+            peer_high_water: std::collections::BTreeMap::new(),
         }),
     };
     let outcome = node.plane().handle(append, &Identity::of(stranger)).await;
@@ -513,6 +515,7 @@ async fn requests_are_bound_to_the_recorded_membership() {
             prev_log_id: None,
             entries: Vec::new(),
             leader_commit: None,
+            peer_high_water: std::collections::BTreeMap::new(),
         }),
     };
     assert_eq!(refused(append).await, Err(ControlRpcRefusal::NotMember));
@@ -629,6 +632,7 @@ async fn a_joining_node_hears_only_its_initial_voters_until_it_applies_its_membe
             prev_log_id: None,
             entries: Vec::new(),
             leader_commit: None,
+            peer_high_water: std::collections::BTreeMap::new(),
         }),
     };
     let vote = |sender: ControlNodeIdV1| ControlRpcRequest {

@@ -24,7 +24,8 @@ pub mod wire;
 pub use control_plane::{
     ControlDesignationAttempt, ControlDesignationRequest, ControlDesignee, ControlMembershipView,
     ControlPlane, ControlPlaneCells, ControlPlaneConfig, ControlPlaneError,
-    ControlPromotionInitiator, MAX_CLOCK_RATE_ERROR_PPM, MIN_CLOCK_RATE_ERROR_PPM,
+    ControlPromotionInitiator, ControlRollbackCheckOutcome, MAX_CLOCK_RATE_ERROR_PPM,
+    MIN_CLOCK_RATE_ERROR_PPM,
 };
 pub use designation::{
     ControlRanking, ControlRankingRefusal, ControlReportLineage, automatic_failover,

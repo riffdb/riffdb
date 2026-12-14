@@ -8,6 +8,7 @@
 //! so restore, bootstrap and every other owner-taking operation exclude a live
 //! control store (premise U7).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -17,13 +18,15 @@ use redb::{
 };
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlCodecError, ControlInitialMembershipV1, ControlLogEntryV1,
-    ControlLogIdV1, ControlLogStateV1, ControlNodeEntropyV1, ControlSnapshotV1,
-    ControlStateMachineV1, ControlStoreGenesisV1, ControlStoreIdentityV1, ControlStorePort,
-    ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1,
-    decode_control_identity, decode_control_initial_membership, decode_control_log_entry,
-    decode_control_log_id, decode_control_snapshot, decode_control_state_machine,
-    decode_control_vote, encode_control_identity, encode_control_initial_membership,
-    encode_control_log_entry, encode_control_log_id, encode_control_snapshot,
+    ControlLogIdV1, ControlLogStateV1, ControlNodeEntropyV1, ControlNodeIdV1,
+    ControlPeerHighWaterV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreGenesisV1,
+    ControlStoreIdentityV1, ControlStorePort, ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1,
+    MAX_CONTROL_MEMBERS_V1, MAX_CONTROL_RETAINED_ENTRIES_V1, decode_control_identity,
+    decode_control_initial_membership, decode_control_log_entry, decode_control_log_id,
+    decode_control_peer_high_water, decode_control_rollback_counter, decode_control_snapshot,
+    decode_control_state_machine, decode_control_vote, encode_control_identity,
+    encode_control_initial_membership, encode_control_log_entry, encode_control_log_id,
+    encode_control_peer_high_water, encode_control_rollback_counter, encode_control_snapshot,
     encode_control_state_machine, encode_control_vote,
 };
 use riffdb_storage_api::{StorageError, StorageErrorKind};
@@ -44,6 +47,8 @@ const KEY_PURGED: &str = "purged";
 const KEY_STATE: &str = "state";
 const KEY_SNAPSHOT: &str = "snapshot";
 const KEY_INITIAL_MEMBERSHIP: &str = "initial_membership";
+const KEY_ROLLBACK_COUNTER: &str = "rollback_counter";
+const KEY_PEER_HIGH_WATER: &str = "peer_high_water";
 const FORMAT_V1: &[u8] = b"riffdb-control-store-v1";
 
 /// File-name suffix appended to the configured database path.
@@ -74,14 +79,14 @@ pub fn control_store_path(database_file: &Path) -> PathBuf {
 pub(crate) struct ControlStoreCustody {
     live: Arc<RwLock<bool>>,
     /// Serializes creating and opening the store's files (review N3).
-    files: std::sync::Mutex<()>,
+    files: Arc<std::sync::Mutex<()>>,
 }
 
 impl ControlStoreCustody {
     pub(crate) fn new() -> Self {
         Self {
             live: Arc::new(RwLock::new(true)),
-            files: std::sync::Mutex::new(()),
+            files: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -92,8 +97,12 @@ impl ControlStoreCustody {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn share(&self) -> Arc<RwLock<bool>> {
+    pub(crate) fn share(&self) -> Arc<RwLock<bool>> {
         self.live.clone()
+    }
+
+    pub(crate) fn share_files(&self) -> Arc<std::sync::Mutex<()>> {
+        self.files.clone()
     }
 }
 
@@ -130,6 +139,8 @@ pub enum ControlDurabilityBoundary {
     InstallSnapshot,
     /// `save_initial_membership`.
     SaveInitialMembership,
+    /// `merge_peer_high_water` / `prune_peer_high_water`.
+    PeerHighWater,
     /// Store creation.
     Create,
 }
@@ -216,6 +227,12 @@ pub struct RedbControlStore {
     identity: ControlStoreIdentityV1,
     custody: Arc<RwLock<bool>>,
     kill: std::sync::Mutex<KillState>,
+    /// Optional path to `<backup_root>/.maintenance/control-rollback.v1`
+    /// updated after every rollback-counter-advancing durable mutation and
+    /// before returning (ADR-0387 Amendment 10 item 1).
+    rollback_mirror: Option<PathBuf>,
+    /// Serializes mirror updates so monotonic writes never race each other.
+    mirror_lock: std::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for RedbControlStore {
@@ -338,6 +355,7 @@ impl RedbControlStore {
         cluster_id: ControlClusterIdV1,
         genesis: Option<&ControlStoreGenesisV1>,
         custody: &ControlStoreCustody,
+        rollback_mirror: Option<PathBuf>,
     ) -> Result<Self, StorageError> {
         // The caller supplies the entropy (ADR-0018: this crate holds no
         // entropy source); bytes that denote no node id are refused before
@@ -358,7 +376,7 @@ impl RedbControlStore {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .take();
             if let Some(rival) = rival {
-                drop(Self::create(path, rival, cluster_id, None, custody)?);
+                drop(Self::create(path, rival, cluster_id, None, custody, None)?);
             }
         }
         let staging = staging_path(path);
@@ -391,6 +409,9 @@ impl RedbControlStore {
                 meta.insert(KEY_FORMAT, FORMAT_V1)
                     .map_err(precommit_storage_error)?;
                 meta.insert(KEY_IDENTITY, encoded.as_slice())
+                    .map_err(precommit_storage_error)?;
+                let initial_counter = encode_control_rollback_counter(1);
+                meta.insert(KEY_ROLLBACK_COUNTER, initial_counter.as_slice())
                     .map_err(precommit_storage_error)?;
                 let mut log = write.open_table(LOG).map_err(table_error)?;
                 match &genesis {
@@ -434,15 +455,20 @@ impl RedbControlStore {
         fs::remove_file(&staging).map_err(|_| unavailable())?;
         crate::backup::sync_parent(path)?;
         cross_create(ControlKillPhase::AfterPublish);
-        let store = Self::open(path, custody)?;
+        let store = Self::open(path, custody, rollback_mirror)?;
         if store.identity != identity {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
+        store.mirror_counter(1)?;
         Ok(store)
     }
 
     /// Opens the existing store at `path`; a missing store is refused.
-    pub(crate) fn open(path: &Path, custody: &ControlStoreCustody) -> Result<Self, StorageError> {
+    pub(crate) fn open(
+        path: &Path,
+        custody: &ControlStoreCustody,
+        rollback_mirror: Option<PathBuf>,
+    ) -> Result<Self, StorageError> {
         let metadata = fs::symlink_metadata(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 storage_error(StorageErrorKind::InvariantViolation)
@@ -478,7 +504,40 @@ impl RedbControlStore {
             identity,
             custody: custody.share(),
             kill: std::sync::Mutex::default(),
+            rollback_mirror,
+            mirror_lock: std::sync::Mutex::default(),
         })
+    }
+
+    /// Bumps `KEY_ROLLBACK_COUNTER` atomically inside `write` and returns the
+    /// new counter value.
+    fn bump_rollback_counter(write: &redb::WriteTransaction) -> Result<u64, StorageError> {
+        let mut meta = write.open_table(META).map_err(table_error)?;
+        let current = meta
+            .get(KEY_ROLLBACK_COUNTER)
+            .map_err(precommit_storage_error)?
+            .map(|value| decode_control_rollback_counter(value.value()).map_err(codec))
+            .transpose()?
+            .unwrap_or(0);
+        let next = current.saturating_add(1);
+        let encoded = encode_control_rollback_counter(next);
+        meta.insert(KEY_ROLLBACK_COUNTER, encoded.as_slice())
+            .map_err(precommit_storage_error)?;
+        Ok(next)
+    }
+
+    /// Mirrors `counter` to `<backup_root>/.maintenance/control-rollback.v1`
+    /// after `<database>.control.redb` commits and before returning (ADR-0387
+    /// Amendment 10 item 1).
+    fn mirror_counter(&self, counter: u64) -> Result<(), StorageError> {
+        let Some(path) = &self.rollback_mirror else {
+            return Ok(());
+        };
+        let _guard = self
+            .mirror_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        crate::maintenance::advance_control_rollback_marker_at(path, self.identity, counter, 0, 0)
     }
 
     /// Arms one process kill at a durability boundary.
@@ -586,6 +645,27 @@ impl RedbControlStore {
             meta.remove(KEY_INITIAL_MEMBERSHIP)
                 .map_err(precommit_storage_error)?;
         }
+        // ADR-0387 Amendment 10 item 2: prune removed members from peer
+        // high-water marks when committed membership changes.
+        if state.membership_log_id.is_some() {
+            let existing = meta
+                .get(KEY_PEER_HIGH_WATER)
+                .map_err(precommit_storage_error)?
+                .map(|value| decode_control_peer_high_water(value.value()).map_err(codec))
+                .transpose()?;
+            if let Some(existing) = existing {
+                let members = state.membership.members();
+                if existing.keys().any(|id| !members.contains_key(id)) {
+                    let pruned: BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1> = existing
+                        .into_iter()
+                        .filter(|(id, _)| members.contains_key(id))
+                        .collect();
+                    let bytes = encode_control_peer_high_water(&pruned).map_err(codec)?;
+                    meta.insert(KEY_PEER_HIGH_WATER, bytes.as_slice())
+                        .map_err(precommit_storage_error)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -613,9 +693,13 @@ impl ControlStorePort for RedbControlStore {
 
     fn save_vote(&self, vote: &ControlVoteV1) -> Result<(), StorageError> {
         let encoded = encode_control_vote(vote).map_err(codec)?;
+        let mut counter = 0;
         self.write(ControlDurabilityBoundary::SaveVote, |write| {
-            Self::put_meta(write, KEY_VOTE, &encoded)
-        })
+            Self::put_meta(write, KEY_VOTE, &encoded)?;
+            counter = Self::bump_rollback_counter(write)?;
+            Ok(())
+        })?;
+        self.mirror_counter(counter)
     }
 
     fn log_state(&self) -> Result<ControlLogStateV1, StorageError> {
@@ -668,6 +752,7 @@ impl ControlStorePort for RedbControlStore {
                 ))
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
+        let mut counter = 0;
         self.write(ControlDurabilityBoundary::Append, |write| {
             let purged = {
                 let meta = write.open_table(META).map_err(table_error)?;
@@ -676,33 +761,42 @@ impl ControlStorePort for RedbControlStore {
                     .map(|value| decode_control_log_id(value.value()).map_err(codec))
                     .transpose()?
             };
-            let mut log = write.open_table(LOG).map_err(table_error)?;
-            // The log never has a hole and never keeps a stale tail: an
-            // append starts exactly after the last entry, after the last
-            // purged one when the log is empty, or at 0 in a new log.
-            let tail = log
-                .last()
-                .map_err(precommit_storage_error)?
-                .map(|(index, _)| index.value());
-            let expected = match (tail, purged) {
-                (Some(last), _) => last.checked_add(1),
-                (None, Some(purged)) => purged.index.checked_add(1),
-                (None, None) => Some(0),
-            };
-            if let Some((first, _)) = encoded.first()
-                && expected != Some(*first)
             {
-                return Err(invariant());
+                let mut log = write.open_table(LOG).map_err(table_error)?;
+                // The log never has a hole and never keeps a stale tail: an
+                // append starts exactly after the last entry, after the last
+                // purged one when the log is empty, or at 0 in a new log.
+                let tail = log
+                    .last()
+                    .map_err(precommit_storage_error)?
+                    .map(|(index, _)| index.value());
+                let expected = match (tail, purged) {
+                    (Some(last), _) => last.checked_add(1),
+                    (None, Some(purged)) => purged.index.checked_add(1),
+                    (None, None) => Some(0),
+                };
+                if let Some((first, _)) = encoded.first()
+                    && expected != Some(*first)
+                {
+                    return Err(invariant());
+                }
+                for (index, bytes) in &encoded {
+                    log.insert(*index, bytes.as_slice())
+                        .map_err(precommit_storage_error)?;
+                }
+                if log.len().map_err(precommit_storage_error)? > MAX_CONTROL_RETAINED_ENTRIES_V1 {
+                    return Err(storage_error(StorageErrorKind::LimitExceeded));
+                }
             }
-            for (index, bytes) in &encoded {
-                log.insert(*index, bytes.as_slice())
-                    .map_err(precommit_storage_error)?;
-            }
-            if log.len().map_err(precommit_storage_error)? > MAX_CONTROL_RETAINED_ENTRIES_V1 {
-                return Err(storage_error(StorageErrorKind::LimitExceeded));
+            if !encoded.is_empty() {
+                counter = Self::bump_rollback_counter(write)?;
             }
             Ok(())
-        })
+        })?;
+        if counter > 0 {
+            self.mirror_counter(counter)?;
+        }
+        Ok(())
     }
 
     fn truncate_after(&self, last_kept: Option<ControlLogIdV1>) -> Result<(), StorageError> {
@@ -784,10 +878,14 @@ impl ControlStorePort for RedbControlStore {
     fn install_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError> {
         let encoded = encode_control_snapshot(snapshot).map_err(codec)?;
         let state = encode_control_state_machine(&snapshot.state).map_err(codec)?;
+        let mut counter = 0;
         self.write(ControlDurabilityBoundary::InstallSnapshot, |write| {
             Self::put_meta(write, KEY_SNAPSHOT, &encoded)?;
-            self.put_state(write, &snapshot.state, &state)
-        })
+            self.put_state(write, &snapshot.state, &state)?;
+            counter = Self::bump_rollback_counter(write)?;
+            Ok(())
+        })?;
+        self.mirror_counter(counter)
     }
 
     fn read_initial_membership(&self) -> Result<Option<ControlInitialMembershipV1>, StorageError> {
@@ -827,5 +925,85 @@ impl ControlStorePort for RedbControlStore {
             Ok(())
         })?;
         Ok(stored)
+    }
+
+    fn read_rollback_counter(&self) -> Result<u64, StorageError> {
+        Ok(self
+            .meta(KEY_ROLLBACK_COUNTER, decode_control_rollback_counter)?
+            .unwrap_or(0))
+    }
+
+    fn read_peer_high_water(
+        &self,
+    ) -> Result<BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>, StorageError> {
+        Ok(self
+            .meta(KEY_PEER_HIGH_WATER, decode_control_peer_high_water)?
+            .unwrap_or_default())
+    }
+
+    fn merge_peer_high_water(
+        &self,
+        updates: &BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
+    ) -> Result<bool, StorageError> {
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        self.write(ControlDurabilityBoundary::PeerHighWater, |write| {
+            let mut meta = write.open_table(META).map_err(table_error)?;
+            let mut current = meta
+                .get(KEY_PEER_HIGH_WATER)
+                .map_err(precommit_storage_error)?
+                .map(|value| decode_control_peer_high_water(value.value()).map_err(codec))
+                .transpose()?
+                .unwrap_or_default();
+            for (&node_id, &update) in updates {
+                if update.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = current.get_mut(&node_id) {
+                    if existing.merge_from(update) {
+                        changed = true;
+                    }
+                } else {
+                    if current.len() >= MAX_CONTROL_MEMBERS_V1 {
+                        return Err(storage_error(StorageErrorKind::LimitExceeded));
+                    }
+                    current.insert(node_id, update);
+                    changed = true;
+                }
+            }
+            if changed {
+                let encoded = encode_control_peer_high_water(&current).map_err(codec)?;
+                meta.insert(KEY_PEER_HIGH_WATER, encoded.as_slice())
+                    .map_err(precommit_storage_error)?;
+            }
+            Ok(())
+        })?;
+        Ok(changed)
+    }
+
+    fn prune_peer_high_water(&self, keep: &BTreeSet<ControlNodeIdV1>) -> Result<(), StorageError> {
+        self.write(ControlDurabilityBoundary::PeerHighWater, |write| {
+            let mut meta = write.open_table(META).map_err(table_error)?;
+            let existing = meta
+                .get(KEY_PEER_HIGH_WATER)
+                .map_err(precommit_storage_error)?
+                .map(|value| decode_control_peer_high_water(value.value()).map_err(codec))
+                .transpose()?;
+            let Some(existing) = existing else {
+                return Ok(());
+            };
+            if existing.keys().any(|id| !keep.contains(id)) {
+                let pruned: BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1> = existing
+                    .into_iter()
+                    .filter(|(id, _)| keep.contains(id))
+                    .collect();
+                let encoded = encode_control_peer_high_water(&pruned).map_err(codec)?;
+                meta.insert(KEY_PEER_HIGH_WATER, encoded.as_slice())
+                    .map_err(precommit_storage_error)?;
+            }
+            Ok(())
+        })
     }
 }

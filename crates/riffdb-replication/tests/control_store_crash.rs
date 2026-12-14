@@ -119,6 +119,7 @@ fn boundary_name(boundary: Boundary) -> &'static str {
         Boundary::SaveSnapshot => "save-snapshot",
         Boundary::InstallSnapshot => "install-snapshot",
         Boundary::SaveInitialMembership => "save-initial-membership",
+        Boundary::PeerHighWater => "peer-high-water",
         Boundary::Create => "create",
     }
 }

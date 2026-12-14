@@ -126,6 +126,20 @@ impl CheckedRedbStartup {
         self.replication_publications.take()
     }
 
+    /// Reads `(leadership_epoch, transaction_sequence)` from the already-open
+    /// store so pre-participation rollback checks never need to re-open a
+    /// locked `database.redb` (ADR-0387 Amendment 10).
+    pub(crate) fn durable_history_tail(&self) -> Option<(u64, u64)> {
+        let history = self
+            .operational_ports
+            .read_current_history_state_v3()
+            .ok()?;
+        Some((
+            history.lineage().leadership_epoch().get(),
+            history.tail().sequence().get(),
+        ))
+    }
+
     pub(crate) fn into_parts(
         self,
     ) -> (

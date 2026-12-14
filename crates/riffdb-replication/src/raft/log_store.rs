@@ -130,6 +130,9 @@ impl RaftLogStorage<ControlConfig> for LogStore {
             .worker
             .call(move |store| {
                 store.save_vote(&record)?;
+                if let Ok(counter) = store.read_rollback_counter() {
+                    shared.advance_rollback_counter(counter);
+                }
                 shared.vote_saved(record.term);
                 Ok(())
             })

@@ -26,10 +26,11 @@ use crate::error::StorageError;
 pub use codec::{
     CONTROL_RECORD_VERSION_V1, ControlCodecError, decode_control_identity,
     decode_control_initial_membership, decode_control_log_entry, decode_control_log_id,
-    decode_control_snapshot, decode_control_state_machine, decode_control_vote,
-    encode_control_identity, encode_control_initial_membership, encode_control_log_entry,
-    encode_control_log_id, encode_control_snapshot, encode_control_state_machine,
-    encode_control_vote,
+    decode_control_peer_high_water, decode_control_rollback_counter, decode_control_snapshot,
+    decode_control_state_machine, decode_control_vote, encode_control_identity,
+    encode_control_initial_membership, encode_control_log_entry, encode_control_log_id,
+    encode_control_peer_high_water, encode_control_rollback_counter, encode_control_snapshot,
+    encode_control_state_machine, encode_control_vote,
 };
 pub use reports_digest::{ControlReportDigestInputV1, control_reports_digest_v1};
 pub use state_machine::{ControlApplyOutcomeV1, ControlRefusalV1};
@@ -446,6 +447,82 @@ pub struct ControlSnapshotV1 {
     pub state: ControlStateMachineV1,
 }
 
+/// Per-member high-water mark observed by a voter (ADR-0387 Amendment 10).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ControlPeerHighWaterV1 {
+    /// Highest monotonic control-store rollback counter observed from this member.
+    pub rollback_counter: u64,
+    /// Highest persisted vote term observed from this member.
+    pub voted_term: u64,
+    /// Leadership epoch of the highest changelog frame acknowledged by this member.
+    pub acked_epoch: u64,
+    /// Sequence of the highest changelog frame acknowledged by this member.
+    pub acked_sequence: u64,
+}
+
+impl ControlPeerHighWaterV1 {
+    /// Merges `other` component-wise (and lexicographically for `(acked_epoch,
+    /// acked_sequence)`). Returns `true` if any field strictly increased.
+    pub fn merge_from(&mut self, other: Self) -> bool {
+        let mut changed = false;
+        if other.rollback_counter > self.rollback_counter {
+            self.rollback_counter = other.rollback_counter;
+            changed = true;
+        }
+        if other.voted_term > self.voted_term {
+            self.voted_term = other.voted_term;
+            changed = true;
+        }
+        if (other.acked_epoch, other.acked_sequence) > (self.acked_epoch, self.acked_sequence) {
+            self.acked_epoch = other.acked_epoch;
+            self.acked_sequence = other.acked_sequence;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Whether all fields are zero.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.rollback_counter == 0
+            && self.voted_term == 0
+            && self.acked_epoch == 0
+            && self.acked_sequence == 0
+    }
+}
+
+/// Same-disk rollback counter stored beside maintenance receipts outside the
+/// database data directory (`<backup_root>/.maintenance/control-rollback.v1`,
+/// ADR-0387 Amendment 10 item 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlRollbackMarkerV1 {
+    /// Member and cluster identity this marker belongs to.
+    pub identity: ControlStoreIdentityV1,
+    /// Monotonic control-store rollback counter.
+    pub counter: u64,
+    /// Highest acknowledged leadership epoch flushed to this marker.
+    pub max_acked_epoch: u64,
+    /// Highest acknowledged transaction sequence flushed to this marker.
+    pub max_acked_sequence: u64,
+}
+
+/// Durable quarantine marker written once a member detects an out-of-band
+/// rollback (`<backup_root>/.maintenance/control-rollback-quarantine.v1`,
+/// ADR-0387 Amendment 10 items 1 and 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlRollbackQuarantineV1 {
+    /// Member and cluster identity that was detected as rolled back.
+    pub identity: ControlStoreIdentityV1,
+    /// Highest rollback counter observed from peers or local maintenance state.
+    pub observed_counter: u64,
+    /// Highest vote term observed from peers.
+    pub observed_voted_term: u64,
+    /// Highest acknowledged epoch observed from peers or local maintenance state.
+    pub observed_acked_epoch: u64,
+    /// Highest acknowledged sequence observed from peers or local maintenance state.
+    pub observed_acked_sequence: u64,
+}
+
 /// Node-local persistence of one database's control plane.
 ///
 /// Every mutating method is durable before it returns (decision 11: immediate
@@ -502,4 +579,22 @@ pub trait ControlStorePort: Send + Sync + 'static {
         &self,
         initial: &ControlInitialMembershipV1,
     ) -> Result<bool, StorageError>;
+    /// Reads this control store's monotonic rollback counter (ADR-0387
+    /// Amendment 10 item 1). Returns `0` only for a pre-Amendment-10 store that
+    /// has not yet persisted a counter.
+    fn read_rollback_counter(&self) -> Result<u64, StorageError>;
+    /// Reads the bounded peer high-water marks stored in this control store
+    /// (ADR-0387 Amendment 10 item 2).
+    fn read_peer_high_water(
+        &self,
+    ) -> Result<BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>, StorageError>;
+    /// Monotonically merges `updates` into the stored peer high-water map.
+    /// Commits durably only when at least one entry strictly advances, and
+    /// returns whether any entry advanced.
+    fn merge_peer_high_water(
+        &self,
+        updates: &BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
+    ) -> Result<bool, StorageError>;
+    /// Removes stored peer high-water entries whose node id is not in `keep`.
+    fn prune_peer_high_water(&self, keep: &BTreeSet<ControlNodeIdV1>) -> Result<(), StorageError>;
 }

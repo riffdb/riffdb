@@ -34,6 +34,7 @@ struct Counts {
     configurations: usize,
     members: usize,
     voters: usize,
+    high_water: usize,
 }
 
 impl Counts {
@@ -41,6 +42,7 @@ impl Counts {
         self.configurations <= MAX_CONTROL_CONFIGURATIONS_V1
             && self.members <= MAX_CONTROL_MEMBERS_V1
             && self.voters <= MAX_CONTROL_CONFIGURATIONS_V1 * MAX_CONTROL_MEMBERS_V1
+            && self.high_water <= MAX_CONTROL_MEMBERS_V1
     }
 }
 
@@ -114,6 +116,9 @@ fn walk(
                     entries,
                     depth + 1,
                 )?;
+            }
+            (Shape::AppendRequest, 6) | (Shape::SnapshotRequest, 4) => {
+                counts.high_water += 1;
             }
             (Shape::LogEntry, 6)
             | (Shape::SnapshotRequest, 3)

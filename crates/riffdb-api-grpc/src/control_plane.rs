@@ -449,6 +449,7 @@ pub fn control_rpc_method_label(
         ControlRpcMethodV1::InstallSnapshot => Label::InstallSnapshot,
         ControlRpcMethodV1::TransferLeader => Label::TransferLeader,
         ControlRpcMethodV1::FrontierReport => Label::FrontierReport,
+        ControlRpcMethodV1::RollbackCheck => Label::RollbackCheck,
     }
 }
 

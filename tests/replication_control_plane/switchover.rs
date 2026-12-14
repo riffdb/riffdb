@@ -942,8 +942,14 @@ async fn a_handed_off_primary_restarted_writes_no_frame_past_its_hand_off() {
     let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare_with(0xaf, true).await;
     let handoff = handed_off_and_exited(&mut voters, 0xaf, deadline).await;
+    // Hold elections on both live voters so nothing is designated while node 2
+    // stays up to answer Amendment 10's pre-participation RollbackCheck.
+    let elections = voters.fixture.root().join("election.hold");
+    std::fs::write(&elections, b"").unwrap();
+    let elections_path = elections.to_str().unwrap().to_owned();
     voters.stop(2);
-    voters.start(1, &[]);
+    voters.start(2, &[("RIFFDB_TEST_ELECTION_HOLD", elections_path.as_str())]);
+    voters.start(1, &[("RIFFDB_TEST_ELECTION_HOLD", elections_path.as_str())]);
     // A registration attempt is answered by its coordinator, so the store
     // is open: the dirty activation has run.
     expect_line(
@@ -952,6 +958,7 @@ async fn a_handed_off_primary_restarted_writes_no_frame_past_its_hand_off() {
         deadline,
     );
     voters.stop(1);
+    voters.stop(2);
     let (recorded, history) = closed_primary(&voters, 1);
     assert_eq!(
         recorded.map(|(_, point)| point),

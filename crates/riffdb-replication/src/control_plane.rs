@@ -11,8 +11,8 @@ use riffdb_storage_api::StorageErrorKind;
 use riffdb_storage_api::control_store::{
     ControlClusterInitV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
     ControlInitialMembershipV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
-    ControlRefusalV1, ControlStateMachineV1, ControlStoreGenesisV1, ControlStoreIdentityV1,
-    ControlStorePort,
+    ControlRefusalV1, ControlRollbackQuarantineV1, ControlStateMachineV1, ControlStoreGenesisV1,
+    ControlStoreIdentityV1, ControlStorePort,
 };
 use riffdb_types::LeadershipEpochV1;
 
@@ -144,6 +144,17 @@ impl std::fmt::Display for ControlPlaneError {
 }
 
 impl std::error::Error for ControlPlaneError {}
+
+/// Outcome of the pre-participation peer rollback check (ADR-0387 Amendment 10
+/// item 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlRollbackCheckOutcome {
+    /// No peer reported a regression against this member's durable state.
+    Clean,
+    /// At least one authenticated voter reported a higher counter, vote term,
+    /// acknowledged frontier, or removal from membership.
+    Detected(ControlRollbackQuarantineV1),
+}
 
 /// The effective membership and the known leader.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -668,8 +679,67 @@ impl ControlPlane {
         self.binding.designate(request).await
     }
 
+    /// Handles one inbound `RollbackCheck` RPC while the local node is still in
+    /// its pre-participation startup phase, refusing every other method as
+    /// `Unavailable` (ADR-0387 Amendment 10 item 2).
+    pub fn handle_pre_participation_rollback_check(
+        store: &dyn ControlStorePort,
+        request: ControlRpcRequest,
+        peer: &dyn ControlPeerIdentity,
+    ) -> Result<ControlRpcReply, ControlRpcRefusal> {
+        Binding::handle_pre_participation_rollback_check(store, request, peer)
+    }
+
+    /// Runs the pre-participation peer rollback check before OpenRaft,
+    /// replication, or application serving starts (ADR-0387 Amendment 10 item 2).
+    pub async fn check_peers_before_start(
+        store: &dyn ControlStorePort,
+        local_durable_tail: (u64, u64),
+        lease_duration: Duration,
+        transport: &dyn ControlPeerTransport,
+    ) -> Result<ControlRollbackCheckOutcome, ControlPlaneError> {
+        Binding::check_peers_before_start(store, local_durable_tail, lease_duration, transport)
+            .await
+    }
+
+    /// Records a follower changelog acknowledgement `(epoch, seq)` in memory
+    /// (zero data-hot-path fsyncs), flushed on heartbeat/shutdown/RollbackCheck
+    /// (ADR-0387 Amendment 10 item 2).
+    pub fn record_member_ack(&self, node: ControlNodeIdV1, epoch: u64, seq: u64) {
+        self.binding.record_member_ack(node, epoch, seq);
+    }
+
+    /// Flushes dirty in-memory peer high-water marks to the control store.
+    pub async fn flush_peer_high_water(&self) {
+        self.binding.flush_peer_high_water().await;
+    }
+
+    /// Watch receiver fired if a peer reports this member rolled back at runtime.
+    #[must_use]
+    pub fn rollback_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ControlRollbackQuarantineV1>> {
+        self.binding.rollback_watch()
+    }
+
+    /// Permanently closes admission, stops the designation driver, and shuts
+    /// down the Raft node after runtime rollback detection (ADR-0387
+    /// Amendment 10 item 2).
+    pub async fn halt_for_quarantine(&self) {
+        if let Some(driver) = self
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            driver.abort();
+        }
+        self.binding.halt_for_quarantine().await;
+    }
+
     /// Stops the control plane; the authority cell is left closed.
     pub async fn shutdown(self) {
+        self.binding.flush_peer_high_water().await;
         self.binding.close_for_good();
         let driver = self
             .driver

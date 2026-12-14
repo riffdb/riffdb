@@ -3318,6 +3318,16 @@ impl RedbOperationalPorts {
         )))
     }
 
+    /// Reads the current snapshot-visible V3 changelog history state from this
+    /// already-open store (`ADR-0353`, `ADR-0387` Amendment 10).
+    #[doc(hidden)]
+    pub fn read_current_history_state_v3(
+        &self,
+    ) -> Result<riffdb_storage_api::ChangelogHistoryStateV3, StorageError> {
+        let access = self.shared.begin_composite_operational_read()?;
+        crate::changelog_v3_cursor::capture_history_position_v1(&access)
+    }
+
     /// True when this handle reached readiness through the ADR-0182 bounded
     /// dirty startup and intentionally left population caches cold.
     #[doc(hidden)]

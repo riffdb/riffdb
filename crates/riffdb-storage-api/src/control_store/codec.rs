@@ -17,8 +17,8 @@ use super::{
     ControlDesignatePrimaryV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
     ControlDesignationLinkV1, ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1,
     ControlLogIdV1, ControlMemberRoleV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
-    ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
-    ControlVoteV1, MAX_CONTROL_CONFIGURATIONS_V1, MAX_CONTROL_MEMBERS_V1,
+    ControlPeerHighWaterV1, ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1,
+    ControlStoreIdentityV1, ControlVoteV1, MAX_CONTROL_CONFIGURATIONS_V1, MAX_CONTROL_MEMBERS_V1,
     MAX_CONTROL_RECORD_BYTES_V1, MAX_CONTROL_SNAPSHOT_ID_BYTES_V1, MAX_DESIGNATION_CHAIN_V1,
 };
 
@@ -548,4 +548,102 @@ pub fn decode_control_snapshot(bytes: &[u8]) -> Result<ControlSnapshotV1> {
         snapshot_id: snapshot.snapshot_id,
         state,
     })
+}
+
+/// Encodes the monotonic rollback counter (version byte + u64 LE, 9 bytes).
+#[must_use]
+pub fn encode_control_rollback_counter(counter: u64) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(1 + 8);
+    bytes.push(CONTROL_RECORD_VERSION_V1);
+    bytes.extend_from_slice(&counter.to_le_bytes());
+    bytes
+}
+
+/// Decodes the monotonic rollback counter.
+pub fn decode_control_rollback_counter(bytes: &[u8]) -> Result<u64> {
+    let Some((&version, rest)) = bytes.split_first() else {
+        return Err(ControlCodecError::Invalid);
+    };
+    if version != CONTROL_RECORD_VERSION_V1 {
+        return Err(ControlCodecError::IncompatibleVersion);
+    }
+    let array: [u8; 8] = rest.try_into().map_err(|_| ControlCodecError::Invalid)?;
+    Ok(u64::from_le_bytes(array))
+}
+
+const PEER_HIGH_WATER_ENTRY_BYTES: usize = 5 * 8;
+
+/// Encodes the bounded per-member peer high-water map canonically ordered by
+/// `ControlNodeIdV1`.
+pub fn encode_control_peer_high_water(
+    map: &BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
+) -> Result<Vec<u8>> {
+    if map.len() > MAX_CONTROL_MEMBERS_V1 {
+        return Err(ControlCodecError::LimitExceeded);
+    }
+    let count = u32::try_from(map.len()).map_err(|_| ControlCodecError::LimitExceeded)?;
+    let mut bytes = Vec::with_capacity(1 + 4 + map.len() * PEER_HIGH_WATER_ENTRY_BYTES);
+    bytes.push(CONTROL_RECORD_VERSION_V1);
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for (&node_id, mark) in map {
+        bytes.extend_from_slice(&node_id.get().to_le_bytes());
+        bytes.extend_from_slice(&mark.rollback_counter.to_le_bytes());
+        bytes.extend_from_slice(&mark.voted_term.to_le_bytes());
+        bytes.extend_from_slice(&mark.acked_epoch.to_le_bytes());
+        bytes.extend_from_slice(&mark.acked_sequence.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// Decodes the bounded per-member peer high-water map, enforcing strict
+/// ascending `ControlNodeIdV1` order, exact length, and `MAX_CONTROL_MEMBERS_V1`.
+pub fn decode_control_peer_high_water(
+    bytes: &[u8],
+) -> Result<BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>> {
+    let Some((&version, rest)) = bytes.split_first() else {
+        return Err(ControlCodecError::Invalid);
+    };
+    if version != CONTROL_RECORD_VERSION_V1 {
+        return Err(ControlCodecError::IncompatibleVersion);
+    }
+    if rest.len() < 4 {
+        return Err(ControlCodecError::Invalid);
+    }
+    let (count_bytes, mut body) = rest.split_at(4);
+    let count = u32::from_le_bytes(
+        count_bytes
+            .try_into()
+            .map_err(|_| ControlCodecError::Invalid)?,
+    ) as usize;
+    if count > MAX_CONTROL_MEMBERS_V1 {
+        return Err(ControlCodecError::LimitExceeded);
+    }
+    if body.len() != count * PEER_HIGH_WATER_ENTRY_BYTES {
+        return Err(ControlCodecError::Invalid);
+    }
+    let mut map = BTreeMap::new();
+    let mut prev: Option<ControlNodeIdV1> = None;
+    for _ in 0..count {
+        let take_u64 = |slice: &mut &[u8]| -> Result<u64> {
+            let (head, tail) = slice.split_at(8);
+            *slice = tail;
+            Ok(u64::from_le_bytes(
+                head.try_into().map_err(|_| ControlCodecError::Invalid)?,
+            ))
+        };
+        let node_id =
+            ControlNodeIdV1::new(take_u64(&mut body)?).ok_or(ControlCodecError::Invalid)?;
+        if prev.is_some_and(|previous| node_id <= previous) {
+            return Err(ControlCodecError::Invalid);
+        }
+        prev = Some(node_id);
+        let mark = ControlPeerHighWaterV1 {
+            rollback_counter: take_u64(&mut body)?,
+            voted_term: take_u64(&mut body)?,
+            acked_epoch: take_u64(&mut body)?,
+            acked_sequence: take_u64(&mut body)?,
+        };
+        map.insert(node_id, mark);
+    }
+    Ok(map)
 }

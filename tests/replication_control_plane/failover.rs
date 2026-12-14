@@ -321,6 +321,12 @@ impl Voters {
         spec
     }
 
+    /// Spawns node `id` under the control plane and returns the child
+    /// controller directly (for startup refusal tests).
+    pub(super) fn spawn(&self, id: u64, environment: &[(&str, &str)]) -> ChildProcessController {
+        ChildProcessController::spawn(&self.spec(id, environment)).unwrap()
+    }
+
     /// Starts node `id` under the control plane.
     pub(super) fn start(&mut self, id: u64, environment: &[(&str, &str)]) {
         let process = ChildProcessController::spawn(&self.spec(id, environment)).unwrap();

@@ -55,6 +55,8 @@ mod promote;
 mod reads;
 #[path = "replication_control_plane/rebootstrap.rs"]
 mod rebootstrap;
+#[path = "replication_control_plane/rollback.rs"]
+mod rollback;
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;
@@ -472,6 +474,7 @@ fn report_request(sender: u64, target: u64) -> ControlFrontierReportRequestV1 {
             cluster_id: CLUSTER.to_vec(),
             sender_node_id: sender,
             target_node_id: target,
+            sender_rollback_counter: 0,
         }),
         term: 0,
     }

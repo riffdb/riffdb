@@ -42,17 +42,20 @@ pub enum ControlRpcMethodV1 {
     TransferLeader,
     /// `FrontierReport`.
     FrontierReport,
+    /// `RollbackCheck` (ADR-0387 Amendment 10).
+    RollbackCheck,
 }
 
 impl ControlRpcMethodV1 {
     /// Every method.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Append,
         Self::Vote,
         Self::PreVote,
         Self::InstallSnapshot,
         Self::TransferLeader,
         Self::FrontierReport,
+        Self::RollbackCheck,
     ];
 
     /// The full gRPC path.
@@ -65,6 +68,7 @@ impl ControlRpcMethodV1 {
             Self::InstallSnapshot => "/riffdb.control.v1.ControlPlaneService/InstallSnapshot",
             Self::TransferLeader => "/riffdb.control.v1.ControlPlaneService/TransferLeader",
             Self::FrontierReport => "/riffdb.control.v1.ControlPlaneService/FrontierReport",
+            Self::RollbackCheck => "/riffdb.control.v1.ControlPlaneService/RollbackCheck",
         }
     }
 
@@ -80,9 +84,11 @@ impl ControlRpcMethodV1 {
         match self {
             Self::Append => MAX_CONTROL_APPEND_REQUEST_BYTES_V1,
             Self::InstallSnapshot => MAX_CONTROL_SNAPSHOT_REQUEST_BYTES_V1,
-            Self::Vote | Self::PreVote | Self::TransferLeader | Self::FrontierReport => {
-                MAX_CONTROL_SMALL_MESSAGE_BYTES_V1
-            }
+            Self::Vote
+            | Self::PreVote
+            | Self::TransferLeader
+            | Self::FrontierReport
+            | Self::RollbackCheck => MAX_CONTROL_SMALL_MESSAGE_BYTES_V1,
         }
     }
 

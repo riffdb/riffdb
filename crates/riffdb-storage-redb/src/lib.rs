@@ -569,7 +569,7 @@ pub use maintenance::validate_maintenance_receipt_fixture;
 pub use maintenance::validate_migration_receipt_fixture;
 pub use maintenance::{
     ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1,
-    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
+    ControlRollbackWriter, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
     MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, OfflineBackupNameRefusalV1,
     OfflineMaintenanceReceiptReadV1, PrimarySuffixV1, RedbArchiveFrames, RedbArchiveOpenError,
     RedbArchiveProjectionRebuild, RedbArchiveRepository, RedbArchiveRestoreStage,

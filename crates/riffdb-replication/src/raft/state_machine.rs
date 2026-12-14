@@ -140,9 +140,16 @@ impl RaftStateMachine<ControlConfig> for StateMachine {
             return Err(invalid("control snapshot disagrees with its metadata"));
         }
         let installed = snapshot.clone();
+        let shared = Arc::clone(&self.shared);
         self.shared
             .worker
-            .call(move |store| store.install_snapshot(&installed))
+            .call(move |store| {
+                store.install_snapshot(&installed)?;
+                if let Ok(counter) = store.read_rollback_counter() {
+                    shared.advance_rollback_counter(counter);
+                }
+                Ok(())
+            })
             .await?;
         self.shared.applied(snapshot.state);
         Ok(())

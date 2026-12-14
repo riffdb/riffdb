@@ -14,6 +14,7 @@ import "riffdb/control/v1/control_plane_v1.proto";
 //   /riffdb.control.v1.ControlPlaneService/InstallSnapshot
 //   /riffdb.control.v1.ControlPlaneService/TransferLeader
 //   /riffdb.control.v1.ControlPlaneService/FrontierReport
+//   /riffdb.control.v1.ControlPlaneService/RollbackCheck
 //
 // over a verified TLS connection, authenticated by a capability holding the
 // administrative replication permission, never an application role, and by a
@@ -31,6 +32,9 @@ message ControlPeerV1 {
   bytes cluster_id = 1;
   uint64 sender_node_id = 2;
   uint64 target_node_id = 3;
+  // ADR-0387 Amendment 10: the sender's monotonic control-store rollback
+  // counter (0 when not supplied by an earlier build).
+  uint64 sender_rollback_counter = 4;
 }
 
 // Why a receiver refused a control RPC. Terminal for that request.
@@ -50,6 +54,18 @@ enum ControlRpcRefusalV1 {
   CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST = 6;
   // The receiver's bounded control RPC capacity is exhausted.
   CONTROL_RPC_REFUSAL_V1_OVERLOADED = 7;
+  // ADR-0387 Amendment 10: the sender presented a rollback counter or vote
+  // term strictly below this peer's observed high-water mark for that member.
+  CONTROL_RPC_REFUSAL_V1_MEMBER_ROLLED_BACK = 8;
+}
+
+// ADR-0387 Amendment 10: per-member high-water mark observed by a voter.
+message ControlPeerHighWaterV1 {
+  uint64 node_id = 1;
+  uint64 rollback_counter = 2;
+  uint64 voted_term = 3;
+  uint64 acked_epoch = 4;
+  uint64 acked_sequence = 5;
 }
 
 // Log replication and heartbeat from the leader. At most 64 entries.
@@ -59,6 +75,10 @@ message ControlAppendRequestV1 {
   ControlLogIdV1 prev_log_id = 3;
   repeated ControlLogEntryV1 entries = 4;
   ControlLogIdV1 leader_commit = 5;
+  // ADR-0387 Amendment 10: bounded per-member high-water marks piggybacked on
+  // heartbeats and appends (at most MAX_CONTROL_MEMBERS_V1 entries, ordered by
+  // node_id).
+  repeated ControlPeerHighWaterV1 peer_high_water = 6;
 }
 
 // Accepted through `last_log_id`, absent when the log is empty.
@@ -104,6 +124,9 @@ message ControlInstallSnapshotRequestV1 {
   ControlPeerV1 peer = 1;
   ControlVoteV1 vote = 2;
   ControlSnapshotV1 snapshot = 3;
+  // ADR-0387 Amendment 10: bounded per-member high-water marks carried beside
+  // the snapshot (at most MAX_CONTROL_MEMBERS_V1 entries, ordered by node_id).
+  repeated ControlPeerHighWaterV1 peer_high_water = 4;
 }
 
 message ControlInstallSnapshotResponseV1 {
@@ -176,6 +199,32 @@ message ControlFrontierReportV1 {
 message ControlFrontierReportResponseV1 {
   oneof result {
     ControlFrontierReportV1 report = 1;
+    ControlRpcRefusalV1 refusal = 2;
+  }
+}
+
+// ADR-0387 Amendment 10: pre-participation startup rollback check from a
+// restarting member to each peer voter before it votes, acknowledges or serves.
+message ControlRollbackCheckRequestV1 {
+  ControlPeerV1 peer = 1;
+  uint64 local_counter = 2;
+  uint64 local_vote_term = 3;
+  uint64 local_durable_epoch = 4;
+  uint64 local_durable_sequence = 5;
+}
+
+message ControlRollbackCheckReplyV1 {
+  // The peer's highest observed high-water mark for the requesting member,
+  // absent when the peer has never observed the member yet.
+  ControlPeerHighWaterV1 observed = 1;
+  // True when the peer's applied membership no longer contains the requesting
+  // member (the member was removed or replaced).
+  bool member_removed = 2;
+}
+
+message ControlRollbackCheckResponseV1 {
+  oneof result {
+    ControlRollbackCheckReplyV1 reply = 1;
     ControlRpcRefusalV1 refusal = 2;
   }
 }

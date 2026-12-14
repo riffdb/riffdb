@@ -11,6 +11,7 @@
 //! deadline; dropping it abandons the request, and every failure is an error
 //! the library retries or backs off from, so no outcome is left pending.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -25,7 +26,8 @@ use openraft::raft::{
 };
 use openraft::type_config::alias::SnapshotOf;
 use riffdb_storage_api::control_store::{
-    ControlClusterIdV1, ControlMemberV1, ControlNodeIdV1, decode_control_snapshot,
+    ControlClusterIdV1, ControlMemberV1, ControlNodeIdV1, ControlPeerHighWaterV1,
+    decode_control_snapshot,
 };
 
 use super::shared::Shared;
@@ -34,10 +36,10 @@ use super::types::{
     vote_to_record,
 };
 use crate::rpc::{
-    ControlAppendRequest, ControlAppendResponse, ControlPeerTransport, ControlRpc,
-    ControlRpcHeader, ControlRpcReply, ControlRpcRequest, ControlSnapshotRequest,
-    ControlTransferRequest, ControlTransferResponse, ControlTransportError, ControlVoteRequest,
-    MAX_CONTROL_APPEND_ENTRIES,
+    ControlAppendRequest, ControlAppendResponse, ControlPeerTransport, ControlRollbackCheckRequest,
+    ControlRpc, ControlRpcHeader, ControlRpcRefusal, ControlRpcReply, ControlRpcRequest,
+    ControlSnapshotRequest, ControlTransferRequest, ControlTransferResponse, ControlTransportError,
+    ControlVoteRequest, MAX_CONTROL_APPEND_ENTRIES,
 };
 
 /// Builds one [`PeerClient`] per target member.
@@ -65,6 +67,7 @@ impl RaftNetworkFactory<ControlConfig> for PeerNetwork {
                 cluster_id: self.cluster_id,
                 sender: self.me,
                 target,
+                sender_rollback_counter: 0,
             },
             member: node.clone(),
             transport: Arc::clone(&self.transport),
@@ -99,21 +102,61 @@ impl PeerClient {
     ) -> Result<ControlRpcReply, ControlTransportError> {
         // The target's leaf must name no other member this node records.
         let others = self.shared.other_identities(self.header.target);
+        let mut header = self.header;
+        let sent_counter = self.shared.rollback_counter();
+        header.sender_rollback_counter = sent_counter;
         let call = self.transport.call(
             &self.member,
             &others,
-            ControlRpcRequest {
-                header: self.header,
-                body,
-            },
+            ControlRpcRequest { header, body },
             timeout,
         );
         // The transport bounds the call by `timeout` too; this bound holds
         // even if it does not.
-        match tokio::time::timeout(timeout, call).await {
+        let outcome = match tokio::time::timeout(timeout, call).await {
             Ok(result) => result,
             Err(_) => Err(ControlTransportError::Timeout),
+        };
+        if matches!(
+            outcome,
+            Err(ControlTransportError::Refused(
+                ControlRpcRefusal::MemberRolledBack
+            ))
+        ) {
+            // Confirm via RollbackCheck against our CURRENT live counter and
+            // vote term so a benign in-flight packet reorder during an
+            // election never false-positives.
+            let current_counter = self.shared.rollback_counter();
+            let current_term = self.shared.durable_vote_term();
+            let mut verify_header = self.header;
+            verify_header.sender_rollback_counter = current_counter;
+            let verify_call = self.transport.call(
+                &self.member,
+                &others,
+                ControlRpcRequest {
+                    header: verify_header,
+                    body: ControlRpc::RollbackCheck(ControlRollbackCheckRequest {
+                        local_counter: current_counter,
+                        local_vote_term: current_term,
+                        local_durable_epoch: 0,
+                        local_durable_sequence: 0,
+                    }),
+                },
+                timeout,
+            );
+            if let Ok(Ok(ControlRpcReply::RollbackCheck(reply))) =
+                tokio::time::timeout(timeout, verify_call).await
+                && (reply.member_removed
+                    || reply.observed.is_some_and(|observed| {
+                        observed.rollback_counter > self.shared.rollback_counter()
+                            || observed.voted_term > self.shared.durable_vote_term()
+                    }))
+            {
+                self.shared
+                    .signal_member_rolled_back(reply.observed.unwrap_or_default());
+            }
         }
+        outcome
     }
 
     async fn vote_like(
@@ -146,6 +189,24 @@ impl PeerClient {
             ControlRpcReply::Vote(reply) if !pre_vote => reply,
             _ => return Err(corrupt()),
         };
+        // ADR-0387 Amendment 10 item 2: persist the peer's voted term from a
+        // VoteReply BEFORE returning the vote to the consensus core so the
+        // candidate records the peer's participation before winning the term.
+        if !pre_vote && reply.vote.term > 0 {
+            let updates = BTreeMap::from([(
+                self.header.target,
+                ControlPeerHighWaterV1 {
+                    rollback_counter: 0,
+                    voted_term: reply.vote.term,
+                    acked_epoch: 0,
+                    acked_sequence: 0,
+                },
+            )]);
+            let advanced = self.shared.observe_peer_high_water(&updates);
+            if !advanced.is_empty() {
+                self.shared.persist_peer_high_water(advanced).await;
+            }
+        }
         Ok(VoteResponse::new(
             vote_from_record(reply.vote),
             reply.last_log_id.map(log_id_from_record),
@@ -172,11 +233,16 @@ impl RaftNetworkV2<ControlConfig> for PeerClient {
             .map(entry_to_record)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| corrupt())?;
+        // ADR-0387 Amendment 10 item 2: flush dirty in-memory ack high-water
+        // marks at heartbeat/append cadence (zero data-hot-path fsyncs) and
+        // piggyback the bounded table on Append.
+        self.shared.flush_dirty_peer_high_water().await;
         let request = ControlAppendRequest {
             vote: vote_to_record(&rpc.vote),
             prev_log_id: rpc.prev_log_id.as_ref().map(log_id_to_record),
             entries,
             leader_commit: rpc.leader_commit.as_ref().map(log_id_to_record),
+            peer_high_water: self.shared.all_peer_high_water(),
         };
         let reply = self
             .send(ControlRpc::Append(request), option.hard_ttl())
@@ -223,9 +289,11 @@ impl RaftNetworkV2<ControlConfig> for PeerClient {
         let unreachable = |error| StreamingError::Unreachable(unreachable_because(error));
         let decoded = decode_control_snapshot(snapshot.snapshot.get_ref())
             .map_err(|_| unreachable(ControlTransportError::Corrupt))?;
+        self.shared.flush_dirty_peer_high_water().await;
         let request = ControlSnapshotRequest {
             vote: vote_to_record(&vote),
             snapshot: decoded,
+            peer_high_water: self.shared.all_peer_high_water(),
         };
         let send = self.send(
             ControlRpc::InstallSnapshot(Box::new(request)),

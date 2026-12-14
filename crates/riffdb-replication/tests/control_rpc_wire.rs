@@ -7,17 +7,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use riffdb_replication::rpc::{
     ControlAppendRequest, ControlAppendResponse, ControlFrontierPosition, ControlFrontierReport,
-    ControlPreparedCutoverRank, ControlRpc, ControlRpcHeader, ControlRpcMethod, ControlRpcRefusal,
-    ControlRpcReply, ControlRpcRequest, ControlSnapshotRequest, ControlTransferRequest,
-    ControlTransferResponse, ControlTransportError, ControlVoteRequest, ControlVoteResponse,
-    MAX_CONTROL_APPEND_ENTRIES,
+    ControlPreparedCutoverRank, ControlRollbackCheckReply, ControlRollbackCheckRequest, ControlRpc,
+    ControlRpcHeader, ControlRpcMethod, ControlRpcRefusal, ControlRpcReply, ControlRpcRequest,
+    ControlSnapshotRequest, ControlTransferRequest, ControlTransferResponse, ControlTransportError,
+    ControlVoteRequest, ControlVoteResponse, MAX_CONTROL_APPEND_ENTRIES,
 };
 use riffdb_replication::wire::{decode_reply, decode_request, encode_reply, encode_request};
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlApplyOutcomeV1, ControlClusterIdV1, ControlClusterInitV1,
     ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberV1, ControlMembershipV1,
-    ControlNodeIdV1, ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1,
-    ControlVoteV1,
+    ControlNodeIdV1, ControlPeerHighWaterV1, ControlReplicationPolicyV1, ControlSnapshotV1,
+    ControlStateMachineV1, ControlVoteV1, MAX_CONTROL_MEMBERS_V1,
 };
 use riffdb_types::DatabaseId;
 
@@ -35,6 +35,7 @@ fn header() -> ControlRpcHeader {
         cluster_id: ControlClusterIdV1::new([0x22; 16]).unwrap(),
         sender: node(7001),
         target: node(7002),
+        sender_rollback_counter: 0,
     }
 }
 
@@ -143,6 +144,7 @@ fn requests() -> Vec<(&'static str, ControlRpcRequest)> {
                 prev_log_id: None,
                 entries: entries(),
                 leader_commit: Some(log_id(0, 1)),
+                peer_high_water: BTreeMap::new(),
             })),
         ),
         (
@@ -152,6 +154,7 @@ fn requests() -> Vec<(&'static str, ControlRpcRequest)> {
                 prev_log_id: Some(log_id(2, 2)),
                 entries: Vec::new(),
                 leader_commit: Some(log_id(2, 2)),
+                peer_high_water: BTreeMap::new(),
             })),
         ),
         ("vote", request(ControlRpc::Vote(vote_request(false)))),
@@ -169,6 +172,7 @@ fn requests() -> Vec<(&'static str, ControlRpcRequest)> {
                 ControlSnapshotRequest {
                     vote: vote(2, 7001, true),
                     snapshot: snapshot(),
+                    peer_high_water: BTreeMap::new(),
                 },
             ))),
         ),
@@ -183,6 +187,15 @@ fn requests() -> Vec<(&'static str, ControlRpcRequest)> {
         (
             "frontier-request",
             request(ControlRpc::FrontierReport { term: 3 }),
+        ),
+        (
+            "rollback-check",
+            request(ControlRpc::RollbackCheck(ControlRollbackCheckRequest {
+                local_counter: 42,
+                local_vote_term: 3,
+                local_durable_epoch: 9,
+                local_durable_sequence: 1_234,
+            })),
         ),
     ]
 }
@@ -310,9 +323,27 @@ fn replies() -> Vec<(&'static str, ControlRpcMethod, Reply)> {
             Err(ControlRpcRefusal::InvalidRequest),
         ),
         (
+            "rollback-check-reply",
+            ControlRpcMethod::RollbackCheck,
+            Ok(ControlRpcReply::RollbackCheck(ControlRollbackCheckReply {
+                member_removed: false,
+                observed: Some(ControlPeerHighWaterV1 {
+                    rollback_counter: 42,
+                    voted_term: 3,
+                    acked_epoch: 9,
+                    acked_sequence: 1_234,
+                }),
+            })),
+        ),
+        (
             "refusal-overloaded",
             ControlRpcMethod::Append,
             Err(ControlRpcRefusal::Overloaded),
+        ),
+        (
+            "refusal-member-rolled-back",
+            ControlRpcMethod::Vote,
+            Err(ControlRpcRefusal::MemberRolledBack),
         ),
     ]
 }
@@ -501,4 +532,73 @@ fn malformed_replies_are_corrupt() {
     // Over the response bound.
     let oversized = vec![0_u8; ControlRpcMethod::Append.max_response_bytes() + 1];
     assert_eq!(decode_reply(ControlRpcMethod::Append, &oversized), corrupt);
+}
+
+// req: REP-005
+/// ADR-0387 Amendment 10: rollback counters, peer high-water marks,
+/// `RollbackCheck`, and `MemberRolledBack` round-trip canonically and enforce
+/// the peer high-water map bound.
+#[test]
+fn rollback_check_and_peer_high_water_wire_round_trip_and_bounds() {
+    let mut header = header();
+    header.sender_rollback_counter = 19;
+    let peer_high_water = BTreeMap::from([(
+        node(7002),
+        ControlPeerHighWaterV1 {
+            rollback_counter: 27,
+            voted_term: 4,
+            acked_epoch: 8,
+            acked_sequence: 512,
+        },
+    )]);
+    let append = ControlRpcRequest {
+        header,
+        body: ControlRpc::Append(ControlAppendRequest {
+            vote: vote(4, 7001, true),
+            prev_log_id: Some(log_id(2, 2)),
+            entries: Vec::new(),
+            leader_commit: Some(log_id(2, 2)),
+            peer_high_water: peer_high_water.clone(),
+        }),
+    };
+    let (method, bytes) = encode_request(&append).unwrap();
+    assert_eq!(method, ControlRpcMethod::Append);
+    assert_eq!(decode_request(method, &bytes).unwrap(), append);
+
+    let snapshot_req = ControlRpcRequest {
+        header,
+        body: ControlRpc::InstallSnapshot(Box::new(ControlSnapshotRequest {
+            vote: vote(4, 7001, true),
+            snapshot: snapshot(),
+            peer_high_water,
+        })),
+    };
+    let (method, bytes) = encode_request(&snapshot_req).unwrap();
+    assert_eq!(decode_request(method, &bytes).unwrap(), snapshot_req);
+
+    // Over the peer_high_water bound: refused on encode.
+    let mut too_many = BTreeMap::new();
+    for id in 1..=(MAX_CONTROL_MEMBERS_V1 as u64 + 1) {
+        too_many.insert(
+            node(id),
+            ControlPeerHighWaterV1 {
+                rollback_counter: id,
+                ..ControlPeerHighWaterV1::default()
+            },
+        );
+    }
+    let over_bound = ControlRpcRequest {
+        header,
+        body: ControlRpc::Append(ControlAppendRequest {
+            vote: vote(4, 7001, true),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+            peer_high_water: too_many,
+        }),
+    };
+    assert_eq!(
+        encode_request(&over_bound),
+        Err(ControlTransportError::Corrupt)
+    );
 }

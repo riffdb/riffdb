@@ -5,13 +5,14 @@
 //! `control_rpc_v1.proto` (see [`crate::wire`]). Nothing here names a
 //! consensus-library type.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberV1, ControlNodeIdV1,
-    ControlSnapshotV1, ControlVoteV1,
+    ControlPeerHighWaterV1, ControlSnapshotV1, ControlVoteV1,
 };
 
 pub use riffdb_proto::control::{
@@ -35,6 +36,9 @@ pub struct ControlRpcHeader {
     pub sender: ControlNodeIdV1,
     /// The member the request is addressed to.
     pub target: ControlNodeIdV1,
+    /// The sender's monotonic control-store rollback counter (ADR-0387
+    /// Amendment 10; `0` when omitted).
+    pub sender_rollback_counter: u64,
 }
 
 /// Log replication and heartbeat from the leader.
@@ -48,6 +52,9 @@ pub struct ControlAppendRequest {
     pub entries: Vec<ControlLogEntryV1>,
     /// The leader's committed position.
     pub leader_commit: Option<ControlLogIdV1>,
+    /// Bounded per-member high-water marks piggybacked on heartbeats and
+    /// appends (ADR-0387 Amendment 10 item 2).
+    pub peer_high_water: BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
 }
 
 /// The receiver's answer to an append.
@@ -90,6 +97,9 @@ pub struct ControlSnapshotRequest {
     pub vote: ControlVoteV1,
     /// The bounded applied control state.
     pub snapshot: ControlSnapshotV1,
+    /// Bounded per-member high-water marks carried beside the snapshot
+    /// (ADR-0387 Amendment 10 item 2).
+    pub peer_high_water: BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
 }
 
 /// A leadership transfer from the leader to `to`.
@@ -163,6 +173,31 @@ pub struct ControlFrontierReport {
     pub position: ControlFrontierPosition,
 }
 
+/// Pre-participation startup rollback check from a restarting member
+/// (ADR-0387 Amendment 10 item 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlRollbackCheckRequest {
+    /// The restarting member's control-store rollback counter.
+    pub local_counter: u64,
+    /// The term of the restarting member's persisted vote (`0` if none).
+    pub local_vote_term: u64,
+    /// Leadership epoch of the restarting member's durable data tail (`0` if none).
+    pub local_durable_epoch: u64,
+    /// Transaction sequence of the restarting member's durable data tail (`0` if none).
+    pub local_durable_sequence: u64,
+}
+
+/// A peer's answer to [`ControlRollbackCheckRequest`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlRollbackCheckReply {
+    /// Highest high-water mark the peer observed for the requesting member,
+    /// or `None` if never observed.
+    pub observed: Option<ControlPeerHighWaterV1>,
+    /// True when the peer's applied membership no longer contains the
+    /// requesting member.
+    pub member_removed: bool,
+}
+
 /// One control RPC body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlRpc {
@@ -181,6 +216,8 @@ pub enum ControlRpc {
         /// The requesting leader's term.
         term: u64,
     },
+    /// Pre-participation startup rollback check (ADR-0387 Amendment 10).
+    RollbackCheck(ControlRollbackCheckRequest),
 }
 
 /// One control RPC: header and body.
@@ -207,6 +244,8 @@ pub enum ControlRpcReply {
     TransferLeader(ControlTransferResponse),
     /// A frontier report.
     FrontierReport(ControlFrontierReport),
+    /// Answer to a pre-participation rollback check.
+    RollbackCheck(ControlRollbackCheckReply),
 }
 
 /// Why a receiver refused a control RPC.
@@ -226,6 +265,9 @@ pub enum ControlRpcRefusal {
     InvalidRequest,
     /// The bounded control RPC capacity is exhausted.
     Overloaded,
+    /// The sender presented a rollback counter or vote term strictly below
+    /// this peer's observed high-water mark (ADR-0387 Amendment 10).
+    MemberRolledBack,
 }
 
 impl ControlRpcRefusal {
@@ -240,6 +282,7 @@ impl ControlRpcRefusal {
             Self::Unavailable => "control plane unavailable",
             Self::InvalidRequest => "control rpc is invalid",
             Self::Overloaded => "control rpc capacity exhausted",
+            Self::MemberRolledBack => "control rpc sender is rolled back",
         }
     }
 }

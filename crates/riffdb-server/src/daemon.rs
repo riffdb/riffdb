@@ -664,20 +664,6 @@ pub fn riffdbd_main() -> ExitCode {
     }
 }
 
-/// A configured control plane that refuses to start: a configuration that
-/// disagrees with it is a typed configuration error; anything else stops
-/// the maintenance driver.
-fn control_plane_start_error(
-    error: crate::control_plane_host::ControlPlaneStartError,
-) -> DaemonError {
-    match error {
-        crate::control_plane_host::ControlPlaneStartError::Config(config) => {
-            DaemonError::Config(config)
-        }
-        _ => DaemonError::MaintenanceDriver,
-    }
-}
-
 #[cfg(feature = "test-fixtures")]
 fn test_failure_evidence(error: &DaemonError) -> String {
     let mut evidence = format!("riffdbd-test-failure-v1\tkind={}", error.kind());
@@ -961,8 +947,16 @@ async fn run_server(
     maintenance_lifecycle.set_online_execution_enabled(
         !recovery.is_armed() && !maintenance_storage.has_test_controller(),
     );
-    crate::control_plane_host::open_store(&maintenance_storage, &replication, false)
-        .map_err(control_plane_start_error)?;
+    crate::control_plane_host::open_store(
+        &maintenance_storage,
+        &replication,
+        false,
+        promoted_startup
+            .as_ref()
+            .or(migration_startup.as_ref())
+            .and_then(crate::startup::CheckedRedbStartup::durable_history_tail),
+    )
+    .map_err(crate::control_plane_host::start_error_to_daemon)?;
     online_migration::resolve_activating_cutover_at_startup(
         &maintenance_storage,
         config.redb_commit_profile(),
@@ -1761,25 +1755,17 @@ async fn run_multi_database_server(
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(DaemonError::MaintenanceDriver);
             }
-            if let Err(error) = crate::control_plane_host::open_store(
+            if let Err(error) = crate::control_plane_host::prepare_multi_control_plane(
                 &maintenance_storage,
                 database.replication(),
                 true,
-            ) {
+                None,
+                || bind_transport(&mut transport),
+            )
+            .await
+            {
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
-                return Err(control_plane_start_error(error));
-            }
-            // A member takes part in its control plane before its follower
-            // generation serves: while it resumes, crosses or rebuilds its
-            // store from the designee it still votes and acknowledges appends
-            // on its cluster listener, so a cluster that needs its vote keeps
-            // a leader (ADR-0393 Amendment 1 decisions 1 and 6(c)).
-            if crate::control_plane_host::hosted() {
-                if let Err(source) = bind_transport(&mut transport) {
-                    shutdown_multi_before_ready(&mut transport, graphs).await?;
-                    return Err(source);
-                }
-                crate::control_plane_host::start_held();
+                return Err(error);
             }
             let (maintenance_triggers, maintenance_receiver) = maintenance_trigger_channel();
             let maintenance = MaintenanceController::new_with_migration_exclusion(
@@ -1881,13 +1867,20 @@ async fn run_multi_database_server(
         pending.maintenance_lifecycle.set_online_execution_enabled(
             !recovery.is_armed() && !maintenance_storage.has_test_controller(),
         );
-        if let Err(error) = crate::control_plane_host::open_store(
+        if let Err(error) = crate::control_plane_host::prepare_multi_control_plane(
             &maintenance_storage,
             database.replication(),
             false,
-        ) {
+            promoted_startup
+                .as_ref()
+                .or(migration_startup.as_ref())
+                .and_then(crate::startup::CheckedRedbStartup::durable_history_tail),
+            || bind_transport(&mut transport),
+        )
+        .await
+        {
             shutdown_multi_before_ready(&mut transport, graphs).await?;
-            return Err(control_plane_start_error(error));
+            return Err(error);
         }
         #[cfg(feature = "test-fixtures")]
         if std::env::var_os("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED").is_some()

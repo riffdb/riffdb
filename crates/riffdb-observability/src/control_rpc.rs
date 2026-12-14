@@ -55,6 +55,8 @@ pub enum ControlRpcMethodLabel {
     TransferLeader,
     /// A frontier report.
     FrontierReport,
+    /// A pre-participation rollback check (ADR-0387 Amendment 10).
+    RollbackCheck,
 }
 
 impl ControlRpcMethodLabel {
@@ -66,6 +68,7 @@ impl ControlRpcMethodLabel {
         Self::InstallSnapshot,
         Self::TransferLeader,
         Self::FrontierReport,
+        Self::RollbackCheck,
     ];
 
     /// The bounded `method` label value.
@@ -78,6 +81,7 @@ impl ControlRpcMethodLabel {
             Self::InstallSnapshot => "install_snapshot",
             Self::TransferLeader => "transfer_leader",
             Self::FrontierReport => "frontier_report",
+            Self::RollbackCheck => "rollback_check",
         }
     }
 
@@ -89,6 +93,7 @@ impl ControlRpcMethodLabel {
             Self::InstallSnapshot => 3,
             Self::TransferLeader => 4,
             Self::FrontierReport => 5,
+            Self::RollbackCheck => 6,
         }
     }
 }
@@ -96,7 +101,7 @@ impl ControlRpcMethodLabel {
 /// Closed refusal count.
 pub const CONTROL_RPC_REFUSAL_KINDS: usize = 2;
 /// Closed method count.
-pub const CONTROL_RPC_METHODS: usize = 6;
+pub const CONTROL_RPC_METHODS: usize = 7;
 
 static REFUSALS: [[AtomicU64; CONTROL_RPC_METHODS]; CONTROL_RPC_REFUSAL_KINDS] =
     [const { [const { AtomicU64::new(0) }; CONTROL_RPC_METHODS] }; CONTROL_RPC_REFUSAL_KINDS];

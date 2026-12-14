@@ -109,6 +109,39 @@ impl ControlStorePort for SlowAppends {
     ) -> Result<bool, StorageError> {
         self.inner.save_initial_membership(initial)
     }
+
+    fn read_rollback_counter(&self) -> Result<u64, StorageError> {
+        self.inner.read_rollback_counter()
+    }
+
+    fn read_peer_high_water(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            riffdb_storage_api::control_store::ControlNodeIdV1,
+            riffdb_storage_api::control_store::ControlPeerHighWaterV1,
+        >,
+        StorageError,
+    > {
+        self.inner.read_peer_high_water()
+    }
+
+    fn merge_peer_high_water(
+        &self,
+        updates: &std::collections::BTreeMap<
+            riffdb_storage_api::control_store::ControlNodeIdV1,
+            riffdb_storage_api::control_store::ControlPeerHighWaterV1,
+        >,
+    ) -> Result<bool, StorageError> {
+        self.inner.merge_peer_high_water(updates)
+    }
+
+    fn prune_peer_high_water(
+        &self,
+        keep: &std::collections::BTreeSet<riffdb_storage_api::control_store::ControlNodeIdV1>,
+    ) -> Result<(), StorageError> {
+        self.inner.prune_peer_high_water(keep)
+    }
 }
 
 fn policy() -> ControlReplicationPolicyV1 {
@@ -257,7 +290,11 @@ async fn a_failed_unawaited_store_job_fails_every_later_call() {
             ControlClusterIdV1::new([0x72; 16]).unwrap(),
         )
         .unwrap();
-    let worker = super::worker::StoreWorker::spawn(Arc::new(store)).unwrap();
+    let worker = super::worker::StoreWorker::spawn(
+        Arc::new(store),
+        Arc::new(std::sync::atomic::AtomicU64::new(1)),
+    )
+    .unwrap();
     assert!(worker.call(|store| store.log_state()).await.is_ok());
     worker
         .submit(Box::new(|_| Err(super::worker::JobFailed)))
@@ -326,7 +363,13 @@ async fn a_vote_behind_queued_appends_waits_for_one_grouped_write() {
         release: Mutex::new(held),
         finished: AtomicUsize::new(0),
     });
-    let worker = Arc::new(super::worker::StoreWorker::spawn(store.clone()).unwrap());
+    let worker = Arc::new(
+        super::worker::StoreWorker::spawn(
+            store.clone(),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        )
+        .unwrap(),
+    );
     let mut reports = Vec::new();
     let mut append = |index: u64| {
         let (sender, receiver) = tokio::sync::oneshot::channel();

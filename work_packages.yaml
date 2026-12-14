@@ -41232,6 +41232,41 @@ work_packages:
   human_review_triggers:
   - A detected rollback can be overridden without removing the member.
   - Detection requires a second volume or a non-local service.
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied: [REP-005]
+    evidence: >-
+      ADR-0387 Amendment 10 accepted in standalone commit 1756ac101 (preceded by allowed_paths
+      widening commit fe3d627c for proto/**, fixtures/**, crates/riffdb-proto/**,
+      crates/riffdb-observability/**, and crates/riffdb-api-grpc/**). RED-then-GREEN public-boundary
+      real-daemon proofs in tests/replication_control_plane/rollback.rs: both
+      directory_rollback_of_a_member_is_refused_before_it_votes_acknowledges_or_serves (restores
+      data_dir with backup_root/.maintenance/ intact, peers stopped) and
+      whole_node_rollback_of_a_member_is_refused_by_peer_high_water_marks_before_it_votes_acknowledges_or_serves
+      (restores data_dir + backup_root + projections against live peers, verifies durable quarantine
+      across restart, and recovers cleanly via ReplaceVoter onto an empty data directory) failed RED
+      against unpatched code (rolled-back daemon started riffdbd-ready-v1 and crashed the healthy
+      leader OpenRaft task on follower log reversion) and pass GREEN under production Standard/Group
+      durability. Additional verification: riffdb-storage-redb control_store (7/7) and maintenance
+      (38/38); riffdb-replication full suite (56/56 including control_rpc_wire 4/4,
+      control_rpc_bounds 1/1, control_store_crash 2/2, control_transport 8/8, slow_store_lease 2/2);
+      riffdb-server replication_control_plane rollback:: (2/2), cluster_cli:: (5/5), membership::
+      (2/2), and switchover:: (13/13); cargo fmt --check; cargo clippy --all-targets --all-features
+      -D warnings on all touched crates; check-generated (33/33 generators); check-shipped-binary-features;
+      handbook check (87 pages, 165 commands); check-requirement-coverage; check-adr-obligations;
+      check-file-size-guard (daemon.rs 10109 <= 10116); check-panic-allowances;
+      check-production-prints; check-dead-code-allowances; check-consensus-confinement;
+      check-acceptance-commits; and adr-index --check.
+    decisions_taken:
+      - "Implemented two-layer single-disk detection per ADR-0387 Amendment 10: Layer 1 same-disk monotonic counter + acked tail in <backup_root>/.maintenance/control-rollback.v1 (mirrored after each durable control-store commit, forward-repaired on crash before reply, checked offline on open); Layer 2 peer-held per-member high-water marks in <database>.control.redb propagated via Append/InstallSnapshot and queried before participation via RollbackCheck with durable quarantine in control-rollback-quarantine.v1."
+      - "Installed a pre-participation RollbackCheck-only ControlEndpointProxy on the cluster listener before OpenRaft, follower replication, or application serving start so simultaneously restarting voters verify each other without deadlocking and without voting, acknowledging, or serving."
+      - "Moved inbound peer_high_water persistence on Append/Vote to immediate in-memory observation plus a coalesced asynchronous flush so lagging followers never stall votes or heartbeats or break append group-commits, while keeping candidate VoteReply persistence synchronous before winning a term."
+      - "Added CheckedRedbStartup::durable_history_tail so restarted promoted primaries read their durable tail from the already-open RedbOperationalPorts without attempting a second locked open of database.redb."
+      - "Updated switchover::a_handed_off_primary_restarted_writes_no_frame_past_its_hand_off to hold elections via RIFFDB_TEST_ELECTION_HOLD on nodes 1 and 2 rather than stopping both peers 2 and 3, keeping nothing designated while allowing node 2 to answer Amendment 10's pre-participation RollbackCheck."
+    hazards:
+      - "WP-987 allowed_paths was widened in standalone commit fe3d627c to include proto/**, fixtures/**, crates/riffdb-proto/**, crates/riffdb-observability/**, and crates/riffdb-api-grpc/** for ControlRpcMethodV1::RollbackCheck and control-rpc-v1 wire fixtures; needs human review with the package."
+      - "If a majority of voters in a multi-voter cluster are stopped simultaneously, a lone restarted voter waits in PreParticipation until enough peers are reachable to complete RollbackCheck; operators restarting a full cluster must start at least a majority of voters."
 - id: WP-988
   name: Serve maintenance and migration status reads from a lock-free receipt reader
   tier: guarantee

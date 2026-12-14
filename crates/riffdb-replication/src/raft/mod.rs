@@ -27,8 +27,9 @@ use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::control_store::{
     ControlApplyOutcomeV1, ControlClusterIdV1, ControlClusterInitV1, ControlDesignatePrimaryV1,
     ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlStateMachineV1,
-    ControlStoreGenesisV1, ControlStoreIdentityV1, ControlStorePort, ControlVoteV1,
+    ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlPeerHighWaterV1,
+    ControlRollbackQuarantineV1, ControlStateMachineV1, ControlStoreGenesisV1,
+    ControlStoreIdentityV1, ControlStorePort, ControlVoteV1,
 };
 use riffdb_types::LeadershipEpochV1;
 use tokio::sync::Semaphore;
@@ -38,8 +39,9 @@ use crate::control_plane::{
     ControlPlaneConfig, ControlPlaneError,
 };
 use crate::rpc::{
-    ControlFrontierReport, ControlFrontierSource, ControlPeerTransport, ControlRpc,
-    ControlRpcHeader, ControlRpcReply, ControlRpcRequest, ControlTransportError,
+    ControlFrontierReport, ControlFrontierSource, ControlPeerIdentity, ControlPeerTransport,
+    ControlRollbackCheckReply, ControlRollbackCheckRequest, ControlRpc, ControlRpcHeader,
+    ControlRpcRefusal, ControlRpcReply, ControlRpcRequest, ControlTransportError,
     MAX_CONTROL_APPEND_ENTRIES,
 };
 use authority::WriterSlot;
@@ -319,19 +321,27 @@ impl Binding {
             .read_vote()
             .map_err(storage)?
             .map_or(0, |vote| vote.term);
+        let rollback_counter = Arc::new(std::sync::atomic::AtomicU64::new(
+            store.read_rollback_counter().map_err(storage)?,
+        ));
+        let peer_high_water = store.read_peer_high_water().map_err(storage)?;
         // One writer per cell, for its whole life.
         let writer = authority_cell
             .try_claim_writer()
             .ok_or(ControlPlaneError::AuthorityClaimed)?;
         writer.close();
         let writer: WriterSlot = Arc::new(Mutex::new(Some(writer)));
-        let worker = StoreWorker::spawn(store).map_err(|_| ControlPlaneError::Stopped)?;
+        let worker = StoreWorker::spawn(store, Arc::clone(&rollback_counter))
+            .map_err(|_| ControlPlaneError::Stopped)?;
         let shared = Arc::new(Shared::new(
             worker,
             vote_cell,
             state,
             vote_term,
             me,
+            identity.cluster_id,
+            rollback_counter,
+            peer_high_water,
             initial,
             writer.clone(),
         ));
@@ -751,6 +761,7 @@ impl Binding {
                             cluster_id: self.cluster_id,
                             sender: self.me,
                             target: voter,
+                            sender_rollback_counter: self.shared.rollback_counter(),
                         },
                         body: ControlRpc::FrontierReport { term },
                     },
@@ -785,6 +796,26 @@ impl Binding {
                 *reporters = (term, BTreeSet::new());
             }
             reporters.1.extend(answered);
+        }
+        // ADR-0387 Amendment 10 item 2: persist each voter's reported
+        // vote_term and durable frontier into peer_high_water.
+        let mut high_water_updates = BTreeMap::new();
+        for (&voter, result) in &reports {
+            if let Ok(report) = result {
+                high_water_updates.insert(
+                    voter,
+                    ControlPeerHighWaterV1 {
+                        rollback_counter: 0,
+                        voted_term: report.vote_term,
+                        acked_epoch: report.position.leadership_epoch,
+                        acked_sequence: report.position.transaction_sequence,
+                    },
+                );
+            }
+        }
+        let advanced = self.shared.observe_peer_high_water(&high_water_updates);
+        if !advanced.is_empty() {
+            self.shared.persist_peer_high_water(advanced).await;
         }
         reports.insert(
             self.me,
@@ -928,6 +959,236 @@ impl Binding {
     /// Closes admission for good, as `shutdown` and drop do.
     pub(crate) fn close_for_good(&self) {
         self.revoke();
+    }
+
+    /// Records a follower changelog acknowledgement `(epoch, seq)` in memory
+    /// (zero data-hot-path fsyncs), flushed on heartbeat/shutdown/RollbackCheck
+    /// (ADR-0387 Amendment 10 item 2).
+    pub(crate) fn record_member_ack(&self, node: ControlNodeIdV1, epoch: u64, seq: u64) {
+        self.shared.record_member_ack(node, epoch, seq);
+    }
+
+    /// Flushes dirty in-memory peer high-water marks to the control store.
+    pub(crate) async fn flush_peer_high_water(&self) {
+        self.shared.flush_dirty_peer_high_water().await;
+    }
+
+    /// Watch receiver fired if a peer reports this member rolled back at runtime.
+    pub(crate) fn rollback_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ControlRollbackQuarantineV1>> {
+        self.shared.rollback_watch()
+    }
+
+    /// Closes admission permanently and shuts down the Raft node after runtime
+    /// rollback detection (ADR-0387 Amendment 10 item 2).
+    pub(crate) async fn halt_for_quarantine(&self) {
+        self.close_for_good();
+        let _ = self.raft.shutdown().await;
+    }
+
+    /// Handles a single inbound `RollbackCheck` RPC while the local node is
+    /// still in its pre-participation startup phase (before OpenRaft starts),
+    /// refusing every other control RPC as `Unavailable`. Read-only against the
+    /// local control store: casts no vote, acknowledges no frame, serves no
+    /// application traffic (ADR-0387 Amendment 10 item 2).
+    pub(crate) fn handle_pre_participation_rollback_check(
+        store: &dyn ControlStorePort,
+        request: ControlRpcRequest,
+        peer: &dyn ControlPeerIdentity,
+    ) -> Result<ControlRpcReply, ControlRpcRefusal> {
+        let identity = store.identity();
+        if request.header.cluster_id != identity.cluster_id {
+            return Err(ControlRpcRefusal::ForeignCluster);
+        }
+        if request.header.target != identity.node_id {
+            return Err(ControlRpcRefusal::WrongTarget);
+        }
+        if request.header.sender == identity.node_id {
+            return Err(ControlRpcRefusal::InvalidRequest);
+        }
+        if !matches!(request.body, ControlRpc::RollbackCheck(_)) {
+            return Err(ControlRpcRefusal::Unavailable);
+        }
+        let state = store
+            .read_state_machine()
+            .map_err(|_| ControlRpcRefusal::Unavailable)?;
+        let Some(_) = state.membership_log_id else {
+            return Err(ControlRpcRefusal::Unavailable);
+        };
+        let membership = &state.membership;
+        let Some(member) = membership.members().get(&request.header.sender) else {
+            return Err(ControlRpcRefusal::NotMember);
+        };
+        let speaks_for_another = membership.members().iter().any(|(id, other)| {
+            *id != request.header.sender && peer.subject_name_accepts(&other.tls_identity)
+        });
+        if !peer.is_valid_for(&member.tls_identity) || speaks_for_another {
+            return Err(ControlRpcRefusal::NotMember);
+        }
+        let observed = store
+            .read_peer_high_water()
+            .map_err(|_| ControlRpcRefusal::Unavailable)?
+            .get(&request.header.sender)
+            .copied();
+        Ok(ControlRpcReply::RollbackCheck(ControlRollbackCheckReply {
+            observed,
+            member_removed: false,
+        }))
+    }
+
+    /// Runs the pre-participation peer rollback check before OpenRaft,
+    /// follower replication, or application serving starts (ADR-0387 Amendment
+    /// 10 item 2).
+    pub(crate) async fn check_peers_before_start(
+        store: &dyn ControlStorePort,
+        local_durable_tail: (u64, u64),
+        lease_duration: Duration,
+        transport: &dyn ControlPeerTransport,
+    ) -> Result<crate::control_plane::ControlRollbackCheckOutcome, ControlPlaneError> {
+        let identity = store.identity();
+        let me = identity.node_id;
+        let state = store.read_state_machine().map_err(storage)?;
+        // Only an existing store that has already applied a membership
+        // participates in the peer rollback check (fresh seeds and joiners have
+        // no prior votes or acknowledgements).
+        if state.membership_log_id.is_none() {
+            return Ok(crate::control_plane::ControlRollbackCheckOutcome::Clean);
+        }
+        let membership = state.membership;
+        let other_voters: Vec<(ControlNodeIdV1, ControlMemberV1)> = membership
+            .configurations()
+            .iter()
+            .flat_map(|voters| voters.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|&voter| voter != me)
+            .filter_map(|voter| {
+                membership
+                    .members()
+                    .get(&voter)
+                    .map(|member| (voter, member.clone()))
+            })
+            .collect();
+        if other_voters.is_empty() {
+            return Ok(crate::control_plane::ControlRollbackCheckOutcome::Clean);
+        }
+
+        let local_counter = store.read_rollback_counter().map_err(storage)?;
+        let local_vote_term = store
+            .read_vote()
+            .map_err(storage)?
+            .map_or(0, |vote| vote.term);
+        let (local_durable_epoch, local_durable_sequence) = local_durable_tail;
+        let check_body = ControlRpc::RollbackCheck(ControlRollbackCheckRequest {
+            local_counter,
+            local_vote_term,
+            local_durable_epoch,
+            local_durable_sequence,
+        });
+        let started = tokio::time::Instant::now();
+        let mut clean_voters: BTreeSet<ControlNodeIdV1> = BTreeSet::new();
+        let rpc_timeout = lease_duration.min(Duration::from_millis(500));
+
+        loop {
+            let pending: Vec<(ControlNodeIdV1, ControlMemberV1)> = other_voters
+                .iter()
+                .filter(|(id, _)| !clean_voters.contains(id))
+                .cloned()
+                .collect();
+            let calls = pending.into_iter().map(|(voter, member)| {
+                let others: Vec<String> = membership
+                    .members()
+                    .iter()
+                    .filter(|(id, _)| **id != voter)
+                    .map(|(_, record)| record.tls_identity.clone())
+                    .collect();
+                let request = ControlRpcRequest {
+                    header: ControlRpcHeader {
+                        cluster_id: identity.cluster_id,
+                        sender: me,
+                        target: voter,
+                        sender_rollback_counter: local_counter,
+                    },
+                    body: check_body.clone(),
+                };
+                async move {
+                    let reply = match tokio::time::timeout(
+                        rpc_timeout,
+                        transport.call(&member, &others, request, rpc_timeout),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(ControlTransportError::Timeout),
+                    };
+                    (voter, reply)
+                }
+            });
+            for (voter, reply) in futures_util::future::join_all(calls).await {
+                match reply {
+                    Ok(ControlRpcReply::RollbackCheck(answer)) => {
+                        let regressed = answer.member_removed
+                            || answer.observed.is_some_and(|mark| {
+                                mark.rollback_counter > local_counter
+                                    || mark.voted_term > local_vote_term
+                                    || (mark.acked_epoch > 0
+                                        && (mark.acked_epoch, mark.acked_sequence)
+                                            > (local_durable_epoch, local_durable_sequence))
+                            });
+                        if regressed {
+                            let obs = answer.observed.unwrap_or_default();
+                            return Ok(
+                                crate::control_plane::ControlRollbackCheckOutcome::Detected(
+                                    ControlRollbackQuarantineV1 {
+                                        identity,
+                                        observed_counter: obs.rollback_counter,
+                                        observed_voted_term: obs.voted_term,
+                                        observed_acked_epoch: obs.acked_epoch,
+                                        observed_acked_sequence: obs.acked_sequence,
+                                    },
+                                ),
+                            );
+                        }
+                        clean_voters.insert(voter);
+                    }
+                    Err(ControlTransportError::Refused(
+                        ControlRpcRefusal::MemberRolledBack | ControlRpcRefusal::NotMember,
+                    )) => {
+                        return Ok(crate::control_plane::ControlRollbackCheckOutcome::Detected(
+                            ControlRollbackQuarantineV1 {
+                                identity,
+                                observed_counter: local_counter.saturating_add(1),
+                                observed_voted_term: local_vote_term,
+                                observed_acked_epoch: local_durable_epoch,
+                                observed_acked_sequence: local_durable_sequence,
+                            },
+                        ));
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
+
+            // (a) Every other voter answered clean: proceed at once.
+            if clean_voters.len() == other_voters.len() {
+                return Ok(crate::control_plane::ControlRollbackCheckOutcome::Clean);
+            }
+            // (b) A majority of every voter configuration (including `me` when
+            // `me` is a voter) answered clean and one lease duration `L` has
+            // elapsed for any slow/unreachable voter to respond.
+            let quorum_covered = membership.configurations().iter().all(|cfg| {
+                let needed = cfg.len() / 2 + 1;
+                let have = cfg
+                    .iter()
+                    .filter(|id| **id == me || clean_voters.contains(id))
+                    .count();
+                have >= needed
+            });
+            if quorum_covered && started.elapsed() >= lease_duration {
+                return Ok(crate::control_plane::ControlRollbackCheckOutcome::Clean);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Closes admission, then stops the library.

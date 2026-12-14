@@ -13,6 +13,7 @@
 //! has published it. Inbound work is bounded by a fixed number of concurrent
 //! requests; one over the bound is refused at once, never queued.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -20,7 +21,8 @@ use openraft::ServerState;
 use openraft::raft::{AppendEntriesRequest, AppendError, TransferLeaderError, VoteRequest};
 use openraft::type_config::async_runtime::WatchReceiver as _;
 use riffdb_storage_api::control_store::{
-    ControlNodeIdV1, ControlVoteV1, MAX_CONTROL_MEMBERS_V1, encode_control_snapshot,
+    ControlNodeIdV1, ControlPeerHighWaterV1, ControlVoteV1, MAX_CONTROL_MEMBERS_V1,
+    encode_control_snapshot,
 };
 use tokio::sync::Semaphore;
 
@@ -31,8 +33,8 @@ use super::types::{
     entry_from_record, log_id_from_record, log_id_to_record, vote_from_record, vote_to_record,
 };
 use crate::rpc::{
-    ControlAppendResponse, ControlFrontierReport, ControlPeerIdentity, ControlRpc,
-    ControlRpcRefusal, ControlRpcReply, ControlRpcRequest, ControlTransferResponse,
+    ControlAppendResponse, ControlFrontierReport, ControlPeerIdentity, ControlRollbackCheckReply,
+    ControlRpc, ControlRpcRefusal, ControlRpcReply, ControlRpcRequest, ControlTransferResponse,
     ControlVoteRequest, ControlVoteResponse, MAX_CONTROL_APPEND_ENTRIES,
 };
 
@@ -139,6 +141,20 @@ impl Binding {
             return Err(ControlRpcRefusal::InvalidRequest);
         }
         let (phase, sender) = self.classify(header.sender, peer)?;
+        // ADR-0387 Amendment 10 item 2: a pre-participation RollbackCheck reads
+        // this peer's highest observed high-water mark for `header.sender`
+        // (flushing any dirty in-memory acks first) without altering Raft state.
+        if let ControlRpc::RollbackCheck(_) = request.body {
+            if phase == Phase::Joining {
+                return Err(ControlRpcRefusal::NotMember);
+            }
+            self.shared.flush_dirty_peer_high_water().await;
+            let observed = self.shared.peer_high_water_for(header.sender);
+            return Ok(ControlRpcReply::RollbackCheck(ControlRollbackCheckReply {
+                observed,
+                member_removed: false,
+            }));
+        }
         // Until it applies a membership that records it, a joining node
         // serves only appends and snapshot installs.
         if phase == Phase::Joining
@@ -150,9 +166,111 @@ impl Binding {
             return Err(ControlRpcRefusal::NotMember);
         }
         // The vote a request carries names its sender: a leader's for
-        // replication and transfer, a candidate's for a vote.
+        // replication and transfer, a candidate's for a vote. Validate before
+        // checking or recording high-water marks so a malformed/impostor
+        // request can never poison peer_high_water.
         let names_sender = |vote: &ControlVoteV1| vote.node_id == header.sender;
+        match &request.body {
+            ControlRpc::Append(append) => {
+                if matches!(sender, Sender::Learner)
+                    || !names_sender(&append.vote)
+                    || append.entries.len() > MAX_CONTROL_APPEND_ENTRIES
+                {
+                    return Err(ControlRpcRefusal::InvalidRequest);
+                }
+            }
+            ControlRpc::Vote(vote) | ControlRpc::PreVote(vote) => {
+                voter_named(&sender, names_sender(&vote.vote))?;
+            }
+            ControlRpc::InstallSnapshot(install) => {
+                if matches!(sender, Sender::Learner) || !names_sender(&install.vote) {
+                    return Err(ControlRpcRefusal::InvalidRequest);
+                }
+            }
+            ControlRpc::TransferLeader(transfer) => {
+                voter_named(&sender, names_sender(&transfer.from_leader))?;
+            }
+            ControlRpc::FrontierReport { .. } => {
+                if !matches!(sender, Sender::Voter) {
+                    return Err(ControlRpcRefusal::NotMember);
+                }
+            }
+            ControlRpc::RollbackCheck(_) => unreachable!("handled above"),
+        }
+        // ADR-0387 Amendment 10 item 2: refuse any peer whose rollback counter
+        // or persisted vote term regressed strictly below what this voter has
+        // already observed for it.
+        if phase == Phase::Member
+            && let Some(observed) = self.shared.peer_high_water_for(header.sender)
+        {
+            let counter_regressed = observed.rollback_counter > 0
+                && header.sender_rollback_counter > 0
+                && header.sender_rollback_counter < observed.rollback_counter;
+            let vote_term_regressed = match &request.body {
+                ControlRpc::Vote(vote) => vote.vote.term < observed.voted_term,
+                ControlRpc::Append(append) => append.vote.term < observed.voted_term,
+                ControlRpc::InstallSnapshot(install) => install.vote.term < observed.voted_term,
+                ControlRpc::TransferLeader(transfer) => {
+                    transfer.from_leader.term < observed.voted_term
+                }
+                ControlRpc::PreVote(_)
+                | ControlRpc::FrontierReport { .. }
+                | ControlRpc::RollbackCheck(_) => false,
+            };
+            if counter_regressed || vote_term_regressed {
+                return Err(ControlRpcRefusal::MemberRolledBack);
+            }
+        }
+        // Record the sender's persisted vote term and rollback counter (and
+        // piggybacked peer high-water marks on Append / InstallSnapshot).
+        if phase == Phase::Member {
+            let sender_term = match &request.body {
+                ControlRpc::Vote(vote) => vote.vote.term,
+                ControlRpc::Append(append) => append.vote.term,
+                ControlRpc::InstallSnapshot(install) => install.vote.term,
+                ControlRpc::TransferLeader(transfer) => transfer.from_leader.term,
+                ControlRpc::PreVote(_)
+                | ControlRpc::FrontierReport { .. }
+                | ControlRpc::RollbackCheck(_) => 0,
+            };
+            let mut updates = BTreeMap::new();
+            if header.sender_rollback_counter > 0 || sender_term > 0 {
+                updates.insert(
+                    header.sender,
+                    ControlPeerHighWaterV1 {
+                        rollback_counter: header.sender_rollback_counter,
+                        voted_term: sender_term,
+                        acked_epoch: 0,
+                        acked_sequence: 0,
+                    },
+                );
+            }
+            let piggybacked = match &request.body {
+                ControlRpc::Append(append) => Some(&append.peer_high_water),
+                ControlRpc::InstallSnapshot(install) => Some(&install.peer_high_water),
+                _ => None,
+            };
+            if let Some(piggybacked) = piggybacked {
+                if let Some(&own_observed) = piggybacked.get(&self.me)
+                    && (own_observed.rollback_counter > self.shared.rollback_counter()
+                        || own_observed.voted_term > self.shared.durable_vote_term())
+                {
+                    self.shared.signal_member_rolled_back(own_observed);
+                    return Err(ControlRpcRefusal::Unavailable);
+                }
+                for (&node_id, &mark) in piggybacked {
+                    if node_id != self.me {
+                        updates.entry(node_id).or_default().merge_from(mark);
+                    }
+                }
+            }
+            let advanced = self.shared.observe_peer_high_water(&updates);
+            if !advanced.is_empty() {
+                self.shared.schedule_peer_high_water_flush();
+            }
+        }
         match request.body {
+            ControlRpc::RollbackCheck(_) => unreachable!("handled above"),
             ControlRpc::Append(append) => {
                 if matches!(sender, Sender::Learner)
                     || !names_sender(&append.vote)

@@ -112,6 +112,7 @@ the store governs. The node refuses to start, changing nothing, when:
 | The node is not started as a follower, or its database is a primary's | `control_plane_join_with_primary_store` |
 | The file names another cluster or node than this node's control store or join marker | `control_plane_join_of_another_identity` |
 | A join marker exists without its control store | `control_plane_join_marker_without_store` |
+| The member's control store or data directory was rolled back out of band (or previously quarantined for rollback) | `control_plane_rollback_detected` |
 | A control store records no membership | `control_store_without_membership` |
 | The designated member refuses the file's history as `FOREIGN_LINEAGE` on the first bootstrap: another database, or a history that is neither the designee's own nor the one its last failover forked from | `control_plane_join_file_stale` |
 | In one round of the first bootstrap, every other member the file records answers `NOT_DESIGNEE` naming the same node, which the file does not record: the file lacks the designated primary | `control_plane_join_file_stale` |
@@ -439,6 +440,42 @@ riffdb cluster policy --mode local
 ```
 
 The policy cannot change while a membership change is in progress.
+
+## Out-of-band rollback detection
+
+Restoring a live control-plane member's files from a filesystem, volume, or
+virtual-machine snapshot breaks Raft safety: a rolled-back voter could forget a
+vote it already cast or a write it already acknowledged. RiffDB detects this
+out-of-band rollback on single-disk deployments with no second volume or
+external coordinator, using two layers:
+
+1. **Same-disk external counter (`<backup_root>/.maintenance/control-rollback.v1`):**
+   every durable control-store mutation (vote, log append, or snapshot install)
+   increments a monotonic counter inside the control store and mirrors it into
+   `control-rollback.v1`, along with the member's durable acknowledged tail at
+   frontier reports and clean shutdown. If the database directory is restored
+   from an older copy while `<backup_root>/.maintenance/` remains intact, start
+   is refused immediately with `control_plane_rollback_detected` even when peers
+   are offline.
+2. **Peer-held high-water marks (`RollbackCheck`):** every voter durably tracks,
+   per cluster member, the highest rollback counter, vote term, and
+   acknowledged data-plane position it has observed from that member, and
+   propagates those marks on leader appends and snapshots. Before a multi-voter
+   member votes, acknowledges, or serves, it checks with its peer voters via
+   `RollbackCheck`. If a whole-node or VM snapshot rolled back both the data
+   directory and `<backup_root>`, any peer holding a higher mark (or reporting
+   the member removed) refuses the node. The member writes a durable quarantine
+   marker (`<backup_root>/.maintenance/control-rollback-quarantine.v1`) and
+   exits with `control_plane_rollback_detected`.
+
+There is no command or configuration option to override a detected rollback.
+To recover the host, provision an empty data directory and backup root, add the
+new node as a learner, and replace the rolled-back voter:
+
+```bash
+riffdb cluster member add --member-endpoint <url> --tls-identity <name> --join-file <path>
+riffdb cluster member replace --voter <rolled-back-id> --learner <new-id>
+```
 
 ## Refusals
 

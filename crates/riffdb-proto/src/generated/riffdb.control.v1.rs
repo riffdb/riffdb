@@ -267,6 +267,21 @@ pub struct ControlPeerV1 {
     pub sender_node_id: u64,
     #[prost(uint64, tag = "3")]
     pub target_node_id: u64,
+    #[prost(uint64, tag = "4")]
+    pub sender_rollback_counter: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlPeerHighWaterV1 {
+    #[prost(uint64, tag = "1")]
+    pub node_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub rollback_counter: u64,
+    #[prost(uint64, tag = "3")]
+    pub voted_term: u64,
+    #[prost(uint64, tag = "4")]
+    pub acked_epoch: u64,
+    #[prost(uint64, tag = "5")]
+    pub acked_sequence: u64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlAppendRequestV1 {
@@ -280,6 +295,8 @@ pub struct ControlAppendRequestV1 {
     pub entries: ::prost::alloc::vec::Vec<ControlLogEntryV1>,
     #[prost(message, optional, tag = "5")]
     pub leader_commit: ::core::option::Option<ControlLogIdV1>,
+    #[prost(message, repeated, tag = "6")]
+    pub peer_high_water: ::prost::alloc::vec::Vec<ControlPeerHighWaterV1>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ControlAppendAcceptedV1 {
@@ -348,6 +365,8 @@ pub struct ControlInstallSnapshotRequestV1 {
     pub vote: ::core::option::Option<ControlVoteV1>,
     #[prost(message, optional, tag = "3")]
     pub snapshot: ::core::option::Option<ControlSnapshotV1>,
+    #[prost(message, repeated, tag = "4")]
+    pub peer_high_water: ::prost::alloc::vec::Vec<ControlPeerHighWaterV1>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ControlInstallSnapshotResponseV1 {
@@ -456,6 +475,41 @@ pub mod control_frontier_report_response_v1 {
         Refusal(i32),
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlRollbackCheckRequestV1 {
+    #[prost(message, optional, tag = "1")]
+    pub peer: ::core::option::Option<ControlPeerV1>,
+    #[prost(uint64, tag = "2")]
+    pub local_counter: u64,
+    #[prost(uint64, tag = "3")]
+    pub local_vote_term: u64,
+    #[prost(uint64, tag = "4")]
+    pub local_durable_epoch: u64,
+    #[prost(uint64, tag = "5")]
+    pub local_durable_sequence: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlRollbackCheckReplyV1 {
+    #[prost(message, optional, tag = "1")]
+    pub observed: ::core::option::Option<ControlPeerHighWaterV1>,
+    #[prost(bool, tag = "2")]
+    pub member_removed: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlRollbackCheckResponseV1 {
+    #[prost(oneof = "control_rollback_check_response_v1::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<control_rollback_check_response_v1::Result>,
+}
+/// Nested message and enum types in `ControlRollbackCheckResponseV1`.
+pub mod control_rollback_check_response_v1 {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Reply(super::ControlRollbackCheckReplyV1),
+        #[prost(enumeration = "super::ControlRpcRefusalV1", tag = "2")]
+        Refusal(i32),
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ControlRpcRefusalV1 {
@@ -467,6 +521,7 @@ pub enum ControlRpcRefusalV1 {
     Unavailable = 5,
     InvalidRequest = 6,
     Overloaded = 7,
+    MemberRolledBack = 8,
 }
 impl ControlRpcRefusalV1 {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -483,6 +538,7 @@ impl ControlRpcRefusalV1 {
             Self::Unavailable => "CONTROL_RPC_REFUSAL_V1_UNAVAILABLE",
             Self::InvalidRequest => "CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST",
             Self::Overloaded => "CONTROL_RPC_REFUSAL_V1_OVERLOADED",
+            Self::MemberRolledBack => "CONTROL_RPC_REFUSAL_V1_MEMBER_ROLLED_BACK",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -498,6 +554,7 @@ impl ControlRpcRefusalV1 {
             "CONTROL_RPC_REFUSAL_V1_UNAVAILABLE" => Some(Self::Unavailable),
             "CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST" => Some(Self::InvalidRequest),
             "CONTROL_RPC_REFUSAL_V1_OVERLOADED" => Some(Self::Overloaded),
+            "CONTROL_RPC_REFUSAL_V1_MEMBER_ROLLED_BACK" => Some(Self::MemberRolledBack),
             _ => None,
         }
     }

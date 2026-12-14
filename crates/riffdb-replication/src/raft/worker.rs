@@ -23,7 +23,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use riffdb_storage_api::StorageError;
 use riffdb_storage_api::control_store::{
@@ -86,7 +86,10 @@ impl StoreWorker {
     /// fails, which the library treats as fatal. A job dropped unrun, by a
     /// panic or after a failure, must report its own failure on drop: a
     /// `call` through its closed reply, an append through `Flush`.
-    pub(crate) fn spawn(store: Arc<dyn ControlStorePort>) -> io::Result<Self> {
+    pub(crate) fn spawn(
+        store: Arc<dyn ControlStorePort>,
+        rollback_counter: Arc<AtomicU64>,
+    ) -> io::Result<Self> {
         let (jobs, mut queue) = mpsc::channel::<StoreJob>(STORE_QUEUE_DEPTH);
         let failed = Arc::new(AtomicBool::new(false));
         let exit = MarkFailedOnExit(Arc::clone(&failed));
@@ -105,8 +108,13 @@ impl StoreWorker {
                     let ok = match job {
                         StoreJob::Call(call) => call(store.as_ref()).is_ok(),
                         StoreJob::Append { records, report } => {
-                            let (ok, after) =
-                                append_group(store.as_ref(), &mut queue, records, report);
+                            let (ok, after) = append_group(
+                                store.as_ref(),
+                                &rollback_counter,
+                                &mut queue,
+                                records,
+                                report,
+                            );
                             next = after;
                             ok
                         }
@@ -186,6 +194,7 @@ impl StoreWorker {
 /// Returns whether the write succeeded and the first job it did not take.
 fn append_group(
     store: &dyn ControlStorePort,
+    rollback_counter: &AtomicU64,
     queue: &mut mpsc::Receiver<StoreJob>,
     first: Vec<ControlLogEntryV1>,
     report: Box<dyn AppendReport>,
@@ -216,6 +225,9 @@ fn append_group(
         .try_for_each(|batch| store.append(batch))
         .map_err(io_error);
     let ok = result.is_ok();
+    if ok && let Ok(counter) = store.read_rollback_counter() {
+        rollback_counter.fetch_max(counter, Ordering::SeqCst);
+    }
     for report in reports {
         report.report(match &result {
             Ok(()) => Ok(()),

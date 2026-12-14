@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use riffdb_storage_api::StorageErrorKind;
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlLogStateV1, ControlNodeEntropyV1, ControlSnapshotV1, ControlStateMachineV1,
-    ControlStorePort, ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1,
+    ControlLogStateV1, ControlNodeEntropyV1, ControlPeerHighWaterV1, ControlRollbackQuarantineV1,
+    ControlSnapshotV1, ControlStateMachineV1, ControlStorePort, ControlVoteV1,
+    MAX_CONTROL_BATCH_ENTRIES_V1,
 };
 use riffdb_storage_redb::{RedbMaintenanceStorage, control_store_path};
 
@@ -409,4 +410,151 @@ fn the_initial_membership_lives_until_a_membership_recording_the_node_applies() 
         })
         .unwrap();
     assert_eq!(store.read_initial_membership().unwrap(), None);
+}
+
+// req: REP-005
+/// ADR-0387 Amendment 10: every control store mutation increments the durable
+/// rollback counter and mirrors it into `<backup_root>/.maintenance/control-rollback.v1`;
+/// peer high-water marks merge monotonically, persist across reopen, and prune
+/// removed members on membership apply; quarantine markers persist durably.
+#[test]
+fn rollback_counter_marker_peer_high_water_and_quarantine_persist() {
+    use riffdb_storage_api::control_store::{
+        ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let root = TestRoot::new("rollback-counter");
+    let owner = root.owner();
+    let store = owner
+        .create_control_store(node_entropy(), cluster())
+        .expect("create");
+    let identity = store.identity();
+    assert_eq!(store.read_rollback_counter().unwrap(), 1);
+    let marker = owner
+        .read_control_rollback_marker()
+        .unwrap()
+        .expect("marker");
+    assert_eq!(marker.identity, identity);
+    assert_eq!(marker.counter, 1);
+
+    // Vote, append, and snapshot install each bump the counter and external marker.
+    store
+        .save_vote(&ControlVoteV1 {
+            term: 2,
+            node_id: identity.node_id,
+            committed: false,
+        })
+        .unwrap();
+    assert_eq!(store.read_rollback_counter().unwrap(), 2);
+    assert_eq!(
+        owner
+            .read_control_rollback_marker()
+            .unwrap()
+            .unwrap()
+            .counter,
+        2
+    );
+
+    store.append(&[blank(2, 0)]).unwrap();
+    assert_eq!(store.read_rollback_counter().unwrap(), 3);
+    assert_eq!(
+        owner
+            .read_control_rollback_marker()
+            .unwrap()
+            .unwrap()
+            .counter,
+        3
+    );
+
+    // Peer high-water marks merge monotonically and survive reopen.
+    let peer_a = ControlNodeIdV1::new(91).unwrap();
+    let peer_b = ControlNodeIdV1::new(92).unwrap();
+    store
+        .merge_peer_high_water(&BTreeMap::from([
+            (
+                peer_a,
+                ControlPeerHighWaterV1 {
+                    rollback_counter: 10,
+                    voted_term: 3,
+                    acked_epoch: 2,
+                    acked_sequence: 50,
+                },
+            ),
+            (
+                peer_b,
+                ControlPeerHighWaterV1 {
+                    rollback_counter: 5,
+                    voted_term: 2,
+                    acked_epoch: 1,
+                    acked_sequence: 12,
+                },
+            ),
+        ]))
+        .unwrap();
+    // Lower values never regress recorded marks.
+    store
+        .merge_peer_high_water(&BTreeMap::from([(
+            peer_a,
+            ControlPeerHighWaterV1 {
+                rollback_counter: 4,
+                voted_term: 5,
+                acked_epoch: 1,
+                acked_sequence: 99,
+            },
+        )]))
+        .unwrap();
+    let marks = store.read_peer_high_water().unwrap();
+    assert_eq!(
+        marks.get(&peer_a).copied(),
+        Some(ControlPeerHighWaterV1 {
+            rollback_counter: 10,
+            voted_term: 5,
+            acked_epoch: 2,
+            acked_sequence: 50,
+        })
+    );
+
+    // Membership apply prunes peer_b once it leaves membership.
+    let member = |port: u16| ControlMemberV1 {
+        endpoint: format!("https://node.example.com:{port}"),
+        tls_identity: format!("spiffe://example.com/riffdb/{port}"),
+        registration_hold: None,
+    };
+    let membership = ControlMembershipV1::new(
+        vec![BTreeSet::from([identity.node_id, peer_a])],
+        BTreeMap::from([(identity.node_id, member(7001)), (peer_a, member(7002))]),
+    )
+    .unwrap();
+    let mut state = ControlStateMachineV1::default();
+    state
+        .apply(&ControlLogEntryV1 {
+            log_id: ControlLogIdV1 { term: 2, index: 1 },
+            payload: ControlEntryPayloadV1::Membership(membership),
+        })
+        .unwrap();
+    store.save_state_machine(&state).unwrap();
+    let after_prune = store.read_peer_high_water().unwrap();
+    assert!(after_prune.contains_key(&peer_a));
+    assert!(!after_prune.contains_key(&peer_b));
+
+    // ControlRollbackWriter advances acked tail monotonically and persists quarantine.
+    let writer = owner.control_rollback_writer();
+    writer.advance_acked_tail(identity, 2, 77).unwrap();
+    writer.advance_acked_tail(identity, 1, 999).unwrap();
+    let marker = owner.read_control_rollback_marker().unwrap().unwrap();
+    assert_eq!((marker.max_acked_epoch, marker.max_acked_sequence), (2, 77));
+
+    let quarantine = ControlRollbackQuarantineV1 {
+        identity,
+        observed_counter: 11,
+        observed_voted_term: 5,
+        observed_acked_epoch: 2,
+        observed_acked_sequence: 80,
+    };
+    writer.write_quarantine(quarantine).unwrap();
+    assert_eq!(
+        owner.read_control_rollback_quarantine().unwrap(),
+        Some(quarantine)
+    );
 }

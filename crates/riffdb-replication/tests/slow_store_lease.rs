@@ -115,6 +115,39 @@ impl ControlStorePort for SlowAppends {
     ) -> Result<bool, StorageError> {
         self.inner.save_initial_membership(initial)
     }
+
+    fn read_rollback_counter(&self) -> Result<u64, StorageError> {
+        self.inner.read_rollback_counter()
+    }
+
+    fn read_peer_high_water(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            riffdb_storage_api::control_store::ControlNodeIdV1,
+            riffdb_storage_api::control_store::ControlPeerHighWaterV1,
+        >,
+        StorageError,
+    > {
+        self.inner.read_peer_high_water()
+    }
+
+    fn merge_peer_high_water(
+        &self,
+        updates: &std::collections::BTreeMap<
+            riffdb_storage_api::control_store::ControlNodeIdV1,
+            riffdb_storage_api::control_store::ControlPeerHighWaterV1,
+        >,
+    ) -> Result<bool, StorageError> {
+        self.inner.merge_peer_high_water(updates)
+    }
+
+    fn prune_peer_high_water(
+        &self,
+        keep: &std::collections::BTreeSet<riffdb_storage_api::control_store::ControlNodeIdV1>,
+    ) -> Result<(), StorageError> {
+        self.inner.prune_peer_high_water(keep)
+    }
 }
 
 fn probe_config() -> ControlPlaneConfig {

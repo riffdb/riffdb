@@ -85,6 +85,14 @@ obligations:
     package: WP-1025
     proof: a_switchover_on_a_quiet_cluster_hands_over_at_its_first_attempt_through_the_cli
     says: Amendment 9. A switchover on a quiet cluster, whose target's stream reopened with its open as its only acknowledgement, waits with admission open for the target to acknowledge the tail and hands over at its first attempt.
+  - id: directory-rollback-refused-at-start
+    package: WP-987
+    proof: directory_rollback_of_a_member_is_refused_before_it_votes_acknowledges_or_serves
+    says: Amendment 10. A member whose data directory and control store are restored from an older copy while `<backup_root>/.maintenance/control-rollback.v1` stays intact is refused `control_plane_rollback_detected` before it votes, acknowledges, or serves, even offline with peers unreachable.
+  - id: whole-node-rollback-refused-by-peers
+    package: WP-987
+    proof: whole_node_rollback_of_a_member_is_refused_by_peer_high_water_marks_before_it_votes_acknowledges_or_serves
+    says: Amendment 10. A member whose whole node (`<data_dir>`, `<backup_root>`, and projections) is restored from an older snapshot is refused `control_plane_rollback_detected` by live peer high-water marks before it votes, acknowledges, or serves, persists durable quarantine across restart, and is recovered cleanly via `riffdb cluster member replace` onto an empty data directory.
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
   - An application command, outcome, event, changelog frame, registration or hold is written to the Raft log, or a Raft write joins the commit hot path.

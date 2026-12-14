@@ -77,10 +77,10 @@ pub use staged::{
     RedbPrivateArchiveRestoreCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
     RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedPrivateArchiveRestore,
 };
-pub(crate) use store::PromotionValidationBinding;
+pub(crate) use store::{PromotionValidationBinding, advance_control_rollback_marker_at};
 mod retained_publication;
 pub use store::{
-    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
+    ControlRollbackWriter, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
     MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, OfflineBackupNameRefusalV1,
     OfflineMaintenanceReceiptReadV1, PrimarySuffixV1, RedbMaintenanceOperationEvidence,
     RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,

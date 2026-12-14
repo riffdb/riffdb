@@ -1,11 +1,14 @@
 //! State shared by the log store, the state machine and the facade.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use riffdb_commit::{AuthorityInstant, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::control_store::{
-    ControlMembershipV1, ControlNodeIdV1, ControlStateMachineV1,
+    ControlClusterIdV1, ControlMembershipV1, ControlNodeIdV1, ControlPeerHighWaterV1,
+    ControlRollbackQuarantineV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    MAX_CONTROL_MEMBERS_V1,
 };
 use riffdb_types::LeadershipEpochV1;
 
@@ -21,6 +24,19 @@ pub(crate) struct Shared {
     vote_term: AtomicU64,
     state: RwLock<ControlStateMachineV1>,
     me: ControlNodeIdV1,
+    cluster_id: ControlClusterIdV1,
+    /// Monotonic control-store rollback counter (ADR-0387 Amendment 10).
+    rollback_counter: Arc<AtomicU64>,
+    /// Per-member high-water marks (live union of disk + in-memory acks) and
+    /// whether any entry has not yet been flushed to `<database>.control.redb`.
+    peer_high_water: Mutex<(BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>, bool)>,
+    /// Coalesces asynchronous background flushes of dirty `peer_high_water` marks
+    /// so inbound `Vote` and `Append` RPCs never stall behind slow store writes.
+    peer_high_water_flush_scheduled: AtomicBool,
+    /// Fired when an authenticated voter refuses an outbound RPC with
+    /// `MEMBER_ROLLED_BACK` or piggybacks a high-water mark past this node's
+    /// local state (ADR-0387 Amendment 10 item 2).
+    rollback_detected: tokio::sync::watch::Sender<Option<ControlRollbackQuarantineV1>>,
     /// The stored initial membership of a joining node, until it first
     /// applies a membership that records it (ADR-0393 decision 5).
     initial: RwLock<Option<ControlMembershipV1>>,
@@ -68,12 +84,16 @@ fn records(state: &ControlStateMachineV1, me: ControlNodeIdV1) -> bool {
 }
 
 impl Shared {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         worker: StoreWorker,
         vote_cell: Arc<ControlVoteCell>,
         state: ControlStateMachineV1,
         vote_term: u64,
         me: ControlNodeIdV1,
+        cluster_id: ControlClusterIdV1,
+        rollback_counter: Arc<AtomicU64>,
+        peer_high_water: BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
         initial: Option<ControlMembershipV1>,
         writer: WriterSlot,
     ) -> Self {
@@ -83,6 +103,7 @@ impl Shared {
         let base = state
             .cluster_init
             .map_or(UNKNOWN_BASE, |init| init.epoch_base);
+        let (rollback_detected, _) = tokio::sync::watch::channel(None);
         let shared = Self {
             worker,
             vote_cell,
@@ -90,6 +111,11 @@ impl Shared {
             vote_term: AtomicU64::new(vote_term),
             state: RwLock::new(state),
             me,
+            cluster_id,
+            rollback_counter,
+            peer_high_water: Mutex::new((peer_high_water, false)),
+            peer_high_water_flush_scheduled: AtomicBool::new(false),
+            rollback_detected,
             initial: RwLock::new(initial),
             closed_through: AtomicU64::new(0),
             writer,
@@ -98,6 +124,215 @@ impl Shared {
         };
         shared.publish_vote();
         shared
+    }
+
+    /// Current monotonic control-store rollback counter.
+    pub(crate) fn rollback_counter(&self) -> u64 {
+        self.rollback_counter.load(Ordering::SeqCst)
+    }
+
+    /// Advances the cached monotonic rollback counter after a durable store mutation.
+    pub(crate) fn advance_rollback_counter(&self, counter: u64) {
+        self.rollback_counter.fetch_max(counter, Ordering::SeqCst);
+    }
+
+    /// Reads the live high-water mark observed for `node` (union of disk + memory).
+    pub(crate) fn peer_high_water_for(
+        &self,
+        node: ControlNodeIdV1,
+    ) -> Option<ControlPeerHighWaterV1> {
+        let guard = self
+            .peer_high_water
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.0.get(&node).copied()
+    }
+
+    /// Snapshot of all peer high-water marks filtered to the current recorded
+    /// membership (bounded by `MAX_CONTROL_MEMBERS_V1`), for piggybacking on
+    /// `Append` heartbeats and `InstallSnapshot`.
+    pub(crate) fn all_peer_high_water(&self) -> BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1> {
+        let Some(binding) = self.binding_membership() else {
+            return BTreeMap::new();
+        };
+        let members = binding.membership().members();
+        let guard = self
+            .peer_high_water
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .0
+            .iter()
+            .filter(|(id, mark)| members.contains_key(id) && !mark.is_empty())
+            .take(MAX_CONTROL_MEMBERS_V1)
+            .map(|(&id, &mark)| (id, mark))
+            .collect()
+    }
+
+    /// Records a follower changelog acknowledgement `(epoch, seq)` in memory
+    /// immediately (zero hot-path fsyncs), marking `peer_high_water` dirty for
+    /// heartbeat-cadence persistence and propagation (ADR-0387 Amendment 10 item 2).
+    pub(crate) fn record_member_ack(&self, node: ControlNodeIdV1, epoch: u64, seq: u64) {
+        if node == self.me || epoch == 0 {
+            return;
+        }
+        let Some(binding) = self.binding_membership() else {
+            return;
+        };
+        if !binding.membership().members().contains_key(&node) {
+            return;
+        }
+        let update = ControlPeerHighWaterV1 {
+            rollback_counter: 0,
+            voted_term: 0,
+            acked_epoch: epoch,
+            acked_sequence: seq,
+        };
+        let mut guard = self
+            .peer_high_water
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.0.entry(node).or_default();
+        if entry.merge_from(update) {
+            guard.1 = true;
+        }
+    }
+
+    /// Merges observed high-water marks in memory (excluding `self.me`,
+    /// filtered to recorded membership) and returns the subset that strictly
+    /// advanced.
+    pub(crate) fn observe_peer_high_water(
+        &self,
+        updates: &BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
+    ) -> BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1> {
+        let Some(binding) = self.binding_membership() else {
+            return BTreeMap::new();
+        };
+        let members = binding.membership().members();
+        let mut guard = self
+            .peer_high_water
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut advanced = BTreeMap::new();
+        for (&node, &update) in updates {
+            if node == self.me || update.is_empty() || !members.contains_key(&node) {
+                continue;
+            }
+            if !guard.0.contains_key(&node) && guard.0.len() >= MAX_CONTROL_MEMBERS_V1 {
+                continue;
+            }
+            let entry = guard.0.entry(node).or_default();
+            if entry.merge_from(update) {
+                let updated = *entry;
+                guard.1 = true;
+                advanced.insert(node, updated);
+            }
+        }
+        advanced
+    }
+
+    /// Persists `updates` to `<database>.control.redb` on the store worker.
+    pub(crate) async fn persist_peer_high_water(
+        &self,
+        updates: BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let _ = self
+            .worker
+            .call(move |store| store.merge_peer_high_water(&updates))
+            .await;
+    }
+
+    /// Flushes any dirty in-memory peer high-water marks (such as follower
+    /// changelog acks) to `<database>.control.redb`.
+    pub(crate) async fn flush_dirty_peer_high_water(&self) {
+        let snapshot = {
+            let mut guard = self
+                .peer_high_water
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !guard.1 {
+                return;
+            }
+            guard.1 = false;
+            guard.0.clone()
+        };
+        let Some(binding) = self.binding_membership() else {
+            return;
+        };
+        let members = binding.membership().members();
+        let filtered: BTreeMap<ControlNodeIdV1, ControlPeerHighWaterV1> = snapshot
+            .into_iter()
+            .filter(|(id, mark)| members.contains_key(id) && !mark.is_empty())
+            .take(MAX_CONTROL_MEMBERS_V1)
+            .collect();
+        self.persist_peer_high_water(filtered).await;
+    }
+
+    /// Schedules a single coalesced asynchronous flush of dirty `peer_high_water`
+    /// marks so inbound `Append` and `Vote` RPCs record observed marks in memory
+    /// immediately without stalling the consensus core or splitting append
+    /// group-commits (ADR-0387 Amendment 10 item 2).
+    pub(crate) fn schedule_peer_high_water_flush(self: &Arc<Self>) {
+        if self
+            .peer_high_water_flush_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                // Coalesce bursts of inbound heartbeats/appends before writing.
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                shared.flush_dirty_peer_high_water().await;
+                shared
+                    .peer_high_water_flush_scheduled
+                    .store(false, Ordering::SeqCst);
+                let still_dirty = shared
+                    .peer_high_water
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .1;
+                if still_dirty {
+                    shared.schedule_peer_high_water_flush();
+                }
+            });
+        } else {
+            self.peer_high_water_flush_scheduled
+                .store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Signals that an authenticated voter detected this node as rolled back:
+    /// closes admission synchronously for all terms and publishes the
+    /// quarantine record so the host writes the quarantine marker and halts.
+    pub(crate) fn signal_member_rolled_back(&self, observed: ControlPeerHighWaterV1) {
+        self.close_admission_through(u64::MAX);
+        let quarantine = ControlRollbackQuarantineV1 {
+            identity: ControlStoreIdentityV1 {
+                node_id: self.me,
+                cluster_id: self.cluster_id,
+            },
+            observed_counter: observed.rollback_counter,
+            observed_voted_term: observed.voted_term,
+            observed_acked_epoch: observed.acked_epoch,
+            observed_acked_sequence: observed.acked_sequence,
+        };
+        let _ = self.rollback_detected.send(Some(quarantine));
+    }
+
+    /// Watch receiver notified if a peer reports this member rolled back at runtime.
+    pub(crate) fn rollback_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ControlRollbackQuarantineV1>> {
+        self.rollback_detected.subscribe()
     }
 
     /// Sets the lease clock the known leader's deadline is read on.
@@ -277,6 +512,14 @@ impl Shared {
         // made this state durable. The state is replaced first, so binding
         // never falls back to an older applied membership in between.
         let records_me = records(&state, self.me);
+        if state.membership_log_id.is_some() {
+            let members = state.membership.members();
+            let mut guard = self
+                .peer_high_water
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.0.retain(|id, _| members.contains_key(id));
+        }
         *self.state.write().unwrap_or_else(PoisonError::into_inner) = state;
         if records_me {
             *self.initial.write().unwrap_or_else(PoisonError::into_inner) = None;

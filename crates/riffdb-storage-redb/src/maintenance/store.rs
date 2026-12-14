@@ -98,6 +98,23 @@ const CONTROL_JOIN_MARKER_TEMP_FILE_NAME: &str = "control-join.v1.tmp";
 const CONTROL_JOIN_MARKER_MAGIC: &[u8] = b"RDBJOIN1";
 /// Magic, node id, cluster id and CRC-32C.
 const CONTROL_JOIN_MARKER_BYTES: usize = 8 + 8 + 16 + 4;
+/// Same-disk external monotonic rollback counter beside maintenance receipts
+/// (ADR-0387 Amendment 10 item 1).
+const CONTROL_ROLLBACK_MARKER_FILE_NAME: &str = "control-rollback.v1";
+const CONTROL_ROLLBACK_MARKER_TEMP_FILE_NAME: &str = "control-rollback.v1.tmp";
+const CONTROL_ROLLBACK_MARKER_MAGIC: &[u8] = b"RDBCRB01";
+/// Magic (8), node id (8), cluster id (16), counter (8), max_acked_epoch (8),
+/// max_acked_sequence (8), CRC-32C (4).
+const CONTROL_ROLLBACK_MARKER_BYTES: usize = 8 + 8 + 16 + 8 + 8 + 8 + 4;
+/// Durable rollback quarantine marker written on rollback detection
+/// (ADR-0387 Amendment 10 items 1 and 2).
+const CONTROL_ROLLBACK_QUARANTINE_FILE_NAME: &str = "control-rollback-quarantine.v1";
+const CONTROL_ROLLBACK_QUARANTINE_TEMP_FILE_NAME: &str = "control-rollback-quarantine.v1.tmp";
+const CONTROL_ROLLBACK_QUARANTINE_MAGIC: &[u8] = b"RDBCRQ01";
+/// Magic (8), node id (8), cluster id (16), observed_counter (8),
+/// observed_voted_term (8), observed_acked_epoch (8), observed_acked_sequence
+/// (8), CRC-32C (4).
+const CONTROL_ROLLBACK_QUARANTINE_BYTES: usize = 8 + 8 + 16 + 8 + 8 + 8 + 8 + 4;
 const OWNERSHIP_LOCK_FILE_NAME: &str = "owner.lock";
 const RECEIPTS_DIRECTORY_NAME: &str = "receipts";
 const STAGED_DIRECTORY_NAME: &str = "staged";
@@ -340,6 +357,81 @@ impl RedbMaintenanceReconciliation {
     #[must_use]
     pub const fn removed_terminal_stages(&self) -> usize {
         self.removed_terminal_stages
+    }
+}
+
+/// Handle bound to `<backup_root>/.maintenance/control-rollback*.v1` for
+/// advancing the external acknowledged tail (at `FrontierReport` and clean
+/// shutdown) or writing the durable quarantine marker at runtime
+/// (ADR-0387 Amendment 10).
+#[derive(Clone, Debug)]
+pub struct ControlRollbackWriter {
+    marker_path: PathBuf,
+    quarantine_path: PathBuf,
+    live: std::sync::Arc<std::sync::RwLock<bool>>,
+    files: std::sync::Arc<std::sync::Mutex<()>>,
+    last_acked_tail: std::sync::Arc<std::sync::Mutex<(u64, u64)>>,
+}
+
+impl ControlRollbackWriter {
+    /// Monotonically advances the marker's `(max_acked_epoch, max_acked_sequence)`
+    /// when `(acked_epoch, acked_sequence)` strictly exceeds the last tail this
+    /// handle persisted.
+    pub fn advance_acked_tail(
+        &self,
+        identity: riffdb_storage_api::control_store::ControlStoreIdentityV1,
+        acked_epoch: u64,
+        acked_sequence: u64,
+    ) -> Result<(), StorageError> {
+        let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*live {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let mut last = self
+            .last_acked_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if (acked_epoch, acked_sequence) <= *last {
+            return Ok(());
+        }
+        let _files = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        advance_control_rollback_marker_at(
+            &self.marker_path,
+            identity,
+            0,
+            acked_epoch,
+            acked_sequence,
+        )?;
+        *last = (acked_epoch, acked_sequence);
+        Ok(())
+    }
+
+    /// Writes `control-rollback-quarantine.v1` atomically and fsynced.
+    pub fn write_quarantine(
+        &self,
+        quarantine: riffdb_storage_api::control_store::ControlRollbackQuarantineV1,
+    ) -> Result<(), StorageError> {
+        let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*live {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let _files = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::migration_stage::cutover_stage::write_file_durably(
+            &self.quarantine_path,
+            &encode_control_rollback_quarantine(quarantine),
+        )
     }
 }
 
@@ -635,6 +727,7 @@ impl RedbMaintenanceStorage {
             cluster_id,
             None,
             &self.control_custody,
+            Some(self.control_rollback_marker_path()),
         )
     }
 
@@ -655,6 +748,7 @@ impl RedbMaintenanceStorage {
             cluster_id,
             Some(genesis),
             &self.control_custody,
+            Some(self.control_rollback_marker_path()),
         )
     }
 
@@ -664,6 +758,93 @@ impl RedbMaintenanceStorage {
         self.backup_root
             .join(MAINTENANCE_DIRECTORY_NAME)
             .join(CONTROL_JOIN_MARKER_FILE_NAME)
+    }
+
+    /// The external monotonic rollback counter's path,
+    /// `<backup_root>/.maintenance/control-rollback.v1` (ADR-0387 Amendment 10).
+    fn control_rollback_marker_path(&self) -> PathBuf {
+        self.backup_root
+            .join(MAINTENANCE_DIRECTORY_NAME)
+            .join(CONTROL_ROLLBACK_MARKER_FILE_NAME)
+    }
+
+    /// The durable rollback quarantine marker's path,
+    /// `<backup_root>/.maintenance/control-rollback-quarantine.v1` (ADR-0387
+    /// Amendment 10).
+    fn control_rollback_quarantine_path(&self) -> PathBuf {
+        self.backup_root
+            .join(MAINTENANCE_DIRECTORY_NAME)
+            .join(CONTROL_ROLLBACK_QUARANTINE_FILE_NAME)
+    }
+
+    /// Reads the external same-disk rollback counter marker, or `None` when
+    /// absent. A damaged marker is corrupt.
+    pub fn read_control_rollback_marker(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::control_store::ControlRollbackMarkerV1>, StorageError>
+    {
+        self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
+        read_control_rollback_marker_at(&self.control_rollback_marker_path())
+    }
+
+    /// Monotonically advances the external same-disk rollback marker for
+    /// `identity` to at least `(counter, acked_epoch, acked_sequence)`,
+    /// fsynced. Refuses `RequestConflict` if an existing marker names another
+    /// identity.
+    pub fn advance_control_rollback_marker(
+        &self,
+        identity: riffdb_storage_api::control_store::ControlStoreIdentityV1,
+        counter: u64,
+        acked_epoch: u64,
+        acked_sequence: u64,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
+        advance_control_rollback_marker_at(
+            &self.control_rollback_marker_path(),
+            identity,
+            counter,
+            acked_epoch,
+            acked_sequence,
+        )
+    }
+
+    /// Reads the durable rollback quarantine marker, or `None` when absent.
+    pub fn read_control_rollback_quarantine(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::control_store::ControlRollbackQuarantineV1>, StorageError>
+    {
+        self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
+        read_control_rollback_quarantine_at(&self.control_rollback_quarantine_path())
+    }
+
+    /// Writes the durable rollback quarantine marker, fsynced.
+    pub fn write_control_rollback_quarantine(
+        &self,
+        quarantine: riffdb_storage_api::control_store::ControlRollbackQuarantineV1,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
+        crate::migration_stage::cutover_stage::write_file_durably(
+            &self.control_rollback_quarantine_path(),
+            &encode_control_rollback_quarantine(quarantine),
+        )
+    }
+
+    /// Returns a lightweight handle that advances the external same-disk
+    /// rollback marker's acknowledged tail or writes the quarantine marker
+    /// under this owner's control-file custody lock (ADR-0387 Amendment 10).
+    #[must_use]
+    pub fn control_rollback_writer(&self) -> ControlRollbackWriter {
+        ControlRollbackWriter {
+            marker_path: self.control_rollback_marker_path(),
+            quarantine_path: self.control_rollback_quarantine_path(),
+            live: self.control_custody.share(),
+            files: self.control_custody.share_files(),
+            last_acked_tail: std::sync::Arc::new(std::sync::Mutex::new((0, 0))),
+        }
     }
 
     /// Writes the join marker naming `identity`, fsynced, once the control
@@ -725,6 +906,7 @@ impl RedbMaintenanceStorage {
         crate::RedbControlStore::open(
             &crate::control_store_path(&self.database_file),
             &self.control_custody,
+            Some(self.control_rollback_marker_path()),
         )
     }
 
@@ -3536,6 +3718,10 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
             || name == OsStr::new(promotion_receipts::RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE)
             || name == OsStr::new(CONTROL_JOIN_MARKER_FILE_NAME)
             || name == OsStr::new(CONTROL_JOIN_MARKER_TEMP_FILE_NAME)
+            || name == OsStr::new(CONTROL_ROLLBACK_MARKER_FILE_NAME)
+            || name == OsStr::new(CONTROL_ROLLBACK_MARKER_TEMP_FILE_NAME)
+            || name == OsStr::new(CONTROL_ROLLBACK_QUARANTINE_FILE_NAME)
+            || name == OsStr::new(CONTROL_ROLLBACK_QUARANTINE_TEMP_FILE_NAME)
         {
             file_type.is_file() && !file_type.is_symlink()
         } else if matches!(
@@ -3577,6 +3763,12 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
     // the next write replaces.
     names.remove(OsStr::new(CONTROL_JOIN_MARKER_FILE_NAME));
     names.remove(OsStr::new(CONTROL_JOIN_MARKER_TEMP_FILE_NAME));
+    // Control-plane member rollback counter and quarantine markers (ADR-0387
+    // Amendment 10), and any interrupted atomic-write temp left beside them.
+    names.remove(OsStr::new(CONTROL_ROLLBACK_MARKER_FILE_NAME));
+    names.remove(OsStr::new(CONTROL_ROLLBACK_MARKER_TEMP_FILE_NAME));
+    names.remove(OsStr::new(CONTROL_ROLLBACK_QUARANTINE_FILE_NAME));
+    names.remove(OsStr::new(CONTROL_ROLLBACK_QUARANTINE_TEMP_FILE_NAME));
     if names != expected {
         return Err(corrupt());
     }
@@ -4237,6 +4429,183 @@ fn decode_control_join_marker(
         node_id: ControlNodeIdV1::new(u64::from_le_bytes(node_id)).ok_or_else(corrupt)?,
         cluster_id: ControlClusterIdV1::new(cluster_id).ok_or_else(corrupt)?,
     })
+}
+
+fn encode_control_rollback_marker(
+    marker: riffdb_storage_api::control_store::ControlRollbackMarkerV1,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(CONTROL_ROLLBACK_MARKER_BYTES);
+    bytes.extend_from_slice(CONTROL_ROLLBACK_MARKER_MAGIC);
+    bytes.extend_from_slice(&marker.identity.node_id.get().to_le_bytes());
+    bytes.extend_from_slice(marker.identity.cluster_id.as_bytes());
+    bytes.extend_from_slice(&marker.counter.to_le_bytes());
+    bytes.extend_from_slice(&marker.max_acked_epoch.to_le_bytes());
+    bytes.extend_from_slice(&marker.max_acked_sequence.to_le_bytes());
+    let crc = riffdb_proto::envelope::payload_crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn decode_control_rollback_marker(
+    bytes: &[u8],
+) -> Result<riffdb_storage_api::control_store::ControlRollbackMarkerV1, StorageError> {
+    use riffdb_storage_api::control_store::{
+        ControlClusterIdV1, ControlNodeIdV1, ControlRollbackMarkerV1, ControlStoreIdentityV1,
+    };
+    let corrupt = || storage_error(StorageErrorKind::CorruptData);
+    if bytes.len() != CONTROL_ROLLBACK_MARKER_BYTES {
+        return Err(corrupt());
+    }
+    let (body, crc) = bytes.split_at(CONTROL_ROLLBACK_MARKER_BYTES - 4);
+    if riffdb_proto::envelope::payload_crc32c(body).to_le_bytes() != crc
+        || !body.starts_with(CONTROL_ROLLBACK_MARKER_MAGIC)
+    {
+        return Err(corrupt());
+    }
+    let rest = &body[CONTROL_ROLLBACK_MARKER_MAGIC.len()..];
+    let take_u64 = |offset: usize| -> Result<u64, StorageError> {
+        let array: [u8; 8] = rest[offset..offset + 8].try_into().map_err(|_| corrupt())?;
+        Ok(u64::from_le_bytes(array))
+    };
+    let node_id = ControlNodeIdV1::new(take_u64(0)?).ok_or_else(corrupt)?;
+    let cluster_id: [u8; 16] = rest[8..24].try_into().map_err(|_| corrupt())?;
+    let cluster_id = ControlClusterIdV1::new(cluster_id).ok_or_else(corrupt)?;
+    Ok(ControlRollbackMarkerV1 {
+        identity: ControlStoreIdentityV1 {
+            node_id,
+            cluster_id,
+        },
+        counter: take_u64(24)?,
+        max_acked_epoch: take_u64(32)?,
+        max_acked_sequence: take_u64(40)?,
+    })
+}
+
+fn read_control_rollback_marker_at(
+    path: &Path,
+) -> Result<Option<riffdb_storage_api::control_store::ControlRollbackMarkerV1>, StorageError> {
+    let mut bytes = Vec::new();
+    match std::fs::File::open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+        Ok(file) => {
+            use std::io::Read as _;
+            file.take(CONTROL_ROLLBACK_MARKER_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        }
+    }
+    decode_control_rollback_marker(&bytes).map(Some)
+}
+
+pub(crate) fn advance_control_rollback_marker_at(
+    path: &Path,
+    identity: riffdb_storage_api::control_store::ControlStoreIdentityV1,
+    counter: u64,
+    acked_epoch: u64,
+    acked_sequence: u64,
+) -> Result<(), StorageError> {
+    use riffdb_storage_api::control_store::ControlRollbackMarkerV1;
+    let existing = read_control_rollback_marker_at(path)?;
+    let next = match existing {
+        Some(prev) => {
+            if prev.identity != identity {
+                return Err(storage_error(StorageErrorKind::RequestConflict));
+            }
+            let next_counter = prev.counter.max(counter);
+            let (next_epoch, next_seq) =
+                (prev.max_acked_epoch, prev.max_acked_sequence).max((acked_epoch, acked_sequence));
+            let merged = ControlRollbackMarkerV1 {
+                identity,
+                counter: next_counter,
+                max_acked_epoch: next_epoch,
+                max_acked_sequence: next_seq,
+            };
+            if merged == prev {
+                return Ok(());
+            }
+            merged
+        }
+        None => ControlRollbackMarkerV1 {
+            identity,
+            counter,
+            max_acked_epoch: acked_epoch,
+            max_acked_sequence: acked_sequence,
+        },
+    };
+    crate::migration_stage::cutover_stage::write_file_durably(
+        path,
+        &encode_control_rollback_marker(next),
+    )
+}
+
+fn encode_control_rollback_quarantine(
+    quarantine: riffdb_storage_api::control_store::ControlRollbackQuarantineV1,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(CONTROL_ROLLBACK_QUARANTINE_BYTES);
+    bytes.extend_from_slice(CONTROL_ROLLBACK_QUARANTINE_MAGIC);
+    bytes.extend_from_slice(&quarantine.identity.node_id.get().to_le_bytes());
+    bytes.extend_from_slice(quarantine.identity.cluster_id.as_bytes());
+    bytes.extend_from_slice(&quarantine.observed_counter.to_le_bytes());
+    bytes.extend_from_slice(&quarantine.observed_voted_term.to_le_bytes());
+    bytes.extend_from_slice(&quarantine.observed_acked_epoch.to_le_bytes());
+    bytes.extend_from_slice(&quarantine.observed_acked_sequence.to_le_bytes());
+    let crc = riffdb_proto::envelope::payload_crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn decode_control_rollback_quarantine(
+    bytes: &[u8],
+) -> Result<riffdb_storage_api::control_store::ControlRollbackQuarantineV1, StorageError> {
+    use riffdb_storage_api::control_store::{
+        ControlClusterIdV1, ControlNodeIdV1, ControlRollbackQuarantineV1, ControlStoreIdentityV1,
+    };
+    let corrupt = || storage_error(StorageErrorKind::CorruptData);
+    if bytes.len() != CONTROL_ROLLBACK_QUARANTINE_BYTES {
+        return Err(corrupt());
+    }
+    let (body, crc) = bytes.split_at(CONTROL_ROLLBACK_QUARANTINE_BYTES - 4);
+    if riffdb_proto::envelope::payload_crc32c(body).to_le_bytes() != crc
+        || !body.starts_with(CONTROL_ROLLBACK_QUARANTINE_MAGIC)
+    {
+        return Err(corrupt());
+    }
+    let rest = &body[CONTROL_ROLLBACK_QUARANTINE_MAGIC.len()..];
+    let take_u64 = |offset: usize| -> Result<u64, StorageError> {
+        let array: [u8; 8] = rest[offset..offset + 8].try_into().map_err(|_| corrupt())?;
+        Ok(u64::from_le_bytes(array))
+    };
+    let node_id = ControlNodeIdV1::new(take_u64(0)?).ok_or_else(corrupt)?;
+    let cluster_id: [u8; 16] = rest[8..24].try_into().map_err(|_| corrupt())?;
+    let cluster_id = ControlClusterIdV1::new(cluster_id).ok_or_else(corrupt)?;
+    Ok(ControlRollbackQuarantineV1 {
+        identity: ControlStoreIdentityV1 {
+            node_id,
+            cluster_id,
+        },
+        observed_counter: take_u64(24)?,
+        observed_voted_term: take_u64(32)?,
+        observed_acked_epoch: take_u64(40)?,
+        observed_acked_sequence: take_u64(48)?,
+    })
+}
+
+fn read_control_rollback_quarantine_at(
+    path: &Path,
+) -> Result<Option<riffdb_storage_api::control_store::ControlRollbackQuarantineV1>, StorageError> {
+    let mut bytes = Vec::new();
+    match std::fs::File::open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+        Ok(file) => {
+            use std::io::Read as _;
+            file.take(CONTROL_ROLLBACK_QUARANTINE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        }
+    }
+    decode_control_rollback_quarantine(&bytes).map(Some)
 }
 
 #[cfg(all(test, unix))]
