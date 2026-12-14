@@ -3852,7 +3852,7 @@ async fn execute_projected_vector_named_query(
             &context,
             &program,
             module_hash,
-            response_plan_hash,
+            authorization_plan_hash,
             &parameters,
             cursor,
             k,
@@ -3883,7 +3883,7 @@ async fn execute_projected_vector_named_query(
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let admission_head_fenced = consistency == Some(QueryConsistencyV1::AdmissionHead);
+    let admission_head_fenced = cursor_lookup.admission_head_fenced;
     let inherited_minimum_epoch = match source.freshness() {
         ProjectedVectorFreshnessV1::Available => None,
         ProjectedVectorFreshnessV1::Causal {
@@ -4327,12 +4327,12 @@ async fn execute_projected_table_named_query(
         }
     };
     let (cursor_lookup, prior, minimum_application_head) =
-        match crate::symbolic_query_continuation::resolve_projected_table_cursor(
+        match crate::symbolic_query_continuation::resolve_provider_cursor(
             &service,
             &context,
             &program,
             module_hash,
-            response_plan_hash,
+            authorization_plan_hash,
             &parameters,
             cursor,
             minimum_application_head,
@@ -4357,7 +4357,7 @@ async fn execute_projected_table_named_query(
     );
     let execute_started = Instant::now();
     let step = &program.steps()[0];
-    let admission_head_fenced = consistency == Some(QueryConsistencyV1::AdmissionHead);
+    let admission_head_fenced = cursor_lookup.admission_head_fenced;
     let retained = prior
         .as_deref()
         .and_then(TokenizedTextCursorState::projected_snapshot);
@@ -6532,9 +6532,12 @@ fn resume_query_consistency(
     if (requested_consistency == Some(QueryConsistencyV1::AdmissionHead)
         && !prior.admission_head_fenced())
         || requested_floor.is_some_and(|minimum| {
-            prior
-                .minimum_application_head()
-                .is_none_or(|frozen| minimum > frozen)
+            // A stream echoes the selected snapshot head even when its
+            // original read had a lower floor or no floor at all.
+            minimum != prior.snapshot_head()
+                && prior
+                    .minimum_application_head()
+                    .is_none_or(|frozen| minimum > frozen)
         })
     {
         return None;
@@ -7086,6 +7089,10 @@ async fn execute_compiled_query(
         .await?
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    let pinned_head = prior.as_deref().and_then(|state| {
+        (state.admission_head_fenced() || minimum_application_head == Some(state.snapshot_head()))
+            .then_some(state.snapshot_head())
+    });
     let (minimum_application_head, admission_head_fenced) = match prior.as_deref() {
         Some(prior) => {
             let Some(frozen) =
@@ -7272,6 +7279,12 @@ async fn execute_compiled_query(
                         return Err(Err(execution_failure(service, OPERATION, error)));
                     }
                 };
+                if pinned_head.is_some_and(|head| head != snapshot.application_head()) {
+                    return Err(Err(application_validation_failure(
+                        ValidationCode::InvalidValue,
+                        ApplicationErrorCode::CursorInvalid,
+                    )));
+                }
                 if captured_minimum_application_head
                     .is_some_and(|minimum| snapshot.application_head() < minimum)
                 {
@@ -7308,6 +7321,7 @@ async fn execute_compiled_query(
                             cursor_lookup,
                             QueryCursorState::new(
                                 continuation,
+                                snapshot.application_head(),
                                 captured_minimum_application_head,
                                 admission_head_fenced,
                             )
@@ -7468,6 +7482,7 @@ mod admission_head_cursor_tests {
                 BTreeMap::from([("Item.by_id".to_owned(), 7)]),
             )
             .expect("bounded continuation"),
+            42,
             floor,
             fenced,
         )

@@ -2027,6 +2027,7 @@ pub(crate) const fn provider_epoch_cursor_collection_allowance() -> u64 {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct QueryCursorState {
     continuation: QueryContinuation,
+    snapshot_head: u64,
     minimum_application_head: Option<u64>,
     admission_head_fenced: bool,
     provider_leases: QueryProviderEpochLeases,
@@ -2164,6 +2165,7 @@ pub(crate) struct TokenizedTextCursorState {
     epoch: CommitSequence,
     generation: ProjectionGeneration,
     minimum_application_head: u64,
+    admission_head_fenced: bool,
     history_incarnation: u64,
     statistics_identity: [u8; 32],
     result_ceiling: u32,
@@ -2188,12 +2190,24 @@ impl TokenizedTextCursorState {
             epoch,
             generation,
             minimum_application_head,
+            admission_head_fenced: false,
             history_incarnation,
             statistics_identity,
             result_ceiling,
             provider_lease: None,
             projected_snapshot: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_admission_fence(mut self, fenced: bool) -> Self {
+        self.admission_head_fenced = fenced;
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn admission_head_fenced(&self) -> bool {
+        self.admission_head_fenced
     }
 
     #[must_use]
@@ -2338,11 +2352,13 @@ impl QueryCursorState {
     #[must_use]
     pub(crate) const fn new(
         continuation: QueryContinuation,
+        snapshot_head: u64,
         minimum_application_head: Option<u64>,
         admission_head_fenced: bool,
     ) -> Self {
         Self {
             continuation,
+            snapshot_head,
             minimum_application_head,
             admission_head_fenced,
             provider_leases: QueryProviderEpochLeases(None),
@@ -2368,6 +2384,11 @@ impl QueryCursorState {
     #[must_use]
     pub(crate) const fn minimum_application_head(&self) -> Option<u64> {
         self.minimum_application_head
+    }
+
+    #[must_use]
+    pub(crate) const fn snapshot_head(&self) -> u64 {
+        self.snapshot_head
     }
 
     #[must_use]
@@ -3749,7 +3770,7 @@ mod tests {
         let registered = registry
             .register(
                 binding(1, 1),
-                QueryCursorState::new(continuation, None, false).with_provider_leases(leases),
+                QueryCursorState::new(continuation, 1, None, false).with_provider_leases(leases),
             )
             .unwrap();
         let token = registered.token();
@@ -3960,7 +3981,8 @@ mod tests {
             BTreeMap::from([("source".to_owned(), 1)]),
         )
         .expect("continuation");
-        let state = QueryCursorState::new(continuation, None, false).with_provider_leases(leases);
+        let state =
+            QueryCursorState::new(continuation, 1, None, false).with_provider_leases(leases);
         let captured = state.clone();
         assert!(state.provider_leases().get(2, partition).is_some());
         drop(state);

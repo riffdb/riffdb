@@ -527,13 +527,7 @@ async fn set_rank(
     .await
 }
 
-async fn query(
-    client: &mut StableApplicationClient,
-    metadata: &CallMetadata,
-    name: &str,
-    module: [u8; 32],
-    head: u64,
-) -> NamedQueryResult {
+fn document_query(name: &str, module: [u8; 32], limit: Option<u64>) -> NamedQuery {
     let mut parameters = BTreeMap::from([
         (
             "org_id".into(),
@@ -550,7 +544,10 @@ async fn query(
     if name == "FilteredDocuments" {
         parameters.insert("state".into(), ApplicationValue::String("visible".into()));
     }
-    let query = NamedQuery::new(
+    if let Some(limit) = limit {
+        parameters.insert("limit".into(), ApplicationValue::U64(limit));
+    }
+    NamedQuery::new(
         ApplicationContract::Active,
         name,
         Some(module),
@@ -558,12 +555,22 @@ async fn query(
         None,
     )
     .unwrap()
-    .with_options(
-        QueryOptions::new()
-            .read_after_commit(head)
-            .at_least_admission_head(),
-    )
-    .unwrap();
+}
+
+async fn query(
+    client: &mut StableApplicationClient,
+    metadata: &CallMetadata,
+    name: &str,
+    module: [u8; 32],
+    head: u64,
+) -> NamedQueryResult {
+    let query = document_query(name, module, None)
+        .with_options(
+            QueryOptions::new()
+                .read_after_commit(head)
+                .at_least_admission_head(),
+        )
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         let started = std::time::Instant::now();
         let mut refused = 0_u64;
@@ -598,6 +605,7 @@ async fn query(
     .unwrap_or_else(|_| panic!("{name} provider did not reach application head {head}"))
 }
 
+// req: QRY-001, QRY-002, QRY-004
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follower_exact_providers_match_primary_after_tail_and_restart() {
     let fixture = Fixture::new();
@@ -679,6 +687,30 @@ async fn follower_exact_providers_match_primary_after_tail_and_restart() {
                 actual.fields["documents"].records[0].fields["title"],
                 ApplicationValue::String("alpha document".into())
             );
+            if phase == 1 && actual.fields.contains_key("total") {
+                // Compare the streamed exact index and predicate results with
+                // the complete primary result, including each page's count.
+                let request = document_query(name, module, Some(1))
+                    .with_options(QueryOptions::new().read_after_commit(head - 1))
+                    .expect("earlier causal floor");
+                let pages = follower_queries
+                    .stream_named_query(request, &reader)
+                    .with_max_pages(2)
+                    .collect_pages()
+                    .await
+                    .unwrap_or_else(|error| panic!("{name} stream failed {error:?}"));
+                assert_eq!(pages.len(), 2, "{name}");
+                for (index, page) in pages.iter().enumerate() {
+                    assert_eq!(page.application_head, head);
+                    assert_eq!(page.identity, expected.identity);
+                    assert_eq!(page.fields["total"], expected.fields["total"]);
+                    assert_eq!(
+                        page.fields["documents"].records,
+                        expected.fields["documents"].records[index..=index]
+                    );
+                    assert_eq!(page.next_cursor.is_some(), index == 0);
+                }
+            }
         }
         let observed = exact_checkpoint_generations(&fixture.projections("primary"), head);
         if let Some(expected) = &primary_generations {
