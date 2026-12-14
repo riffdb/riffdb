@@ -38,6 +38,11 @@ export PATH="$(pg_config --bindir):$PATH"
 ./benchmarks/run-saas-query-bench --smoke --json-out smoke.json
 ```
 
+When native PostgreSQL tools are unavailable, skip the `pg_config` step.
+The launcher can use Docker with the `postgres:18` image and a fresh
+database volume. The container and native configurations differ in work
+memory, so record which one you used when comparing runs.
+
 The self-test checks compilation and seed bounds. The smoke run checks the
 actual results from RiffDB and both PostgreSQL profiles. For a longer run,
 use `--full` and a fresh output filename. Keep the source revision, host
