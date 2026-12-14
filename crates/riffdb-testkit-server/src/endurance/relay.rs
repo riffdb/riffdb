@@ -13,7 +13,7 @@
 //! link, [`CHUNK_BYTES`] per read, and [`QUEUED_CHUNKS`] chunks queued per
 //! direction, so a stalled peer applies back-pressure instead of growth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -351,5 +351,457 @@ impl Relays {
             .iter()
             .map(|(link, relay)| (link.clone(), relay.counters()))
             .collect()
+    }
+}
+
+/// Live connection half tracked by a peer-filtered relay.
+struct PeerConnection {
+    from_node: Option<u64>,
+    stream: TcpStream,
+}
+
+struct PeerShared {
+    listen: SocketAddr,
+    peers: Arc<Mutex<BTreeMap<u32, u64>>>,
+    blocked_from: Mutex<BTreeSet<u64>>,
+    severed: AtomicBool,
+    stopping: AtomicBool,
+    live: Mutex<BTreeMap<u64, PeerConnection>>,
+    next: AtomicU64,
+    carried: AtomicU64,
+    refused: AtomicU64,
+    cut: AtomicU64,
+}
+
+impl PeerShared {
+    fn blocked(&self) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
+        self.blocked_from
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, PeerConnection>> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_blocked(&self, from_node: Option<u64>) -> bool {
+        if self.severed.load(Ordering::SeqCst) {
+            return true;
+        }
+        from_node.is_some_and(|node| self.blocked().contains(&node))
+    }
+
+    fn shut_matching(&self, predicate: impl Fn(Option<u64>) -> bool) -> u64 {
+        let mut live = self.live();
+        let ids: Vec<u64> = live
+            .iter()
+            .filter(|(_, conn)| predicate(conn.from_node))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut count = 0_u64;
+        for id in ids {
+            if let Some(conn) = live.remove(&id) {
+                let _ = conn.stream.shutdown(Shutdown::Both);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+struct PeerNodeRelay {
+    listen: SocketAddr,
+    shared: Arc<PeerShared>,
+    acceptor: Option<JoinHandle<()>>,
+}
+
+impl PeerNodeRelay {
+    fn start(
+        listen: SocketAddr,
+        target: SocketAddr,
+        peers: Arc<Mutex<BTreeMap<u32, u64>>>,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind(listen)?;
+        let listen = listener.local_addr()?;
+        let shared = Arc::new(PeerShared {
+            listen,
+            peers,
+            blocked_from: Mutex::new(BTreeSet::new()),
+            severed: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            live: Mutex::new(BTreeMap::new()),
+            next: AtomicU64::new(0),
+            carried: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            cut: AtomicU64::new(0),
+        });
+        let accept_shared = Arc::clone(&shared);
+        let acceptor = thread::Builder::new()
+            .name("endurance-peer-relay".into())
+            .spawn(move || peer_accept_loop(&listener, target, &accept_shared))?;
+        Ok(Self {
+            listen,
+            shared,
+            acceptor: Some(acceptor),
+        })
+    }
+
+    fn sever_from(&self, from: u64) -> u64 {
+        self.shared.blocked().insert(from);
+        let cut = self.shared.shut_matching(|node| node == Some(from));
+        self.shared.cut.fetch_add(cut, Ordering::SeqCst);
+        cut
+    }
+
+    fn heal_from(&self, from: u64) {
+        self.shared.blocked().remove(&from);
+    }
+
+    fn heal_all(&self) {
+        self.shared.blocked().clear();
+        self.shared.severed.store(false, Ordering::SeqCst);
+    }
+
+    fn counters(&self) -> LinkCounters {
+        LinkCounters {
+            carried: self.shared.carried.load(Ordering::SeqCst),
+            refused: self.shared.refused.load(Ordering::SeqCst),
+            cut: self.shared.cut.load(Ordering::SeqCst),
+        }
+    }
+}
+
+impl Drop for PeerNodeRelay {
+    fn drop(&mut self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        self.shared.shut_matching(|_| true);
+        let _ = TcpStream::connect_timeout(&self.listen, Duration::from_secs(1));
+        if let Some(acceptor) = self.acceptor.take() {
+            let _ = acceptor.join();
+        }
+    }
+}
+
+fn peer_accept_loop(listener: &TcpListener, target: SocketAddr, shared: &Arc<PeerShared>) {
+    for incoming in listener.incoming() {
+        if shared.stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(inbound) = incoming else {
+            continue;
+        };
+        let from_node = inbound
+            .peer_addr()
+            .ok()
+            .and_then(|peer| identify_loopback_peer(peer, shared.listen, &shared.peers));
+        if shared.is_blocked(from_node) || shared.live().len() >= MAX_CONNECTIONS * 4 {
+            shared.refused.fetch_add(1, Ordering::SeqCst);
+            let _ = inbound.shutdown(Shutdown::Both);
+            continue;
+        }
+        let Ok(outbound) = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) else {
+            shared.refused.fetch_add(1, Ordering::SeqCst);
+            let _ = inbound.shutdown(Shutdown::Both);
+            continue;
+        };
+        let _ = inbound.set_nodelay(true);
+        let _ = outbound.set_nodelay(true);
+        if peer_carry(inbound, outbound, from_node, shared).is_err() {
+            shared.refused.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn peer_carry(
+    inbound: TcpStream,
+    outbound: TcpStream,
+    from_node: Option<u64>,
+    shared: &Arc<PeerShared>,
+) -> io::Result<()> {
+    let id = shared.next.fetch_add(2, Ordering::SeqCst);
+    {
+        let mut live = shared.live();
+        if shared.is_blocked(from_node) {
+            let _ = inbound.shutdown(Shutdown::Both);
+            let _ = outbound.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+        live.insert(
+            id,
+            PeerConnection {
+                from_node,
+                stream: inbound.try_clone()?,
+            },
+        );
+        live.insert(
+            id + 1,
+            PeerConnection {
+                from_node,
+                stream: outbound.try_clone()?,
+            },
+        );
+    }
+    shared.carried.fetch_add(1, Ordering::SeqCst);
+    for (from, to) in [
+        (inbound.try_clone()?, outbound.try_clone()?),
+        (outbound, inbound),
+    ] {
+        let shared = Arc::clone(shared);
+        thread::Builder::new()
+            .name("endurance-peer-copy".into())
+            .spawn(move || {
+                peer_copy(from, to, from_node, &shared);
+                let mut live = shared.live();
+                live.remove(&id);
+                live.remove(&(id + 1));
+            })?;
+    }
+    Ok(())
+}
+
+fn peer_copy(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    from_node: Option<u64>,
+    shared: &Arc<PeerShared>,
+) {
+    let mut buffer = vec![0_u8; CHUNK_BYTES];
+    loop {
+        if shared.is_blocked(from_node) {
+            break;
+        }
+        let read = match from.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if shared.is_blocked(from_node) || to.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
+    let _ = from.shutdown(Shutdown::Both);
+}
+
+#[cfg(target_os = "linux")]
+fn identify_loopback_peer(
+    peer: SocketAddr,
+    listen: SocketAddr,
+    peers: &Arc<Mutex<BTreeMap<u32, u64>>>,
+) -> Option<u64> {
+    let (SocketAddr::V4(peer), SocketAddr::V4(listen)) = (peer, listen) else {
+        return None;
+    };
+    let expected_local = format!(
+        "{:08X}:{:04X}",
+        u32::from_ne_bytes(peer.ip().octets()),
+        peer.port()
+    );
+    let expected_remote = format!(
+        "{:08X}:{:04X}",
+        u32::from_ne_bytes(listen.ip().octets()),
+        listen.port()
+    );
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let inode = table.lines().skip(1).find_map(|line| {
+        let mut columns = line.split_whitespace();
+        let _slot = columns.next()?;
+        let local = columns.next()?;
+        let remote = columns.next()?;
+        if local != expected_local || remote != expected_remote {
+            return None;
+        }
+        columns.nth(6)
+    })?;
+    let needle = format!("socket:[{inode}]");
+    let registered: Vec<(u32, u64)> = peers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(&pid, &node)| (pid, node))
+        .collect();
+    for (pid, node) in registered {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path())
+                && target.to_str() == Some(needle.as_str())
+            {
+                return Some(node);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn identify_loopback_peer(
+    _peer: SocketAddr,
+    _listen: SocketAddr,
+    _peers: &Arc<Mutex<BTreeMap<u32, u64>>>,
+) -> Option<u64> {
+    None
+}
+
+/// A per-node TCP relay mesh that identifies dialing local daemons by process
+/// id (via `/proc/net/tcp` on Linux) so a harness can inject both symmetric
+/// and non-transitive directed partitions without altering any product
+/// protocol.
+#[derive(Default)]
+pub struct PeerRelayMesh {
+    peers: Arc<Mutex<BTreeMap<u32, u64>>>,
+    relays: BTreeMap<u64, PeerNodeRelay>,
+}
+
+impl PeerRelayMesh {
+    /// Starts a relay for `node_id` listening on `listen` and forwarding to
+    /// `target`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `node_id` already has a relay or the listener cannot bind.
+    pub fn add_node(
+        &mut self,
+        node_id: u64,
+        listen: SocketAddr,
+        target: SocketAddr,
+    ) -> io::Result<SocketAddr> {
+        if self.relays.contains_key(&node_id) {
+            return Err(super::invalid("the node already has a peer relay"));
+        }
+        let relay = PeerNodeRelay::start(listen, target, Arc::clone(&self.peers))?;
+        let bound = relay.listen;
+        self.relays.insert(node_id, relay);
+        Ok(bound)
+    }
+
+    /// Associates running daemon `pid` with `node_id`, replacing any prior PID
+    /// recorded for `node_id`.
+    pub fn register_pid(&self, node_id: u64, pid: u32) {
+        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        peers.retain(|_, existing| *existing != node_id);
+        peers.insert(pid, node_id);
+    }
+
+    /// Severs the directed link `from -> to` and shuts down its live sockets.
+    pub fn sever_directed(&self, from: u64, to: u64) -> u64 {
+        self.relays
+            .get(&to)
+            .map_or(0, |relay| relay.sever_from(from))
+    }
+
+    /// Heals the directed link `from -> to`.
+    pub fn heal_directed(&self, from: u64, to: u64) {
+        if let Some(relay) = self.relays.get(&to) {
+            relay.heal_from(from);
+        }
+    }
+
+    /// Severs both directions between `a` and `b`.
+    pub fn sever_pair(&self, a: u64, b: u64) -> u64 {
+        self.sever_directed(a, b) + self.sever_directed(b, a)
+    }
+
+    /// Heals both directions between `a` and `b`.
+    pub fn heal_pair(&self, a: u64, b: u64) {
+        self.heal_directed(a, b);
+        self.heal_directed(b, a);
+    }
+
+    /// Isolates `node` symmetrically from every other node in the mesh.
+    pub fn isolate(&self, node: u64) -> u64 {
+        let mut cut = 0_u64;
+        for &other in self.relays.keys() {
+            if other != node {
+                cut += self.sever_pair(node, other);
+            }
+        }
+        cut
+    }
+
+    /// Heals every directed link in the mesh.
+    pub fn heal_all(&self) {
+        for relay in self.relays.values() {
+            relay.heal_all();
+        }
+    }
+
+    /// Returns the relay's bound listen port for `node_id`.
+    #[must_use]
+    pub fn listen_port(&self, node_id: u64) -> Option<u16> {
+        self.relays.get(&node_id).map(|relay| relay.listen.port())
+    }
+
+    /// Returns per-node relay counters.
+    #[must_use]
+    pub fn counters(&self) -> BTreeMap<u64, LinkCounters> {
+        self.relays
+            .iter()
+            .map(|(&node, relay)| (node, relay.counters()))
+            .collect()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_relay_mesh_severs_only_matching_dialing_pid() {
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("upstream addr");
+        thread::spawn(move || {
+            for stream in upstream.incoming().flatten() {
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0_u8; 64];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut mesh = PeerRelayMesh::default();
+        let relay_addr = mesh
+            .add_node(2, SocketAddr::from(([127, 0, 0, 1], 0)), upstream_addr)
+            .expect("add node 2");
+        mesh.register_pid(1, std::process::id());
+
+        let mut live = TcpStream::connect(relay_addr).expect("connect");
+        live.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        live.write_all(b"ping").expect("write");
+        let mut back = [0_u8; 4];
+        live.read_exact(&mut back).expect("read");
+        assert_eq!(&back, b"ping");
+
+        // Severing an unrelated sender (3 -> 2) leaves 1 -> 2 alive.
+        assert_eq!(mesh.sever_directed(3, 2), 0);
+        live.write_all(b"keep").expect("write");
+        live.read_exact(&mut back).expect("read");
+        assert_eq!(&back, b"keep");
+
+        // Severing 1 -> 2 immediately cuts the live connection and refuses new ones.
+        assert!(mesh.sever_directed(1, 2) >= 1);
+        assert!(matches!(live.read(&mut back), Ok(0) | Err(_)));
+        let mut refused = TcpStream::connect(relay_addr).expect("connect refused");
+        refused
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let _ = refused.write_all(b"x");
+        assert!(matches!(refused.read(&mut back), Ok(0) | Err(_)));
+
+        // Healing 1 -> 2 restores traffic.
+        mesh.heal_directed(1, 2);
+        let mut healed = TcpStream::connect(relay_addr).expect("connect healed");
+        healed
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        healed.write_all(b"back").expect("write");
+        healed.read_exact(&mut back).expect("read");
+        assert_eq!(&back, b"back");
     }
 }

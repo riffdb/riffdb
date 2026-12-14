@@ -195,9 +195,33 @@ fn multi_node_endurance_exit_gate_documents_are_closed_and_committable() {
         "exit-gate-manifest-v1.json",
         "exit-gate-catalog-v1.json",
         "exit-gate-schedule-v1.json",
+        "control-plane-catalog-v1.json",
     ] {
         let bytes = read_bounded(&fixtures().join(name)).expect("fixture");
         assert!(check_committed(name, &bytes).is_empty(), "{name}");
+    }
+    // The control-plane scenario catalog (ADR-0385 / WP-985) parses cleanly,
+    // passes vocabulary and disclosure checks, and names WP-983..WP-985 on
+    // every failover, partition, pause, switchover, and voter-replacement entry.
+    let cp_bytes =
+        read_bounded(&fixtures().join("control-plane-catalog-v1.json")).expect("cp catalog");
+    let cp_catalog: riffdb_testkit_server::endurance::catalog::Catalog =
+        serde_json::from_slice(&cp_bytes).expect("parse control-plane catalog");
+    let findings = cp_catalog.findings();
+    assert!(
+        findings.is_empty(),
+        "control-plane-catalog-v1.json findings: {findings:?}"
+    );
+    for id in ["P1", "P3", "P4", "N1", "N3", "N8"] {
+        let scenario = cp_catalog
+            .scenario(id)
+            .unwrap_or_else(|| panic!("missing scenario {id}"));
+        for req_wp in ["WP-983", "WP-984", "WP-985"] {
+            assert!(
+                scenario.prerequisites.iter().any(|p| p == req_wp),
+                "scenario {id} missing prerequisite {req_wp}"
+            );
+        }
     }
 }
 

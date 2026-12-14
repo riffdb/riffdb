@@ -1,0 +1,85 @@
+{
+  "schema": "riffdb.multi-node-endurance-catalog/v1",
+  "scenarios": [
+    {
+      "id": "P1",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "lossless transfer switchover receipt and reattached former primary frontier",
+      "once_only": false
+    },
+    {
+      "id": "P3",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family",
+      "prerequisites": [
+        "WP-950",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "live voter replaced by learner under write load with membership change and retirement receipt",
+      "once_only": false
+    },
+    {
+      "id": "P4",
+      "family": "promotion",
+      "profile": "a",
+      "timing": "profile A, promotion family",
+      "prerequisites": [
+        "WP-950",
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "killed voter replaced by learner while writes continue with membership change and retirement receipt",
+      "once_only": false
+    },
+    {
+      "id": "N1",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "isolated minority primary self-fences at lease expiry and surviving voters designate a new incarnation",
+      "once_only": false
+    },
+    {
+      "id": "N3",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "non-transitive partition keeps primary incarnation while writes continue and cut voter catches up after heal",
+      "once_only": false
+    },
+    {
+      "id": "N8",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, network family",
+      "prerequisites": [
+        "WP-983",
+        "WP-984",
+        "WP-985"
+      ],
+      "witness": "primary paused beyond lease yields new designation before resume and admits no write after lease expiry",
+      "once_only": false
+    }
+  ]
+}

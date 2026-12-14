@@ -29,7 +29,10 @@ SOURCES = [
     "crates/riffdb-testkit-server/src/history/" + p.name
     for p in sorted((ROOT / "crates/riffdb-testkit-server/src/history").glob("*.rs"))
 ]
-FIXTURES = ["fixtures/endurance/exit-gate-catalog-v1.json"]
+FIXTURES = [
+    "fixtures/endurance/exit-gate-catalog-v1.json",
+    "fixtures/endurance/control-plane-catalog-v1.json",
+]
 # Words of credential, resource, and placement vocabulary that the sources
 # use for other ends (a bearer credential file, a provider export's
 # instances, test<N> resource names, a placement zone): prose may not.

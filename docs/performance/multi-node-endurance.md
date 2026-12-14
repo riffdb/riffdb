@@ -497,12 +497,12 @@ over, or changes membership needs it, and a receipt run before they close is
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| P1 | Lossless switchover under load; the former primary reattaches by delta | switchover receipt; reattached frontier | control plane |
+| P1 | Lossless switchover under load; the former primary reattaches by delta | switchover receipt; reattached frontier | WP-983, WP-984, WP-985 |
 | P2 | Profile B: lag induced on the link, then fence and accepted-loss promotion with writes in flight; the oracle derives the lost range from the follower frontier observed before the fence, it is non-zero, and the receipt's RPO equals it | the pre-fence follower frontier and the promotion receipt | now |
-| P3 | Replace a live voter with the learner under write load by one joint membership change, then retire the removed member's registration and re-add it as the learner | the membership change and the retirement receipt | WP-950, control plane |
-| P4 | Kill a voter; writes continue on the remaining majority; the operator replaces it with the learner by one joint change and retires the dead member's registration after its removal | the membership change and the retirement receipt | WP-950, control plane |
-| P5 | Failover of a node that was itself promoted earlier, then restart; no promotion validation walk on the second start | startup reports no validation walk | WP-952, control plane |
-| P6 | The deposed former primary, beyond the designation anchor, is refused as `history_diverged`, keeps its data, and rejoins by `riffdb follower rebootstrap` as a learner, then a voter | the typed refusal, the rebootstrap receipt, and the membership change | control plane |
+| P3 | Replace a live voter with the learner under write load by one joint membership change, then retire the removed member's registration and re-add it as the learner | the membership change and the retirement receipt | WP-950, WP-983, WP-984, WP-985 |
+| P4 | Kill a voter; writes continue on the remaining majority; the operator replaces it with the learner by one joint change and retires the dead member's registration after its removal | the membership change and the retirement receipt | WP-950, WP-983, WP-984, WP-985 |
+| P5 | Failover of a node that was itself promoted earlier, then restart; no promotion validation walk on the second start | startup reports no validation walk | WP-952, WP-983, WP-984, WP-985 |
+| P6 | The deposed former primary, beyond the designation anchor, is refused as `history_diverged`, keeps its data, and rejoins by `riffdb follower rebootstrap` as a learner, then a voter | the typed refusal, the rebootstrap receipt, and the membership change | WP-983, WP-984, WP-985 |
 
 ### Sagas
 
@@ -559,14 +559,16 @@ fault rather than running alone.
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| N1 | Primary isolated from every voter: it self-fences at lease expiry, a voter is elected, the partition heals | the old primary's fenced status; a new incarnation | control plane |
-| N2 | One voter isolated and healed; it resumes from its acknowledged sequence | its frontier stall and resume | control plane |
-| N3 | Non-transitive partition: the primary loses one voter while that voter still reaches the other voter; writes continue on the remaining quorum, the cut voter's election attempts are refused, and no incarnation changes | no new incarnation; the voter's lag and resume | control plane |
+| N1 | Primary isolated from every voter: it self-fences at lease expiry, a voter is elected, the partition heals | the old primary's fenced status; a new incarnation | WP-983, WP-984, WP-985 |
+| N2 | One voter isolated and healed; it resumes from its acknowledged sequence | its frontier stall and resume | WP-983, WP-984, WP-985 |
+| N3 | Non-transitive partition: the primary loses one voter while that voter still reaches the other voter; writes continue on the remaining quorum, the cut voter's election attempts are refused, and no incarnation changes | no new incarnation; the voter's lag and resume | WP-983, WP-984, WP-985 |
 | N4 | The primary's data device is suspended for 20 seconds | a client-observed write stall of at least 15 seconds on the primary | now |
 | N5 | One voter's data device is suspended for 20 seconds | that voter's applied frontier stalls at least 15 seconds | now |
 | N6 | Time synchronisation is disabled on one node, its wall clock is stepped forward and back by ten minutes, then synchronisation is restored; leases, which are monotonic, are unaffected, and a capability built to expire inside the step answers typed expiry | no election during the step; the typed expiry | now |
 | N7 | 200 ms of added delay on one replication link during a burst | the link's lag rising and draining | now |
-| N8 | The primary's process is stopped for twice the lease, then resumed: a voter is elected, the resumed node admits no write and releases no result after its lease ended, and it re-attaches or is refused `history_diverged` | the new designation before the resume; no acknowledged write from the old primary after its lease | control plane |
+| N8 | The primary's process is stopped for twice the lease, then resumed: a voter is elected, the resumed node admits no write and releases no result after its lease ended, and it re-attaches or is refused `history_diverged` | the new designation before the resume; no acknowledged write from the old primary after its lease | WP-983, WP-984, WP-985 |
+
+**Measured pause-clock behaviour (`U4` with `N8`, recorded by WP-985).** The control-plane catalog fixture `fixtures/endurance/control-plane-catalog-v1.json` carries the machine-checked `P1`, `P3`, `P4`, `N1`, `N3`, and `N8` entries with their `WP-983`, `WP-984`, and `WP-985` prerequisites. Under a real Linux `SIGSTOP`/`SIGCONT` process pause beyond the 1,500 ms fixture lease (`fault_matrix::leader_pause_beyond_lease_with_boottime_advancing_resumes_with_admission_closed`), `CLOCK_BOOTTIME` advanced `5,233 ms` tracking wall-clock `5,233 ms` (1:1); on resume while network-isolated from the surviving voters, the former primary's admission gate was already closed by its expired `CLOCK_BOOTTIME` lease and refused writes immediately with no stale admission. Under a hypervisor/VM pause where guest `CLOCK_BOOTTIME` freezes completely (modeled via the `test-fixtures` lease-clock freeze seam in `fault_matrix::frozen_clock_pause_under_quorum_never_answers_stale_linearizable_reads`, `fault_matrix::frozen_clock_pause_under_local_never_answers_stale_reads_or_unreceipted_writes`, and explored schedules in `crates/riffdb-sim/tests/control_plane_schedule.rs`), the resumed primary may briefly keep admission open until it hears the higher term (availability cost only, bounded by one peer contact or lease duration after unfreeze), while clock-free `ReadIndex` confirmation prevents any stale linearizable read or un-receipted local-acknowledgement write release (ADR-0387 decision 7, annex 4.9). During WP-985 testing, `N8` also uncovered and fixed a follower stream-retargeting defect: on a `SIGSTOP` pause where TCP sockets stay half-open, surviving followers now check applied designee identity every 100 ms (`DESIGNEE_CHECK_INTERVAL`) instead of waiting up to the 15-minute stream lifetime before switching to the new designee.
 
 A one-direction drop on a single TLS connection is not used: replication
 acknowledgements and flow control share the connection with the frames, so an

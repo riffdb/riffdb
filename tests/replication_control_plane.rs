@@ -34,6 +34,8 @@ mod designee_view;
 mod endpoint;
 #[path = "replication_control_plane/failover.rs"]
 mod failover;
+#[path = "replication_control_plane/fault_matrix.rs"]
+mod fault_matrix;
 #[path = "replication_control_plane/fences.rs"]
 mod fences;
 #[path = "replication_control_plane/hold_persistence.rs"]

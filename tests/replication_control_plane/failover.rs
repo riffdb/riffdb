@@ -64,6 +64,9 @@ pub(super) struct Voters {
     /// The operator registrations' generations: the followers', by node
     /// id, then the non-member's.
     pub(super) generations: [u64; 3],
+    /// Optional per-node directed TCP relay mesh for symmetric and
+    /// non-transitive real-daemon partition injection (ADR-0386 / WP-985).
+    pub(super) relays: Option<riffdb_testkit_server::endurance::relay::PeerRelayMesh>,
 }
 
 impl Voters {
@@ -71,12 +74,34 @@ impl Voters {
         self.ports[usize::try_from(id - 1).unwrap()].port()
     }
 
+    pub(super) fn advertised_cluster(&self, id: u64) -> u16 {
+        self.relays
+            .as_ref()
+            .and_then(|mesh| mesh.listen_port(id))
+            .unwrap_or_else(|| self.cluster(id))
+    }
+
     pub(super) fn record(&self, id: u64) -> String {
         format!(
             "{id}@https://127.0.0.1:{}#{}",
-            self.cluster(id),
+            self.advertised_cluster(id),
             hex(&hold(id))
         )
+    }
+
+    /// As [`Self::build`], with every member's cluster listener fronted by a
+    /// directed [`PeerRelayMesh`] so tests can inject symmetric and
+    /// non-transitive partitions without touching product protocols.
+    pub(super) async fn prepare_relayed(seed: u8, quorum: bool, learner: bool) -> Self {
+        let mut voters = Self::build(seed, quorum, false, learner).await;
+        let mut mesh = riffdb_testkit_server::endurance::relay::PeerRelayMesh::default();
+        for id in 1..=u64::try_from(voters.ports.len()).unwrap() {
+            let target = std::net::SocketAddr::from(([127, 0, 0, 1], voters.cluster(id)));
+            mesh.add_node(id, std::net::SocketAddr::from(([127, 0, 0, 1], 0)), target)
+                .unwrap();
+        }
+        voters.relays = Some(mesh);
+        voters
     }
 
     /// Prepares the store, registrations and followers under `policy`'s
@@ -212,6 +237,7 @@ impl Voters {
             learner_environment: Vec::new(),
             quorum,
             generations,
+            relays: None,
         }
     }
 
@@ -281,6 +307,14 @@ impl Voters {
             .env("RIFFDB_TEST_CONTROL_HOLD", hex(&hold(id)))
             .unwrap()
         };
+        if self.relays.is_some() {
+            spec = spec
+                .env(
+                    "RIFFDB_TEST_CONTROL_ADVERTISE",
+                    format!("https://127.0.0.1:{}", self.advertised_cluster(id)),
+                )
+                .unwrap();
+        }
         for (key, value) in environment {
             spec = spec.env(key, value).unwrap();
         }
@@ -290,6 +324,9 @@ impl Voters {
     /// Starts node `id` under the control plane.
     pub(super) fn start(&mut self, id: u64, environment: &[(&str, &str)]) {
         let process = ChildProcessController::spawn(&self.spec(id, environment)).unwrap();
+        if let Some(relays) = &self.relays {
+            relays.register_pid(id, process.pid());
+        }
         self.nodes[usize::try_from(id - 1).unwrap()] = Some(process);
     }
 
@@ -307,6 +344,9 @@ impl Voters {
             .arg(self.fixture.root().join(format!("{}-logs", name(id))))
             .unwrap();
         let process = ChildProcessController::spawn(&spec).unwrap();
+        if let Some(relays) = &self.relays {
+            relays.register_pid(id, process.pid());
+        }
         self.nodes[usize::try_from(id - 1).unwrap()] = Some(process);
     }
 

@@ -81,7 +81,7 @@
 //! need. `RIFFDB_CONTROL_PLANE_MODEL_SEEDS` multiplies the seed budget for a
 //! heavier run; `RIFFDB_CONTROL_PLANE_MODEL_REPLAY` replays one seed with its
 //! trace.
-// req: CPC-004, CPC-005, CPC-006, CPC-008
+// req: CPC-004, CPC-005, CPC-006, CPC-008, CPC-009
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -151,6 +151,14 @@ enum Variant {
     RaisedFromHeader,
     /// A `Fork` designee promotes at the epoch its vote maps to.
     PromotesAtVote,
+    /// A linearizable read answers on the data lease alone, without a fresh
+    /// ReadIndex heartbeat round (breaks ADR-0387 decision 7 under a frozen
+    /// clock pause).
+    LinearizableReadByLeaseOnly,
+    /// A local-acknowledgement write releases on the data lease alone, without
+    /// a fresh ReadIndex heartbeat round (breaks ADR-0387 decision 7 under a
+    /// frozen clock pause).
+    LocalReleaseByLeaseOnly,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,12 +194,27 @@ struct Profile {
     /// off just after it appends a configuration, and (among partitions) a
     /// voter cut from the primary before the primary is cut from the rest.
     shape_pct: u64,
+    /// Whether every pause freezes `CLOCK_BOOTTIME` across the suspension.
+    always_freeze_pauses: bool,
+    /// Whether serving leaders receive linearizable reads (and probes on
+    /// frozen-clock resume).
+    linearizable_reads: bool,
+    /// Whether an operator resolves a local-policy `Stalled` designation via
+    /// `promote --accept-loss`, recording an accepted-loss receipt for commits
+    /// already released before the promotion.
+    operator_promote_accept_loss: bool,
 }
 
 const QUORUM_ONE: Policy = Policy {
     quorum: true,
     k: 1,
     auto: true,
+};
+
+const LOCAL_ONLY: Policy = Policy {
+    quorum: false,
+    k: 1,
+    auto: false,
 };
 
 const FAILOVER: Profile = Profile {
@@ -210,6 +233,9 @@ const FAILOVER: Profile = Profile {
     initial: QUORUM_ONE,
     write_pct: 4,
     shape_pct: 30,
+    always_freeze_pauses: false,
+    linearizable_reads: false,
+    operator_promote_accept_loss: false,
 };
 
 const RECONFIGURATION: Profile = Profile {
@@ -228,6 +254,9 @@ const RECONFIGURATION: Profile = Profile {
     initial: QUORUM_ONE,
     write_pct: 4,
     shape_pct: 30,
+    always_freeze_pauses: false,
+    linearizable_reads: false,
+    operator_promote_accept_loss: false,
 };
 
 /// Voters added within one epoch after a policy change: the schedules in
@@ -263,6 +292,33 @@ const LEASE_RACE: Profile = Profile {
 const BEYOND: Profile = Profile {
     clocks: Clocks::BeyondBound,
     ..FAILOVER
+};
+
+/// Frozen-clock primary pauses under quorum acknowledgement with automatic
+/// failover and linearizable reads (ADR-0387 decision 7, CPC-009).
+const FROZEN_PAUSE_QUORUM: Profile = Profile {
+    clocks: Clocks::BeyondBound,
+    kills: 0,
+    pauses: 4,
+    partitions: 2,
+    transfers: 0,
+    memberships: 0,
+    policies: 0,
+    proposals: 0,
+    primary_bias: 100,
+    write_pct: 6,
+    always_freeze_pauses: true,
+    linearizable_reads: true,
+    operator_promote_accept_loss: false,
+    ..FAILOVER
+};
+
+/// Frozen-clock primary pauses under local acknowledgement where a successor
+/// is designated by `promote --accept-loss` (ADR-0387 decision 7, CPC-009).
+const FROZEN_PAUSE_LOCAL: Profile = Profile {
+    initial: LOCAL_ONLY,
+    operator_promote_accept_loss: true,
+    ..FROZEN_PAUSE_QUORUM
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -617,9 +673,20 @@ struct Stamp {
 struct Pending {
     seq: u64,
     hash: u64,
+    epoch: u64,
+    created_at: u64,
     quorum: bool,
     round_after: u64,
     deadline: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRead {
+    round_after: u64,
+    deadline: u64,
+    /// Commits already released (and not discarded by an earlier accepted-loss
+    /// receipt) when the linearizable read was invoked.
+    required: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -680,6 +747,7 @@ struct Leader {
     reports: BTreeMap<Id, Report>,
     asked_at: Option<u64>,
     pending: Vec<Pending>,
+    pending_reads: Vec<PendingRead>,
     op: Option<Op>,
     proposal: Option<Proposal>,
     want_round: bool,
@@ -704,6 +772,7 @@ impl Leader {
             reports: BTreeMap::new(),
             asked_at: None,
             pending: Vec::new(),
+            pending_reads: Vec::new(),
             op: None,
             proposal: None,
             want_round: false,
@@ -991,6 +1060,14 @@ struct Reached {
     /// A later epoch admitted while a deposed primary, never told, met every
     /// admission condition but its lease.
     deposed_unaware: bool,
+    /// At least one linearizable read completed through ReadIndex confirmation.
+    linearizable_read: bool,
+    /// A deposed primary resumed from a frozen-clock pause with its lease still
+    /// open and received a linearizable-read / local-write probe.
+    frozen_resume_probe: bool,
+    /// An operator designated a successor under local acknowledgement via
+    /// `promote --accept-loss`, recording an accepted-loss receipt.
+    operator_promote_accept_loss: bool,
 }
 
 struct World {
@@ -1005,6 +1082,12 @@ struct World {
     data_link: BTreeMap<(Id, Id), u64>,
     frames: BTreeMap<u64, Frame>,
     released: BTreeMap<(u64, u64), (Id, How)>,
+    /// Commits explicitly covered by an operator `promote --accept-loss`
+    /// receipt; any commit created after a successor won election is outside it.
+    accepted_loss: BTreeSet<(u64, u64)>,
+    /// Real time each term won a majority election, for checking whether a
+    /// local-acknowledgement write was initiated after a successor was elected.
+    elected_at: BTreeMap<u64, u64>,
     writers: BTreeMap<u64, Id>,
     /// The node each committed designation names, by epoch.
     designated: BTreeMap<u64, Id>,
@@ -1124,6 +1207,8 @@ impl World {
             data_link: BTreeMap::new(),
             frames: BTreeMap::from([(genesis.hash, genesis)]),
             released: BTreeMap::new(),
+            accepted_loss: BTreeSet::new(),
+            elected_at: BTreeMap::from([(1, 0)]),
             writers: BTreeMap::from([(1, 0)]),
             transferred: BTreeMap::new(),
             designated: BTreeMap::new(),
@@ -1359,13 +1444,19 @@ impl World {
                 if !self.nodes[id].alive || self.nodes[id].paused {
                     return;
                 }
-                let freeze = self.profile.clocks == Clocks::BeyondBound && self.rng.chance(1, 2);
+                let freeze = self.profile.always_freeze_pauses
+                    || (self.profile.clocks == Clocks::BeyondBound && self.rng.chance(1, 2));
                 let node = &mut self.nodes[id];
                 node.clock.rebase(self.now);
                 node.clock.paused = true;
                 node.clock.boot_frozen = freeze;
                 node.paused = true;
-                let at = self.now + self.between(500 * MS, 6_000 * MS);
+                let min_pause = if self.profile.always_freeze_pauses {
+                    LEASE + ELECTION_MIN
+                } else {
+                    500 * MS
+                };
+                let at = self.now + self.between(min_pause, 6_000 * MS);
                 self.schedule(at, Event::Fault(Fault::Resume(id)));
             }
             Fault::Resume(id) => self.resume(id),
@@ -1542,11 +1633,30 @@ impl World {
         if !node.paused {
             return;
         }
+        let was_frozen = node.clock.boot_frozen;
         node.clock.rebase(now);
         node.clock.paused = false;
         node.clock.boot_frozen = false;
         node.paused = false;
         let inbox = std::mem::take(&mut node.inbox);
+        // Under frozen-clock pause schedules (CPC-009), probe a resumed
+        // primary whose lease still appears open BEFORE it drains its inbox so
+        // any lease-only read or local-release bypass is exercised immediately.
+        if self.profile.linearizable_reads && was_frozen && self.admission_open(id) {
+            let deposed = self
+                .designated
+                .keys()
+                .max()
+                .is_some_and(|&latest_epoch| latest_epoch > self.nodes[id].term);
+            if deposed {
+                self.reached.frozen_resume_probe = true;
+            }
+            self.read_linearizable(id);
+            if !self.own_policy(id).quorum && self.writes < MAX_WRITES {
+                self.write(id);
+            }
+            self.release_pending(id);
+        }
         // A resumed process may act on its timers before it reads its
         // sockets, or after.
         let tick_first = self.rng.chance(1, 2);
@@ -1611,7 +1721,7 @@ impl World {
         let history = self.history(head);
         self.released
             .keys()
-            .find(|(_, hash)| !history.contains(hash))
+            .find(|key| !self.accepted_loss.contains(key) && !history.contains(&key.1))
             .copied()
     }
 
@@ -1844,6 +1954,8 @@ impl World {
         if self.nodes[id].role != Role::Candidate || !self.quorum_of(id, &self.nodes[id].grants) {
             return;
         }
+        let won_term = self.nodes[id].term;
+        self.elected_at.entry(won_term).or_insert(self.now);
         self.note(|world| {
             let node = &world.nodes[id];
             format!("{id} leads term {} with {:?}", node.term, node.grants)
@@ -2488,6 +2600,12 @@ impl World {
         {
             self.write(id);
         }
+        if self.profile.linearizable_reads
+            && self.admission_open(id)
+            && self.rng.chance(self.profile.write_pct, 100)
+        {
+            self.read_linearizable(id);
+        }
         self.heartbeat(id, mono);
     }
 
@@ -2712,9 +2830,22 @@ impl World {
             self.reached.tie_continue = true;
         }
         if kind == DesignationKind::Fork && !Self::fork_permitted(&chain, anchor) {
-            self.reached.operator_stop = true;
-            self.nodes[id].leader.as_mut().expect("leader").phase = Phase::Stalled;
-            return;
+            if !self.profile.operator_promote_accept_loss {
+                self.reached.operator_stop = true;
+                self.nodes[id].leader.as_mut().expect("leader").phase = Phase::Stalled;
+                return;
+            }
+            // Operator `promote --accept-loss`: record an accepted-loss
+            // receipt covering ONLY commits already released at this moment
+            // that the successor's anchor lacks. Any commit released later by
+            // a resumed deposed primary is NOT in this receipt.
+            let history = self.history(head.hash);
+            for key in self.released.keys() {
+                if !history.contains(&key.1) {
+                    self.accepted_loss.insert(*key);
+                }
+            }
+            self.reached.operator_promote_accept_loss = true;
         }
         // Decision 6(d): every designee holds every released commit (a
         // stalled `Fork` designates no one).
@@ -2956,6 +3087,8 @@ impl World {
         leader.pending.push(Pending {
             seq: frame.seq,
             hash: frame.hash,
+            epoch,
+            created_at: self.now,
             quorum,
             round_after: leader.round,
             deadline: mono + LEASE,
@@ -3013,23 +3146,43 @@ impl World {
         })
     }
 
+    fn read_linearizable(&mut self, id: Id) {
+        let mono = self.nodes[id].clock.mono(self.now);
+        let required: Vec<(u64, u64)> = self
+            .released
+            .keys()
+            .filter(|key| !self.accepted_loss.contains(key))
+            .copied()
+            .collect();
+        let leader = self.nodes[id].leader.as_mut().expect("leader");
+        leader.pending_reads.push(PendingRead {
+            round_after: leader.round,
+            deadline: mono + LEASE,
+            required,
+        });
+        leader.want_round = true;
+    }
+
     fn release_pending(&mut self, id: Id) {
         let Some(leader) = self.nodes[id].leader.as_ref() else {
             return;
         };
-        if leader.pending.is_empty() {
+        if leader.pending.is_empty() && leader.pending_reads.is_empty() {
             return;
         }
         let mono = self.nodes[id].clock.mono(self.now);
         let policy = self.own_policy(id);
         let configs = self.release_configs(id);
         let pending = leader.pending.clone();
+        let pending_reads = leader.pending_reads.clone();
         let credited = leader.credited;
         let joint = configs.len() > 1;
         let mut kept = Vec::new();
         for item in pending {
             let ready = if item.quorum {
                 self.quorum_acknowledged(id, item.seq, &configs, policy.k)
+            } else if self.variant == Variant::LocalReleaseByLeaseOnly {
+                true
             } else {
                 credited > item.round_after
             };
@@ -3050,6 +3203,24 @@ impl World {
                     let how = if item.quorum {
                         How::Quorum
                     } else {
+                        if let Some((&later_term, &t_elect)) =
+                            self.elected_at.range((item.epoch + 1)..).next()
+                        {
+                            assert!(
+                                item.created_at < t_elect,
+                                "node {id} released local write ({}, {}) outside accepted-loss \
+                                 receipt after term {later_term} won election",
+                                item.seq,
+                                item.hash
+                            );
+                            // A pre-failover local write whose term-local ReadIndex
+                            // quorum already succeeded before `later_term` was
+                            // elected belongs to the superseded epoch's accepted-loss
+                            // suffix if a later `promote --accept-loss` forked past it.
+                            if self.designated.keys().max().copied().unwrap_or(0) > item.epoch {
+                                self.accepted_loss.insert((item.seq, item.hash));
+                            }
+                        }
                         self.reached.local_release = true;
                         How::Local
                     };
@@ -3071,7 +3242,33 @@ impl World {
                 kept.push(item);
             }
         }
-        self.nodes[id].leader.as_mut().expect("leader").pending = kept;
+        let mut kept_reads = Vec::new();
+        for read in pending_reads {
+            let ready = if self.variant == Variant::LinearizableReadByLeaseOnly {
+                true
+            } else {
+                credited > read.round_after
+            };
+            if ready {
+                if self.release_allowed(id) {
+                    let history = self.history(self.nodes[id].tail().hash);
+                    for (seq, hash) in &read.required {
+                        if !self.accepted_loss.contains(&(*seq, *hash)) && !history.contains(hash) {
+                            panic!(
+                                "linearizable read on {id} answered stale state missing released \
+                                 ({seq}, {hash})"
+                            );
+                        }
+                    }
+                    self.reached.linearizable_read = true;
+                }
+            } else if mono <= read.deadline {
+                kept_reads.push(read);
+            }
+        }
+        let leader = self.nodes[id].leader.as_mut().expect("leader");
+        leader.pending = kept;
+        leader.pending_reads = kept_reads;
     }
 
     fn start_transfer(&mut self, id: Id, target: Id) {
@@ -3935,6 +4132,71 @@ fn an_epoch_raised_from_a_frame_header_is_caught() {
 #[test]
 fn a_promotion_at_its_votes_epoch_is_caught() {
     assert_caught_by(Variant::PromotesAtVote, FAILOVER, "two writers of epoch");
+}
+
+// req: CPC-009
+#[test]
+fn frozen_clock_pause_under_quorum_never_answers_stale_linearizable_reads() {
+    let (total, runs) = explore(FROZEN_PAUSE_QUORUM, 0x0985_0001, &[], SEEDS);
+    let report = [
+        ("overlap", count(&runs, |r| r.overlap)),
+        ("linearizable read", count(&runs, |r| r.linearizable_read)),
+        (
+            "frozen resume probe",
+            count(&runs, |r| r.frozen_resume_probe),
+        ),
+        (
+            "failover after release",
+            count(&runs, |r| r.failover_after_release),
+        ),
+    ];
+    eprintln!("frozen-clock pause (quorum) over {total} runs: {report:?}");
+    for (name, reached) in report {
+        assert!(reached > 0, "no run reached: {name}");
+    }
+}
+
+// req: CPC-009
+#[test]
+fn frozen_clock_pause_under_local_never_answers_stale_reads_or_unreceipted_writes() {
+    let (total, runs) = explore(FROZEN_PAUSE_LOCAL, 0x0985_0002, &[], SEEDS);
+    let report = [
+        ("overlap", count(&runs, |r| r.overlap)),
+        ("local release", count(&runs, |r| r.local_release)),
+        ("linearizable read", count(&runs, |r| r.linearizable_read)),
+        (
+            "operator promote --accept-loss",
+            count(&runs, |r| r.operator_promote_accept_loss),
+        ),
+        (
+            "frozen resume probe",
+            count(&runs, |r| r.frozen_resume_probe),
+        ),
+    ];
+    eprintln!("frozen-clock pause (local) over {total} runs: {report:?}");
+    for (name, reached) in report {
+        assert!(reached > 0, "no run reached: {name}");
+    }
+}
+
+// req: CPC-009
+#[test]
+fn a_linearizable_read_by_lease_only_answers_stale_state_after_frozen_pause() {
+    assert_caught_by(
+        Variant::LinearizableReadByLeaseOnly,
+        FROZEN_PAUSE_QUORUM,
+        "answered stale state",
+    );
+}
+
+// req: CPC-009
+#[test]
+fn a_local_release_by_lease_only_loses_writes_outside_accepted_loss_after_frozen_pause() {
+    assert_caught_by(
+        Variant::LocalReleaseByLeaseOnly,
+        FROZEN_PAUSE_LOCAL,
+        "outside accepted-loss receipt",
+    );
 }
 
 /// Replays one run with its event trace: set

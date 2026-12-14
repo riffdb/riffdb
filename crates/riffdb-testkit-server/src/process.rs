@@ -221,6 +221,7 @@ enum ReaperCommand {
 /// Drop performs a bounded best-effort kill so failed tests do not retain
 /// database locks.
 pub struct ChildProcessController {
+    pid: u32,
     stdin: Option<ChildStdin>,
     readiness: Option<Receiver<io::Result<String>>>,
     reaper_commands: SyncSender<ReaperCommand>,
@@ -250,6 +251,7 @@ impl ChildProcessController {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(ChildProcessError::Io)?;
+        let pid = child.id();
         let stdin = child.stdin.take().ok_or(ChildProcessError::MissingPipe)?;
         let stdout = child.stdout.take().ok_or(ChildProcessError::MissingPipe)?;
         let stderr = child.stderr.take().ok_or(ChildProcessError::MissingPipe)?;
@@ -272,6 +274,7 @@ impl ChildProcessController {
         let reaper = thread::spawn(move || reap_child(child, commands, exit_sender));
 
         Ok(Self {
+            pid,
             stdin: Some(stdin),
             readiness: Some(readiness),
             reaper_commands,
@@ -281,6 +284,43 @@ impl ChildProcessController {
             stderr: Some(stderr),
             exit_observed: false,
         })
+    }
+
+    /// Returns the operating-system process identifier of the child.
+    #[must_use]
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Pauses the running child (`SIGSTOP`) without terminating it.
+    #[cfg(unix)]
+    pub fn pause(&self) -> Result<(), ChildProcessError> {
+        self.signal_unix("-STOP")
+    }
+
+    /// Resumes a paused child (`SIGCONT`).
+    #[cfg(unix)]
+    pub fn resume(&self) -> Result<(), ChildProcessError> {
+        self.signal_unix("-CONT")
+    }
+
+    #[cfg(unix)]
+    fn signal_unix(&self, signal: &str) -> Result<(), ChildProcessError> {
+        if self.exit_observed {
+            return Err(ChildProcessError::ExitAlreadyObserved);
+        }
+        let status = Command::new("kill")
+            .args([signal, &self.pid.to_string()])
+            .status()
+            .map_err(ChildProcessError::Io)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ChildProcessError::Io(io::Error::other(format!(
+                "kill {signal} {} exited with {status}",
+                self.pid
+            ))))
+        }
     }
 
     /// Waits for the next complete line and requires the supplied prefix.
@@ -1123,5 +1163,29 @@ mod tests {
             ),
             Err(ChildProcessError::UnexpectedLifecycleEvidence)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_resume_and_kill_stopped_child() {
+        let spec = ChildProcessSpec::new("/bin/sh")
+            .expect("executable")
+            .arg("-c")
+            .expect("arg")
+            .arg("echo ready; read line; echo after-$line")
+            .expect("script");
+        let mut process = ChildProcessController::spawn(&spec).expect("spawn");
+        assert!(process.pid() > 0);
+        let ready = process
+            .wait_for_readiness("ready", Duration::from_secs(5))
+            .expect("ready");
+        assert_eq!(ready, "ready");
+        process.pause().expect("pause");
+        process.resume().expect("resume");
+        process.pause().expect("pause before kill");
+        let exit = process
+            .kill(Duration::from_secs(5))
+            .expect("kill stopped child");
+        assert!(!exit.status.success());
     }
 }

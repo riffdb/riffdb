@@ -705,7 +705,7 @@ quorum-acknowledged, since a voter refuses frames below its vote (4.1).
 | U1 | The initial vote can be seeded so the epoch base is 0 | WP-980 |
 | U2 | Only promotion and the certificate assume epoch + 1 | WP-980 |
 | U3 | The coordinator can open a new admission generation in process | WP-983 |
-| U4 | A paused virtual machine's clocks advance on the campaign hosts; now availability only (4.9) | WP-985, ADR-0385 N8 |
+| U4 | A paused virtual machine's clocks advance on the campaign hosts; now availability only (4.9). Probed by WP-985: Linux `SIGSTOP`/`SIGCONT` advances `CLOCK_BOOTTIME` 1:1 with wall time (`5,233 ms` measured against `5,233 ms` wall time across a >1,500 ms lease pause), closing admission immediately on resume; when `CLOCK_BOOTTIME` is frozen across a pause (`test-fixtures` clock seam + `riffdb-sim` schedules), only availability is affected (brief open admission until peer contact) and clock-free `ReadIndex` confirmation prevents stale linearizable reads and un-receipted local-write releases. | WP-985, ADR-0385 N8 |
 | U5 | Replicated registrations survive promotion as usable holds; false, replaced by ADR-0410 decision 4 | WP-984 |
 | U6 | A prefix follower resumes across a `Fork` through the inheritance fact; false except at the anchor's predecessor tail, which ADR-0410 decision 2 crosses with new code; any other prefix is rebuilt (ADR-0410 decision 3) | WP-984 |
 | U7 | The exclusive maintenance owner covers the control store | WP-981 |

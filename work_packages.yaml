@@ -40993,6 +40993,42 @@ work_packages:
   human_review_triggers:
   - A fault hook enters a product crate or release binary, or the clock seam is reachable outside test-fixtures.
   - A history violation is reclassified rather than fixed.
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied: [REP-005, CPC-009, CPC-015]
+    evidence: >-
+      Explored frozen-clock pause schedules in crates/riffdb-sim/tests/control_plane_schedule.rs
+      (31 of 31 tests passing, including 300-seed quorum and local promote --accept-loss explorations
+      plus negative controls LinearizableReadByLeaseOnly and LocalReleaseByLeaseOnly). Real-daemon
+      fault matrix and frozen-clock tests in tests/replication_control_plane/fault_matrix.rs
+      (4 of 4 passing in 125.43s under production Standard/Group durability): frozen-clock pause
+      under quorum, frozen-clock pause under local promote --accept-loss, leader SIGSTOP pause beyond
+      lease with real CLOCK_BOOTTIME advancing (measured CLOCK_BOOTTIME_delta_ms=5233 matching
+      wall_delta_ms=5233, resuming with admission closed), and the 3-seed frozen matrix
+      ([0x0985_0001, 0x0985_0002, 0x0985_0003]) covering symmetric relay isolation, directed
+      non-transitive partition, SIGSTOP beyond lease, learner loss, leadership transfer switchover,
+      voter replacement, and kills at designation/transfer/membership boundaries with zero history
+      violations in the disk-streamed JSONL history checker. Endurance catalog
+      fixtures/endurance/control-plane-catalog-v1.json (P1, P3, P4, N1, N3, N8 naming WP-983,
+      WP-984, WP-985, plus WP-950 on P3/P4), regenerated vocabulary.rs, and multi_node_endurance
+      (8/8) + multi_node_endurance_harness (8/8) passing. Preceding commits: 82541eb0 (allowed_paths
+      widening for control_plane_host.rs and riffdb-sim/tests/**) and e8f79fa5e (4 multi-failover
+      bugs uncovered by the real-daemon fault matrix: idle follower designee recheck, repeated
+      deposed-probe watching, switchover demotion ValidatedPrefix::Keep, and replay_unfolded_journal
+      flock drop order). Governance checks: cargo fmt, clippy (-D warnings on touched crates),
+      check-requirement-coverage (882/882), check-adr-obligations (468/468 v2 proven),
+      handbook check (87 pages, 165 commands), check-shipped-binary-features, check-file-size-guard,
+      check-panic-allowances, check-production-prints, check-dead-code-allowances, and
+      riffdb-storage-redb maintenance (38/38) all passing.
+    decisions_taken:
+      - "Added #[cfg(feature = \"test-fixtures\")] lease-clock freeze seam (RIFFDB_TEST_LEASE_CLOCK_FREEZE_FILE) and RIFFDB_TEST_CONTROL_ADVERTISE in crates/riffdb-server/src/control_plane_host.rs; unreachable outside test-fixtures and proven absent from release binaries by check-shipped-binary-features."
+      - "Implemented PeerRelayMesh in crates/riffdb-testkit-server/src/endurance/relay.rs using Linux /proc/net/tcp + /proc/<pid>/fd peer-PID attribution so symmetric and directed non-transitive partitions live purely in the test harness with zero product protocol hooks."
+      - "Added control-plane endurance scenarios P1, P3, P4, N1, N3, N8 in fixtures/endurance/control-plane-catalog-v1.json (registered in scripts/endurance-vocabulary and tests/multi_node_endurance_harness.rs) separate from exit-gate-catalog-v1.json, preserving the existing exit-gate contract."
+      - "Fixed four real multi-failover defects uncovered by the matrix in standalone internal commit e8f79fa5e rather than weakening or reclassifying any test assertion."
+    hazards:
+      - "PeerRelayMesh identifies dialing local daemons via Linux /proc/net/tcp + /proc/<pid>/fd; real-daemon relay partition tests therefore require Linux (matching the existing CLOCK_BOOTTIME and endurance Linux test harness)."
+      - "WP-985 allowed_paths was widened in standalone commit 82541eb0 to include crates/riffdb-server/src/control_plane_host.rs (clock freeze seam) and crates/riffdb-sim/tests/** (explored frozen-clock schedule); needs human review with the package."
 - id: WP-986
   name: Report an operator abort of a contract migration as OperatorAborted with its backup
   tier: surface

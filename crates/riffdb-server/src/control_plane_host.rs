@@ -417,8 +417,44 @@ fn lease_clock(
 }
 
 /// `CLOCK_BOOTTIME`, the only source the host builds its lease clock over.
+#[cfg(not(feature = "test-fixtures"))]
 fn boottime_source() -> SuspendingClockSource {
     Arc::new(|| riffdb_storage_redb::boottime::read_boottime_nanos().ok())
+}
+
+/// `CLOCK_BOOTTIME`, with a `test-fixtures` freeze seam driven by
+/// `RIFFDB_TEST_LEASE_CLOCK_FREEZE_FILE` so fault tests can model a suspended
+/// VM whose lease clock did not advance across a pause (ADR-0387 decision 7,
+/// CPC-009). Never compiled into release binaries (`#[cfg(feature = "test-fixtures")]`).
+#[cfg(feature = "test-fixtures")]
+fn boottime_source() -> SuspendingClockSource {
+    let freeze_file = std::env::var_os("RIFFDB_TEST_LEASE_CLOCK_FREEZE_FILE")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from);
+    boottime_source_with_freeze(freeze_file)
+}
+
+#[cfg(feature = "test-fixtures")]
+fn boottime_source_with_freeze(freeze_file: Option<std::path::PathBuf>) -> SuspendingClockSource {
+    let Some(freeze_file) = freeze_file else {
+        return Arc::new(|| riffdb_storage_redb::boottime::read_boottime_nanos().ok());
+    };
+    let last_reading = Arc::new(Mutex::new(None::<u64>));
+    Arc::new(move || {
+        let mut last = last_reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if freeze_file.exists() {
+            if let Some(latched) = *last {
+                return Some(latched);
+            }
+            let now = riffdb_storage_redb::boottime::read_boottime_nanos().ok()?;
+            *last = Some(now);
+            return Some(now);
+        }
+        let now = riffdb_storage_redb::boottime::read_boottime_nanos().ok()?;
+        let monotonic = last.map_or(now, |previous| now.max(previous));
+        *last = Some(monotonic);
+        Some(monotonic)
+    })
 }
 
 /// Fresh cells over `clock`.
@@ -3653,6 +3689,8 @@ pub(crate) mod fixture {
             return None;
         }
         let listen: std::net::SocketAddr = var("RIFFDB_TEST_CONTROL_LISTEN")?.parse().ok()?;
+        let advertise =
+            var("RIFFDB_TEST_CONTROL_ADVERTISE").unwrap_or_else(|| format!("https://{listen}"));
         let hold = match var("RIFFDB_TEST_CONTROL_HOLD") {
             Some(text) => Some(hex(&text)?),
             None => None,
@@ -3663,7 +3701,7 @@ pub(crate) mod fixture {
             seed,
             initial,
             listen,
-            own: member(me, &format!("https://{listen}"), hold),
+            own: member(me, &advertise, hold),
             trust_root: PathBuf::from(var("RIFFDB_TEST_CONTROL_TRUST_ROOT")?),
             revocation_list: var("RIFFDB_TEST_CONTROL_CRL").map(PathBuf::from),
             credential_file: PathBuf::from(var("RIFFDB_TEST_CONTROL_CREDENTIAL")?),
@@ -4810,6 +4848,38 @@ mod tests {
             Arc::as_ptr(&clock).cast::<()>()
         );
         *slot() = saved;
+    }
+
+    /// The `test-fixtures` lease-clock freeze seam latches the last
+    /// `CLOCK_BOOTTIME` reading while the configured marker file exists and
+    /// resumes advancing monotonically once the file is removed.
+    #[cfg(all(target_os = "linux", feature = "test-fixtures"))]
+    #[test]
+    fn test_fixtures_clock_freeze_seam_latches_and_resumes_monotonically() {
+        let dir = tempfile::tempdir().unwrap();
+        let freeze_file = dir.path().join("freeze-clock");
+        let source = super::boottime_source_with_freeze(Some(freeze_file.clone()));
+
+        let before = source().unwrap();
+        std::fs::write(&freeze_file, b"frozen").unwrap();
+        let frozen_first = source().unwrap();
+        assert_eq!(
+            frozen_first, before,
+            "freezing latches the pre-freeze reading"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let frozen_second = source().unwrap();
+        assert_eq!(
+            frozen_second, before,
+            "lease clock must not advance while the freeze marker exists"
+        );
+
+        std::fs::remove_file(&freeze_file).unwrap();
+        let resumed = source().unwrap();
+        assert!(
+            resumed > before,
+            "removing the freeze marker must resume advancing with CLOCK_BOOTTIME"
+        );
     }
 
     /// NET-007 for the outbound and in-request side of the member CRL
