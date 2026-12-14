@@ -175,7 +175,14 @@ A bootstrapped follower whose credential the source refuses (a revoked
 capability, or one without `replicate_changelog`) is not retried: it logs one
 `RDB-LOG-0309` with `reason` `authorization_denied` and `retry` `false`, and
 stops serving, health included, until it is restarted with a granted
-credential.
+credential. The same terminal fusion applies when a peer speaks a different
+replication protocol revision or catalog version: the source refuses the
+handshake immediately with `UNSUPPORTED_FORMAT` (or `UNSUPPORTED_CATALOG`)
+after authorization, and a follower receiving a response of another protocol
+revision fuses immediately with `RDB-LOG-0309` (`reason` `unsupported_format`
+or `unsupported_catalog`, `retry` `false`, `fix`
+`run_the_same_release_on_the_follower_and_its_source`), writing nothing during
+bootstrap and stopping reads and healthy status if already bootstrapped.
 See [troubleshooting](TROUBLESHOOTING.md#a-followers-source-keeps-refusing-it)
 for every reason and its check.
 

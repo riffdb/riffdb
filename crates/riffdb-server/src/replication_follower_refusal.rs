@@ -236,13 +236,14 @@ impl SourceRefusalMonitor {
 
     /// Records a refusal that ends the follower's stream for good. An
     /// authorization refusal, a bootstrap refused as not permitted (ADR-0410
-    /// Amendment 3 decision 6), and an open answered behind a `Fork` anchor
-    /// (Amendment 5 decision 3) are reported at once (`RDB-LOG-0309`,
-    /// `retry=false`) and answer `true`, so the caller degrades replication
-    /// health; other terminal refusals keep their own reporting. The member
-    /// behind a `Fork` anchor rebuilds without an operator step, so its first
-    /// accepted attempt afterwards, in any generation of this process,
-    /// writes `RDB-LOG-0310`.
+    /// Amendment 3 decision 6), an open answered behind a `Fork` anchor
+    /// (Amendment 5 decision 3), and a protocol-revision or catalog mismatch
+    /// (`UnsupportedFormat` / `UnsupportedCatalog`, ADR-0380 decision 19,
+    /// REP-010) are reported at once (`RDB-LOG-0309`, `retry=false`) and
+    /// answer `true`, so the caller degrades replication health; other
+    /// terminal refusals keep their own reporting. The member behind a `Fork`
+    /// anchor rebuilds without an operator step, so its first accepted attempt
+    /// afterwards, in any generation of this process, writes `RDB-LOG-0310`.
     pub(crate) fn refused_terminally(&mut self, failure: ReplicationFailure) -> bool {
         let reason = SourceRefusalReason::of(failure);
         if !matches!(
@@ -250,6 +251,8 @@ impl SourceRefusalMonitor {
             SourceRefusalReason::AuthorizationDenied
                 | SourceRefusalReason::BootstrapNotPermitted
                 | SourceRefusalReason::BehindForkAnchor
+                | SourceRefusalReason::UnsupportedFormat
+                | SourceRefusalReason::UnsupportedCatalog
         ) {
             return false;
         }

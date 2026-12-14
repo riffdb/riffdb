@@ -38239,6 +38239,46 @@ work_packages:
   human_review_triggers:
   - A mixed-version pair replicates, or a refusal stalls or retries without a typed finding.
   - A format mutation precedes the in-flight refusal, or a published format 1 cutover is stranded.
+  closure:
+    status: done
+    completed_at: '2026-12-14'
+    requirements_satisfied: [REP-003, REP-010, MIG-024, CQA-016]
+    evidence: >-
+      RED-then-GREEN public-boundary proofs in tests/replication_follower/sender_statement.rs:
+      a_peer_of_another_replication_protocol_revision_is_refused_in_both_directions (source
+      refuses revisions 0, 1, 2, 4 across Bootstrap, Tail, Follower, and FenceEvidence with
+      UNSUPPORTED_FORMAT and no stall; bootstrapping follower refuses revisions 0, 1, 2, 4
+      writing no store/stage/page and emitting one redacted terminal RDB-LOG-0309 with
+      reason=unsupported_format, retry=false, fix=run_the_same_release_on_the_follower_and_its_source)
+      and a_live_follower_fuses_with_a_typed_finding_on_a_wrong_protocol_revision_response
+      (healthy live follower receiving a first response with revision 0 fuses immediately with
+      one redacted terminal RDB-LOG-0309, zero RDB-LOG-0310, and fenced health answering
+      StorageUnavailable rather than Healthy). Against unpatched code both tests failed RED
+      with 0 RDB-LOG-0309 records emitted for unsupported_format. After updating
+      SourceRefusalMonitor::refused_terminally and daemon_follower bootstrap refusal reporting:
+      replication_follower_refusal unit tests (6/6), full replication_follower integration suite
+      (97/97), cargo clippy -p riffdb-server --all-targets --all-features -- -D warnings,
+      cargo fmt --all -- --check, ./scripts/handbook check (87 pages, 3643 links),
+      ./scripts/check-allowed-paths --wp WP-960, ./scripts/check-file-size-guard,
+      ./scripts/check-panic-allowances, ./scripts/check-production-prints,
+      ./scripts/check-dead-code-allowances, ./scripts/check-requirement-coverage,
+      ./scripts/check-adr-obligations, ./scripts/check-workspace-policy,
+      ./scripts/check-named-artifacts, and cargo deny check all passed. MIG-024 offline format-1
+      abort was removed by ADR-0399; its remaining clauses are already proven by prior packages.
+    decisions_taken:
+    - >-
+      Reused the existing closed terminal follower refusal channel (RDB-LOG-0309 with
+      retry=false, source_stalled degradation, and ReceiverRoutingGuard readiness fence) for
+      UnsupportedFormat and UnsupportedCatalog rather than introducing a new unaccepted proto
+      field on HealthComponent (D-003).
+    - >-
+      Extended daemon_follower startup refusal reporting to invoke refusals.refused_terminally
+      for any non-retried DaemonError::Replication failure so bootstrapping followers emit the
+      same redacted terminal RDB-LOG-0309 finding as already-bootstrapped followers.
+    hazards: >-
+      None within ADR-0380 decision 19 as amended by ADR-0399; REPLICATION_PROTOCOL_REVISION is
+      3 (bumped from 2 by ADR-0410 Amendment 6) and both sides reject any other revision with
+      one comparison per handshake and no override flag.
 
 - id: WP-961
   closure:

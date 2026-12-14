@@ -219,6 +219,32 @@ async fn a_terminal_authorization_refusal_is_reported_at_once_without_retry() {
             "fix": "grant_the_follower_credential_replicate_changelog_on_the_source",
         })
     );
+    // Protocol-revision and catalog refusals are also reported at once with
+    // `retry=false` and the matching-release fix (ADR-0380 decision 19, REP-010).
+    for (failure, expected_reason) in [
+        (
+            ReplicationFailure::Source(ReplicationStreamErrorV3::UnsupportedFormat),
+            "unsupported_format",
+        ),
+        (
+            ReplicationFailure::Source(ReplicationStreamErrorV3::UnsupportedCatalog),
+            "unsupported_catalog",
+        ),
+    ] {
+        assert!(monitor.refused_terminally(failure));
+        let reported = records.take();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].0, "RDB-LOG-0309");
+        assert_eq!(
+            reported[0].1,
+            serde_json::json!({
+                "reason": expected_reason,
+                "refusing_for_ms": 0,
+                "retry": false,
+                "fix": "run_the_same_release_on_the_follower_and_its_source",
+            })
+        );
+    }
     monitor.accepted();
     assert!(
         records.take().is_empty(),

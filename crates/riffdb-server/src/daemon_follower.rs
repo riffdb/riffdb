@@ -314,14 +314,12 @@ async fn start_inner(
             let retried =
                 matches!(&error, DaemonError::Replication(failure) if start_retried(*failure));
             if !retried {
-                // A member whose registration acknowledged past the
-                // anchor is never bootstrapped again: reported at once,
-                // not retried, and its start ends (ADR-0410 Amendment 3
-                // decision 6).
-                if let DaemonError::Replication(
-                    failure @ ReplicationFailure::BootstrapNotPermitted,
-                ) = error
-                {
+                // Terminal startup refusals (`BootstrapNotPermitted`,
+                // `AuthorizationDenied`, `UnsupportedFormat`,
+                // `UnsupportedCatalog`) are reported at once (`RDB-LOG-0309`,
+                // `retry=false`), not retried, and the start ends (ADR-0410
+                // Amendment 3 decision 6, ADR-0380 decision 19, REP-010).
+                if let DaemonError::Replication(failure) = error {
                     refusals.refused_terminally(failure);
                 }
                 // A member that admits this joiner as designee and refuses

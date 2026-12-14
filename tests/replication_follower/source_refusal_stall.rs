@@ -58,7 +58,7 @@ pub(super) fn assert_ready(process: &ChildProcessController) {
 }
 
 /// Node `name`'s operational records with `code`, in order.
-fn records(fixture: &Fixture, name: &str, code: &str) -> Vec<(String, Value)> {
+pub(super) fn records(fixture: &Fixture, name: &str, code: &str) -> Vec<(String, Value)> {
     std::fs::read_to_string(fixture.root().join(format!("{name}-logs/riffdb.log")))
         .unwrap_or_default()
         .lines()
@@ -71,7 +71,7 @@ fn records(fixture: &Fixture, name: &str, code: &str) -> Vec<(String, Value)> {
 
 /// Waits until node `name` has written a `code` record whose reason is
 /// `reason`, and returns it with its raw line.
-async fn wait_for_record(
+pub(super) async fn wait_for_record(
     fixture: &Fixture,
     name: &str,
     code: &str,
@@ -96,7 +96,7 @@ async fn wait_for_record(
 
 /// The record names the refusal and nothing that identifies the source or
 /// carries the credential.
-fn assert_redacted(line: &str, fixture: &Fixture, secret: &str) {
+pub(super) fn assert_redacted(line: &str, fixture: &Fixture, secret: &str) {
     for forbidden in [
         secret,
         "127.0.0.1",
@@ -137,7 +137,7 @@ async fn replication_health(fixture: &Fixture, metadata: &CallMetadata, seed: u8
 }
 
 /// Waits until the follower's replication health component reads `status`.
-async fn wait_for_health(
+pub(super) async fn wait_for_health(
     fixture: &Fixture,
     metadata: &CallMetadata,
     status: v1::HealthComponentStatus,
