@@ -136,7 +136,10 @@ impl QueryReadView for ExpansionView {
         _k: u32,
         _policy: &riffdb_policy::PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
-        Err(())
+        Ok(QueryNearestPage {
+            rows: vec![parent_row(2), parent_row(1)],
+            scanned_rows: 10,
+        })
     }
 }
 
@@ -240,5 +243,55 @@ fn expansion_completes_every_driver_before_release_or_refuses_whole() {
         execute_in_snapshot(&program, &parameters(), &mut concurrent_mutation, &policy),
         Err(QueryExecutionError::BackendIntegrity),
         "mixed index epochs cannot release a cross-snapshot expansion",
+    );
+}
+
+#[test]
+// req: QRY-001, QRY-002, PRJ-001, PRJ-004, VEC-006, VEC-007, VEC-008, VEC-011
+fn projected_nearest_drives_bounded_related_rows_in_rank_order() {
+    let contract = CONTRACT.replace("index by_scope", r#"field title: string<32>
+    vector_field embedding(2, cosine, (title), staleness_slo 5, model "test", current_version "v1", replay_age_seconds 60, replay_bytes 1024, replay_backlog 100)
+    index by_scope"#);
+    let query = QUERY
+        .replace(
+            "$scope: Parent.scope) {",
+            "$scope: Parent.scope, $vec: Parent.embedding) {
+ source projected Parent.embedding
+ freshness available",
+        )
+        .replace(
+            "order by parent_id asc\n    take 2",
+            "nearest(embedding, $vec, 2)",
+        );
+    let bundle = compile_contract_source(&contract).expect("vector contract");
+    let catalog = SymbolicCatalog::from_bundle(&bundle).unwrap();
+    let program =
+        compile_query(&parse_query(&query).unwrap(), &catalog).expect("post-nearest expansion");
+    let policy = riffdb_policy::PolicyScopedView::test_unprotected_fixture(
+        program.steps().iter().map(|step| step.internal_entity_id()),
+    );
+    let params = QueryParameters::checked(BTreeMap::from([
+        ("scope".to_owned(), CanonicalValue::U64(7)),
+        (
+            "vec".to_owned(),
+            CanonicalValue::Vector(riffdb_types::CanonicalVector::new(vec![1., 0.]).unwrap()),
+        ),
+    ]))
+    .unwrap();
+    let mut view = ExpansionView::default();
+    let snapshot = execute_in_snapshot(&program, &params, &mut view, &policy).unwrap();
+    assert_eq!(snapshot.application_head(), 17);
+    let QueryResultValue::Many(parents) = &snapshot.fields()["parents"] else {
+        panic!("many parents")
+    };
+    assert_eq!(parents.len(), 2);
+    assert_eq!(parents[0].field("parent_id"), Some(&CanonicalValue::U64(2)));
+    assert_eq!(
+        parents[0].nested_rows("children").unwrap()[0].field("child_id"),
+        Some(&CanonicalValue::U64(21))
+    );
+    assert_eq!(
+        parents[1].nested_rows("children").unwrap()[0].field("child_id"),
+        Some(&CanonicalValue::U64(11))
     );
 }

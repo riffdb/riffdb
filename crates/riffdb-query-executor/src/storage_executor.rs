@@ -887,6 +887,36 @@ where
         )
     }
 
+    fn execute_vector_join(
+        &self,
+        program: &QueryAccessProgramV1,
+        parameters: &QueryParameters,
+        policy: &PolicyScopedView,
+        epoch: riffdb_types::CommitSequence,
+        ranked: QueryNearestPage,
+    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+        let Some((root, joins)) = program.steps().split_first() else {
+            return Err(QueryExecutionError::InvalidProgram);
+        };
+        if program.projected_source().is_none() || joins.is_empty()
+            || !matches!(root.access(), QueryAccessKind::Nearest { .. })
+            || joins.iter().any(|step| !matches!(step.access(),
+                QueryAccessKind::ExpansionIndex { driver_binding, .. } if driver_binding == root.binding()))
+        {
+            return Err(QueryExecutionError::InvalidProgram);
+        }
+        let snapshot = self
+            .storage
+            .open_owned_snapshot()
+            .map_err(map_storage_error)?;
+        let mut view = StorageQueryView::new(&snapshot, program, parameters, policy.token())?;
+        if view.application_head() != epoch.get() {
+            return Err(QueryExecutionError::StaleCursor);
+        }
+        view.ranked = Some(ranked);
+        execute_page_in_snapshot(program, parameters, None, &mut view, policy)
+    }
+
     fn execute_provider_query_page(
         &self,
         program: &QueryAccessProgramV1,
@@ -1118,6 +1148,7 @@ impl From<StorageError> for StorageQueryViewError {
 }
 
 struct StorageQueryView<'a, H> {
+    ranked: Option<QueryNearestPage>,
     snapshot: &'a H,
     program: &'a QueryAccessProgramV1,
     head: u64,
@@ -1153,6 +1184,7 @@ where
             snapshot,
             program,
             head,
+            ranked: None,
             hidden_candidates: 0,
             complete_page_required: false,
             relationship_cache: BTreeMap::new(),
@@ -2604,7 +2636,7 @@ where
         _k: u32,
         _policy: &PolicyScopedView,
     ) -> Result<QueryNearestPage, Self::Error> {
-        Err(invariant().into())
+        self.ranked.take().ok_or_else(|| invariant().into())
     }
 }
 

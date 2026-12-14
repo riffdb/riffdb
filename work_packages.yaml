@@ -33668,6 +33668,10 @@ work_packages:
   - adr/*.md
   - crates/riffdb-contract-ir/**
   - crates/riffdb-contract-compiler/**
+  - crates/riffdb-contract-syntax/**
+  - crates/riffdb-query-compiler/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-query-executor/**
   - crates/riffdb-columnar/**
   - crates/riffdb-server/**
   - crates/riffdb-service/**
@@ -33686,13 +33690,27 @@ work_packages:
     scale: Each HNSW shard is bounded to 65,536 nodes and 16 shards per partition, with integer fixed-point RRF scoring.
   human_review_triggers:
   - HNSW shard construction or RRF scoring includes rows before policy admission or across organization partitions.
-  status: done
   closure:
-    completed_at: "2026-11-06"
-    verified_with:
-    - cargo test -p riffdb-columnar
-    - cargo test -p riffdb-service
-    - ./scripts/acceptance --wp WP-910
+    status: implementation_complete_pending_acceptance
+    completed_at: "2026-12-13"
+    requirements_satisfied: [QRY-001, QRY-002, PRJ-001, PRJ-004, VEC-001, VEC-004, VEC-006, VEC-007, VEC-008, VEC-009, VEC-010, VEC-011]
+    decisions_taken:
+    - Preserve the original vector section for contracts without limits. A distinct marker makes older readers reject contracts with ceilings.
+    - Apply both contract limits only to bounded reads and retain the tighter age ceiling.
+    - Use bounded same-partition expansions at the ranked epoch and bind join index generations to the cursor.
+    - Round each reciprocal to integer micro units before applying equal weights.
+    summary:
+    - Added vector lag and age clauses, typed half-open prefilters and policy-scoped joins after nearest.
+    - Verified sharded HNSW scaling and corrected the hybrid_rrf_v1 ranking calculation.
+    verification:
+    - cargo test -p riffdb-columnar -p riffdb-service -p riffdb-query-executor -p riffdb-query-compiler -p riffdb-query-ir -p riffdb-contract-syntax -p riffdb-contract-ir -p riffdb-contract-compiler
+    - cargo test -p riffdb-query-executor --test nearest_execution
+    - All 1631 tests across the eight affected crates passed. All 33 generators passed with the pinned Rustup toolchain.
+    - ./scripts/acceptance --wp WP-910 --range 3efa4f03..HEAD --no-tests passed all 19 steps.
+    - Full package acceptance remains pending. Nextest ran 8547 tests with 8510 passes, 19 failures and 18 timeouts.
+    - Across both worktrees and the WP-909 merge checks, all 54 distinct failing or timed-out cases passed on separate reruns.
+    - A combined WP-910 and WP-911 tree passed 105 targeted tests covering both search paths.
+    known_limitations: Joined queries share the compiled scan budget. The vector step contributes 500 rows to that budget.
     deferred: []
     follow_ups: [WP-911]
 - id: WP-911

@@ -2311,14 +2311,15 @@ pub struct VectorFieldSpecV1 {
     metric: riffdb_types::DistanceMetric,
     source_fields: Vec<FieldId>,
     stale_entity_count_threshold: u64,
+    staleness_max_lag_commits: Option<u64>,
+    staleness_max_age_ms: Option<u64>,
 }
 
 impl VectorFieldSpecV1 {
     /// Constructs one checked vector-field spec.
     ///
     /// Source fields must be nonempty, sorted, and unique; the v1
-    /// stale-entity count threshold must be positive. Duration-based
-    /// staleness is reserved for a future amendment.
+    /// stale-entity count threshold must be positive.
     pub fn new(
         entity: EntityTypeId,
         field: FieldId,
@@ -2359,7 +2360,33 @@ impl VectorFieldSpecV1 {
             metric,
             source_fields,
             stale_entity_count_threshold,
+            staleness_max_lag_commits: None,
+            staleness_max_age_ms: None,
         })
+    }
+
+    /// Attaches optional inclusive freshness ceilings (ADR-0339).
+    #[must_use]
+    pub const fn with_staleness_limits(
+        mut self,
+        commits: Option<u64>,
+        age_ms: Option<u64>,
+    ) -> Self {
+        self.staleness_max_lag_commits = commits;
+        self.staleness_max_age_ms = age_ms;
+        self
+    }
+
+    /// Maximum permitted head minus frontier, in commits.
+    #[must_use]
+    pub const fn staleness_max_lag_commits(&self) -> Option<u64> {
+        self.staleness_max_lag_commits
+    }
+
+    /// Maximum permitted projection age in milliseconds.
+    #[must_use]
+    pub const fn staleness_max_age_ms(&self) -> Option<u64> {
+        self.staleness_max_age_ms
     }
 
     /// Owning entity type.

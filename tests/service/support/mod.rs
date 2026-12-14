@@ -6720,7 +6720,7 @@ fn board_source_with_vector_documents() -> String {
     key (organization_id: uuid, document_id: uuid)
     field title: string<128>
     field body: string<128>
-    vector_field embedding(4, cosine, (title, body), staleness_slo 60, model \"embed-v1\", current_version \"2026-08-21\", replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, ann_threshold 1, recall_target_bps 9500)
+    vector_field embedding(4, cosine, (title, body), staleness_slo 60, staleness_max_lag_commits 4, staleness_max_age_ms 500, model \"embed-v1\", current_version \"2026-08-21\", replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, ann_threshold 1, recall_target_bps 9500)
   }}
 
   aggregate Documents {{

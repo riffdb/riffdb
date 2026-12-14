@@ -389,6 +389,7 @@ fn fuzzy_bm25_snippets_and_hybrid_rrf_execute_through_compiled_plan() {
 }
 
 #[test]
+// req: VEC-006, VEC-010
 fn hybrid_rrf_respects_declared_vector_metric_and_fuzzy_uses_adr0339_attenuation() {
     use riffdb_projection::TokenizedTextMutationV1;
     use riffdb_query_executor::execute_tokenized_text_with_vector_v1;
@@ -588,6 +589,40 @@ fn hybrid_rrf_respects_declared_vector_metric_and_fuzzy_uses_adr0339_attenuation
     assert_ne!(
         build_plan(riffdb_types::DistanceMetric::Euclidean).to_canonical_bytes(),
         build_plan(riffdb_types::DistanceMetric::DotProduct).to_canonical_bytes()
+    );
+
+    // With equal text, BM25 order is key order. Ranks (3,21) and
+    // (14,8) both score 28,218 before equal weights at micro precision.
+    // Dividing at nanounit precision incorrectly puts key 14 first.
+    let mut ranks = (1..=21).collect::<Vec<_>>();
+    ranks.swap(2, 20);
+    ranks.swap(13, 7);
+    let rows = ranks
+        .into_iter()
+        .enumerate()
+        .map(|(i, rank)| make_row((i + 1) as u64, "alpha", "", [rank as f32 + 1., 0., 0., 0.]))
+        .collect::<Vec<_>>();
+    prov.apply(sequence(2), &rows).unwrap();
+    let tied = execute_tokenized_text_with_vector_v1(
+        &build_plan(riffdb_types::DistanceMetric::Euclidean),
+        &prov,
+        generation(),
+        sequence(2),
+        "alpha",
+        Some(&q),
+        0,
+        21,
+    )
+    .unwrap();
+    let position = |id| {
+        tied.rows()
+            .iter()
+            .position(|row| row.key() == &key(id))
+            .unwrap()
+    };
+    assert!(
+        position(3) < position(14),
+        "micro-unit ties must use canonical key order"
     );
 
     // D-03: Verify exact ADR-0339 fuzzy attenuation (100% / 75% / 50%).

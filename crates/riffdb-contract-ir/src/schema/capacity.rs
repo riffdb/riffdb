@@ -265,7 +265,9 @@ riffdb_types::inspect_owned_capacity_struct_v1!(VectorFieldSpecV1 {
         field,
         metric,
         source_fields,
-        stale_entity_count_threshold
+        stale_entity_count_threshold,
+        staleness_max_lag_commits,
+        staleness_max_age_ms
     ],
     inline: []
 });
