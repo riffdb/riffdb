@@ -47951,6 +47951,42 @@ work_packages:
     interface_safety: No request, option or configuration is added; only test determinism and, if needed, a fixture-only hook change.
     scale: The fix adds no work to the cutover's production path.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied: [MIG-022]
+    evidence: >-
+      Reproduced RED then verified GREEN with zero production-path changes:
+      HoldDeadline::starting_now() (1,450 ms) begins at begin_proposal(), before
+      eight earlier pre-proposal deadline checks (drain/freeze, checkpoint flush,
+      final delta catch-up, AfterFinalTailCapture, converged_cutover, and receipt
+      lock) that precede ComposedBeforeProposal. Under CI CPU contention, if any
+      of the 10 attempts expires at one of those earlier checks, after_ended_attempt
+      still counts it toward the 10 consecutive DeadlineBeforeProposal endings and
+      pauses the migration (proposal_attempts = 0, last_withdrawal = Deadline),
+      leaving fewer than 10 ComposedBeforeProposal delay markers and failing the
+      old proxy assertion delayed.ComposedBeforeProposal@10.exists(). Extending
+      fixture-only RIFFDB_CUTOVER_DELAY_AT in online_cutover_daemon.rs to accept
+      comma-separated <Point>[@<count>] specs reproduced the exact panic
+      ("exactly ten attempts were made before the pause") RED with
+      HoldBegunBeforeDrain@1,ComposedBeforeProposal (zero load). Updating
+      attempts_ending_before_proposed_pause_with_the_cause_in_status to assert
+      the authoritative RIFFDB_TEST_CUTOVER_ENDINGS log (exact 10
+      deadline_before_proposal entries) plus delayed.HoldBegunBeforeDrain@1 and
+      !delaying.ComposedBeforeProposal@10 turned it GREEN; hardening
+      exhausted_attempts_pause_with_the_cause_in_status with the same endings
+      log and adding the fast (12.6s) multi-checkpoint proof
+      pre_compose_deadlines_count_toward_ended_attempts_without_reaching_compose
+      (HoldBegunBeforeDrain@1,AfterFinalTailCapture@1,ComposedBeforeProposal@1)
+      all passed under nextest --profile ci.
+    decisions_taken:
+    - Extend fixture-only RIFFDB_CUTOVER_DELAY_AT parsing in crates/riffdb-server/tests/fixtures/online_cutover_daemon.rs to support comma-separated <Point>[@<count>] specs (preserving full backwards compatibility with single-point and RIFFDB_CUTOVER_DELAY_TIMES usage) so tests can deterministically slow pre-compose checkpoints without relying on host load.
+    - Assert exact consecutive attempt counts via RIFFDB_TEST_CUTOVER_ENDINGS (recorded by after_ended_attempt before pause_after_ended_attempts commits Paused) in attempts_ending_before_proposed_pause_with_the_cause_in_status and exhausted_attempts_pause_with_the_cause_in_status instead of using ComposedBeforeProposal@10 / ProposalDurable@10 markers as a wall-clock-sensitive proxy.
+    - Add pre_compose_deadlines_count_toward_ended_attempts_without_reaching_compose in tests/storage_recovery/online_cutover_hold_deadline.rs (req: MIG-022) to deterministically prove via RIFFDB_CUTOVER_EDGE_LOG and RIFFDB_TEST_CUTOVER_ENDINGS that HoldBegunBeforeDrain, AfterFinalTailCapture, and ComposedBeforeProposal each count as deadline_before_proposal endings while at least two ended attempts never reach compose.
+    hazards: >-
+      No production code, public interface, durable format, or handbook surface
+      changed; no documentation update is required. The production cutover hold,
+      proposal, withdrawal, and backoff behavior are untouched.
 - id: WP-1037
   name: Role-bound and deployment credential replacements rotate within their capability lineage
   tier: surface

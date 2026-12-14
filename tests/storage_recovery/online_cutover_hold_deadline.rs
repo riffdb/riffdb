@@ -850,12 +850,16 @@ async fn a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion() {
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exhausted_attempts_pause_with_the_cause_in_status() {
+    let endings_dir = ScratchDir::new("hold-deadline-exhausted-endings").expect("scratch");
+    let endings_path = endings_dir.path().join("endings");
+    let endings_env = endings_path.to_str().expect("utf-8").to_owned();
     let mut local = LocalPrimary::start(
         "hold-deadline-exhausted",
         0xb9,
         &[
             ("RIFFDB_CUTOVER_DELAY_AT", "ProposalDurable"),
             ("RIFFDB_CUTOVER_DELAY_MS", SLOW_STEP_MS),
+            ("RIFFDB_TEST_CUTOVER_ENDINGS", &endings_env),
         ],
     )
     .await;
@@ -881,21 +885,47 @@ async fn exhausted_attempts_pause_with_the_cause_in_status() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
+    let endings = recorded_endings(&endings_path);
+    assert_eq!(
+        endings.len(),
+        10,
+        "exactly ten consecutive ended attempts before the pause: {endings:?}"
+    );
+    assert!(
+        endings
+            .iter()
+            .all(|ending| ending == "deadline" || ending == "deadline_before_proposal"),
+        "every ended attempt hit its hold deadline: {endings:?}"
+    );
+    let proposed = u64::try_from(
+        endings
+            .iter()
+            .filter(|ending| ending.as_str() == "deadline")
+            .count(),
+    )
+    .expect("attempt count fits u64");
+    assert!(
+        proposed > 0,
+        "at least one attempt reached Proposed and withdrew at its deadline: {endings:?}"
+    );
     assert_eq!(
         (paused.proposal_attempts, paused.last_withdrawal),
-        (10, v1::OnlineContractMigrationWithdrawal::Deadline as i32),
-        "paused after ten attempts with the cause: {paused:?}"
+        (
+            proposed,
+            v1::OnlineContractMigrationWithdrawal::Deadline as i32
+        ),
+        "paused after ten ended attempts ({proposed} proposed) with the cause: {paused:?}"
     );
     assert!(
         local
             .barrier_dir
-            .join("delayed.ProposalDurable@10")
+            .join(format!("delayed.ProposalDurable@{proposed}"))
             .exists()
             && !local
                 .barrier_dir
-                .join("delaying.ProposalDurable@11")
+                .join(format!("delaying.ProposalDurable@{}", proposed + 1))
                 .exists(),
-        "exactly ten attempts were made before the pause"
+        "ProposalDurable markers match the {proposed} proposed attempts before the pause"
     );
     assert_eq!(
         active_contract_version(&mut local.client, &local.app_meta).await,
@@ -928,7 +958,7 @@ async fn exhausted_attempts_pause_with_the_cause_in_status() {
         v1::ContractMigrationPhase::Succeeded as i32,
         "{terminal:?}"
     );
-    assert_eq!(terminal.proposal_attempts, 11, "{terminal:?}");
+    assert_eq!(terminal.proposal_attempts, proposed + 1, "{terminal:?}");
     local.assert_successor_serves().await;
     local.fixture.stop(&mut local.primary);
 }
@@ -1055,18 +1085,29 @@ async fn a_slow_compose_ends_the_attempt_before_proposed_at_its_deadline() {
 // Ten consecutive attempts that each end at their deadline before
 // `Proposed` pause the migration as ten withdrawals do (`ADR-0380`
 // Amendment 3 item 6): status shows `PAUSED` with `last_withdrawal =
-// DEADLINE` and no proposed attempt, and no write fails. A resume, with the
-// slowness lifted, cuts over.
+// DEADLINE` and no proposed attempt, and no write fails. Attempt 1 is slowed
+// at `HoldBegunBeforeDrain` (before `ComposedBeforeProposal`) and later
+// attempts at `ComposedBeforeProposal`, proving deterministically (WP-1036)
+// that pre-compose and compose deadline endings both count toward the exact
+// ten attempts recorded in `RIFFDB_TEST_CUTOVER_ENDINGS` before the pause.
+// A resume, with the slowness lifted, cuts over.
 // req: MIG-022, MIG-024
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attempts_ending_before_proposed_pause_with_the_cause_in_status() {
+    let endings_dir = ScratchDir::new("hold-deadline-unproposed-endings").expect("scratch");
+    let endings_path = endings_dir.path().join("endings");
+    let endings_env = endings_path.to_str().expect("utf-8").to_owned();
     let mut local = LocalPrimary::start(
         "hold-deadline-unproposed",
         0xbf,
         &[
-            ("RIFFDB_CUTOVER_DELAY_AT", "ComposedBeforeProposal"),
+            (
+                "RIFFDB_CUTOVER_DELAY_AT",
+                "HoldBegunBeforeDrain@1,ComposedBeforeProposal",
+            ),
             ("RIFFDB_CUTOVER_DELAY_MS", SLOW_STEP_MS),
+            ("RIFFDB_TEST_CUTOVER_ENDINGS", &endings_env),
         ],
     )
     .await;
@@ -1094,16 +1135,21 @@ async fn attempts_ending_before_proposed_pause_with_the_cause_in_status() {
         (0, v1::OnlineContractMigrationWithdrawal::Deadline as i32),
         "paused after ten attempts ended before Proposed, with the cause: {paused:?}"
     );
+    assert_eq!(
+        recorded_endings(&endings_path),
+        vec!["deadline_before_proposal".to_owned(); 10],
+        "exactly ten attempts ended before Proposed before the pause"
+    );
     assert!(
         local
             .barrier_dir
-            .join("delayed.ComposedBeforeProposal@10")
+            .join("delayed.HoldBegunBeforeDrain@1")
             .exists()
             && !local
                 .barrier_dir
-                .join("delaying.ComposedBeforeProposal@11")
+                .join("delaying.ComposedBeforeProposal@10")
                 .exists(),
-        "exactly ten attempts were made before the pause"
+        "the pre-compose attempt counted toward the ten without reaching ComposedBeforeProposal"
     );
     let receipt = local.receipt();
     assert_eq!(
@@ -1137,6 +1183,142 @@ async fn attempts_ending_before_proposed_pause_with_the_cause_in_status() {
         (terminal.phase, terminal.proposal_attempts),
         (v1::ContractMigrationPhase::Succeeded as i32, 1),
         "{terminal:?}"
+    );
+    local.assert_successor_serves().await;
+    local.fixture.stop(&mut local.primary);
+}
+
+// WP-1036 / ADR-0380 Amendment 3: fast deterministic proof covering all
+// pre-proposal deadline checkpoints (`HoldBegunBeforeDrain`,
+// `AfterFinalTailCapture`, and `ComposedBeforeProposal`). Each ends the
+// attempt before `Proposed` with `deadline_before_proposal` recorded by
+// `after_ended_attempt`, leaving `proposal_attempts == 0` until the succeeding
+// attempt activates (`proposal_attempts == 1`), even though only one ended
+// attempt reaches `ComposedBeforeProposal`.
+// req: MIG-022
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_compose_deadlines_count_toward_ended_attempts_without_reaching_compose() {
+    let endings_dir = ScratchDir::new("hold-deadline-pre-compose-endings").expect("scratch");
+    let endings_path = endings_dir.path().join("endings");
+    let endings_env = endings_path.to_str().expect("utf-8").to_owned();
+    let edge_log_path = endings_dir.path().join("edges");
+    let edge_log_env = edge_log_path.to_str().expect("utf-8").to_owned();
+    let mut local = LocalPrimary::start(
+        "hold-deadline-pre-compose",
+        0xc1,
+        &[
+            (
+                "RIFFDB_CUTOVER_DELAY_AT",
+                "HoldBegunBeforeDrain@1,AfterFinalTailCapture@1,ComposedBeforeProposal@1",
+            ),
+            ("RIFFDB_CUTOVER_DELAY_MS", SLOW_STEP_MS),
+            ("RIFFDB_TEST_CUTOVER_ENDINGS", &endings_env),
+            ("RIFFDB_CUTOVER_EDGE_LOG", &edge_log_env),
+        ],
+    )
+    .await;
+    let writers = Writers::start(&local.fixture, &local.app_meta, 1, LIGHT_WRITE_PACE).await;
+    local.apply().await;
+    let terminal =
+        wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id).await;
+    wait_marker(
+        &local.barrier_dir,
+        "reached.SuccessorReleased",
+        STARTUP_TIMEOUT,
+    )
+    .await;
+    writers.stop_without_failures().await;
+    assert_eq!(
+        (terminal.phase, terminal.proposal_attempts),
+        (v1::ContractMigrationPhase::Succeeded as i32, 1),
+        "{terminal:?}"
+    );
+    assert!(
+        local
+            .barrier_dir
+            .join("delayed.HoldBegunBeforeDrain@1")
+            .exists(),
+        "attempt 1 was delayed at HoldBegunBeforeDrain and expired before final tail capture"
+    );
+    assert!(
+        local
+            .barrier_dir
+            .join("delayed.AfterFinalTailCapture@1")
+            .exists(),
+        "attempt 2 was delayed at AfterFinalTailCapture and expired before compose"
+    );
+    assert!(
+        local
+            .barrier_dir
+            .join("delayed.ComposedBeforeProposal@1")
+            .exists(),
+        "one ended attempt was delayed at ComposedBeforeProposal"
+    );
+
+    // Partition the observed schedule points into attempts starting at
+    // `BeforeHoldBegin` and verify directly from the edge log that the first
+    // two slowed attempts ended without reaching `ComposedBeforeProposal`,
+    // while exactly one ended attempt reached `ComposedBeforeProposal` and
+    // the final attempt reached `ComposedBeforeProposal` and activated.
+    let edge_text = std::fs::read_to_string(&edge_log_path).expect("read cutover edge log");
+    let mut attempts: Vec<Vec<&str>> = Vec::new();
+    for point in edge_text
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+    {
+        if point == "BeforeHoldBegin" {
+            attempts.push(vec![point]);
+        } else if let Some(current) = attempts.last_mut() {
+            current.push(point);
+        }
+    }
+    let ended: Vec<&Vec<&str>> = attempts
+        .iter()
+        .filter(|points| points.contains(&"DeferredBackToCatchingUp"))
+        .collect();
+    let endings = recorded_endings(&endings_path);
+    assert_eq!(
+        endings.len(),
+        ended.len(),
+        "every deferred pre-proposal attempt recorded an ending: endings={endings:?}, attempts={attempts:?}"
+    );
+    assert!(
+        endings.len() >= 3
+            && endings
+                .iter()
+                .all(|ending| ending == "deadline_before_proposal"),
+        "all three slowed pre-proposal checkpoints (and any load-induced pre-proposal expiry) recorded deadline_before_proposal: {endings:?}"
+    );
+    assert!(
+        ended
+            .iter()
+            .any(|points| points.contains(&"HoldBegunBeforeDrain")
+                && !points.contains(&"AfterFinalTailCapture")
+                && !points.contains(&"ComposedBeforeProposal")),
+        "the HoldBegunBeforeDrain-delayed attempt ended before AfterFinalTailCapture and ComposedBeforeProposal: {ended:?}"
+    );
+    assert!(
+        ended
+            .iter()
+            .any(|points| points.contains(&"AfterFinalTailCapture")
+                && !points.contains(&"ComposedBeforeProposal")),
+        "the AfterFinalTailCapture-delayed attempt ended before ComposedBeforeProposal: {ended:?}"
+    );
+    let ended_at_compose = ended
+        .iter()
+        .filter(|points| points.contains(&"ComposedBeforeProposal"))
+        .count();
+    assert!(
+        ended_at_compose >= 1 && ended.len().saturating_sub(ended_at_compose) >= 2,
+        "at least one ended attempt reached ComposedBeforeProposal and at least two ended before compose: ended_at_compose={ended_at_compose}, ended={ended:?}"
+    );
+    let final_attempt = attempts.last().expect("at least one attempt");
+    assert!(
+        final_attempt.contains(&"ComposedBeforeProposal")
+            && final_attempt.contains(&"ProposalDurable")
+            && final_attempt.contains(&"SuccessorReleased"),
+        "the final attempt composed, proposed, and released the successor: {final_attempt:?}"
     );
     local.assert_successor_serves().await;
     local.fixture.stop(&mut local.primary);

@@ -113,15 +113,15 @@ fn main() -> std::process::ExitCode {
             })
             .unwrap_or_default();
         let occurrences = Mutex::new(std::collections::BTreeMap::<String, u32>::new());
-        // Induced slowness at one schedule point (`ADR-0380` Amendment 3):
-        // `RIFFDB_CUTOVER_DELAY_AT=<Point>` holds that point's thread for
-        // `RIFFDB_CUTOVER_DELAY_MS`, on its first `RIFFDB_CUTOVER_DELAY_TIMES`
-        // occurrences, or on every one until `lift.Delay` exists when no
-        // count is given. Each delayed occurrence `n` publishes
+        // Induced slowness at one or more schedule points (`ADR-0380` Amendment 3):
+        // `RIFFDB_CUTOVER_DELAY_AT=<Point>[@<count>][,...]` holds each named
+        // point's thread for `RIFFDB_CUTOVER_DELAY_MS`, for `@<count>` occurrences
+        // (falling back to `RIFFDB_CUTOVER_DELAY_TIMES` when no `@<count>` is
+        // given, or every occurrence until `lift.Delay` exists when neither is
+        // set). Each delayed occurrence `n` of `<Point>` publishes
         // `delaying.<Point>@<n>` before it waits and `delayed.<Point>@<n>`
         // after. The delay simulates a step slowed by a loaded host; it
         // synchronizes nothing, and the deadline counts it.
-        let delay_at = std::env::var("RIFFDB_CUTOVER_DELAY_AT").ok();
         let delay_for = Duration::from_millis(
             std::env::var("RIFFDB_CUTOVER_DELAY_MS")
                 .ok()
@@ -130,7 +130,22 @@ fn main() -> std::process::ExitCode {
         let delay_times: Option<u32> = std::env::var("RIFFDB_CUTOVER_DELAY_TIMES")
             .ok()
             .map(|times| times.parse().expect("delay count"));
-        let delayed = std::sync::atomic::AtomicU32::new(0);
+        let delay_specs: Vec<(String, Option<u32>)> = std::env::var("RIFFDB_CUTOVER_DELAY_AT")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| match entry.split_once('@') {
+                        Some((point, count)) => (
+                            point.to_owned(),
+                            Some(count.parse::<u32>().expect("delay point count")),
+                        ),
+                        None => (entry.to_owned(), delay_times),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let delay_counts = Mutex::new(std::collections::BTreeMap::<String, u32>::new());
         // With `RIFFDB_CUTOVER_EDGE_LOG=<file>`, every point is appended as
         // `<point> <unix micros>` for the write-park measurement (`CQA-009`),
         // with the readiness lag's sequences and bytes after it.
@@ -168,12 +183,19 @@ fn main() -> std::process::ExitCode {
                     .expect("append the edge log");
                 file.flush().expect("flush the edge log");
             }
-            if let Some(at) = &delay_at
-                && format!("{point:?}") == *at
-                && !dir.join("lift.Delay").exists()
+            let point_name = format!("{point:?}");
+            if let Some((at, limit)) = delay_specs
+                .iter()
+                .find(|(name, _)| *name == point_name)
+                .filter(|_| !dir.join("lift.Delay").exists())
             {
-                let occurrence = delayed.fetch_add(1, Ordering::AcqRel) + 1;
-                if delay_times.is_none_or(|times| occurrence <= times) {
+                let occurrence = {
+                    let mut counts = delay_counts.lock().expect("delay counts lock");
+                    let count = counts.entry(at.clone()).or_insert(0);
+                    *count += 1;
+                    *count
+                };
+                if limit.is_none_or(|times| occurrence <= times) {
                     write_marker(&dir, &format!("delaying.{at}@{occurrence}"));
                     // The delay reports the gate's parked callers as a
                     // barrier park does (`gate-parked.<n>`), so a test can
