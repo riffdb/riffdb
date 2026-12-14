@@ -44,7 +44,7 @@ riffdb-types = { path = "../riffdb-types", version = "0.2.5" }
 riffdb-application = { path = "../riffdb-application", version = "0.2.5", default-features = false }
 riffdb-cli = { path = "../riffdb-cli", version = "0.2.5", default-features = false, features = ["test-fixtures"] }
 riffdb-client-rust = { path = "../riffdb-client-rust", version = "0.2.5", default-features = false }
-riffdb-columnar = { path = "../riffdb-columnar", version = "0.2.5", default-features = false }
+riffdb-columnar = { path = "../riffdb-columnar", version = "0.2.5", default-features = false, features = ["test-fixtures"] }
 riffdb-commit = { path = "../riffdb-commit", version = "0.2.5", default-features = false }
 riffdb-config = { path = "../riffdb-config", version = "0.2.5", default-features = false }
 riffdb-conflict = { path = "../riffdb-conflict", version = "0.2.5", default-features = false }
