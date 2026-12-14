@@ -33631,14 +33631,24 @@ work_packages:
   human_review_triggers:
   - A cursor continuation accepts a mismatched snapshot epoch, parameter digest, or capability revision.
   closure:
-    completed_at: "2026-11-06"
+    status: implementation_complete_pending_acceptance
+    completed_at: "2026-12-13"
+    requirements_satisfied: [QRY-001, QRY-002, QRY-004]
+    decisions_taken:
+    - Preserve the original freshness floor and admission class separately from the snapshot head echoed by a stream.
+    - Lower generated requests once and retain the selected endpoint on the borrowed client across pages.
+    - Require with_max_pages before collection and count previously emitted pages against that budget.
     summary:
     - Extended cryptographic CursorToken continuation to projected-table, exact-predicate, exact-index, and projected-vector named queries via symbolic_query_continuation.rs.
     - Added NamedQueryPageStream and GeneratedQueryPageStream in riffdb-client-rust with ReadAfterCommit snapshot pinning and bounded multi-page collection.
     verification:
     - cargo test -p riffdb-service
     - cargo test -p riffdb-client-rust
-    - ./scripts/acceptance --wp WP-909
+    - cargo test -p riffdb-server --all-features --test replication_follower follower_exact_providers_match_primary_after_tail_and_restart
+    - cargo nextest run --profile ci -p riffdb-client-rust -p riffdb-service --all-features
+    - 81 additional cursor, hybrid ranking and follower tests passed in reverse dependencies.
+    - ./scripts/acceptance --wp WP-909 did not finish. The provenance export test failed on the protected page read here and on the unmodified base. The wider run was interrupted by SIGTERM.
+    known_limitations: Full acceptance remains outstanding. Investigate principal_filtered_provenance_export_charges_hidden_candidates_only separately.
     deferred: []
     follow_ups: [WP-910]
 - id: WP-910

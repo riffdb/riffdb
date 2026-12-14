@@ -94,10 +94,39 @@ invocation when omitted, track causal read-your-writes watermarks by default on
 each client handle (`causal()` / `with_default_read_after_commit`), expose
 direct `.outcome_tag()`, `.unwrap_found()`, `.or_none()`, and `.items()` result
 helpers, emit contract enum types in query parameter and row structs, and
-provide bounded `<query>_pages` / `<query>_items` pagination helpers alongside
-streaming multi-page cursor iterators (`NamedQueryPageStream` and
-`GeneratedQueryPageStream`, up to `MAX_STREAMED_QUERY_PAGES = 64` pages pinned
-to the initial page's snapshot frontier across all named query providers).
+provide bounded `<query>_pages` / `<query>_items` pagination helpers.
+
+### Streaming named queries
+
+On `StableApplicationClient`, use `stream_named_query` for a `NamedQuery` or
+`stream_generated_query` for a generated query. On `RiffDbClient` the
+corresponding methods are `stream_named_application_query` and
+`stream_generated_query`. Each `next_page().await?` fetches one bounded page
+and returns `None` after the last one. Drop the stream to stop early.
+
+```rust,ignore
+let pages = client
+    .stream_generated_query(query, QueryOptions::new(), &metadata)
+    .with_max_pages(8)
+    .collect_pages()
+    .await?;
+```
+
+Both `NamedQueryPageStream` and `GeneratedQueryPageStream` require an explicit
+`with_max_pages(n)` before `collect_pages()`. The budget counts pages already
+read and must be in `1..=MAX_STREAMED_QUERY_PAGES` (1,024). An invalid or
+missing collection budget returns `ApplicationClientError::InvalidInput`
+before fetching. If the last allowed page has a continuation, collection
+returns the same error without fetching another page or returning a partial
+collection. Manual iteration defaults to the hard limit. Each page retains
+the query's own bounds and the 65,534-row and 4 MiB wire ceilings.
+
+The first page pins the endpoint, query identity and application head.
+Later requests send the server cursor and that head as a read-after-commit
+requirement. A typed starting cursor applies only to the initial request.
+If the server can no longer serve the pinned snapshot or the response
+identity or head changes, the stream fails. Start a new query to read a
+newer snapshot. Each page still requires current authorization.
 
 ### Optional bounded application session
 

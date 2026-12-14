@@ -81,11 +81,11 @@ pub(super) async fn execute_tokenized_named_query(
         },
         None => None,
     };
-    let mut limit = exact_u64_parameter(&document, &parameters, limit_name)
+    let limit = exact_u64_parameter(&document, &parameters, limit_name)
         .and_then(|value| u16::try_from(value).ok())
         .and_then(NonZeroU16::new)
         .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
-    let mut offset = match offset_name {
+    let offset = match offset_name {
         Some(name) => exact_u64_parameter(&document, &parameters, name)
             .and_then(|value| u32::try_from(value).ok())
             .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?,
@@ -98,68 +98,29 @@ pub(super) async fn execute_tokenized_named_query(
             ApplicationErrorCode::CursorInvalid,
         ));
     }
-    let cursor_lookup = QueryCursorLookup::new(
-        CursorContractIdentity::new(
-            program.contract().lineage().clone(),
-            program.contract().version(),
-            program.contract().bundle_hash(),
-        ),
-        Some(module_hash),
-        tokenized.identity(),
-        query_cursor_parameter_hash(program, &parameters)
-            .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?,
-        context.principal().capability_id(),
-        context.principal().capability_revision(),
-    );
-    let prior = match cursor {
-        Some(token) => match service.cursors.resolve_tokenized_text(
-            token,
-            context.principal().principal_id(),
-            &cursor_lookup,
-        ) {
-            Ok(state) => Some(state),
-            Err(CursorAccessError::InvalidCursor) => {
-                return Err(application_validation_failure(
-                    ValidationCode::InvalidValue,
-                    ApplicationErrorCode::CursorInvalid,
-                ));
-            }
-            Err(CursorAccessError::Unavailable) => {
-                return Err(PublicError::storage_unavailable().into());
-            }
-        },
-        None => None,
+    // BM25 and hybrid RRF always fence page one. Later pages retain its
+    // epoch, statistics and floor without capturing the head again.
+    let consistency = if ranked {
+        Some(QueryConsistencyV1::AdmissionHead)
+    } else {
+        consistency
     };
-    if let Some(prior) = prior.as_deref() {
-        if prior.result_ceiling() != tokenized.tokenized_plan().max_results()
-            || minimum_application_head
-                .is_some_and(|floor| floor > prior.minimum_application_head())
-            || consistency.is_some_and(|value| value != QueryConsistencyV1::AdmissionHead)
-        {
-            return Err(application_validation_failure(
-                ValidationCode::InvalidValue,
-                ApplicationErrorCode::CursorInvalid,
-            ));
-        }
-        offset = prior.next_offset();
-        let remaining = tokenized
-            .tokenized_plan()
-            .max_results()
-            .checked_sub(offset)
-            .and_then(|remaining| u16::try_from(remaining).ok())
-            .and_then(NonZeroU16::new)
-            .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
-        limit = NonZeroU16::new(limit.get().min(remaining.get()))
-            .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
-    }
-    let (minimum_application_head, consistency) = match prior.as_deref() {
-        Some(prior) => (Some(prior.minimum_application_head()), None),
-        None if ranked => (
+    let (cursor_lookup, prior, offset, limit, minimum_application_head) =
+        crate::symbolic_query_continuation::resolve_exact_provider_cursor(
+            &service,
+            &context,
+            program,
+            module_hash,
+            tokenized.identity(),
+            &parameters,
+            cursor,
+            tokenized.tokenized_plan().max_results(),
+            offset,
+            limit,
             minimum_application_head,
-            Some(QueryConsistencyV1::AdmissionHead),
-        ),
-        None => (minimum_application_head, consistency),
-    };
+            consistency,
+        )?;
+    let consistency = if prior.is_some() { None } else { consistency };
     if u32::from(limit.get()) > tokenized.tokenized_plan().max_results()
         || offset
             .checked_add(u32::from(limit.get()))
@@ -313,7 +274,7 @@ pub(super) async fn execute_tokenized_named_query(
             .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
         match service.cursors.register_tokenized_text_unpublished(
             context.principal().principal_id(),
-            cursor_lookup,
+            cursor_lookup.lookup,
             TokenizedTextCursorState::new(
                 next_offset,
                 observed.epoch(),
@@ -323,6 +284,7 @@ pub(super) async fn execute_tokenized_named_query(
                 statistics_identity,
                 tokenized.tokenized_plan().max_results(),
             )
+            .with_admission_fence(cursor_lookup.admission_head_fenced)
             .with_provider_lease(observed.provider_lease().cloned()),
         ) {
             Ok(guard) => {

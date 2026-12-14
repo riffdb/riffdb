@@ -2789,7 +2789,7 @@ fn vector_pages_keep_one_ranking_when_the_graph_cache_warms_between_pages() {
         let (context, _cancellation) = harness.context(0x7a);
         let first = harness
             .service
-            .execute_named_symbolic_query(context, named())
+            .execute_named_symbolic_query(context, named().with_minimum_application_head(3))
             .await
             .unwrap_or_else(|failure| {
                 panic!(
@@ -2800,6 +2800,23 @@ fn vector_pages_keep_one_ranking_when_the_graph_cache_warms_between_pages() {
         let cursor = first
             .next_cursor()
             .expect("two of four nearest rows continue on a second page");
+        let (context, _cancellation) = harness.context(0x79);
+        let failure = harness
+            .service
+            .execute_named_symbolic_query(
+                context,
+                named()
+                    .with_cursor(cursor)
+                    .with_admission_head_consistency(),
+            )
+            .await
+            .expect_err("a cursor cannot acquire an admission fence after page one");
+        assert_eq!(
+            failure
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(riffdb_errors::ApplicationErrorCode::CursorInvalid)
+        );
         let mut collected = titles(&first);
 
         // The background builder installs the graph between the pages.
@@ -2809,7 +2826,12 @@ fn vector_pages_keep_one_ranking_when_the_graph_cache_warms_between_pages() {
         let (context, _cancellation) = harness.context(0x7b);
         let second = harness
             .service
-            .execute_named_symbolic_query(context, named().with_cursor(cursor))
+            .execute_named_symbolic_query(
+                context,
+                named()
+                    .with_cursor(cursor)
+                    .with_minimum_application_head(first.application_head()),
+            )
             .await
             .unwrap_or_else(|failure| {
                 panic!(
@@ -4038,6 +4060,89 @@ fn a_page_over_a_view_larger_than_the_cursor_budget_answers_resource_limit() {
                 )
             });
         assert!(single.next_cursor().is_none());
+        harness.stop_coordinator();
+    });
+}
+
+// req: QRY-001, QRY-002, QRY-004
+#[test]
+fn named_index_cursor_accepts_the_first_page_head_but_no_newer_floor() {
+    use riffdb_service::{SourceName, SubmittedEnum};
+
+    const SOURCE: &str = r#"
+query BoardStream(
+    $organization_id: Ticket.organization_id, $project_id: Ticket.project_id,
+    $status: TicketStatus, $limit: Limit<2> = 1, $cursor: Cursor?
+) {
+    many tickets from Ticket
+        where organization_id == $organization_id && project_id == $project_id && status == $status
+        order by ticket_id asc take $limit after $cursor
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+    run_async_threads(4, async move {
+        let org = uuid(0x47);
+        let project = uuid(0x59);
+        let (mut harness, module_hash) =
+            ServiceHarness::columnar_board_named_query("BoardStream", SOURCE);
+        create_board_ticket(&harness, 1, org, project, uuid(0x81), "Open", "first").await;
+        create_board_ticket(&harness, 2, org, project, uuid(0x82), "Open", "second").await;
+        let request = || {
+            board_page_request(
+                "BoardStream",
+                module_hash,
+                org,
+                project,
+                &[(
+                    "status",
+                    SubmittedValue::Enum(SubmittedEnum::name_only(
+                        SourceName::new("Open").expect("name"),
+                    )),
+                )],
+            )
+        };
+        let (context, _cancel) = harness.context(0x90);
+        let first = harness
+            .service
+            .execute_named_symbolic_query(context, request())
+            .await
+            .expect("first page");
+        assert_eq!(ticket_titles(&first), string_values(&["first"]));
+        let head = first.application_head();
+        assert!(head > 0);
+        let cursor = first.next_cursor().expect("more tickets");
+        let (context, _cancel) = harness.context(0x91);
+        let failure = harness
+            .service
+            .execute_named_symbolic_query(
+                context,
+                request()
+                    .with_cursor(cursor)
+                    .with_minimum_application_head(head + 1),
+            )
+            .await
+            .expect_err("a higher floor cannot advance the snapshot");
+        assert_eq!(
+            failure
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(riffdb_errors::ApplicationErrorCode::CursorInvalid)
+        );
+        let (context, _cancel) = harness.context(0x92);
+        let second = harness
+            .service
+            .execute_named_symbolic_query(
+                context,
+                request()
+                    .with_cursor(cursor)
+                    .with_minimum_application_head(head),
+            )
+            .await
+            .expect("the SDK repeats the observed head");
+        assert_eq!(second.application_head(), head);
+        assert_eq!(ticket_titles(&second), string_values(&["second"]));
+        assert!(second.next_cursor().is_none());
         harness.stop_coordinator();
     });
 }

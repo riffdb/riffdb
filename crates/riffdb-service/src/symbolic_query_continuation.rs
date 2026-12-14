@@ -25,8 +25,15 @@ use crate::{
     ServiceResult, ServiceTelemetryEvent, TokenizedTextCursorState, VectorProjectionResult,
 };
 
+#[derive(Clone)]
+pub(crate) struct ProviderCursorLookup {
+    pub(crate) lookup: QueryCursorLookup,
+    pub(crate) admission_head_fenced: bool,
+    minimum_application_head: Option<u64>,
+}
+
 pub(crate) type ResolvedOffsetCursor = (
-    QueryCursorLookup,
+    ProviderCursorLookup,
     Option<Arc<TokenizedTextCursorState>>,
     u32,
     NonZeroU16,
@@ -48,44 +55,19 @@ pub(crate) fn resolve_exact_provider_cursor(
     minimum_application_head: Option<u64>,
     consistency: Option<QueryConsistencyV1>,
 ) -> ServiceResult<ResolvedOffsetCursor> {
-    let cursor_lookup = QueryCursorLookup::new(
-        CursorContractIdentity::new(
-            program.contract().lineage().clone(),
-            program.contract().version(),
-            program.contract().bundle_hash(),
-        ),
-        Some(module_hash),
+    let (cursor_lookup, prior, resolved_head) = resolve_provider_cursor(
+        service,
+        context,
+        program,
+        module_hash,
         plan_hash,
-        query_cursor_parameter_hash(program, parameters)
-            .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?,
-        context.principal().capability_id(),
-        context.principal().capability_revision(),
-    );
-    let prior = match cursor {
-        Some(token) => match service.cursors.resolve_tokenized_text(
-            token,
-            context.principal().principal_id(),
-            &cursor_lookup,
-        ) {
-            Ok(state) => Some(state),
-            Err(CursorAccessError::InvalidCursor) => {
-                return Err(application_validation_failure(
-                    ValidationCode::InvalidValue,
-                    ApplicationErrorCode::CursorInvalid,
-                ));
-            }
-            Err(CursorAccessError::Unavailable) => {
-                return Err(PublicError::storage_unavailable().into());
-            }
-        },
-        None => None,
-    };
-    let resolved_head = if let Some(prior_state) = prior.as_deref() {
-        if prior_state.result_ceiling() != result_ceiling
-            || minimum_application_head
-                .is_some_and(|floor| floor > prior_state.minimum_application_head())
-            || consistency.is_some_and(|value| value != QueryConsistencyV1::AdmissionHead)
-        {
+        parameters,
+        cursor,
+        minimum_application_head,
+        consistency,
+    )?;
+    if let Some(prior_state) = prior.as_deref() {
+        if prior_state.result_ceiling() != result_ceiling {
             return Err(application_validation_failure(
                 ValidationCode::InvalidValue,
                 ApplicationErrorCode::CursorInvalid,
@@ -99,10 +81,7 @@ pub(crate) fn resolve_exact_provider_cursor(
             .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
         limit = NonZeroU16::new(limit.get().min(remaining.get()))
             .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?;
-        Some(prior_state.minimum_application_head())
-    } else {
-        minimum_application_head
-    };
+    }
     Ok((cursor_lookup, prior, offset, limit, resolved_head))
 }
 
@@ -110,7 +89,7 @@ pub(crate) fn resolve_exact_provider_cursor(
 pub(crate) fn register_exact_provider_cursor<'a>(
     service: &'a RiffDbServiceInner,
     context: &RequestContext,
-    cursor_lookup: QueryCursorLookup,
+    cursor_lookup: ProviderCursorLookup,
     prior: Option<&TokenizedTextCursorState>,
     offset: u32,
     returned_rows: usize,
@@ -150,7 +129,7 @@ pub(crate) fn register_exact_provider_cursor<'a>(
     let floor = minimum_application_head.unwrap_or_else(|| epoch.get());
     match service.cursors.register_tokenized_text_unpublished(
         context.principal().principal_id(),
-        cursor_lookup,
+        cursor_lookup.lookup,
         TokenizedTextCursorState::new(
             next_offset,
             epoch,
@@ -159,7 +138,8 @@ pub(crate) fn register_exact_provider_cursor<'a>(
             history_incarnation,
             provider_digest,
             result_ceiling,
-        ),
+        )
+        .with_admission_fence(cursor_lookup.admission_head_fenced),
     ) {
         Ok(guard) => {
             if guard.capacity_evicted() {
@@ -175,7 +155,7 @@ pub(crate) fn register_exact_provider_cursor<'a>(
 }
 
 pub(crate) type ResolvedVectorCursor = (
-    QueryCursorLookup,
+    ProviderCursorLookup,
     Option<Arc<TokenizedTextCursorState>>,
     u32,
     u32,
@@ -196,56 +176,27 @@ pub(crate) fn resolve_projected_vector_cursor(
     minimum_application_head: Option<u64>,
     consistency: Option<QueryConsistencyV1>,
 ) -> ServiceResult<ResolvedVectorCursor> {
-    let cursor_lookup = QueryCursorLookup::new(
-        CursorContractIdentity::new(
-            program.contract().lineage().clone(),
-            program.contract().version(),
-            program.contract().bundle_hash(),
-        ),
-        Some(module_hash),
+    let (cursor_lookup, prior, resolved_head) = resolve_provider_cursor(
+        service,
+        context,
+        program,
+        module_hash,
         plan_hash,
-        query_cursor_parameter_hash(program, parameters)
-            .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))?,
-        context.principal().capability_id(),
-        context.principal().capability_revision(),
-    );
-    let prior = match cursor {
-        Some(token) => match service.cursors.resolve_tokenized_text(
-            token,
-            context.principal().principal_id(),
-            &cursor_lookup,
-        ) {
-            Ok(state) => Some(state),
-            Err(CursorAccessError::InvalidCursor) => {
-                return Err(application_validation_failure(
-                    ValidationCode::InvalidValue,
-                    ApplicationErrorCode::CursorInvalid,
-                ));
-            }
-            Err(CursorAccessError::Unavailable) => {
-                return Err(PublicError::storage_unavailable().into());
-            }
-        },
-        None => None,
-    };
-    let (prior_offset, resolved_head) = if let Some(prior_state) = prior.as_deref() {
-        if prior_state.result_ceiling() != maximum_k
-            || prior_state.next_offset() >= maximum_k
-            || minimum_application_head
-                .is_some_and(|floor| floor > prior_state.minimum_application_head())
-            || consistency.is_some_and(|value| value != QueryConsistencyV1::AdmissionHead)
-        {
+        parameters,
+        cursor,
+        minimum_application_head,
+        consistency,
+    )?;
+    let prior_offset = if let Some(prior_state) = prior.as_deref() {
+        if prior_state.result_ceiling() != maximum_k || prior_state.next_offset() >= maximum_k {
             return Err(application_validation_failure(
                 ValidationCode::InvalidValue,
                 ApplicationErrorCode::CursorInvalid,
             ));
         }
-        (
-            prior_state.next_offset(),
-            Some(prior_state.minimum_application_head()),
-        )
+        prior_state.next_offset()
     } else {
-        (0, minimum_application_head)
+        0
     };
     let fetch_k = prior_offset
         .saturating_add(k)
@@ -259,7 +210,7 @@ pub(crate) fn paginate_projected_vector_result<'a>(
     service: &'a RiffDbServiceInner,
     context: &RequestContext,
     observed: VectorProjectionResult,
-    cursor_lookup: QueryCursorLookup,
+    cursor_lookup: ProviderCursorLookup,
     prior: Option<&TokenizedTextCursorState>,
     prior_offset: u32,
     k: u32,
@@ -313,7 +264,7 @@ pub(crate) fn paginate_projected_vector_result<'a>(
         let floor = minimum_application_head.unwrap_or_else(|| epoch.get());
         match service.cursors.register_tokenized_text_unpublished(
             context.principal().principal_id(),
-            cursor_lookup,
+            cursor_lookup.lookup,
             TokenizedTextCursorState::new(
                 next_offset,
                 epoch,
@@ -322,7 +273,8 @@ pub(crate) fn paginate_projected_vector_result<'a>(
                 history_incarnation,
                 digest,
                 maximum_k,
-            ),
+            )
+            .with_admission_fence(cursor_lookup.admission_head_fenced),
         ) {
             Ok(guard) => {
                 if guard.capacity_evicted() {
@@ -344,14 +296,14 @@ pub(crate) fn paginate_projected_vector_result<'a>(
     ))
 }
 
-pub(crate) type ResolvedTableCursor = (
-    QueryCursorLookup,
+pub(crate) type ResolvedProviderCursor = (
+    ProviderCursorLookup,
     Option<Arc<TokenizedTextCursorState>>,
     Option<u64>,
 );
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_projected_table_cursor(
+pub(crate) fn resolve_provider_cursor(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     program: &QueryAccessProgramV1,
@@ -361,7 +313,7 @@ pub(crate) fn resolve_projected_table_cursor(
     cursor: Option<CursorToken>,
     minimum_application_head: Option<u64>,
     consistency: Option<QueryConsistencyV1>,
-) -> ServiceResult<ResolvedTableCursor> {
+) -> ServiceResult<ResolvedProviderCursor> {
     let cursor_lookup = QueryCursorLookup::new(
         CursorContractIdentity::new(
             program.contract().lineage().clone(),
@@ -395,9 +347,15 @@ pub(crate) fn resolve_projected_table_cursor(
         None => None,
     };
     let resolved_head = if let Some(prior_state) = prior.as_deref() {
+        // A repeated snapshot head is evidence of the same read. Keep the
+        // original admission floor and never upgrade a cursor's class.
+        let head = prior_state.projected_snapshot().map_or_else(
+            || prior_state.epoch().get(),
+            |snapshot| snapshot.application_head,
+        );
         if minimum_application_head
-            .is_some_and(|floor| floor > prior_state.minimum_application_head())
-            || consistency.is_some_and(|value| value != QueryConsistencyV1::AdmissionHead)
+            .is_some_and(|floor| floor != head && floor > prior_state.minimum_application_head())
+            || (consistency.is_some() && !prior_state.admission_head_fenced())
         {
             return Err(application_validation_failure(
                 ValidationCode::InvalidValue,
@@ -408,7 +366,19 @@ pub(crate) fn resolve_projected_table_cursor(
     } else {
         minimum_application_head
     };
-    Ok((cursor_lookup, prior, resolved_head))
+    let admission_head_fenced = prior.as_deref().map_or(
+        consistency.is_some(),
+        TokenizedTextCursorState::admission_head_fenced,
+    );
+    Ok((
+        ProviderCursorLookup {
+            lookup: cursor_lookup,
+            admission_head_fenced,
+            minimum_application_head: resolved_head,
+        },
+        prior,
+        resolved_head,
+    ))
 }
 
 pub(crate) struct FreshProjectedTableRows {
@@ -682,7 +652,7 @@ pub(crate) fn execute_projected_table_page<'a>(
     program: &QueryAccessProgramV1,
     parameters: &QueryParameters,
     fresh: Option<FreshProjectedTableRows>,
-    cursor_lookup: QueryCursorLookup,
+    cursor_lookup: ProviderCursorLookup,
     prior: Option<&TokenizedTextCursorState>,
     plan_hash: QueryPlanHash,
 ) -> Result<(QueryOwnedSnapshot, Option<CursorPublicationGuard<'a>>), ServiceFailure> {
@@ -866,16 +836,19 @@ pub(crate) fn execute_projected_table_page<'a>(
         // before any eviction, as a resource limit.
         match service.cursors.register_tokenized_text_unpublished(
             context.principal().principal_id(),
-            cursor_lookup,
+            cursor_lookup.lookup,
             TokenizedTextCursorState::new(
                 next_offset,
                 commit_epoch,
                 ProjectionGeneration::first(),
-                application_head,
+                cursor_lookup
+                    .minimum_application_head
+                    .unwrap_or(application_head),
                 0,
                 digest,
                 result_ceiling,
             )
+            .with_admission_fence(cursor_lookup.admission_head_fenced)
             .with_projected_snapshot(Some(retained_snapshot)),
         ) {
             Ok(guard) => {
@@ -1426,7 +1399,7 @@ query QuerySpanAnalytics(
             symbolic_query_continuation::{
                 execute_projected_table_page, paginate_projected_vector_result,
                 register_exact_provider_cursor, resolve_exact_provider_cursor,
-                resolve_projected_table_cursor, resolve_projected_vector_cursor,
+                resolve_projected_vector_cursor, resolve_provider_cursor,
             },
         };
 
@@ -1548,7 +1521,7 @@ query ListCategoryDocs(
         let mut cursor = None;
         let mut collected_docs = Vec::new();
         for expected_page in 0..3 {
-            let (lookup, prior, resolved_head) = resolve_projected_table_cursor(
+            let (lookup, prior, resolved_head) = resolve_provider_cursor(
                 inner,
                 &context,
                 program,

@@ -1378,6 +1378,15 @@ impl StableApplicationClient {
         query: NamedQuery,
         metadata: &CallMetadata,
     ) -> Result<app_v1::ExecuteQueryResponse, ApplicationClientError> {
+        self.route_named_query(query, metadata, &mut None).await
+    }
+
+    async fn route_named_query(
+        &mut self,
+        query: NamedQuery,
+        metadata: &CallMetadata,
+        origin: &mut Option<CursorOrigin>,
+    ) -> Result<app_v1::ExecuteQueryResponse, ApplicationClientError> {
         // One logical deadline for every attempt, sent as `grpc-timeout` so a
         // server-side freshness wait never outlives the caller.
         let deadline = Instant::now().checked_add(self.request_timeout).map_or(
@@ -1395,17 +1404,22 @@ impl StableApplicationClient {
             None => metadata.clone(),
         };
         let metadata = &deadline_metadata;
-        self.sync_active_from_topology();
+        // A stream exclusively borrows this handle. Keep its original primary
+        // even if another handle promotes a standby between pages.
+        if origin.is_none() {
+            self.sync_active_from_topology();
+        }
         if self.topology.is_none() {
             let mut active = self.peer_client();
             return active
                 .execute_named_application_query_wire_with_retry(query, metadata)
                 .await;
         }
-        let cursor_affinity = self
-            .topology
-            .as_ref()
-            .and_then(|topology| topology.lookup_cursor_affinity(query.cursor.as_deref()));
+        let cursor_affinity = origin.or_else(|| {
+            self.topology
+                .as_ref()
+                .and_then(|topology| topology.lookup_cursor_affinity(query.cursor.as_deref()))
+        });
         if !query.admission_head_consistency
             && let Some(topology) = &self.topology
             && !topology.read_replicas.is_empty()
@@ -1434,6 +1448,7 @@ impl StableApplicationClient {
                         response.next_cursor.as_deref(),
                         CursorOrigin::Replica(replica_idx),
                     );
+                    *origin = Some(CursorOrigin::Replica(replica_idx));
                     return Ok(response);
                 }
                 _ => {
@@ -1478,6 +1493,7 @@ impl StableApplicationClient {
                                     response.next_cursor.as_deref(),
                                     CursorOrigin::Replica(replica_idx),
                                 );
+                                *origin = Some(CursorOrigin::Replica(replica_idx));
                                 return Ok(response);
                             }
                             Err(error)
@@ -1505,8 +1521,10 @@ impl StableApplicationClient {
                         CursorOrigin::Primary,
                     );
                 }
+                *origin = Some(CursorOrigin::Primary);
                 Ok(response)
             }
+            Err(error) if origin.is_some() => Err(error),
             Err(primary_error) => {
                 let (standby, pinned) =
                     self.standby_candidates(PinSelector::for_query(&query, metadata));
@@ -1557,6 +1575,7 @@ impl StableApplicationClient {
                                             CursorOrigin::Primary,
                                         );
                                     }
+                                    *origin = Some(CursorOrigin::Primary);
                                     return Ok(response);
                                 }
                                 Err(ApplicationClientError::Client(ref error))
@@ -1590,46 +1609,7 @@ impl StableApplicationClient {
     ) -> Result<TypedQueryResult<Q::Output>, ApplicationClientError> {
         let query = query.named_query(options)?;
         let response = self.execute_named_query_wire(query, metadata).await?;
-        let application_head = response.application_head;
-        let disposition = query_page_disposition(&response)?;
-        let next_cursor = response.next_cursor.clone();
-        let identity = query_response_identity(&response)?;
-        let value = match app_v1::NamedResultEncoding::try_from(response.selected_result_encoding) {
-            Ok(app_v1::NamedResultEncoding::CompactV1) => {
-                if !response.fields.is_empty() {
-                    return Err(ApplicationClientError::InvalidResponse);
-                }
-                Q::decode_compact_result(
-                    response.outcome,
-                    response
-                        .compact_result
-                        .ok_or(ApplicationClientError::InvalidResponse)?,
-                )?
-            }
-            Ok(app_v1::NamedResultEncoding::PackedV1) => {
-                if !response.fields.is_empty() || response.compact_result.is_some() {
-                    return Err(ApplicationClientError::InvalidResponse);
-                }
-                Q::decode_packed_result(
-                    response.outcome,
-                    response
-                        .packed_result
-                        .ok_or(ApplicationClientError::InvalidResponse)?,
-                )?
-            }
-            Ok(app_v1::NamedResultEncoding::LegacyRecords)
-            | Ok(app_v1::NamedResultEncoding::Unspecified) => {
-                Q::decode_result(raise_query_result(response)?)?
-            }
-            Err(_) => return Err(ApplicationClientError::InvalidResponse),
-        };
-        Ok(TypedQueryResult {
-            value,
-            identity,
-            application_head,
-            next_cursor,
-            disposition,
-        })
+        decode_generated_page::<Q>(response)
     }
 
     /// Opens a bounded multi-page continuation stream over a named query (`ADR-0339`).
@@ -1643,18 +1623,23 @@ impl StableApplicationClient {
         query: NamedQuery,
         metadata: &'a CallMetadata,
     ) -> NamedQueryPageStream<'a> {
-        NamedQueryPageStream::new_stable(self, query, metadata)
+        NamedQueryPageStream::new(NamedQueryStreamClient::Stable(self), Ok(query), metadata)
     }
 
     /// Opens a bounded multi-page continuation stream over a generated query (`ADR-0339`).
     #[must_use]
-    pub fn stream_generated_query<'a, Q: GeneratedQuery + Clone>(
+    pub fn stream_generated_query<'a, Q: GeneratedQuery>(
         &'a mut self,
         query: Q,
         options: QueryOptions,
         metadata: &'a CallMetadata,
     ) -> GeneratedQueryPageStream<'a, Q> {
-        GeneratedQueryPageStream::new(self, query, options, metadata)
+        GeneratedQueryPageStream::new(
+            NamedQueryStreamClient::Stable(self),
+            query,
+            options,
+            metadata,
+        )
     }
 
     /// Executes one exact symbolic command with bounded uncertainty recovery.
@@ -3232,62 +3217,86 @@ enum NamedQueryStreamClient<'a> {
     Direct(&'a mut RiffDbClient),
 }
 
-/// Bounded multi-page continuation stream over a named query (`ADR-0339`).
+fn decode_generated_page<Q: GeneratedQuery>(
+    response: app_v1::ExecuteQueryResponse,
+) -> Result<TypedQueryResult<Q::Output>, ApplicationClientError> {
+    let application_head = response.application_head;
+    let disposition = query_page_disposition(&response)?;
+    let next_cursor = response.next_cursor.clone();
+    let identity = query_response_identity(&response)?;
+    let value = match app_v1::NamedResultEncoding::try_from(response.selected_result_encoding) {
+        Ok(app_v1::NamedResultEncoding::CompactV1) => {
+            if !response.fields.is_empty() {
+                return Err(ApplicationClientError::InvalidResponse);
+            }
+            Q::decode_compact_result(
+                response.outcome,
+                response
+                    .compact_result
+                    .ok_or(ApplicationClientError::InvalidResponse)?,
+            )?
+        }
+        Ok(app_v1::NamedResultEncoding::PackedV1) => {
+            if !response.fields.is_empty() || response.compact_result.is_some() {
+                return Err(ApplicationClientError::InvalidResponse);
+            }
+            Q::decode_packed_result(
+                response.outcome,
+                response
+                    .packed_result
+                    .ok_or(ApplicationClientError::InvalidResponse)?,
+            )?
+        }
+        Ok(app_v1::NamedResultEncoding::LegacyRecords)
+        | Ok(app_v1::NamedResultEncoding::Unspecified) => {
+            Q::decode_result(raise_query_result(response)?)?
+        }
+        Err(_) => return Err(ApplicationClientError::InvalidResponse),
+    };
+    Ok(TypedQueryResult {
+        value,
+        identity,
+        application_head,
+        next_cursor,
+        disposition,
+    })
+}
+
+/// Bounded multi-page continuation stream over a named query (ADR-0339).
 pub struct NamedQueryPageStream<'a> {
     client: NamedQueryStreamClient<'a>,
-    base_query: NamedQuery,
+    request: Result<NamedQuery, ApplicationClientError>,
     metadata: &'a CallMetadata,
-    pinned_identity: Option<QueryResponseIdentity>,
-    pinned_head: Option<u64>,
-    next_cursor: Option<String>,
+    origin: Option<CursorOrigin>,
+    pinned: Option<(QueryResponseIdentity, u64)>,
     pages_emitted: u32,
-    max_pages: u32,
+    max_pages: Option<u32>,
     exhausted: bool,
 }
 
 impl<'a> NamedQueryPageStream<'a> {
-    fn new_stable(
-        client: &'a mut StableApplicationClient,
-        query: NamedQuery,
+    fn new(
+        client: NamedQueryStreamClient<'a>,
+        request: Result<NamedQuery, ApplicationClientError>,
         metadata: &'a CallMetadata,
     ) -> Self {
-        let initial_cursor = query.cursor.clone();
         Self {
-            client: NamedQueryStreamClient::Stable(client),
-            base_query: query,
+            client,
+            request,
             metadata,
-            pinned_identity: None,
-            pinned_head: None,
-            next_cursor: initial_cursor,
+            origin: None,
+            pinned: None,
             pages_emitted: 0,
-            max_pages: MAX_STREAMED_QUERY_PAGES,
+            max_pages: None,
             exhausted: false,
         }
     }
 
-    fn new_direct(
-        client: &'a mut RiffDbClient,
-        query: NamedQuery,
-        metadata: &'a CallMetadata,
-    ) -> Self {
-        let initial_cursor = query.cursor.clone();
-        Self {
-            client: NamedQueryStreamClient::Direct(client),
-            base_query: query,
-            metadata,
-            pinned_identity: None,
-            pinned_head: None,
-            next_cursor: initial_cursor,
-            pages_emitted: 0,
-            max_pages: MAX_STREAMED_QUERY_PAGES,
-            exhausted: false,
-        }
-    }
-
-    /// Bounds the maximum number of pages this stream will yield (clamped to `1..=MAX_STREAMED_QUERY_PAGES`).
+    /// Sets the total page budget, required for collection. Values outside
+    /// 1..=MAX_STREAMED_QUERY_PAGES fail before the next submission.
     #[must_use]
     pub fn with_max_pages(mut self, max_pages: u32) -> Self {
-        self.max_pages = max_pages.clamp(1, MAX_STREAMED_QUERY_PAGES);
+        self.max_pages = Some(max_pages);
         self
     }
 
@@ -3297,68 +3306,101 @@ impl<'a> NamedQueryPageStream<'a> {
         self.pages_emitted
     }
 
-    /// Pinned snapshot `application_head` established by the first page.
+    /// Snapshot head established by the first page.
     #[must_use]
     pub const fn pinned_application_head(&self) -> Option<u64> {
-        self.pinned_head
+        match self.pinned {
+            Some((_, head)) => Some(head),
+            None => None,
+        }
     }
 
-    /// Fetches the next bounded page in the cursor chain, or `Ok(None)` when complete.
-    pub async fn next_page(&mut self) -> Result<Option<NamedQueryResult>, ApplicationClientError> {
+    async fn next_wire(
+        &mut self,
+    ) -> Result<Option<app_v1::ExecuteQueryResponse>, ApplicationClientError> {
         if self.exhausted {
             return Ok(None);
         }
-        if self.pages_emitted >= self.max_pages {
+        let bound = self.max_pages.unwrap_or(MAX_STREAMED_QUERY_PAGES);
+        if bound > MAX_STREAMED_QUERY_PAGES || self.pages_emitted >= bound {
             self.exhausted = true;
             return Err(ApplicationClientError::InvalidInput);
         }
-        let mut request = self.base_query.clone();
-        if self.pages_emitted > 0 {
-            request.cursor = self.next_cursor.clone();
-            if let Some(pinned_head) = self.pinned_head {
-                request.minimum_application_head = Some(
-                    request
-                        .minimum_application_head
-                        .map_or(pinned_head, |min| min.max(pinned_head)),
-                );
-            }
-        }
-        let page = match &mut self.client {
-            NamedQueryStreamClient::Stable(client) => {
-                client.execute_named_query(request, self.metadata).await?
-            }
-            NamedQueryStreamClient::Direct(client) => {
-                client
-                    .execute_named_application_query(request, self.metadata)
-                    .await?
+        let request = match &mut self.request {
+            Ok(request) => request.clone(),
+            Err(error) => {
+                self.exhausted = true;
+                return Err(std::mem::replace(
+                    error,
+                    ApplicationClientError::InvalidInput,
+                ));
             }
         };
-        if let Some(expected_identity) = &self.pinned_identity {
-            if &page.identity != expected_identity
-                || self.pinned_head != Some(page.application_head)
-            {
-                self.exhausted = true;
-                return Err(ApplicationClientError::InvalidResponse);
-            }
-        } else {
-            self.pinned_identity = Some(page.identity.clone());
-            self.pinned_head = Some(page.application_head);
+        match &mut self.client {
+            NamedQueryStreamClient::Stable(client) => client
+                .route_named_query(request, self.metadata, &mut self.origin)
+                .await
+                .map(Some),
+            NamedQueryStreamClient::Direct(client) => client
+                .execute_named_application_query_wire(request, self.metadata)
+                .await
+                .map(Some),
         }
-        self.pages_emitted = self.pages_emitted.saturating_add(1);
-        match page.next_cursor.clone() {
-            Some(cursor) => {
-                self.next_cursor = Some(cursor);
-            }
-            None => {
-                self.next_cursor = None;
-                self.exhausted = true;
-            }
+    }
+
+    fn advance(
+        &mut self,
+        identity: &QueryResponseIdentity,
+        head: u64,
+        next: Option<&str>,
+    ) -> Result<(), ApplicationClientError> {
+        let request = self
+            .request
+            .as_mut()
+            .map_err(|_| ApplicationClientError::InvalidInput)?;
+        if self
+            .pinned
+            .as_ref()
+            .is_some_and(|(id, expected)| id != identity || *expected != head)
+            || request
+                .minimum_application_head
+                .is_some_and(|floor| head < floor)
+            || next.is_some_and(|token| {
+                token.is_empty() || head == 0 || Some(token) == request.cursor.as_deref()
+            })
+        {
+            self.exhausted = true;
+            return Err(ApplicationClientError::InvalidResponse);
         }
+        if self.pinned.is_none() {
+            self.pinned = Some((identity.clone(), head));
+        }
+        self.pages_emitted += 1;
+        request.cursor = next.map(str::to_owned);
+        request.minimum_application_head = Some(head);
+        self.exhausted = next.is_none();
+        Ok(())
+    }
+
+    /// Fetches one bounded page, or returns Ok(None) after the final page.
+    pub async fn next_page(&mut self) -> Result<Option<NamedQueryResult>, ApplicationClientError> {
+        let (response, captured) = with_client_wire_carrier(self.next_wire()).await;
+        let Some(response) = response? else {
+            return Ok(None);
+        };
+        let page = raise_query_result_from_client_wire(response, captured)?;
+        self.advance(
+            &page.identity,
+            page.application_head,
+            page.next_cursor.as_deref(),
+        )?;
         Ok(Some(page))
     }
 
-    /// Collects all remaining pages up to the configured page bound.
+    /// Collects all remaining pages. Requires an explicit `with_max_pages`
+    /// budget and fails if the complete stream exceeds it.
     pub async fn collect_pages(mut self) -> Result<Vec<NamedQueryResult>, ApplicationClientError> {
+        self.max_pages.ok_or(ApplicationClientError::InvalidInput)?;
         let mut pages = Vec::new();
         while let Some(page) = self.next_page().await? {
             pages.push(page);
@@ -3367,108 +3409,69 @@ impl<'a> NamedQueryPageStream<'a> {
     }
 }
 
-/// Bounded multi-page continuation stream over a generated query (`ADR-0339`).
+/// Typed cursor stream sharing the named stream's routing, budget and snapshot.
 pub struct GeneratedQueryPageStream<'a, Q> {
-    client: &'a mut StableApplicationClient,
-    query: Q,
-    options: QueryOptions,
-    metadata: &'a CallMetadata,
-    pinned_identity: Option<QueryResponseIdentity>,
-    pinned_head: Option<u64>,
-    next_cursor: Option<String>,
-    pages_emitted: u32,
-    max_pages: u32,
-    exhausted: bool,
+    inner: NamedQueryPageStream<'a>,
+    decoder: std::marker::PhantomData<fn() -> Q>,
 }
 
-impl<'a, Q: GeneratedQuery + Clone> GeneratedQueryPageStream<'a, Q> {
+impl<'a, Q: GeneratedQuery> GeneratedQueryPageStream<'a, Q> {
     fn new(
-        client: &'a mut StableApplicationClient,
+        client: NamedQueryStreamClient<'a>,
         query: Q,
         options: QueryOptions,
         metadata: &'a CallMetadata,
     ) -> Self {
-        let initial_cursor = options.cursor.clone();
+        // Lower once. A generated parameter may itself carry the initial
+        // cursor, which subsequent server cursors replace.
         Self {
-            client,
-            query,
-            options,
-            metadata,
-            pinned_identity: None,
-            pinned_head: None,
-            next_cursor: initial_cursor,
-            pages_emitted: 0,
-            max_pages: MAX_STREAMED_QUERY_PAGES,
-            exhausted: false,
+            inner: NamedQueryPageStream::new(client, query.named_query(options), metadata),
+            decoder: std::marker::PhantomData,
         }
     }
 
-    /// Bounds the maximum number of pages this stream will yield (clamped to `1..=MAX_STREAMED_QUERY_PAGES`).
+    /// Sets the same total budget as [NamedQueryPageStream::with_max_pages].
     #[must_use]
     pub fn with_max_pages(mut self, max_pages: u32) -> Self {
-        self.max_pages = max_pages.clamp(1, MAX_STREAMED_QUERY_PAGES);
+        self.inner = self.inner.with_max_pages(max_pages);
         self
     }
 
     /// Number of pages yielded so far.
     #[must_use]
     pub const fn pages_emitted(&self) -> u32 {
-        self.pages_emitted
+        self.inner.pages_emitted()
     }
 
-    /// Pinned snapshot `application_head` established by the first page.
+    /// Snapshot head established by the first page.
     #[must_use]
     pub const fn pinned_application_head(&self) -> Option<u64> {
-        self.pinned_head
+        self.inner.pinned_application_head()
     }
 
-    /// Fetches the next bounded typed page in the cursor chain, or `Ok(None)` when complete.
+    /// Fetches one typed page, or returns Ok(None) after the final page.
     pub async fn next_page(
         &mut self,
     ) -> Result<Option<TypedQueryResult<Q::Output>>, ApplicationClientError> {
-        if self.exhausted {
+        let Some(response) = self.inner.next_wire().await? else {
             return Ok(None);
-        }
-        if self.pages_emitted >= self.max_pages {
-            self.exhausted = true;
-            return Err(ApplicationClientError::InvalidInput);
-        }
-        let mut page_options = self.options.clone();
-        if self.pages_emitted > 0 {
-            page_options.cursor = self.next_cursor.clone();
-        }
-        let page = self
-            .client
-            .execute_generated_query(self.query.clone(), page_options, self.metadata)
-            .await?;
-        if let Some(expected_identity) = &self.pinned_identity {
-            if &page.identity != expected_identity
-                || self.pinned_head != Some(page.application_head)
-            {
-                self.exhausted = true;
-                return Err(ApplicationClientError::InvalidResponse);
-            }
-        } else {
-            self.pinned_identity = Some(page.identity.clone());
-            self.pinned_head = Some(page.application_head);
-        }
-        self.pages_emitted = self.pages_emitted.saturating_add(1);
-        match page.next_cursor.clone() {
-            Some(cursor) => {
-                self.next_cursor = Some(cursor);
-            }
-            None => {
-                self.next_cursor = None;
-                self.exhausted = true;
-            }
-        }
+        };
+        let page = decode_generated_page::<Q>(response)?;
+        self.inner.advance(
+            &page.identity,
+            page.application_head,
+            page.next_cursor.as_deref(),
+        )?;
         Ok(Some(page))
     }
 
-    /// Collects all remaining typed pages up to the configured page bound.
+    /// Collects all remaining typed pages within an explicit `with_max_pages` budget.
     pub async fn collect_pages(
         mut self,
     ) -> Result<Vec<TypedQueryResult<Q::Output>>, ApplicationClientError> {
+        self.inner
+            .max_pages
+            .ok_or(ApplicationClientError::InvalidInput)?;
         let mut pages = Vec::new();
         while let Some(page) = self.next_page().await? {
             pages.push(page);
@@ -3620,7 +3623,23 @@ impl RiffDbClient {
         query: NamedQuery,
         metadata: &'a CallMetadata,
     ) -> NamedQueryPageStream<'a> {
-        NamedQueryPageStream::new_direct(self, query, metadata)
+        NamedQueryPageStream::new(NamedQueryStreamClient::Direct(self), Ok(query), metadata)
+    }
+
+    /// Opens a typed cursor stream on this endpoint.
+    #[must_use]
+    pub fn stream_generated_query<'a, Q: GeneratedQuery>(
+        &'a mut self,
+        query: Q,
+        options: QueryOptions,
+        metadata: &'a CallMetadata,
+    ) -> GeneratedQueryPageStream<'a, Q> {
+        GeneratedQueryPageStream::new(
+            NamedQueryStreamClient::Direct(self),
+            query,
+            options,
+            metadata,
+        )
     }
 
     async fn execute_named_application_query_wire(
@@ -6367,6 +6386,7 @@ mod tests {
 
             let pages = client
                 .stream_named_query(base_query.clone(), &metadata)
+                .with_max_pages(3)
                 .collect_pages()
                 .await
                 .expect("stream all 3 pages");
@@ -6384,6 +6404,7 @@ mod tests {
                 .push_scripted_query(Ok(page_response(78, None)));
             let err = drifted_client
                 .stream_named_query(base_query, &metadata)
+                .with_max_pages(3)
                 .collect_pages()
                 .await
                 .expect_err("snapshot drift must fail closed");
