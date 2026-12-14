@@ -964,9 +964,15 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
     let held_path = held.to_str().unwrap().to_owned();
     let environment = [("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())];
     voters.form(&environment, deadline).await;
-    // The quorum-acknowledged write the designee must hold.
+    // The quorum-acknowledged write the designee must hold; wait for both
+    // survivors to hold the primary's tail before killing node 1 so the other
+    // survivor deterministically starts at the anchor's predecessor tail and
+    // crosses the `Fork` anchor in place.
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     assert!(!acknowledged.replayed);
+    let written = acknowledged.commit_sequence.expect("a committed write");
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    super::fences::followers_hold_primary_tail(&voters, deadline).await;
     voters.kill(1);
 
     let (designee, _) = await_designee(&voters, None, deadline);
@@ -1083,6 +1089,122 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
             .map(|head| head.get())
             >= fresh.commit_sequence,
         "the re-attached follower holds every released commit"
+    );
+}
+
+/// WP-1034 / ADR-0387: when a survivor is behind the designee's `Fork` anchor
+/// (it never applied the quorum-acknowledged write before the primary died),
+/// its open is refused `BehindForkAnchor` and enters the rebuild transition.
+/// While held before rebuild (and before the generation stops), its read
+/// publication stays intact and a manual `PromoteFollower` still returns the
+/// typed `AuthorizationDenied(UseControlPlanePromotion)` refusal rather than
+/// `DetailsFree(EmergencyInternal)`.
+// req: CPC-028, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_promotion_on_a_follower_behind_a_fork_anchor_is_refused_as_control_plane_owned() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(45).await;
+    let held = voters.fixture.root().join("behind-crossing.hold");
+    std::fs::write(&held, b"").unwrap();
+    let held_path = held.to_str().unwrap().to_owned();
+    let stream = voters.fixture.root().join("behind-stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    voters
+        .form_each(
+            &[],
+            [
+                &[("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())],
+                &[
+                    ("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str()),
+                    ("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str()),
+                ],
+            ],
+            deadline,
+        )
+        .await;
+
+    // Hold node 3's stream so only node 2 acknowledges `0x72` before node 1
+    // dies. Node 2 is therefore designated at `0x72`, leaving node 3 behind
+    // the Fork anchor when it connects to node 2.
+    std::fs::write(&stream, b"").unwrap();
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    assert!(!acknowledged.replayed);
+    let written = acknowledged.commit_sequence.expect("a committed write");
+    super::fences::line_of(voters.node(3), "stream-held\t", deadline);
+    assert!(
+        super::fences::applied_on(&voters, 3).await < Some(written),
+        "node 3 stayed behind the anchor commit"
+    );
+    voters.kill(1);
+
+    let (designee, _) = await_designee(&voters, None, deadline);
+    assert_eq!(designee, 2, "node 2 holds the quorum-acknowledged write");
+    // Release node 3's held frame only after node 2 is designated at a higher
+    // epoch: node 3 refuses the stale frame, reconnects to node 2 behind its
+    // `Fork` anchor, and pauses at `crossing-held`.
+    std::fs::remove_file(&stream).unwrap();
+    expect_line(
+        voters.node(3),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
+
+    // An operator promotion on node 3 while held at `BehindForkAnchor` must
+    // still answer the typed control-plane-owned refusal, never EmergencyInternal.
+    let mut client = voters.fixture.client(name(3)).await;
+    let refused = client
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: fresh_request_id(),
+                operation_id: fresh_request_id(),
+                fence_operation_id: fresh_request_id(),
+                target: Some(follower_target(voters.lineage, HOLDS[1])),
+                registration_generation: 1,
+                lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
+            },
+            &voters.admin,
+        )
+        .await
+        .expect_err("a control plane owns promotion");
+    let riffdb_client_rust::ClientError::Public(refused) = refused else {
+        panic!("expected a typed public refusal, got: {refused:?}")
+    };
+    assert_eq!(
+        refused.kind(),
+        riffdb_errors::PublicErrorKind::AuthorizationDenied
+    );
+    assert_eq!(
+        refused.operator_remedy(),
+        Some(riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion)
+    );
+    drop(client);
+
+    // Releasing the hold lets node 3 rebuild and re-attach in node 2's
+    // incarnation with every released commit.
+    std::fs::remove_file(&held).unwrap();
+    let retried = released_on(&voters, 2, 0x72, deadline).await;
+    assert!(retried.replayed);
+    let fresh = released_on(&voters, 2, 0x74, deadline).await;
+    assert!(!fresh.replayed);
+    voters.stop(3);
+    voters.stop(2);
+
+    let lineage = assert_promoted_once(&voters, 2);
+    let history = super::oracle::follower(&voters.fixture.database(name(3)))
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        history.lineage().history_incarnation(),
+        lineage.history_incarnation()
+    );
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .map(|head| head.get())
+            >= fresh.commit_sequence
     );
 }
 

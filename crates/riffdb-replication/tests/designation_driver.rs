@@ -726,3 +726,216 @@ async fn a_dead_latest_designee_still_leaves_a_local_fork_to_an_operator() {
         node.stop(&net).await;
     }
 }
+
+/// WP-1034 / ADR-0387: an operator promotion that takes its serving follower
+/// generation offline for longer than `lease_duration` must not be handed over
+/// by `hand_over_unserved()` while promotion is still in flight.
+// req: REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_promotion_taking_its_generation_offline_is_not_handed_over_while_in_flight() {
+    use riffdb_replication::ControlPromotionInitiator;
+    use riffdb_storage_api::AuditPrincipalV1;
+    use riffdb_types::{ActorId, ActorKind, CapabilityId, ServiceIngressKindV1};
+    use std::num::NonZeroU64;
+
+    struct OfflinePromoteDesignee {
+        data: Arc<DataPlane>,
+        plane: Mutex<Option<Arc<ControlPlane>>>,
+        vote: Arc<riffdb_commit::ControlVoteCell>,
+        release: Arc<Semaphore>,
+        entered: mpsc::UnboundedSender<u64>,
+    }
+
+    impl ControlFrontierSource for OfflinePromoteDesignee {
+        fn frontier(&self) -> Option<ControlFrontierPosition> {
+            self.data.head()
+        }
+    }
+
+    impl ControlDesignee for OfflinePromoteDesignee {
+        fn drain(
+            &self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<ControlFrontierPosition>> + Send + '_>,
+        > {
+            self.data.drain()
+        }
+
+        fn step(
+            &self,
+            cluster: riffdb_storage_api::control_store::ControlClusterIdV1,
+            designation: ControlDesignatePrimaryV1,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+            self.data.step(cluster, designation)
+        }
+
+        fn promote(
+            &self,
+            _: riffdb_storage_api::control_store::ControlClusterIdV1,
+            designation: ControlDesignatePrimaryV1,
+            reports: BTreeMap<ControlNodeIdV1, ControlReportDigestInputV1>,
+            _: ControlPromotionInitiator,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+            let plane = self
+                .plane
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let vote = Arc::clone(&self.vote);
+            let release = Arc::clone(&self.release);
+            let entered = self.entered.clone();
+            let data = Arc::clone(&self.data);
+            Box::pin(async move {
+                // Mirror `daemon_promotion_designated::take_offline`: dropping
+                // the follower generation's binding marks the node unserved.
+                if let Some(plane) = plane.as_ref() {
+                    plane.set_generation_serving(false);
+                }
+                let _ = entered.send(designation.epoch.get());
+                if release.acquire().await.is_err() {
+                    return false;
+                }
+                // Mirror `freeze_for_designation`: a moved persisted vote
+                // refuses the promotion (`VoteMoved`).
+                if vote.epoch() != Some(designation.epoch) {
+                    return false;
+                }
+                if let Some(plane) = plane.as_ref() {
+                    plane.set_generation_serving(true);
+                }
+                data.promoted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((designation, reports));
+                true
+            })
+        }
+    }
+
+    let net = Net::default();
+    let cfg = config();
+    let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
+    form_group_with(&net, &mut nodes, cfg, init_with(local())).await;
+    let mut data = (0..3)
+        .map(|_| Arc::new(DataPlane::default()))
+        .collect::<Vec<_>>();
+    for plane in &data {
+        plane.set(BASE, 10, 3);
+    }
+    let mut designees = Vec::with_capacity(3);
+    let mut entered_rx = Vec::with_capacity(3);
+    let mut releases = Vec::with_capacity(3);
+    for (node, plane_data) in nodes.iter().zip(&data) {
+        let release = Arc::new(Semaphore::new(0));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let designee = Arc::new(OfflinePromoteDesignee {
+            data: Arc::clone(plane_data),
+            plane: Mutex::new(net.plane(node.id())),
+            vote: node.vote.clone(),
+            release: Arc::clone(&release),
+            entered: tx,
+        });
+        node.plane().attach_frontier_source(designee.clone());
+        node.plane().start_designation(designee.clone());
+        designees.push(designee);
+        entered_rx.push(rx);
+        releases.push(release);
+    }
+
+    let primary = first_primary(&nodes).await;
+    nodes.rotate_left(primary);
+    data.rotate_left(primary);
+    designees.rotate_left(primary);
+    entered_rx.rotate_left(primary);
+    releases.rotate_left(primary);
+
+    let first_term = nodes[0].plane().applied().designation_log_id.unwrap().term;
+    let first_epoch = nodes[0].plane().applied().designation.unwrap().epoch.get();
+    for plane in &data {
+        plane.set(first_epoch, 11, 4);
+    }
+    // Release node 0's extra Arc<ControlPlane> before stopping it.
+    *designees[0]
+        .plane
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    nodes[0].stop(&net).await;
+
+    let (_, attempt) = first_outcome(&[nodes[1].plane(), nodes[2].plane()], first_term).await;
+    assert_eq!(
+        attempt,
+        riffdb_replication::ControlDesignationAttempt::Operator
+    );
+    let leader_idx = if nodes[1].plane().is_leader() { 1 } else { 2 };
+    let leader_id = nodes[leader_idx].id();
+    let leader_plane = net.plane(leader_id).expect("leader plane");
+
+    let operator = ControlPromotionInitiator::Operator {
+        principal: AuditPrincipalV1::new(
+            ActorId::new("wp1034-operator").unwrap(),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(9, [0x44; 10]).unwrap(),
+            NonZeroU64::MIN,
+        ),
+        ingress: ServiceIngressKindV1::Grpc,
+    };
+    let promote_task =
+        tokio::spawn(async move { leader_plane.promote(leader_id, true, operator).await });
+
+    // Wait on the explicit barrier until `promote()` has called `set_serving(false)`.
+    let designated_epoch = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        entered_rx[leader_idx].recv(),
+    )
+    .await
+    .expect("operator promotion reached offline phase")
+    .expect("channel open");
+
+    // Hold past `lease_duration` + multiple `driver::run` ticks so
+    // `hand_over_unserved()` is guaranteed to run while promotion is offline.
+    // This is a bounded negative-property window (proving no handover occurs).
+    tokio::time::sleep(cfg.lease_duration * 2 + cfg.election_timeout_min).await;
+
+    releases[leader_idx].add_permits(1);
+    let outcome = promote_task.await.expect("promote task joined");
+    assert_eq!(
+        outcome,
+        Ok(()),
+        "operator promotion must not be aborted by hand_over_unserved while offline"
+    );
+    assert_eq!(
+        nodes[leader_idx]
+            .vote
+            .epoch()
+            .map(riffdb_types::LeadershipEpochV1::get),
+        Some(designated_epoch),
+        "leader's vote stayed at its designated epoch"
+    );
+    assert!(
+        nodes[leader_idx].plane().is_leader(),
+        "leader retained leadership across offline promotion"
+    );
+
+    // Positive control: once promotion is NOT in flight, a genuinely unserved
+    // leader still hands leadership over after `lease_duration` (ADR-0393
+    // Amendment 1 decision 6(d)).
+    let other_idx = 3 - leader_idx;
+    nodes[leader_idx].plane().set_generation_serving(false);
+    eventually("unserved leader hands over when not promoting", || {
+        nodes[other_idx]
+            .plane
+            .as_ref()
+            .is_some_and(|plane| plane.is_leader())
+    })
+    .await;
+
+    for designee in &designees {
+        *designee
+            .plane
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}

@@ -140,6 +140,64 @@ impl<S> fmt::Debug for ServerCredentialAuthenticator<S> {
     }
 }
 
+/// Follower-side credential authenticator that pins the live
+/// `FollowerReadSnapshots` once per call and maps a withdrawn publication to
+/// `AuthenticationFailure::Unavailable` (`PublicError::storage_unavailable()`)
+/// rather than letting `CapabilityAuthenticator` report `StorageErrorKind::Unavailable`
+/// as `AuthenticationFailure::Internal` (`EmergencyInternal`).
+pub(crate) struct FollowerCredentialAuthenticator {
+    reads: crate::replication_bootstrap::FollowerReadSnapshots,
+    keys: Arc<CapabilityDigestKeyProvider>,
+    clock: ServerAuthenticationClock,
+    telemetry: Arc<dyn AuthenticationTelemetry>,
+}
+
+impl FollowerCredentialAuthenticator {
+    pub(crate) fn new(
+        reads: crate::replication_bootstrap::FollowerReadSnapshots,
+        keys: Arc<CapabilityDigestKeyProvider>,
+        clock: ServerAuthenticationClock,
+        telemetry: Arc<dyn AuthenticationTelemetry>,
+    ) -> Self {
+        Self {
+            reads,
+            keys,
+            clock,
+            telemetry,
+        }
+    }
+}
+
+impl CredentialAuthenticator for FollowerCredentialAuthenticator {
+    fn authenticate(
+        &self,
+        credential: OpaqueCredential<'_>,
+        context: &AuthenticationContext,
+    ) -> Result<AuthenticatedPrincipal, AuthenticationFailure> {
+        let view = self
+            .reads
+            .latest()
+            .map_err(|_| AuthenticationFailure::Unavailable)?;
+        let authenticator = CapabilityAuthenticator::new(
+            view.snapshot(),
+            self.keys.as_ref(),
+            &self.clock,
+            self.telemetry.as_ref(),
+        );
+        let result = CredentialAuthenticator::authenticate(&authenticator, credential, context);
+        if result.is_ok() {
+            crate::connection_auth::mark_active_connection_authenticated();
+        }
+        result
+    }
+}
+
+impl fmt::Debug for FollowerCredentialAuthenticator {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FollowerCredentialAuthenticator([REDACTED])")
+    }
+}
+
 /// Owns the trusted boundary needed to rebuild current authorization on every call.
 pub(crate) struct ServerCurrentPolicyPort<S = SharedRedbOperationalPorts> {
     port_id: u64,

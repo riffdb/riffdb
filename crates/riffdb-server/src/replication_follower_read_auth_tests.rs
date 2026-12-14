@@ -1,5 +1,5 @@
 //! Real source capability transitions through the completed-prefix publication.
-// req: REP-002, REP-003, PERF-007
+// req: REP-002, REP-003, REP-005, PERF-007
 use super::*;
 use crate::auth_adapters::{ServerCredentialAuthenticator, ServerCurrentPolicyPort};
 use crate::clocks::ProductionWallClocks;
@@ -369,6 +369,22 @@ async fn follower_authentication_rechecks_published_capabilities_and_withdraws_o
         lifecycle
             .admit_authenticated(ServiceOperationV1::GetActiveContract)
             .is_none()
+    );
+    // WP-1034: between follower read withdrawal and `lifecycle.stop()`, the
+    // route exposes no security context and direct follower authentication
+    // maps withdrawn reads to `Unavailable`, never `Internal` / EmergencyInternal.
+    assert!(lifecycle.security_context().is_none());
+    assert_eq!(
+        mcp.authenticator
+            .authenticate(OpaqueCredential::new(&token), &mcp.authentication),
+        Err(AuthenticationFailure::Unavailable)
+    );
+    assert_eq!(
+        grpc.get_active_contract(grpc_request())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
     );
     drop(service);
     graph.shutdown().await.unwrap();

@@ -240,6 +240,11 @@ async fn a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt(
     let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare_with(0x84, false).await;
     let (designee, written, lost) = diverged(&mut voters, &[], deadline).await;
+    // Stop node 1's probe loop while asserting the unconsumed permission and
+    // `InProgress` refusal, so node 1 cannot consume the permission between
+    // the grant and the second request (matching the kill-and-restart proof
+    // below).
+    voters.kill(1);
     let request = fresh_request_id();
     let status = rebootstrap(&voters, designee, 1, request.clone())
         .await
@@ -264,9 +269,10 @@ async fn a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt(
         rebootstrap(&voters, designee, 99, fresh_request_id()).await,
         Err(v1::ClusterRefusal::UnknownMember)
     );
-    // Node 1's next open consumes the permission and is told to truncate.
-    // Its suffix carries a mutation, so it rebuilds whole (decision 10.4,
-    // Amendment 10 decision 4), never in place.
+    // Restart node 1: its next open consumes the permission and is told to
+    // truncate. Its suffix carries a mutation, so it rebuilds whole (decision
+    // 10.4, Amendment 10 decision 4), never in place.
+    voters.start(1, &[]);
     let seen = observe_until(
         &voters,
         "rebuilt",
@@ -689,4 +695,156 @@ async fn a_permission_survives_its_primary_designated_again_after_its_own_hand_o
         1,
         "exactly one permission record"
     );
+}
+
+/// WP-1034 / ADR-0387: an operator accepted-loss promotion under local
+/// acknowledgement whose offline drain/open phase exceeds `lease_duration`
+/// (1,500 ms in the daemon fixture) must not be handed over mid-promotion by
+/// `hand_over_unserved()`, which previously moved the designee's vote and
+/// surfaced `OutcomeUnknown`.
+// req: REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_loss_promotion_held_offline_past_the_lease_still_succeeds() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0x8c, false).await;
+    let hold = voters.fixture.root().join("offline-lease.hold");
+    std::fs::write(&hold, b"").unwrap();
+    let edge_hold = format!("live-offline:{}", hold.to_str().unwrap());
+    let survivors = [("RIFFDB_TEST_EDGE_HOLD", edge_hold.as_str())];
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    let written = acknowledged.commit_sequence.unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    super::fences::followers_hold_primary_tail(&voters, deadline).await;
+    voters.kill(1);
+    voters.kill(2);
+    voters.kill(3);
+    voters.start(2, &survivors);
+    voters.start(3, &survivors);
+
+    let designee = super::promote::await_operator(&voters, deadline);
+    let designated = {
+        let promote_future = super::promote::promote(&voters, designee, designee, true);
+        tokio::pin!(promote_future);
+
+        // Wait on the explicit daemon hook until `take_offline` has run and
+        // dropped the follower's control-graph binding (`set_serving(false)`),
+        // polling the in-flight RPC concurrently so the server receives it.
+        let mut held_seen = false;
+        let mut held_since: Option<Instant> = None;
+        let hold_window = Duration::from_millis(3_500);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for held offline promotion"
+            );
+            if !held_seen {
+                match super::failover::seen(voters.node(designee), Duration::from_millis(20)) {
+                    super::failover::Seen::Line(line)
+                        if line.starts_with(&format!("{OBSERVED}\tedge-held\tlive-offline\t")) =>
+                    {
+                        held_seen = true;
+                        held_since = Some(Instant::now());
+                    }
+                    super::failover::Seen::Exited => panic!("designee exited during hold"),
+                    _ => {}
+                }
+            } else if let Some(since) = held_since
+                && since.elapsed() >= hold_window
+                && hold.exists()
+            {
+                std::fs::remove_file(&hold).unwrap();
+            }
+            tokio::select! {
+                biased;
+                result = &mut promote_future => {
+                    assert!(
+                        held_seen && !hold.exists(),
+                        "the promotion must have held at live-offline past the lease before completing"
+                    );
+                    break result;
+                }
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    };
+    let designated =
+        designated.expect("the accepted-loss promotion succeeds across the offline hold");
+    assert_eq!(designated.designated_node_id, designee);
+
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(!fresh.replayed);
+    let other = 5 - designee;
+    voters.stop(other);
+    voters.stop(designee);
+}
+
+/// WP-1034 / ADR-0410 Amendment 8 decisions 10.1-10.2: reproduces why leaving
+/// a diverged node's probe loop running raced `InProgress` under load. While
+/// the permission is unconsumed (node 1 stopped), a replay answers `Ok` and a
+/// second fresh request deterministically answers `InProgress`. Once node 1
+/// starts and consumes the permission (`deposed-answer\ttruncate`), the
+/// original request still replays `Ok`, the permission is removed from
+/// `Active`, and a fresh request is no longer refused `InProgress`.
+// req: CPC-011, CPC-019, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebootstrap_permission_is_in_progress_until_consumed_by_the_diverged_member() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0x8d, false).await;
+    let (designee, _, _) = diverged(&mut voters, &[], deadline).await;
+    voters.kill(1);
+
+    let first_request = fresh_request_id();
+    let status = rebootstrap(&voters, designee, 1, first_request.clone())
+        .await
+        .expect("the designated primary permits node 1");
+    assert_eq!(
+        rebootstrap(&voters, designee, 1, first_request.clone()).await,
+        Ok(status.clone()),
+        "replaying an unconsumed permission answers as done"
+    );
+    assert_eq!(
+        rebootstrap(&voters, designee, 1, fresh_request_id()).await,
+        Err(v1::ClusterRefusal::InProgress),
+        "a fresh request while the permission is unconsumed is refused InProgress"
+    );
+
+    // Let node 1 start and consume the permission; once `deposed-answer\ttruncate`
+    // is observed, the `DiscardSuffix` receipt has committed and removed node 1
+    // from `Active`.
+    voters.start(1, &[]);
+    let seen = observe_until(
+        &voters,
+        "rebuilt",
+        &[
+            "deposed-answer\tanchor",
+            "deposed-answer\tbehind",
+            "rebuild-refused",
+            "suffix-intent\tInPlace",
+        ],
+        deadline,
+    );
+    assert!(
+        seen.contains(&format!("{OBSERVED}\tdeposed-answer\ttruncate")),
+        "node 1 consumed the permission: {seen:?}"
+    );
+    assert_eq!(
+        rebootstrap(&voters, designee, 1, first_request).await,
+        Ok(status),
+        "the original request still replays after consumption"
+    );
+    // After consumption, `Active` no longer holds an outstanding permission
+    // for node 1, so a fresh request is accepted rather than refused `InProgress`
+    // (explaining the un-synchronized test race at rebootstrap.rs:253).
+    assert!(
+        rebootstrap(&voters, designee, 1, fresh_request_id())
+            .await
+            .is_ok(),
+        "once consumed, a fresh request is no longer refused InProgress"
+    );
+
+    let other = 5 - designee;
+    voters.stop(1);
+    voters.stop(other);
+    voters.stop(designee);
 }

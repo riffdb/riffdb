@@ -47761,6 +47761,54 @@ work_packages:
   standing_design_tests:
     interface_safety: No request, option or configuration is added; an internal error becomes the existing typed refusal.
     scale: The fix adds no per-request work beyond the existing control-plane ownership check.
+  closure:
+    status: complete
+    completed_at: '2026-12-13'
+    requirements_satisfied: [REP-005]
+    evidence: >-
+      All three load-triggered failures had distinct root causes and were
+      reproduced deterministically RED then verified GREEN with explicit hooks
+      and barriers: (1) failover::a_manual_promotion_on_a_follower_behind_a_fork_anchor_is_refused_as_control_plane_owned
+      reproduced DetailsFree(EmergencyInternal) RED on unpatched code via
+      RIFFDB_TEST_STREAM_HOLD + RIFFDB_TEST_CROSSING_HOLD when the non-designee
+      survivor received BehindForkAnchor on its first stream item and Attempt::drop
+      withdrew FollowerReadSnapshots before hold_fork_crossing() while
+      ProductionLifecycleRoute::security_context() still authenticated via
+      ServerCredentialAuthenticator<FollowerReadSnapshots> (mapping
+      StorageErrorKind::Unavailable to AuthenticationFailure::Internal), and
+      passed GREEN returning AuthorizationDenied(UseControlPlanePromotion);
+      replication_follower_read_auth_tests::follower_authentication_rechecks_published_capabilities_and_withdraws_on_close
+      reproduced the withdrawn-reads teardown window RED (security_context()
+      returned Some and authentication returned Internal instead of Unavailable)
+      and passed GREEN; (2) rebootstrap::a_rebootstrap_permission_is_in_progress_until_consumed_by_the_diverged_member
+      proved deterministically why leaving node 1's probe loop running in
+      a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt
+      allowed node 1 to consume permission #1 before rebootstrap.rs:253 checked
+      InProgress (while replay still answered Ok), and stopping node 1 across
+      the unconsumed-permission assertions makes InProgress deterministic;
+      (3) designation_driver::an_operator_promotion_taking_its_generation_offline_is_not_handed_over_while_in_flight
+      and rebootstrap::an_accepted_loss_promotion_held_offline_past_the_lease_still_succeeds
+      (via RIFFDB_TEST_EDGE_HOLD=live-offline) reproduced Err(Unavailable) /
+      PublicErrorKind::OutcomeUnknown RED at membership.rs:34 when driver::run's
+      hand_over_unserved() transferred leadership mid-promotion after
+      take_offline() dropped ControlGraphBinding (set_serving(false)), and both
+      passed GREEN (including the positive control that an unserved leader still
+      hands over once no promotion is in flight). All three originally flaky
+      tests passed 3/3 repeats alongside the new deterministic proofs.
+    decisions_taken:
+    - Add FollowerReceiver::keeps_publication_on_failure in crates/riffdb-server/src/replication_follower_receiver.rs so BehindForkAnchor under a control plane preserves the applier owner and live FollowerReadSnapshots across open, stream-read, and acknowledgement failure paths until the worker tears down for rebuild (matching offers_anchor).
+    - Guard ProductionLifecycleRoute::security_context() in crates/riffdb-server/src/lifecycle.rs against withdrawn follower reads (matching allows_operation()) and add FollowerCredentialAuthenticator in crates/riffdb-server/src/auth_adapters.rs (wired in follower_service.rs) so any concurrent FollowerReadSnapshots withdrawal during authentication maps to AuthenticationFailure::Unavailable (PublicError::storage_unavailable()) while real snapshot storage errors remain AuthenticationFailure::Internal.
+    - Add an RAII PromotingGuard backed by Binding::promoting (AtomicUsize) in crates/riffdb-replication/src/raft/mod.rs and acquire it in designate_ranked, promote_designated, and step_continued in driver.rs so hand_over_unserved() skips transferring leadership (checked both before collect_frontier_reports and before transfer_leadership) while a promotion/designation cutover is in flight, releasing automatically on completion, failure, cancellation, or unwind.
+    - Synchronize failover::a_fork_designee_promotes_after_its_primary_dies on applied_by_both + followers_hold_primary_tail before voters.kill(1) so it deterministically exercises in-place fork crossing, and stop node 1 across the unconsumed-permission InProgress assertions in rebootstrap::a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt (matching the kill-and-restart proof below it).
+    hazards: >-
+      No public handbook page changes because no request, contract, protocol,
+      configuration, or operator surface changed: an internal error on
+      control-plane-owned promotion and a spurious handover during offline
+      operator promotion now preserve the existing typed ADR-0387/ADR-0405/ADR-0410
+      answers. If an operator promotion stalls indefinitely in its offline phase,
+      hand_over_unserved() will wait until the promotion finishes, fails, or is
+      cancelled (the promotion itself remains bounded by daemon cutover/storage
+      timeouts and request deadlines).
 - id: WP-1035
   name: Decide whether hidden write volume may make a protected derived rebuild refuse
   tier: guarantee

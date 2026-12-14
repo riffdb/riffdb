@@ -17,6 +17,7 @@ mod types;
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -76,10 +77,25 @@ pub(crate) struct Binding {
     /// Whether a data generation serves on this node (ADR-0393 Amendment 1
     /// decision 5), and since when none has.
     serving: Mutex<Serving>,
+    /// Active in-flight designation/promotion executions on this leader.
+    /// While nonzero, `hand_over_unserved` must not transfer leadership away
+    /// because promotion itself takes the follower generation offline before
+    /// installing the new primary generation.
+    promoting: AtomicUsize,
     /// The voters that answered a frontier report in the latest term this
     /// node collected them in (Amendment 1 decision 6(b)).
     reporters: Mutex<(u64, BTreeSet<ControlNodeIdV1>)>,
     stopped: bool,
+}
+
+/// RAII guard tracking an in-flight promotion/designation cutover on this
+/// leader so `hand_over_unserved` does not preempt it while offline.
+pub(super) struct PromotingGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PromotingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// A node's serving generation, as its plane observes it.
@@ -370,6 +386,7 @@ impl Binding {
                 serving: false,
                 stopped_at: Some(tokio::time::Instant::now()),
             }),
+            promoting: AtomicUsize::new(0),
             reporters: Mutex::new((0, BTreeSet::new())),
             stopped: false,
         })
@@ -408,6 +425,19 @@ impl Binding {
     fn unserved_for(&self) -> Option<Duration> {
         let state = *self.serving.lock().unwrap_or_else(PoisonError::into_inner);
         (!state.serving).then(|| state.stopped_at.map_or(Duration::MAX, |at| at.elapsed()))
+    }
+
+    /// Marks an in-flight promotion/designation execution on this leader until
+    /// the returned guard drops (including on cancellation or unwind).
+    pub(super) fn begin_promotion(&self) -> PromotingGuard<'_> {
+        self.promoting.fetch_add(1, Ordering::AcqRel);
+        PromotingGuard(&self.promoting)
+    }
+
+    /// Whether this leader is currently executing a designation/promotion
+    /// cutover whose offline phase must not be preempted by `hand_over_unserved`.
+    pub(super) fn is_promoting(&self) -> bool {
+        self.promoting.load(Ordering::Acquire) > 0
     }
 
     /// Whether `voter` answered a frontier report in `term`.

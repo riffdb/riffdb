@@ -383,7 +383,7 @@ impl RunningFollowerService {
                     cleanup: None,
                 })?;
         }
-        let authenticator = Arc::new(ServerCredentialAuthenticator::new(
+        let authenticator = Arc::new(crate::auth_adapters::FollowerCredentialAuthenticator::new(
             reads.clone(),
             capability_keys.clone(),
             clocks.authentication(),

@@ -210,7 +210,7 @@ pub(super) async fn followers_acknowledge_primary_tail(
 }
 
 /// Reads `process`'s lines until one starts with `wanted`, returning it.
-fn line_of(process: &ChildProcessController, wanted: &str, deadline: Instant) -> String {
+pub(super) fn line_of(process: &ChildProcessController, wanted: &str, deadline: Instant) -> String {
     expect_line(process, &format!("{OBSERVED}\t{wanted}"), deadline)
 }
 

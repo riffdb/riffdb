@@ -414,6 +414,17 @@ impl FollowerReceiver {
             && error == Failure::Source(riffdb_service::ReplicationStreamErrorV3::StaleEpoch)
     }
 
+    /// Whether `error` on an open, stream read, or acknowledgement keeps the
+    /// local store and read publication intact: transient refusals, a
+    /// control-plane stale-epoch step, or `BehindForkAnchor` (whose worker
+    /// branch keeps the follower serving until it breaks out to restart and
+    /// rebuild, matching `offers_anchor`).
+    fn keeps_publication_on_failure(&self, error: Failure) -> bool {
+        transient(error)
+            || self.behind_a_step(error)
+            || (self.under_control_plane() && error == Failure::BehindForkAnchor)
+    }
+
     /// Reports, or clears, a source that keeps refusing this follower as
     /// behind its epoch step. A newly reported stall degrades the replication
     /// health component and writes one operational event; repeated reports
@@ -739,10 +750,7 @@ impl FollowerReceiver {
                         return Ok(None);
                     }
                     Opened::Failed(error) => {
-                        // Under a control plane a source's stale-epoch
-                        // refusal is a follower behind a step: it keeps its
-                        // store and reconnects (CPC-027).
-                        if transient(error) || self.behind_a_step(error) {
+                        if self.keeps_publication_on_failure(error) {
                             self.owner = Some(owner);
                             publication_attempt.complete();
                         }
@@ -890,12 +898,11 @@ impl FollowerReceiver {
             Ok(item) => item,
             Err(error) => {
                 // A failed network read has performed no local apply. Keep
-                // the exact durable writer only for the closed transient
-                // class and, under a control plane, a source's stale-epoch
-                // refusal mid-stream: the source moved to a later epoch or
-                // term, and this follower reconnects as one behind a step
-                // does at open (CPC-027).
-                if transient(error) || self.behind_a_step(error) {
+                // the exact durable writer and read publication for the
+                // closed transient class and, under a control plane, a
+                // stale-epoch step (CPC-027) or `BehindForkAnchor` (matching
+                // `offers_anchor` below).
+                if self.keeps_publication_on_failure(error) {
                     self.owner = Some(owner);
                     publication_attempt.complete();
                 }
@@ -1493,7 +1500,7 @@ impl FollowerReceiver {
         error: Failure,
         mut publication_attempt: reads::Attempt,
     ) -> Result<Option<Point>, Failure> {
-        if transient(error) || self.behind_a_step(error) {
+        if self.keeps_publication_on_failure(error) {
             self.owner = Some(owner);
             publication_attempt.complete();
         }

@@ -221,6 +221,7 @@ impl Binding {
         accepted_loss: bool,
         initiator: crate::ControlPromotionInitiator,
     ) -> Attempt {
+        let _promoting = self.begin_promotion();
         // The drain applies only frames this node already reported durable:
         // a head other than the reported one fails closed (decision 6a). The
         // designation is appended only after the drain returns (U11).
@@ -400,6 +401,7 @@ impl Binding {
         term: u64,
         designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
     ) -> Attempt {
+        let _promoting = self.begin_promotion();
         if designation.node_id != self.me {
             return Attempt::Failed;
         }
@@ -432,6 +434,7 @@ impl Binding {
         reports: BTreeMap<ControlNodeIdV1, ControlReportDigestInputV1>,
         initiator: crate::ControlPromotionInitiator,
     ) -> Attempt {
+        let _promoting = self.begin_promotion();
         let state = self.shared.state();
         let Some(designation) = state.designation.filter(|designation| {
             designation.node_id == self.me
@@ -498,16 +501,21 @@ impl Binding {
     /// driver asks again. It never starts a term itself. False when it is
     /// not due or found no reporter.
     pub(crate) async fn hand_over_unserved(&self) -> bool {
-        if self
-            .unserved_for()
-            .is_none_or(|unserved| unserved < self.lease_duration)
-            || self.leader_metrics().is_err()
-        {
+        let due = || {
+            !self.is_promoting()
+                && self
+                    .unserved_for()
+                    .is_some_and(|unserved| unserved >= self.lease_duration)
+        };
+        if !due() || self.leader_metrics().is_err() {
             return false;
         }
         let Ok(reports) = self.collect_frontier_reports(self.lease_duration).await else {
             return false;
         };
+        if !due() {
+            return false;
+        }
         let best = reports
             .iter()
             .filter(|(voter, _)| **voter != self.me)

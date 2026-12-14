@@ -617,6 +617,13 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
         {
             return None;
         }
+        if self
+            .follower
+            .get()
+            .is_some_and(|reads| reads.latest().is_err())
+        {
+            return None;
+        }
         let state = self.lock_state();
         if matches!(
             state.model.stage,
