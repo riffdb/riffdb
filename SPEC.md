@@ -11646,12 +11646,16 @@ matching under `OQ-025` through `OQ-030` remains a separate provider.
   and result-window budgets. The result window MUST NOT exceed the candidate
   ceiling. These are compiler-owned contract inputs, never request parameters.
 - `FTS-002`: The analyzer set MUST be `keyword_v1`, `standard_v1`, and (under
-  ADR-0339) `english_stem_v1`. `keyword_v1` emits the complete source value as
+  ADR-0339) `english_stem_v1`, with `english_stem_v2` added under ADR-0434.
+  `keyword_v1` emits the complete source value as
   exactly one term, including an empty value. `standard_v1` performs Unicode
   17.0.0 UAX #29 word segmentation and then applies ADR-0172's
   `unicode_fold_v1` separately to each emitted word. `english_stem_v1` applies
   `standard_v1` normalization followed by a deterministic pure-Rust Porter2
-  English stemmer. Analyzer output is deterministic, position preserving, and
+  English stemmer. Its tag 3 behavior remains frozen. `english_stem_v2`
+  (tag 4) applies the same segmentation and fold followed by the corrected
+  Porter2 rules in ADR-0434. Selecting it requires a new contract declaration
+  and a rebuilt index. Analyzer output is deterministic, position preserving, and
   versioned; an analyzer behavior change requires a new identity and a rebuild
   rather than an in-place upgrade.
 - `FTS-003`: The compiler MUST reject an empty or repeated source list,

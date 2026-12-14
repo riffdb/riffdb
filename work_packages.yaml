@@ -33706,7 +33706,7 @@ work_packages:
     prefiltering in long_pattern_v1, and UTF-8 bounded snippet extraction
     (extract_snippet_v1) for both providers.
   requirements: [QRY-001, QRY-002, PRJ-001, PRJ-004]
-  required_adrs: [ADR-0339, ADR-0173, ADR-0174]
+  required_adrs: [ADR-0339, ADR-0173, ADR-0174, ADR-0434]
   allowed_paths:
   - work_packages.yaml
   - adr/*.md
