@@ -307,3 +307,9 @@ name = "hidden_row_noninterference"
 path = "../../tests/grpc/hidden_row_noninterference.rs"
 harness = false
 required-features = ["test-fixtures"]
+
+[[test]]
+name = "stream_query_rpc"
+path = "../../tests/grpc/stream_query_rpc.rs"
+harness = false
+required-features = ["test-fixtures"]

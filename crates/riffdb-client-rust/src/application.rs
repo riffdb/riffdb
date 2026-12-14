@@ -3262,7 +3262,35 @@ fn decode_generated_page<Q: GeneratedQuery>(
     })
 }
 
-/// Bounded multi-page continuation stream over a named query (ADR-0339).
+/// Inclusive per-RPC page cap enforced by `ApplicationQueryService::StreamQuery` (`ADR-0436`).
+const MAX_STREAM_QUERY_RPC_PAGES: u32 = 256;
+
+struct ActiveNamedQueryStream {
+    expected_contract: ApplicationContract,
+    expected_name: String,
+    expected_module_hash: Option<[u8; 32]>,
+    expected_plan_hash: Option<[u8; 32]>,
+    rpc_pages_remaining: u32,
+    stream: tonic::Streaming<app_v1::ExecuteQueryResponse>,
+}
+
+struct LoweredNamedQueryRequest {
+    expected_contract: ApplicationContract,
+    expected_name: String,
+    expected_module_hash: Option<[u8; 32]>,
+    expected_plan_hash: Option<[u8; 32]>,
+    wire: app_v1::ExecuteQueryRequest,
+}
+
+struct OpenedNamedQueryStream {
+    expected_contract: ApplicationContract,
+    expected_name: String,
+    expected_module_hash: Option<[u8; 32]>,
+    expected_plan_hash: Option<[u8; 32]>,
+    stream: tonic::Streaming<app_v1::ExecuteQueryResponse>,
+}
+
+/// Bounded multi-page continuation stream over a named query (ADR-0339 / ADR-0436).
 pub struct NamedQueryPageStream<'a> {
     client: NamedQueryStreamClient<'a>,
     request: Result<NamedQuery, ApplicationClientError>,
@@ -3272,6 +3300,8 @@ pub struct NamedQueryPageStream<'a> {
     pages_emitted: u32,
     max_pages: Option<u32>,
     exhausted: bool,
+    active_stream: Option<ActiveNamedQueryStream>,
+    unary_fallback: bool,
 }
 
 impl<'a> NamedQueryPageStream<'a> {
@@ -3289,6 +3319,8 @@ impl<'a> NamedQueryPageStream<'a> {
             pages_emitted: 0,
             max_pages: None,
             exhausted: false,
+            active_stream: None,
+            unary_fallback: false,
         }
     }
 
@@ -3315,6 +3347,42 @@ impl<'a> NamedQueryPageStream<'a> {
         }
     }
 
+    async fn poll_active_stream(
+        &mut self,
+    ) -> Result<Option<app_v1::ExecuteQueryResponse>, ApplicationClientError> {
+        let Some(active) = self.active_stream.as_mut() else {
+            return Ok(None);
+        };
+        match active.stream.message().await {
+            Ok(Some(response)) => {
+                validate_query_response_identity(
+                    &response,
+                    &active.expected_contract,
+                    &active.expected_name,
+                    active.expected_module_hash,
+                    active.expected_plan_hash,
+                )?;
+                active.rpc_pages_remaining = active.rpc_pages_remaining.saturating_sub(1);
+                if active.rpc_pages_remaining == 0 {
+                    self.active_stream = None;
+                }
+                Ok(Some(response))
+            }
+            Ok(None) => {
+                self.active_stream = None;
+                self.exhausted = true;
+                Err(ApplicationClientError::InvalidResponse)
+            }
+            Err(status) => {
+                self.active_stream = None;
+                self.exhausted = true;
+                Err(ApplicationClientError::from(
+                    RiffDbClient::map_stream_query_status(status),
+                ))
+            }
+        }
+    }
+
     async fn next_wire(
         &mut self,
     ) -> Result<Option<app_v1::ExecuteQueryResponse>, ApplicationClientError> {
@@ -3322,9 +3390,13 @@ impl<'a> NamedQueryPageStream<'a> {
             return Ok(None);
         }
         let bound = self.max_pages.unwrap_or(MAX_STREAMED_QUERY_PAGES);
-        if bound > MAX_STREAMED_QUERY_PAGES || self.pages_emitted >= bound {
+        if bound == 0 || bound > MAX_STREAMED_QUERY_PAGES || self.pages_emitted >= bound {
+            self.active_stream = None;
             self.exhausted = true;
             return Err(ApplicationClientError::InvalidInput);
+        }
+        if self.active_stream.is_some() {
+            return self.poll_active_stream().await;
         }
         let request = match &mut self.request {
             Ok(request) => request.clone(),
@@ -3336,6 +3408,70 @@ impl<'a> NamedQueryPageStream<'a> {
                 ));
             }
         };
+        if !self.unary_fallback {
+            let rpc_max_pages = (bound - self.pages_emitted).min(MAX_STREAM_QUERY_RPC_PAGES);
+            let opened = match &mut self.client {
+                NamedQueryStreamClient::Direct(client) => client
+                    .open_named_application_query_stream_wire(
+                        request.clone(),
+                        rpc_max_pages,
+                        self.metadata,
+                    )
+                    .await
+                    .map(Some),
+                NamedQueryStreamClient::Stable(client) => {
+                    if client.topology.is_none() {
+                        let mut active = client.peer_client();
+                        if active.scripted.is_none() {
+                            let deadline = Instant::now()
+                                .checked_add(client.request_timeout)
+                                .map_or(self.metadata.request_deadline(), |own| {
+                                    Some(
+                                        self.metadata
+                                            .request_deadline()
+                                            .map_or(own, |caller| caller.min(own)),
+                                    )
+                                });
+                            let deadline_metadata = match deadline {
+                                Some(deadline) => {
+                                    self.metadata.clone().with_request_deadline(deadline)
+                                }
+                                None => self.metadata.clone(),
+                            };
+                            active
+                                .inner
+                                .open_named_application_query_stream_wire(
+                                    request.clone(),
+                                    rpc_max_pages,
+                                    &deadline_metadata,
+                                )
+                                .await
+                                .map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }?;
+            match opened {
+                Some(Ok(opened)) => {
+                    self.active_stream = Some(ActiveNamedQueryStream {
+                        expected_contract: opened.expected_contract,
+                        expected_name: opened.expected_name,
+                        expected_module_hash: opened.expected_module_hash,
+                        expected_plan_hash: opened.expected_plan_hash,
+                        rpc_pages_remaining: rpc_max_pages,
+                        stream: opened.stream,
+                    });
+                    return self.poll_active_stream().await;
+                }
+                Some(Err(())) | None => {
+                    self.unary_fallback = true;
+                }
+            }
+        }
         match &mut self.client {
             NamedQueryStreamClient::Stable(client) => client
                 .route_named_query(request, self.metadata, &mut self.origin)
@@ -3379,6 +3515,9 @@ impl<'a> NamedQueryPageStream<'a> {
         request.cursor = next.map(str::to_owned);
         request.minimum_application_head = Some(head);
         self.exhausted = next.is_none();
+        if self.exhausted {
+            self.active_stream = None;
+        }
         Ok(())
     }
 
@@ -3642,11 +3781,9 @@ impl RiffDbClient {
         )
     }
 
-    async fn execute_named_application_query_wire(
-        &mut self,
+    fn lower_named_query_request(
         query: NamedQuery,
-        metadata: &CallMetadata,
-    ) -> Result<app_v1::ExecuteQueryResponse, ApplicationClientError> {
+    ) -> Result<LoweredNamedQueryRequest, ApplicationClientError> {
         let expected_contract = query.contract.clone();
         let expected_name = query.name.clone();
         let expected_module_hash = query.module_hash;
@@ -3664,45 +3801,86 @@ impl RiffDbClient {
                 value: Some(lower_value(value)?),
             });
         }
+        let wire = app_v1::ExecuteQueryRequest {
+            contract: lower_contract(query.contract),
+            query: Some(app_v1::execute_query_request::Query::QueryName(query.name)),
+            module_hash: query.module_hash.map(|hash| hash.to_vec()),
+            parameters,
+            cursor: query.cursor,
+            minimum_application_head: query.minimum_application_head,
+            accepted_result_encodings: if query.accept_packed_result_v1 {
+                vec![
+                    app_v1::NamedResultEncoding::LegacyRecords as i32,
+                    app_v1::NamedResultEncoding::CompactV1 as i32,
+                    app_v1::NamedResultEncoding::PackedV1 as i32,
+                ]
+            } else {
+                vec![
+                    app_v1::NamedResultEncoding::LegacyRecords as i32,
+                    app_v1::NamedResultEncoding::CompactV1 as i32,
+                ]
+            },
+            consistency: if query.admission_head_consistency {
+                app_v1::QueryConsistency::AdmissionHead as i32
+            } else {
+                app_v1::QueryConsistency::Unspecified as i32
+            },
+            request_id,
+        };
+        Ok(LoweredNamedQueryRequest {
+            expected_contract,
+            expected_name,
+            expected_module_hash,
+            expected_plan_hash,
+            wire,
+        })
+    }
+
+    async fn execute_named_application_query_wire(
+        &mut self,
+        query: NamedQuery,
+        metadata: &CallMetadata,
+    ) -> Result<app_v1::ExecuteQueryResponse, ApplicationClientError> {
+        let lowered = Self::lower_named_query_request(query)?;
         let response = self
-            .execute_selected_query_transport(
-                app_v1::ExecuteQueryRequest {
-                    contract: lower_contract(query.contract),
-                    query: Some(app_v1::execute_query_request::Query::QueryName(query.name)),
-                    module_hash: query.module_hash.map(|hash| hash.to_vec()),
-                    parameters,
-                    cursor: query.cursor,
-                    minimum_application_head: query.minimum_application_head,
-                    accepted_result_encodings: if query.accept_packed_result_v1 {
-                        vec![
-                            app_v1::NamedResultEncoding::LegacyRecords as i32,
-                            app_v1::NamedResultEncoding::CompactV1 as i32,
-                            app_v1::NamedResultEncoding::PackedV1 as i32,
-                        ]
-                    } else {
-                        vec![
-                            app_v1::NamedResultEncoding::LegacyRecords as i32,
-                            app_v1::NamedResultEncoding::CompactV1 as i32,
-                        ]
-                    },
-                    consistency: if query.admission_head_consistency {
-                        app_v1::QueryConsistency::AdmissionHead as i32
-                    } else {
-                        app_v1::QueryConsistency::Unspecified as i32
-                    },
-                    request_id,
-                },
-                metadata,
-            )
+            .execute_selected_query_transport(lowered.wire, metadata)
             .await?;
         validate_query_response_identity(
             &response,
-            &expected_contract,
-            &expected_name,
-            expected_module_hash,
-            expected_plan_hash,
+            &lowered.expected_contract,
+            &lowered.expected_name,
+            lowered.expected_module_hash,
+            lowered.expected_plan_hash,
         )?;
         Ok(response)
+    }
+
+    async fn open_named_application_query_stream_wire(
+        &mut self,
+        query: NamedQuery,
+        max_pages: u32,
+        metadata: &CallMetadata,
+    ) -> Result<Result<OpenedNamedQueryStream, ()>, ApplicationClientError> {
+        let lowered = Self::lower_named_query_request(query)?;
+        match self
+            .stream_query_raw(
+                app_v1::StreamQueryRequest {
+                    query: Some(lowered.wire),
+                    max_pages,
+                },
+                metadata,
+            )
+            .await?
+        {
+            Ok(stream) => Ok(Ok(OpenedNamedQueryStream {
+                expected_contract: lowered.expected_contract,
+                expected_name: lowered.expected_name,
+                expected_module_hash: lowered.expected_module_hash,
+                expected_plan_hash: lowered.expected_plan_hash,
+                stream,
+            })),
+            Err(_unimplemented) => Ok(Err(())),
+        }
     }
 
     /// Executes one symbolic command with bounded retry and no kernel-shaped caller input.

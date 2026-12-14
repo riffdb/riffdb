@@ -462,6 +462,19 @@ fn charge_symbolic_field(
 
 impl sealed::Sealed for ExecuteSymbolicQueryResult {}
 
+impl sealed::Sealed for crate::QueryPageStream {}
+
+impl ServiceResponseCharge for crate::QueryPageStream {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        match self.first_page() {
+            Some(page) => page.service_response_charge_v1(),
+            None => Ok(ChargeAccumulator::message().finish()),
+        }
+    }
+}
+
 impl ServiceResponseCharge for ExecuteSymbolicQueryResult {
     fn service_response_charge_v1(
         &self,

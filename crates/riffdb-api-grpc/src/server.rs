@@ -4894,8 +4894,14 @@ impl QueryService for GrpcApplication {
     }
 }
 
+/// Transport stream for bounded `StreamQuery` responses (`ADR-0436`).
+pub type QueryResponseStream =
+    Pin<Box<dyn Stream<Item = Result<app_v1::ExecuteQueryResponse, Status>> + Send + 'static>>;
+
 #[tonic::async_trait]
 impl ApplicationQueryService for GrpcApplication {
+    type StreamQueryStream = QueryResponseStream;
+
     async fn describe_contract(
         &self,
         request: Request<app_v1::DescribeContractRequest>,
@@ -5115,6 +5121,100 @@ impl ApplicationQueryService for GrpcApplication {
             });
         }
         Ok(Response::new(response))
+    }
+
+    async fn stream_query(
+        &self,
+        request: Request<app_v1::StreamQueryRequest>,
+    ) -> Result<Response<Self::StreamQueryStream>, Status> {
+        let allow_wire_shortcut = request
+            .extensions()
+            .get::<DisableWireFrameShortcut>()
+            .is_none();
+        let (metadata, _peer, message) = split_request(request);
+        let boundary =
+            ApplicationErrorContextBuilder::without_trace(ApplicationOperation::ExecuteQuery);
+        if message.max_pages == 0 || message.max_pages > riffdb_service::MAX_STREAMED_QUERY_PAGES {
+            return Err(status_from_application_boundary(
+                Status::invalid_argument("invalid request"),
+                &boundary,
+            ));
+        }
+        let max_pages = message.max_pages;
+        let query_message = message.query.ok_or_else(|| {
+            status_from_application_boundary(Status::invalid_argument("invalid request"), &boundary)
+        })?;
+        let contract_meta = query_message
+            .contract
+            .as_ref()
+            .map(|c| (c.lineage.clone(), c.version));
+        let operation_symbol = match query_message.query.as_ref() {
+            Some(app_v1::execute_query_request::Query::QueryName(name)) => Some(name.clone()),
+            Some(app_v1::execute_query_request::Query::Source(_)) | None => None,
+        };
+        let (request_id, invocation) = execute_symbolic_query_request_from_proto(query_message)
+            .map_err(|status| status_from_application_boundary(status, &boundary))?;
+        let mut application_ctx =
+            ApplicationErrorContextBuilder::new(ApplicationOperation::ExecuteQuery, request_id);
+        if let Some((lineage, version)) = contract_meta.as_ref()
+            && let (Ok(lineage), Some(version)) = (
+                ContractLineage::new(lineage.clone()),
+                ContractVersion::new(*version),
+            )
+        {
+            application_ctx = application_ctx.with_contract(lineage, version);
+        }
+        if let Some(symbol) = operation_symbol.as_deref() {
+            application_ctx = application_ctx.with_operation_symbol(symbol.to_owned());
+        }
+        let lifecycle = self
+            .select_lifecycle(&metadata)
+            .map_err(|status| status_from_application_boundary(status, &application_ctx))?;
+        let (service, context, cancellation) = self
+            .normal_invocation_with(
+                lifecycle.as_ref(),
+                ServiceOperationV1::ExecuteQuery,
+                &metadata,
+                request_id,
+            )
+            .map_err(|status| status_from_application_boundary(status, &application_ctx))?;
+        let page_stream = match invocation {
+            ExecuteSymbolicQueryInvocation::AdHoc(request) => service
+                .stream_symbolic_query(context, request, max_pages)
+                .await
+                .map_err(|failure| status_from_application_failure(&failure, &application_ctx))?,
+            ExecuteSymbolicQueryInvocation::Named(request) => service
+                .stream_named_symbolic_query(context, request, max_pages)
+                .await
+                .map_err(|failure| status_from_application_failure(&failure, &application_ctx))?,
+        };
+        let stream = futures_util::stream::unfold(
+            (page_stream, cancellation, application_ctx, false),
+            move |(mut page_stream, cancellation, application_ctx, stopped)| async move {
+                if stopped {
+                    return None;
+                }
+                match page_stream.next_page().await {
+                    Some(Ok(result)) => {
+                        let item = execute_symbolic_query_result_to_proto_cached(
+                            result,
+                            allow_wire_shortcut,
+                        );
+                        let stop = item.is_err();
+                        Some((item, (page_stream, cancellation, application_ctx, stop)))
+                    }
+                    Some(Err(failure)) => {
+                        let status = status_from_application_failure(&failure, &application_ctx);
+                        Some((
+                            Err(status),
+                            (page_stream, cancellation, application_ctx, true),
+                        ))
+                    }
+                    None => None,
+                }
+            },
+        );
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn deploy_query_module(

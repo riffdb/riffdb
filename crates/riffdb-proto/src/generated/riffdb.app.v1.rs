@@ -801,6 +801,13 @@ pub mod inspect_vector_state_response {
         OutdatedModelEntities(super::VectorModelVersionPage),
     }
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StreamQueryRequest {
+    #[prost(message, optional, tag = "1")]
+    pub query: ::core::option::Option<ExecuteQueryRequest>,
+    #[prost(uint32, tag = "2")]
+    pub max_pages: u32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ApplicationOperation {

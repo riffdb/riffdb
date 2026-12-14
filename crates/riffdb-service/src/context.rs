@@ -413,6 +413,17 @@ impl RequestContext {
         self
     }
 
+    pub(crate) fn fork_for_stream_page(&self) -> Self {
+        Self {
+            request_id: self.request_id,
+            principal: self.principal.clone(),
+            ingress: self.ingress,
+            claims: self.claims.clone(),
+            control: self.control.fork(),
+            trace: self.trace.clone(),
+        }
+    }
+
     /// Asks every authoritative read of this request to record its
     /// snapshot's application head in `probe` (ADR-0387 annex 4.9). This
     /// changes no claims, principal, cancellation, deadline or authority.

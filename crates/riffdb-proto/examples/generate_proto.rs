@@ -986,6 +986,7 @@ const EXPECTED_METHODS: &[(&str, &str, bool)] = &[
     ("ApplicationQueryService", "GetApplicationCatalog", false),
     ("ApplicationQueryService", "GetQueryModule", false),
     ("ApplicationQueryService", "InspectVectorState", false),
+    ("ApplicationQueryService", "StreamQuery", true),
     ("AdminService", "CreateCapability", false),
     ("AdminService", "CreateOfflineBackup", false),
     ("AdminService", "ApplyContractMigration", false),
@@ -3377,6 +3378,7 @@ fn validate_service_inventory(descriptor_set: &FileDescriptorSet) -> Result<(), 
                 "SubscribeCommits" => ".riffdb.v1.CommitNotification".to_owned(),
                 "WatchNamedQuery" => ".riffdb.v1.LiveQueryUpdate".to_owned(),
                 "StreamEventConsumer" => ".riffdb.v1.ConsumeEventStreamResponse".to_owned(),
+                "StreamQuery" => ".riffdb.app.v1.ExecuteQueryResponse".to_owned(),
                 "AcknowledgeContextualSubscription"
                 | "NegativeAcknowledgeContextualSubscription"
                 | "NegativeAcknowledgeEventStream"

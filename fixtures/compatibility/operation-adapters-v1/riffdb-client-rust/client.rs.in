@@ -328,6 +328,25 @@ impl RiffDbClient {
         self.execute_query(message, metadata).await
     }
 
+    pub(crate) async fn stream_query_raw(
+        &mut self,
+        message: app_v1::StreamQueryRequest,
+        metadata: &CallMetadata,
+    ) -> Result<Result<Streaming<app_v1::ExecuteQueryResponse>, tonic::Status>, ClientError> {
+        validate_outbound(&message)?;
+        let mut request = Request::new(message);
+        metadata.apply(&mut request);
+        match self.application_query.stream_query(request).await {
+            Ok(response) => Ok(Ok(response.into_inner())),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(Err(status)),
+            Err(status) => Err(checked_application_status(status)),
+        }
+    }
+
+    pub(crate) fn map_stream_query_status(status: tonic::Status) -> ClientError {
+        checked_application_status(status)
+    }
+
     pub(crate) async fn open_application_session<S>(
         &mut self,
         stream: S,

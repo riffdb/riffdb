@@ -826,12 +826,18 @@ message InspectVectorStateResponse {
   }
 }
 
+message StreamQueryRequest {
+  ExecuteQueryRequest query = 1;
+  uint32 max_pages = 2;
+}
+
 service ApplicationQueryService {
   rpc DescribeContract(DescribeContractRequest) returns (DescribeContractResponse);
   rpc GetApplicationCatalog(GetApplicationCatalogRequest) returns (GetApplicationCatalogResponse);
   rpc CheckQuery(CheckQueryRequest) returns (CheckQueryResponse);
   rpc ExplainQuery(ExplainQueryRequest) returns (ExplainQueryResponse);
   rpc ExecuteQuery(ExecuteQueryRequest) returns (ExecuteQueryResponse);
+  rpc StreamQuery(StreamQueryRequest) returns (stream ExecuteQueryResponse);
   rpc DeployQueryModule(DeployQueryModuleRequest) returns (DeployQueryModuleResponse);
   rpc DeployReactiveModule(DeployReactiveModuleRequest) returns (DeployReactiveModuleResponse);
   rpc GetQueryModule(GetQueryModuleRequest) returns (GetQueryModuleResponse);

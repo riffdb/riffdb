@@ -20,6 +20,10 @@ mod columnar_page;
 
 use columnar_page::{ColumnarPageSnapshot, columnar_projection_page};
 
+#[path = "symbolic_query_stream.rs"]
+mod stream;
+pub use stream::{MAX_STREAMED_QUERY_PAGES, QueryPageStream};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -2356,6 +2360,34 @@ pub trait SymbolicQueryApplication: Send + Sync {
         context: RequestContext,
         request: NamedSymbolicQueryRequest,
     ) -> ServiceFuture<'_, ExecuteSymbolicQueryResult>;
+
+    /// Executes an ad-hoc query as a bounded server-streamed sequence of cursor pages (`ADR-0436`).
+    fn stream_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: ExecuteSymbolicQueryRequest,
+        max_pages: u32,
+    ) -> ServiceFuture<'_, QueryPageStream> {
+        let fut = self.execute_symbolic_query(context, request);
+        Box::pin(async move {
+            stream::validate_stream_max_pages(max_pages)?;
+            fut.await.map(QueryPageStream::single)
+        })
+    }
+
+    /// Executes a deployed named query as a bounded server-streamed sequence of cursor pages (`ADR-0436`).
+    fn stream_named_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: NamedSymbolicQueryRequest,
+        max_pages: u32,
+    ) -> ServiceFuture<'_, QueryPageStream> {
+        let fut = self.execute_named_symbolic_query(context, request);
+        Box::pin(async move {
+            stream::validate_stream_max_pages(max_pages)?;
+            fut.await.map(QueryPageStream::single)
+        })
+    }
 }
 
 impl SymbolicQueryApplication for RiffDbService {
@@ -2506,6 +2538,38 @@ impl SymbolicQueryApplication for RiffDbService {
             ServiceOperationV1::ExecuteQuery,
             ingress,
             async move { execute_named_query(service, context, request).await },
+        )
+    }
+
+    fn stream_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: ExecuteSymbolicQueryRequest,
+        max_pages: u32,
+    ) -> ServiceFuture<'_, QueryPageStream> {
+        let service = self.inner.clone();
+        let ingress = context.ingress();
+        self.spawn_query_operation(
+            context.control().fork(),
+            ServiceOperationV1::ExecuteQuery,
+            ingress,
+            async move { stream::stream_query(service, context, request, max_pages).await },
+        )
+    }
+
+    fn stream_named_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: NamedSymbolicQueryRequest,
+        max_pages: u32,
+    ) -> ServiceFuture<'_, QueryPageStream> {
+        let service = self.inner.clone();
+        let ingress = context.ingress();
+        self.spawn_query_operation(
+            context.control().fork(),
+            ServiceOperationV1::ExecuteQuery,
+            ingress,
+            async move { stream::stream_named_query(service, context, request, max_pages).await },
         )
     }
 }

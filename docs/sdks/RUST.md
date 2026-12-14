@@ -122,11 +122,14 @@ collection. Manual iteration defaults to the hard limit. Each page retains
 the query's own bounds and the 65,534-row and 4 MiB wire ceilings.
 
 The first page pins the endpoint, query identity and application head.
-Later requests send the server cursor and that head as a read-after-commit
-requirement. A typed starting cursor applies only to the initial request.
-If the server can no longer serve the pinned snapshot or the response
-identity or head changes, the stream fails. Start a new query to read a
-newer snapshot. Each page still requires current authorization.
+Streams use the bounded server-streaming `ApplicationQueryService.StreamQuery`
+RPC (up to 256 pages per RPC, falling back transparently to unary
+`ExecuteQuery` if a server returns `UNIMPLEMENTED`). A typed starting cursor
+applies only to the initial request, and any emitted `next_cursor` remains
+resumable through unary `ExecuteQuery`. If the server can no longer serve the
+pinned snapshot or the response identity or head changes, the stream fails.
+Start a new query to read a newer snapshot. Each page still requires current
+authorization and row-policy enforcement.
 
 ### Optional bounded application session
 

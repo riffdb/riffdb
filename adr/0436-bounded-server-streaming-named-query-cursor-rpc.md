@@ -12,9 +12,11 @@ amends:
 supersedes: []
 requirements: [QRY-001, QRY-002, QRY-004]
 packages: [WP-1041]
-# Obligation OBL-0436-1 (listed in Checks) is declared in this front matter
-# alongside its proof test when WP-1041 lands, per the 2026-09-21 cutover.
-obligations: []
+obligations:
+  - id: OBL-0436-1
+    statement: ApplicationQueryService::StreamQuery enforces 1..=256 max_pages fail closed before storage open, matches sequential unary ExecuteQuery pages under ADR-0428 row policies and capability authorization, supports unary cursor resumption, and releases resources on mid-stream cancellation.
+    package: WP-1041
+    proof: stream_query_rpc_matches_unary_cursor_pages_and_enforces_bounds
 review_triggers:
   - A StreamQuery request executes without an explicit nonzero max_pages bound <= MAX_STREAMED_QUERY_PAGES (256), or emits more than max_pages responses.
   - StreamQuery bypasses ApplicationService authorization, row-policy admission (ADR-0428), or per-page 65,534-row / 4 MiB bounds.

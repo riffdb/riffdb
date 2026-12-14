@@ -602,6 +602,9 @@ messages
   riffdb.app.v1.SourceSpan fields=2
     1 start optional uint64
     2 end optional uint64
+  riffdb.app.v1.StreamQueryRequest fields=2
+    1 query optional .riffdb.app.v1.ExecuteQueryRequest
+    2 max_pages optional uint32
   riffdb.app.v1.VectorModelVersionItem fields=4
     1 entity_key optional bytes
     2 model optional string
@@ -5041,6 +5044,7 @@ services
     CheckQuery .riffdb.app.v1.CheckQueryRequest -> .riffdb.app.v1.CheckQueryResponse (unary)
     ExplainQuery .riffdb.app.v1.ExplainQueryRequest -> .riffdb.app.v1.ExplainQueryResponse (unary)
     ExecuteQuery .riffdb.app.v1.ExecuteQueryRequest -> .riffdb.app.v1.ExecuteQueryResponse (unary)
+    StreamQuery .riffdb.app.v1.StreamQueryRequest -> .riffdb.app.v1.ExecuteQueryResponse (server-streaming)
     DeployQueryModule .riffdb.app.v1.DeployQueryModuleRequest -> .riffdb.app.v1.DeployQueryModuleResponse (unary)
     DeployReactiveModule .riffdb.app.v1.DeployReactiveModuleRequest -> .riffdb.app.v1.DeployReactiveModuleResponse (unary)
     GetQueryModule .riffdb.app.v1.GetQueryModuleRequest -> .riffdb.app.v1.GetQueryModuleResponse (unary)

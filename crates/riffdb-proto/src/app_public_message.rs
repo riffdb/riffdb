@@ -534,6 +534,21 @@ app_message!(
     }
 );
 app_message!(
+    app_v1::StreamQueryRequest,
+    Some(riffdb_errors::ApplicationOperation::ExecuteQuery),
+    MAX_PUBLIC_REQUEST_BYTES,
+    100,
+    &[],
+    &[],
+    |value: &app_v1::StreamQueryRequest| {
+        if value.max_pages == 0 || value.max_pages > 256 {
+            return Err(PublicWireError::InvalidBytes);
+        }
+        let query = value.query.as_ref().ok_or(PublicWireError::InvalidBytes)?;
+        <app_v1::ExecuteQueryRequest as PublicMessage>::validate_structure(query)
+    }
+);
+app_message!(
     app_v1::ExecuteQueryResponse,
     None,
     MAX_PUBLIC_RESPONSE_BYTES,

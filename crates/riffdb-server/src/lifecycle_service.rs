@@ -2768,6 +2768,60 @@ impl SymbolicQueryApplication for ProductionApplicationService {
             self.released_read(admission, read)
         }
     }
+
+    fn stream_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: ExecuteSymbolicQueryRequest,
+        max_pages: u32,
+    ) -> ServiceFuture<'_, riffdb_service::QueryPageStream> {
+        let Some(admission) = self.control_admit() else {
+            return unavailable();
+        };
+        let current =
+            request.consistency() == Some(riffdb_service::QueryConsistencyV1::AdmissionHead);
+        let read = self
+            .service
+            .stream_symbolic_query(context, request, max_pages);
+        if current {
+            self.linearizable_read(
+                admission,
+                |stream: &riffdb_service::QueryPageStream| {
+                    Some(riffdb_types::CommitSequence::new(stream.application_head()))
+                },
+                read,
+            )
+        } else {
+            self.released_read(admission, read)
+        }
+    }
+
+    fn stream_named_symbolic_query(
+        &self,
+        context: RequestContext,
+        request: NamedSymbolicQueryRequest,
+        max_pages: u32,
+    ) -> ServiceFuture<'_, riffdb_service::QueryPageStream> {
+        let Some(admission) = self.control_admit() else {
+            return unavailable();
+        };
+        let current =
+            request.consistency() == Some(riffdb_service::QueryConsistencyV1::AdmissionHead);
+        let read = self
+            .service
+            .stream_named_symbolic_query(context, request, max_pages);
+        if current {
+            self.linearizable_read(
+                admission,
+                |stream: &riffdb_service::QueryPageStream| {
+                    Some(riffdb_types::CommitSequence::new(stream.application_head()))
+                },
+                read,
+            )
+        } else {
+            self.released_read(admission, read)
+        }
+    }
 }
 
 impl ContractMigrationApplication for ProductionApplicationService {
