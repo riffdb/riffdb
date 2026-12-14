@@ -59,10 +59,10 @@ use riffdb_service::{
     RestoreOfflineBackupRequest, RiffDbService,
 };
 use riffdb_storage_api::{
-    ContractMigrationReceiptV1, OfflineMaintenanceReceiptFailureV1,
-    OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptV1,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    StartupValidationInputs, StorageError, StorageErrorKind, StorageValueError,
+    OfflineMaintenanceReceiptFailureV1, OfflineMaintenanceReceiptPhaseV1,
+    OfflineMaintenanceReceiptV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StorageError, StorageErrorKind,
+    StorageValueError,
 };
 use riffdb_storage_redb::{
     RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
@@ -103,7 +103,6 @@ use crate::maintenance_driver::{
     run_online_storage_scrub, run_recovery_restore,
 };
 use crate::maintenance_lifecycle::MaintenanceLifecycle;
-use crate::maintenance_migration::{MigrationDriverInputs, drive_contract_migration};
 use crate::maintenance_recovery_controller::{
     MaintenanceRecoveryBoundary, MaintenanceRecoveryController,
 };
@@ -289,19 +288,7 @@ fn incomplete_maintenance_operation(
     }))
 }
 
-pub(crate) fn incomplete_contract_migration(
-    reconciliation: &RedbMaintenanceReconciliation,
-) -> Result<Option<ContractMigrationReceiptV1>, DaemonError> {
-    let mut incomplete = reconciliation
-        .migration_receipts()
-        .iter()
-        .filter(|receipt| !receipt.current_phase().is_terminal());
-    let receipt = incomplete.next().cloned();
-    if incomplete.next().is_some() {
-        return Err(DaemonError::MaintenanceDriver);
-    }
-    Ok(receipt)
-}
+pub(crate) use crate::offline_cutover_hold::incomplete_contract_migration;
 
 fn has_recovery_backup(reconciliation: &RedbMaintenanceReconciliation) -> bool {
     reconciliation
@@ -928,23 +915,30 @@ async fn run_server(
         config.limits().extent_profile(),
     )
     .map_err(|err| err.with_database_backup_root(default_database_alias.clone()))?;
-    let migration_startup = match incomplete_contract_migration(&reconciliation)? {
-        None => None,
-        Some(receipt) => {
-            drop(promoted_startup.take());
-            let build = contract_migration_backup_build_metadata()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let inputs = MigrationDriverInputs {
-                startup: startup_inputs.clone(),
-                database_ids: &database_ids,
-                commit_profile: config.redb_commit_profile(),
-                build: &build,
-            };
-            let (_, startup) = drive_contract_migration(&maintenance_storage, receipt, &inputs)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            Some(startup)
-        }
-    };
+    let replication = config
+        .databases()
+        .first()
+        .map(|database| database.replication().clone())
+        .unwrap_or_default();
+    let (migration_startup, pending_offline_cutover) =
+        match incomplete_contract_migration(&reconciliation)? {
+            None => (None, None),
+            Some(receipt) => {
+                drop(promoted_startup.take());
+                let (startup, pending) =
+                    crate::offline_cutover_hold::drive_startup_offline_migration(
+                        &maintenance_storage,
+                        receipt,
+                        startup_inputs.clone(),
+                        &database_ids,
+                        config.redb_commit_profile(),
+                        &replication,
+                        &maintenance_lifecycle,
+                    )
+                    .map_err(|()| DaemonError::MaintenanceDriver)?;
+                (Some(startup), pending)
+            }
+        };
     let target_requires_recovery = if migration_startup.is_some() || promoted_startup.is_some() {
         false
     } else {
@@ -967,11 +961,6 @@ async fn run_server(
     maintenance_lifecycle.set_online_execution_enabled(
         !recovery.is_armed() && !maintenance_storage.has_test_controller(),
     );
-    let replication = config
-        .databases()
-        .first()
-        .map(|database| database.replication().clone())
-        .unwrap_or_default();
     crate::control_plane_host::open_store(&maintenance_storage, &replication, false)
         .map_err(control_plane_start_error)?;
     online_migration::resolve_activating_cutover_at_startup(
@@ -989,6 +978,12 @@ async fn run_server(
             .map(DatabaseConfig::archive_names)
             .unwrap_or_default(),
     );
+    crate::offline_cutover_hold::claim_resumed_offline_hold(
+        pending_offline_cutover,
+        migration_startup.as_ref(),
+        &maintenance,
+    )
+    .map_err(|()| DaemonError::MaintenanceDriver)?;
 
     // ADR-0034 requires the real listener to exist before every blocking proof.
     let mut completed_initial_operation = None;
@@ -1280,6 +1275,7 @@ async fn run_server(
         maintenance.clone(),
     )
     .with_demotion(Some(demotion.clone()))
+    .with_offline_cutover_hold(pending_offline_cutover)
     .build()
     {
         Ok(graph) => graph,
@@ -1415,7 +1411,7 @@ async fn run_server(
             .finish_ready(operation_id)
             .map_err(|_| DaemonError::MaintenanceDriver)?;
     }
-    let publish_initial = maintenance_lifecycle.ordinary_admission_available();
+    let publish_initial = maintenance_lifecycle.replication_and_migration_status_available();
     run_ready_generations(
         &config,
         started_at,
@@ -1840,28 +1836,29 @@ async fn run_multi_database_server(
             });
             continue;
         }
-        let migration_startup = match incomplete_contract_migration(&reconciliation)? {
-            None => None,
-            Some(receipt) => {
-                drop(promoted_startup.take());
-                let build = contract_migration_backup_build_metadata()
-                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                let database_ids = pending.identifiers.database_ids();
-                let inputs = MigrationDriverInputs {
-                    startup: startup_inputs.clone(),
-                    database_ids: &database_ids,
-                    commit_profile: config.redb_commit_profile(),
-                    build: &build,
-                };
-                match drive_contract_migration(&maintenance_storage, receipt, &inputs) {
-                    Ok((_, startup)) => Some(startup),
-                    Err(_) => {
-                        shutdown_multi_before_ready(&mut transport, graphs).await?;
-                        return Err(DaemonError::MaintenanceDriver);
+        let (migration_startup, pending_offline_cutover) =
+            match incomplete_contract_migration(&reconciliation)? {
+                None => (None, None),
+                Some(receipt) => {
+                    drop(promoted_startup.take());
+                    let database_ids = pending.identifiers.database_ids();
+                    match crate::offline_cutover_hold::drive_startup_offline_migration(
+                        &maintenance_storage,
+                        receipt,
+                        startup_inputs.clone(),
+                        &database_ids,
+                        config.redb_commit_profile(),
+                        database.replication(),
+                        &pending.maintenance_lifecycle,
+                    ) {
+                        Ok((startup, held)) => (Some(startup), held),
+                        Err(()) => {
+                            shutdown_multi_before_ready(&mut transport, graphs).await?;
+                            return Err(DaemonError::MaintenanceDriver);
+                        }
                     }
                 }
-            }
-        };
+            };
         let target_requires_recovery = if migration_startup.is_some() || promoted_startup.is_some()
         {
             false
@@ -1917,6 +1914,12 @@ async fn run_multi_database_server(
             Arc::clone(&migration_exclusion),
             database.archive_names(),
         );
+        crate::offline_cutover_hold::claim_resumed_offline_hold(
+            pending_offline_cutover,
+            migration_startup.as_ref(),
+            &maintenance,
+        )
+        .map_err(|()| DaemonError::MaintenanceDriver)?;
         let mut completed_initial_operation = None;
         let startup = if let Some(startup) = migration_startup {
             startup
@@ -2266,6 +2269,7 @@ async fn run_multi_database_server(
             maintenance.clone(),
         )
         .with_demotion(Some(demotion.clone()))
+        .with_offline_cutover_hold(pending_offline_cutover)
         .build()
         {
             Ok(graph) => graph,
@@ -3916,7 +3920,7 @@ async fn replace_multi_database_generation(
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .clone();
-    let startup = {
+    let (startup, pending_offline_cutover) = {
         let storage = maintenance.storage();
         let mut storage_slot = storage
             .write()
@@ -3925,31 +3929,16 @@ async fn replace_multi_database_generation(
             .ordinary_mut()
             .map_err(|_| DaemonError::MaintenanceDriver)?;
         if let Some(operation_id) = migration_operation_id {
-            generation
-                .maintenance_lifecycle
-                .mark_migration_offline(operation_id)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let receipt = storage
-                .ordinary_ref()
-                .read_contract_migration_receipt(operation_id)
-                .map_err(DaemonError::MaintenanceStorage)?
-                .ok_or(DaemonError::MaintenanceDriver)?;
-            let build = contract_migration_backup_build_metadata()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
             let database_ids = prepared.identifiers.database_ids();
-            let inputs = MigrationDriverInputs {
-                startup: prepared.startup_inputs.clone(),
-                database_ids: &database_ids,
-                commit_profile: config.redb_commit_profile(),
-                build: &build,
-            };
-            let (_, startup) = drive_contract_migration(storage.ordinary_ref(), receipt, &inputs)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            generation
-                .maintenance_lifecycle
-                .mark_migration_validating(operation_id)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            startup
+            crate::offline_cutover_hold::drive_live_offline_migration(
+                storage.ordinary_ref(),
+                operation_id,
+                prepared.startup_inputs.clone(),
+                &database_ids,
+                config.redb_commit_profile(),
+                database.replication(),
+                &generation.maintenance_lifecycle,
+            )?
         } else if let Some(prepared_restore) = prepared_online_restore {
             let dependencies = maintenance_driver_dependencies(
                 config,
@@ -3962,15 +3951,18 @@ async fn replace_multi_database_generation(
                 retained_target_history_incarnation,
                 retained_metrics,
             )?;
-            complete_prepared_online_restore(
-                &mut storage,
-                &generation.maintenance_lifecycle,
-                &dependencies,
-                prepared_restore,
+            (
+                complete_prepared_online_restore(
+                    &mut storage,
+                    &generation.maintenance_lifecycle,
+                    &dependencies,
+                    prepared_restore,
+                )
+                .map_err(|_| DaemonError::MaintenanceDriver)?
+                .into_parts()
+                .1,
+                None,
             )
-            .map_err(|_| DaemonError::MaintenanceDriver)?
-            .into_parts()
-            .1
         } else {
             let operation_id = offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
             let trigger = unconsumed_trigger.ok_or(DaemonError::MaintenanceDriver)?;
@@ -3992,15 +3984,18 @@ async fn replace_multi_database_generation(
                 retained_target_history_incarnation,
                 retained_metrics,
             )?;
-            run_offline_maintenance(
-                &mut storage,
-                &generation.maintenance_lifecycle,
-                &dependencies,
-                request,
+            (
+                run_offline_maintenance(
+                    &mut storage,
+                    &generation.maintenance_lifecycle,
+                    &dependencies,
+                    request,
+                )
+                .map_err(|_| DaemonError::MaintenanceDriver)?
+                .into_parts()
+                .1,
+                None,
             )
-            .map_err(|_| DaemonError::MaintenanceDriver)?
-            .into_parts()
-            .1
         }
     };
 
@@ -4027,6 +4022,7 @@ async fn replace_multi_database_generation(
         maintenance.clone(),
     )
     .with_demotion(generation._demotion.clone())
+    .with_offline_cutover_hold(pending_offline_cutover)
     .build()
     .map_err(DaemonError::GraphBuild)?;
     let new_cutover_route = generation
@@ -4076,13 +4072,13 @@ async fn replace_multi_database_generation(
         .replace(&generation.alias, route)
         .map_err(|_| DaemonError::GrpcConfiguration)?;
     if let Some(operation_id) = migration_operation_id {
-        generation
-            .maintenance_lifecycle
-            .finish_migration_ready(operation_id)
-            .map_err(|_| DaemonError::MaintenanceDriver)?;
-        maintenance
-            .finish_migration(operation_id)
-            .map_err(|()| DaemonError::MaintenanceDriver)?;
+        crate::offline_cutover_hold::finish_live_offline_migration_if_unheld(
+            pending_offline_cutover,
+            operation_id,
+            &generation.maintenance_lifecycle,
+            &maintenance,
+        )
+        .map_err(|()| DaemonError::MaintenanceDriver)?;
     } else {
         generation
             .maintenance_lifecycle
@@ -4237,10 +4233,16 @@ async fn run_ready_generations(
                     )
                 }
             };
-        let driver_step =
-            (|| -> Result<(GenerationInputs, crate::startup::CheckedRedbStartup), DaemonError> {
+        let driver_step = (|| -> Result<
+            (
+                GenerationInputs,
+                crate::startup::CheckedRedbStartup,
+                Option<crate::offline_cutover_hold::OfflineCutoverPending>,
+            ),
+            DaemonError,
+        > {
                 let prepared = GenerationInputs::load(config)?;
-                let startup = {
+                let (startup, pending_offline_cutover) = {
                     let storage = maintenance.storage();
                     let mut storage_slot = storage
                         .write()
@@ -4249,30 +4251,16 @@ async fn run_ready_generations(
                         .ordinary_mut()
                         .map_err(|_| DaemonError::MaintenanceDriver)?;
                     if let Some(operation_id) = migration_operation_id {
-                        maintenance_lifecycle
-                            .mark_migration_offline(operation_id)
-                            .map_err(|_| DaemonError::MaintenanceDriver)?;
-                        let receipt = storage
-                            .ordinary_ref()
-                            .read_contract_migration_receipt(operation_id)
-                            .map_err(DaemonError::MaintenanceStorage)?
-                            .ok_or(DaemonError::MaintenanceDriver)?;
-                        let build = contract_migration_backup_build_metadata()
-                            .map_err(|_| DaemonError::MaintenanceDriver)?;
                         let database_ids = prepared.identifiers.database_ids();
-                        let inputs = MigrationDriverInputs {
-                            startup: prepared.startup_inputs.clone(),
-                            database_ids: &database_ids,
-                            commit_profile: config.redb_commit_profile(),
-                            build: &build,
-                        };
-                        let (_, startup) =
-                            drive_contract_migration(storage.ordinary_ref(), receipt, &inputs)
-                                .map_err(|_| DaemonError::MaintenanceDriver)?;
-                        maintenance_lifecycle
-                            .mark_migration_validating(operation_id)
-                            .map_err(|_| DaemonError::MaintenanceDriver)?;
-                        startup
+                        crate::offline_cutover_hold::drive_live_offline_migration(
+                            storage.ordinary_ref(),
+                            operation_id,
+                            prepared.startup_inputs.clone(),
+                            &database_ids,
+                            config.redb_commit_profile(),
+                            config.databases()[0].replication(),
+                            &maintenance_lifecycle,
+                        )?
                     } else if let Some(prepared_restore) = prepared_online_restore {
                         let dependencies = maintenance_driver_dependencies(
                             config,
@@ -4285,15 +4273,18 @@ async fn run_ready_generations(
                             retained_target_history_incarnation,
                             retained_metrics,
                         )?;
-                        complete_prepared_online_restore(
-                            &mut storage,
-                            &maintenance_lifecycle,
-                            &dependencies,
-                            prepared_restore,
+                        (
+                            complete_prepared_online_restore(
+                                &mut storage,
+                                &maintenance_lifecycle,
+                                &dependencies,
+                                prepared_restore,
+                            )
+                            .map_err(|_| DaemonError::MaintenanceDriver)?
+                            .into_parts()
+                            .1,
+                            None,
                         )
-                        .map_err(|_| DaemonError::MaintenanceDriver)?
-                        .into_parts()
-                        .1
                     } else {
                         let operation_id =
                             offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
@@ -4312,21 +4303,24 @@ async fn run_ready_generations(
                             retained_target_history_incarnation,
                             retained_metrics,
                         )?;
-                        run_offline_maintenance(
-                            &mut storage,
-                            &maintenance_lifecycle,
-                            &dependencies,
-                            request,
+                        (
+                            run_offline_maintenance(
+                                &mut storage,
+                                &maintenance_lifecycle,
+                                &dependencies,
+                                request,
+                            )
+                            .map_err(|_| DaemonError::MaintenanceDriver)?
+                            .into_parts()
+                            .1,
+                            None,
                         )
-                        .map_err(|_| DaemonError::MaintenanceDriver)?
-                        .into_parts()
-                        .1
                     }
                 };
-                Ok((prepared, startup))
+                Ok((prepared, startup, pending_offline_cutover))
             })();
-        let (prepared, startup) = match driver_step {
-            Ok(pair) => pair,
+        let (prepared, startup, pending_offline_cutover) = match driver_step {
+            Ok(triple) => triple,
             Err(source) => {
                 if let Some(mut hosted) = retained_hosted_mcp.take() {
                     let _ = hosted.drain_after_signal().await;
@@ -4343,6 +4337,7 @@ async fn run_ready_generations(
             Arc::clone(&maintenance_lifecycle),
             maintenance.clone(),
             retained_hosted_mcp.take(),
+            pending_offline_cutover,
         )
         .await?;
         if process_signal
@@ -4362,12 +4357,13 @@ async fn run_ready_generations(
         }
         retained_hosted_mcp = generation.hosted_mcp.take();
         if let Some(operation_id) = migration_operation_id {
-            maintenance_lifecycle
-                .finish_migration_ready(operation_id)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            maintenance
-                .finish_migration(operation_id)
-                .map_err(|()| DaemonError::MaintenanceDriver)?;
+            crate::offline_cutover_hold::finish_live_offline_migration_if_unheld(
+                pending_offline_cutover,
+                operation_id,
+                &maintenance_lifecycle,
+                &maintenance,
+            )
+            .map_err(|()| DaemonError::MaintenanceDriver)?;
         } else {
             maintenance_lifecycle
                 .finish_ready(offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?)
@@ -5026,6 +5022,7 @@ async fn start_generation(
         maintenance_lifecycle,
         maintenance,
         None,
+        None,
     )
     .await
 }
@@ -5040,6 +5037,7 @@ async fn start_generation_with_hosted_mcp(
     maintenance_lifecycle: Arc<MaintenanceLifecycle>,
     maintenance: MaintenanceController,
     mut existing_hosted_mcp: Option<HostedMcp>,
+    pending_offline_cutover: Option<crate::offline_cutover_hold::OfflineCutoverPending>,
 ) -> Result<ReadyGeneration, DaemonError> {
     let GenerationInputs {
         digest_keys,
@@ -5120,6 +5118,7 @@ async fn start_generation_with_hosted_mcp(
         maintenance,
     )
     .with_demotion(Some(demotion.clone()))
+    .with_offline_cutover_hold(pending_offline_cutover)
     .build()
     {
         Ok(graph) => graph,

@@ -69,6 +69,11 @@ impl ProductionLifecycleRoute {
         self.maintenance.online_execution_enabled()
     }
 
+    /// Returns the shared maintenance lifecycle governing this route.
+    pub(crate) fn maintenance(&self) -> Arc<MaintenanceLifecycle> {
+        Arc::clone(&self.maintenance)
+    }
+
     /// Begins with one process-wide private maintenance admission authority.
     pub(crate) fn new_with_maintenance(
         initializing: InitializingRiffDbService,
@@ -437,7 +442,9 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
         &self,
     ) -> Option<Arc<dyn riffdb_service::PrimaryDemotionApplication>> {
         let state = self.lock_state();
-        (self.maintenance.ordinary_admission_available()
+        (self
+            .maintenance
+            .replication_and_migration_status_available()
             && self.allows_operation(
                 state.model,
                 ServiceOperationV1::FenceReplicationPrimary,
@@ -448,7 +455,10 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
     }
 
     fn admit_replication(&self) -> Option<Arc<dyn riffdb_service::ReplicationApplication>> {
-        if !self.maintenance.ordinary_admission_available() {
+        if !self
+            .maintenance
+            .replication_and_migration_status_available()
+        {
             return None;
         }
         self.lock_state()
@@ -460,11 +470,10 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
 
     fn admit_control_plane(&self) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
         // Only the lifecycle of the graph first built in the process holds a
-        // control plane, and only while ordinary admission is available: a
-        // role transition or offline maintenance stops serving peers until
-        // WP-984 carries the plane across them.
+        // control plane, and only while ordinary admission or an offline
+        // cutover quorum hold is available.
         self.maintenance
-            .ordinary_admission_available()
+            .replication_and_migration_status_available()
             .then(|| self.control_plane.get().cloned())
             .flatten()
     }
@@ -507,9 +516,15 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
 
     fn admit_contract_migration(
         &self,
-        _operation: GrpcContractMigrationOperation,
+        operation: GrpcContractMigrationOperation,
     ) -> Option<Arc<dyn ContractMigrationApplication>> {
-        if !self.maintenance.ordinary_admission_available() {
+        let allowed = match operation {
+            GrpcContractMigrationOperation::GetOperation => self
+                .maintenance
+                .replication_and_migration_status_available(),
+            _ => self.maintenance.ordinary_admission_available(),
+        };
+        if !allowed {
             return None;
         }
         let runtime_ready = self.runtime.is_routing_allowed();
@@ -596,7 +611,10 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
     }
 
     fn security_context(&self) -> Option<CheckedGrpcSecurityContext> {
-        if !self.maintenance.ordinary_admission_available() {
+        if !self
+            .maintenance
+            .replication_and_migration_status_available()
+        {
             return None;
         }
         let state = self.lock_state();

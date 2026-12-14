@@ -394,6 +394,9 @@ mod write_park;
 #[path = "follower_write_throughput.rs"]
 mod follower_write_throughput;
 
+#[path = "offline_cutover_quorum_activation.rs"]
+mod offline_cutover_quorum_activation;
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {

@@ -291,6 +291,7 @@ pub(crate) struct ProductionGraphBuilder {
     lifecycle: Arc<ProductionLifecycleRoute>,
     maintenance: MaintenanceController,
     demotion: Option<Arc<crate::demotion_admission::DemotionController>>,
+    offline_cutover_hold: Option<crate::offline_cutover_hold::OfflineCutoverPending>,
     projections: Vec<ConfiguredProjection>,
     projections_root: std::path::PathBuf,
     replication_root: std::path::PathBuf,
@@ -350,6 +351,7 @@ impl ProductionGraphBuilder {
             lifecycle,
             maintenance,
             demotion: None,
+            offline_cutover_hold: None,
             projections: database.projections().to_vec(),
             projections_root: database.projections_root().to_path_buf(),
             replication_root: database.replication_root(),
@@ -395,6 +397,14 @@ impl ProductionGraphBuilder {
         self
     }
 
+    pub(crate) fn with_offline_cutover_hold(
+        mut self,
+        hold: Option<crate::offline_cutover_hold::OfflineCutoverPending>,
+    ) -> Self {
+        self.offline_cutover_hold = hold;
+        self
+    }
+
     /// Constructs each production authority exactly once and publishes it atomically.
     pub(crate) fn build(self) -> Result<RunningProductionGraph, ProductionGraphBuildError> {
         let graph_build_started = std::time::Instant::now();
@@ -423,6 +433,7 @@ impl ProductionGraphBuilder {
             lifecycle,
             maintenance,
             demotion,
+            offline_cutover_hold,
             projections,
             projections_root,
             replication_root,
@@ -1153,6 +1164,8 @@ impl ProductionGraphBuilder {
         let follower_ack_receiver = replication_source
             .as_ref()
             .map(crate::replication_source::PublishedReplicationSource::subscribe_acknowledgements);
+        let offline_acknowledged_points = acknowledged_points.clone();
+        let offline_ack_receiver = follower_ack_receiver.clone();
         let replication_service = replication_source.map(|source| {
             Arc::new(riffdb_service::ReplicationService::new(
                 service.as_ref().clone(),
@@ -1356,6 +1369,51 @@ impl ProductionGraphBuilder {
                     .map(|handoff| handoff.handoff())
             })),
         );
+        let offline_cutover_activation = match offline_cutover_hold {
+            Some(pending) => {
+                let edge = match riffdb_storage_api::CatalogRepository::read_contract_migration_edge(
+                    &storage.shared_read_ports(),
+                    pending.parent_bundle_hash,
+                ) {
+                    Ok(Some(edge)) => edge,
+                    _ => {
+                        drop(control_binding);
+                        drop(cutover_publication);
+                        lifecycle.stop();
+                        let _ = cleanup_unpublished_graph(
+                            exact_worker,
+                            columnar_worker,
+                            projection_worker,
+                            coordinator,
+                            blocking,
+                            &notifications,
+                        );
+                        return Err(ProductionGraphBuildError::CurrentView);
+                    }
+                };
+                Some(
+                    crate::offline_cutover_hold::OfflineCutoverActivationGuard::spawn(
+                        crate::offline_cutover_hold::OfflineCutoverActivationInputs {
+                            target: crate::offline_cutover_hold::OfflineCutoverTarget {
+                                operation_id: pending.operation_id,
+                                administration_sequence: edge.migration().administration_sequence(),
+                            },
+                            storage: storage.shared_read_ports(),
+                            commit_acknowledgement: replication_quorum.commit_acknowledgement,
+                            voters: configured_voter_ids.clone(),
+                            designation_policy: crate::control_plane_host::designation_policy(),
+                            quorum_configurations: crate::control_plane_host::quorum_configurations(
+                            ),
+                            acknowledged_points: offline_acknowledged_points,
+                            follower_ack_receiver: offline_ack_receiver,
+                            maintenance_lifecycle: lifecycle.maintenance(),
+                            maintenance: maintenance.clone(),
+                        },
+                    ),
+                )
+            }
+            None => None,
+        };
         let lifecycle_for_hosted: Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute> = lifecycle.clone();
         let hosted_service: Arc<dyn ApplicationService> =
             Arc::new(LifecycleApplicationService::new(lifecycle_for_hosted));
@@ -1525,6 +1583,7 @@ impl ProductionGraphBuilder {
             telemetry_push,
         );
         Ok(RunningProductionGraph {
+            offline_cutover_activation,
             control_binding,
             cutover_publication: Some(cutover_publication),
             raw_service,
@@ -1618,6 +1677,9 @@ impl fmt::Debug for ProductionGraphBuilder {
 /// Owning guard for every thread, service job, and process-local authority in P1.
 #[must_use = "the production graph must be explicitly shut down and joined"]
 pub(crate) struct RunningProductionGraph {
+    /// Background waiter lifting an offline cutover quorum activation hold
+    /// (`ADR-0380` decision 20), aborted first on shutdown.
+    offline_cutover_activation: Option<crate::offline_cutover_hold::OfflineCutoverActivationGuard>,
     /// This graph's binding to the control plane, released first as the
     /// graph stops so the plane keeps no handle on its store.
     control_binding: Option<crate::control_plane_host::ControlGraphBinding>,
@@ -1687,6 +1749,7 @@ impl Drop for RunningProductionGraph {
         {
             return;
         }
+        drop(self.offline_cutover_activation.take());
         drop(self.control_binding.take());
         drop(self.cutover_publication.take());
         self.lifecycle.stop();
@@ -2016,6 +2079,7 @@ impl RunningProductionGraph {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.flush_follower_holds().await;
+        drop(self.offline_cutover_activation.take());
         drop(self.control_binding.take());
         drop(self.cutover_publication.take());
         self.lifecycle.stop();
@@ -2264,6 +2328,7 @@ impl RunningProductionGraph {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.flush_follower_holds().await;
+        drop(self.offline_cutover_activation.take());
         drop(self.control_binding.take());
         drop(self.cutover_publication.take());
         self.lifecycle.stop();

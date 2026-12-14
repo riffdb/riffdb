@@ -67,6 +67,7 @@ mod maintenance_status_probe;
 mod member_registration_log;
 mod member_streams;
 mod notifications;
+mod offline_cutover_hold;
 #[cfg(feature = "test-fixtures")]
 mod online_cutover_probe;
 mod online_cutover_proposal;

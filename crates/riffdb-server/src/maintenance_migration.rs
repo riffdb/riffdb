@@ -27,6 +27,11 @@ pub(crate) struct MigrationDriverInputs<'a> {
     pub(crate) database_ids: &'a DatabaseIdCandidateSource,
     pub(crate) commit_profile: RedbCommitProfile,
     pub(crate) build: &'a BackupBuildMetadataV1,
+    /// When true (`ADR-0380` decision 20), an offline `Apply` stops in
+    /// `ValidatingPublished` after validating the published successor so the
+    /// daemon can hold application admission until required followers hold the
+    /// cutover, then call [`complete_offline_migration_publication`].
+    pub(crate) hold_for_quorum_activation: bool,
 }
 
 /// Completes or resumes one accepted migration while the selected database is offline.
@@ -376,12 +381,41 @@ fn finish_publication(
             return begin_rollback(storage, receipt, inputs);
         }
     };
+    if inputs.hold_for_quorum_activation
+        && receipt.operation_kind() == ContractMigrationOperationKindV1::Apply
+    {
+        return Ok((receipt, published));
+    }
     let succeeded = persist_advance(
         storage,
         &receipt,
         ContractMigrationReceiptPhaseV1::Succeeded,
     )?;
     Ok((succeeded, published))
+}
+
+/// Completes a held offline migration publication (`ValidatingPublished` ->
+/// `Succeeded`) once follower quorum holds the cutover (`ADR-0380` decision 20).
+pub(crate) fn complete_offline_migration_publication(
+    storage: &RedbMaintenanceStorage,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+) -> Result<(), MigrationDriverError> {
+    let receipt = storage
+        .read_contract_migration_receipt(operation_id)
+        .map_err(|_| MigrationDriverError)?
+        .ok_or(MigrationDriverError)?;
+    if receipt.current_phase() == ContractMigrationReceiptPhaseV1::Succeeded {
+        return Ok(());
+    }
+    if receipt.current_phase() != ContractMigrationReceiptPhaseV1::ValidatingPublished {
+        return Err(MigrationDriverError);
+    }
+    let _ = persist_advance(
+        storage,
+        &receipt,
+        ContractMigrationReceiptPhaseV1::Succeeded,
+    )?;
+    Ok(())
 }
 
 fn begin_rollback(

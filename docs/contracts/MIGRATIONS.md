@@ -327,6 +327,29 @@ drained offline execution path, which drains the selected database before
 staging and rejects ordinary traffic on that database until reopen while
 configured sibling databases continue serving.
 
+Under quorum acknowledgement (or under a control plane), publishing an offline
+successor does not open application admission immediately (`ADR-0380` decision
+20). The operation remains in `ValidatingPublished` — including across primary
+restarts — and refuses every application request (active contract, contract
+version, discovery, reads, writes, exports, reimports, and new maintenance
+starts) until `min(K, |S|)` members of every counting set `S` hold the cutover
+under the primary's current leadership epoch. `StreamChangelog`, follower
+bootstrap, control-plane RPCs, primary fencing (`DemotePrimaryToFollower`), and
+`GetContractMigrationOperation` stay open so followers can receive and
+acknowledge the cutover; once the quorum holds it, the primary transitions the
+receipt to `Succeeded` and opens ordinary admission. No configuration or flag
+bypasses this hold; under `Local` acknowledgement without a control plane, the
+cutover activates immediately.
+
+Followers receive an offline cutover directly over `StreamChangelog` as bounded
+`ContractMigrationBatch` V3 changelog frames followed by
+`ContractMigrationCutover`. While an offline migration journal row is not yet
+`Complete`, a follower continues persisting and acknowledging frames while
+retaining its last consistent predecessor read view and deferring projection
+replay; once `ContractMigrationCutover` completes the journal, the follower
+reloads the successor catalog, catches up derived projections, and publishes
+the successor read view.
+
 ## Restart and rollback behavior
 
 Startup reconciles the checksummed external receipt, protected artifacts,

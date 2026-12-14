@@ -37249,6 +37249,82 @@ work_packages:
   human_review_triggers:
   - An offline apply answers under the successor before the required members hold the cutover.
   - Follower handling of an offline cutover needs a durable or wire change ADR-0380 does not name.
+  closure:
+    status: done
+    completed_at: '2026-12-13'
+    requirements_satisfied: [CQA-017]
+    requirements_partial:
+    - id: MIG-022
+      proven: >-
+        An offline apply under quorum acknowledgement (live or across primary restarts) holds
+        ordinary application admission in ValidatingPublished until the required followers hold
+        the cutover under the primary's epoch, then transitions to Succeeded and serves the
+        successor; under local acknowledgement without a control plane, activation is immediate.
+      open: >-
+        Online cutover activation at a real follower quorum end to end (WP-959).
+      owner: WP-959
+    - id: MIG-023
+      proven: >-
+        Followers receive offline contract migrations over existing V3 StreamChangelog frames
+        (ContractMigrationBatch followed by ContractMigrationCutover) with no durable or wire
+        format change, deferring read-view publication and projection replay while an offline
+        V1 journal row is incomplete and reloading the successor catalog once cutover completes.
+      open: >-
+        Online follower prepare, readiness reporting, and held-cutover commit (WP-959).
+      owner: WP-959
+    - id: REP-006
+      proven: >-
+        Offline cutover activation checks min(K, |S|) live current-epoch acknowledgements across
+        every counting set S (both without a control plane and across control-plane joint voter
+        configurations, excluding learners and stale epochs), proven over real daemons for K=1
+        (including primary restart) and K=2.
+      open: >-
+        Online cutover follower prepare under quorum acknowledgement (WP-959).
+      owner: WP-959
+    evidence: >-
+      RED-then-GREEN public-boundary proof in
+      tests/storage_recovery/offline_cutover_quorum_activation.rs (wired into
+      tests/storage_recovery/online_migration_cutover_matrix.rs): against unpatched code,
+      an_offline_apply_serves_the_successor_only_after_the_quorum_holds_it failed with
+      "CQA-017 violation: primary admitted GetActiveContract under successor before required
+      follower held the offline cutover: ... contract_version: 2". After implementing the
+      ValidatingPublished quorum hold, admission gating, and follower offline-journal read guard:
+      offline_cutover_hold unit tests (2/2), offline_cutover_quorum_activation real-daemon tests
+      (3/3 in both default and --features test-fixtures builds), full
+      online_migration_cutover_matrix (15/15), contract_migration_recovery (5/5),
+      replication_follower (59/59), riffdb-server --lib (891/891), clippy -D warnings on
+      riffdb-storage-redb and riffdb-server, cargo fmt --all -- --check, handbook check (87
+      pages), check-allowed-paths --wp WP-955, check-file-size-guard (daemon.rs -1 lines),
+      check-panic-allowances, check-production-prints, check-requirement-coverage, and
+      check-adr-obligations all passed.
+    decisions_taken:
+    - Reused the existing non-terminal ContractMigrationReceiptPhaseV1::ValidatingPublished receipt
+      phase across primary restarts so an offline apply under quorum acknowledgement requires no
+      new durable receipt phase or wire message; once quorum holds the cutover, the activation
+      guard persists ValidatingPublished -> Succeeded and reopens ordinary admission.
+    - Identified the offline cutover's exact durable position across arbitrary primary restarts
+      (including DirtyActivation transactions) via the permanent contract migration edge's
+      administration_sequence, compared against live current-epoch follower acknowledgements in
+      AcknowledgedPoints (one O(1) predicate evaluation per acknowledgement watch wake-up, no
+      scan).
+    - Kept StreamChangelog, follower bootstrap, control-plane RPCs, DemotePrimaryToFollower, and
+      GetContractMigrationOperation open during an offline cutover hold while keeping all
+      ordinary application RPCs, exports, reimports, restricted health, and mutating maintenance
+      closed; single-database startup publishes the riffdbd-ready-v1 listener line while held so
+      supervisors and followers can connect without deadlocking.
+    - Replicated offline cutovers to followers using the existing V3 ContractMigrationBatch and
+      ContractMigrationCutover frames without changing durable or wire formats; added
+      RedbFollowerApplier::has_incomplete_offline_migration_journal so a follower retains its
+      last consistent predecessor read view and defers projection replay while still persisting
+      and acknowledging intermediate ContractMigrationBatch frames, then reloads the successor
+      catalog and publishes the successor read view once ContractMigrationCutover completes the
+      journal.
+    hazards: >-
+      If a follower crashes after applying one or more offline ContractMigrationBatch frames and
+      before applying ContractMigrationCutover, its on-disk ENTITIES table contains successor
+      rows ahead of CONTRACT_BUNDLES, so fail-closed follower startup validation refuses the
+      half-migrated store and requires re-bootstrapping that follower from the primary (whose
+      BootstrapFollower and StreamChangelog endpoints remain open during the hold).
 - id: WP-956
   name: Offline conversion host for format-writer advances
   tier: guarantee

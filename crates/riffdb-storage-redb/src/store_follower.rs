@@ -361,6 +361,48 @@ impl RedbFollowerApplier {
         Ok(prepares)
     }
 
+    /// Returns whether any offline V1 `CONTRACT_MIGRATION_JOURNAL` row is still
+    /// in an intermediate step (`step != Complete`). While true, a follower has
+    /// applied one or more `ContractMigrationBatch` frames ahead of
+    /// `ContractMigrationCutover` and must defer read-view publication and
+    /// projection replay until the cutover completes the journal (`ADR-0380`
+    /// decision 20, `MIG-023`).
+    pub fn has_incomplete_offline_migration_journal(&self) -> Result<bool, StorageError> {
+        self.ensure_live()?;
+        let read = self
+            .shared
+            .database
+            .begin_read()
+            .map_err(transaction_error)?;
+        let table = match read.open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(err) => return Err(crate::error::table_error(err)),
+        };
+        for entry in table
+            .iter()
+            .map_err(crate::error::precommit_storage_error)?
+        {
+            let (key, value) = entry.map_err(crate::error::precommit_storage_error)?;
+            let raw_key = key.value();
+            if crate::keys::is_online_migration_sync_key(raw_key)
+                || crate::keys::is_contract_migration_journal_v2_key(raw_key)
+            {
+                continue;
+            }
+            let decoded = riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(
+                value.value(),
+            )
+            .map_err(crate::error::codec_error)?;
+            if decoded.value().step()
+                != riffdb_storage_api::ContractMigrationJournalStepV1::Complete
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn from_validated_shared(shared: Arc<SharedRedb>) -> Result<Self, StorageError> {
         if shared.open_mode != OpenMode::Follower {
             return Err(storage_error(StorageErrorKind::InvariantViolation));

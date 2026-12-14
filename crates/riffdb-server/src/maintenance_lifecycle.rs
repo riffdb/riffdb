@@ -37,6 +37,7 @@ struct MaintenanceLifecycleState {
     exact_recovery_retry: bool,
     online_execution_enabled: bool,
     online_admission_open: bool,
+    awaiting_quorum_activation: bool,
 }
 
 /// The one process authority for maintenance admission and phase movement.
@@ -55,6 +56,7 @@ impl MaintenanceLifecycle {
                 exact_recovery_retry: false,
                 online_execution_enabled: false,
                 online_admission_open: false,
+                awaiting_quorum_activation: false,
             }),
         }
     }
@@ -70,6 +72,7 @@ impl MaintenanceLifecycle {
                 exact_recovery_retry: false,
                 online_execution_enabled: false,
                 online_admission_open: false,
+                awaiting_quorum_activation: false,
             }),
         }
     }
@@ -107,6 +110,18 @@ impl MaintenanceLifecycle {
     pub(crate) fn ordinary_admission_available(&self) -> bool {
         let state = self.lock();
         state.stage == MaintenanceLifecycleStage::Ready || state.online_admission_open
+    }
+
+    /// Whether replication streams, control-plane RPCs, primary fencing, and
+    /// read-only migration status observation may be admitted. Remains open
+    /// while an offline cutover awaits quorum activation (`ADR-0380` decision
+    /// 20) even though ordinary application admission is held closed.
+    pub(crate) fn replication_and_migration_status_available(&self) -> bool {
+        let state = self.lock();
+        state.stage == MaintenanceLifecycleStage::Ready
+            || state.online_admission_open
+            || (state.stage == MaintenanceLifecycleStage::Validating
+                && state.awaiting_quorum_activation)
     }
 
     /// Whether `operation_id` is the operation this process is driving now:
@@ -267,6 +282,38 @@ impl MaintenanceLifecycle {
         )
     }
 
+    /// Holds ordinary application admission closed after an offline migration
+    /// publishes under quorum acknowledgement (`ADR-0380` decision 20) while
+    /// keeping replication, control-plane RPCs, primary fencing, and migration
+    /// status observation open. Valid from `Validating` (live offline apply)
+    /// or `Ready` (daemon restart recovering a `ValidatingPublished` receipt).
+    pub(crate) fn mark_migration_awaiting_quorum(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<(), MaintenanceLifecycleError> {
+        let mut state = self.lock();
+        let valid = match state.stage {
+            MaintenanceLifecycleStage::Validating => {
+                state.migration_operation_id == Some(operation_id) && state.operation_id.is_none()
+            }
+            MaintenanceLifecycleStage::Ready => {
+                state.migration_operation_id.is_none() && state.operation_id.is_none()
+            }
+            _ => false,
+        };
+        if !valid {
+            state.stage = MaintenanceLifecycleStage::FailedClosed;
+            state.online_admission_open = false;
+            state.awaiting_quorum_activation = false;
+            return Err(MaintenanceLifecycleError);
+        }
+        state.stage = MaintenanceLifecycleStage::Validating;
+        state.migration_operation_id = Some(operation_id);
+        state.online_admission_open = false;
+        state.awaiting_quorum_activation = true;
+        Ok(())
+    }
+
     /// Reopens ordinary routing after exact migration terminal persistence.
     pub(crate) fn finish_migration_ready(
         &self,
@@ -279,11 +326,13 @@ impl MaintenanceLifecycle {
         {
             state.stage = MaintenanceLifecycleStage::FailedClosed;
             state.online_admission_open = false;
+            state.awaiting_quorum_activation = false;
             return Err(MaintenanceLifecycleError);
         }
         state.stage = MaintenanceLifecycleStage::Ready;
         state.migration_operation_id = None;
         state.online_admission_open = false;
+        state.awaiting_quorum_activation = false;
         Ok(())
     }
 
@@ -295,6 +344,7 @@ impl MaintenanceLifecycle {
         state.input_hash = None;
         state.exact_recovery_retry = false;
         state.online_admission_open = false;
+        state.awaiting_quorum_activation = false;
     }
 
     /// Claims an exact nonterminal receipt or observes its current local owner.

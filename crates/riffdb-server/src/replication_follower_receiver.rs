@@ -244,6 +244,11 @@ pub struct FollowerReceiver {
     startup: Option<crate::startup::FollowerStartupEvidence>,
     source_head: Option<riffdb_service::ReplicationSourceHead>,
     pending_cutover: Option<(Vec<u8>, Option<riffdb_service::ReplicationSourceHead>)>,
+    /// True while one or more offline `ContractMigrationBatch` frames have been
+    /// durably applied ahead of `ContractMigrationCutover`, so read views and
+    /// projection replay stay on the last consistent predecessor prefix until
+    /// cutover completes (`ADR-0380` decision 20, `MIG-023`).
+    offline_migration_in_flight: bool,
     #[cfg(test)]
     received_barrier: Option<(
         tokio::sync::oneshot::Sender<Vec<u8>>,
@@ -347,6 +352,7 @@ impl FollowerReceiver {
             startup: Some(startup),
             source_head: None,
             pending_cutover: None,
+            offline_migration_in_flight: false,
             #[cfg(test)]
             received_barrier: None,
             #[cfg(feature = "test-fixtures")]
@@ -886,6 +892,7 @@ impl FollowerReceiver {
         let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
         let startup_inputs = self.startup_inputs.clone();
         let previous_head = self.source_head;
+        let prior_offline_migration_in_flight = self.offline_migration_in_flight;
         let durable = self.reads.durable_recorder();
         let returned = run_step(owner, move |applier, cancellation| {
             let (frames, leftover) = split_batch(&mut batch, frame_epoch)?;
@@ -902,6 +909,15 @@ impl FollowerReceiver {
                 source_head = bytes.source_head();
             }
             let changes = projection.plan_batch(&frames)?;
+            let touches_offline_migration = frames.iter().any(|frame| {
+                frame.receipts().iter().any(|receipt| {
+                    matches!(
+                        receipt.attribution(),
+                        ChangelogAttributionV3::ContractMigrationBatch
+                            | ChangelogAttributionV3::ContractMigrationCutover
+                    )
+                })
+            });
             check_cancel(cancellation)?;
             let views = batch.iter().map(|bytes| &**bytes).collect::<Vec<&[u8]>>();
             let outcome = online_migration.apply_batch_with_parallel_migration(
@@ -920,25 +936,44 @@ impl FollowerReceiver {
                     covered: applied,
                     swapped_generation,
                 } => {
-                    durable.record(applier.durable_history()?);
+                    let applied_history = applier.durable_history()?;
+                    durable.record(applied_history);
                     check_cancel(cancellation)?;
-                    // Once per batch, after it is durable (decision 4).
-                    let changed = if swapped_generation {
-                        projection = FollowerProjectionTail::default();
-                        Vec::new()
-                    } else {
-                        projection.replay(&mut applier, changes, cancellation)?
-                    };
                     // The apply recorded the local acknowledgement.
                     if applied != covered {
                         return Err(corrupt());
                     }
-                    let mut view = projection.capture_read_view(&applier)?;
-                    view.source_head = source_head;
+                    let offline_in_flight = if swapped_generation {
+                        false
+                    } else if prior_offline_migration_in_flight || touches_offline_migration {
+                        applier.has_incomplete_offline_migration_journal()?
+                    } else {
+                        false
+                    };
+                    let published_view = if offline_in_flight {
+                        None
+                    } else {
+                        // Once per batch, after it is durable (decision 4).
+                        let changed = if swapped_generation {
+                            projection = FollowerProjectionTail::default();
+                            Vec::new()
+                        } else {
+                            projection.replay(&mut applier, changes, cancellation)?
+                        };
+                        let mut view = projection.capture_read_view(&applier)?;
+                        view.source_head = source_head;
+                        Some((view, changed))
+                    };
                     Ok((
                         applier,
                         (
-                            Some((applied, swapped_generation, view, changed)),
+                            Some((
+                                applied,
+                                applied_history.lineage(),
+                                swapped_generation,
+                                offline_in_flight,
+                                published_view,
+                            )),
                             None,
                             projection,
                             online_migration,
@@ -1010,8 +1045,9 @@ impl FollowerReceiver {
             }
             return Ok(None);
         }
-        let (applied, swapped_generation, view, changed) =
+        let (applied, applied_lineage, swapped_generation, offline_in_flight, published_view) =
             completed.ok_or_else(|| storage(corrupt()))?;
+        self.offline_migration_in_flight = offline_in_flight;
         if stream.claim_pending {
             owner = retire_scratch(owner).await.map_err(storage)?;
             self.attachment = None;
@@ -1022,8 +1058,9 @@ impl FollowerReceiver {
         if refused_epoch.is_none() && !swapped_generation && Instant::now() < stream.deadline {
             self.stream = Some(stream);
         }
-        let applied_lineage = view.history().lineage();
-        self.publish_received(view, changed).map_err(storage)?;
+        if let Some((view, changed)) = published_view {
+            self.publish_received(view, changed).map_err(storage)?;
+        }
         self.follow_applied_lineage(applied_lineage);
         self.source_head = source_head;
         self.owner = Some(owner);
