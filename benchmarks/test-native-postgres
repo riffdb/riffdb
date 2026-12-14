@@ -20,6 +20,11 @@ benchmark_client_options --backend postgres --postgres-url diagnostic --full
 benchmark_client_postgres golang
 [[ $RIFFDB_APP_BASELINE_POSTGRES_CONNECT_PATH == external && $postgres_url == diagnostic ]]
 [[ $want_riffdb == 0 && ${filtered_args[*]} == --full ]]
+# The historical N1/E2 bank and the frozen C3D/E2 container receipts must
+# still verify without rewriting their measurements or calling them native.
+./scripts/check-wp762-baseline-bank >/dev/null
+./scripts/check-wp674-unary-baseline --manifest release/evidence/wp-674/manifest-v2.json |
+    cmp - release/evidence/wp-674/baseline-v2.json
 if [[ ${1:-} == --policy-only ]]; then exit 0; fi
 
 source benchmarks/lib/native-postgres.sh

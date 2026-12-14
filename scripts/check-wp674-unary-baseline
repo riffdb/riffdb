@@ -28,6 +28,9 @@ from wp674_host_policy import (
 
 
 MANIFEST_SCHEMA = "riffdb.wp-674-unary-manifest/v2"
+# The frozen C3D/E2 manifest binds every historical report by SHA-256.
+# Reproduce that baseline exactly. All new manifests must use native servers.
+ARCHIVED_MANIFEST_SHA256 = "6db5fe7a0863c3ba0071f63e42070f99fbd8f7fdb54664cbd2f51d2d6ad2c055"
 BASELINE_SCHEMA = "riffdb.wp-674-unary-baseline/v2"
 QUALIFICATION_SCHEMA = "riffdb.wp-674-unary-qualification/v2"
 REPORT_SCHEMA = "riffdb.app-baseline/v1"
@@ -604,13 +607,17 @@ def verify_process_evidence(
             require_exact_integer(writer.get("logical_commands_committed"), 23_220, f"{prefix}.logical_commands")
 
 
-def verify_postgres_durability(report: dict[str, Any], label: str) -> None:
+def verify_postgres_durability(
+    report: dict[str, Any], label: str, *, archived: bool
+) -> None:
     root = report.get("postgres_data_host_path")
     durability = report.get("postgres_durability")
     if not isinstance(durability, dict):
         fail(f"{label}: missing PostgreSQL durability evidence")
     directory = durability.get("data_directory")
-    if (
+    if archived:
+        strict_equal(directory, "/var/lib/postgresql/18/docker", f"{label}.data_directory")
+    elif (
         report.get("postgres_connect_path") != "native_loopback"
         or not isinstance(root, str)
         or not Path(root).is_absolute()
@@ -693,6 +700,7 @@ def verify_report(
     scenario: str,
     label: str,
     *,
+    archived: bool = False,
     host_invalid: bool = False,
     require_stable: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -723,7 +731,7 @@ def verify_report(
         fail(f"{label}: frozen selection or class drifted")
     if report.get("same_device") is not True:
         fail(f"{label}: PostgreSQL and RiffDB are not on one device")
-    verify_postgres_durability(report, label)
+    verify_postgres_durability(report, label, archived=archived)
     if not report.get("environment") or not report.get("device_baseline"):
         fail(f"{label}: environment or device observation is absent")
     verify_storage_topology(report, label)
@@ -876,6 +884,7 @@ def verify_minimal_report(
     profile_id: str,
     label: str,
     *,
+    archived: bool = False,
     host_invalid: bool = False,
     require_stable: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str], str, str]:
@@ -894,7 +903,7 @@ def verify_minimal_report(
         fail(f"{label}: minimal backends are not on one device")
     if "unary_qualification" in report:
         fail(f"{label}: minimal report contains a unary selection")
-    verify_postgres_durability(report, label)
+    verify_postgres_durability(report, label, archived=archived)
     if not report.get("environment") or not report.get("device_baseline"):
         fail(f"{label}: minimal environment or device observation is absent")
     verify_storage_topology(report, label)
@@ -1351,7 +1360,7 @@ def load_reports(
 
 
 def verify_corpus(
-    manifest_path: Path, manifest: dict[str, Any]
+    manifest_path: Path, manifest: dict[str, Any], *, archived: bool = False
 ) -> dict[str, Any]:
     validate_manifest(manifest)
     reports = load_reports(manifest_path, manifest)
@@ -1375,6 +1384,7 @@ def verify_corpus(
                 profile_id,
                 scenario,
                 f"{profile_id}.{scenario}",
+                archived=archived,
             )
             if profile_id in {"c3d", "e2"}:
                 ceilings = ABSOLUTE_CEILINGS_NS[metrics["class"]]
@@ -1405,6 +1415,7 @@ def verify_corpus(
             manifest,
             profile_id,
             f"{profile_id}.minimal",
+            archived=archived,
         )
         runner_digests.add(minimal_binaries["runner_sha256"])
         daemon_digests.add(minimal_binaries["riffdbd_sha256"])
@@ -1468,7 +1479,7 @@ def verify_corpus(
             # silently comparable.
             "stability_rule_binds": "gated_backend",
             "comparator_spread_treatment": "published_disclosure",
-            "postgres_execution": "native_loopback",
+            **({} if archived else {"postgres_execution": "native_loopback"}),
         },
         "scenario_classes": {
             class_name: {
@@ -2767,8 +2778,10 @@ def main() -> int:
         print("WP-674 host-invalid receipt: valid")
         return 0
     manifest_path = args.manifest
-    manifest, _ = load_json(manifest_path, MAX_MANIFEST_BYTES)
-    candidate = verify_corpus(manifest_path, manifest)
+    manifest, digest = load_json(manifest_path, MAX_MANIFEST_BYTES)
+    candidate = verify_corpus(
+        manifest_path, manifest, archived=digest == ARCHIVED_MANIFEST_SHA256
+    )
     output = candidate
     if args.baseline is not None:
         baseline, _ = load_json(args.baseline, MAX_BASELINE_BYTES)
