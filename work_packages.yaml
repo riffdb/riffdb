@@ -33718,6 +33718,7 @@ work_packages:
   - crates/riffdb-query-compiler/**
   - crates/riffdb-query-executor/**
   - crates/riffdb-service/**
+  - crates/riffdb-cli/src/generated/app.rs
   deliverables:
   - Deterministic Porter2 English stemmer analyzer (TextAnalyzerV1::EnglishStemV1 / english_stem_v1)
   - Bounded Levenshtein fuzzy matching in tokenized_text with fixed-point edit-distance score attenuation
