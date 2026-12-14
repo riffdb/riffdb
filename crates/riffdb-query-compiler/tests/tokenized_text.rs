@@ -65,3 +65,24 @@ fn ranked_source_seals_the_only_scoring_identity() {
     let compiled = compile_tokenized_text_query_v1(&document, &catalog()).expect("compiled plan");
     assert_eq!(compiled.plan.ranking(), TokenizedRankingV1::RiffBm25V1);
 }
+
+#[test]
+// req: FTS-002, FTS-004, QRY-002, PRJ-004
+fn english_stem_versions_have_distinct_index_identities() {
+    let document = parse_query(QUERY).unwrap();
+    let compile = |name| {
+        let contract = compile_contract_source(&CONTRACT.replace("standard_v1", name)).unwrap();
+        let catalog = SymbolicCatalog::from_bundle(&contract).unwrap();
+        compile_tokenized_text_query_v1(&document, &catalog)
+            .unwrap()
+            .plan
+    };
+    let legacy = compile("english_stem_v1");
+    let corrected = compile("english_stem_v2");
+    assert_ne!(legacy.index_identity(), corrected.index_identity());
+    assert_ne!(legacy.to_canonical_bytes(), corrected.to_canonical_bytes());
+    assert_eq!(
+        corrected.analyzer(),
+        riffdb_types::TextAnalyzerV1::EnglishStemV2
+    );
+}

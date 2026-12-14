@@ -34,6 +34,15 @@ Porter2 English stemmer so inflected forms (`connecting`, `connected`,
 weights are part of the contract and provider identity; changing either rebuilds
 the derived index.
 
+For corrected Porter2 stemming, declare `analyzer english_stem_v2` in the
+contract. This version fixes word regions before suffix removal, distinguishes
+consonantal `y`, and handles conditional suffixes. For example, `analogies`
+and `rapidly` produce `analog` and `rapid`. The original
+`english_stem_v1` preserves `analogi` and `rapidli` for existing indexes.
+Upgrade readers first, deploy the revised contract and wait for the new
+index to rebuild. Start a new query after switching versions. Checkpoints
+and cursors from the other version cannot be reused.
+
 The three query budgets are whole-operation ceilings. An empty analyzed query,
 too many terms, too many candidates, or too many results returns a typed
 refusal. RiffDB never truncates an oversized match set and never falls back to
@@ -193,9 +202,11 @@ const response = await client.searchDocumentsHybrid({
 ```
 
 When bounded fuzzy term expansion (`fuzzy, 1` or `fuzzy, 2`) is compiled, RiffDB
-expands each query token against at most 64 candidate terms in the partition's
-sorted vocabulary dictionary using a bounded Wagner-Fischer Levenshtein
-automaton and attenuates BM25 term contributions by exact fixed-point basis
+selects up to 64 distinct terms per query token across all indexed fields
+in the partition. Terms sort by edit distance and then by UTF-8 bytes.
+A term present in several fields consumes one slot. Tokens shorter than three
+Unicode scalars require an exact match. The distance calculation examines only
+the diagonals within the edit bound. BM25 contributions use fixed-point basis
 points (`10,000` / 100% at distance 0, `7,500` / 75% at distance 1, and `5,000`
 / 50% at distance 2; `ADR-0339`). When `riff_bm25_snippets_v1` or
 `hybrid_rrf_snippets_v1` is selected, indexed text fields in the returned page
@@ -204,9 +215,10 @@ are formatted as UTF-8 codepoint-bounded snippets (`extract_snippet_v1`, up to
 `hybrid_rrf_v1` or `hybrid_rrf_snippets_v1` is selected, the vector leg ranks
 using the contract-declared distance metric (`cosine`, `euclidean`, or
 `dot_product`) for the named vector field.
-`hybrid_rrf_snippets_v1` is selected, candidates are ranked by deterministic
-integer Reciprocal Rank Fusion (`k = 60`, `RRF_SCALE_V1 = 1,000,000,000`) over
-their BM25 rank and vector distance rank.
+Both hybrid forms assign one-based ranks within the admitted text matches.
+Each leg contributes `5,000 × floor(1,000,000 / (60 + rank))`. The combined
+score sorts descending, with ties broken by ascending canonical primary key.
+Both legs use the same provider snapshot.
 
 Ranked execution computes each distinct query term's document frequency and
 each field's corpus length once for the captured provider snapshot. Scores and

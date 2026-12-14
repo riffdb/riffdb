@@ -133,17 +133,15 @@ pub fn execute_tokenized_text_with_vector_v1(
     let fuzzy_expansions = if let TokenizedMatchKindV1::Fuzzy(max_edit_distance) = plan.kind() {
         let mut by_term: BTreeMap<String, u8> = BTreeMap::new();
         for term in &terms {
-            for field in plan.fields() {
-                let matches = provider
-                    .expand_fuzzy_terms_v1(field.field(), term, max_edit_distance)
-                    .map_err(|_| TokenizedTextExecutionErrorV1::InputLimit)?;
-                for matched in matches {
-                    let dist = matched.edit_distance();
-                    by_term
-                        .entry(matched.term().to_owned())
-                        .and_modify(|existing| *existing = (*existing).min(dist))
-                        .or_insert(dist);
-                }
+            let matches = provider
+                .partition_fuzzy_terms(term, max_edit_distance)
+                .map_err(|_| TokenizedTextExecutionErrorV1::InputLimit)?;
+            for matched in matches {
+                let dist = matched.edit_distance();
+                by_term
+                    .entry(matched.term().to_owned())
+                    .and_modify(|existing| *existing = (*existing).min(dist))
+                    .or_insert(dist);
             }
         }
         Some(by_term)
@@ -244,15 +242,17 @@ pub fn execute_tokenized_text_with_vector_v1(
                 .then_with(|| left.2.as_bytes().cmp(right.2.as_bytes()))
         });
         const RRF_K: u64 = 60;
-        const RRF_SCALE: u64 = 1_000_000_000;
+        // ADR-0339 rounds each reciprocal to micro units before weighting.
+        // The two-argument hybrid syntax gives each leg half of 10,000 bps.
+        let contribution = |rank: usize| {
+            let rank = rank as u64 + 1; // bounded by plan.max_results()
+            5_000 * (1_000_000 / (RRF_K + rank))
+        };
         ranked = with_ranks
             .into_iter()
             .enumerate()
             .map(|(vector_rank, (bm25_rank, _dist, key, output))| {
-                let rrf_score = RRF_SCALE
-                    / (RRF_K + u64::try_from(vector_rank).unwrap_or(u64::MAX - RRF_K - 1) + 1)
-                    + RRF_SCALE
-                        / (RRF_K + u64::try_from(bm25_rank).unwrap_or(u64::MAX - RRF_K - 1) + 1);
+                let rrf_score = contribution(vector_rank) + contribution(bm25_rank);
                 (rrf_score, key, output)
             })
             .collect();

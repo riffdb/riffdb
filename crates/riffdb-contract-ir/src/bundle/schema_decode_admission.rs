@@ -425,9 +425,15 @@ impl SchemaSectionBound {
                 }
             }
         }
+        let extended =
+            reader.remaining() >= 4 && reader.peek_u32()? == VECTOR_LIMITS_SCHEMA_EXTENSION;
         if let Some(count) = walk.extension::<VectorFieldSpecV1>(
             reader,
-            VECTOR_FIELD_SPEC_SCHEMA_EXTENSION,
+            if extended {
+                VECTOR_LIMITS_SCHEMA_EXTENSION
+            } else {
+                VECTOR_FIELD_SPEC_SCHEMA_EXTENSION
+            },
             "vector field specs",
         )? {
             for _ in 0..count {
@@ -439,6 +445,13 @@ impl SchemaSectionBound {
                     4,
                 )?;
                 reader.u64()?;
+                if extended {
+                    for _ in 0..2 {
+                        if reader.bool()? {
+                            reader.u64()?;
+                        }
+                    }
+                }
             }
         }
         if let Some(count) = walk.extension::<SecretFieldSpecV1>(

@@ -1652,8 +1652,8 @@ fn every_application_read_port_takes_a_policy_scoped_view() {
         .0;
     assert_eq!(
         qep_trait.matches("policy: &PolicyScopedView").count(),
-        8,
-        "all eight QueryExecutionPort methods must take non-optional &PolicyScopedView"
+        9,
+        "all nine QueryExecutionPort methods must take non-optional &PolicyScopedView"
     );
 
     // 3. AuthoritativeReadPort administrative endpoints require

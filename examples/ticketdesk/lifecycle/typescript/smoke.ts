@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { DriverApplicationTransport, DriverGeneratedApplicationTransport,
   type DriverApplicationIdentity } from "@riffdb/application";
-import { TicketDeskLifecycleClient, TicketDeskLifecycleReactiveClient } from "./client.js";
+import { TicketDeskLifecycleClient, TicketDeskLifecycleReactiveClient, type UpdateTicketInput } from "./client.js";
 
 function requireResult(condition: boolean): asserts condition {
   if (!condition) throw new Error("lifecycle smoke assertion");
@@ -26,7 +26,7 @@ async function main(): Promise<void> {
       && row.value.ticket.title === "Lifecycle ticket 0");
     const missing = await client.getTicket({ organization_id: "01900000-0000-7000-8001-000000000001", ticket_id });
     requireResult(missing.value.outcome === "NotFound");
-    const input = { organization_id, ticket_id, expected_revision: 18446744073709551615n,
+    const input: UpdateTicketInput = { organization_id, ticket_id, expected_revision: 18446744073709551615n,
       status: "Open", idempotency_key: `ticketdesk-lifecycle-typescript-stale-${identity.contractVersion}` };
     const first = await client.updateTicket(input);
     const replay = await client.updateTicket(input);

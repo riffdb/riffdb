@@ -186,3 +186,24 @@ fn duplicate_and_unknown_sources_are_not_silently_rewritten() {
         );
     }
 }
+
+#[test]
+// req: FTS-002, FTS-004, PRJ-004
+fn english_stem_versions_round_trip_distinct_bundle_tags() {
+    let compile = |name| {
+        compile_contract_source(&contract(&DECLARATION.replace("standard_v1", name)))
+            .expect("English analyzer declaration")
+    };
+    let legacy = compile("english_stem_v1");
+    let corrected = compile("english_stem_v2");
+    assert_ne!(legacy.bundle_hash(), corrected.bundle_hash());
+    assert_ne!(
+        legacy.schema().text_index_specs(),
+        corrected.schema().text_index_specs()
+    );
+    for (bundle, tag) in [(legacy, 3), (corrected, 4)] {
+        let decoded = ContractBundle::decode(bundle.canonical_bytes()).unwrap();
+        assert_eq!(decoded, bundle);
+        assert_eq!(decoded.schema().text_index_specs()[0].analyzer() as u8, tag);
+    }
+}

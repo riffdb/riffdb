@@ -1,8 +1,8 @@
 //! ADR-0173's closed, versioned tokenized-text analyzers.
 //!
-//! Analyzer output becomes durable index identity. Both profiles are therefore
+//! Analyzer output becomes durable index identity. Profiles are therefore
 //! frozen functions: changing tokenization or normalization adds a new profile
-//! and rebuilds the index; it never changes either v1 implementation in place.
+//! and rebuilds the index; it never changes an existing implementation in place.
 
 use unicode_segmentation::{UnicodeSegmentation, UnicodeWords};
 
@@ -26,6 +26,8 @@ pub enum TextAnalyzerV1 {
     StandardV1 = 2,
     /// Unicode 17.0.0 UAX #29 word segmentation, `unicode_fold_v1`, then deterministic Porter2 English stemming (`ADR-0339`).
     EnglishStemV1 = 3,
+    /// Porter2 with fixed regions and conditional suffixes (ADR-0434).
+    EnglishStemV2 = 4,
 }
 
 /// Closed result model admitted by the declaration stage.
@@ -57,6 +59,7 @@ impl TextAnalyzerV1 {
             1 => Some(Self::KeywordV1),
             2 => Some(Self::StandardV1),
             3 => Some(Self::EnglishStemV1),
+            4 => Some(Self::EnglishStemV2),
             _ => None,
         }
     }
@@ -68,6 +71,7 @@ impl TextAnalyzerV1 {
             Self::KeywordV1 => "keyword_v1",
             Self::StandardV1 => "standard_v1",
             Self::EnglishStemV1 => "english_stem_v1",
+            Self::EnglishStemV2 => "english_stem_v2",
         }
     }
 
@@ -75,8 +79,8 @@ impl TextAnalyzerV1 {
     ///
     /// `keyword_v1` emits once even for the empty string. `standard_v1`
     /// segments before folding, as ADR-0173 specifies, and assigns consecutive
-    /// zero-based positions to emitted words. `english_stem_v1` additionally
-    /// applies deterministic Porter2 English suffix stripping (`ADR-0339`).
+    /// zero-based positions to emitted words. English analyzers then apply
+    /// the frozen V1 or corrected V2 suffix rules (ADR-0339, ADR-0434).
     #[must_use]
     pub fn analyze(self, value: &str) -> TextAnalyzerTermsV1<'_> {
         match self {
@@ -86,8 +90,11 @@ impl TextAnalyzerV1 {
             Self::StandardV1 => TextAnalyzerTermsV1 {
                 inner: TextAnalyzerTermsInner::Standard(value.unicode_words().enumerate()),
             },
-            Self::EnglishStemV1 => TextAnalyzerTermsV1 {
-                inner: TextAnalyzerTermsInner::EnglishStem(value.unicode_words().enumerate()),
+            Self::EnglishStemV1 | Self::EnglishStemV2 => TextAnalyzerTermsV1 {
+                inner: TextAnalyzerTermsInner::EnglishStem(
+                    value.unicode_words().enumerate(),
+                    self == Self::EnglishStemV2,
+                ),
             },
         }
     }
@@ -103,6 +110,12 @@ pub fn unicode_word_spans_v1(value: &str) -> Vec<(usize, &str)> {
 /// already `unicode_fold_v1`-normalized word (`ADR-0339`).
 #[must_use]
 pub fn english_stem_v1(word: &str) -> String {
+    stem_english(word, false)
+}
+
+// V1 remains byte-for-byte frozen. V2 selects the corrected Porter2 rules
+// only through the versioned analyzer, including after checkpoint recovery.
+fn stem_english(word: &str, corrected: bool) -> String {
     if !word.is_ascii() || word.len() <= 2 {
         return word.to_owned();
     }
@@ -127,6 +140,38 @@ pub fn english_stem_v1(word: &str) -> String {
     if let Some(stripped) = w.strip_prefix('\'') {
         w = stripped.to_owned();
     }
+    // During stripping, uppercase Y denotes a consonant. Folded input is
+    // lowercase ASCII here. Mark from left to right before computing regions.
+    let mut fixed_regions = None;
+    if corrected {
+        let mut after_vowel = true;
+        w = w
+            .bytes()
+            .map(|b| {
+                let marked = if b == b'y' && after_vowel { b'Y' } else { b };
+                after_vowel = is_porter_vowel(marked);
+                char::from(marked)
+            })
+            .collect();
+        let r1 = ["past", "univers", "later", "emerg", "organ", "inter"]
+            .into_iter()
+            .find(|prefix| w.starts_with(prefix))
+            .map_or_else(|| porter_r1(&w), str::len);
+        fixed_regions = Some((r1, porter_r2(&w, r1)));
+    }
+    let regions = |word: &str| {
+        fixed_regions.unwrap_or_else(|| {
+            let r1 = porter_r1(word);
+            (r1, porter_r2(word, r1))
+        })
+    };
+    let finish = |word: String| {
+        if corrected && word.contains('Y') {
+            word.replace('Y', "y")
+        } else {
+            word
+        }
+    };
     for suffix in ["'s'", "'s", "'"] {
         if w.ends_with(suffix) {
             w.truncate(w.len() - suffix.len());
@@ -134,7 +179,7 @@ pub fn english_stem_v1(word: &str) -> String {
         }
     }
     if w.len() <= 2 {
-        return w;
+        return finish(w);
     }
 
     // Step 1a: plural suffixes
@@ -164,7 +209,23 @@ pub fn english_stem_v1(word: &str) -> String {
         return w;
     }
 
-    let r1 = porter_r1(&w);
+    if corrected {
+        if matches!(
+            w.as_str(),
+            "evening" | "proceedly" | "exceedly" | "succeedly"
+        ) {
+            if w.ends_with("ly") {
+                w.truncate(w.len() - 2);
+            }
+            return w;
+        }
+        if w.len() == 5 && w.ends_with("ying") && !is_porter_vowel(w.as_bytes()[0]) {
+            w.truncate(1);
+            w.push_str("ie");
+            return finish(w);
+        }
+    }
+    let (r1, _) = regions(&w);
 
     // Step 1b: -eed, -eedly, -ed, -edly, -ing, -ingly
     let mut step1b_stripped = false;
@@ -192,14 +253,16 @@ pub fn english_stem_v1(word: &str) -> String {
         if w.ends_with("at") || w.ends_with("bl") || w.ends_with("iz") {
             w.push('e');
         } else if ends_with_porter_double(w.as_bytes()) {
-            w.pop();
-        } else if is_short_porter_word(&w, porter_r1(&w)) {
+            if !corrected || w.len() != 3 || !matches!(w.as_bytes()[0], b'a' | b'e' | b'o') {
+                w.pop();
+            }
+        } else if is_short_porter_word(&w, if corrected { r1 } else { porter_r1(&w) }, corrected) {
             w.push('e');
         }
     }
 
     // Step 1c: trailing y -> i if preceded by non-vowel not at index 0
-    if w.len() > 2 && w.ends_with('y') {
+    if w.len() > 2 && (w.ends_with('y') || (corrected && w.ends_with('Y'))) {
         let prev = w.as_bytes()[w.len() - 2];
         if !is_porter_vowel(prev) {
             w.pop();
@@ -207,7 +270,7 @@ pub fn english_stem_v1(word: &str) -> String {
         }
     }
 
-    let r1 = porter_r1(&w);
+    let (r1, _) = regions(&w);
     // Step 2: R1 suffix replacements
     const STEP2_RULES: &[(&str, &str)] = &[
         ("ational", "ate"),
@@ -232,10 +295,25 @@ pub fn english_stem_v1(word: &str) -> String {
         ("ator", "ate"),
         ("alli", "al"),
         ("bli", "ble"),
+        ("ogist", "og"),
+        ("ogi", "og"),
+        ("li", ""),
     ];
     for &(suffix, replacement) in STEP2_RULES {
-        if w.ends_with(suffix) {
-            if w.len() - suffix.len() >= r1 {
+        if let Some(stem) = w.strip_suffix(suffix) {
+            let allowed = match suffix {
+                "ogi" => corrected && stem.ends_with('l'),
+                "li" => {
+                    corrected
+                        && stem
+                            .as_bytes()
+                            .last()
+                            .is_some_and(|b| b"cdeghkmnrt".contains(b))
+                }
+                "ogist" => corrected,
+                _ => true,
+            };
+            if allowed && stem.len() >= r1 {
                 w.truncate(w.len() - suffix.len());
                 w.push_str(replacement);
             }
@@ -243,8 +321,7 @@ pub fn english_stem_v1(word: &str) -> String {
         }
     }
 
-    let r1 = porter_r1(&w);
-    let r2 = porter_r2(&w, r1);
+    let (r1, r2) = regions(&w);
     // Step 3: R1/R2 suffix replacements
     const STEP3_RULES: &[(&str, &str, bool)] = &[
         ("ational", "ate", false),
@@ -268,8 +345,7 @@ pub fn english_stem_v1(word: &str) -> String {
         }
     }
 
-    let r1 = porter_r1(&w);
-    let r2 = porter_r2(&w, r1);
+    let (_, r2) = regions(&w);
     // Step 4: R2 suffix removals
     const STEP4_SUFFIXES: &[&str] = &[
         "ement", "ance", "ence", "able", "ible", "ment", "ant", "ent", "ism", "ate", "iti", "ous",
@@ -292,13 +368,12 @@ pub fn english_stem_v1(word: &str) -> String {
         }
     }
 
-    let r1 = porter_r1(&w);
-    let r2 = porter_r2(&w, r1);
+    let (r1, r2) = regions(&w);
     // Step 5: final -e and -ll cleanup
     if w.ends_with('e') {
         let stem_len = w.len() - 1;
         if stem_len >= r2
-            || (stem_len >= r1 && !ends_with_short_syllable(&w.as_bytes()[..stem_len]))
+            || (stem_len >= r1 && !ends_with_short_syllable(&w.as_bytes()[..stem_len], corrected))
         {
             w.pop();
         }
@@ -306,7 +381,7 @@ pub fn english_stem_v1(word: &str) -> String {
         w.pop();
     }
 
-    w
+    finish(w)
 }
 
 const fn is_porter_vowel(b: u8) -> bool {
@@ -360,7 +435,10 @@ fn porter_r2(word: &str, r1: usize) -> usize {
     bytes.len()
 }
 
-fn ends_with_short_syllable(bytes: &[u8]) -> bool {
+fn ends_with_short_syllable(bytes: &[u8], corrected: bool) -> bool {
+    if corrected && bytes.ends_with(b"past") {
+        return true;
+    }
     if bytes.len() == 2 {
         return is_porter_vowel(bytes[0]) && !is_porter_vowel(bytes[1]);
     }
@@ -372,13 +450,14 @@ fn ends_with_short_syllable(bytes: &[u8]) -> bool {
         return !is_porter_vowel(c1)
             && is_porter_vowel(v)
             && !is_porter_vowel(c2)
-            && !matches!(c2, b'w' | b'x' | b'y');
+            && !matches!(c2, b'w' | b'x' | b'y')
+            && !(corrected && c2 == b'Y');
     }
     false
 }
 
-fn is_short_porter_word(word: &str, r1: usize) -> bool {
-    r1 >= word.len() && ends_with_short_syllable(word.as_bytes())
+fn is_short_porter_word(word: &str, r1: usize, corrected: bool) -> bool {
+    r1 >= word.len() && ends_with_short_syllable(word.as_bytes(), corrected)
 }
 
 /// One analyzed term and its zero-based token position.
@@ -412,7 +491,7 @@ pub struct TextAnalyzerTermsV1<'a> {
 enum TextAnalyzerTermsInner<'a> {
     Keyword(Option<&'a str>),
     Standard(std::iter::Enumerate<UnicodeWords<'a>>),
-    EnglishStem(std::iter::Enumerate<UnicodeWords<'a>>),
+    EnglishStem(std::iter::Enumerate<UnicodeWords<'a>>, bool),
 }
 
 impl Iterator for TextAnalyzerTermsV1<'_> {
@@ -430,13 +509,15 @@ impl Iterator for TextAnalyzerTermsV1<'_> {
                     term: unicode_fold_v1(word),
                 })
             }
-            TextAnalyzerTermsInner::EnglishStem(words) => words.next().map(|(position, word)| {
-                let folded = unicode_fold_v1(word);
-                AnalyzedTermV1 {
-                    position,
-                    term: english_stem_v1(&folded),
-                }
-            }),
+            TextAnalyzerTermsInner::EnglishStem(words, corrected) => {
+                words.next().map(|(position, word)| {
+                    let folded = unicode_fold_v1(word);
+                    AnalyzedTermV1 {
+                        position,
+                        term: stem_english(&folded, *corrected),
+                    }
+                })
+            }
         }
     }
 }

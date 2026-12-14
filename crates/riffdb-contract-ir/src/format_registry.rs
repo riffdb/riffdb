@@ -1108,7 +1108,7 @@ layout!(SCHEMA_LAYOUT, "StructuralSchema", {
     "relationships" => "optional u32 marker 0xfffffffe + u32 count + RelationshipSchema[]; omitted when empty",
     "unique_keys" => "optional u32 marker 0xfffffffd + u32 count + UniqueKeySchema[]; omitted when empty",
     "delete_policies" => "IR v5+: optional u32 marker 0xfffffffc + u32 count + DeletePolicySchemaV1[]; omitted when empty",
-    "vector_field_specs" => "IR v6+: optional u32 marker 0xfffffffb + u32 count + VectorFieldSpecV1[]; omitted when empty",
+    "vector_field_specs" => "IR v6+: optional u32 marker 0xfffffffb (0xffffffef with ADR-0339 limits) + u32 count + VectorFieldSpecV1[]; omitted when empty",
     "secret_field_specs" => "IR v8+: optional u32 marker 0xfffffff8 + u32 count + SecretFieldSpecV1[]; omitted when empty",
     "vector_ann_specs" => "IR v12+: optional u32 marker 0xfffffff7 + u32 count + VectorAnnSpecV1[]; omitted when empty",
     "vector_production_specs" => "IR v15+: optional u32 marker 0xfffffff5 + u32 count + VectorProductionSpecV1[]; omitted when empty",
@@ -1139,6 +1139,8 @@ layout!(VECTOR_FIELD_SPEC_LAYOUT, "VectorFieldSpecV1", {
     "metric" => "distance metric tag (0x01 cosine, 0x02 euclidean, 0x03 dot_product)",
     "source_fields" => "u32 count + FieldId[]",
     "stale_entity_count_threshold" => "u64 declared stale-entity count threshold",
+    "staleness_max_lag_commits" => "only under marker 0xffffffef: bool + optional u64",
+    "staleness_max_age_ms" => "only under marker 0xffffffef: bool + optional u64",
 });
 layout!(SECRET_FIELD_SPEC_LAYOUT, "SecretFieldSpecV1", {
     "entity" => "EntityTypeId",
@@ -1147,7 +1149,7 @@ layout!(SECRET_FIELD_SPEC_LAYOUT, "SecretFieldSpecV1", {
 layout!(VECTOR_ANN_SPEC_LAYOUT, "VectorAnnSpecV1", {
     "entity" => "EntityTypeId",
     "field" => "FieldId",
-    "row_threshold" => "u32 rows per organization (1..=65536)",
+    "row_threshold" => "u32 rows per organization (1..=1048576)",
     "recall_target_bps" => "u32 basis points (1..=10000)",
 });
 layout!(VECTOR_PRODUCTION_SPEC_LAYOUT, "VectorProductionSpecV1", {
@@ -1162,7 +1164,7 @@ layout!(VECTOR_PRODUCTION_SPEC_LAYOUT, "VectorProductionSpecV1", {
 layout!(TEXT_INDEX_SPEC_LAYOUT, "TextIndexSpecV1", {
     "entity" => "EntityTypeId",
     "index" => "IndexId",
-    "analyzer" => "u8 (0x01 keyword_v1, 0x02 standard_v1)",
+    "analyzer" => "u8 (0x01 keyword_v1, 0x02 standard_v1, 0x03 english_stem_v1, 0x04 english_stem_v2)",
     "source_fields" => "u32 count + canonical (FieldId, u32 weight)[]",
     "stale_entity_count_threshold" => "u32 positive stale-entity count threshold",
     "replay_age_seconds" => "u64 (1..=31536000)",

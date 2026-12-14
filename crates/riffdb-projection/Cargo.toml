@@ -18,6 +18,7 @@ riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", defaul
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 
 [dev-dependencies]
+riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false, features = ["test-fixtures"] }
 riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler", default-features = false }
 
 [[test]]

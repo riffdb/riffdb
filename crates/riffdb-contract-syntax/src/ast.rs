@@ -459,6 +459,10 @@ pub struct VectorFieldDeclaration {
     pub source_fields: Vec<Spanned<String>>,
     /// Positive stale-entity count threshold lexeme.
     pub staleness_slo: Spanned<String>,
+    /// Inclusive commit lag ceiling. Zero requires the current head.
+    pub staleness_max_lag_commits: Option<Spanned<String>>,
+    /// Inclusive age ceiling in milliseconds.
+    pub staleness_max_age_ms: Option<Spanned<String>>,
     /// Optional production projection declaration. Legacy vector fields
     /// without this atomic clause remain decodable but cannot back a
     /// production `nearest` query (ADR-0136).

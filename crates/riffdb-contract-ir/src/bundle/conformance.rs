@@ -298,6 +298,8 @@ fn ordered_layout_registry_has_one_closed_witness_slot_per_layout() {
                 "metric",
                 "source_fields",
                 "stale_entity_count_threshold",
+                "staleness_max_lag_commits",
+                "staleness_max_age_ms",
             ],
         ),
         ("SecretFieldSpecV1", vec!["entity", "field"]),
@@ -1819,6 +1821,7 @@ fn schema_extension_markers_are_unique_and_strictly_descending() {
         super::COLUMNAR_PROJECTION_SPEC_SCHEMA_EXTENSION,
         super::ROLE_SPEC_SCHEMA_EXTENSION,
         super::SAGA_SPEC_SCHEMA_EXTENSION,
+        super::VECTOR_LIMITS_SCHEMA_EXTENSION,
     ];
     for pair in markers.windows(2) {
         assert!(

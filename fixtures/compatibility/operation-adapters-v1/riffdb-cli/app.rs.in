@@ -15079,7 +15079,7 @@ fn read_capability_create_input(
         .map_err(|error| input_terminal(command, error))?;
     let raw: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| input_terminal(command, InputError::Invalid))?;
-    match serde_json::from_value::<CapabilityCreateInput>(raw.clone()) {
+    match CapabilityCreateInput::deserialize(&raw) {
         Ok(input) => Ok(input),
         Err(_) => Err(diagnose_capability_create_input_error(command, &raw)),
     }
@@ -15139,7 +15139,7 @@ fn diagnose_capability_create_input_error(
         for entry in permissions {
             match entry.get("type").and_then(serde_json::Value::as_str) {
                 Some(kind) if VALID_PERMISSIONS.contains(&kind) => {
-                    if serde_json::from_value::<CapabilityPermissionInput>(entry.clone()).is_err() {
+                    if CapabilityPermissionInput::deserialize(entry).is_err() {
                         return local_error(
                             command,
                             "input_invalid",

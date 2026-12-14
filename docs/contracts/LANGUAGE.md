@@ -311,8 +311,7 @@ EntityItem: Spanned<EntityItem> = {
     <lo:@L> "vector_field" <name:Identifier> "(" <dimension:UnsignedInteger> ","
         <metric:VectorMetric> "," "(" <source_fields:IdentifierList> ")" ","
         <slo_keyword:Identifier> <staleness_slo:UnsignedInteger>
-        <production:VectorProductionClause?>
-        <ann:VectorAnnClause?> ")" <hi:@R>
+        <options:VectorOption*> ")" <hi:@R>
         =>? parser::grammar_result(parser::vector_field_item(
             name,
             dimension,
@@ -320,8 +319,7 @@ EntityItem: Spanned<EntityItem> = {
             source_fields,
             slo_keyword,
             staleness_slo,
-            production,
-            ann,
+            options,
             lo,
             hi,
         )),
@@ -447,15 +445,9 @@ CascadeRelationship: Spanned<CascadeRelationshipDeclaration> = {
         }, lo, hi),
 };
 
-VectorAnnClause: VectorAnnDeclaration = {
-    "," <threshold_keyword:Identifier> <row_threshold:UnsignedInteger>
-        "," <recall_keyword:Identifier> <recall_target_bps:UnsignedInteger>
-        =>? parser::grammar_result(parser::vector_ann_declaration(
-            threshold_keyword,
-            row_threshold,
-            recall_keyword,
-            recall_target_bps,
-        )),
+VectorOption: parser::VectorOption = {
+    <clause:VectorProductionClause> => parser::VectorOption::Production(Box::new(clause)),
+    "," <name:Identifier> <value:UnsignedInteger> => parser::VectorOption::Bound(name, value),
 };
 
 IndexOption: Spanned<IndexOption> = {

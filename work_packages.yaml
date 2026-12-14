@@ -33668,6 +33668,10 @@ work_packages:
   - adr/*.md
   - crates/riffdb-contract-ir/**
   - crates/riffdb-contract-compiler/**
+  - crates/riffdb-contract-syntax/**
+  - crates/riffdb-query-compiler/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-query-executor/**
   - crates/riffdb-columnar/**
   - crates/riffdb-server/**
   - crates/riffdb-service/**
@@ -33686,27 +33690,42 @@ work_packages:
     scale: Each HNSW shard is bounded to 65,536 nodes and 16 shards per partition, with integer fixed-point RRF scoring.
   human_review_triggers:
   - HNSW shard construction or RRF scoring includes rows before policy admission or across organization partitions.
-  status: done
   closure:
-    completed_at: "2026-11-06"
-    verified_with:
-    - cargo test -p riffdb-columnar
-    - cargo test -p riffdb-service
-    - ./scripts/acceptance --wp WP-910
+    status: implementation_complete_pending_acceptance
+    completed_at: "2026-12-13"
+    requirements_satisfied: [QRY-001, QRY-002, PRJ-001, PRJ-004, VEC-001, VEC-004, VEC-006, VEC-007, VEC-008, VEC-009, VEC-010, VEC-011]
+    decisions_taken:
+    - Preserve the original vector section for contracts without limits. A distinct marker makes older readers reject contracts with ceilings.
+    - Apply both contract limits only to bounded reads and retain the tighter age ceiling.
+    - Use bounded same-partition expansions at the ranked epoch and bind join index generations to the cursor.
+    - Round each reciprocal to integer micro units before applying equal weights.
+    summary:
+    - Added vector lag and age clauses, typed half-open prefilters and policy-scoped joins after nearest.
+    - Verified sharded HNSW scaling and corrected the hybrid_rrf_v1 ranking calculation.
+    verification:
+    - cargo test -p riffdb-columnar -p riffdb-service -p riffdb-query-executor -p riffdb-query-compiler -p riffdb-query-ir -p riffdb-contract-syntax -p riffdb-contract-ir -p riffdb-contract-compiler
+    - cargo test -p riffdb-query-executor --test nearest_execution
+    - All 1631 tests across the eight affected crates passed. All 33 generators passed with the pinned Rustup toolchain.
+    - ./scripts/acceptance --wp WP-910 --range 3efa4f03..HEAD --no-tests passed all 19 steps.
+    - Full package acceptance remains pending. Nextest ran 8547 tests with 8510 passes, 19 failures and 18 timeouts.
+    - Across both worktrees and the WP-909 merge checks, all 54 distinct failing or timed-out cases passed on separate reruns.
+    - A combined WP-910 and WP-911 tree passed 105 targeted tests covering both search paths.
+    known_limitations: Joined queries share the compiled scan budget. The vector step contributes 500 rows to that budget.
     deferred: []
     follow_ups: [WP-911]
 - id: WP-911
   name: Porter2 English stemming, bounded Levenshtein fuzzy search, linear-time Thompson NFA regex, and match snippets
   tier: guarantee
   depends_on: [WP-910]
-  objective: Implement ADR-0339 Decision 3. Add TextAnalyzerV1::EnglishStemV1
-    (english_stem_v1), bounded Levenshtein fuzzy term matching (edit distance
+  objective: Implement ADR-0339 Decision 3 as amended by ADR-0434. Preserve
+    english_stem_v1 and add corrected Porter2 stemming as english_stem_v2,
+    bounded Levenshtein fuzzy term matching (edit distance
     1..=2) in riff_bm25_v1, backtracking-free Thompson NFA regular expression
     matching (LongPatternOperatorV1::MatchesRegex) with mandatory literal 3-gram
     prefiltering in long_pattern_v1, and UTF-8 bounded snippet extraction
     (extract_snippet_v1) for both providers.
   requirements: [QRY-001, QRY-002, PRJ-001, PRJ-004]
-  required_adrs: [ADR-0339, ADR-0173, ADR-0174]
+  required_adrs: [ADR-0339, ADR-0173, ADR-0174, ADR-0434]
   allowed_paths:
   - work_packages.yaml
   - adr/*.md
@@ -33716,9 +33735,12 @@ work_packages:
   - crates/riffdb-contract-compiler/**
   - crates/riffdb-query-ir/**
   - crates/riffdb-query-compiler/**
+  - crates/riffdb-query-executor/**
   - crates/riffdb-service/**
+  - crates/riffdb-cli/src/generated/app.rs
+  - crates/riffdb-server/src/exact_text_adapter.rs
   deliverables:
-  - Deterministic Porter2 English stemmer analyzer (TextAnalyzerV1::EnglishStemV1 / english_stem_v1)
+  - Deterministic Porter2 English stemmer analyzer (english_stem_v2) with frozen english_stem_v1 compatibility
   - Bounded Levenshtein fuzzy matching in tokenized_text with fixed-point edit-distance score attenuation
   - Backtracking-free Thompson NFA regex engine (LongPatternOperatorV1::MatchesRegex / matches_regex) with mandatory literal trigram prefilter extraction
   - UTF-8 codepoint-bounded snippet extractor (extract_snippet_v1) for tokenized text and long pattern matches
@@ -33733,13 +33755,33 @@ work_packages:
     scale: Trigram prefiltering narrows regex candidates before NFA verification, and fuzzy expansion scans only the partition's bounded term dictionary.
   human_review_triggers:
   - A regex operator uses backtracking or unbounded state allocation.
-  status: done
   closure:
-    completed_at: "2026-11-06"
-    verified_with:
+    status: implementation_complete_pending_acceptance
+    completed_at: "2026-12-13"
+    requirements_satisfied: [QRY-001, QRY-002, PRJ-001, PRJ-004]
+    decisions_taken:
+    - Follow ADR-0434 by preserving english_stem_v1 and selecting the corrected analyzer only through english_stem_v2.
+    - Retain the best 64 distinct terms by distance and bytes for each query token across all fields.
+    - Use a fixed diagonal band for Unicode edit distance and limit regex nesting independently of emitted states.
+    - Enable the existing storage fixtures only in projection tests so the crate runs independently.
+    summary:
+    - Bound the new analyzer identity to compiled indexes and reject mismatched checkpoints.
+    - Enforced the fuzzy cap in both ranking paths and extracted required grams from literal repeats.
+    - Verified Unicode snippet bounds, regex resource limits and recovered fuzzy rankings.
+    verification:
     - cargo test -p riffdb-types
     - cargo test -p riffdb-projection
-    - ./scripts/acceptance --wp WP-911
+    - cargo test -p riffdb-types -p riffdb-projection -p riffdb-query-compiler -p riffdb-query-executor --features riffdb-storage-api/test-fixtures
+    - cargo test -p riffdb-contract-compiler --test text_index_contract
+    - Compared corrected stemming with all 42649 English vocabulary pairs in the Snowball test data.
+    - Verified unchanged V1 results on the same vocabulary and ran 650 types, projection, query compiler and executor tests.
+    - The standalone projection and types suites passed with 123 and 307 tests respectively.
+    - The workspace policy check, CLI diagnostic tests and generated Go identity regression passed after isolated fixture corrections.
+    - ./scripts/acceptance --wp WP-911 --range 7a4c7bf9..HEAD --no-tests passed all 22 steps.
+    - Full package acceptance remains pending. Nextest ran 9379 tests with 9350 passes, 16 failures and 13 timeouts.
+    - Across both worktrees and the WP-909 merge checks, all 54 distinct failing or timed-out cases passed on separate reruns.
+    - A combined WP-910 and WP-911 tree passed 105 targeted tests covering both search paths.
+    known_limitations: Opting into english_stem_v2 requires a new contract and an index rebuild.
     deferred: []
     follow_ups: [WP-912]
 - id: WP-912

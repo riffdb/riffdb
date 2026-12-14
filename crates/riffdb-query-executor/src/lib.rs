@@ -1597,6 +1597,19 @@ pub trait QueryExecutionPort: Send + Sync {
         }
     }
 
+    /// Completes the bounded expansions of an already policy-admitted vector
+    /// page. Only a storage view at the exact ranked epoch may participate.
+    fn execute_vector_join(
+        &self,
+        _program: &QueryAccessProgramV1,
+        _parameters: &QueryParameters,
+        _policy: &PolicyScopedView,
+        _epoch: riffdb_types::CommitSequence,
+        _ranked: QueryNearestPage,
+    ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+        Err(QueryExecutionError::InvalidProgram)
+    }
+
     /// Executes a provider-participating page against one exact authoritative
     /// snapshot, policy-scoped view, and one service-negotiated provider epoch proof.
     #[allow(clippy::too_many_arguments)]
@@ -3470,6 +3483,15 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
                 }
             }
 
+            // ADR-0339 specifies inner joins after top-K. Keep the original
+            // driver ordinals until every authorized expansion is complete.
+            if program.projected_source().is_some() && program.steps().len() > 1 {
+                for value in result_fields.values_mut() {
+                    if let QueryResultValue::Many(roots) = value {
+                        roots.retain(|root| root.nested_fields().all(|(_, rows)| !rows.is_empty()));
+                    }
+                }
+            }
             if providers
                 .as_deref()
                 .is_some_and(|providers| !providers.is_complete())

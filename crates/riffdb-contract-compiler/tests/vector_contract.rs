@@ -734,3 +734,63 @@ fn a_model_input_wider_than_the_model_bound_fails_to_compile() {
         "submitted_model"
     );
 }
+
+#[test]
+// req: VEC-001, VEC-004
+fn vector_staleness_limits_round_trip_independently() {
+    for source in [
+        vector_contract(128),
+        production_vector_contract("embed", "v1", 60, 1024, 100),
+    ] {
+        let original = compile_contract_source(&source).unwrap();
+        for limits in [
+            "staleness_max_lag_commits 0",
+            "staleness_max_age_ms 500",
+            "staleness_max_lag_commits 5, staleness_max_age_ms 500",
+        ] {
+            let amended =
+                source.replace("staleness_slo 60", &format!("staleness_slo 60, {limits}"));
+            let bundle = compile_contract_source(&amended).expect("vector limits compile");
+            assert_ne!(bundle.bundle_hash(), original.bundle_hash());
+            let decoded = ContractBundle::decode(bundle.canonical_bytes()).unwrap();
+            assert_eq!(
+                decoded.schema().vector_field_specs(),
+                bundle.schema().vector_field_specs()
+            );
+            assert_ne!(
+                decoded.schema().vector_field_specs(),
+                original.schema().vector_field_specs()
+            );
+        }
+    }
+}
+
+#[test]
+// req: VEC-001
+fn vector_limits_refuse_overflow_and_duplicate_clauses_at_source() {
+    for keyword in ["staleness_max_lag_commits", "staleness_max_age_ms"] {
+        let too_large = "18446744073709551616";
+        let source = vector_contract(128).replace(
+            "staleness_slo 60",
+            &format!("staleness_slo 60, {keyword} {too_large}"),
+        );
+        let error = compile_contract_source(&source).unwrap_err();
+        let diagnostic = &error.semantic().unwrap().as_slice()[0];
+        assert_eq!(diagnostic.code().as_str(), "RDB-C020");
+        let span = diagnostic.primary_span();
+        assert_eq!(
+            &source[span.start() as usize..span.end() as usize],
+            too_large
+        );
+        let duplicate = source.replace(too_large, &format!("3, {keyword} 4"));
+        let error = compile_contract_source(&duplicate).unwrap_err();
+        let diagnostic = &error.syntax().unwrap().as_slice()[0];
+        assert_eq!(
+            diagnostic.code(),
+            riffdb_contract_syntax::SyntaxDiagnosticCode::InvalidToken
+        );
+        let start = duplicate.rfind(keyword).unwrap();
+        assert_eq!(diagnostic.span().start() as usize, start);
+        assert_eq!(diagnostic.span().end() as usize, start + keyword.len());
+    }
+}

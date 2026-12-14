@@ -2375,6 +2375,7 @@ fn encode_program(
             crate::QUERY_IR_VERSION_PROJECTED_VECTOR_V1
                 | crate::QUERY_IR_VERSION_BOUNDED_LIMIT_V1
                 | crate::QUERY_IR_VERSION_BOUNDED_RESULT_PIPELINE_V1
+                | crate::QUERY_IR_VERSION_RELATIONAL_OPERATORS_V1
         )
     {
         let source = projected_source?;

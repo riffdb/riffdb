@@ -2648,6 +2648,8 @@ query SimilarDocuments(
 /// serves the exact ranking; warm, it serves the documented approximate
 /// ranking with recall below one (ADR-0229 decision 3).
 struct CacheControlledVectorProvider {
+    expected_limits: (Option<u64>, Option<u64>),
+    epoch: std::sync::OnceLock<CommitSequence>,
     warm: std::sync::atomic::AtomicBool,
     /// The `Document` primary-key fields and its `title` field.
     fields: std::sync::OnceLock<(Vec<riffdb_types::FieldId>, riffdb_types::FieldId)>,
@@ -2671,6 +2673,10 @@ impl riffdb_service::VectorProjectionPort for CacheControlledVectorProvider {
         request: riffdb_service::VectorProjectionRequest,
     ) -> Result<riffdb_service::VectorProjectionResult, riffdb_service::VectorProjectionPortError>
     {
+        assert_eq!(
+            (request.max_lag_commits(), request.max_lag_ms()),
+            self.expected_limits
+        );
         self.requests
             .lock()
             .expect("vector request log")
@@ -2705,7 +2711,11 @@ impl riffdb_service::VectorProjectionPort for CacheControlledVectorProvider {
         let frontier = ProjectionFrontier::new_scoped(
             support::database_id(),
             BOARD_HISTORY_INCARNATION,
-            FrontierPosition::AppliedThrough(CommitSequence::new(7).expect("epoch")),
+            FrontierPosition::AppliedThrough(
+                *self
+                    .epoch
+                    .get_or_init(|| CommitSequence::new(7).expect("epoch")),
+            ),
         );
         let (primary_key_fields, title) = self.fields.get().expect("document fields");
         Ok(riffdb_service::VectorProjectionResult::new(
@@ -2734,6 +2744,8 @@ fn vector_pages_keep_one_ranking_when_the_graph_cache_warms_between_pages() {
     run_async_threads(4, async move {
         let organization = uuid(0x46);
         let provider = Arc::new(CacheControlledVectorProvider {
+            expected_limits: (None, None),
+            epoch: std::sync::OnceLock::new(),
             warm: std::sync::atomic::AtomicBool::new(false),
             fields: std::sync::OnceLock::new(),
             organization,
@@ -4143,6 +4155,136 @@ query BoardStream(
         assert_eq!(second.application_head(), head);
         assert_eq!(ticket_titles(&second), string_values(&["second"]));
         assert!(second.next_cursor().is_none());
+        harness.stop_coordinator();
+    });
+}
+
+#[test]
+// req: QRY-001, QRY-002, VEC-006, VEC-007, VEC-008, VEC-011
+fn named_vector_join_hydrates_only_matching_tickets_at_the_ranked_epoch() {
+    run_async_threads(4, async move {
+        let organization = uuid(0x46);
+        let provider = Arc::new(CacheControlledVectorProvider {
+            expected_limits: (Some(4), Some(500)),
+            epoch: std::sync::OnceLock::new(),
+            warm: std::sync::atomic::AtomicBool::new(false),
+            fields: std::sync::OnceLock::new(),
+            organization,
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let query = SIMILAR_DOCUMENTS_QUERY
+            .replace("freshness available", "freshness bounded max_lag_ms 1000")
+            .replace(
+                "return Found { results: results { document_id title } }",
+                r#"many tickets from Ticket
+                for each doc in results
+                where organization_id == $organization_id && project_id == doc.document_id
+                order by status asc, ticket_id asc
+                take 2 per doc
+            return Found { results: results { document_id title tickets: tickets { title } } }"#,
+            );
+        let (mut harness, module_hash) =
+            ServiceHarness::vector_board_named_query("SimilarDocuments", &query, provider.clone());
+        provider
+            .fields
+            .set(harness.vector_board_document_fields())
+            .unwrap();
+        let ticket = |id, org| {
+            harness.create_ticket_request(
+                id,
+                org,
+                uuid(0x87),
+                similar_document_id(2),
+                uuid(0x52),
+                uuid(0x53),
+                "Open",
+                id,
+            )
+        };
+        journaled(&harness, 0x60, ticket("other", uuid(0x47))).await;
+        let epoch = journaled(&harness, 0x61, ticket("related", organization)).await;
+        provider.epoch.set(epoch).unwrap();
+        let request = || {
+            NamedSymbolicQueryRequest::new(
+                SymbolicContractSelector::active(),
+                "SimilarDocuments".to_owned(),
+                Some(module_hash),
+                SymbolicQueryParameters::new(BTreeMap::from([
+                    (
+                        "organization_id".to_owned(),
+                        SubmittedValue::Uuid(organization),
+                    ),
+                    (
+                        "query_vec".to_owned(),
+                        SubmittedValue::Vector(
+                            riffdb_types::CanonicalVector::new(vec![1., 0., 0., 0.]).unwrap(),
+                        ),
+                    ),
+                ]))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let (ctx, _guard) = harness.context(0x62);
+        let page = harness
+            .service
+            .execute_named_symbolic_query(ctx, request())
+            .await
+            .unwrap();
+        let Some(SymbolicResultField::Many(rows)) = page.fields().get("results") else {
+            panic!("ranked roots")
+        };
+        assert_eq!(rows.len(), 1, "an unmatched ranked driver is excluded");
+        assert_eq!(
+            rows[0].fields()["document_id"],
+            CanonicalValue::Uuid(similar_document_id(2))
+        );
+        let children = &rows[0].nested()["tickets"];
+        assert_eq!(children.len(), 1);
+        assert_eq!(
+            children[0].fields()["title"],
+            CanonicalValue::string("related").unwrap()
+        );
+        assert_eq!(page.application_head(), epoch.get());
+        let cursor = page.next_cursor().expect("two remaining ranked drivers");
+        let (ctx, _guard) = harness.context(0x65);
+        let last = harness
+            .service
+            .execute_named_symbolic_query(ctx, request().with_cursor(cursor))
+            .await
+            .expect("same epoch and expansion index");
+        let Some(SymbolicResultField::Many(rows)) = last.fields().get("results") else {
+            panic!("ranked roots")
+        };
+        assert!(rows.is_empty(), "neither remaining driver has a ticket");
+        assert!(last.next_cursor().is_none());
+        assert_eq!(last.application_head(), epoch.get());
+        let note = harness.create_note_request("advance", organization, uuid(0x44), "advance");
+        journaled(&harness, 0x63, note).await;
+        let (ctx, _guard) = harness.context(0x64);
+        let failure = harness
+            .service
+            .execute_named_symbolic_query(ctx, request())
+            .await
+            .expect_err("the joined storage snapshot has advanced past the ranked epoch");
+        assert_eq!(
+            failure
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied)
+        );
+        let (ctx, _guard) = harness.context(0x66);
+        let failure = harness
+            .service
+            .execute_named_symbolic_query(ctx, request().with_cursor(cursor))
+            .await
+            .expect_err("a continuation cannot mix storage epochs");
+        assert_eq!(
+            failure
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(riffdb_errors::ApplicationErrorCode::CursorInvalid)
+        );
         harness.stop_coordinator();
     });
 }

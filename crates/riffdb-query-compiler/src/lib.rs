@@ -4030,8 +4030,15 @@ fn compile_projected_vector_source(
     if source.path.value.0.len() == 1 && nearest.is_empty() {
         return Ok(None);
     }
+    // Only the ranked root can drive same-partition, bounded index expansions.
+    // The normal expansion planner proves the join prefix and product bound.
     if nearest.len() != 1
-        || document.body.bindings.len() != 1
+        || document.body.bindings[0].nearest.is_none()
+        || document.body.bindings.iter().skip(1).any(|binding| {
+            binding.expansion.as_ref().is_none_or(|expansion| {
+                expansion.binding.value != document.body.bindings[0].name.value
+            })
+        })
         || !document.body.aggregates.is_empty()
     {
         return Err(one(
@@ -4063,14 +4070,20 @@ fn compile_projected_vector_source(
     };
     let nearest_clause = binding.nearest.as_ref().expect("counted above");
     if comparisons(&binding.predicate.value).iter().any(|term| {
-        !term.operator.is_binary(BinaryOperator::Equal)
+        ![
+            BinaryOperator::Equal,
+            BinaryOperator::GreaterEqual,
+            BinaryOperator::Less,
+        ]
+        .into_iter()
+        .any(|op| term.operator.is_binary(op))
             || !matches!(term.value, Some(Expression::Parameter(_)))
     }) {
         return Err(one(
             PlannerDiagnosticCode::Cardinality,
             binding.predicate.span,
             vec![binding.name.value.as_str().to_owned()],
-            "projected nearest v1 accepts only compiler-typed equality parameters",
+            "projected nearest requires typed equality or half-open range parameters",
             None,
         ));
     }

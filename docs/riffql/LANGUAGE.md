@@ -473,10 +473,20 @@ query SimilarDocuments(
   building/rebuilding failures; they never silently serve the previous or a
   partially rebuilt generation. A successful result's frontier is the exact
   durable checkpoint frontier of that generation.
-- The first production form is intentionally one nearest `many` binding with
-  equality-parameter scalar predicates and fields from that entity. Mixed
-  authoritative/projected bindings, dependent relations, aggregates, and
-  multiple vector sources fail at compile time rather than mixing snapshots.
+- Use typed equality and half-open range predicates (`>=`, `<`) to narrow
+  candidates before ranking. After `nearest`, a bounded `for each` expansion
+  can join related rows through a same-organization index. Put the expanded
+  rows inside the ranked binding's return selection. Each ranked row must
+  have an authorized match in every expansion to appear in the result.
+  The page can be short or empty. Follow its cursor while one is present.
+  Independent sources, aggregates and a second nearest binding are refused.
+- The related rows must be readable at the vector frontier. A different
+  storage epoch fails the first read with `FreshnessUnsatisfied` and
+  invalidates a continuation. A changed join index generation also
+  invalidates the cursor.
+- Joined queries share a scan budget across ranking and index lookups.
+  The planner budgets 500 scanned rows for the vector step. A large ANN
+  partition can exceed the combined budget even when the page is small.
 - Current row policy filters the complete bounded candidate set before scalar
   predicates, distance calculation, ranking, K, counts, or output. The same
   capability and policy identity is revalidated before release.
@@ -484,7 +494,7 @@ query SimilarDocuments(
   `nearest` remains fully queryable.
 
 The production path uses the automatically registered `Entity.field` columnar
-projection and the shared 500-row default admission ceiling (or up to 65,536
+projection and the shared 500-row default admission ceiling (or up to 1,048,576
 rows per organization when `ann_threshold` is declared). If the contract declares
 `ann_threshold` and `recall_target_bps`, the server uses exact search at or
 below that per-organization threshold. Above it, an exactly matched warm HNSW

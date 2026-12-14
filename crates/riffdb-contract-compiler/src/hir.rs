@@ -257,6 +257,8 @@ pub(crate) struct HirVectorField {
     pub(crate) metric: riffdb_types::DistanceMetric,
     pub(crate) source_fields: Vec<FieldId>,
     pub(crate) stale_entity_count_threshold: u64,
+    pub(crate) staleness_max_lag_commits: Option<u64>,
+    pub(crate) staleness_max_age_ms: Option<u64>,
     pub(crate) ann_row_threshold: Option<u32>,
     pub(crate) recall_target_bps: Option<u32>,
     pub(crate) production: Option<HirVectorProduction>,
@@ -1334,9 +1336,28 @@ fn lower_entities(
                         diagnostics.push(diagnostic);
                     }
                 }
-                // The v1 staleness SLO is a positive stale-entity count
-                // threshold. Duration semantics are reserved for a future
-                // amendment and require no clock machinery here.
+                // Unlike the count SLO, zero is a meaningful lag or age bound.
+                let mut parse_limit = |value: &Spanned<String>| {
+                    value
+                        .value
+                        .parse::<u64>()
+                        .map_err(|_| {
+                            valid = false;
+                            diagnostics.push(CompilerDiagnostic::arithmetic_overflow(
+                                CompilerBoundResource::DeclarationCount,
+                                value.span,
+                            ));
+                        })
+                        .ok()
+                };
+                let staleness_max_lag_commits = vector_field
+                    .staleness_max_lag_commits
+                    .as_ref()
+                    .and_then(&mut parse_limit);
+                let staleness_max_age_ms = vector_field
+                    .staleness_max_age_ms
+                    .as_ref()
+                    .and_then(parse_limit);
                 let stale_entity_count_threshold = match parse_positive_bounded_usize(
                     &vector_field.staleness_slo.value,
                     u32::MAX as usize,
@@ -1542,6 +1563,8 @@ fn lower_entities(
                         },
                         source_fields,
                         stale_entity_count_threshold,
+                        staleness_max_lag_commits,
+                        staleness_max_age_ms,
                         ann_row_threshold,
                         recall_target_bps,
                         production,
@@ -1568,6 +1591,7 @@ fn lower_entities(
                 "keyword_v1" => Some(riffdb_types::TextAnalyzerV1::KeywordV1),
                 "standard_v1" => Some(riffdb_types::TextAnalyzerV1::StandardV1),
                 "english_stem_v1" => Some(riffdb_types::TextAnalyzerV1::EnglishStemV1),
+                "english_stem_v2" => Some(riffdb_types::TextAnalyzerV1::EnglishStemV2),
                 _ => {
                     valid = false;
                     push_text_index_diagnostic(

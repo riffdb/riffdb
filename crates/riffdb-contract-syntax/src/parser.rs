@@ -133,6 +133,11 @@ pub(crate) fn event_policy_anchor(
     ))
 }
 
+pub(crate) enum VectorOption {
+    Production(Box<VectorProductionDeclaration>),
+    Bound(Spanned<String>, Spanned<String>),
+}
+
 /// Builds a vector_field entity item, validating the contextual
 /// `staleness_slo` keyword position.
 #[allow(clippy::too_many_arguments)]
@@ -143,8 +148,7 @@ pub(crate) fn vector_field_item(
     source_fields: Vec<Spanned<String>>,
     slo_keyword: Spanned<String>,
     staleness_slo: Spanned<String>,
-    production: Option<VectorProductionDeclaration>,
-    ann: Option<VectorAnnDeclaration>,
+    options: Vec<VectorOption>,
     lo: usize,
     hi: usize,
 ) -> Result<Spanned<EntityItem>, SyntaxDiagnostic> {
@@ -154,6 +158,43 @@ pub(crate) fn vector_field_item(
             slo_keyword.span,
         ));
     }
+    let mut staleness_max_lag_commits = None;
+    let mut staleness_max_age_ms = None;
+    let mut production = None;
+    let mut ann = None;
+    let invalid = |span| SyntaxDiagnostic::new(SyntaxDiagnosticCode::InvalidToken, span);
+    let mut options = options.into_iter();
+    while let Some(option) = options.next() {
+        match option {
+            VectorOption::Production(clause) => {
+                if production.is_some() || ann.is_some() {
+                    return Err(invalid(clause.model_identity.span));
+                }
+                production = Some(clause);
+            }
+            VectorOption::Bound(key, value) => match key.value.as_str() {
+                "staleness_max_lag_commits" | "staleness_max_age_ms"
+                    if production.is_none() && ann.is_none() =>
+                {
+                    let slot = if key.value == "staleness_max_lag_commits" {
+                        &mut staleness_max_lag_commits
+                    } else {
+                        &mut staleness_max_age_ms
+                    };
+                    if slot.replace(value).is_some() {
+                        return Err(invalid(key.span));
+                    }
+                }
+                "ann_threshold" if ann.is_none() => {
+                    let Some(VectorOption::Bound(recall, target)) = options.next() else {
+                        return Err(invalid(key.span));
+                    };
+                    ann = Some(vector_ann_declaration(key, value, recall, target)?);
+                }
+                _ => return Err(invalid(key.span)),
+            },
+        }
+    }
     Ok(spanned(
         EntityItem::VectorField(VectorFieldDeclaration {
             name,
@@ -161,7 +202,9 @@ pub(crate) fn vector_field_item(
             metric,
             source_fields,
             staleness_slo,
-            production: production.map(Box::new),
+            staleness_max_lag_commits,
+            staleness_max_age_ms,
+            production,
             ann,
         }),
         lo,

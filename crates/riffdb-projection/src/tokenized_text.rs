@@ -1163,40 +1163,46 @@ pub fn levenshtein_distance_bounded_v1(left: &str, right: &str, max_distance: u8
     if left == right {
         return Some(0);
     }
-    let left_chars = left.chars().collect::<Vec<_>>();
-    let right_chars = right.chars().collect::<Vec<_>>();
-    let max_d = usize::from(max_distance);
-    if left_chars.len().abs_diff(right_chars.len()) > max_d {
+    let d = usize::from(max_distance);
+    let n = left.chars().count();
+    let m = right.chars().count();
+    if n.abs_diff(m) > d || d == 0 {
         return None;
     }
-    let m = right_chars.len();
-    let mut prev = (0..=m).collect::<Vec<_>>();
-    let mut curr = vec![0_usize; m + 1];
-    for (i, &lc) in left_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, &rc) in right_chars.iter().enumerate() {
-            let cost = usize::from(lc != rc);
-            let del = prev[j + 1] + 1;
-            let ins = curr[j] + 1;
-            let sub = prev[j] + cost;
-            let val = del.min(ins).min(sub);
-            curr[j + 1] = val;
-            if val < row_min {
-                row_min = val;
-            }
+
+    // A path of cost <= d never leaves the 2d+1 diagonals around i == j.
+    // Keep a sentinel on either side and advance the UTF-8 window in place.
+    const WIDTH: usize = 2 * MAX_FUZZY_EDIT_DISTANCE_V1 as usize + 3;
+    let center = d + 1;
+    let mut prev = [d + 1; WIDTH];
+    for j in 0..=m.min(d) {
+        prev[center + j] = j;
+    }
+    let mut window = right.chars();
+    for (row, ch) in left.chars().enumerate() {
+        let i = row + 1;
+        let mut curr = [d + 1; WIDTH];
+        if i <= d {
+            curr[center - i] = i;
         }
-        if row_min > max_d {
+        if i > d + 1 {
+            window.next();
+        }
+        let start = i.saturating_sub(d).max(1);
+        let end = (i + d).min(m);
+        for (j, other) in (start..=end).zip(window.clone()) {
+            let slot = center + j - i;
+            curr[slot] = (prev[slot] + usize::from(ch != other))
+                .min(prev[slot + 1] + 1)
+                .min(curr[slot - 1] + 1);
+        }
+        if curr.iter().all(|&cost| cost > d) {
             return None;
         }
-        std::mem::swap(&mut prev, &mut curr);
+        prev = curr;
     }
-    let dist = prev[m];
-    if dist <= max_d {
-        u8::try_from(dist).ok()
-    } else {
-        None
-    }
+    let distance = prev[center + m - n];
+    (distance <= d).then_some(distance as u8)
 }
 
 /// One matched term in the partition's posting dictionary under bounded fuzzy expansion (`ADR-0339`).
@@ -1256,56 +1262,67 @@ impl FuzzyRankedDocumentV1 {
 }
 
 impl TokenizedTextPartitionIndexV1 {
-    /// Expands one analyzed query term against `field`'s posting dictionary within `max_edit_distance <= 2`,
-    /// capped at `MAX_FUZZY_TERM_EXPANSIONS_V1` (`ADR-0339`).
+    /// Returns this field's share of the partition-wide expansion for a token.
     pub fn expand_fuzzy_terms_v1(
         &self,
         field: FieldId,
         query_term: &str,
         max_edit_distance: u8,
     ) -> Result<Vec<FuzzyTermMatchV1>, TokenizedTextErrorV1> {
+        let mut matches = self.partition_fuzzy_terms(query_term, max_edit_distance)?;
+        matches.retain(|term| self.posting(field, &term.term).is_some());
+        Ok(matches)
+    }
+
+    /// Expands a single analyzed query term across the complete partition dictionary.
+    /// Results are unique and ordered by increasing distance, then UTF-8 bytes.
+    pub fn partition_fuzzy_terms(
+        &self,
+        query_term: &str,
+        max_edit_distance: u8,
+    ) -> Result<Vec<FuzzyTermMatchV1>, TokenizedTextErrorV1> {
         if max_edit_distance > MAX_FUZZY_EDIT_DISTANCE_V1 {
             return Err(TokenizedTextErrorV1::InvalidConfiguration);
         }
-        let effective_distance = if query_term.chars().count() < MIN_FUZZY_TERM_CHARS_V1 {
-            0
-        } else {
-            max_edit_distance
-        };
-        if effective_distance == 0 {
-            if self.posting(field, query_term).is_some() {
-                return Ok(vec![FuzzyTermMatchV1 {
-                    term: query_term.to_owned(),
-                    edit_distance: 0,
-                    attenuation_bps: fuzzy_distance_attenuation_bps_v1(0),
-                }]);
-            }
-            return Ok(Vec::new());
+        if max_edit_distance == 0 || query_term.chars().count() < MIN_FUZZY_TERM_CHARS_V1 {
+            return Ok(
+                if self
+                    .config
+                    .fields()
+                    .iter()
+                    .any(|f| self.posting(f.field(), query_term).is_some())
+                {
+                    vec![FuzzyTermMatchV1 {
+                        term: query_term.to_owned(),
+                        edit_distance: 0,
+                        attenuation_bps: fuzzy_distance_attenuation_bps_v1(0),
+                    }]
+                } else {
+                    Vec::new()
+                },
+            );
         }
-        let mut matches = Vec::new();
-        for ((posting_field, candidate_term), _) in self.postings.range((field, String::new())..) {
-            if *posting_field != field {
-                break;
-            }
-            if let Some(dist) =
-                levenshtein_distance_bounded_v1(query_term, candidate_term, effective_distance)
+        // A term appearing in several fields consumes a single slot. Keep
+        // only winning dictionary references, ordered by distance then bytes.
+        let mut best = BTreeSet::new();
+        for (_, candidate) in self.postings.keys() {
+            if let Some(distance) =
+                levenshtein_distance_bounded_v1(query_term, candidate, max_edit_distance)
             {
-                matches.push(FuzzyTermMatchV1 {
-                    term: candidate_term.clone(),
-                    edit_distance: dist,
-                    attenuation_bps: fuzzy_distance_attenuation_bps_v1(dist),
-                });
+                best.insert((distance, candidate.as_str()));
+                if best.len() > MAX_FUZZY_TERM_EXPANSIONS_V1 {
+                    best.pop_last();
+                }
             }
         }
-        matches.sort_by(|left, right| {
-            left.edit_distance
-                .cmp(&right.edit_distance)
-                .then_with(|| left.term.cmp(&right.term))
-        });
-        if matches.len() > MAX_FUZZY_TERM_EXPANSIONS_V1 {
-            matches.truncate(MAX_FUZZY_TERM_EXPANSIONS_V1);
-        }
-        Ok(matches)
+        Ok(best
+            .into_iter()
+            .map(|(distance, term)| FuzzyTermMatchV1 {
+                term: term.to_owned(),
+                edit_distance: distance,
+                attenuation_bps: fuzzy_distance_attenuation_bps_v1(distance),
+            })
+            .collect())
     }
 
     /// Executes deterministic fixed-point integer BM25 ranking with optional bounded Levenshtein
@@ -1332,14 +1349,13 @@ impl TokenizedTextPartitionIndexV1 {
         let mut doc_scores: BTreeMap<EntityKeyHash, (u64, BTreeSet<String>)> = BTreeMap::new();
 
         for query_term in &query_terms {
+            let expansions = self.partition_fuzzy_terms(query_term, max_edit_distance)?;
             for field_cfg in self.config.fields() {
                 let field = field_cfg.field();
                 let weight = u64::from(field_cfg.weight());
                 let total_len = self.total_field_length(field)?.max(1);
                 let avgdl_milli = (total_len * 1_000) / doc_count.max(1);
-                let expansions =
-                    self.expand_fuzzy_terms_v1(field, query_term, max_edit_distance)?;
-                for expansion in expansions {
+                for expansion in &expansions {
                     let Some(posting_docs) = self.posting(field, &expansion.term) else {
                         continue;
                     };
