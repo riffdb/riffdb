@@ -466,6 +466,7 @@ record with no front matter.
 | [0431](0431-role-bound-credentials-rotate-within-their-lineage.md) | Role Bound Credentials Rotate Within Their Lineage | Accepted | surface |
 | [0432](0432-generated-sdk-ergonomics-cli-migration-credentials-and-authoring-diagnostics.md) | Generated SDK ergonomics, CLI migration credentials, and authoring diagnostics | Accepted | surface |
 | [0433](0433-typed-rust-enum-fields-go-wrapper-json-tags-and-single-language-v7-scaffolds.md) | Typed Rust enum fields, Go wrapper JSON tags, and single-language v7 scaffolds | Accepted | surface |
+| [0434](0434-version-corrected-porter2-english-stemming.md) | Version Corrected Porter2 English Stemming | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

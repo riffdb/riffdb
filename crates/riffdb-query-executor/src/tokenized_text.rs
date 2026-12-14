@@ -133,17 +133,15 @@ pub fn execute_tokenized_text_with_vector_v1(
     let fuzzy_expansions = if let TokenizedMatchKindV1::Fuzzy(max_edit_distance) = plan.kind() {
         let mut by_term: BTreeMap<String, u8> = BTreeMap::new();
         for term in &terms {
-            for field in plan.fields() {
-                let matches = provider
-                    .expand_fuzzy_terms_v1(field.field(), term, max_edit_distance)
-                    .map_err(|_| TokenizedTextExecutionErrorV1::InputLimit)?;
-                for matched in matches {
-                    let dist = matched.edit_distance();
-                    by_term
-                        .entry(matched.term().to_owned())
-                        .and_modify(|existing| *existing = (*existing).min(dist))
-                        .or_insert(dist);
-                }
+            let matches = provider
+                .partition_fuzzy_terms(term, max_edit_distance)
+                .map_err(|_| TokenizedTextExecutionErrorV1::InputLimit)?;
+            for matched in matches {
+                let dist = matched.edit_distance();
+                by_term
+                    .entry(matched.term().to_owned())
+                    .and_modify(|existing| *existing = (*existing).min(dist))
+                    .or_insert(dist);
             }
         }
         Some(by_term)

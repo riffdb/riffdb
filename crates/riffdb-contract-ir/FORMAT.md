@@ -717,7 +717,7 @@ Fields below are listed in exact byte order. A collection field includes its cou
 |---:|---|---|
 | 1 | `entity` | EntityTypeId |
 | 2 | `index` | IndexId |
-| 3 | `analyzer` | u8 (0x01 keyword_v1, 0x02 standard_v1) |
+| 3 | `analyzer` | u8 (0x01 keyword_v1, 0x02 standard_v1, 0x03 english_stem_v1, 0x04 english_stem_v2) |
 | 4 | `source_fields` | u32 count + canonical (FieldId, u32 weight)[] |
 | 5 | `stale_entity_count_threshold` | u32 positive stale-entity count threshold |
 | 6 | `replay_age_seconds` | u64 (1..=31536000) |

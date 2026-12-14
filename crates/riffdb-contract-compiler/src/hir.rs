@@ -1591,6 +1591,7 @@ fn lower_entities(
                 "keyword_v1" => Some(riffdb_types::TextAnalyzerV1::KeywordV1),
                 "standard_v1" => Some(riffdb_types::TextAnalyzerV1::StandardV1),
                 "english_stem_v1" => Some(riffdb_types::TextAnalyzerV1::EnglishStemV1),
+                "english_stem_v2" => Some(riffdb_types::TextAnalyzerV1::EnglishStemV2),
                 _ => {
                     valid = false;
                     push_text_index_diagnostic(

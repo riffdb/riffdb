@@ -689,3 +689,127 @@ fn hybrid_rrf_respects_declared_vector_metric_and_fuzzy_uses_adr0339_attenuation
     );
     assert_eq!(fuzzy_page.rows()[1].key(), &key(1));
 }
+
+#[test]
+// req: QRY-001, PRJ-001, PRJ-004
+fn fuzzy_query_spends_one_dictionary_budget_across_all_fields() {
+    let mut index = TokenizedTextPartitionIndexV1::new(
+        config(),
+        PartitionKeyHash::from_bytes([3; 32]),
+        generation(),
+    );
+    let mut words = vec!["aaaa".to_owned()];
+    for position in 0..3 {
+        for letter in 'b'..='z' {
+            let mut word = "aaaa".to_owned();
+            word.replace_range(position..position + 1, &letter.to_string());
+            words.push(word);
+        }
+    }
+    words.sort();
+    let rows = words
+        .iter()
+        .enumerate()
+        .map(|(i, word)| {
+            let (title, body) = if i % 2 == 0 {
+                (word.as_str(), "")
+            } else {
+                ("", word.as_str())
+            };
+            TokenizedTextMutationV1::upsert(
+                key(i as u64 + 1),
+                vec![(field(1), title.to_owned()), (field(2), body.to_owned())],
+                CanonicalRecord::new(vec![]).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    index.apply(sequence(1), &rows).unwrap();
+    let ranked = plan_with_ranking(
+        TokenizedMatchKindV1::Fuzzy(1),
+        TokenizedRankingV1::RiffBm25V1,
+        80,
+        80,
+    );
+    let page = execute_tokenized_text_v1(&ranked, &index, generation(), sequence(1), "aaaa", 0, 80)
+        .unwrap();
+    let mut keys = ids(&page);
+    keys.sort();
+    assert_eq!(
+        keys,
+        (1..=64)
+            .map(|i| key(i).as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+// req: FTS-002, FTS-004, QRY-001, PRJ-004
+fn recovered_english_postings_cannot_be_served_by_the_other_analyzer() {
+    use riffdb_types::TextAnalyzerV1::{EnglishStemV1, EnglishStemV2};
+    let base = plan(TokenizedMatchKindV1::Conjunction, 8, 8);
+    let make_plan = |analyzer| {
+        riffdb_query_ir::TokenizedTextPlanV1::new(
+            base.entity(),
+            base.index(),
+            base.index_identity(),
+            analyzer,
+            base.fields().to_vec(),
+            base.kind(),
+            base.ranking(),
+            base.max_terms(),
+            base.max_candidates(),
+            base.max_results(),
+            base.descriptor().clone(),
+            base.span(),
+        )
+        .unwrap()
+    };
+    for (stored, other) in [
+        (EnglishStemV1, EnglishStemV2),
+        (EnglishStemV2, EnglishStemV1),
+    ] {
+        // Deliberately keep the synthetic index digest equal. The analyzer
+        // itself must still match on recovery.
+        let cfg = riffdb_projection::TokenizedTextConfigV1::new(
+            base.index_identity(),
+            stored,
+            config().fields().to_vec(),
+        )
+        .unwrap();
+        let mut index = TokenizedTextPartitionIndexV1::new(
+            cfg,
+            PartitionKeyHash::from_bytes([3; 32]),
+            generation(),
+        );
+        let row = TokenizedTextMutationV1::upsert(
+            key(1),
+            vec![(field(1), "rapidly".to_owned()), (field(2), String::new())],
+            CanonicalRecord::new(Vec::new()).unwrap(),
+        )
+        .unwrap();
+        index.apply(sequence(1), &[row]).unwrap();
+        let checkpoint = index.to_checkpoint_bytes().unwrap();
+        let recovered = TokenizedTextPartitionIndexV1::from_checkpoint_bytes(&checkpoint).unwrap();
+        assert_eq!(recovered.to_checkpoint_bytes().unwrap(), checkpoint);
+        let search = |analyzer| {
+            execute_tokenized_text_v1(
+                &make_plan(analyzer),
+                &recovered,
+                generation(),
+                sequence(1),
+                "rapid",
+                0,
+                8,
+            )
+        };
+        assert_eq!(
+            search(other),
+            Err(TokenizedTextExecutionErrorV1::PlanMismatch)
+        );
+        assert_eq!(
+            search(stored).unwrap().rows().len(),
+            usize::from(stored == EnglishStemV2)
+        );
+    }
+}

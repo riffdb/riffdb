@@ -96,10 +96,12 @@ backslash; an incomplete or different escape is refused. Matching uses bounded
 linear-space state.
 
 For `matches_regex`, RiffDB compiles the pattern into a backtracking-free
-Thompson NFA (`CompiledSafeRegexV1`, capped at 256 states and 512 bytes with no
-backreferences or lookaround), extracts mandatory literal 3-byte grams from
-required concatenation branches to prefilter candidates through the trigram
-postings index, and verifies retained matched values in guaranteed linear time:
+Thompson NFA. The compiler admits up to 1,024 pattern bytes, 64 nested groups
+and 256 states, subject to the index's declared limits. Backreferences and
+lookaround are unsupported. Required literal runs supply three-byte grams for
+the postings prefilter. For example, `a{3,5}` requires `aaa`, while `a{2,5}`
+can match without it. If no gram is mandatory, the provider uses its bounded
+scan. The NFA verifies candidates in linear time.
 
 ```riffql
 candidates matching_experiments: Experiment.experiment_id

@@ -237,3 +237,100 @@ fn incremental_epoch_maintenance_equals_full_rebuild_over_the_same_rows() {
         );
     }
 }
+
+#[test]
+// req: QRY-001, PRJ-001, PRJ-004
+fn fuzzy_expansion_budget_is_shared_by_fields_and_survives_recovery() {
+    let mut index = TokenizedTextPartitionIndexV1::new(
+        config(),
+        PartitionKeyHash::from_bytes([3; 32]),
+        ProjectionGeneration::new(9).unwrap(),
+    );
+    let mut tokens = vec!["aaaa".to_owned()];
+    for position in 0..3 {
+        for letter in 'b'..='z' {
+            let mut word = "aaaa".to_owned();
+            word.replace_range(position..position + 1, &letter.to_string());
+            tokens.push(word);
+        }
+    }
+    tokens.sort();
+    let title = tokens[..38].join(" ");
+    let body = tokens[38..].join(" ");
+    index
+        .apply(sequence(1), &[upsert(1, &title, &body)])
+        .unwrap();
+    let recovered =
+        TokenizedTextPartitionIndexV1::from_checkpoint_bytes(&index.to_checkpoint_bytes().unwrap())
+            .unwrap();
+    for provider in [&index, &recovered] {
+        let hits = provider.search_bm25_fuzzy_v1("aaaa", 1, 1).unwrap();
+        assert_eq!(hits[0].matched_terms(), &tokens[..64]);
+    }
+}
+
+#[test]
+// req: QRY-001
+fn bounded_edit_distance_agrees_with_full_unicode_matrix() {
+    use riffdb_projection::levenshtein_distance_bounded_v1;
+    let mut words = vec![String::new()];
+    for _ in 0..4 {
+        words = words
+            .iter()
+            .flat_map(|prefix| ["", "a", "猫", "🙂"].map(|ch| format!("{prefix}{ch}")))
+            .collect();
+        words.sort();
+        words.dedup();
+    }
+    for a in &words {
+        for b in &words {
+            let mut costs: Vec<_> = (0..=b.chars().count()).collect();
+            for (i, x) in a.chars().enumerate() {
+                let previous = costs.clone();
+                costs[0] = i + 1;
+                for (j, y) in b.chars().enumerate() {
+                    costs[j + 1] = (previous[j] + usize::from(x != y))
+                        .min(costs[j] + 1)
+                        .min(previous[j + 1] + 1);
+                }
+            }
+            let distance = *costs.last().unwrap() as u8;
+            for d in 0..=3 {
+                assert_eq!(
+                    levenshtein_distance_bounded_v1(a, b, d),
+                    (distance <= d && d <= 2).then_some(distance),
+                    "{a:?}, {b:?}, {d}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+// req: QRY-001, QRY-002, PRJ-001, PRJ-004
+fn snippets_highlight_unicode_matches_with_bounded_context() {
+    use riffdb_projection::{extract_pattern_snippet_v1, extract_snippet_v1};
+    use riffdb_types::{CompiledLongPatternV1, LongPatternOperatorV1, LongPatternProfileV1};
+    let source = format!("{} CONNECTING café 😃 {}", "🌱".repeat(80), "🙂".repeat(80));
+    let snippet = extract_snippet_v1(
+        &source,
+        TextAnalyzerV1::EnglishStemV1,
+        "connected",
+        0,
+        usize::MAX,
+    );
+    assert!(snippet.contains("<<CONNECTING>>"));
+    assert!(snippet.len() <= 512 && snippet.starts_with("...") && snippet.ends_with("..."));
+    let pattern = CompiledLongPatternV1::compile(
+        LongPatternOperatorV1::MatchesRegex,
+        LongPatternProfileV1::BinaryUtf8V1,
+        "café .",
+    )
+    .unwrap();
+    assert!(pattern.mandatory_grams().contains(b"caf"));
+    let highlighted = extract_pattern_snippet_v1(&source, &pattern, usize::MAX).unwrap();
+    assert!(highlighted.contains("<<café 😃>>"));
+    assert!(
+        highlighted.len() <= 512 && highlighted.starts_with("...") && highlighted.ends_with("...")
+    );
+}
