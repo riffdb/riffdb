@@ -33758,7 +33758,10 @@ work_packages:
     - Verified unchanged V1 results on the same vocabulary and ran 650 types, projection, query compiler and executor tests.
     - The standalone projection and types suites passed with 123 and 307 tests respectively.
     - The workspace policy check, CLI diagnostic tests and generated Go identity regression passed after isolated fixture corrections.
-    - Full package acceptance remains outstanding across 42 crates.
+    - ./scripts/acceptance --wp WP-911 --range 7a4c7bf9..HEAD --no-tests passed all 22 steps.
+    - Full package acceptance remains pending. Nextest ran 9379 tests with 9350 passes, 16 failures and 13 timeouts.
+    - Across both worktrees and the WP-909 merge checks, all 54 distinct failing or timed-out cases passed on separate reruns.
+    - A combined WP-910 and WP-911 tree passed 105 targeted tests covering both search paths.
     known_limitations: Opting into english_stem_v2 requires a new contract and an index rebuild.
     deferred: []
     follow_ups: [WP-912]
