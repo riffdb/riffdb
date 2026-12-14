@@ -7059,10 +7059,9 @@ async fn execute_compiled_query(
     let program = if let Some(active) = active_snapshot.as_ref()
         && active.pointer().lineage() == program.contract().lineage()
     {
-        let bound = active
-            .bind_query_program(&program)
-            .map_err(|_| PublicError::contract_mismatch(active.pointer().contract_version()))?;
-        riffdb_types::OwnedCapacitySharedV1::new(bound)
+        service
+            .bind_query_program_cached(active, &program)
+            .map_err(|_| PublicError::contract_mismatch(active.pointer().contract_version()))?
     } else {
         program
     };

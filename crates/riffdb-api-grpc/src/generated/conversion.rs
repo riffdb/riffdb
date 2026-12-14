@@ -253,7 +253,7 @@ pub fn execute_symbolic_query_request_from_proto(
     let request_id = request_id_from_bytes(&request.request_id)?;
     let contract = symbolic_contract_selector_from_proto(request.contract)?;
     let module_hash = optional_query_module_hash(request.module_hash)?;
-    let parameters = symbolic_parameters_from_proto(&request.parameters)?;
+    let parameters = symbolic_parameters_from_proto(request.parameters)?;
     let cursor = request
         .cursor
         .map(|cursor| cursor_token_from_text(&cursor))
@@ -336,18 +336,20 @@ fn accepted_named_result_encodings(values: &[i32]) -> Result<(bool, bool), Statu
 }
 
 fn symbolic_parameters_from_proto(
-    values: &[app_v1::Parameter],
+    values: Vec<app_v1::Parameter>,
 ) -> Result<SymbolicQueryParameters, Status> {
-    let mut prior: Option<&str> = None;
     let mut parameters = std::collections::BTreeMap::new();
     for parameter in values {
-        if parameter.name.is_empty() || prior.is_some_and(|name| name >= parameter.name.as_str()) {
+        if parameter.name.is_empty()
+            || parameters
+                .last_key_value()
+                .is_some_and(|(prior, _): (&String, _)| prior.as_str() >= parameter.name.as_str())
+        {
             return Err(invalid_request());
         }
         let submitted =
-            submitted_value_from_proto(parameter.value.clone().ok_or_else(invalid_request)?)?;
-        parameters.insert(parameter.name.clone(), submitted);
-        prior = Some(&parameter.name);
+            submitted_value_from_proto(parameter.value.ok_or_else(invalid_request)?)?;
+        parameters.insert(parameter.name, submitted);
     }
     SymbolicQueryParameters::new(parameters).map_err(|_| invalid_request())
 }

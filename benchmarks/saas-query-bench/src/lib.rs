@@ -1565,6 +1565,9 @@ fn application_role_permission_to_proto(
             CapabilityPermissionKindV1::ExecuteAdHocQuery => {
                 Permission::ExecuteAdHocQuery(v1::Unit {})
             }
+            CapabilityPermissionKindV1::InspectVectorState => {
+                Permission::InspectVectorState(v1::Unit {})
+            }
             other => {
                 return Err(format!(
                     "unsupported unparameterized capability permission: {other:?}"

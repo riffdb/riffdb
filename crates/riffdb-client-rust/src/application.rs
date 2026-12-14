@@ -551,15 +551,23 @@ impl PeerClient {
         metadata: &CallMetadata,
     ) -> Result<app_v1::ExecuteQueryResponse, ApplicationClientError> {
         let max_submissions = query.maximum_attempts.maximum_submissions().max(1);
-        let seed_id =
-            generate_request_id().map_err(|_| ApplicationClientError::IdentifierUnavailable)?;
-        let sb = seed_id.as_bytes();
-        let jitter_seed =
-            u64::from_le_bytes([sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7]]);
+        let mut query = Some(query);
+        let mut jitter_seed: Option<u64> = None;
         let mut retry_index = 0_u32;
         for attempt in 0..max_submissions {
+            let attempt_query = if attempt + 1 == max_submissions {
+                match query.take() {
+                    Some(query) => query,
+                    None => return Err(ApplicationClientError::IdentifierUnavailable),
+                }
+            } else {
+                match query.as_ref() {
+                    Some(query) => query.clone(),
+                    None => return Err(ApplicationClientError::IdentifierUnavailable),
+                }
+            };
             match self
-                .execute_named_application_query_wire(query.clone(), metadata)
+                .execute_named_application_query_wire(attempt_query, metadata)
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -567,7 +575,20 @@ impl PeerClient {
                     if attempt + 1 < max_submissions
                         && query_error_requires_backoff_retry(&error) =>
                 {
-                    let delay = crate::command::overloaded_backoff(jitter_seed, retry_index);
+                    let seed = match jitter_seed {
+                        Some(seed) => seed,
+                        None => {
+                            let seed_id = generate_request_id()
+                                .map_err(|_| ApplicationClientError::IdentifierUnavailable)?;
+                            let sb = seed_id.as_bytes();
+                            let seed = u64::from_le_bytes([
+                                sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7],
+                            ]);
+                            jitter_seed = Some(seed);
+                            seed
+                        }
+                    };
+                    let delay = crate::command::overloaded_backoff(seed, retry_index);
                     // A retry that could not start before the caller's
                     // deadline returns the last answer instead of sleeping
                     // past it.
@@ -584,7 +605,7 @@ impl PeerClient {
                 Err(error) => return Err(error),
             }
         }
-        unreachable!("max_submissions is at least 1")
+        Err(ApplicationClientError::IdentifierUnavailable)
     }
 }
 
@@ -1400,10 +1421,12 @@ impl StableApplicationClient {
             },
         );
         let deadline_metadata = match deadline {
-            Some(deadline) => metadata.clone().with_request_deadline(deadline),
-            None => metadata.clone(),
+            Some(deadline) if metadata.request_deadline() != Some(deadline) => {
+                std::borrow::Cow::Owned(metadata.clone().with_request_deadline(deadline))
+            }
+            _ => std::borrow::Cow::Borrowed(metadata),
         };
-        let metadata = &deadline_metadata;
+        let metadata: &CallMetadata = deadline_metadata.as_ref();
         // A stream exclusively borrows this handle. Keep its original primary
         // even if another handle promotes a standby between pages.
         if origin.is_none() {

@@ -5087,7 +5087,7 @@ impl ApplicationQueryService for GrpcApplication {
         // ServiceAwait is an envelope over SpawnDispatch..AuditFinish. Its excess
         // over those members is spawn queueing plus the completion handoff, which
         // no partition stage can observe from inside the spawned job.
-        let service_await_started = Instant::now();
+        let service_await_started = telemetry.as_ref().map(|_| Instant::now());
         let result = match request {
             ExecuteSymbolicQueryInvocation::AdHoc(request) => service
                 .execute_symbolic_query(context, request)
@@ -5102,9 +5102,11 @@ impl ApplicationQueryService for GrpcApplication {
                     status_from_application_failure(&failure, &make_application_context())
                 })?,
         };
-        let encode_started = Instant::now();
+        let encode_started = telemetry.as_ref().map(|_| Instant::now());
         let response = execute_symbolic_query_result_to_proto_cached(result, allow_wire_shortcut)?;
-        if let Some(telemetry) = telemetry.as_ref() {
+        if let (Some(telemetry), Some(service_await_started), Some(encode_started)) =
+            (telemetry.as_ref(), service_await_started, encode_started)
+        {
             let encode_elapsed = encode_started.elapsed();
             telemetry.record(ServiceTelemetryEvent::ReadPipelineStageCompleted {
                 stage: ReadPipelineStage::ServiceAwait,

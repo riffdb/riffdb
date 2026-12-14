@@ -79,7 +79,7 @@ contract AdvVectorTasks version 1 {
     field project_id: string<32>
     field priority_rank: i64
     field body: string<512>
-    vector_field embedding(8, euclidean, (project_id), staleness_slo 60, ann_threshold 32, recall_target_bps 9500)
+    vector_field embedding(8, euclidean, (project_id), staleness_slo 60, model "adv-bench", current_version "v1", replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, ann_threshold 32, recall_target_bps 9500)
     index by_org_priority (org_id, priority_rank, task_id) cover (project_id, body)
     text_index search((body weight 10), analyzer english_stem_v1, staleness_slo 60, replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, result boolean_v1, max_terms 16, max_candidates 10000, max_results 1000)
   }
@@ -102,9 +102,9 @@ contract AdvVectorTasks version 1 {
   }
 
   entity AdvProject {
-    key (org_id: uuid, project_id: string<32>)
+    key (org_id: uuid, project_id: string<32>, rev: u64)
     field tier: string<32>
-    index by_org_project (org_id, project_id) cover (tier)
+    index by_org_project (org_id, project_id, rev) cover (tier)
   }
 
   enum RunOrder {
@@ -153,7 +153,7 @@ contract AdvVectorTasks version 1 {
   aggregate AdvProjects {
     root AdvProject
     partition_by org_id
-    conflict_key (org_id, project_id)
+    conflict_key (org_id, project_id, rev)
   }
 
   aggregate TraceSpans {
@@ -182,13 +182,16 @@ contract AdvVectorTasks version 1 {
     input priority_rank: i64
     input body: string<512>
     input embedding: vector<8>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
     idempotency_key idempotency_key
     create TaskVec(org_id, task_id) as t
       else TaskExists { task_id: task_id }
     set t.project_id = project_id
     set t.priority_rank = priority_rank
     set t.body = body
-    set t.embedding = embedding
+    embed t.embedding = embedding
+      from (submitted_model, submitted_version)
     return Created { task_id: task_id }
   }
 
@@ -208,9 +211,10 @@ contract AdvVectorTasks version 1 {
     input idempotency_key: string<128>
     input org_id: uuid
     input project_id: string<32>
+    input rev: u64
     input tier: string<32>
     idempotency_key idempotency_key
-    create AdvProject(org_id, project_id) as p
+    create AdvProject(org_id, project_id, rev) as p
       else ProjectExists { project_id: project_id }
     set p.tier = tier
     return Created { project_id: project_id }
@@ -378,13 +382,46 @@ query ListOrgProjects(
 ) {
     many projects from AdvProject
         where org_id == $org_id
-        order by project_id asc
+        order by project_id asc, rev asc
         take 16
 
     return Found {
         projects: projects {
             project_id
             tier
+        }
+    }
+
+    outcomes Found
+}
+"#;
+
+const SEARCH_TASKS_VECTOR_JOIN_QUERY: &str = r#"
+query SearchTasksVectorJoin(
+    $org_id: TaskVec.org_id,
+    $query_vec: TaskVec.embedding
+) {
+    source projected TaskVec.embedding
+    freshness available
+
+    many tasks from TaskVec
+        where org_id == $org_id
+        nearest(embedding, $query_vec, 10)
+
+    many projects from AdvProject
+        for each task in tasks
+        where org_id == $org_id && project_id == task.project_id
+        order by rev asc
+        take 1 per task
+
+    return Found {
+        tasks: tasks {
+            task_id
+            project_id
+            projects: projects {
+                project_id
+                tier
+            }
         }
     }
 
@@ -504,7 +541,7 @@ query SearchRunsComposable(
 }
 "#;
 
-const ADV_SEARCH_QUERY_SOURCES: [(&str, &str); 7] = [
+const ADV_SEARCH_QUERY_SOURCES: [(&str, &str); 8] = [
     ("ListOrgProjects", LIST_ORG_PROJECTS_QUERY),
     ("PaginateTasks", PAGINATE_TASKS_QUERY),
     ("PaginateWideTraceSpans", PAGINATE_WIDE_TRACE_SPANS_QUERY),
@@ -518,6 +555,7 @@ const ADV_SEARCH_QUERY_SOURCES: [(&str, &str); 7] = [
     ),
     ("SearchLogsRegex", SEARCH_LOGS_REGEX_QUERY),
     ("SearchRunsComposable", SEARCH_RUNS_COMPOSABLE_QUERY),
+    ("SearchTasksVectorJoin", SEARCH_TASKS_VECTOR_JOIN_QUERY),
 ];
 
 /// Compiled contract, query module, manifest, and application role for the ADR-0339 search benchmark.
@@ -2271,7 +2309,8 @@ impl RiffdbPublicSearchRunner {
 
     async fn seed_all(&self) -> Result<(), String> {
         let org_uuid = [7_u8; 16];
-        let mut commands = Vec::with_capacity(8 + 128 + 64);
+        // Commit parent AdvProject rows first so TaskVec foreign-key references resolve.
+        let mut project_commands = Vec::with_capacity(8);
 
         for proj_idx in 1..=8_u64 {
             let proj_id = format!("proj-{proj_idx:02}");
@@ -2280,7 +2319,7 @@ impl RiffdbPublicSearchRunner {
             } else {
                 "growth"
             };
-            commands.push(
+            project_commands.push(
                 ApplicationCommand::new(
                     "SeedAdvProject",
                     Some(ADV_CONTRACT_VERSION),
@@ -2291,12 +2330,43 @@ impl RiffdbPublicSearchRunner {
                         ),
                         ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
                         ("project_id".to_owned(), ApplicationValue::String(proj_id)),
+                        ("rev".to_owned(), ApplicationValue::U64(1)),
                         ("tier".to_owned(), ApplicationValue::String(tier.to_owned())),
                     ]),
                 )
                 .map_err(|e| format!("{e}"))?,
             );
         }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(64));
+        let mut project_handles = Vec::with_capacity(project_commands.len());
+        for cmd in project_commands {
+            let sem = Arc::clone(&semaphore);
+            let mut transport = self.transport.clone();
+            let metadata = self.metadata.clone();
+            let attempts = self.attempts;
+            project_handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.map_err(|e| format!("{e}"))?;
+                let resp = transport
+                    .execute_command(cmd, attempts, &metadata)
+                    .await
+                    .map_err(|e| format!("seed project execute_command: {e}"))?;
+                if resp.outcome.as_deref() != Some("Created") {
+                    return Err(format!(
+                        "unexpected seed project outcome: {:?}",
+                        resp.outcome
+                    ));
+                }
+                Ok::<(), String>(())
+            }));
+        }
+        for handle in project_handles {
+            handle
+                .await
+                .map_err(|e| format!("seed project task join: {e}"))??;
+        }
+
+        let mut commands = Vec::with_capacity(128 + 64 + 16 + 32);
 
         for idx in 1..=128_u64 {
             let proj_id = format!("proj-{:02}", ((idx - 1) % 8) + 1);
@@ -2343,6 +2413,14 @@ impl RiffdbPublicSearchRunner {
                         ),
                         ("body".to_owned(), ApplicationValue::String(body)),
                         ("embedding".to_owned(), ApplicationValue::Vector(vec_vals)),
+                        (
+                            "submitted_model".to_owned(),
+                            ApplicationValue::String("adv-bench".to_owned()),
+                        ),
+                        (
+                            "submitted_version".to_owned(),
+                            ApplicationValue::String("v1".to_owned()),
+                        ),
                     ]),
                 )
                 .map_err(|e| format!("{e}"))?,
@@ -2447,9 +2525,9 @@ impl RiffdbPublicSearchRunner {
             );
         }
 
-        // First commit the parent runs and spans before seeding child RunDatum rows (foreign key reference).
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(64));
+        // Commit the remaining parent runs, spans, tasks, and logs before seeding child RunDatum rows.
         let mut handles = Vec::with_capacity(commands.len());
+        let mut max_parent_commit = 0_u64;
         for cmd in commands {
             let sem = Arc::clone(&semaphore);
             let mut transport = self.transport.clone();
@@ -2467,11 +2545,12 @@ impl RiffdbPublicSearchRunner {
                         resp.outcome
                     ));
                 }
-                Ok::<(), String>(())
+                Ok::<u64, String>(resp.commit_sequence.unwrap_or(0))
             }));
         }
         for handle in handles {
-            handle.await.map_err(|e| format!("seed task join: {e}"))??;
+            let seq = handle.await.map_err(|e| format!("seed task join: {e}"))??;
+            max_parent_commit = max_parent_commit.max(seq);
         }
 
         let mut datum_commands = Vec::new();
@@ -2551,6 +2630,57 @@ impl RiffdbPublicSearchRunner {
             handle
                 .await
                 .map_err(|e| format!("seed datum task join: {e}"))??;
+        }
+
+        // Demand and warm the projected TaskVec.embedding HNSW index until all seeded
+        // tasks are servable via the WP-910 server-side post-nearest join query.
+        let warm_deadline = Instant::now() + Duration::from_secs(30);
+        let qvec = CanonicalVector::new(vec![0.15, 0.075, 0.33, 0.3, 0.25, 0.75, 0.6, 1.0])
+            .map_err(|e| format!("{e}"))?;
+        let mut transport = self.transport.clone();
+        loop {
+            let warm_query = NamedQuery::new(
+                self.contract_selector(),
+                "SearchTasksVectorJoin".to_owned(),
+                Some(self.query_module_hash),
+                BTreeMap::from([
+                    ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
+                    ("query_vec".to_owned(), ApplicationValue::Vector(qvec.clone())),
+                ]),
+                None,
+            )
+            .map_err(|e| format!("{e}"))?;
+            match transport
+                .execute_named_query_shared(warm_query, &self.metadata)
+                .await
+            {
+                Ok(res)
+                    if res.application_head >= max_parent_commit
+                        && res
+                            .fields
+                            .get("tasks")
+                            .is_some_and(|field| field.records.len() == 10) =>
+                {
+                    break;
+                }
+                Ok(_) | Err(_) if Instant::now() < warm_deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok(res) => {
+                    return Err(format!(
+                        "SearchTasksVectorJoin projection did not reach head {max_parent_commit} (observed head={}, rows={})",
+                        res.application_head,
+                        res.fields
+                            .get("tasks")
+                            .map_or(0, |field| field.records.len())
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "SearchTasksVectorJoin projection never became servable: {error}"
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -2687,100 +2817,69 @@ impl RiffdbPublicSearchRunner {
             AdvancedSearchWorkloadKind::HnswVectorMultiSourceJoin => {
                 let qvec = CanonicalVector::new(vec![0.15, 0.075, 0.33, 0.3, 0.25, 0.75, 0.6, 1.0])
                     .map_err(|e| format!("{e}"))?;
-                let hybrid_query = NamedQuery::new(
+                let query = NamedQuery::new(
                     self.contract_selector(),
-                    "SearchIncidentsHybridRrf".to_owned(),
+                    "SearchTasksVectorJoin".to_owned(),
                     Some(self.query_module_hash),
                     BTreeMap::from([
                         ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
-                        (
-                            "query".to_owned(),
-                            ApplicationValue::String("conection failur".to_owned()),
-                        ),
                         ("query_vec".to_owned(), ApplicationValue::Vector(qvec)),
-                        ("limit".to_owned(), ApplicationValue::U64(10)),
-                        ("offset".to_owned(), ApplicationValue::U64(0)),
                     ]),
                     None,
                 )
                 .map_err(|e| format!("{e}"))?;
-                let proj_query = NamedQuery::new(
-                    self.contract_selector(),
-                    "ListOrgProjects".to_owned(),
-                    Some(self.query_module_hash),
-                    BTreeMap::from([(
-                        "org_id".to_owned(),
-                        ApplicationValue::Uuid(org_uuid.into()),
-                    )]),
-                    None,
-                )
-                .map_err(|e| format!("{e}"))?;
-                let incidents_res = transport
-                    .execute_named_query_shared(hybrid_query, &self.metadata)
+                let res = transport
+                    .execute_named_query_shared(query, &self.metadata)
                     .await
-                    .map_err(|e| format!("SearchIncidentsHybridRrf: {e}"))?;
-                let projects_res = transport
-                    .execute_named_query_shared(proj_query, &self.metadata)
-                    .await
-                    .map_err(|e| format!("ListOrgProjects: {e}"))?;
-                let Some(inc_field) = incidents_res.fields.get("incidents") else {
-                    return Err("missing incidents field".to_owned());
+                    .map_err(|e| format!("SearchTasksVectorJoin: {e}"))?;
+                if res.outcome != "Found" {
+                    return Err(format!(
+                        "SearchTasksVectorJoin unexpected outcome: {}",
+                        res.outcome
+                    ));
+                }
+                let Some(tasks_field) = res.fields.get("tasks") else {
+                    return Err("SearchTasksVectorJoin missing tasks field".to_owned());
                 };
-                let Some(proj_field) = projects_res.fields.get("projects") else {
-                    return Err("missing projects field".to_owned());
-                };
-                let mut primary_rows = Vec::with_capacity(inc_field.records.len());
-                for rec in &inc_field.records {
-                    let Some(ApplicationValue::U64(tid)) = rec.fields.get("task_id") else {
-                        return Err("incident missing task_id".to_owned());
+                for rec in &tasks_field.records {
+                    let Some(ApplicationValue::U64(_)) = rec.fields.get("task_id") else {
+                        return Err("SearchTasksVectorJoin task missing task_id".to_owned());
                     };
                     let Some(ApplicationValue::String(pid)) = rec.fields.get("project_id") else {
-                        return Err("incident missing project_id".to_owned());
+                        return Err("SearchTasksVectorJoin task missing project_id".to_owned());
                     };
-                    let mut row_fields = BTreeMap::new();
-                    row_fields.insert(Arc::<str>::from("task_id"), CanonicalValue::U64(*tid));
-                    row_fields.insert(
-                        Arc::<str>::from("project_id"),
-                        CanonicalValue::string(pid.clone()).map_err(|e| format!("{e}"))?,
-                    );
-                    primary_rows.push(row_fields);
+                    let Some(ApplicationValue::List(projects)) = rec.fields.get("projects") else {
+                        return Err(
+                            "SearchTasksVectorJoin task missing joined projects list".to_owned()
+                        );
+                    };
+                    let [ApplicationValue::Record(project)] = projects.as_slice() else {
+                        return Err(format!(
+                            "SearchTasksVectorJoin expected 1 joined project record, got {}",
+                            projects.len()
+                        ));
+                    };
+                    let Some(ApplicationValue::String(joined_pid)) = project.get("project_id")
+                    else {
+                        return Err(
+                            "SearchTasksVectorJoin joined project missing project_id".to_owned()
+                        );
+                    };
+                    if joined_pid != pid {
+                        return Err(format!(
+                            "SearchTasksVectorJoin joined project mismatch: {joined_pid} != {pid}"
+                        ));
+                    }
+                    let Some(ApplicationValue::String(tier)) = project.get("tier") else {
+                        return Err("SearchTasksVectorJoin joined project missing tier".to_owned());
+                    };
+                    if tier != "enterprise" && tier != "growth" {
+                        return Err(format!(
+                            "SearchTasksVectorJoin unexpected project tier: {tier}"
+                        ));
+                    }
                 }
-                let mut related_rows = Vec::with_capacity(proj_field.records.len());
-                for rec in &proj_field.records {
-                    let Some(ApplicationValue::String(pid)) = rec.fields.get("project_id") else {
-                        return Err("project missing project_id".to_owned());
-                    };
-                    let Some(ApplicationValue::String(tier)) = rec.fields.get("tier") else {
-                        return Err("project missing tier".to_owned());
-                    };
-                    let mut row_fields = BTreeMap::new();
-                    row_fields.insert(
-                        Arc::<str>::from("project_id"),
-                        CanonicalValue::string(pid.clone()).map_err(|e| format!("{e}"))?,
-                    );
-                    row_fields.insert(
-                        Arc::<str>::from("tier"),
-                        CanonicalValue::string(tier.clone()).map_err(|e| format!("{e}"))?,
-                    );
-                    related_rows.push(
-                        QueryRow::from_shared(Arc::from("AdvProject"), row_fields)
-                            .ok_or_else(|| "AdvProject row failed".to_owned())?,
-                    );
-                }
-                let epoch =
-                    CommitSequence::new(incidents_res.application_head.max(1)).expect("epoch");
-                let joined = join_vector_nearest_with_related_entities_v1(
-                    epoch,
-                    epoch,
-                    "TaskVec",
-                    primary_rows,
-                    "project_id",
-                    "AdvProject",
-                    "project",
-                    &related_rows,
-                )
-                .map_err(|e| format!("vector join error: {e:?}"))?;
-                Ok(joined.len())
+                Ok(tasks_field.records.len())
             }
             AdvancedSearchWorkloadKind::HybridVectorBm25Rrf => {
                 let qvec = CanonicalVector::new(vec![0.15, 0.075, 0.33, 0.3, 0.25, 0.75, 0.6, 1.0])
@@ -3291,7 +3390,7 @@ mod tests {
     fn advanced_search_and_cursor_riffdb_scenarios_verify_parity() {
         let artifacts =
             compile_adv_search_artifacts().expect("ADR-0339 contract and queries must compile");
-        assert_eq!(artifacts.query_module.queries().len(), 7);
+        assert_eq!(artifacts.query_module.queries().len(), 8);
         let state = RiffdbAdvancedSearchState::build_deterministic();
         assert_eq!(
             state.execute_workload(AdvancedSearchWorkloadKind::MultiPageCursorScan),

@@ -558,6 +558,21 @@ impl fmt::Debug for ServiceProviders {
     }
 }
 
+/// Bounded read-through cache key for `ActiveCatalogSnapshot::bind_query_program`.
+///
+/// The active snapshot is immutable once published, so the active bundle hash,
+/// serving-window floor bundle hash, serving-window length, program contract
+/// bundle hash, and plan hash uniquely determine the bound lineage rules.
+type BoundQueryProgramCacheKey = (
+    [u8; 32],
+    Option<[u8; 32]>,
+    usize,
+    [u8; 32],
+    riffdb_types::QueryPlanHash,
+);
+
+const MAX_BOUND_QUERY_PROGRAM_CACHE_ENTRIES: usize = 256;
+
 pub(crate) struct RiffDbServiceInner {
     pub(crate) identity: ServiceIdentity,
     pub(crate) process: ServiceProcessMetadata,
@@ -569,6 +584,13 @@ pub(crate) struct RiffDbServiceInner {
     /// Query-module identities already reported for skipped legacy MCP tools,
     /// bounded and owned by this service instance.
     pub(crate) reported_legacy_query_modules: std::sync::Mutex<Vec<riffdb_types::QueryModuleHash>>,
+    /// Bounded cache of lineage-bound query access programs per active catalog snapshot.
+    pub(crate) bound_query_programs: std::sync::RwLock<
+        std::collections::HashMap<
+            BoundQueryProgramCacheKey,
+            riffdb_types::OwnedCapacitySharedV1<riffdb_query_ir::QueryAccessProgramV1>,
+        >,
+    >,
     active_commit_subscribers: Arc<AtomicU16>,
 }
 
@@ -707,6 +729,7 @@ impl RiffDbService {
                 pre_bootstrap_health,
                 audit_failures: crate::orchestration::AuditFailureTracker::new(),
                 reported_legacy_query_modules: std::sync::Mutex::new(Vec::new()),
+                bound_query_programs: std::sync::RwLock::new(std::collections::HashMap::new()),
                 active_commit_subscribers: Arc::new(AtomicU16::new(0)),
             }),
         }
@@ -858,22 +881,24 @@ impl RiffDbService {
         let job_inner = Arc::clone(&self.inner);
         let spawner = Arc::clone(&self.inner.providers.spawner);
         let spawn_submitted_at = Instant::now();
-        let observed = Box::pin(async move {
-            let lifecycle = Arc::new(OperationAuditLifecycle::new(operation));
-            observe_operation(
-                job_inner.as_ref(),
-                operation,
-                ingress,
-                future,
-                lifecycle,
-                Some(spawn_submitted_at),
-            )
-            .await
+        let observed: ServiceFuture<'static, T> = Box::pin(async move {
+            let run = async move {
+                let lifecycle = Arc::new(OperationAuditLifecycle::new(operation));
+                observe_operation(
+                    job_inner.as_ref(),
+                    operation,
+                    ingress,
+                    future,
+                    lifecycle,
+                    Some(spawn_submitted_at),
+                )
+                .await
+            };
+            match request_span {
+                Some(span) => span.instrument_owned(run).await,
+                None => run.await,
+            }
         });
-        let observed: ServiceFuture<'static, T> = match request_span {
-            Some(span) => Box::pin(span.instrument_owned(observed)),
-            None => observed,
-        };
         Box::pin(InlineOrSpawnedQueryJob {
             spawner,
             observed: Some(observed),
@@ -1170,6 +1195,39 @@ impl<T: Send + 'static> Drop for InlineOrSpawnedQueryJob<T> {
 }
 
 impl RiffDbServiceInner {
+    pub(crate) fn bind_query_program_cached(
+        &self,
+        active: &riffdb_catalog::ActiveCatalogSnapshot,
+        program: &riffdb_types::OwnedCapacitySharedV1<riffdb_query_ir::QueryAccessProgramV1>,
+    ) -> Result<
+        riffdb_types::OwnedCapacitySharedV1<riffdb_query_ir::QueryAccessProgramV1>,
+        riffdb_catalog::CatalogError,
+    > {
+        let window = active.serving_window_bundles();
+        let key = (
+            *active.pointer().bundle_hash().as_bytes(),
+            window
+                .first()
+                .map(|bundle| *bundle.bundle_hash().as_bytes()),
+            window.len(),
+            *program.contract().bundle_hash().as_bytes(),
+            program.identity().hash(),
+        );
+        if let Ok(guard) = self.bound_query_programs.read()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+        let bound = riffdb_types::OwnedCapacitySharedV1::new(active.bind_query_program(program)?);
+        if let Ok(mut guard) = self.bound_query_programs.write() {
+            if guard.len() >= MAX_BOUND_QUERY_PROGRAM_CACHE_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, bound.clone());
+        }
+        Ok(bound)
+    }
+
     pub(crate) fn reserve_commit_subscriber(
         &self,
     ) -> Result<CommitSubscriberLease, CommitSubscriberLimitReached> {

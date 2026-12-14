@@ -360,6 +360,10 @@ fn charged_bytes<'a>(entries: impl Iterator<Item = (usize, &'a SharedRetention)>
 struct CursorRegistryInner<Principal, Lookup, State> {
     entries: BTreeMap<CursorToken, CursorEntry<Principal, Lookup, State>>,
     last_tick: Option<CursorTick>,
+    /// Conservative lower bound on `entry.expires_at` across live entries.
+    earliest_expiry: Option<CursorTick>,
+    /// Conservative upper bound on entries holding non-zero private or shared retention.
+    retained_entries: usize,
 }
 
 type CursorRegistryGuard<'a, Principal, Lookup, State> =
@@ -370,7 +374,33 @@ impl<Principal, Lookup, State> CursorRegistryInner<Principal, Lookup, State> {
         Self {
             entries: BTreeMap::new(),
             last_tick: None,
+            earliest_expiry: None,
+            retained_entries: 0,
         }
+    }
+
+    fn entry_has_retention(retained_bytes: usize, shared: &SharedRetention) -> bool {
+        retained_bytes > 0 || !shared.parts().is_empty()
+    }
+
+    fn note_inserted_expiry(&mut self, expires_at: CursorTick) {
+        self.earliest_expiry = Some(
+            self.earliest_expiry
+                .map_or(expires_at, |earliest| earliest.min(expires_at)),
+        );
+    }
+
+    fn recompute_bounds(&mut self) {
+        let mut earliest: Option<CursorTick> = None;
+        let mut retained = 0_usize;
+        for entry in self.entries.values() {
+            earliest = Some(earliest.map_or(entry.expires_at, |cur| cur.min(entry.expires_at)));
+            if Self::entry_has_retention(entry.retained_bytes, &entry.shared) {
+                retained += 1;
+            }
+        }
+        self.earliest_expiry = earliest;
+        self.retained_entries = retained;
     }
 
     fn observe_and_purge(&mut self, now: CursorTick) -> Result<(), CursorUnavailable> {
@@ -381,7 +411,11 @@ impl<Principal, Lookup, State> CursorRegistryInner<Principal, Lookup, State> {
             return Err(CursorUnavailable);
         }
         self.last_tick = Some(now);
+        if self.earliest_expiry.is_none_or(|earliest| earliest > now) {
+            return Ok(());
+        }
         self.entries.retain(|_, entry| entry.expires_at > now);
+        self.recompute_bounds();
         Ok(())
     }
 }
@@ -530,6 +564,11 @@ where
                 .checked_add(CURSOR_LIFETIME)
                 .ok_or(CursorRegistrationError::Unavailable)?;
             let state = Arc::new(state);
+            let has_retention =
+                CursorRegistryInner::<Principal, Lookup, State>::entry_has_retention(
+                    retained_bytes,
+                    &shared,
+                );
             inner.entries.insert(
                 token,
                 CursorEntry {
@@ -542,6 +581,10 @@ where
                     published: false,
                 },
             );
+            inner.note_inserted_expiry(expires_at);
+            if has_retention {
+                inner.retained_entries = inner.retained_entries.saturating_add(1);
+            }
             return Ok(CursorRegistration {
                 token,
                 supersedes,
@@ -599,11 +642,22 @@ where
     }
 
     fn remove(&self, token: CursorToken) {
-        self.inner
+        let mut inner = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .remove(&token);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inner.entries.remove(&token)
+            && CursorRegistryInner::<Principal, Lookup, State>::entry_has_retention(
+                entry.retained_bytes,
+                &entry.shared,
+            )
+        {
+            inner.retained_entries = inner.retained_entries.saturating_sub(1);
+        }
+        if inner.entries.is_empty() {
+            inner.earliest_expiry = None;
+            inner.retained_entries = 0;
+        }
     }
 
     /// Makes `token` the sole live entry for its binding (last-publish wins).
@@ -644,6 +698,7 @@ where
             entry.expires_at = expires_at;
             entry.published = true;
         }
+        inner.recompute_bounds();
     }
 
     fn lock_at_current_tick(
@@ -692,6 +747,15 @@ where
         incoming_bytes: usize,
         incoming_shared: &SharedRetention,
     ) -> Result<bool, CursorRegistrationError> {
+        let zero_retention_fast_path = inner.retained_entries == 0
+            && incoming_bytes == 0
+            && incoming_shared.parts().is_empty();
+        if zero_retention_fast_path
+            && inner.entries.len() < MAX_LIVE_CURSORS_PER_PRINCIPAL
+            && inner.entries.len() < MAX_LIVE_CURSORS
+        {
+            return Ok(false);
+        }
         let evictable = |entry: &CursorEntry<Principal, Lookup, State>| {
             spared.is_none_or(|binding| &entry.binding != binding)
         };
@@ -718,15 +782,16 @@ where
             );
         if principal_fits(principal_count, principal_bytes)
             && live < MAX_LIVE_CURSORS
-            && charged_bytes(
-                std::iter::once((incoming_bytes, incoming_shared)).chain(
-                    inner
-                        .entries
-                        .values()
-                        .filter(|entry| counted(entry))
-                        .map(|entry| (entry.retained_bytes, &entry.shared)),
-                ),
-            ) <= MAX_LIVE_CURSOR_BYTES
+            && (zero_retention_fast_path
+                || charged_bytes(
+                    std::iter::once((incoming_bytes, incoming_shared)).chain(
+                        inner
+                            .entries
+                            .values()
+                            .filter(|entry| counted(entry))
+                            .map(|entry| (entry.retained_bytes, &entry.shared)),
+                    ),
+                ) <= MAX_LIVE_CURSOR_BYTES)
         {
             return Ok(false);
         }
@@ -884,6 +949,9 @@ where
                 }
             }
             evicted = true;
+        }
+        if evicted {
+            inner.recompute_bounds();
         }
         Ok(evicted)
     }
