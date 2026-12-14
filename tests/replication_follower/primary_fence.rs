@@ -191,14 +191,20 @@ async fn primary_fence_public_tls_distinct_authority_replay_restart_and_audit_li
         .await
         .unwrap();
     assert_eq!(
-        evidence.fence().administration_sequence().get(),
+        evidence.evidence().fence().administration_sequence().get(),
         first.administration_sequence
     );
-    assert_eq!(evidence.fence().target(), selected.target());
-    assert_eq!(evidence.fence().operation_id(), selected.operation_id());
-    assert_eq!(evidence.fence().generation(), selected.generation());
-    assert_eq!(evidence.applied(), applied);
-    assert_eq!(evidence.application_rpo(), 0);
+    assert_eq!(evidence.evidence().fence().target(), selected.target());
+    assert_eq!(
+        evidence.evidence().fence().operation_id(),
+        selected.operation_id()
+    );
+    assert_eq!(
+        evidence.evidence().fence().generation(),
+        selected.generation()
+    );
+    assert_eq!(evidence.evidence().applied(), applied);
+    assert_eq!(evidence.evidence().application_rpo(), 0);
     for invalid in [
         riffdb_storage_api::PrimaryFenceRequestV1::new(
             selected.request_id(),
@@ -269,8 +275,8 @@ async fn primary_fence_public_tls_distinct_authority_replay_restart_and_audit_li
         .primary_fence_source_evidence(selected, applied)
         .await
         .unwrap();
-    assert_eq!(recovered.fence(), evidence.fence());
-    assert_eq!(recovered.applied(), applied);
+    assert_eq!(recovered.evidence().fence(), evidence.evidence().fence());
+    assert_eq!(recovered.evidence().applied(), applied);
     drop(peer);
 
     assert_eq!(

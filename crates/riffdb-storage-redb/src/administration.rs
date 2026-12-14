@@ -973,6 +973,15 @@ impl RedbOperationalPorts {
         self.shared
             .checkpoint_published_journal_suffix_for_barrier()
     }
+
+    /// Refreshes the cached in-memory retention watermark from committed `META`
+    /// after replaying a `RetentionPrune` delta onto an open migration stage.
+    pub(crate) fn sync_retention_watermark_from_meta(&self) -> Result<(), StorageError> {
+        let read = self.begin_read()?;
+        let watermark = crate::retention::watermark_at_access(&read)?;
+        let _ = self.shared.publish_retention_watermark(watermark);
+        Ok(())
+    }
 }
 
 impl crate::store::RedbWriteAccess {

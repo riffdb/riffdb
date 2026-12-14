@@ -171,7 +171,7 @@ impl ProductionLifecycleRoute {
 
     /// Copies the current completed history state without retaining an engine pin.
     pub(crate) fn follower_history(&self) -> Option<riffdb_storage_api::ChangelogHistoryStateV3> {
-        Some(self.follower.get()?.latest().ok()?.history())
+        self.follower.get()?.durable_history()
     }
 
     /// Installs administrative replication over the activated published source.

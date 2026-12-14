@@ -258,7 +258,7 @@ pub(super) async fn observe_fence(
     context: RequestContext,
     request: PrimaryFenceRequestV1,
     applied: ChangelogHistoryPointV3,
-) -> Result<PrimaryFenceSourceEvidenceV1, ReplicationFailure> {
+) -> Result<PrimaryFenceSourceEvidenceV2, ReplicationFailure> {
     let database = request.target().database_id();
     let targets = crate::ServiceAuditTargetMap::replication_follower(request.target())
         .map_err(|_| ReplicationFailure::Unavailable);
@@ -292,11 +292,11 @@ pub(super) async fn observe_fence(
         finish(&service, &context, &begun, failure_phase(error)).await?;
         return Err(error);
     }
-    let fence = evidence.fence();
+    let fence = evidence.evidence().fence();
     if fence.target() != request.target()
         || fence.operation_id() != request.operation_id()
         || fence.generation() != request.generation()
-        || evidence.applied() != applied
+        || evidence.evidence().applied() != applied
     {
         finish(&service, &context, &begun, ServiceAuditPhaseV1::Failed).await?;
         return Err(ReplicationFailure::Source(

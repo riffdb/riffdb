@@ -466,25 +466,34 @@ reports readiness.
 Both demotion phases require `FenceReplicationPrimary` authority. The server
 rejects unauthorized requests before initiating role changes.
 
-An online contract migration is cut over by the primary on its own, after the
-request that started it has returned. Under `commit_acknowledgement = "quorum"`
-the migration operation status reports a terminal phase (`Succeeded`,
-`FailedClosed` or `FailedRolledBack`) only once `quorum_ack_followers` followers
-have acknowledged it; until then the status call returns `OutcomeUnknown` after
+Under `commit_acknowledgement = "quorum"`, an online contract migration
+proposes its cutover to ready followers and activates only after the quorum
+threshold `min(K + 1, |S|)` of followers have durably prepared it (`RDBOMPV1`),
+as described in [Schema Migrations](../contracts/MIGRATIONS.md). The migration
+operation status reports a terminal phase (`Succeeded`, `FailedClosed` or
+`FailedRolledBack`) only once `quorum_ack_followers` followers have
+acknowledged it; until then the status call returns `OutcomeUnknown` after
 `quorum_ack_timeout_ms`, and phases still in progress are reported as before. A
-follower that has received the cutover but is still finishing its local backfill
-has neither applied nor acknowledged it, so it cannot be the target of a
-lossless switchover. If such a follower is promoted with the loss accepted, or
-wins an automatic failover, it becomes a primary on the previous contract: the
-application-sequence RPO does not count the cutover, the promotion discards the
-follower's partial migration stage, and `riffdbd` logs `RDB-LOG-0306`
-(`replication`, warning) with the number of abandoned operations and whether
-their stages were discarded. The migration is not carried over and has to be
-applied again on the new primary. The new primary replaces the abandoned
-migration's replicated prepare record with an abort, at promotion and again at
-every primary start-up, so the abandoned migration no longer holds back history
-retention, followers of the new primary discard any stage they kept for it, and
-the same operation ID can be applied again.
+follower that has prepared the cutover commits it from its marker during
+direct-fence promotion and opens on the successor contract. A follower that is
+still finishing its local backfill has neither applied nor prepared the cutover,
+so it cannot be the target of a lossless switchover. Without a control plane,
+the fenced primary's evidence (`PrimaryFenceSourceEvidenceV2`) records any
+held cutover; promoting a follower that has neither applied nor prepared that
+held cutover is refused with `HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless the
+operator passes `--accept-cutover-loss <operation-id>` naming that operation on
+`riffdb follower promote` or `riffdb follower failover`. When promoted with
+accepted cutover loss (or when an unfinished migration was not held), the new
+primary serves the previous contract: the application-sequence RPO does not
+count the cutover, the promotion discards the follower's partial migration
+stage, and `riffdbd` logs `RDB-LOG-0306` (`replication`, warning) with the
+number of abandoned operations, whether their stages were discarded, and any
+dropped held cutover operation ID and candidate hash. The migration is not
+carried over and has to be applied again on the new primary. The new primary
+replaces the abandoned migration's replicated prepare record with an abort, at
+promotion and again at every primary start-up, so the abandoned migration no
+longer holds back history retention, followers of the new primary discard any
+stage they kept for it, and the same operation ID can be applied again.
 
 While a follower applies a replicated online-migration cutover, a read it
 serves, such as `GetActiveContract`, may briefly answer the retryable

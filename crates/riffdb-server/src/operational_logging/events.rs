@@ -117,10 +117,13 @@ pub(crate) enum OperationalEvent<'a> {
         kind: riffdb_storage_api::StorageErrorKind,
     },
     /// A promoted store still held follower stages of contract migrations
-    /// the former primary had not finished replicating.
+    /// the former primary had not finished replicating, or dropped a held
+    /// cutover under an explicit accepted-loss promotion (`ADR-0380` decision 15).
     PromotionAbandonedMigration {
         operations: usize,
         stages_discarded: bool,
+        dropped_cutover_operation_id: Option<String>,
+        dropped_cutover_candidate_bundle_hash: Option<String>,
     },
     /// A retired promotion's external receipt is absent and unacknowledged
     /// (`ADR-0379` decision 11). The primary stays ready.
@@ -173,6 +176,21 @@ pub(crate) enum OperationalEvent<'a> {
         phase: &'static str,
         reason: &'static str,
         suppressed: u64,
+    },
+    /// A follower refused to prepare a proposed contract cutover (`ADR-0380`
+    /// decision 8): trial apply failed, the divergent stage was discarded, and
+    /// follower health is degraded until the stage is rebuilt and ready again.
+    FollowerCutoverPrepareRefused {
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        attempt: u64,
+        reason: &'static str,
+    },
+    /// A silent follower holding an unheld contract cutover `C` diverged from
+    /// the current primary's lineage (`ADR-0380` decision 14): `C` was never
+    /// held and is abandoned (`unheld_cutover_abandoned`).
+    FollowerUnheldCutoverAbandoned {
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        attempt: u64,
     },
     /// Writes to `database` were refused for storage capacity (`ADR-0420`
     /// decision 8). Written at most once a minute per reason and database;
@@ -367,6 +385,18 @@ impl OperationalEvent<'_> {
                 Component::Replication,
                 Level::INFO,
             ),
+            Self::FollowerCutoverPrepareRefused { .. } => (
+                "RDB-LOG-0315",
+                "follower refused to prepare a proposed contract cutover; divergent stage discarded",
+                Component::Replication,
+                Level::WARN,
+            ),
+            Self::FollowerUnheldCutoverAbandoned { .. } => (
+                "RDB-LOG-0316",
+                "unheld contract cutover abandoned after primary lineage diverged",
+                Component::Replication,
+                Level::WARN,
+            ),
             Self::StorageCapacityRefused { .. } => (
                 "RDB-LOG-0311",
                 "writes refused for storage capacity",
@@ -543,8 +573,26 @@ impl OperationalEvent<'_> {
             Self::PromotionAbandonedMigration {
                 operations,
                 stages_discarded,
+                dropped_cutover_operation_id,
+                dropped_cutover_candidate_bundle_hash,
             } => {
-                json!({"operations": operations, "follower_stages_discarded": stages_discarded, "fix": "reapply_the_contract_migration_where_this_release_supports_it_on_a_promoted_primary"})
+                let mut payload = json!({
+                    "operations": operations,
+                    "follower_stages_discarded": stages_discarded,
+                    "fix": "reapply_the_contract_migration_where_this_release_supports_it_on_a_promoted_primary"
+                });
+                if let Some(map) = payload.as_object_mut() {
+                    if let Some(op_id) = dropped_cutover_operation_id {
+                        map.insert("dropped_cutover_operation_id".to_owned(), json!(op_id));
+                    }
+                    if let Some(hash) = dropped_cutover_candidate_bundle_hash {
+                        map.insert(
+                            "dropped_cutover_candidate_bundle_hash".to_owned(),
+                            json!(hash),
+                        );
+                    }
+                }
+                payload
             }
             Self::PromotionReceiptMissing => {
                 json!({"reason": "promotion_receipt_missing", "fix": "restore_the_promotion_receipt_or_acknowledge_its_loss"})
@@ -594,6 +642,24 @@ impl OperationalEvent<'_> {
                 "phase": phase,
                 "reason": reason,
                 "suppressed": suppressed,
+            }),
+            Self::FollowerCutoverPrepareRefused {
+                operation_id,
+                attempt,
+                reason,
+            } => json!({
+                "finding": "cutover_prepare_refused",
+                "operation_id": operation_id.to_string(),
+                "attempt": attempt,
+                "reason": reason,
+            }),
+            Self::FollowerUnheldCutoverAbandoned {
+                operation_id,
+                attempt,
+            } => json!({
+                "finding": "unheld_cutover_abandoned",
+                "operation_id": operation_id.to_string(),
+                "attempt": attempt,
             }),
             Self::Failure(error) => {
                 use crate::daemon::DaemonError;

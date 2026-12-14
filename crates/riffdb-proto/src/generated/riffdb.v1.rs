@@ -6754,6 +6754,8 @@ pub struct ReplicationFenceEvidence {
     pub tail: ::core::option::Option<ReplicationPosition>,
     #[prost(message, optional, tag = "5")]
     pub minimum_resume: ::core::option::Option<ReplicationPosition>,
+    #[prost(bytes = "vec", tag = "6")]
+    pub held_cutover_envelope: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StreamChangelogRequest {
@@ -7008,6 +7010,8 @@ pub struct PromoteFollowerRequest {
     pub registration_generation: u64,
     #[prost(bool, tag = "6")]
     pub lossless_switchover: bool,
+    #[prost(bytes = "vec", tag = "7")]
+    pub accept_cutover_loss_operation_id: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FollowerPromotionReceipt {
@@ -7031,6 +7035,10 @@ pub struct FollowerPromotionReceipt {
     pub replayed: bool,
     #[prost(bytes = "vec", tag = "10")]
     pub handoff_promotion_receipt: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "11")]
+    pub dropped_cutover_operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "12")]
+    pub dropped_cutover_candidate_bundle_hash: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PromoteFollowerResponse {

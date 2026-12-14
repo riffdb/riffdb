@@ -4,7 +4,8 @@ use super::*;
 use riffdb_storage_api::{
     AuditPrincipalV1, ChangelogHistoryPointV3 as Point, ChangelogHistoryStateV3 as History,
     ChangelogTransactionSequence as Sequence, PrimaryFenceRequestV1 as Request,
-    PrimaryFenceSourceEvidenceV1 as Evidence, StoredPrimaryFenceAdministrationV1 as Fence,
+    PrimaryFenceSourceEvidenceV1 as EvidenceV1, PrimaryFenceSourceEvidenceV2 as Evidence,
+    StoredPrimaryFenceAdministrationV1 as Fence,
 };
 use riffdb_types::{
     AdministrationSequence, CapabilityId, LeadershipEpochV1, ReplicationFenceOperationId,
@@ -59,10 +60,10 @@ pub(super) fn evidence(seed: u8) -> Evidence {
     let history =
         History::new_unstepped_for_test(fence.lineage(), point(1, 0), point(5, 3), point(1, 0))
             .unwrap();
-    Evidence::new(fence, point(3, 1), history).unwrap()
+    Evidence::new(EvidenceV1::new(fence, point(3, 1), history).unwrap(), None).unwrap()
 }
 pub(super) fn selection(evidence: &Evidence) -> Request {
-    let fence = evidence.fence();
+    let fence = evidence.evidence().fence();
     Request::new(
         fence.request_id(),
         fence.operation_id(),
@@ -119,7 +120,7 @@ fn primary_fence_source_evidence_rechecks_authority_after_wait() {
             let mut pending = service.primary_fence_source_evidence(
                 policy.principal(),
                 selection(&value),
-                value.applied(),
+                value.evidence().applied(),
             );
             assert!(poll(pending.as_mut()).is_pending());
             tokio::time::timeout(
@@ -150,7 +151,7 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
             let result = ready(service.primary_fence_source_evidence(
                 policy.principal(),
                 selection(&value),
-                value.applied(),
+                value.evidence().applied(),
             ));
             assert_eq!(
                 result,
@@ -176,7 +177,7 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
                 assert_eq!(
                     row.targets().as_slice(),
                     &[ServiceAuditTargetV1::ReplicationFollower(
-                        value.fence().target()
+                        value.evidence().fence().target()
                     )]
                 );
                 assert_eq!(row.link(), ServiceAuditLinkV1::None);
@@ -194,14 +195,14 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
         for request in [
             Request::new(
                 selected.request_id(),
-                other.fence().operation_id(),
+                other.evidence().fence().operation_id(),
                 selected.target(),
                 selected.generation(),
             ),
             Request::new(
                 selected.request_id(),
                 selected.operation_id(),
-                other.fence().target(),
+                other.evidence().fence().target(),
                 selected.generation(),
             ),
             Request::new(
@@ -215,7 +216,7 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
                 ready(service.primary_fence_source_evidence(
                     policy.principal(),
                     request,
-                    value.applied()
+                    value.evidence().applied()
                 )),
                 Err(ReplicationFailure::Source(
                     ReplicationStreamErrorV3::CorruptHistory
@@ -223,9 +224,9 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
             );
         }
         let wrong_point = Point::new(
-            value.applied().sequence(),
+            value.evidence().applied().sequence(),
             [9; 32],
-            value.applied().frontier(),
+            value.evidence().applied().frontier(),
         );
         assert_eq!(
             ready(service.primary_fence_source_evidence(policy.principal(), selected, wrong_point)),
@@ -234,7 +235,7 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
             ))
         );
         let retry = Request::new(
-            other.fence().request_id(),
+            other.evidence().fence().request_id(),
             selected.operation_id(),
             selected.target(),
             selected.generation(),
@@ -243,7 +244,7 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
             ready(service.primary_fence_source_evidence(
                 policy.principal(),
                 retry,
-                value.applied()
+                value.evidence().applied()
             )),
             Ok(value.clone())
         );
@@ -265,7 +266,7 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
             ready(service.primary_fence_source_evidence(
                 policy.principal(),
                 request,
-                value.applied()
+                value.evidence().applied()
             )),
             Err(ReplicationFailure::AuthorizationDenied)
         );
@@ -288,13 +289,16 @@ fn primary_fence_source_evidence_denies_before_storage_and_binds_exact_selection
             ready(service.primary_fence_source_evidence(
                 policy.principal(),
                 selected,
-                value.applied()
+                value.evidence().applied()
             )),
             Err(ReplicationFailure::Unavailable)
         );
         let (unsupported, _, _, _) = super::source();
         assert_eq!(
-            ready(unsupported.primary_fence_source_evidence(selection(&value), value.applied())),
+            ready(
+                unsupported
+                    .primary_fence_source_evidence(selection(&value), value.evidence().applied())
+            ),
             Err(ReplicationFailure::Unavailable)
         );
     });

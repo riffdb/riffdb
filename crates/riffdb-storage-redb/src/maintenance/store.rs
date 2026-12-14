@@ -81,7 +81,7 @@ mod native_publication;
 mod native_recovery;
 pub(super) use native_recovery::{NativePublicationStartup, NativeStartupOwner};
 #[path = "online_migration_store.rs"]
-mod online_migration_store;
+pub(crate) mod online_migration_store;
 pub use online_migration_store::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES;
 use online_migration_store::ONLINE_MIGRATIONS_DIRECTORY_NAME;
 #[path = "receipt_reader.rs"]

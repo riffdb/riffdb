@@ -246,6 +246,7 @@ async fn drill(profile: &str, lagging: bool) {
                     target: Some(target.clone()),
                     registration_generation: registered.registration_generation,
                     lossless_switchover: true,
+                    accept_cutover_loss_operation_id: Vec::new(),
                 },
                 &admin,
             )
@@ -271,6 +272,7 @@ async fn drill(profile: &str, lagging: bool) {
                 target: Some(target),
                 registration_generation: registered.registration_generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

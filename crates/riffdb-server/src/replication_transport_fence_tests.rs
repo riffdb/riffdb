@@ -4,7 +4,8 @@ use super::*;
 use riffdb_storage_api::{
     AuditPrincipalV1, ChangelogHistoryPointV3 as Point, ChangelogHistoryStateV3 as History,
     ChangelogTransactionSequence as Sequence, PrimaryFenceRequestV1 as Selection,
-    PrimaryFenceSourceEvidenceV1 as Evidence, StoredPrimaryFenceAdministrationV1 as Fence,
+    PrimaryFenceSourceEvidenceV1 as EvidenceV1, PrimaryFenceSourceEvidenceV2 as Evidence,
+    StoredPrimaryFenceAdministrationV1 as Fence,
 };
 use riffdb_types::{
     DualFrontier, LeadershipEpochV1, ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1,
@@ -61,7 +62,7 @@ fn evidence(seed: u8) -> Evidence {
     let history =
         History::new_unstepped_for_test(fence.lineage(), point(1, 0), point(5, 3), point(1, 0))
             .unwrap();
-    Evidence::new(fence, point(3, 1), history).unwrap()
+    Evidence::new(EvidenceV1::new(fence, point(3, 1), history).unwrap(), None).unwrap()
 }
 async fn verified(
     scope: &tempfile::TempDir,
@@ -99,14 +100,14 @@ async fn exact_tls_fence_proof_requires_one_bound_item_eof_and_fresh_authority()
         let (scope, mut transport, channel) = tls(&harness.application).await;
         let peer = verified(&scope, &transport).await;
         let value = evidence(1);
-        let fence = value.fence();
+        let fence = value.evidence().fence();
         let selected = Selection::new(
             request_id(),
             fence.operation_id(),
             fence.target(),
             fence.generation(),
         );
-        let fetch = peer.authenticated_primary_fence(selected, value.applied());
+        let fetch = peer.authenticated_primary_fence(selected, value.evidence().applied());
         let produce = async {
             bounded(harness.entered.recv()).await.unwrap();
             if case == 4 {
@@ -159,8 +160,14 @@ async fn exact_tls_fence_proof_requires_one_bound_item_eof_and_fresh_authority()
             assert!(
                 matches!(requests[0].phase, ReplicationPhase::FenceEvidence { request } if request.target() == selected.target() && request.operation_id() == selected.operation_id() && request.generation() == selected.generation())
             );
-            assert_eq!(requests[0].after_sequence, value.applied().sequence().get());
-            assert_eq!(requests[0].after_hash, value.applied().history_hash());
+            assert_eq!(
+                requests[0].after_sequence,
+                value.evidence().applied().sequence().get()
+            );
+            assert_eq!(
+                requests[0].after_hash,
+                value.evidence().applied().history_hash()
+            );
         }
         assert_eq!(harness._audit.audit_submission_count(), 2);
         bounded(harness.dropped).await.unwrap();

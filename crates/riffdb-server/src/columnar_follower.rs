@@ -81,40 +81,51 @@ impl FollowerColumnarRuntime {
         process: [u8; 16],
         clock: ServerColumnarReplayClock,
     ) -> Result<Arc<Self>, ColumnarRegistrationError> {
-        let view = reads
-            .latest()
-            .map_err(|_| ColumnarRegistrationError::synchronization())?;
-        let (mut bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
-            projections,
-            view.catalog().map(|c| c.bundle().bundle()),
-            view.snapshot(),
-        )?;
-        crate::columnar_adapter::admission::attach_catalog_lineage_rules(
-            &mut bindings,
-            view.catalog(),
-        );
-        if !dropped_configured.is_empty() {
-            tracing::warn!(
-                dropped_projections = ?dropped_configured,
-                "skipping statically configured follower columnar projections incompatible with the active replicated catalog during runtime open"
-            );
-        }
-        let controls = view
-            .snapshot()
-            .read_columnar_projection_controls()
-            .map_err(|error| {
-                ColumnarRegistrationError::control_storage(error, "columnar-control")
-            })?;
-        let lineage = view.history().lineage();
-        validate_follower_columnar_controls(
-            &bindings,
-            &controls,
-            lineage.history_incarnation(),
-            frontier(&view),
-        )?;
         if process == [0; 16] {
             return Err(ColumnarRegistrationError::synchronization());
         }
+        let (bindings, lineage) = match reads.latest() {
+            Ok(view) => {
+                let (mut bindings, dropped_configured) = resolve_columnar_bindings_for_rebind(
+                    projections,
+                    view.catalog().map(|c| c.bundle().bundle()),
+                    view.snapshot(),
+                )?;
+                crate::columnar_adapter::admission::attach_catalog_lineage_rules(
+                    &mut bindings,
+                    view.catalog(),
+                );
+                if !dropped_configured.is_empty() {
+                    tracing::warn!(
+                        dropped_projections = ?dropped_configured,
+                        "skipping statically configured follower columnar projections incompatible with the active replicated catalog during runtime open"
+                    );
+                }
+                let controls = view
+                    .snapshot()
+                    .read_columnar_projection_controls()
+                    .map_err(|error| {
+                        ColumnarRegistrationError::control_storage(error, "columnar-control")
+                    })?;
+                let lineage = view.history().lineage();
+                validate_follower_columnar_controls(
+                    &bindings,
+                    &controls,
+                    lineage.history_incarnation(),
+                    frontier(&view),
+                )?;
+                (bindings, lineage)
+            }
+            Err(_) => {
+                // Silent-at-`C` follower (`ADR-0380` decision 14): no read view
+                // is published yet so columnar starts empty and rebinds once
+                // `CutoverHeld` publishes the successor view.
+                let history = reads
+                    .durable_history()
+                    .ok_or_else(ColumnarRegistrationError::synchronization)?;
+                (Vec::new(), history.lineage())
+            }
+        };
         let notifier = ColumnarNotifier::from_names(bindings.iter().map(|b| b.name.clone()));
         let states = bindings.iter().map(|_| State::Cold).collect();
         Ok(Arc::new(Self {

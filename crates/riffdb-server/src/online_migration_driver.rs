@@ -92,6 +92,10 @@ pub(crate) enum OnlineCutoverStageOutcome {
     /// A final-delta transform/constraint/pending-admission check failed closed;
     /// stage and V3 hold were cleaned up and `v1` remains live and untouched.
     FailedClosedKeepV1,
+    /// Control-plane admission ended or the persisted vote moved away from the
+    /// primary's epoch before `Proposed` became durable (`ADR-0380` decision
+    /// 13): nothing was proposed and backstops were released.
+    AdmissionLost,
 }
 
 /// Drives `Snapshotting -> Backfilling -> CatchingUp` synchronously on a blocking
@@ -841,9 +845,18 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
         return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
     }
 
-    // ADR-0380 decision 7: compose C at P, sync the sidecar, then make the
-    // receipt Proposed. Nothing is committed on the stage or the database.
-    let (attempt, predecessor, cutover) = {
+    // ADR-0380 decisions 7 and 13: compose C at P, verify under the report
+    // lock that the primary's persisted vote still maps to its epoch, sync the
+    // sidecar, then make the receipt Proposed. Nothing is committed on the
+    // stage or the database.
+    let current_epoch = v1_shared_ports
+        .observe_replication_source_progress_for_voters_v3(None)
+        .map_err(|_| ())?
+        .history()
+        .lineage()
+        .leadership_epoch();
+    let (attempt, predecessor, cutover, composed) = {
+        use crate::cutover_report_lock::{ControlReportLock as _, ProcessReportLock};
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
@@ -871,34 +884,52 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
         v1_shared_ports.seal_for_cutover_proposal();
         let coordinator_seal = coordinator_seal.ok_or(())?;
         coordinator_seal.seal_proposal();
-        // Amendment 3 items 1 and 3: D is checked again once C is composed,
-        // before the sidecar and `Proposed` are written. Past it nothing is
-        // durable and both backstops come off.
-        let Some((proposed, composed)) = RedbOnlineMigrationController::propose_cutover_in_time(
-            maintenance,
-            &stage,
-            operation_id,
-            &cutover,
-            || {
-                #[cfg(feature = "test-fixtures")]
-                crate::online_cutover_probe::observe(
-                    crate::online_cutover_probe::OnlineCutoverTestPoint::ComposedBeforeProposal,
-                    None,
-                );
-                !deadline.passed()
-            },
-        )
-        .map_err(|_| ())?
-        else {
+        // Decision 13 (annex 4.2): write `Proposed` only under the report lock
+        // while the persisted vote still maps to `current_epoch`.
+        let vote_lost = std::sync::atomic::AtomicBool::new(false);
+        let proposed_res = ProcessReportLock::current().with_vote(|vote| {
+            if !vote.may_commit_primary_cutover_at(current_epoch) {
+                vote_lost.store(true, Ordering::Release);
+                return Ok(None);
+            }
+            // Amendment 3 items 1 and 3: D is checked again once C is
+            // composed, before the sidecar and `Proposed` are written. Past it
+            // nothing is durable and both backstops come off.
+            RedbOnlineMigrationController::propose_cutover_in_time(
+                maintenance,
+                &stage,
+                operation_id,
+                &cutover,
+                || {
+                    #[cfg(feature = "test-fixtures")]
+                    crate::online_cutover_probe::observe(
+                        crate::online_cutover_probe::OnlineCutoverTestPoint::ComposedBeforeProposal,
+                        None,
+                    );
+                    !deadline.passed()
+                },
+            )
+            .map_err(|_| ())
+        })?;
+        if vote_lost.load(Ordering::Acquire) {
+            v1_shared_ports.release_cutover_seal();
+            coordinator_seal.unseal();
+            drop(stage);
+            return Ok(OnlineCutoverStageOutcome::AdmissionLost);
+        }
+        let Some((proposed, composed)) = proposed_res else {
             v1_shared_ports.release_cutover_seal();
             coordinator_seal.unseal();
             drop(stage);
             return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
         };
+        let predecessor = composed.predecessor();
+        let position = composed.position();
         (
             proposed.proposal_attempt().ok_or(())?,
-            composed.predecessor(),
-            composed.position(),
+            predecessor,
+            position,
+            composed,
         )
     };
     Ok(OnlineCutoverStageOutcome::Proposed(Box::new(
@@ -909,6 +940,8 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             attempt,
             predecessor,
             cutover,
+            composed,
+            epoch: current_epoch,
         },
     )))
 }

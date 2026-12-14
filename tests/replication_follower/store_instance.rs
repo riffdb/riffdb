@@ -307,6 +307,7 @@ async fn promoted_live(fixture: &Fixture) -> CallMetadata {
                 target: Some(current),
                 registration_generation: generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

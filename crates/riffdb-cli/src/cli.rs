@@ -1878,6 +1878,13 @@ pub(crate) enum FollowerCommand {
         operation_id: String,
         #[arg(long, value_name = "FENCE_OPERATION_UUIDV7")]
         fence_operation_id: String,
+        /// Accept dropping the fenced primary's latest quorum-held contract
+        /// cutover when this follower has neither applied nor prepared it.
+        #[arg(
+            long = "accept-cutover-loss",
+            value_name = "CONTRACT_MIGRATION_OPERATION_UUIDV7"
+        )]
+        accept_cutover_loss: Option<String>,
     },
     /// Permanently fences this primary; it may remain unavailable if promotion fails.
     FencePrimary {

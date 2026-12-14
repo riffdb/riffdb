@@ -3881,23 +3881,43 @@ Usage: riffdb follower promote [OPTIONS] --database-id <SOURCE_DATABASE_UUIDV7> 
 
 Options:
       --config <PATH>
+
       --database-id <SOURCE_DATABASE_UUIDV7>
+
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
       --history-incarnation <NONZERO_U64>
+
       --database <DATABASE>
+
       --leadership-epoch <NONZERO_U64>
+
       --hold-id <32_LOWERCASE_HEX_DIGITS>
-      --output <human|json|json-v2>                        [possible values: human, json, json-v2]
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
       --max-attempts <1..10>
+
       --registration-generation <REGISTRATION_GENERATION>
+
       --credential-file <PATH>
+
       --operation-id <PROMOTION_OPERATION_UUIDV7>
+
       --fence-operation-id <FENCE_OPERATION_UUIDV7>
+
       --tls-trust-root <PATH>
+
+      --accept-cutover-loss <CONTRACT_MIGRATION_OPERATION_UUIDV7>
+          Accept dropping the fenced primary's latest quorum-held contract cutover when this follower has neither applied nor prepared it
       --tls-server-name <SERVER_NAME>
+
       --tls-client-cert <PATH>
+
       --tls-client-key <PATH>
-  -h, --help                                               Print help
+
+  -h, --help
+          Print help
 ```
 
 #### `riffdb follower fence-primary`

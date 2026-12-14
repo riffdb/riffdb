@@ -234,6 +234,7 @@ pub(crate) async fn execute_switchover(
         target: Some(target_proto.clone()),
         registration_generation: args.registration_generation.get(),
         lossless_switchover: true,
+        accept_cutover_loss_operation_id: Vec::new(),
     };
     let promoted = match target_client
         .promote_follower(promote_req, &target_meta)

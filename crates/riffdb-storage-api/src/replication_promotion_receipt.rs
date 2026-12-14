@@ -70,6 +70,9 @@ pub enum ReplicationPromotionFailureV1 {
     StorageUnavailable,
     /// Complete source validation has not established readiness.
     ValidationFailed,
+    /// Target lacked the fenced primary's latest quorum-held contract cutover
+    /// and the request did not name it as accepted loss (`ADR-0380` decision 15).
+    HeldCutoverLossNotAccepted,
 }
 
 /// Append-only attempt history. An uncertain event preserves the preceding

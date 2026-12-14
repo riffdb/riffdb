@@ -58,6 +58,8 @@ pub struct StoredPromotionAdministrationV1 {
     succeeded_sequence: AdministrationSequence,
     covered_frontier: DualFrontier,
     next_administration: AdministrationSequenceAllocator,
+    dropped_cutover_operation_id: Option<riffdb_types::ContractMigrationOperationId>,
+    dropped_cutover_candidate_bundle_hash: Option<riffdb_types::ContractBundleHash>,
 }
 
 /// Whether a promotion record may carry `ingress`: the `ControlPlane`
@@ -157,6 +159,8 @@ impl StoredPromotionAdministrationV1 {
             succeeded_sequence: *succeeded_sequence,
             covered_frontier: DualFrontier::new(applied.application(), Some(*succeeded_sequence)),
             next_administration: allocation.next(),
+            dropped_cutover_operation_id: None,
+            dropped_cutover_candidate_bundle_hash: None,
         })
     }
 
@@ -241,7 +245,38 @@ impl StoredPromotionAdministrationV1 {
             succeeded_sequence,
             covered_frontier: DualFrontier::new(applied.application(), Some(succeeded_sequence)),
             next_administration: allocation.next(),
+            dropped_cutover_operation_id: None,
+            dropped_cutover_candidate_bundle_hash: None,
         })
+    }
+
+    /// Records the held cutover dropped by an accepted-loss promotion
+    /// (`ADR-0380` decision 15).
+    #[must_use]
+    pub const fn with_dropped_cutover(
+        mut self,
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        candidate_bundle_hash: Option<riffdb_types::ContractBundleHash>,
+    ) -> Self {
+        self.dropped_cutover_operation_id = Some(operation_id);
+        self.dropped_cutover_candidate_bundle_hash = candidate_bundle_hash;
+        self
+    }
+
+    /// Operation ID of the held cutover dropped by an accepted-loss promotion, if any.
+    #[must_use]
+    pub const fn dropped_cutover_operation_id(
+        &self,
+    ) -> Option<riffdb_types::ContractMigrationOperationId> {
+        self.dropped_cutover_operation_id
+    }
+
+    /// Candidate bundle hash of the dropped held cutover, if known to the target.
+    #[must_use]
+    pub const fn dropped_cutover_candidate_bundle_hash(
+        &self,
+    ) -> Option<riffdb_types::ContractBundleHash> {
+        self.dropped_cutover_candidate_bundle_hash
     }
 
     /// Reconstructs only a checked V3 control assignment: the stored control

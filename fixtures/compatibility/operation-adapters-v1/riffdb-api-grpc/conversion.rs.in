@@ -8820,13 +8820,23 @@ pub fn fence_replication_primary_result_to_proto(result: riffdb_service::FenceRe
 pub fn promote_follower_request_from_proto(request: v1::PromoteFollowerRequest)
     -> Result<(RequestId, riffdb_service::PromoteFollowerRequest), Status> {
     riffdb_proto::validate_public_message(&request).map_err(|_| invalid_request())?;
+    let accept_cutover_loss = if request.accept_cutover_loss_operation_id.is_empty() {
+        None
+    } else {
+        Some(
+            riffdb_types::ContractMigrationOperationId::from_bytes(
+                request.accept_cutover_loss_operation_id.try_into().map_err(|_| invalid_request())?,
+            )
+            .map_err(|_| invalid_request())?,
+        )
+    };
     Ok((request_id_from_bytes(&request.request_id)?, riffdb_service::PromoteFollowerRequest::new_with_mode(
         riffdb_types::ReplicationPromotionOperationId::from_bytes(request.operation_id.try_into().map_err(|_| invalid_request())?).map_err(|_| invalid_request())?,
         riffdb_types::ReplicationFenceOperationId::from_bytes(request.fence_operation_id.try_into().map_err(|_| invalid_request())?).map_err(|_| invalid_request())?,
         follower_target_from_proto(request.target)?,
         riffdb_auth::ChangelogTransactionSequence::new(request.registration_generation).ok_or_else(invalid_request)?,
         request.lossless_switchover,
-    )))
+    ).with_accept_cutover_loss(accept_cutover_loss)))
 }
 /// Emits the reconciled result after the lifecycle owner has installed the source graph.
 #[must_use]
@@ -8842,6 +8852,8 @@ pub fn promote_follower_result_to_proto(result: riffdb_service::PromoteFollowerR
         history_incarnation: result.history_incarnation(), leadership_epoch: result.leadership_epoch().get(),
         application_rpo: result.application_rpo(), replayed: result.replayed(),
         handoff_promotion_receipt: result.handoff_promotion_receipt().to_vec(),
+        dropped_cutover_operation_id: result.dropped_cutover_operation_id().map(|id| id.as_bytes().to_vec()).unwrap_or_default(),
+        dropped_cutover_candidate_bundle_hash: result.dropped_cutover_candidate_bundle_hash().map(|hash| hash.as_bytes().to_vec()).unwrap_or_default(),
     }) }
 }
 

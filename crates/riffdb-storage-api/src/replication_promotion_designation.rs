@@ -56,11 +56,21 @@ impl DesignationFenceEvidenceV1 {
         let own = reports
             .get(&designee)
             .ok_or(StorageValueError::IdentityMismatch)?;
-        if own.leadership_epoch != anchor.leadership_epoch
-            || own.transaction_sequence != anchor.transaction_sequence
-            || own.history_incarnation != anchor.history_incarnation
-            || own.history_hash != anchor.history_hash
-        {
+        let direct_match = own.leadership_epoch == anchor.leadership_epoch
+            && own.transaction_sequence == anchor.transaction_sequence
+            && own.history_incarnation == anchor.history_incarnation
+            && own.history_hash == anchor.history_hash;
+        // ADR-0380 decision 14 (ADR-0387 annex 4.2): a designee whose ranked
+        // report carried `prepared_cutover = Some((_, C_hash))` at `P` commits
+        // `C` in its drain before designation, so its drained anchor is
+        // `(P + 1, C_hash)` while `reports` retains the ranked report at `P`.
+        let prepared_drain_match = own
+            .prepared_cutover
+            .is_some_and(|(_, cutover_hash)| cutover_hash == anchor.history_hash)
+            && own.leadership_epoch == anchor.leadership_epoch
+            && own.history_incarnation == anchor.history_incarnation
+            && own.transaction_sequence.checked_add(1) == Some(anchor.transaction_sequence);
+        if !direct_match && !prepared_drain_match {
             return Err(StorageValueError::IdentityMismatch);
         }
         let at_anchor = (anchor.leadership_epoch, anchor.transaction_sequence);

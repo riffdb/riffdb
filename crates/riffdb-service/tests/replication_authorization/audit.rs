@@ -294,9 +294,9 @@ fn fence_phase_releases_one_exact_observation_and_never_reaudits_continuation() 
             let selected = fence_evidence::selection(&value);
             let mut input = request();
             input.phase = ReplicationPhase::FenceEvidence { request: selected };
-            input.after_sequence = value.applied().sequence().get();
-            input.after_hash = value.applied().history_hash();
-            input.after_frontier = value.applied().frontier();
+            input.after_sequence = value.evidence().applied().sequence().get();
+            input.after_hash = value.evidence().applied().history_hash();
+            input.after_frontier = value.evidence().applied().frontier();
             let mut service = ReplicationService::new(policy.clone(), source);
             let mut stream = service
                 .stream_changelog(policy.principal(), input)

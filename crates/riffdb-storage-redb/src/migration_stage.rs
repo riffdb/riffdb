@@ -63,10 +63,11 @@ use history::{capture_v3_history, hash_v3_prefix};
 #[path = "migration_cutover_stage.rs"]
 pub(crate) mod cutover_stage;
 pub use cutover_stage::{
-    OnlineSourceStageStanding, RedbProposalAuditLog, discard_follower_prepared_marker,
-    discard_stale_follower_prepared_marker, follower_prepared_marker_path,
-    online_source_stage_standing, read_follower_prepared_marker,
-    sweep_stale_follower_prepared_markers,
+    OnlineFollowerStageStanding, OnlineSourceStageStanding, RedbProposalAuditLog,
+    discard_follower_prepared_marker, discard_stale_follower_prepared_marker,
+    follower_prepared_marker_path, online_follower_stage_standing, online_source_stage_standing,
+    read_active_follower_prepared_marker, read_closed_store_history, read_follower_prepared_marker,
+    sweep_stale_follower_prepared_markers, write_follower_prepared_marker_durably,
 };
 
 #[path = "migration_delta_stage.rs"]
@@ -75,8 +76,9 @@ pub use delta_stage::{
     complete_interrupted_follower_online_migration_cutover_if_needed, decode_delta_transaction,
     discard_follower_online_migration_stage, extract_online_migration_sync_events,
     follower_online_migration_delta_spill_path, follower_online_migration_stage_path,
-    publish_follower_online_migration_stage, snapshot_follower_for_online_migration,
-    sweep_orphaned_follower_online_migration_stages, try_resume_follower_online_migration_stage,
+    publish_follower_online_migration_stage, publish_follower_online_migration_stage_at_history,
+    snapshot_follower_for_online_migration, sweep_orphaned_follower_online_migration_stages,
+    try_resume_follower_online_migration_stage,
 };
 
 #[cfg(test)]

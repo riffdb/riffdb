@@ -280,6 +280,7 @@ async fn a_follower_of_a_standby_reports_the_refusal_and_its_recovery_once_the_s
                 target: Some(target),
                 registration_generation: registered.registration_generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

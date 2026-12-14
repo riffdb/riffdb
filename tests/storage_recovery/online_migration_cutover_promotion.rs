@@ -422,6 +422,16 @@ impl MidBackfillCluster {
         fence_operation: &[u8],
         lossless_switchover: bool,
     ) -> Result<v1::FollowerPromotionReceipt, Option<PublicErrorKind>> {
+        self.promote_follower_with_cutover_loss(fence_operation, lossless_switchover, None)
+            .await
+    }
+
+    async fn promote_follower_with_cutover_loss(
+        &self,
+        fence_operation: &[u8],
+        lossless_switchover: bool,
+        accept_cutover_loss: Option<ContractMigrationOperationId>,
+    ) -> Result<v1::FollowerPromotionReceipt, Option<PublicErrorKind>> {
         let mut follower = self.fixture.client("follower").await;
         follower
             .promote_follower(
@@ -432,6 +442,9 @@ impl MidBackfillCluster {
                     target: Some(self.target.clone()),
                     registration_generation: self.registration_generation,
                     lossless_switchover,
+                    accept_cutover_loss_operation_id: accept_cutover_loss
+                        .map(|op| op.as_bytes().to_vec())
+                        .unwrap_or_default(),
                 },
                 &self.admin,
             )
@@ -483,10 +496,22 @@ async fn promoting_a_follower_mid_backfill_discards_its_stage_and_reports_the_ab
     );
     drop(follower);
 
-    let receipt = cluster
+    // ADR-0380 decision 15: without naming the held cutover operation via
+    // `accept_cutover_loss_operation_id`, even an accepted-loss promotion is
+    // refused with `HELD_CUTOVER_LOSS_NOT_ACCEPTED`.
+    cluster
         .promote_follower(&fence_operation, false)
         .await
-        .expect("an operator may promote and accept the loss");
+        .expect_err("dropping a held cutover without naming it must be refused");
+
+    let receipt = cluster
+        .promote_follower_with_cutover_loss(&fence_operation, false, Some(cluster.operation))
+        .await
+        .expect("an operator may promote and accept the held-cutover loss when named");
+    assert_eq!(
+        receipt.dropped_cutover_operation_id,
+        cluster.operation.as_bytes().to_vec()
+    );
     assert_eq!(receipt.history_incarnation, 2);
     let mut promoted = cluster.fixture.client("follower").await;
     assert_eq!(
@@ -1296,9 +1321,9 @@ async fn promotion_aborts_the_abandoned_migrations_prepare_and_the_operation_can
     let mut cluster = MidBackfillCluster::start("promotion-aborts-prepare").await;
     let fence_operation = cluster.fence_primary().await;
     cluster
-        .promote_follower(&fence_operation, false)
+        .promote_follower_with_cutover_loss(&fence_operation, false, Some(cluster.operation))
         .await
-        .expect("an operator may promote and accept the loss");
+        .expect("an operator may promote and accept the held-cutover loss when named");
     let mut promoted = cluster.fixture.client("follower").await;
     exec_save_row(&mut promoted, &cluster.app, Some(1), 7_005, 51).await;
     drop(promoted);

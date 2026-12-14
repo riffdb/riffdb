@@ -113,6 +113,14 @@ fn promotion_wire(
                 canonical_envelope_digest: reference.canonical_envelope_digest().to_vec(),
             }
         }),
+        dropped_cutover_operation_id: value
+            .dropped_cutover_operation_id()
+            .map(|id| id.as_bytes().to_vec())
+            .unwrap_or_default(),
+        dropped_cutover_candidate_bundle_hash: value
+            .dropped_cutover_candidate_bundle_hash()
+            .map(|hash| hash.as_bytes().to_vec())
+            .unwrap_or_default(),
     })
 }
 fn designation_to_wire(value: &DesignationFenceEvidenceV1) -> wire_promotion::DesignationFence {
@@ -218,6 +226,27 @@ pub fn decode_promotion_administration_v2(
         let operation_id =
             ReplicationPromotionOperationId::from_bytes(fixed(value.promotion_operation_id)?)
                 .map_err(|_| DurableCodecError::corrupt())?;
+        let dropped_cutover_operation_id = if value.dropped_cutover_operation_id.is_empty() {
+            None
+        } else {
+            Some(
+                riffdb_types::ContractMigrationOperationId::from_bytes(fixed(
+                    value.dropped_cutover_operation_id,
+                )?)
+                .map_err(|_| DurableCodecError::corrupt())?,
+            )
+        };
+        let dropped_cutover_candidate_bundle_hash =
+            if value.dropped_cutover_candidate_bundle_hash.is_empty() {
+                None
+            } else {
+                if dropped_cutover_operation_id.is_none() {
+                    return Err(DurableCodecError::corrupt());
+                }
+                Some(riffdb_types::ContractBundleHash::from_bytes(fixed(
+                    value.dropped_cutover_candidate_bundle_hash,
+                )?))
+            };
         let (evidence, request) = match require(value.fence_evidence)? {
             FenceEvidence::Fence(fence) => {
                 let fence = catalog_fencing_v2_from_wire(*fence)?;
@@ -232,7 +261,8 @@ pub fn decode_promotion_administration_v2(
                     fence.target(),
                     fence.generation(),
                     lossless_switchover,
-                );
+                )
+                .with_accept_cutover_loss(dropped_cutover_operation_id);
                 (Evidence::PrimaryFence(Box::new(evidence)), request)
             }
             FenceEvidence::DesignationFence(designated) => {
@@ -298,7 +328,7 @@ pub fn decode_promotion_administration_v2(
                 ))
             })
             .transpose()?;
-        Promotion::from_catalog_bound_canonical_parts(
+        let mut decoded = Promotion::from_catalog_bound_canonical_parts(
             AdministrationSequence::new(value.administration_sequence)
                 .ok_or_else(DurableCodecError::corrupt)?,
             attempt,
@@ -306,6 +336,10 @@ pub fn decode_promotion_administration_v2(
             ingress,
             incarnation_fact,
         )
-        .map_err(|_| DurableCodecError::corrupt())
+        .map_err(|_| DurableCodecError::corrupt())?;
+        if let Some(op_id) = dropped_cutover_operation_id {
+            decoded = decoded.with_dropped_cutover(op_id, dropped_cutover_candidate_bundle_hash);
+        }
+        Ok(decoded)
     })
 }

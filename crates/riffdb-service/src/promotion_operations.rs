@@ -89,6 +89,9 @@ pub enum FollowerPromotionPortError {
     /// that a configured control plane owns (ADR-0405 decision 9): the
     /// operator asks the control plane to promote instead.
     ControlPlaneOwnsPromotion,
+    /// Target lacked the fenced primary's latest quorum-held contract cutover
+    /// and the request did not name it as accepted loss (`ADR-0380` decision 15).
+    HeldCutoverLossNotAccepted,
 }
 
 /// Narrow admission into the independently supervised promotion owner.
@@ -216,6 +219,11 @@ impl FollowerPromotionApplication for FollowerPromotionService {
                     FollowerPromotionPortError::ControlPlaneOwnsPromotion => {
                         PublicError::authorization_denied_with_remedy(
                             riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion,
+                        )
+                    }
+                    FollowerPromotionPortError::HeldCutoverLossNotAccepted => {
+                        PublicError::authorization_denied_with_remedy(
+                            riffdb_errors::OperatorRemedyCode::HeldCutoverLossNotAccepted,
                         )
                     }
                 })?;

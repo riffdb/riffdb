@@ -307,6 +307,7 @@ async fn a_follower_refuses_every_maintenance_start_as_follower_mode_until_promo
                 target: Some(target),
                 registration_generation: registered.registration_generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

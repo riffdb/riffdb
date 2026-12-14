@@ -5,8 +5,8 @@ use crate::replication_bootstrap::BootstrapSourceJobs;
 
 use crate::replication_publication::ReplicationPublishedSnapshots;
 use riffdb_service::{
-    PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1, ReplicationFailure, ReplicationFuture,
-    ReplicationItemSource, ReplicationRequest, ReplicationSourcePort,
+    HeldCutoverV1, PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV2, ReplicationFailure,
+    ReplicationFuture, ReplicationItemSource, ReplicationRequest, ReplicationSourcePort,
 };
 use riffdb_storage_api::{
     ChangelogFrameCursorV3, ChangelogHistoryPointV3, ChangelogLineageV3,
@@ -625,9 +625,22 @@ pub(crate) struct PublishedReplicationSource {
     /// The hold-row freeze of every acknowledgement mode (`ADR-0380`
     /// decisions 5 and 8); a quorum primary's is its report table's.
     hold_rows: Arc<crate::cutover_quorum::HoldRowGate>,
+    /// Reads the latest held contract-migration cutover (`RDBOMHV1`, ADR-0380
+    /// decision 15) for `PrimaryFenceSourceEvidenceV2`.
+    latest_held_cutover: Option<Arc<dyn Fn() -> Option<HeldCutoverV1> + Send + Sync>>,
 }
 
 impl PublishedReplicationSource {
+    /// Attaches a reader for the latest held contract-migration cutover so
+    /// direct-fence proof carries `PrimaryFenceSourceEvidenceV2` (`ADR-0380`
+    /// decision 15).
+    pub(crate) fn with_latest_held_cutover(
+        mut self,
+        reader: impl Fn() -> Option<HeldCutoverV1> + Send + Sync + 'static,
+    ) -> Self {
+        self.latest_held_cutover = Some(Arc::new(reader));
+        self
+    }
     /// Records the cutover reports of registered follower opens and sends
     /// the held notice on open streams (`ADR-0380` decisions 2, 8 and 10).
     /// The source's hold rows then freeze with the table's proposals.
@@ -674,6 +687,7 @@ impl PublishedReplicationSource {
             capacity: Arc::new(Semaphore::new(MAX_STREAMS)),
             cutover_quorum: None,
             hold_rows,
+            latest_held_cutover: None,
         }
     }
 
@@ -797,7 +811,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
         &self,
         request: PrimaryFenceRequestV1,
         applied: ChangelogHistoryPointV3,
-    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV1> {
+    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV2> {
         Box::pin(async move {
             let permit = Arc::new(
                 Arc::clone(&self.capacity)
@@ -809,10 +823,22 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 .latest()
                 .map_err(ReplicationFailure::Source)?
                 .ok_or(ReplicationFailure::Unavailable)?;
+            let latest_held_cutover = self.latest_held_cutover.clone();
             let evidence = tokio::time::timeout(
                 IDLE_LIMIT,
                 bounded_read(permit, move || {
-                    pin.primary_fence_source_evidence_v1(request, applied)
+                    let v1 = pin.primary_fence_source_evidence_v1(request, applied)?;
+                    let Some(v1) = v1 else {
+                        return Ok(None);
+                    };
+                    let held = latest_held_cutover.as_ref().and_then(|reader| reader());
+                    let v2 = PrimaryFenceSourceEvidenceV2::new(v1, held).map_err(|_| {
+                        riffdb_storage_api::StorageError::new(
+                            riffdb_storage_api::StorageErrorKind::CorruptData,
+                            None,
+                        )
+                    })?;
+                    Ok(Some(v2))
                 }),
             )
             .await
@@ -900,11 +926,16 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             if let riffdb_service::ReplicationPhase::FenceEvidence { request: selected } =
                 request.phase
             {
+                let latest_held_cutover = self.latest_held_cutover.clone();
                 let evidence = bounded_read(Arc::clone(&permit), move || {
                     ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
-                    pin.primary_fence_source_evidence_v1(selected, after)
+                    let v1 = pin
+                        .primary_fence_source_evidence_v1(selected, after)
                         .map_err(riffdb_errors::ReplicationStreamErrorV3::from)?
-                        .ok_or(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition)
+                        .ok_or(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition)?;
+                    let held = latest_held_cutover.as_ref().and_then(|reader| reader());
+                    PrimaryFenceSourceEvidenceV2::new(v1, held)
+                        .map_err(|_| riffdb_errors::ReplicationStreamErrorV3::CorruptHistory)
                 })
                 .await
                 .map_err(|_| ReplicationFailure::Unavailable)?
@@ -1043,6 +1074,14 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                         Answer::NotAnchored => Err(ReplicationFailure::Source(error)),
                     };
                 }
+                (Err(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition), _)
+                    if self
+                        .cutover_quorum
+                        .as_ref()
+                        .is_some_and(|quorum| quorum.is_announced_held_cutover_point(after)) =>
+                {
+                    return Err(ReplicationFailure::Unavailable);
+                }
                 (Err(error), _) => return Err(ReplicationFailure::Source(error)),
             };
             let mut acknowledged_hold = None;
@@ -1111,6 +1150,29 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 #[cfg(test)]
                 gate: None,
             });
+            let is_follower_stream = matches!(
+                request.phase,
+                riffdb_service::ReplicationPhase::Follower { .. }
+            );
+            let initial_prepared = request.cutover_reports.prepared;
+            // ADR-0380 decisions 10 & 14: when a silent-at-`C` follower opens
+            // at `after == C` naming its prepared attempt on a primary whose
+            // authoritative history already holds `C` (and which is not itself
+            // under a new-epoch unheld-`C` hold), answer with `CutoverHeld` so
+            // the follower deletes its marker, publishes reads, and acknowledges `C`.
+            let initial_held = if is_follower_stream
+                && self
+                    .cutover_quorum
+                    .as_ref()
+                    .is_none_or(|quorum| !quorum.is_unheld_cutover_active())
+            {
+                initial_prepared.filter(|attempt| {
+                    request.after_sequence == attempt.cutover_sequence.get()
+                        && request.after_hash == attempt.cutover_history_hash
+                })
+            } else {
+                None
+            };
             Ok(Box::new(PublishedFrames {
                 publications,
                 cursor: Some(cursor),
@@ -1119,6 +1181,15 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 expires,
                 idle_limit: IDLE_LIMIT,
                 acknowledgements,
+                proposed_frame: is_follower_stream
+                    .then(|| {
+                        self.cutover_quorum
+                            .as_ref()
+                            .map(|quorum| quorum.subscribe_proposed_frame())
+                    })
+                    .flatten(),
+                proposed_sent: initial_prepared,
+                initial_held,
                 held: self
                     .cutover_quorum
                     .as_ref()
@@ -1304,7 +1375,7 @@ impl ReplicationItemSource for ForkAnchorItems {
 }
 
 struct FenceItems {
-    evidence: Option<PrimaryFenceSourceEvidenceV1>,
+    evidence: Option<PrimaryFenceSourceEvidenceV2>,
     publications: ReplicationPublishedSnapshots,
     expires: tokio::time::Instant,
     _permit: Arc<OwnedSemaphorePermit>,
@@ -1348,6 +1419,15 @@ struct PublishedFrames {
     expires: tokio::time::Instant,
     idle_limit: Duration,
     acknowledgements: Option<PublishedAcknowledgements>,
+    /// The composed proposed `C` frame while the primary is `Proposed`
+    /// (`ADR-0380` decision 8): shipped once after `P` on caught-up follower
+    /// streams and cleared on withdrawal or `Activating`.
+    proposed_frame:
+        Option<tokio::sync::watch::Receiver<Option<crate::cutover_quorum::ProposedCutoverFrame>>>,
+    proposed_sent: Option<riffdb_service::CutoverAttemptV1>,
+    /// Immediate held notice for a silent-at-`C` follower reconnecting to a
+    /// successor primary that already knows `C` is held.
+    initial_held: Option<riffdb_service::CutoverAttemptV1>,
     /// The held notice (`ADR-0380` decision 10): once announced the stream
     /// sends it, ships no further frame and ends.
     held: Option<tokio::sync::watch::Receiver<Option<riffdb_service::CutoverAttemptV1>>>,
@@ -1364,9 +1444,39 @@ impl PublishedFrames {
         if self.held_sent {
             return None;
         }
+        if let Some(held) = self.initial_held.take() {
+            self.held_sent = true;
+            return Some(held);
+        }
         let held = (*self.held.as_mut()?.borrow_and_update())?;
         self.held_sent = true;
         Some(held)
+    }
+
+    /// Takes the proposed `C` frame once when this caught-up follower stream's
+    /// cursor is at `P` and `C` has not been sent for this attempt yet
+    /// (`ADR-0380` decision 8).
+    fn take_proposed_frame(&mut self) -> Option<riffdb_service::ReplicationFrame> {
+        if self.held_sent {
+            return None;
+        }
+        let cursor_pos = self.cursor.as_ref()?.position();
+        let receiver = self.proposed_frame.as_mut()?;
+        let proposed = receiver.borrow_and_update().clone()?;
+        if proposed.binding.predecessor != cursor_pos
+            || self.proposed_sent == Some(proposed.binding.attempt)
+        {
+            return None;
+        }
+        self.proposed_sent = Some(proposed.binding.attempt);
+        // Proposed `C` is not yet committed on the primary store, so
+        // `source_head` stays `None` (followers recognize a proposed cutover
+        // frame by `source_head.is_none()` and trial-apply + write a marker
+        // rather than committing `C`).
+        Some(riffdb_service::ReplicationFrame::new(
+            proposed.frame_bytes,
+            None,
+        ))
     }
 }
 
@@ -1647,30 +1757,62 @@ impl ReplicationItemSource for PublishedFrames {
                         if let Some(error) = self.pending.failure {
                             return Err(ReplicationFailure::Source(error));
                         }
+                        if let Some(frame) = self.take_proposed_frame() {
+                            return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
+                        }
                         let deadline = self
                             .expires
                             .min(tokio::time::Instant::now() + self.idle_limit);
                         let held = self.held.as_mut();
+                        let proposed = self.proposed_frame.as_mut();
                         let publications = &mut self.publications;
+                        enum WaitWake {
+                            Pin(
+                                Result<
+                                    Arc<dyn riffdb_storage_api::PublishedDurableSnapshot>,
+                                    riffdb_errors::ReplicationStreamErrorV3,
+                                >,
+                            ),
+                            HeldChanged(bool),
+                            ProposedChanged(bool),
+                        }
                         let changed = async move {
-                            match held {
-                                Some(held) => tokio::select! {
-                                    pin = publications.changed() => Ok(pin),
-                                    notice = held.changed() => Err(notice.is_err()),
+                            match (held, proposed) {
+                                (Some(held), Some(proposed)) => tokio::select! {
+                                    pin = publications.changed() => WaitWake::Pin(pin),
+                                    notice = held.changed() => WaitWake::HeldChanged(notice.is_err()),
+                                    prop = proposed.changed() => WaitWake::ProposedChanged(prop.is_err()),
                                 },
-                                None => Ok(publications.changed().await),
+                                (Some(held), None) => tokio::select! {
+                                    pin = publications.changed() => WaitWake::Pin(pin),
+                                    notice = held.changed() => WaitWake::HeldChanged(notice.is_err()),
+                                },
+                                (None, Some(proposed)) => tokio::select! {
+                                    pin = publications.changed() => WaitWake::Pin(pin),
+                                    prop = proposed.changed() => WaitWake::ProposedChanged(prop.is_err()),
+                                },
+                                (None, None) => WaitWake::Pin(publications.changed().await),
                             }
                         };
                         let pin = match tokio::time::timeout_at(deadline, changed).await {
-                            // The held notice changed: the loop sends it.
-                            Ok(Err(false)) => continue,
-                            // The notice channel closed with its graph: stop
-                            // watching.
-                            Ok(Err(true)) => {
+                            Ok(WaitWake::HeldChanged(false)) => continue,
+                            Ok(WaitWake::HeldChanged(true)) => {
                                 self.held = None;
                                 continue;
                             }
-                            Ok(Ok(result)) => result.map_err(ReplicationFailure::Source)?,
+                            Ok(WaitWake::ProposedChanged(false)) => {
+                                if let Some(frame) = self.take_proposed_frame() {
+                                    return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
+                                }
+                                continue;
+                            }
+                            Ok(WaitWake::ProposedChanged(true)) => {
+                                self.proposed_frame = None;
+                                continue;
+                            }
+                            Ok(WaitWake::Pin(result)) => {
+                                result.map_err(ReplicationFailure::Source)?
+                            }
                             Err(_) => return Ok(None),
                         };
                         self.advance(pin)?;

@@ -2,8 +2,8 @@
 pub use riffdb_auth::ReplicationPromotionRequestV1 as PromoteFollowerRequest;
 use riffdb_auth::StoredPromotionAdministrationV1;
 use riffdb_types::{
-    AdministrationSequence, CommitSequence, LeadershipEpochV1, ReplicationFollowerAuditTargetV1,
-    ReplicationPromotionOperationId,
+    AdministrationSequence, CommitSequence, ContractBundleHash, ContractMigrationOperationId,
+    LeadershipEpochV1, ReplicationFollowerAuditTargetV1, ReplicationPromotionOperationId,
 };
 
 /// Summary released by the eventual promotion owner after complete reconciliation.
@@ -18,6 +18,8 @@ pub struct PromoteFollowerResult {
     application_rpo: u64,
     replayed: bool,
     handoff_promotion_receipt: Vec<u8>,
+    dropped_cutover_operation_id: Option<ContractMigrationOperationId>,
+    dropped_cutover_candidate_bundle_hash: Option<ContractBundleHash>,
 }
 impl PromoteFollowerResult {
     pub(crate) fn matches_request(&self, request: PromoteFollowerRequest) -> bool {
@@ -39,7 +41,21 @@ impl PromoteFollowerResult {
             application_rpo: selection.application_rpo(),
             replayed,
             handoff_promotion_receipt: Vec::new(),
+            dropped_cutover_operation_id: record.dropped_cutover_operation_id(),
+            dropped_cutover_candidate_bundle_hash: record.dropped_cutover_candidate_bundle_hash(),
         })
+    }
+
+    /// Operation ID of the held cutover dropped by an accepted-loss promotion, if any.
+    #[must_use]
+    pub const fn dropped_cutover_operation_id(&self) -> Option<ContractMigrationOperationId> {
+        self.dropped_cutover_operation_id
+    }
+
+    /// Candidate bundle hash of the dropped held cutover, if known to the target.
+    #[must_use]
+    pub const fn dropped_cutover_candidate_bundle_hash(&self) -> Option<ContractBundleHash> {
+        self.dropped_cutover_candidate_bundle_hash
     }
 
     /// Attaches the canonical `AuthoritativeTransactionV3` promotion anchor receipt

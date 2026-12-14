@@ -996,6 +996,7 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
                 target: Some(follower_target(voters.lineage, hold)),
                 registration_generation: 1,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &voters.admin,
         )

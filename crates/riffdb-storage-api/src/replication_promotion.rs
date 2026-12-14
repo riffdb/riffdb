@@ -25,8 +25,8 @@ use crate::{
     PrimaryFenceSourceEvidenceV1, ReplicationFollowerStateV3, StorageValueError,
 };
 use riffdb_types::{
-    LeadershipEpochV1, ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1,
-    ReplicationPromotionOperationId,
+    ContractMigrationOperationId, LeadershipEpochV1, ReplicationFenceOperationId,
+    ReplicationFollowerAuditTargetV1, ReplicationPromotionOperationId,
 };
 
 /// Exact stable request. Applications cannot select a result frontier, RPO,
@@ -38,6 +38,7 @@ pub struct ReplicationPromotionRequestV1 {
     target: ReplicationFollowerAuditTargetV1,
     generation: ChangelogTransactionSequence,
     lossless_switchover: bool,
+    accept_cutover_loss_operation_id: Option<ContractMigrationOperationId>,
 }
 
 impl ReplicationPromotionRequestV1 {
@@ -70,7 +71,25 @@ impl ReplicationPromotionRequestV1 {
             target,
             generation,
             lossless_switchover,
+            accept_cutover_loss_operation_id: None,
         }
+    }
+
+    /// Names a fenced primary's latest quorum-held cutover that an explicit
+    /// non-control-plane promotion accepts dropping (`ADR-0380` decision 15).
+    #[must_use]
+    pub const fn with_accept_cutover_loss(
+        mut self,
+        operation_id: Option<ContractMigrationOperationId>,
+    ) -> Self {
+        self.accept_cutover_loss_operation_id = operation_id;
+        self
+    }
+
+    /// Held cutover operation ID explicitly accepted for loss, if any.
+    #[must_use]
+    pub const fn accept_cutover_loss_operation_id(self) -> Option<ContractMigrationOperationId> {
+        self.accept_cutover_loss_operation_id
     }
     /// The request of a designation promotion (`ADR-0405` decision 2): the
     /// source lineage with the designation's hold as target, the anchor's

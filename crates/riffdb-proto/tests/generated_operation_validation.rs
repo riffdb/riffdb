@@ -205,9 +205,10 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
             "riffdb.v1.PromoteFollowerResponse"
         )
     );
+    // ADR-0380 decision 15 adds field 7 (`accept_cutover_loss_operation_id`).
     assert_eq!(
         (promotion.request_fields, promotion.response_fields),
-        (6, 1)
+        (7, 1)
     );
     // Input-bound recovery resubmits the original command request, so it is
     // bounded exactly as command execution is.

@@ -205,6 +205,13 @@ impl ScriptedFollower {
                         if let Some(v1::stream_changelog_response::Item::Frame(bytes)) =
                             response.item
                         {
+                            // Proposed `C` frames carry `source_head == None` (`ADR-0380`
+                            // decision 8) and are not committed changelog frames; a
+                            // scripted follower only advances committed history on
+                            // committed frames.
+                            if response.source_head.is_none() {
+                                continue;
+                            }
                             let frame = ChangelogFrameV3::decode(&bytes).expect("frame");
                             let tail = {
                                 let mut state = history.lock().expect("history");

@@ -227,10 +227,22 @@ impl Binding {
         let Some(drained) = designee.drain().await else {
             return Attempt::Failed;
         };
-        if drained.leadership_epoch != head.leadership_epoch
-            || drained.transaction_sequence != head.transaction_sequence
-            || drained.history_hash != head.history_hash
-        {
+        let direct_match = drained.leadership_epoch == head.leadership_epoch
+            && drained.transaction_sequence == head.transaction_sequence
+            && drained.history_hash == head.history_hash;
+        // ADR-0380 decision 14 (ADR-0387 annex 4.2): a designee whose ranked
+        // report carried `prepared_cutover` at `P` commits `C` during `drain`,
+        // advancing from `P` to `(P + 1, rank.cutover_hash)` before the
+        // designation entry is appended (U11).
+        let prepared_drain_match = head.prepared_cutover.is_some_and(|rank| {
+            drained.leadership_epoch == head.leadership_epoch
+                && drained.history_incarnation == head.history_incarnation
+                && drained.transaction_sequence == head.transaction_sequence.saturating_add(1)
+                && head.transaction_sequence.checked_add(1) == Some(drained.transaction_sequence)
+                && drained.history_hash == rank.cutover_hash
+                && drained.prepared_cutover.is_none()
+        });
+        if !direct_match && !prepared_drain_match {
             return Attempt::Failed;
         }
         // The digest covers exactly the reports the ranking read, in node-id

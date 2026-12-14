@@ -40,7 +40,83 @@ fn hold_at(point: &str) {
     println!("{OBSERVED}\tedge-released\t{point}");
 }
 
+fn install_cutover_barriers_if_configured() {
+    use riffdb_server::test_fixtures::{
+        OnlineCutoverTestPoint as Point, credit_cutover_park, install_online_cutover_probe,
+    };
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    let Some(dir) = std::env::var_os("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let park_at: Vec<String> = std::env::var("RIFFDB_CUTOVER_PARK_AT")
+        .map(|points| {
+            points
+                .split(',')
+                .filter(|point| !point.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let occurrences = Mutex::new(BTreeMap::<String, u32>::new());
+    let _ = install_online_cutover_probe(move |point, _| {
+        let label = match point {
+            Point::BeforeHoldBegin => "BeforeHoldBegin",
+            Point::HoldBegunBeforeDrain => "HoldBegunBeforeDrain",
+            Point::AfterFinalTailCapture => "AfterFinalTailCapture",
+            Point::ComposedBeforeProposal => "ComposedBeforeProposal",
+            Point::ProposalDurable => "ProposalDurable",
+            Point::ProposalWaitEnded => "ProposalWaitEnded",
+            Point::ActivationDeadlineCheck => "ActivationDeadlineCheck",
+            Point::SealedBeforeActivating => "SealedBeforeActivating",
+            Point::ActivatingDurable => "ActivatingDurable",
+            Point::CutoverCommittedBeforeRename => "CutoverCommittedBeforeRename",
+            Point::RenamedBeforeSuccessorOpen => "RenamedBeforeSuccessorOpen",
+            Point::WithdrawalRequested => "WithdrawalRequested",
+            Point::WithdrawalCommitting => "WithdrawalCommitting",
+            Point::WithdrawalBeforeIntents => "WithdrawalBeforeIntents",
+            Point::WithdrawalCommitted => "WithdrawalCommitted",
+            Point::SuccessorReleased => "SuccessorReleased",
+            _ => return,
+        };
+        let count = {
+            let mut counts = occurrences.lock().expect("occurrences");
+            let entry = counts.entry(label.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let reached_pending = dir.join(format!("reached.{label}.pending"));
+        let reached_target = dir.join(format!("reached.{label}"));
+        let _ = std::fs::write(&reached_pending, b"1");
+        let _ = std::fs::rename(reached_pending, reached_target);
+        let keyed = format!("{label}@{count}");
+        let matched = if park_at.iter().any(|entry| entry == &keyed) {
+            Some(keyed)
+        } else if count == 1 && park_at.iter().any(|entry| entry == label) {
+            Some(label.to_owned())
+        } else {
+            None
+        };
+        if let Some(entry) = matched {
+            let pending = dir.join(format!("parked.{entry}.pending"));
+            let target = dir.join(format!("parked.{entry}"));
+            let _ = std::fs::write(&pending, b"1");
+            let _ = std::fs::rename(pending, target);
+            let release = dir.join(format!("release.{entry}"));
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(120);
+            while !release.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            credit_cutover_park(started.elapsed());
+        }
+    });
+}
+
 fn main() -> std::process::ExitCode {
+    install_cutover_barriers_if_configured();
     if !riffdb_server::test_fixtures::install_control_plane_from_environment(|line| {
         println!("{line}");
     }) {

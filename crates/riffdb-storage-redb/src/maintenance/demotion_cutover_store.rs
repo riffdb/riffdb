@@ -408,6 +408,10 @@ impl RedbMaintenanceStorage {
             }
             directory.sync()?;
         }
+        // ADR-0380 decision 14: a deposed primary discards its source stage,
+        // proposal sidecar, and online migration receipts before re-attaching
+        // as a follower.
+        self.discard_all_online_contract_migration_state()?;
         Ok(())
     }
 

@@ -696,6 +696,7 @@ async fn a_startup_promotion_retry_under_a_control_plane_is_refused_before_drain
                             target: Some(follower_target(lineage, hold)),
                             registration_generation: 1,
                             lossless_switchover: false,
+                            accept_cutover_loss_operation_id: Vec::new(),
                         },
                         &voters.admin,
                     )

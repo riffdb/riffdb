@@ -17956,6 +17956,7 @@ async fn follower_command(
                 target: Some(target),
                 registration_generation: registration_generation.get(),
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             };
             return match follower_client
                 .promote_follower(promote_request, &metadata)
@@ -17980,6 +17981,7 @@ async fn follower_command(
             registration_generation,
             operation_id,
             fence_operation_id,
+            accept_cutover_loss,
         } => {
             let target = match follower_selection(target) {
                 Ok(target) => target,
@@ -17991,6 +17993,15 @@ async fn follower_command(
             ) else {
                 return invalid_input(identity);
             };
+            let accept_cutover_loss_operation_id = match accept_cutover_loss {
+                Some(raw) => {
+                    let Some(parsed) = parse_uuid_v7(&raw) else {
+                        return invalid_input(identity);
+                    };
+                    parsed.to_vec()
+                }
+                None => Vec::new(),
+            };
             let request = v1::PromoteFollowerRequest {
                 request_id: first_request_id,
                 operation_id: operation_id.to_vec(),
@@ -17998,6 +18009,7 @@ async fn follower_command(
                 target: Some(target),
                 registration_generation: registration_generation.get(),
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id,
             };
             let mut client = match connect(config).await {
                 Ok(client) => client,
@@ -18290,7 +18302,35 @@ fn render_follower_promotion(
         history_incarnation: String,
         leadership_epoch: String,
         application_rpo: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dropped_cutover_operation_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dropped_cutover_candidate_bundle_hash: Option<String>,
     }
+    let dropped_cutover_operation_id = if receipt.dropped_cutover_operation_id.is_empty() {
+        None
+    } else {
+        let Ok(bytes) = <[u8; 16]>::try_from(receipt.dropped_cutover_operation_id.as_slice()) else {
+            return local_error(identity, "output_render_failed", "output rendering failed");
+        };
+        let Ok(id) = riffdb_types::ContractMigrationOperationId::from_bytes(bytes) else {
+            return local_error(identity, "output_render_failed", "output rendering failed");
+        };
+        Some(id.to_string())
+    };
+    let dropped_cutover_candidate_bundle_hash =
+        if receipt.dropped_cutover_candidate_bundle_hash.is_empty() {
+            None
+        } else {
+            let Ok(bytes) =
+                <[u8; 32]>::try_from(receipt.dropped_cutover_candidate_bundle_hash.as_slice())
+            else {
+                return local_error(identity, "output_render_failed", "output rendering failed");
+            };
+            Some(hex(
+                riffdb_types::ContractBundleHash::from_bytes(bytes).as_bytes(),
+            ))
+        };
     let status = if receipt.replayed {
         "replayed"
     } else {
@@ -18307,6 +18347,8 @@ fn render_follower_promotion(
             history_incarnation: receipt.history_incarnation.to_string(),
             leadership_epoch: receipt.leadership_epoch.to_string(),
             application_rpo: receipt.application_rpo.to_string(),
+            dropped_cutover_operation_id,
+            dropped_cutover_candidate_bundle_hash,
         },
     )
 }
@@ -18905,6 +18947,7 @@ mod tests {
                 registration_generation: std::num::NonZeroU64::MIN,
                 operation_id: operation.into(),
                 fence_operation_id: fence.into(),
+                accept_cutover_loss: None,
             };
             assert_local_code(
                 follower_command(command, &config, &environment).await,
@@ -22384,6 +22427,8 @@ query GetDocument(
                         application_rpo: 0,
                         replayed: false,
                         handoff_promotion_receipt: Vec::new(),
+                        dropped_cutover_operation_id: Vec::new(),
+                        dropped_cutover_candidate_bundle_hash: Vec::new(),
                     }),
                 },
             )

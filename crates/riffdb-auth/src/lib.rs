@@ -19,8 +19,9 @@ pub use digest_keys::*;
 pub use entropy::*;
 pub use principal_facts::*;
 pub use riffdb_storage_api::{
-    ChangelogHistoryPointV3, ChangelogTransactionSequence, FollowerHoldBudget,
-    PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1, ReplicationAdministrationRequestV1,
-    ReplicationBootstrapManifestV1, ReplicationPromotionRequestV1, StoredPromotionAdministrationV1,
+    ChangelogHistoryPointV3, ChangelogTransactionSequence, FollowerHoldBudget, HeldCutoverV1,
+    PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1, PrimaryFenceSourceEvidenceV2,
+    ReplicationAdministrationRequestV1, ReplicationBootstrapManifestV1,
+    ReplicationPromotionRequestV1, StoredPromotionAdministrationV1,
 };
 pub use token::*;

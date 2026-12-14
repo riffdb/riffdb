@@ -331,7 +331,7 @@ fn within_suffix_receipt(
         && named.history_incarnation() == before.history_incarnation()
         && predecessor.tail() == fork_point
         && old.tail() == range_end
-        && range_end.sequence() > fork_point.sequence()
+        && range_end.sequence() >= fork_point.sequence()
 }
 
 /// Whether a store whose history is `old` is a prefix of `new`, a candidate
@@ -534,6 +534,9 @@ impl BootstrapReceiverBuildJob {
                     let epoch = stated.ok_or_else(unavailable)?.leadership_epoch();
                     let publish = |candidate: Box<BootstrapRebuiltCandidate>| {
                         if rebuilding_primary {
+                            // ADR-0380 decision 14: `publish_over_deposed_primary`
+                            // discards the deposed primary's online-migration
+                            // stage files beside `path` before re-attaching.
                             candidate.publish_over_deposed_primary(&path, old)
                         } else {
                             candidate.publish(&path)

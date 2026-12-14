@@ -2,7 +2,8 @@
 use riffdb_auth::{ChangelogHistoryPointV3 as Point, ChangelogTransactionSequence as Sequence};
 use riffdb_proto::v1;
 use riffdb_service::{
-    PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1 as Evidence, ReplicationFailure as Failure,
+    PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1 as EvidenceV1,
+    PrimaryFenceSourceEvidenceV2 as Evidence, ReplicationFailure as Failure,
     ReplicationStreamErrorV3 as Error,
 };
 use riffdb_types::{
@@ -58,13 +59,17 @@ fn point(value: Point) -> v1::ReplicationPosition {
     }
 }
 pub(crate) fn encode(value: &Evidence) -> Result<v1::ReplicationFenceEvidence, Failure> {
-    let history = value.source_history();
+    let inner = value.evidence();
+    let history = inner.source_history();
     let result = v1::ReplicationFenceEvidence {
-        fence_record: value.encode_fence_record().map_err(|_| corrupt())?,
-        applied: Some(point(value.applied())),
+        fence_record: inner.encode_fence_record().map_err(|_| corrupt())?,
+        applied: Some(point(inner.applied())),
         anchor: Some(point(history.anchor())),
         tail: Some(point(history.tail())),
         minimum_resume: Some(point(history.minimum_resume())),
+        held_cutover_envelope: value
+            .encode_held_cutover_envelope()
+            .map_err(|_| corrupt())?,
     };
     validate(&result)?;
     Ok(result)
@@ -84,14 +89,18 @@ fn validate(value: &v1::ReplicationFenceEvidence) -> Result<(), Failure> {
 #[cfg(feature = "client")]
 pub(crate) fn decode(value: v1::ReplicationFenceEvidence) -> Result<Evidence, Failure> {
     validate(&value)?;
-    Evidence::from_fence_record(
+    let inner = EvidenceV1::from_fence_record(
         &value.fence_record,
         decode_point(value.applied)?,
         decode_point(value.anchor)?,
         decode_point(value.tail)?,
         decode_point(value.minimum_resume)?,
     )
-    .map_err(|_| corrupt())
+    .map_err(|_| corrupt())?;
+    if value.held_cutover_envelope.is_empty() {
+        return Evidence::new(inner, None).map_err(|_| corrupt());
+    }
+    Evidence::from_held_cutover_envelope(inner, &value.held_cutover_envelope).map_err(|_| corrupt())
 }
 #[cfg(feature = "client")]
 fn decode_point(value: Option<v1::ReplicationPosition>) -> Result<Point, Failure> {
@@ -153,7 +162,7 @@ mod tests {
                 .unwrap(),
         );
         assert!(
-            Evidence::from_fence_record(&frozen, point(8, 3, 2), anchor, point(10, 5, 3), anchor)
+            EvidenceV1::from_fence_record(&frozen, point(8, 3, 2), anchor, point(10, 5, 3), anchor)
                 .is_err()
         );
         let record = bytes(
@@ -167,13 +176,22 @@ mod tests {
             .nth(2)
             .unwrap(),
         );
-        let evidence =
-            Evidence::from_fence_record(&record, point(8, 3, 4), anchor, point(10, 11, 6), anchor)
-                .unwrap();
+        let evidence = Evidence::new(
+            EvidenceV1::from_fence_record(
+                &record,
+                point(8, 3, 4),
+                anchor,
+                point(10, 11, 6),
+                anchor,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
         let encoded = encode(&evidence).unwrap();
         assert_eq!(encoded.fence_record, record);
         assert_eq!(decode(encoded.clone()).unwrap(), evidence);
-        assert_eq!(evidence.application_rpo(), 8);
+        assert_eq!(evidence.evidence().application_rpo(), 8);
         for length in 0..record.len() {
             let mut damaged = encoded.clone();
             damaged.fence_record.truncate(length);

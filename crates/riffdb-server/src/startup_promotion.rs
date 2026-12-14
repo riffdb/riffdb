@@ -21,33 +21,63 @@ use std::sync::{
 /// discard is reported in the event and retried by the next promoted startup,
 /// which finds the files again.
 pub(crate) fn discard_abandoned_follower_migration_stages(database: &std::path::Path) {
-    let (Some(parent), Some(file_name)) = (
-        database.parent(),
-        database.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return;
-    };
-    let prefix = format!(".{file_name}.follower-migration-");
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    // Bounded by the directory listing; one operation owns several sidecars.
-    let operations: std::collections::BTreeSet<String> = entries
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter_map(|name| {
-            let (operation, _) = name.strip_prefix(&prefix)?.split_once(".stage")?;
-            Some(operation.to_owned())
+    discard_abandoned_follower_migration_stages_with_dropped(database, None);
+}
+
+pub(crate) fn discard_abandoned_follower_migration_stages_with_dropped(
+    database: &std::path::Path,
+    dropped_cutover: Option<(
+        riffdb_types::ContractMigrationOperationId,
+        Option<riffdb_types::ContractBundleHash>,
+    )>,
+) {
+    // Discard any stale `.derived` sidecar written by a follower migration
+    // stage so the newly promoted primary never opens frozen derived tables
+    // (`ADR-0380` consequences: follower live projection rows).
+    let mut derived = database.as_os_str().to_os_string();
+    derived.push(".derived");
+    let _ = std::fs::remove_file(std::path::Path::new(&derived));
+
+    let operations: std::collections::BTreeSet<String> = database
+        .parent()
+        .zip(database.file_name().and_then(|name| name.to_str()))
+        .and_then(|(parent, file_name)| {
+            let prefix = format!(".{file_name}.follower-migration-");
+            let entries = std::fs::read_dir(parent).ok()?;
+            Some(
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .filter_map(|name| {
+                        let (operation, _) = name.strip_prefix(&prefix)?.split_once(".stage")?;
+                        Some(operation.to_owned())
+                    })
+                    .collect(),
+            )
         })
-        .collect();
-    if operations.is_empty() {
+        .unwrap_or_default();
+    if operations.is_empty() && dropped_cutover.is_none() {
         return;
     }
-    let stages_discarded =
-        riffdb_storage_redb::sweep_orphaned_follower_online_migration_stages(database, &[]).is_ok();
+    let stages_discarded = if operations.is_empty() {
+        true
+    } else {
+        riffdb_storage_redb::sweep_orphaned_follower_online_migration_stages(database, &[]).is_ok()
+    };
+    let (dropped_cutover_operation_id, dropped_cutover_candidate_bundle_hash) =
+        match dropped_cutover {
+            Some((op_id, candidate_hash)) => (
+                Some(op_id.to_string()),
+                candidate_hash
+                    .map(|hash| crate::replication_role_state::format_hex(hash.as_bytes())),
+            ),
+            None => (None, None),
+        };
     crate::operational_logging::emit(
         crate::operational_logging::OperationalEvent::PromotionAbandonedMigration {
-            operations: operations.len(),
+            operations: operations.len().max(usize::from(dropped_cutover.is_some())),
             stages_discarded,
+            dropped_cutover_operation_id,
+            dropped_cutover_candidate_bundle_hash,
         },
     );
 }

@@ -299,6 +299,15 @@ pub trait GrpcLifecycleRoute: Send + Sync {
         let _ = until;
         Box::pin(std::future::ready(true))
     }
+
+    /// Inspects or signals an open contract-cutover proposal for one
+    /// `ChangeCluster` arm (`ADR-0380` decision 13): returns `false` when the
+    /// change must be refused retryably (`SwitchoverTo` while `Proposed`), and
+    /// `true` otherwise (having signalled `MembershipChange` withdrawal if a
+    /// voter membership change met `Proposed`).
+    fn prepare_cluster_change_for_cutover(&self, _change: &riffdb_service::ClusterChange) -> bool {
+        true
+    }
 }
 
 /// One route observation before authentication or inbound work is admitted.
@@ -2029,6 +2038,7 @@ fn skips_cutover_gate(path: &str) -> bool {
         "/riffdb.v1.ReplicationService/StreamChangelog"
             | "/riffdb.v1.AdminService/PromoteFollower"
             | "/riffdb.v1.AdminService/DemotePrimaryToFollower"
+            | "/riffdb.v1.AdminService/ChangeCluster"
             | "/riffdb.v1.AdminService/Health"
     )
 }
@@ -6198,17 +6208,41 @@ impl AdminService for GrpcApplication {
         request: Request<v1::ChangeClusterRequest>,
     ) -> Result<Response<v1::ChangeClusterResponse>, Status> {
         let (metadata, _peer, message) = split_request(request);
+        let (request_id, request) = crate::change_cluster_request_from_proto(message)?;
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        // Authenticate first (`ADR-0380` decision 3), then coordinate with any
+        // open cutover proposal (`ADR-0380` decision 13): `SwitchoverTo` is
+        // refused retryably while `Proposed`, voter membership changes signal
+        // `MembershipChange` withdrawal, and any parked request waits on the
+        // cutover gate holding no graph service so it re-admits onto the live
+        // unsealed generation (or swapped successor) once the gate releases.
+        let (_, principal, deadline) = self.normal_batch_invocation_with(
+            lifecycle.as_ref(),
+            ServiceOperationV1::ChangeCluster,
+            &metadata,
+        )?;
+        if !lifecycle.prepare_cluster_change_for_cutover(request.change()) {
+            return Err(status_from_service_failure(&ServiceFailure::Public(
+                PublicError::storage_unavailable(),
+            )));
+        }
+        if let Some(CutoverPermitAttempt::Parked(waiter)) =
+            lifecycle.try_acquire_cutover_permit(CutoverHoldClassV1::Write)
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _guard = tokio::time::timeout(remaining, waiter)
+                .await
+                .map_err(|_| Status::deadline_exceeded("request deadline exceeded"))?
+                .map_err(|err| status_from_service_failure(&ServiceFailure::Public(err)))?;
+        }
         // Scope these references before awaiting: `cluster promote` on a
         // follower leader replaces this graph, whose store the promotion
         // reopens, while the caller waits (ADR-0387 Amendment 3 item 6).
         let (completion, _cancellation) = {
-            let lifecycle = self.select_lifecycle(&metadata)?;
-            let (service, principal, deadline) = self.normal_batch_invocation_with(
-                lifecycle.as_ref(),
-                ServiceOperationV1::ChangeCluster,
-                &metadata,
-            )?;
-            let (request_id, request) = crate::change_cluster_request_from_proto(message)?;
+            let service = lifecycle
+                .admit_authenticated(ServiceOperationV1::ChangeCluster)
+                .ok_or_else(service_not_ready)?;
+            drop(lifecycle);
             let (context, cancellation) =
                 Self::finish_normal_invocation(request_id, principal, deadline);
             (service.change_cluster(context, request), cancellation)

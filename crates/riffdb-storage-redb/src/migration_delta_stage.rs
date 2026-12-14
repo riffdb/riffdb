@@ -393,12 +393,15 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
         let mut indexes_count = prior.witness().secondary_index_count();
         let mut retired_count = prior.witness().retired_entity_count();
         let mut delta_commits_applied = prior.delta_commits_applied();
+        let mut saw_retention_prune = false;
         let mut batch_preimage = Vec::with_capacity(64 + transactions.len() * 8);
         batch_preimage.extend_from_slice(b"riffdb-online-migration-delta-slice-v1");
         batch_preimage.extend_from_slice(prior.journal_hash().as_bytes());
 
         for resolved_txn in &transactions {
             let receipt = resolved_txn.receipt();
+            saw_retention_prune |=
+                receipt.attribution() == riffdb_storage_api::ChangelogAttributionV3::RetentionPrune;
             batch_preimage.extend_from_slice(&receipt.binding().sequence.get().to_be_bytes());
 
             let primary_advance = if follower_attached.is_none() {
@@ -714,14 +717,26 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
                 advance
                     .stage(transaction.raw_write())
                     .map_err(stage_error)?;
-            } else if let Some((lineage, _, acknowledged)) = follower_attached {
-                history = history
-                    .advance(receipt)
-                    .map_err(|_| MigrationStageError::Integrity)?;
+            } else if let Some((_, _, acknowledged)) = follower_attached {
+                history = if receipt.attribution()
+                    == riffdb_storage_api::ChangelogAttributionV3::EpochStep
+                {
+                    let step = crate::store::changelog_source_control::epoch_step::step_of_receipt(
+                        receipt,
+                    )
+                    .map_err(stage_error)?;
+                    history
+                        .advance_epoch_step(receipt, &step)
+                        .map_err(|_| MigrationStageError::Integrity)?
+                } else {
+                    history
+                        .advance(receipt)
+                        .map_err(|_| MigrationStageError::Integrity)?
+                };
                 stage_follower_roots_in_write(
                     transaction.raw_write(),
                     history,
-                    lineage,
+                    history.lineage(),
                     acknowledged,
                 )?;
             }
@@ -791,6 +806,12 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
         access
             .commit_for(RedbTestOperation::ContractMigrationBatch)
             .map_err(stage_error)?;
+        self.immutable_v3_history = Some(history);
+        if saw_retention_prune {
+            self.ports
+                .sync_retention_watermark_from_meta()
+                .map_err(stage_error)?;
+        }
         Ok((history.tail(), entities_count))
     }
 
@@ -1230,16 +1251,44 @@ pub fn publish_follower_online_migration_stage(
     follower_db_path: &Path,
     operation_id: ContractMigrationOperationId,
 ) -> Result<(), StorageError> {
-    publish_follower_online_migration_stage_observed(
+    publish_follower_online_migration_stage_inner(
         follower_db_path,
         operation_id,
+        None,
         &mut follower_cutover_boundary,
     )
 }
 
+/// Publishes a follower online-migration stage over a live follower store whose
+/// exclusive applier just proved `verified_store` before closing, avoiding a
+/// duplicate read-only `flock` open while `FollowerReadSnapshots` still serves
+/// reads on the predecessor inode.
+pub fn publish_follower_online_migration_stage_at_history(
+    follower_db_path: &Path,
+    operation_id: ContractMigrationOperationId,
+    verified_store: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> Result<(), StorageError> {
+    publish_follower_online_migration_stage_inner(
+        follower_db_path,
+        operation_id,
+        Some(verified_store),
+        &mut follower_cutover_boundary,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn publish_follower_online_migration_stage_observed(
     follower_db_path: &Path,
     operation_id: ContractMigrationOperationId,
+    observe: FollowerCutoverObserver<'_>,
+) -> Result<(), StorageError> {
+    publish_follower_online_migration_stage_inner(follower_db_path, operation_id, None, observe)
+}
+
+fn publish_follower_online_migration_stage_inner(
+    follower_db_path: &Path,
+    operation_id: ContractMigrationOperationId,
+    verified_store: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
     observe: FollowerCutoverObserver<'_>,
 ) -> Result<(), StorageError> {
     let stage_path = follower_online_migration_stage_path(follower_db_path, operation_id);
@@ -1266,6 +1315,7 @@ pub(crate) fn publish_follower_online_migration_stage_observed(
         follower_db_path,
         &stage_path,
         operation_id,
+        verified_store,
     )?;
     // Record which sidecars the stage carries before the commit point, so a
     // resumed cutover never has to infer it from what is left on disk.

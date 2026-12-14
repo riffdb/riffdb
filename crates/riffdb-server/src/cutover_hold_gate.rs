@@ -487,6 +487,11 @@ impl CutoverHoldGate {
 pub(crate) struct CutoverHoldRoute {
     active: Mutex<Option<ActiveGenerationRoutes>>,
     gate: Arc<CutoverHoldGate>,
+    /// Weak handle to the active cutover proposal's withdrawal signal so
+    /// incoming voter-membership changes can withdraw `Proposed` before
+    /// parking behind the gate (`ADR-0380` decision 13).
+    active_proposal:
+        Mutex<Option<std::sync::Weak<crate::online_cutover_proposal::CutoverProposalSignal>>>,
     /// Wakes the requests waiting for routes to authenticate against once
     /// routes are installed, or routing stops (`ADR-0380` Amendment 4 item 2).
     installed: Notify,
@@ -520,6 +525,7 @@ impl CutoverHoldRoute {
         Arc::new(Self {
             active: Mutex::new(Some(active)),
             gate,
+            active_proposal: Mutex::new(None),
             installed: Notify::new(),
             #[cfg(test)]
             swap_waiter_entered: Notify::new(),
@@ -538,6 +544,18 @@ impl CutoverHoldRoute {
     #[must_use]
     pub(crate) fn gate(&self) -> &Arc<CutoverHoldGate> {
         &self.gate
+    }
+
+    /// Registers the active cutover proposal's withdrawal signal on this route.
+    pub(crate) fn set_proposal_signal(
+        &self,
+        signal: Option<&Arc<crate::online_cutover_proposal::CutoverProposalSignal>>,
+    ) {
+        let mut slot = self
+            .active_proposal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = signal.map(Arc::downgrade);
     }
 
     /// Drops the active route reference after `wait_for_in_flight_drain()` so
@@ -727,9 +745,10 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
     ) -> Option<Arc<dyn riffdb_service::PrimaryDemotionApplication>> {
         let demotion = self.current_active()?.lifecycle.admit_primary_demotion()?;
         // `ADR-0380` decision 13: a switchover answers a typed retryable
-        // refusal while a cutover is `Proposed`. While `Activating` it waits
-        // behind the swap, which the daemon completes first.
-        if self.gate.is_proposing() {
+        // refusal while a cutover is `Proposed`. While `Activating` (gate
+        // committed to swap) it waits behind the swap, which the daemon
+        // completes first.
+        if self.gate.is_proposing() && !self.gate.is_committed() {
             return Some(Arc::new(RefusedWhileProposed));
         }
         Some(demotion)
@@ -816,6 +835,37 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
 
     fn security_context(&self) -> Option<CheckedGrpcSecurityContext> {
         self.current_active()?.lifecycle.security_context()
+    }
+
+    fn prepare_cluster_change_for_cutover(&self, change: &riffdb_service::ClusterChange) -> bool {
+        if !self.gate.is_proposing() || self.gate.is_committed() {
+            return true;
+        }
+        match change {
+            riffdb_service::ClusterChange::SwitchoverTo(_) => false,
+            riffdb_service::ClusterChange::RemoveMember(_)
+            | riffdb_service::ClusterChange::PromoteLearner(_)
+            | riffdb_service::ClusterChange::ReplaceVoter { .. } => {
+                let signal = self
+                    .active_proposal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade);
+                if let Some(signal) = signal {
+                    signal.request(
+                        crate::online_cutover_proposal::CutoverWithdrawalCause::MembershipChange,
+                    );
+                    #[cfg(feature = "test-fixtures")]
+                    crate::online_cutover_probe::observe(
+                        crate::online_cutover_probe::OnlineCutoverTestPoint::WithdrawalRequested,
+                        None,
+                    );
+                }
+                true
+            }
+            _ => true,
+        }
     }
 
     fn restore_retry_security_context(&self) -> Option<CheckedGrpcRestoreRetrySecurityContext> {

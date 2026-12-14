@@ -52,6 +52,8 @@ pub(crate) enum CutoverEdge {
     SourceCommitted,
     /// The follower's prepared marker is synced and its entry durable.
     MarkerDurable,
+    /// Trial apply on a follower stage succeeded, before the marker is written.
+    FollowerBeforeMarker,
     /// `C` is committed on a follower stage.
     FollowerCommitted,
     /// The withdrawal sync row is committed, before the receipt changes.
@@ -72,6 +74,7 @@ pub(crate) fn cutover_edge(_edge: CutoverEdge) {
             CutoverEdge::ReceiptActivating => "receipt-activating",
             CutoverEdge::SourceCommitted => "source-committed",
             CutoverEdge::MarkerDurable => "marker-durable",
+            CutoverEdge::FollowerBeforeMarker => "follower-before-marker",
             CutoverEdge::FollowerCommitted => "follower-committed",
             CutoverEdge::WithdrawalCommitted => "withdrawal-committed",
             CutoverEdge::IntentBatchCommitted => "intent-batch-committed",
@@ -224,6 +227,10 @@ impl RedbContractMigrationStage {
         marker: &OnlineMigrationPreparedMarkerV1,
     ) -> Result<(), MigrationStageError> {
         self.check_follower_at_marker(store, marker)?;
+        #[cfg(feature = "test-fixtures")]
+        if std::env::var_os("RIFFDB_TEST_FOLLOWER_FORCE_TRIAL_FAILURE").is_some() {
+            return Err(MigrationStageError::Integrity);
+        }
         let composed = marker.cutover();
         let reached = self.apply_cutover_on_stage(
             required_projections,
@@ -234,6 +241,7 @@ impl RedbContractMigrationStage {
         if reached != composed.position() {
             return Err(MigrationStageError::Integrity);
         }
+        cutover_edge(CutoverEdge::FollowerBeforeMarker);
         let encoded = marker
             .encode_canonical()
             .map_err(|_| MigrationStageError::Integrity)?;
@@ -270,6 +278,59 @@ impl RedbContractMigrationStage {
             return Err(MigrationStageError::Integrity);
         }
         self.check_follower_at_marker(store, &marker)?;
+        let composed = marker.cutover();
+        let reached = self.apply_cutover_on_stage(
+            required_projections,
+            composed.receipt(),
+            composed.predecessor(),
+            true,
+        )?;
+        if reached != composed.position() {
+            return Err(MigrationStageError::Integrity);
+        }
+        cutover_edge(CutoverEdge::FollowerCommitted);
+        Ok(reached)
+    }
+
+    /// Commits `C` from the follower's durable prepared marker when the
+    /// follower store is closed — used by a prepared designee's drain before
+    /// designation and by direct-fence promotion (`ADR-0380` decision 14).
+    /// The closed follower store must still be exactly at the marker's `P`.
+    /// The marker remains on disk until the successor knows `C` is held.
+    pub fn commit_prepared_follower_cutover_closed(
+        &self,
+        follower_db_path: &Path,
+        required_projections: &[ProjectionId],
+        expected_marker: &OnlineMigrationPreparedMarkerV1,
+    ) -> Result<ChangelogHistoryPointV3, MigrationStageError> {
+        if self.ports.is_source_mode()
+            || expected_marker.operation_id() != self.context.operation_id
+            || self.ports.database_path()
+                != super::delta_stage::follower_online_migration_stage_path(
+                    follower_db_path,
+                    self.context.operation_id,
+                )
+                .as_path()
+        {
+            return Err(MigrationStageError::Integrity);
+        }
+        let marker = read_prepared_marker(&follower_prepared_marker_path(
+            follower_db_path,
+            self.context.operation_id,
+        ))
+        .map_err(stage_error)?
+        .ok_or(MigrationStageError::Integrity)?;
+        if marker != *expected_marker {
+            return Err(MigrationStageError::Integrity);
+        }
+        let store_history = closed_store_history(follower_db_path)
+            .map_err(stage_error)?
+            .ok_or(MigrationStageError::Integrity)?;
+        if store_history.lineage() != marker.lineage()
+            || store_history.tail() != marker.cutover().predecessor()
+        {
+            return Err(MigrationStageError::Integrity);
+        }
         let composed = marker.cutover();
         let reached = self.apply_cutover_on_stage(
             required_projections,
@@ -560,7 +621,19 @@ pub fn sweep_stale_follower_prepared_markers(
             .to_str()
             .is_some_and(|name| name.starts_with(&prefix) && name.ends_with("-v1"));
         if is_marker && !active.contains_key(&name) {
-            orphaned.push(entry.path());
+            // ADR-0380 decisions 14 and 16: when a follower is already at an
+            // unheld `C`, its `0x68` sync row is `Cutover` (no longer `Prepare`),
+            // so `active_operations` does not list it. Retain the marker whenever
+            // it binds `store`'s exact cutover position so the restarted node
+            // remains silent until it learns `C` is held or abandoned.
+            let keep_unheld_cutover_marker =
+                read_prepared_marker(&entry.path())?.is_some_and(|marker| {
+                    store.lineage() == marker.lineage()
+                        && store.tail() == marker.cutover().position()
+                });
+            if !keep_unheld_cutover_marker {
+                orphaned.push(entry.path());
+            }
         }
     }
     let mut removed = 0;
@@ -576,6 +649,73 @@ pub fn sweep_stale_follower_prepared_markers(
     Ok(removed)
 }
 
+/// Reads the unique prepared marker beside `follower_db_path`, if any
+/// (`ADR-0380` decisions 8, 9, 14, and 16). Fails closed if more than one
+/// marker file exists or the directory exceeds `MAX_MARKER_SWEEP_ENTRIES`.
+pub fn read_active_follower_prepared_marker(
+    follower_db_path: &Path,
+) -> Result<Option<OnlineMigrationPreparedMarkerV1>, StorageError> {
+    let Some(parent) = follower_db_path.parent() else {
+        return Ok(None);
+    };
+    let file_name = follower_db_path.file_name().map_or_else(
+        || "db.redb".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let prefix = format!(".{file_name}.online-prepared-");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    };
+    let mut found: Option<OnlineMigrationPreparedMarkerV1> = None;
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_MARKER_SWEEP_ENTRIES {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        let entry = entry.map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let name = entry.file_name();
+        let is_marker = name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with("-v1"));
+        if !is_marker {
+            continue;
+        }
+        if found.is_some() {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        let marker = read_prepared_marker(&entry.path())?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let expected_name = follower_prepared_marker_path(follower_db_path, marker.operation_id());
+        if expected_name.file_name() != Some(name.as_os_str()) {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        found = Some(marker);
+    }
+    Ok(found)
+}
+
+/// Reads the durable history roots of a closed store at `path` without opening
+/// it for writing; `None` when the file is absent.
+pub fn read_closed_store_history(
+    path: &Path,
+) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
+    closed_store_history(path)
+}
+
+/// Durably writes an `RDBOMPV1` prepared marker beside `db_path` (temp file
+/// fsynced, atomically renamed, and parent directory fsynced).
+pub fn write_follower_prepared_marker_durably(
+    db_path: &Path,
+    marker: &OnlineMigrationPreparedMarkerV1,
+) -> Result<(), StorageError> {
+    let encoded = marker
+        .encode_canonical()
+        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+    let path = follower_prepared_marker_path(db_path, marker.operation_id());
+    write_file_durably(&path, &encoded)
+}
+
 /// Refuses to rename a follower stage over its store unless the store is
 /// still exactly at the prepared marker's `P` and the stage holds its `C`
 /// (`ADR-0380` decisions 8 and 10). Without a marker there is nothing to
@@ -584,12 +724,16 @@ pub(crate) fn check_follower_store_at_marker_before_rename(
     follower_db_path: &Path,
     stage_path: &Path,
     operation_id: ContractMigrationOperationId,
+    verified_store: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
 ) -> Result<(), StorageError> {
     let Some(marker) = read_follower_prepared_marker(follower_db_path, operation_id)? else {
         return Ok(());
     };
-    let store = closed_store_history(follower_db_path)?
-        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    let store = match verified_store {
+        Some(store) => store,
+        None => closed_store_history(follower_db_path)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?,
+    };
     let stage = closed_store_history(stage_path)?
         .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
     if store.lineage() != marker.lineage()
@@ -822,6 +966,69 @@ pub fn online_source_stage_standing(
             Ok(OnlineSourceStageStanding::AtPredecessor)
         }
         (tail, false) if tail == cutover.position() => Ok(OnlineSourceStageStanding::AtCutover),
+        _ => Err(storage_error(StorageErrorKind::CorruptData)),
+    }
+}
+
+/// Where a closed follower stage stands relative to its prepared marker's `P`
+/// and `C`, read without opening a stage holding `C` as a stage (`ADR-0380`
+/// decision 16).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnlineFollowerStageStanding {
+    /// No stage file: either never created or already renamed over the store.
+    Absent,
+    /// The stage is at `P` on the marker's lineage and still holds its journal row.
+    AtPredecessor,
+    /// The stage holds `C` on the marker's lineage and no journal row.
+    AtCutover,
+}
+
+/// Reads where the closed follower stage for `marker` stands beside
+/// `follower_db_path` without opening it as a stage (`ADR-0380` decision 16).
+pub fn online_follower_stage_standing(
+    follower_db_path: &Path,
+    marker: &OnlineMigrationPreparedMarkerV1,
+) -> Result<OnlineFollowerStageStanding, StorageError> {
+    use redb::ReadableDatabase as _;
+    let stage_path = super::delta_stage::follower_online_migration_stage_path(
+        follower_db_path,
+        marker.operation_id(),
+    );
+    match std::fs::symlink_metadata(&stage_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Err(storage_error(StorageErrorKind::CorruptData)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OnlineFollowerStageStanding::Absent);
+        }
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    }
+    let database = open_closed_read_only(&stage_path)?;
+    let read = database
+        .begin_read()
+        .map_err(crate::error::transaction_error)?;
+    let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    if history.lineage() != marker.lineage() {
+        return Err(storage_error(StorageErrorKind::CorruptData));
+    }
+    let has_row = match read.open_table(CONTRACT_MIGRATION_JOURNAL) {
+        Ok(table) => {
+            let key = encode_contract_migration_journal_v2_key(marker.operation_id());
+            table
+                .get(key.as_slice())
+                .map_err(crate::error::precommit_storage_error)?
+                .is_some()
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(error) => return Err(crate::error::table_error(error)),
+    };
+    match (history.tail(), has_row) {
+        (tail, true) if tail == marker.cutover().predecessor() => {
+            Ok(OnlineFollowerStageStanding::AtPredecessor)
+        }
+        (tail, false) if tail == marker.cutover().position() => {
+            Ok(OnlineFollowerStageStanding::AtCutover)
+        }
         _ => Err(storage_error(StorageErrorKind::CorruptData)),
     }
 }

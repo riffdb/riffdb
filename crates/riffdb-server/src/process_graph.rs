@@ -816,31 +816,74 @@ impl ProductionGraphBuilder {
                     executor: coordinator.control_plane_executor(),
                     admission,
                 });
-        // `ADR-0380`: under quorum acknowledgement a contract cutover is
-        // proposed only once enough followers are ready and activated only
-        // once it is held; the source records the followers' reports.
-        let cutover_quorum = match replication_quorum.commit_acknowledgement {
-            crate::config::CommitAcknowledgementMode::Quorum {
-                required_followers,
-                timeout,
-            } if replication_source.is_some() => Some(crate::cutover_quorum::CutoverQuorum::new(
-                crate::cutover_quorum::CutoverQuorumPolicy {
-                    k: required_followers,
-                    quorum_ack_timeout: timeout,
-                    voters: configured_voter_ids.clone(),
-                },
-                crate::replication_source::IDLE_LIMIT.saturating_mul(2),
-                crate::cutover_quorum::CutoverQuorum::counting_sets_for(
-                    storage.shared_read_ports(),
-                    configured_voter_ids.clone(),
-                ),
-            )),
-            _ => None,
+        // `ADR-0380`: under quorum acknowledgement — or under a control plane,
+        // where each epoch's replicated designation policy governs whether the
+        // epoch is `Local` or `Quorum` — the source records follower cutover
+        // reports and ships composed `C` while `Proposed`.
+        let cutover_quorum = if replication_source.is_some() {
+            match replication_quorum.commit_acknowledgement {
+                crate::config::CommitAcknowledgementMode::Quorum {
+                    required_followers,
+                    timeout,
+                } => {
+                    let quorum = crate::cutover_quorum::CutoverQuorum::new(
+                        crate::cutover_quorum::CutoverQuorumPolicy {
+                            k: required_followers,
+                            quorum_ack_timeout: timeout,
+                            voters: configured_voter_ids.clone(),
+                        },
+                        crate::replication_source::IDLE_LIMIT.saturating_mul(2),
+                        crate::cutover_quorum::CutoverQuorum::counting_sets_for(
+                            storage.shared_read_ports(),
+                            configured_voter_ids.clone(),
+                        ),
+                    );
+                    if let Some(policy) = crate::control_plane_host::designation_policy() {
+                        quorum.bind_designation_policy(policy);
+                    }
+                    Some(quorum)
+                }
+                crate::config::CommitAcknowledgementMode::Local
+                    if crate::control_plane_host::hosted() =>
+                {
+                    let quorum = crate::cutover_quorum::CutoverQuorum::new(
+                        crate::cutover_quorum::CutoverQuorumPolicy {
+                            k: std::num::NonZeroU32::MIN,
+                            quorum_ack_timeout: replication_quorum.quorum_ack_timeout(),
+                            voters: configured_voter_ids.clone(),
+                        },
+                        crate::replication_source::IDLE_LIMIT.saturating_mul(2),
+                        crate::cutover_quorum::CutoverQuorum::counting_sets_for(
+                            storage.shared_read_ports(),
+                            configured_voter_ids.clone(),
+                        ),
+                    );
+                    if let Some(policy) = crate::control_plane_host::designation_policy() {
+                        quorum.bind_designation_policy(policy);
+                    }
+                    Some(quorum)
+                }
+                crate::config::CommitAcknowledgementMode::Local => None,
+            }
+        } else {
+            None
         };
         let replication_source = replication_source.map(|source| {
+            let held_cutover_ports = storage.shared_read_ports();
+            let held_cutover_maintenance = maintenance.storage();
             source
                 .with_coordinator(coordinator.control_plane_executor())
                 .with_cutover_quorum(cutover_quorum.clone())
+                .with_latest_held_cutover(move || {
+                    let slot = held_cutover_maintenance.read().ok()?;
+                    let owner = slot.ordinary_ref().ok()?;
+                    riffdb_storage_redb::RedbOnlineMigrationController::read_latest_held_cutover(
+                        owner,
+                        &held_cutover_ports,
+                    )
+                    .ok()
+                    .flatten()
+                })
         });
         // Taken after the source's builders: release, health and clean close
         // share the points the source counts (`ADR-0413` Amendment 1).
@@ -1117,9 +1160,16 @@ impl ProductionGraphBuilder {
         // ADR-0387 decision 12: the cluster operator surface, on a node that
         // hosts a control plane, running or awaiting `cluster init`, and
         // serves as a source.
-        let providers = match replication_source.as_ref() {
-            Some(source) if crate::control_plane_host::hosted() => providers
-                .with_cluster_administration(Arc::new(
+        let (providers, primary_progress) = match replication_source.as_ref() {
+            Some(source) if crate::control_plane_host::hosted() => {
+                let guard = crate::control_plane_host::publish_primary_progress(
+                    crate::control_plane_host::PrimaryReleaseProgress {
+                        storage: storage.clone(),
+                        points: source.acknowledged_points(),
+                        acknowledgements: source.subscribe_acknowledgements(),
+                    },
+                );
+                let providers = providers.with_cluster_administration(Arc::new(
                     crate::cluster_administration::ClusterAdministration::new(
                         crate::cluster_administration::ReleaseBarrier::new(
                             storage.clone(),
@@ -1131,8 +1181,10 @@ impl ProductionGraphBuilder {
                         maintenance.control_store_initialiser(storage.clone()),
                         coordinator.control_plane_executor(),
                     ),
-                )),
-            _ => providers,
+                ));
+                (providers, Some(guard))
+            }
+            _ => (providers, None),
         };
         let providers = providers
             .with_application_export(application_export)
@@ -1346,6 +1398,8 @@ impl ProductionGraphBuilder {
         // which a publication can trail (ADR-0403 decision 3).
         let control_reads = storage.shared_read_ports();
         let handoff_reads = storage.shared_read_ports();
+        let prepared_maintenance = maintenance.storage();
+        let prepared_drainer_maintenance = maintenance.clone();
         let control_binding = crate::control_plane_host::attach(
             &lifecycle,
             control_policy,
@@ -1368,7 +1422,87 @@ impl ProductionGraphBuilder {
                     .filter(|handoff| handoff.lineage() == history.lineage())
                     .map(|handoff| handoff.handoff())
             })),
+            Some(Arc::new(
+                move |history: &riffdb_storage_api::ChangelogHistoryStateV3| {
+                    let slot = prepared_maintenance.try_read().ok()?;
+                    let owner = slot.ordinary_ref().ok()?;
+                    let (_, sidecar) = riffdb_storage_redb::RedbOnlineMigrationController::read_proposed_or_activating_cutover(owner)
+                        .ok()??;
+                    (sidecar.cutover().predecessor() == history.tail()).then(|| {
+                        riffdb_replication::ControlPreparedCutoverRank {
+                            attempt: sidecar.attempt().get(),
+                            cutover_hash: sidecar.cutover().position().history_hash(),
+                        }
+                    })
+                },
+            )),
+            Some(Arc::new(move || {
+                let maintenance = prepared_drainer_maintenance.clone();
+                Box::pin(async move {
+                    let receiver = maintenance.request_primary_prepared_drain()?;
+                    receiver.await.ok()?
+                })
+            })),
         );
+        // ADR-0380 decision 14: a promoted or re-designated primary whose
+        // store is at `C` with a durable `RDBOMPV1` prepared marker still
+        // present refuses all application requests until `min(K, |S|)` members
+        // of every counting set of its own epoch are prepared or have applied
+        // `C` under that epoch.
+        let prepared_cutover_hold = {
+            let marker = riffdb_storage_redb::read_active_follower_prepared_marker(&database_path)
+                .ok()
+                .flatten();
+            let current_tail = storage
+                .shared_read_ports()
+                .observe_replication_source_progress_v3()
+                .ok()
+                .map(|progress| progress.history().tail());
+            match (marker, current_tail) {
+                (Some(marker), Some(tail))
+                    if tail.sequence() >= marker.cutover().position().sequence() =>
+                {
+                    let designation_policy = crate::control_plane_host::designation_policy();
+                    let local_immediate = designation_policy.is_none()
+                        && matches!(
+                            replication_quorum.commit_acknowledgement,
+                            crate::config::CommitAcknowledgementMode::Local
+                        );
+                    if local_immediate {
+                        let _ = riffdb_storage_redb::discard_follower_prepared_marker(
+                            &database_path,
+                            marker.operation_id(),
+                        );
+                        None
+                    } else {
+                        if let Some(quorum) = cutover_quorum.as_ref() {
+                            quorum.set_unheld_cutover_active(true);
+                        }
+                        let _ = lifecycle
+                            .maintenance()
+                            .mark_migration_awaiting_quorum(marker.operation_id());
+                        Some(
+                            crate::prepared_cutover_hold::PreparedCutoverHoldGuard::spawn(
+                                crate::prepared_cutover_hold::PreparedCutoverHoldInputs {
+                                    database_path: database_path.clone(),
+                                    marker,
+                                    storage: storage.shared_read_ports(),
+                                    commit_acknowledgement: replication_quorum
+                                        .commit_acknowledgement,
+                                    voters: configured_voter_ids.clone(),
+                                    designation_policy,
+                                    acknowledged_points: offline_acknowledged_points.clone(),
+                                    follower_ack_receiver: offline_ack_receiver.clone(),
+                                    cutover_quorum: cutover_quorum.clone(),
+                                    maintenance_lifecycle: lifecycle.maintenance(),
+                                },
+                            ),
+                        )
+                    }
+                }
+                _ => None,
+            }
+        };
         let offline_cutover_activation = match offline_cutover_hold {
             Some(pending) => {
                 let edge = match riffdb_storage_api::CatalogRepository::read_contract_migration_edge(
@@ -1378,6 +1512,7 @@ impl ProductionGraphBuilder {
                     Ok(Some(edge)) => edge,
                     _ => {
                         drop(control_binding);
+                        drop(primary_progress);
                         drop(cutover_publication);
                         lifecycle.stop();
                         let _ = cleanup_unpublished_graph(
@@ -1584,7 +1719,9 @@ impl ProductionGraphBuilder {
         );
         Ok(RunningProductionGraph {
             offline_cutover_activation,
+            prepared_cutover_hold,
             control_binding,
+            primary_progress,
             cutover_publication: Some(cutover_publication),
             raw_service,
             registration_worker,
@@ -1680,9 +1817,15 @@ pub(crate) struct RunningProductionGraph {
     /// Background waiter lifting an offline cutover quorum activation hold
     /// (`ADR-0380` decision 20), aborted first on shutdown.
     offline_cutover_activation: Option<crate::offline_cutover_hold::OfflineCutoverActivationGuard>,
+    /// Background waiter lifting a new-epoch unheld-`C` activation hold
+    /// (`ADR-0380` decision 14), aborted first on shutdown.
+    prepared_cutover_hold: Option<crate::prepared_cutover_hold::PreparedCutoverHoldGuard>,
     /// This graph's binding to the control plane, released first as the
     /// graph stops so the plane keeps no handle on its store.
     control_binding: Option<crate::control_plane_host::ControlGraphBinding>,
+    /// Releases this generation's `PRIMARY_PROGRESS` handle on shutdown so no
+    /// `RedbSharedPorts` clone outlives the graph.
+    primary_progress: Option<crate::control_plane_host::PrimaryProgressGuard>,
     /// This graph's follower quorum as the maintenance controller publishes
     /// it, withdrawn with the control binding so the controller, which
     /// outlives the graph, keeps no handle on its store.
@@ -1750,7 +1893,9 @@ impl Drop for RunningProductionGraph {
             return;
         }
         drop(self.offline_cutover_activation.take());
+        drop(self.prepared_cutover_hold.take());
         drop(self.control_binding.take());
+        drop(self.primary_progress.take());
         drop(self.cutover_publication.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
@@ -2080,7 +2225,9 @@ impl RunningProductionGraph {
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.flush_follower_holds().await;
         drop(self.offline_cutover_activation.take());
+        drop(self.prepared_cutover_hold.take());
         drop(self.control_binding.take());
+        drop(self.primary_progress.take());
         drop(self.cutover_publication.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
@@ -2329,7 +2476,9 @@ impl RunningProductionGraph {
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.flush_follower_holds().await;
         drop(self.offline_cutover_activation.take());
+        drop(self.prepared_cutover_hold.take());
         drop(self.control_binding.take());
+        drop(self.primary_progress.take());
         drop(self.cutover_publication.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();

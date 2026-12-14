@@ -44,6 +44,11 @@ pub(crate) struct ProposedOnlineCutover {
     pub(crate) predecessor: ChangelogHistoryPointV3,
     /// `C`'s position and history hash.
     pub(crate) cutover: ChangelogHistoryPointV3,
+    /// Composed `C` receipt bytes bound to `P`, shipped once after `P` on
+    /// caught-up follower streams while `Proposed` (`ADR-0380` decision 8).
+    pub(crate) composed: riffdb_storage_api::ComposedCutoverV1,
+    /// The primary's leadership epoch when `Proposed` was written.
+    pub(crate) epoch: riffdb_types::LeadershipEpochV1,
 }
 
 /// Why the driver withdraws a `Proposed` attempt.
@@ -67,6 +72,10 @@ pub(crate) enum CutoverWithdrawalCause {
     /// decisions 8 and 12); the driver proposes again once enough followers
     /// are ready.
     PrepareRefused,
+    /// A voter-membership change withdrew this `Proposed` attempt before
+    /// starting its barrier or appending a configuration (`ADR-0380` decision
+    /// 13). The driver proposes again once the membership change settles.
+    MembershipChange,
 }
 
 impl CutoverWithdrawalCause {
@@ -77,14 +86,16 @@ impl CutoverWithdrawalCause {
             Self::Superseded => OnlineMigrationWithdrawalReasonV1::Superseded,
             Self::Deadline => OnlineMigrationWithdrawalReasonV1::Deadline,
             Self::PrepareRefused => OnlineMigrationWithdrawalReasonV1::PrepareRefused,
+            Self::MembershipChange => OnlineMigrationWithdrawalReasonV1::MembershipChange,
         }
     }
 
     const fn rank(self) -> u8 {
         match self {
             Self::Superseded | Self::Deadline | Self::PrepareRefused => 0,
-            Self::Pause => 1,
-            Self::Abort => 2,
+            Self::MembershipChange => 1,
+            Self::Pause => 2,
+            Self::Abort => 3,
         }
     }
 
@@ -93,17 +104,27 @@ impl CutoverWithdrawalCause {
     pub(crate) const fn retries(self) -> bool {
         match self {
             Self::Pause | Self::Abort => false,
-            Self::Superseded | Self::Deadline | Self::PrepareRefused => true,
+            Self::Superseded | Self::Deadline | Self::PrepareRefused | Self::MembershipChange => {
+                true
+            }
         }
     }
 }
 
-/// The operator's request to withdraw the attempt in flight, read by the
-/// driver under the online receipt lock immediately before it activates.
+/// The operator's request to withdraw the attempt in flight, or the control
+/// plane's `Continue` re-designation drain request (`ADR-0380` decision 13),
+/// read by the driver under the online receipt lock immediately before it
+/// activates.
 #[derive(Debug)]
 pub(crate) struct CutoverProposalSignal {
     operation_id: ContractMigrationOperationId,
     requested: Mutex<Option<CutoverWithdrawalCause>>,
+    /// When a `Continue` re-designation drains this proposing primary while
+    /// `Proposed`, carries the oneshot completed with the successor's frontier
+    /// at `C` once the swap finishes (`ADR-0380` decisions 13 and 14).
+    redesignation_drain: Mutex<
+        Option<tokio::sync::oneshot::Sender<Option<riffdb_replication::ControlFrontierPosition>>>,
+    >,
     /// Wakes a proposal waiting for `Held(C)` when a request arrives.
     notify: tokio::sync::Notify,
 }
@@ -113,8 +134,47 @@ impl CutoverProposalSignal {
         Arc::new(Self {
             operation_id,
             requested: Mutex::new(None),
+            redesignation_drain: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Requests that the live `Proposed` attempt carry `C` forward for a
+    /// `Continue` re-designation instead of withdrawing (`ADR-0380` decision
+    /// 13). Returns `None` if a drain is already pending.
+    pub(crate) fn request_redesignation_drain(
+        &self,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<riffdb_replication::ControlFrontierPosition>>>
+    {
+        let mut slot = self
+            .redesignation_drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *slot = Some(tx);
+        drop(slot);
+        self.notify.notify_one();
+        Some(rx)
+    }
+
+    pub(crate) fn has_redesignation_drain(&self) -> bool {
+        self.redesignation_drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(crate) fn take_redesignation_drain(
+        &self,
+    ) -> Option<tokio::sync::oneshot::Sender<Option<riffdb_replication::ControlFrontierPosition>>>
+    {
+        self.redesignation_drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     pub(crate) const fn operation_id(&self) -> ContractMigrationOperationId {
@@ -160,6 +220,10 @@ pub(crate) enum ActivationDecision {
     /// attempt (`ADR-0380` decision 1); the receipt stays `Proposed` and
     /// nothing was set.
     Ended,
+    /// Control-plane admission ended or the persisted vote moved away from the
+    /// proposing epoch (`ADR-0380` decision 13): neither withdraw nor activate,
+    /// clear backstops, and release parked callers as admission loss.
+    AdmissionLost,
 }
 
 /// A durably `Activating` attempt whose `C` has not been committed on the
@@ -168,6 +232,67 @@ pub(crate) struct ActivatingOnlineCutover {
     pub(crate) operation_id: ContractMigrationOperationId,
     stage: RedbContractMigrationStage,
     required_projections: Vec<ProjectionId>,
+    /// Present when this activation was triggered by a `Continue`
+    /// re-designation drain (`ADR-0380` decisions 13 and 14): the commit runs
+    /// through `commit_proposed_cutover_for_redesignation` and writes an
+    /// `RDBOMPV1` marker beside the successor so the new-epoch hold arms.
+    redesignation_drain:
+        Option<tokio::sync::oneshot::Sender<Option<riffdb_replication::ControlFrontierPosition>>>,
+    redesignation_marker: Option<riffdb_storage_api::OnlineMigrationPreparedMarkerV1>,
+}
+
+impl ActivatingOnlineCutover {
+    /// Builds an activating cutover for a `Continue` re-designation drain
+    /// (`ADR-0380` decisions 13 and 14): commits `C` from the proposal
+    /// sidecar without requiring `Held(C)` under the old epoch, writes an
+    /// `RDBOMPV1` marker so the successor arms the new-epoch hold, and
+    /// delivers the drained frontier at `C` on `completion` after the swap.
+    pub(crate) fn for_redesignation_drain(
+        proposed: ProposedOnlineCutover,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        completion: tokio::sync::oneshot::Sender<
+            Option<riffdb_replication::ControlFrontierPosition>,
+        >,
+    ) -> Result<Self, ()> {
+        let marker = riffdb_storage_api::OnlineMigrationPreparedMarkerV1::new(
+            proposed.operation_id,
+            lineage,
+            proposed.epoch,
+            proposed.attempt,
+            proposed.composed,
+        )
+        .map_err(|_| ())?;
+        Ok(Self {
+            operation_id: proposed.operation_id,
+            stage: proposed.stage,
+            required_projections: proposed.required_projections,
+            redesignation_drain: Some(completion),
+            redesignation_marker: Some(marker),
+        })
+    }
+
+    pub(crate) fn take_redesignation_completion(
+        &mut self,
+    ) -> Option<tokio::sync::oneshot::Sender<Option<riffdb_replication::ControlFrontierPosition>>>
+    {
+        self.redesignation_drain.take()
+    }
+
+    pub(crate) fn redesignation_frontier(
+        &self,
+    ) -> Option<riffdb_replication::ControlFrontierPosition> {
+        let marker = self.redesignation_marker.as_ref()?;
+        let lineage = marker.lineage();
+        let pos = marker.cutover().position();
+        Some(riffdb_replication::ControlFrontierPosition {
+            leadership_epoch: lineage.leadership_epoch().get(),
+            transaction_sequence: pos.sequence().get(),
+            history_incarnation: lineage.history_incarnation(),
+            history_hash: pos.history_hash(),
+            prepared_cutover: None,
+            handed_off: false,
+        })
+    }
 }
 
 /// Writes `Activating` for a held attempt on the live predecessor
@@ -213,7 +338,10 @@ pub(crate) fn activate_held_cutover(
         attempt,
         predecessor,
         cutover: _,
+        composed: _,
+        epoch,
     } = proposed;
+    let vote_lost = std::sync::atomic::AtomicBool::new(false);
     let sealed = {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         if let Some(cause) = signal.requested() {
@@ -249,6 +377,7 @@ pub(crate) fn activate_held_cutover(
                     !deadline.passed()
                 },
                 || -> Result<(), ()> {
+                    use crate::cutover_report_lock::{ControlReportLock as _, ProcessReportLock};
                     let slot = maintenance_storage.read().map_err(|_| ())?;
                     let maintenance = slot.ordinary_ref().map_err(|_| ())?;
                     let current = maintenance
@@ -260,24 +389,42 @@ pub(crate) fn activate_held_cutover(
                     {
                         return Err(());
                     }
-                    coordinator.seal();
-                    #[cfg(feature = "test-fixtures")]
-                    crate::online_cutover_probe::observe(
-                        crate::online_cutover_probe::OnlineCutoverTestPoint::SealedBeforeActivating,
-                        None,
-                    );
-                    // Amendment 3 item 3: the swap is committed from the
-                    // `Activating` write on, so parked callers wait for the
-                    // release, not the park ceiling.
-                    gate.commit_hold();
-                    let _ =
-                        RedbOnlineMigrationController::activate_cutover(maintenance, operation_id)
-                            .map_err(|_| ())?;
+                    // ADR-0380 decision 13 (annex 4.2): write `Activating`
+                    // only under the report lock while the persisted vote
+                    // still maps to the primary's epoch.
+                    let written = ProcessReportLock::current().with_vote(|vote| -> Result<bool, ()> {
+                        if !vote.may_commit_primary_cutover_at(epoch) {
+                            vote_lost.store(true, std::sync::atomic::Ordering::Release);
+                            return Ok(false);
+                        }
+                        coordinator.seal();
+                        #[cfg(feature = "test-fixtures")]
+                        crate::online_cutover_probe::observe(
+                            crate::online_cutover_probe::OnlineCutoverTestPoint::SealedBeforeActivating,
+                            None,
+                        );
+                        // Amendment 3 item 3: the swap is committed from the
+                        // `Activating` write on, so parked callers wait for
+                        // the release, not the park ceiling.
+                        gate.commit_hold();
+                        let _ = RedbOnlineMigrationController::activate_cutover(
+                            maintenance,
+                            operation_id,
+                        )
+                        .map_err(|_| ())?;
+                        Ok(true)
+                    })?;
+                    if !written {
+                        return Err(());
+                    }
                     Ok(())
                 },
             )
             .map_err(|_| ())?
     };
+    if vote_lost.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(ActivationDecision::AdmissionLost);
+    }
     match sealed {
         CutoverSealOutcome::TailMoved => Ok(ActivationDecision::Ended),
         CutoverSealOutcome::Late => Ok(ActivationDecision::Withdraw(
@@ -295,6 +442,8 @@ pub(crate) fn activate_held_cutover(
                     operation_id,
                     stage,
                     required_projections,
+                    redesignation_drain: None,
+                    redesignation_marker: None,
                 },
             )))
         }
@@ -317,17 +466,37 @@ pub(crate) fn commit_activated_cutover_on_stage(
         operation_id,
         stage,
         required_projections,
+        redesignation_drain: _,
+        redesignation_marker,
     } = activating;
     {
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
-        let _ = RedbOnlineMigrationController::commit_activated_cutover(
-            maintenance,
-            &stage,
-            operation_id,
-            &required_projections,
-        )
-        .map_err(|_| ())?;
+        if let Some(marker) = redesignation_marker {
+            let _ = RedbOnlineMigrationController::commit_proposed_cutover_for_redesignation(
+                maintenance,
+                &stage,
+                operation_id,
+                &required_projections,
+            )
+            .map_err(|_| ())?;
+            // Persist the `RDBOMPV1` prepared marker beside the database file
+            // so the reopened successor arms the new-epoch activation hold
+            // until `min(K, |S|)` hold `C` (`ADR-0380` decision 14).
+            riffdb_storage_redb::write_follower_prepared_marker_durably(
+                maintenance.configured_database_file(),
+                &marker,
+            )
+            .map_err(|_| ())?;
+        } else {
+            let _ = RedbOnlineMigrationController::commit_activated_cutover(
+                maintenance,
+                &stage,
+                operation_id,
+                &required_projections,
+            )
+            .map_err(|_| ())?;
+        }
     }
     stage.checkpoint_for_cutover().map_err(|_| ())?;
     drop(stage);
@@ -421,7 +590,8 @@ pub(crate) fn withdraw_proposed_cutover(
         let after = match cause {
             CutoverWithdrawalCause::Superseded
             | CutoverWithdrawalCause::Deadline
-            | CutoverWithdrawalCause::PrepareRefused => maintenance
+            | CutoverWithdrawalCause::PrepareRefused
+            | CutoverWithdrawalCause::MembershipChange => maintenance
                 .read_online_contract_migration_receipt(operation_id)
                 .map_err(|_| ())?
                 .ok_or(())?,

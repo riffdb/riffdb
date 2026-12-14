@@ -35,6 +35,10 @@ message StoredPromotionAdministrationV2 {
   // the fact that minted the incarnation: the catalog origin or cut fact, or
   // the inheritance fact of the restore or promotion that minted it.
   optional StoredSourceInheritanceAdministrationV1.OriginReference incarnation_fact = 17;
+  // ADR-0380 decision 15: held cutover dropped by an accepted-loss promotion
+  // (empty when none was dropped).
+  bytes dropped_cutover_operation_id = 19;
+  bytes dropped_cutover_candidate_bundle_hash = 20;
 
   // ADR-0405 decision 1: the committed Fork designation of the promoted
   // node. Its epoch is published_epoch and its anchor source_history's tail.

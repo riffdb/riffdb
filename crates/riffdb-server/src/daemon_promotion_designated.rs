@@ -45,6 +45,168 @@ pub(crate) fn designation_ingress(principal: &AuditPrincipalV1) -> ServiceIngres
     }
 }
 
+/// Commits `C` from a durable `RDBOMPV1` prepared marker on a closed follower
+/// store, checkpoints the stage, and renames it over `db_path` while retaining
+/// the prepared marker (`ADR-0380` decision 14: a crash before designation
+/// restarts silent-at-`C`, and the promoted primary arms its new-epoch
+/// activation hold until `min(K, |S|)` hold `C`).
+pub(super) fn commit_follower_prepared_marker_closed(
+    db_path: &std::path::Path,
+    inputs: riffdb_storage_api::StartupValidationInputs,
+    marker: &riffdb_storage_api::OnlineMigrationPreparedMarkerV1,
+) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, Failure> {
+    let checked = crate::startup::open_redb_follower_startup(db_path, inputs)
+        .map_err(|_| Failure::ValidationFailed)?;
+    let current_pos = checked
+        .applier
+        .durable_position()
+        .map_err(|_| Failure::StorageUnavailable)?;
+    if current_pos.sequence() >= marker.cutover().position().sequence() {
+        checked.applier.close().map_err(|_| Failure::DrainFailed)?;
+        return Ok(current_pos);
+    }
+    let prepare = checked
+        .applier
+        .read_online_migration_prepare_sync(marker.operation_id())
+        .map_err(|_| Failure::StorageUnavailable)?
+        .ok_or(Failure::ValidationFailed)?;
+    checked.applier.close().map_err(|_| Failure::DrainFailed)?;
+
+    let (stage_path, resolved_anchor) =
+        riffdb_storage_redb::try_resume_follower_online_migration_stage(db_path, &prepare)
+            .map_err(|_| Failure::StorageUnavailable)?
+            .ok_or(Failure::ValidationFailed)?;
+    let store = riffdb_storage_redb::RedbFollowerStore::open(&stage_path)
+        .map_err(|_| Failure::StorageUnavailable)?;
+    let stage = riffdb_storage_redb::RedbContractMigrationStage::open_follower_online(
+        store,
+        &prepare,
+        resolved_anchor,
+    )
+    .map_err(|_| Failure::ValidationFailed)?;
+    let required = stage
+        .durable_online_journal()
+        .map_err(|_| Failure::StorageUnavailable)?
+        .ok_or(Failure::ValidationFailed)?
+        .required_projections()
+        .to_vec();
+    let reached = stage
+        .commit_prepared_follower_cutover_closed(db_path, &required, marker)
+        .map_err(|_| Failure::ValidationFailed)?;
+    stage
+        .checkpoint_for_cutover()
+        .map_err(|_| Failure::StorageUnavailable)?;
+    drop(stage);
+    riffdb_storage_redb::publish_follower_online_migration_stage(db_path, marker.operation_id())
+        .map_err(|_| Failure::StorageUnavailable)?;
+    Ok(reached)
+}
+
+/// Executes a prepared designee's pre-designation drain (`ADR-0380` decision
+/// 14, `ADR-0387` annex 4.2 / U11): stops the live follower, commits `C` from
+/// its durable `RDBOMPV1` marker, renames (retaining the marker), restarts the
+/// follower silent-at-`C`, and reports the drained frontier at `C`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drain_prepared_cutover(
+    config: &ServerConfig,
+    database_index: usize,
+    completion: tokio::sync::oneshot::Sender<Option<riffdb_replication::ControlFrontierPosition>>,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    graphs: &mut [MultiDatabaseGraph],
+) -> Result<bool, DaemonError> {
+    let generation = graphs
+        .get_mut(database_index)
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    if generation.deprovisioned || generation.follower.is_none() {
+        let _ = completion.send(None);
+        return Ok(false);
+    }
+    let database = config
+        .databases()
+        .iter()
+        .find(|db| db.alias() == &generation.alias)
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let path = database.database_path().to_path_buf();
+    let Some(marker) = riffdb_storage_redb::read_active_follower_prepared_marker(&path)
+        .ok()
+        .flatten()
+    else {
+        let _ = completion.send(None);
+        return Ok(false);
+    };
+    let Ok(prepared) = GenerationInputs::load(config) else {
+        let _ = completion.send(None);
+        return Ok(false);
+    };
+    // Take the follower offline so its `.redb` file lock is released before
+    // committing `C` on the stage and renaming over the store.
+    generation.lifecycle.stop();
+    let (initializing, _activator, issuer) = RiffDbService::begin_initialization();
+    let offline = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        initializing,
+        issuer,
+        RuntimeRoutingState::new(),
+        generation.maintenance_lifecycle.clone(),
+    ));
+    let _ = routes.replace(&generation.alias, offline.clone());
+    generation.lifecycle = offline;
+    if let Some(hosted) = hosted_mcp {
+        let _ = hosted.suspend(&generation.alias);
+    }
+    if let Some(hosted) = hosted_http {
+        let _ = hosted.suspend(&generation.alias);
+    }
+    let Some(follower) = generation.follower.take() else {
+        let _ = completion.send(None);
+        return Ok(false);
+    };
+    if follower.shutdown().await.is_err() {
+        let _ = completion.send(None);
+        return Err(DaemonError::MaintenanceDriver);
+    }
+
+    let drain_path = path.clone();
+    let inputs = prepared.startup_inputs.clone();
+    let marker_clone = marker.clone();
+    let drained = tokio::task::spawn_blocking(move || {
+        commit_follower_prepared_marker_closed(&drain_path, inputs, &marker_clone)
+    })
+    .await
+    .map_err(|_| DaemonError::MaintenanceDriver)?;
+
+    // Restart the follower over the store (now at `C` with marker retained ->
+    // silent-at-`C`, refusing all application reads until designated and held).
+    if let Err(error) = restore_follower(
+        config,
+        database,
+        generation,
+        routes,
+        hosted_mcp,
+        hosted_http,
+    )
+    .await
+    {
+        let _ = completion.send(None);
+        return Err(error);
+    }
+    let Ok(cutover_point) = drained else {
+        let _ = completion.send(None);
+        return Ok(false);
+    };
+    let lineage = marker.lineage();
+    let _ = completion.send(Some(riffdb_replication::ControlFrontierPosition {
+        leadership_epoch: lineage.leadership_epoch().get(),
+        transaction_sequence: cutover_point.sequence().get(),
+        history_incarnation: lineage.history_incarnation(),
+        history_hash: cutover_point.history_hash(),
+        prepared_cutover: None,
+        handed_off: false,
+    }));
+    Ok(false)
+}
+
 /// Runs one designation promotion and completes `completion` with whether
 /// the cutover committed and the primary graph was installed. True means a
 /// new source graph was installed; a refusal before drain leaves the
@@ -169,6 +331,14 @@ pub(crate) async fn restore_follower(
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .clone();
+    // Ensure any background online migration worker from a deposed primary
+    // generation has exited and dropped its `RedbSharedPorts` before opening
+    // the store in follower mode.
+    let stop_maint = maintenance.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        stop_maint.stop_any_online_worker(std::time::Duration::from_secs(10))
+    })
+    .await;
     let (promotion, promotion_receiver) = PromotionController::channel();
     let (initializing, activator, issuer) = RiffDbService::begin_initialization();
     let routing = RuntimeRoutingState::new();
@@ -205,6 +375,7 @@ pub(crate) async fn restore_follower(
         }
         _ => DaemonError::MaintenanceDriver,
     })?;
+    generation.generation = generation.generation.saturating_add(1);
     generation.follower = Some(started);
     generation._promotion = Some(promotion);
     generation.promotion_receiver = Some(promotion_receiver);
@@ -425,6 +596,7 @@ async fn execute(
         recovery,
         prepared,
         maintenance,
+        None,
     )
     .await
     .map(drop)

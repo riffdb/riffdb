@@ -1144,7 +1144,7 @@ pub const OPERATIONS: [OperationDeclaration; 67] = [
             IdempotentMutation,
             OperatorProtected,
             OPERATOR_AUDIENCE,
-            Write
+            Control
         )
     },
 ];

@@ -10,9 +10,9 @@
 //! Who counts is a [`CutoverCountingSets`]. Without an ADR-0387 control
 //! plane the counting set is the registered followers
 //! ([`RegisteredFollowerCountingSets`]). Under a control plane the counting
-//! sets are the voter configurations in effect at the primary's epoch; WP-959
-//! supplies them, and until it does [`PendingControlPlaneCountingSets`]
-//! reports none, so a quorum primary under a control plane never proposes.
+//! sets are the voter configurations in effect at the primary's epoch
+//! ([`ControlPlaneCountingSets`]), each excluding the primary and never
+//! counting learners.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -228,14 +228,61 @@ impl CutoverCountingSets for RegisteredFollowerCountingSets {
     }
 }
 
-/// Under an ADR-0387 control plane, until WP-959 supplies the voter
-/// configurations: no counting set is known, so nothing is ready or held.
+/// Under an ADR-0387 control plane: each voter configuration in effect at the
+/// primary's epoch (one configuration, each half of a joint one, and from the
+/// start of a voter-removal barrier the current and proposed ones), each
+/// excluding the primary; learners never count (`ADR-0380` decision 1).
+pub(crate) struct ControlPlaneCountingSets;
+
+impl CutoverCountingSets for ControlPlaneCountingSets {
+    fn counting_sets(&self) -> Option<Vec<CountingSet>> {
+        let specs = crate::control_plane_host::cutover_counting_sets()?;
+        Some(
+            specs
+                .into_iter()
+                .map(|spec| CountingSet {
+                    size: spec.size,
+                    members: Some(spec.members),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Test-only counting set that always reports unknown (`None`), proving
+/// fail-closed behavior.
+#[cfg(test)]
 pub(crate) struct PendingControlPlaneCountingSets;
 
+#[cfg(test)]
 impl CutoverCountingSets for PendingControlPlaneCountingSets {
     fn counting_sets(&self) -> Option<Vec<CountingSet>> {
         None
     }
+}
+
+/// The effective cutover mode and counting sets for one leadership epoch
+/// (`ADR-0380` decisions 1 and 13).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum EpochCutoverMode {
+    /// Local acknowledgement governs this epoch: `Held(C)` is immediate.
+    Local,
+    /// Quorum acknowledgement governs this epoch with epoch-bound `k` and
+    /// counting sets.
+    Quorum {
+        k: NonZeroU32,
+        sets: Vec<CountingSet>,
+    },
+    /// Designation policy or counting sets are unavailable (fail closed).
+    Unavailable,
+}
+
+/// A composed proposed `C` frame shipped once after `P` to caught-up followers
+/// while the receipt is `Proposed` (`ADR-0380` decision 8).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProposedCutoverFrame {
+    pub(crate) binding: ProposalBinding,
+    pub(crate) frame_bytes: Vec<u8>,
 }
 
 /// The quorum policy of the primary's epoch: `K` and the voter restriction,
@@ -303,6 +350,10 @@ pub(crate) struct CutoverQuorum {
     /// decisions 5 and 8).
     hold_rows: Arc<HoldRowGate>,
     changed: tokio::sync::watch::Sender<u64>,
+    /// The active composed `C` frame while `Proposed`, watched by open
+    /// follower streams so caught-up followers receive `C` promptly
+    /// (`ADR-0380` decision 8). Cleared on withdrawal or `Activating`.
+    proposed_frame: tokio::sync::watch::Sender<Option<ProposedCutoverFrame>>,
     held: tokio::sync::watch::Sender<Option<CutoverAttemptV1>>,
     /// Streams watching for the held notice that have not ended yet; a
     /// stream ends right after it hands the notice to its transport.
@@ -311,6 +362,12 @@ pub(crate) struct CutoverQuorum {
     /// composition, for the readiness lag fixture's health read (`ADR-0413`
     /// Amendment 1 decision 5).
     acknowledged_points: std::sync::OnceLock<Arc<crate::replication_source::AcknowledgedPoints>>,
+    /// Under a control plane, reads the replicated policy of this node's own
+    /// applied designation at an epoch (`ADR-0380` decision 1, annex 4.8).
+    designation_policy: std::sync::OnceLock<crate::control_plane_host::DesignationPolicy>,
+    /// True while this primary is under a new-epoch unheld-`C` activation hold
+    /// (`ADR-0380` decision 14) and has not yet announced `CutoverHeld`.
+    unheld_cutover_active: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for CutoverQuorum {
@@ -340,10 +397,33 @@ impl CutoverQuorum {
             proposal: Mutex::new(None),
             hold_rows: HoldRowGate::new(),
             changed: tokio::sync::watch::channel(0).0,
+            proposed_frame: tokio::sync::watch::channel(None).0,
             held: tokio::sync::watch::channel(None).0,
             held_streams: Arc::new(tokio::sync::watch::channel(0).0),
             acknowledged_points: std::sync::OnceLock::new(),
+            designation_policy: std::sync::OnceLock::new(),
+            unheld_cutover_active: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn set_unheld_cutover_active(&self, active: bool) {
+        self.unheld_cutover_active
+            .store(active, std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub(crate) fn is_unheld_cutover_active(&self) -> bool {
+        self.unheld_cutover_active
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Binds the control plane's epoch-bound designation policy once, at
+    /// composition (`ADR-0380` decision 1).
+    pub(crate) fn bind_designation_policy(
+        &self,
+        policy: crate::control_plane_host::DesignationPolicy,
+    ) {
+        let _ = self.designation_policy.set(policy);
     }
 
     /// The counting sets of this process's configuration.
@@ -352,10 +432,60 @@ impl CutoverQuorum {
         voters: Option<crate::control_plane_host::VoterPopulation>,
     ) -> Box<dyn CutoverCountingSets> {
         if crate::control_plane_host::hosted() {
-            Box::new(PendingControlPlaneCountingSets)
+            Box::new(ControlPlaneCountingSets)
         } else {
             Box::new(RegisteredFollowerCountingSets::new(ports, voters))
         }
+    }
+
+    /// Resolves the effective cutover mode (`Local`, `Quorum { k, sets }`, or
+    /// `Unavailable`) for `epoch` (`ADR-0380` decisions 1 and 13).
+    pub(crate) fn epoch_mode(&self, epoch: u64) -> EpochCutoverMode {
+        let k = if let Some(policy_fn) = self.designation_policy.get() {
+            let Some(epoch) = riffdb_types::LeadershipEpochV1::new(epoch) else {
+                return EpochCutoverMode::Unavailable;
+            };
+            let Some(policy) = policy_fn(epoch) else {
+                return EpochCutoverMode::Unavailable;
+            };
+            match policy.mode {
+                riffdb_storage_api::control_store::ControlAcknowledgementModeV1::Local => {
+                    return EpochCutoverMode::Local;
+                }
+                riffdb_storage_api::control_store::ControlAcknowledgementModeV1::Quorum => {
+                    let Some(k) = NonZeroU32::new(policy.acknowledgement_count) else {
+                        return EpochCutoverMode::Unavailable;
+                    };
+                    k
+                }
+            }
+        } else {
+            self.policy.k
+        };
+        let Some(sets) = self.counting.counting_sets() else {
+            return EpochCutoverMode::Unavailable;
+        };
+        EpochCutoverMode::Quorum { k, sets }
+    }
+
+    /// Whether `epoch` is governed by local acknowledgement under a control
+    /// plane, in which case `Held(C)` is immediate (`ADR-0380` decision 13).
+    pub(crate) fn is_local_at_epoch(&self, epoch: u64) -> bool {
+        matches!(self.epoch_mode(epoch), EpochCutoverMode::Local)
+    }
+
+    /// Publishes or clears the composed `C` frame while `Proposed` (`ADR-0380`
+    /// decision 8). Open follower streams watch this channel and ship `C` once
+    /// after `P`.
+    pub(crate) fn publish_proposed_frame(&self, frame: Option<ProposedCutoverFrame>) {
+        self.proposed_frame.send_replace(frame);
+    }
+
+    /// Watches the active proposed `C` frame for open follower streams.
+    pub(crate) fn subscribe_proposed_frame(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ProposedCutoverFrame>> {
+        self.proposed_frame.subscribe()
     }
 
     pub(crate) const fn policy(&self) -> &CutoverQuorumPolicy {
@@ -398,11 +528,13 @@ impl CutoverQuorum {
         reports: CutoverStreamReportsV1,
         now: Instant,
     ) {
-        if self
-            .policy
-            .voters
-            .as_ref()
-            .is_some_and(|population| !population().iter().any(|voter| *voter.as_bytes() == hold))
+        // Under a control plane, counting sets are read dynamically from the
+        // applied voter configurations, so every registered follower open is
+        // recorded and filtered at evaluation time (`ADR-0380` decision 1).
+        if self.designation_policy.get().is_none()
+            && self.policy.voters.as_ref().is_some_and(|population| {
+                !population().iter().any(|voter| *voter.as_bytes() == hold)
+            })
         {
             return;
         }
@@ -506,8 +638,18 @@ impl CutoverQuorum {
         now: Instant,
         within_bytes: &dyn Fn(ChangelogHistoryPointV3) -> bool,
     ) -> bool {
-        let Some(sets) = self.counting.counting_sets() else {
+        // ADR-0380 decisions 2 and 13: a proposal starts only when membership
+        // is a single configuration with no barrier, joint phase, or voter
+        // change in flight.
+        if self.designation_policy.get().is_some()
+            && crate::control_plane_host::membership_change_in_flight()
+        {
             return false;
+        }
+        let (k, sets) = match self.epoch_mode(epoch) {
+            EpochCutoverMode::Local => return true,
+            EpochCutoverMode::Unavailable => return false,
+            EpochCutoverMode::Quorum { k, sets } => (k, sets),
         };
         let reports = self.live_reports(now);
         sets.iter().all(|set| {
@@ -519,7 +661,7 @@ impl CutoverQuorum {
                         && within_bytes(report.acknowledged)
                 })
                 .count()
-                >= activation_threshold(self.policy.k, set.size)
+                >= activation_threshold(k, set.size)
         })
     }
 
@@ -542,8 +684,10 @@ impl CutoverQuorum {
     /// reports on the successor's lineage, which only exists once the
     /// cutover is held, so before activation only prepared reports count.
     pub(crate) fn held_state(&self, binding: &ProposalBinding, now: Instant) -> HeldState {
-        let Some(sets) = self.counting.counting_sets() else {
-            return HeldState::Waiting;
+        let (k, sets) = match self.epoch_mode(binding.epoch) {
+            EpochCutoverMode::Local => return HeldState::Held,
+            EpochCutoverMode::Unavailable => return HeldState::Waiting,
+            EpochCutoverMode::Quorum { k, sets } => (k, sets),
         };
         let reports = self.live_reports(now);
         if reports.iter().any(|(hold, report)| {
@@ -556,7 +700,7 @@ impl CutoverQuorum {
                 .iter()
                 .filter(|(hold, report)| set.admits(hold) && Self::is_prepared(report, binding))
                 .count()
-                >= activation_threshold(self.policy.k, set.size)
+                >= activation_threshold(k, set.size)
         });
         if held {
             HeldState::Held
@@ -619,7 +763,11 @@ impl CutoverQuorum {
     }
 
     /// Publishes the attempt the primary is proposing, for the status counts.
+    /// Clearing the proposal also stops open streams from shipping `C`.
     pub(crate) fn set_proposal(&self, binding: Option<ProposalBinding>) {
+        if binding.is_none() {
+            self.proposed_frame.send_replace(None);
+        }
         *self.proposal.lock().unwrap_or_else(PoisonError::into_inner) = binding;
     }
 
@@ -632,12 +780,25 @@ impl CutoverQuorum {
         head: Option<ChangelogHistoryPointV3>,
         now: Instant,
     ) -> CutoverQuorumCounts {
-        let Some(sets) = self.counting.counting_sets() else {
-            return CutoverQuorumCounts::default();
-        };
-        let reports = self.live_reports(now);
-        let counted = |hold: &[u8; 16]| sets.iter().any(|set| set.admits(hold));
         let proposal = *self.proposal.lock().unwrap_or_else(PoisonError::into_inner);
+        let reports = self.live_reports(now);
+        let epoch_hint = proposal
+            .map(|binding| binding.epoch)
+            .or_else(|| reports.iter().map(|(_, report)| report.epoch).max());
+        let (k, sets) = if let Some(epoch) = epoch_hint {
+            match self.epoch_mode(epoch) {
+                EpochCutoverMode::Quorum { k, sets } => (k, sets),
+                EpochCutoverMode::Local | EpochCutoverMode::Unavailable => {
+                    return CutoverQuorumCounts::default();
+                }
+            }
+        } else {
+            let Some(sets) = self.counting.counting_sets() else {
+                return CutoverQuorumCounts::default();
+            };
+            (self.policy.k, sets)
+        };
+        let counted = |hold: &[u8; 16]| sets.iter().any(|set| set.admits(hold));
         let stage_ready = head.map_or(0, |head| {
             reports
                 .iter()
@@ -656,7 +817,7 @@ impl CutoverQuorum {
             });
         let required = sets
             .iter()
-            .map(|set| activation_threshold(self.policy.k, set.size))
+            .map(|set| activation_threshold(k, set.size))
             .max()
             .unwrap_or(0);
         let clamp = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
@@ -667,16 +828,57 @@ impl CutoverQuorum {
         }
     }
 
+    /// Watches report-table updates (used by the new-epoch unheld-`C`
+    /// activation hold to observe prepared markers arriving without stage
+    /// readiness, `ADR-0380` decision 14).
+    pub(crate) fn subscribe_changed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Returns the hold IDs of live members that reported a prepared marker
+    /// matching `attempt` under `epoch` (without requiring stage readiness,
+    /// `ADR-0380` decision 14).
+    pub(crate) fn prepared_members_at_epoch(
+        &self,
+        attempt: CutoverAttemptV1,
+        epoch: u64,
+        now: Instant,
+    ) -> Vec<[u8; 16]> {
+        self.live_reports(now)
+            .into_iter()
+            .filter_map(|(hold, report)| {
+                (report.epoch == epoch && report.reports.prepared == Some(attempt)).then_some(hold)
+            })
+            .collect()
+    }
+
     /// Announces that the primary holds `attempt` and is activating it: every
     /// open stream sends the held notice and ships no further frame
     /// (`ADR-0380` decision 10).
     pub(crate) fn announce_held(&self, attempt: CutoverAttemptV1) {
+        self.proposed_frame.send_replace(None);
         self.held.send_replace(Some(attempt));
     }
 
     /// The held notice, watched by every open stream.
     pub(crate) fn subscribe_held(&self) -> tokio::sync::watch::Receiver<Option<CutoverAttemptV1>> {
         self.held.subscribe()
+    }
+
+    /// Whether `point` is the exact cutover position `C` of an announced held
+    /// cutover (`ADR-0380` decision 10). A follower that received `cutover_held`
+    /// and swapped its stage to `C` before the primary finishes swapping its
+    /// own store may reopen at `C` against the still-closing predecessor (`P`);
+    /// answering retryable `Unavailable` instead of fatal `InvalidPosition`
+    /// lets it reconnect once the successor installs.
+    pub(crate) fn is_announced_held_cutover_point(
+        &self,
+        point: riffdb_storage_api::ChangelogHistoryPointV3,
+    ) -> bool {
+        self.held.borrow().is_some_and(|attempt| {
+            point.sequence().get() == attempt.cutover_sequence.get()
+                && point.history_hash() == attempt.cutover_history_hash
+        })
     }
 
     /// Counts one open stream until the guard drops, so the swap can wait for

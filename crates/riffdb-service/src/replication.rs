@@ -25,7 +25,8 @@ pub use progress::{ReplicationFrame, ReplicationSourceHead};
 #[path = "replication_statistics.rs"]
 mod statistics;
 pub use riffdb_auth::{
-    ChangelogHistoryPointV3, PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1,
+    ChangelogHistoryPointV3, HeldCutoverV1, PrimaryFenceRequestV1, PrimaryFenceSourceEvidenceV1,
+    PrimaryFenceSourceEvidenceV2,
 };
 pub use statistics::{ReplicationRole, ReplicationStatistics};
 
@@ -124,7 +125,7 @@ pub enum ReplicationPhase {
 #[derive(Clone, Eq, PartialEq)]
 pub enum ReplicationItem {
     /// One checked observation. This is not authenticated promotion proof.
-    FenceEvidence(Box<PrimaryFenceSourceEvidenceV1>),
+    FenceEvidence(Box<PrimaryFenceSourceEvidenceV2>),
     /// Complete checksummed V3 tail frame.
     Frame(ReplicationFrame),
     /// Exact checksummed V1 bootstrap manifest, with the sender's current
@@ -150,10 +151,14 @@ impl ReplicationItem {
     fn bounded(&self) -> bool {
         if let Self::FenceEvidence(evidence) = self {
             // The existing fence envelope is bounded; four fixed-width positions
-            // plus its wire framing fit the separately enforced 2048-byte item.
+            // plus the optional held-cutover envelope fit the 2048-byte item.
             return evidence
+                .evidence()
                 .encode_fence_record()
-                .is_ok_and(|bytes| bytes.len() <= 1536);
+                .is_ok_and(|bytes| bytes.len() <= 1536)
+                && evidence
+                    .encode_held_cutover_envelope()
+                    .is_ok_and(|bytes| bytes.len() <= 256);
         }
         let (bytes, limit) = match self {
             Self::FenceEvidence(_) => return false,
@@ -232,7 +237,7 @@ pub trait ReplicationSourcePort: Send + Sync {
         &self,
         _request: PrimaryFenceRequestV1,
         _applied: ChangelogHistoryPointV3,
-    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV1> {
+    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV2> {
         Box::pin(async { Err(ReplicationFailure::Unavailable) })
     }
 
@@ -295,7 +300,7 @@ pub trait ReplicationApplication: Send + Sync {
         _context: RequestContext,
         _request: PrimaryFenceRequestV1,
         _applied: ChangelogHistoryPointV3,
-    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV1> {
+    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV2> {
         Box::pin(async { Err(ReplicationFailure::Unavailable) })
     }
 
@@ -341,7 +346,7 @@ impl ReplicationApplication for ReplicationService {
         context: RequestContext,
         request: PrimaryFenceRequestV1,
         applied: ChangelogHistoryPointV3,
-    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV1> {
+    ) -> ReplicationFuture<'_, PrimaryFenceSourceEvidenceV2> {
         let service = self.owner.inner.clone();
         let source = self.source.clone();
         audit::submit(
@@ -569,10 +574,10 @@ impl Emission {
             (
                 Self::FenceEvidence(request, applied),
                 Some(ReplicationItem::FenceEvidence(evidence)),
-            ) if evidence.fence().target() == request.target()
-                && evidence.fence().operation_id() == request.operation_id()
-                && evidence.fence().generation() == request.generation()
-                && evidence.applied() == *applied =>
+            ) if evidence.evidence().fence().target() == request.target()
+                && evidence.evidence().fence().operation_id() == request.operation_id()
+                && evidence.evidence().fence().generation() == request.generation()
+                && evidence.evidence().applied() == *applied =>
             {
                 *self = Self::FenceEnd;
                 true

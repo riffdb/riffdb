@@ -405,6 +405,9 @@ fn retire_primary_sidecars(parent: &PinnedDirectory, path: &Path) -> Result<(), 
     for name in names {
         let _ = parent.remove_file_if_present(&name)?;
     }
+    crate::maintenance::store::online_migration_store::discard_deposed_primary_stage_files_beside(
+        path,
+    )?;
     parent.sync()
 }
 

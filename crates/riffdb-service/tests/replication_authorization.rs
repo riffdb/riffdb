@@ -766,7 +766,7 @@ impl ReplicationService {
         principal: AuthenticatedPrincipal,
         request: riffdb_auth::PrimaryFenceRequestV1,
         applied: riffdb_auth::ChangelogHistoryPointV3,
-    ) -> ReplicationFuture<'_, riffdb_auth::PrimaryFenceSourceEvidenceV1> {
+    ) -> ReplicationFuture<'_, riffdb_auth::PrimaryFenceSourceEvidenceV2> {
         self.service
             .primary_fence_source_evidence(self.context(principal), request, applied)
     }

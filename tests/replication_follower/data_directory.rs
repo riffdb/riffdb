@@ -308,6 +308,7 @@ async fn promoted_follower_role_state() -> Vec<u8> {
                 target: Some(target),
                 registration_generation: registered.registration_generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

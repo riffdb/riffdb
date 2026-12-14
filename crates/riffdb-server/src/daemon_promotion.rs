@@ -51,6 +51,18 @@ pub(super) async fn run(
             )
             .await;
         }
+        PromotionTrigger::DrainPreparedCutover { completion } => {
+            return designated::drain_prepared_cutover(
+                config,
+                database_index,
+                completion,
+                routes,
+                hosted_mcp,
+                hosted_http,
+                graphs,
+            )
+            .await;
+        }
         explicit => explicit,
     };
     let generation = graphs
@@ -189,6 +201,9 @@ pub(super) async fn run(
                 Ok(false) if failure == Failure::AuthorizationDenied => {
                     FollowerPromotionPortError::AuthorizationDenied
                 }
+                Ok(false) if failure == Failure::HeldCutoverLossNotAccepted => {
+                    FollowerPromotionPortError::HeldCutoverLossNotAccepted
+                }
                 Ok(false) => FollowerPromotionPortError::Unavailable,
             };
             completion.complete(Err(reply));
@@ -279,9 +294,9 @@ async fn execute(
             _ => Failure::FenceInvalid,
         })?
         .into_evidence();
-        if request.lossless_switchover() && !lossless_fence_applied(&initial) {
-            let observed_seq = initial.fence().observed().sequence();
-            let fence_admin_seq = initial.fence().administration_sequence();
+        if request.lossless_switchover() && !lossless_fence_applied(initial.evidence()) {
+            let observed_seq = initial.evidence().fence().observed().sequence();
+            let fence_admin_seq = initial.evidence().fence().administration_sequence();
             let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             while tokio::time::Instant::now() < catchup_deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -312,28 +327,77 @@ async fn execute(
         Ok::<_, Failure>((peer, initial))
     }
     .await?;
-    if frozen
-        .as_ref()
-        .is_some_and(|s| s.evidence().primary_fence().map(|f| f.fence()) != Some(initial.fence()))
-    {
+    if frozen.as_ref().is_some_and(|s| {
+        s.evidence().primary_fence().map(|f| f.fence()) != Some(initial.evidence().fence())
+    }) {
         return Err(Failure::FenceInvalid);
     }
-    if request.lossless_switchover() && !lossless_fence_applied(&initial) {
+    if request.lossless_switchover() && !lossless_fence_applied(initial.evidence()) {
         return Err(Failure::FenceUnavailable);
     }
+    // ADR-0380 decisions 14 and 15 (without a control plane): if the fenced
+    // primary reports a latest held cutover that this follower has neither
+    // applied nor prepared at `before`, refuse with
+    // `HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless `accept_cutover_loss_operation_id`
+    // explicitly names that operation.
+    let db_path = database.database_path().to_path_buf();
+    let prepared_marker = riffdb_storage_redb::read_active_follower_prepared_marker(&db_path)
+        .map_err(|_| Failure::StorageUnavailable)?;
+    let matching_prepared_marker = prepared_marker.filter(|marker| {
+        marker.lineage() == before_history.lineage()
+            && marker.cutover().predecessor() == before
+            && marker.cutover().position().sequence()
+                <= initial.evidence().source_history().tail().sequence()
+    });
+    let dropped_cutover_op = if let Some(held) = initial.latest_held_cutover() {
+        let already_applied = before.sequence() >= held.cutover().sequence();
+        let is_prepared = matching_prepared_marker.as_ref().is_some_and(|marker| {
+            marker.operation_id() == held.operation_id()
+                && marker.attempt() == held.attempt()
+                && marker.cutover().position() == held.cutover()
+        });
+        if !already_applied && !is_prepared {
+            if request.accept_cutover_loss_operation_id() != Some(held.operation_id()) {
+                return Err(Failure::HeldCutoverLossNotAccepted);
+            }
+            Some(held.operation_id())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // The designated epoch is checked before drain, so a node the
     // designation does not name is refused with its follower intact; the
     // selection checks it again against the final proof.
     if frozen.is_none() {
-        designated_epoch(initial.fence().lineage().leadership_epoch())?;
+        designated_epoch(initial.evidence().fence().lineage().leadership_epoch())?;
     }
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
     let path = database.database_path().to_path_buf();
     let inputs = prepared.startup_inputs.clone();
     let capability = authorization.principal().capability_id();
-    let (state, current) = tokio::task::spawn_blocking(move || {
+    let (state, current, dropped_cutover) = tokio::task::spawn_blocking(move || {
+        // ADR-0380 decision 14: without a control plane, a prepared
+        // direct-fence promotion target commits `C` from its durable marker
+        // before promoting (retaining the marker so the promoted primary arms
+        // its new-epoch activation hold until `min(K, |S|)` hold `C`).
+        if let Some(marker) = matching_prepared_marker {
+            designated::commit_follower_prepared_marker_closed(&path, inputs.clone(), &marker)?;
+        }
         let checked = crate::startup::open_redb_follower_startup(&path, inputs)
             .map_err(|_| Failure::ValidationFailed)?;
+        let dropped_cutover = if let Some(op_id) = dropped_cutover_op {
+            let candidate_hash = checked
+                .applier
+                .read_online_migration_prepare_sync(op_id)
+                .map_err(|_| Failure::StorageUnavailable)?
+                .map(|prepare| prepare.artifacts().candidate());
+            Some((op_id, candidate_hash))
+        } else {
+            None
+        };
         let (_, state, snapshot) = checked
             .applier
             .capture_read_progress_snapshot()
@@ -343,7 +407,7 @@ async fn execute(
             .map_err(|_| Failure::StorageUnavailable)?;
         drop(snapshot);
         checked.applier.close().map_err(|_| Failure::DrainFailed)?;
-        Ok::<_, Failure>((state, current))
+        Ok::<_, Failure>((state, current, dropped_cutover))
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
@@ -356,14 +420,14 @@ async fn execute(
     .map_err(|_| Failure::FenceUnavailable)?
     .map_err(|_| Failure::FenceInvalid)?
     .into_evidence();
-    if final_proof.fence() != initial.fence() {
+    if final_proof.evidence().fence() != initial.evidence().fence() {
         return Err(Failure::FenceInvalid);
     }
     let selection = match frozen {
         Some(selected) => {
             if selected.applied() != applied
                 || selected.evidence().primary_fence().map(|f| f.fence())
-                    != Some(final_proof.fence())
+                    != Some(final_proof.evidence().fence())
             {
                 return Err(Failure::FenceInvalid);
             }
@@ -372,8 +436,9 @@ async fn execute(
             selected
         }
         None => {
-            let epoch = designated_epoch(final_proof.fence().lineage().leadership_epoch())?;
-            Selection::new(request, state, final_proof, epoch)
+            let epoch =
+                designated_epoch(final_proof.evidence().fence().lineage().leadership_epoch())?;
+            Selection::new(request, state, final_proof.evidence().clone(), epoch)
                 .map_err(|_| Failure::CounterExhausted)?
         }
     };
@@ -422,6 +487,7 @@ async fn execute(
         recovery,
         prepared,
         maintenance,
+        dropped_cutover,
     )
     .await?;
     let mut result = PromoteFollowerResult::from_committed_record(&record, false)
@@ -501,6 +567,10 @@ async fn cut_over(
     recovery: &MaintenanceRecoveryController,
     prepared: GenerationInputs,
     maintenance: MaintenanceController,
+    dropped_cutover: Option<(
+        riffdb_types::ContractMigrationOperationId,
+        Option<riffdb_types::ContractBundleHash>,
+    )>,
 ) -> Result<riffdb_storage_api::StoredPromotionAdministrationV1, Failure> {
     let owner = maintenance.storage();
     let designated = selection.is_designated();
@@ -525,7 +595,7 @@ async fn cut_over(
     phase(&owner, attempt, Phase::CutoverPending)?;
     // The native owner derives the exact control record, including a catalog
     // V3 switchover's reference to its incarnation's minting fact.
-    let record = owner
+    let mut record = owner
         .write()
         .map_err(|_| Failure::StorageUnavailable)?
         .ordinary_mut()
@@ -533,6 +603,9 @@ async fn cut_over(
         .ordinary_ref()
         .promotion_record(attempt.clone(), timestamp, ingress)
         .map_err(|error| promotion_record_failure(&error))?;
+    if let Some((op_id, candidate_hash)) = dropped_cutover {
+        record = record.with_dropped_cutover(op_id, candidate_hash);
+    }
     let published_lineage = record
         .attempt()
         .selection()
@@ -569,8 +642,9 @@ async fn cut_over(
         // The receiver is drained and the cutover is committed: whatever
         // migration this follower was still staging belongs to the lineage it
         // just left.
-        crate::startup::promotion::discard_abandoned_follower_migration_stages(
+        crate::startup::promotion::discard_abandoned_follower_migration_stages_with_dropped(
             owner.ordinary_ref().configured_database_file(),
+            dropped_cutover,
         );
         Ok((startup, store_instance))
     })

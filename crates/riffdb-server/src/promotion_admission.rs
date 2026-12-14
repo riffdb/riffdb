@@ -73,6 +73,26 @@ impl PromotionController {
         });
         Ok(receiver)
     }
+
+    /// Submits a prepared-cutover drain before control-plane designation
+    /// (`ADR-0380` decision 14, `ADR-0387` annex 4.2): stops the follower,
+    /// commits `C` from its durable `RDBOMPV1` marker, renames (retaining the
+    /// marker), restarts silent-at-`C`, and returns the drained frontier at
+    /// `C`.
+    pub(crate) fn submit_prepared_cutover_drain(
+        &self,
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<Option<riffdb_replication::ControlFrontierPosition>>,
+        PortAdmissionError,
+    > {
+        let permit = self.sender.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => PortAdmissionError::Unavailable,
+            mpsc::error::TrySendError::Closed(_) => PortAdmissionError::Stopped,
+        })?;
+        let (completion, receiver) = tokio::sync::oneshot::channel();
+        permit.send(PromotionTrigger::DrainPreparedCutover { completion });
+        Ok(receiver)
+    }
 }
 
 /// This node's own applied latest `Fork` and every frontier report its
@@ -98,6 +118,13 @@ pub(crate) enum PromotionTrigger {
     Designated {
         designated: Box<DesignatedPromotion>,
         completion: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// A prepared designee's pre-designation drain (`ADR-0380` decision 14,
+    /// `ADR-0387` annex 4.2 / U11): commits `C` from the durable `RDBOMPV1`
+    /// marker, renames (retaining the marker), and restarts silent-at-`C`.
+    DrainPreparedCutover {
+        completion:
+            tokio::sync::oneshot::Sender<Option<riffdb_replication::ControlFrontierPosition>>,
     },
 }
 

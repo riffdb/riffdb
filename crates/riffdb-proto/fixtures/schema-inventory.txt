@@ -2017,7 +2017,7 @@ messages
     13 application_rpo optional uint64
     14 attempt_steps optional bytes
     15 ingress optional .riffdb.storage.v1.ServiceIngressKindV1
-  riffdb.storage.v1.StoredPromotionAdministrationV2 fields=18
+  riffdb.storage.v1.StoredPromotionAdministrationV2 fields=20
     1 administration_sequence optional uint64
     2 timestamp optional .riffdb.storage.v1.TimestampV1
     3 promotion_operation_id optional bytes
@@ -2036,6 +2036,8 @@ messages
     15 ingress optional .riffdb.storage.v1.ServiceIngressKindV1
     16 published_catalog_digest optional bytes
     17 incarnation_fact optional .riffdb.storage.v1.StoredSourceInheritanceAdministrationV1.OriginReference proto3-optional oneof=_incarnation_fact
+    19 dropped_cutover_operation_id optional bytes
+    20 dropped_cutover_candidate_bundle_hash optional bytes
   riffdb.storage.v1.StoredPromotionAdministrationV2.DesignationFence fields=4
     1 cluster_id optional bytes
     2 designee optional uint64
@@ -3190,7 +3192,7 @@ messages
     1 administration_sequence optional uint64
     2 registration_generation optional uint64
     3 replayed optional bool
-  riffdb.v1.FollowerPromotionReceipt fields=10
+  riffdb.v1.FollowerPromotionReceipt fields=12
     1 operation_id optional bytes
     2 target optional .riffdb.v1.ReplicationFollowerTarget
     3 registration_generation optional uint64
@@ -3201,6 +3203,8 @@ messages
     8 application_rpo optional uint64
     9 replayed optional bool
     10 handoff_promotion_receipt optional bytes
+    11 dropped_cutover_operation_id optional bytes
+    12 dropped_cutover_candidate_bundle_hash optional bytes
   riffdb.v1.FrontierPosition fields=2
     1 before_first optional .riffdb.v1.Unit oneof=position
     2 applied_through optional uint64 oneof=position
@@ -3557,13 +3561,14 @@ messages
     1 building optional .riffdb.v1.Unit oneof=reason
     2 rebuilding optional .riffdb.v1.Unit oneof=reason
     3 failure optional .riffdb.v1.ProjectionFailureCode oneof=reason
-  riffdb.v1.PromoteFollowerRequest fields=6
+  riffdb.v1.PromoteFollowerRequest fields=7
     1 request_id optional bytes
     2 operation_id optional bytes
     3 fence_operation_id optional bytes
     4 target optional .riffdb.v1.ReplicationFollowerTarget
     5 registration_generation optional uint64
     6 lossless_switchover optional bool
+    7 accept_cutover_loss_operation_id optional bytes
   riffdb.v1.PromoteFollowerResponse fields=1
     1 receipt optional .riffdb.v1.FollowerPromotionReceipt
   riffdb.v1.ProtectedEventConsumerStatus fields=2
@@ -3658,12 +3663,13 @@ messages
     1 hold_id optional bytes
     2 resume_manifest optional bytes
     3 after_page optional uint32
-  riffdb.v1.ReplicationFenceEvidence fields=5
+  riffdb.v1.ReplicationFenceEvidence fields=6
     1 fence_record optional bytes
     2 applied optional .riffdb.v1.ReplicationPosition
     3 anchor optional .riffdb.v1.ReplicationPosition
     4 tail optional .riffdb.v1.ReplicationPosition
     5 minimum_resume optional .riffdb.v1.ReplicationPosition
+    6 held_cutover_envelope optional bytes
   riffdb.v1.ReplicationFenceEvidenceRequest fields=4
     1 operation_id optional bytes
     2 hold_id optional bytes

@@ -77,6 +77,7 @@ mod operational_status;
 mod outbox_adapter;
 mod outbox_worker;
 mod port_driver;
+mod prepared_cutover_hold;
 mod process_graph;
 mod projection_adapter;
 #[cfg(feature = "test-fixtures")]

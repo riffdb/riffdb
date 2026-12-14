@@ -584,6 +584,16 @@ impl MaintenanceController {
         signal
     }
 
+    /// Requests the live `Proposed` attempt (if any) to commit `C` and swap
+    /// for a `Continue` re-designation drain (`ADR-0380` decisions 13 and 14).
+    pub(crate) fn request_primary_prepared_drain(
+        &self,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<riffdb_replication::ControlFrontierPosition>>>
+    {
+        let signal = self.active_proposal.lock().ok()?.clone()?;
+        signal.request_redesignation_drain()
+    }
+
     /// Ends the driver's attempt: the receipt has left `Proposed` and
     /// `Activating`. Wakes every control call waiting on it.
     pub(crate) fn end_cutover_proposal(&self, operation_id: ContractMigrationOperationId) {
@@ -675,6 +685,21 @@ impl MaintenanceController {
                 handle.operation_id() == operation_id && handle.has_unhonoured_stop_request()
             })
         })
+    }
+
+    /// Stops any running background online migration worker and waits for it
+    /// to drop its store handles before the database is reopened in another
+    /// role (for example a deposed primary restarting as a follower).
+    pub(crate) fn stop_any_online_worker(&self, timeout: Duration) -> bool {
+        let handle = self
+            .active_online_worker
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        match handle {
+            Some(handle) => handle.request_stop_and_wait(OnlineWorkerStopReason::Pause, timeout),
+            None => true,
+        }
     }
 
     fn stop_online_worker_if_matching(
@@ -786,17 +811,17 @@ impl MaintenanceController {
     }
 
     /// Settles an open contract cutover before a membership change appends a
-    /// voter configuration (`ADR-0387` annex 4.10): withdraws a `Proposed`
-    /// attempt with reason `MembershipChange` and reports an `Activating`
-    /// one, which the change waits to be quorum-acknowledged. `None` when the
-    /// receipts cannot be read or the withdrawal fails, which refuses the
-    /// change.
+    /// voter configuration (`ADR-0387` annex 4.10, `ADR-0380` decision 13):
+    /// signals a live `Proposed` attempt to withdraw (or withdraws a leftover
+    /// `Proposed` receipt), waits for withdrawal completion, and reports an
+    /// `Activating` attempt along with its cutover sequence so the membership
+    /// change waits for the swap and quorum acknowledgement of `C`.
     pub(crate) fn membership_cutover_settler(
         &self,
         storage: SharedRedbOperationalPorts,
     ) -> crate::cluster_administration::CutoverSettler {
         let controller = self.clone();
-        Arc::new(move || controller.settle_membership_cutover(&storage))
+        Arc::new(move |mode| controller.settle_membership_cutover(&storage, mode))
     }
 
     /// Runs `cluster init` on this node's exclusive maintenance owner over
@@ -823,9 +848,97 @@ impl MaintenanceController {
     fn settle_membership_cutover(
         &self,
         storage: &SharedRedbOperationalPorts,
+        mode: crate::cluster_administration::CutoverSettleMode,
     ) -> Option<crate::cluster_administration::CutoverSettlement> {
-        use crate::cluster_administration::CutoverSettlement;
+        use crate::cluster_administration::{CutoverSettleMode, CutoverSettlement};
+        use riffdb_storage_api::OnlineMigrationPhaseV1 as Phase;
         use riffdb_storage_redb::MembershipCutoverSettlement as Found;
+
+        let active_receipt = {
+            let slot = self.storage.try_read().ok()?;
+            let maintenance = slot.ordinary_ref().ok()?;
+            maintenance
+                .active_online_contract_migration_receipt()
+                .ok()?
+        };
+        let Some(receipt) = active_receipt else {
+            return Some(CutoverSettlement::Settled);
+        };
+        let operation_id = receipt.operation_id();
+
+        if matches!(mode, CutoverSettleMode::SwitchoverInspect) {
+            return match receipt.current_phase() {
+                Phase::Proposed => Some(CutoverSettlement::Proposed),
+                Phase::Activating => {
+                    let cutover_seq = self.read_activating_cutover_sequence(operation_id);
+                    Some(CutoverSettlement::Activating {
+                        operation_id,
+                        cutover_sequence: cutover_seq,
+                    })
+                }
+                _ => Some(CutoverSettlement::Settled),
+            };
+        }
+
+        if matches!(mode, CutoverSettleMode::WaitForSwapComplete) {
+            let timeout =
+                crate::cutover_quorum::PROPOSAL_SWAP_BUDGET.saturating_add(Duration::from_secs(5));
+            let phase = self
+                .wait_until_not_cutting_over(operation_id, timeout)
+                .ok()?;
+            return match phase {
+                Phase::Activating | Phase::Proposed | Phase::CuttingOver => None,
+                _ => Some(CutoverSettlement::Settled),
+            };
+        }
+
+        // `CutoverSettleMode::SettleForMembership`: if a live proposal driver
+        // holds `active_proposal`, request `MembershipChange` withdrawal and
+        // wait for the driver to cleanly close the audit log, commit the
+        // withdrawal, clear backstops, and release parked writers.
+        let live_signal = self
+            .active_proposal
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|signal| signal.operation_id() == operation_id);
+        if let Some(signal) = live_signal {
+            signal.request(CutoverWithdrawalCause::MembershipChange);
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::WithdrawalRequested,
+                None,
+            );
+            let timeout =
+                crate::cutover_quorum::PROPOSAL_SWAP_BUDGET.saturating_add(Duration::from_secs(5));
+            let after = self
+                .wait_until_not_cutting_over(operation_id, timeout)
+                .ok()?;
+            return match after {
+                Phase::Complete => {
+                    // The driver won the `Activating` race and completed the
+                    // swap; report the cutover sequence so the barrier waits
+                    // for `C` to be quorum-acknowledged.
+                    let cutover_seq = self.read_completed_cutover_sequence(operation_id);
+                    Some(CutoverSettlement::Activating {
+                        operation_id,
+                        cutover_sequence: cutover_seq,
+                    })
+                }
+                Phase::Activating => {
+                    let cutover_seq = self.read_activating_cutover_sequence(operation_id);
+                    Some(CutoverSettlement::Activating {
+                        operation_id,
+                        cutover_sequence: cutover_seq,
+                    })
+                }
+                Phase::Proposed => None,
+                _ => Some(CutoverSettlement::Withdrawn),
+            };
+        }
+
+        // No live driver: settle any leftover durable `Proposed` or
+        // `Activating` receipt directly.
         let shared_ports = storage.shared_read_ports();
         let _receipt_guard = self.storage.lock_online_receipt().ok()?;
         let slot = self.storage.try_read().ok()?;
@@ -836,9 +949,56 @@ impl MaintenanceController {
         )
         .ok()?
         {
-            Found::Settled | Found::Withdrawn => Some(CutoverSettlement::Settled),
-            Found::Activating => Some(CutoverSettlement::Activating),
+            Found::Settled => Some(CutoverSettlement::Settled),
+            Found::Withdrawn => Some(CutoverSettlement::Withdrawn),
+            Found::Activating => {
+                let cutover_seq = riffdb_storage_redb::RedbOnlineMigrationController::read_proposed_or_activating_cutover(maintenance)
+                    .ok()
+                    .flatten()
+                    .map(|(_, sidecar)| sidecar.cutover().position().sequence().get());
+                Some(CutoverSettlement::Activating {
+                    operation_id,
+                    cutover_sequence: cutover_seq,
+                })
+            }
         }
+    }
+
+    fn read_activating_cutover_sequence(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Option<u64> {
+        let slot = self.storage.try_read().ok()?;
+        let maintenance = slot.ordinary_ref().ok()?;
+        let (_, sidecar) =
+            riffdb_storage_redb::RedbOnlineMigrationController::read_proposed_or_activating_cutover(
+                maintenance,
+            )
+            .ok()
+            .flatten()?;
+        (sidecar.operation_id() == operation_id)
+            .then(|| sidecar.cutover().position().sequence().get())
+    }
+
+    fn read_completed_cutover_sequence(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Option<u64> {
+        let slot = self.storage.try_read().ok()?;
+        let maintenance = slot.ordinary_ref().ok()?;
+        let receipt = maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .ok()
+            .flatten()?;
+        let admin_seq = receipt.cutover_administration_sequence()?;
+        let progress = crate::control_plane_host::current_primary_progress()?;
+        progress
+            .storage
+            .shared_read_ports()
+            .find_contract_migration_cutover_point(admin_seq)
+            .ok()
+            .flatten()
+            .map(|point| point.sequence().get())
     }
 
     /// Creates the lost promotion-receipt acknowledgement port on one blocking
@@ -940,6 +1100,17 @@ impl MaintenanceController {
                 if std::env::var_os("RIFFDB_TEST_REFUSE_STARTUP_WITHDRAWAL").is_some() {
                     return Err(unavailable());
                 }
+                // ADR-0380 decisions 13 & 16: under a control plane, admission
+                // is closed at startup until Raft designates this node. Defer
+                // withdrawal to `spawn_proposed_withdrawal` so a deposed
+                // primary does not fork its store past `P` before learning a
+                // prepared follower took over at `C`.
+                if crate::control_plane_host::hosted()
+                    && !crate::control_plane_host::current_admission()
+                        .is_some_and(|admission| admission.admit().is_ok())
+                {
+                    return Ok(());
+                }
                 let build = crate::maintenance_driver::contract_migration_backup_build_metadata()
                     .map_err(|_| unavailable())?;
                 match self.reconcile_online_migration_after_reopen(shared_ports, &build)? {
@@ -996,6 +1167,19 @@ impl MaintenanceController {
             .map_err(|_| unavailable())?;
         let slot = self.storage.read().map_err(|_| unavailable())?;
         let maintenance = slot.ordinary_ref().map_err(|_| unavailable())?;
+        // ADR-0380 decisions 13 & 16: under a control plane, a primary
+        // restarting with a `Proposed` receipt must not write a withdrawal row
+        // at `P + 1` before control-plane admission confirms it is still the
+        // designated primary; otherwise a deposed primary would fork its own
+        // history past `P` before learning a prepared follower took over at `C`.
+        if crate::control_plane_host::hosted()
+            && !crate::control_plane_host::current_admission()
+                .is_some_and(|admission| admission.admit().is_ok())
+            && let Some(receipt) = maintenance.active_online_contract_migration_receipt()?
+            && receipt.current_phase() == riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
+        {
+            return Ok(Some(receipt));
+        }
         riffdb_storage_redb::RedbOnlineMigrationController::reconcile_after_reopen(
             maintenance,
             shared_ports,

@@ -108,9 +108,9 @@ impl VerifiedReplicationPeer {
 /// Move-only evidence obtained from this configured source's exact TLS path.
 /// Kept inside the server: promotion must use its own configured peer, never a
 /// caller-supplied channel, receipt or proof value.
-pub(crate) struct AuthenticatedPrimaryFenceProof(riffdb_service::PrimaryFenceSourceEvidenceV1);
+pub(crate) struct AuthenticatedPrimaryFenceProof(riffdb_service::PrimaryFenceSourceEvidenceV2);
 impl AuthenticatedPrimaryFenceProof {
-    pub(crate) fn into_evidence(self) -> riffdb_service::PrimaryFenceSourceEvidenceV1 {
+    pub(crate) fn into_evidence(self) -> riffdb_service::PrimaryFenceSourceEvidenceV2 {
         self.0
     }
 }
@@ -147,12 +147,13 @@ impl VerifiedReplicationPeer {
         let Some(Item::FenceEvidence(evidence)) = stream.next_item().await? else {
             return Err(corrupt());
         };
-        let fence = evidence.fence();
+        let inner = evidence.evidence();
+        let fence = inner.fence();
         if fence.target() != target
             || fence.operation_id() != request.operation_id()
             || fence.generation() != request.generation()
-            || evidence.applied() != applied
-            || evidence.source_history().lineage().catalog_digest() != catalog
+            || inner.applied() != applied
+            || inner.source_history().lineage().catalog_digest() != catalog
         {
             return Err(corrupt());
         }
@@ -174,7 +175,7 @@ impl ReplicationSourcePort for VerifiedReplicationPeer {
         &self,
         request: riffdb_service::PrimaryFenceRequestV1,
         applied: riffdb_service::ChangelogHistoryPointV3,
-    ) -> ReplicationFuture<'_, riffdb_service::PrimaryFenceSourceEvidenceV1> {
+    ) -> ReplicationFuture<'_, riffdb_service::PrimaryFenceSourceEvidenceV2> {
         Box::pin(async move {
             self.authenticated_primary_fence(request, applied)
                 .await

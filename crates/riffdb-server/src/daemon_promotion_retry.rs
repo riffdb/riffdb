@@ -248,7 +248,7 @@ pub(super) async fn await_retry(
             let selection = match frozen {
                 Some(selection) => {
                     if selection.evidence().primary_fence().map(|f| f.fence())
-                        != Some(proof.fence())
+                        != Some(proof.evidence().fence())
                     {
                         return Err(Failure::FenceInvalid);
                     }
@@ -256,9 +256,9 @@ pub(super) async fn await_retry(
                 }
                 None => {
                     let epoch = super::promotion::designated_epoch(
-                        proof.fence().lineage().leadership_epoch(),
+                        proof.evidence().fence().lineage().leadership_epoch(),
                     )?;
-                    Selection::new(pending.request, state, proof, epoch)
+                    Selection::new(pending.request, state, proof.evidence().clone(), epoch)
                         .map_err(|_| Failure::FenceInvalid)?
                 }
             };

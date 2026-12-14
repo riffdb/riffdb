@@ -139,6 +139,10 @@ impl BootstrapReceiverJobs {
             }) {
                 return Err(corrupt());
             }
+            // ADR-0380 decision 16: if a previous run committed `C` on the
+            // follower's stage before crashing prior to rename, finish the
+            // rename now (retaining the prepared marker -> silent-at-`C`).
+            crate::follower_online_migration::resolve_follower_prepared_cutover_at_startup(&path)?;
             let checked = crate::startup::open_redb_follower_startup_cancellable(
                 &path,
                 inputs,
@@ -249,6 +253,26 @@ pub struct FollowerReceiver {
     /// projection replay stay on the last consistent predecessor prefix until
     /// cutover completes (`ADR-0380` decision 20, `MIG-023`).
     offline_migration_in_flight: bool,
+    /// Last cutover reports sent on stream open (`ADR-0380` decisions 2 and 8).
+    cutover_reports: riffdb_service::CutoverStreamReportsV1,
+    /// Latest prepare refusal to report on the next stream open (`ADR-0380`
+    /// decision 8).
+    prepare_refused: Option<riffdb_service::CutoverPrepareRefusalV1>,
+    /// Sticky health-degradation flag after a follower stage fails trial apply
+    /// (`ADR-0380` decision 8, `CQA-010`), cleared only when the follower
+    /// subsequently completes or prepares a cutover or restarts cleanly.
+    prepare_trial_failed: bool,
+    /// Active durable prepared marker (`RDBOMPV1`) while this follower's store
+    /// is at `P` awaiting `CutoverHeld` (`ADR-0380` decisions 8 and 10).
+    prepared_marker: Option<riffdb_storage_api::OnlineMigrationPreparedMarkerV1>,
+    /// Active durable prepared marker while this follower's store is ALREADY
+    /// at `C` (`ADR-0380` decision 14): refuses ALL application requests
+    /// (including reads) until `C` is held or abandoned.
+    silent_unheld_cutover: Option<riffdb_storage_api::OnlineMigrationPreparedMarkerV1>,
+    /// True when cutover reports changed (`stage_ready`, `prepared`,
+    /// `prepare_refused`, or `CutoverHeld` activation) and the follower should
+    /// reopen promptly without retry backoff.
+    reopen_for_cutover_report: bool,
     #[cfg(test)]
     received_barrier: Option<(
         tokio::sync::oneshot::Sender<Vec<u8>>,
@@ -353,6 +377,12 @@ impl FollowerReceiver {
             source_head: None,
             pending_cutover: None,
             offline_migration_in_flight: false,
+            cutover_reports: riffdb_service::CutoverStreamReportsV1::NONE,
+            prepare_refused: None,
+            prepare_trial_failed: false,
+            prepared_marker: None,
+            silent_unheld_cutover: None,
+            reopen_for_cutover_report: false,
             #[cfg(test)]
             received_barrier: None,
             #[cfg(feature = "test-fixtures")]
@@ -389,7 +419,11 @@ impl FollowerReceiver {
     /// health component and writes one operational event; repeated reports
     /// of the same stall write nothing.
     pub(crate) fn report_source_stall(&self, stalled: bool) {
-        if self.reads.set_source_stalled(stalled) {
+        if self
+            .reads
+            .set_source_stalled(stalled || self.prepare_trial_failed)
+            && stalled
+        {
             crate::operational_logging::emit(
                 crate::operational_logging::OperationalEvent::FollowerBehindEpochStep {
                     attempts: worker::STALL_REPORT_ATTEMPTS,
@@ -453,6 +487,28 @@ impl FollowerReceiver {
         self.pending_cutover.is_some()
     }
 
+    /// Whether a cutover report transition (`stage_ready`, `prepared`,
+    /// `prepare_refused`, or `CutoverHeld` activation) requires an immediate
+    /// stream reopen (`ADR-0380` decisions 2, 8 and 10).
+    pub(crate) fn take_cutover_report_reopen(&mut self) -> bool {
+        std::mem::take(&mut self.reopen_for_cutover_report)
+    }
+
+    /// Whether this follower holds a durable prepared marker awaiting a
+    /// `CutoverHeld` notice or successor stream (`ADR-0380` decision 10):
+    /// retries without exponential backoff while the primary swaps.
+    pub(crate) fn is_prepared_awaiting_held(&self) -> bool {
+        self.prepared_marker.is_some() || self.silent_unheld_cutover.is_some()
+    }
+
+    /// The prepared marker of a silent-at-`C` follower (`ADR-0380` decision
+    /// 14), if this follower's store is at an unheld `C`.
+    pub(crate) fn silent_unheld_cutover(
+        &self,
+    ) -> Option<&riffdb_storage_api::OnlineMigrationPreparedMarkerV1> {
+        self.silent_unheld_cutover.as_ref()
+    }
+
     /// Whether the receive that just ended owes an acknowledging reopen now
     /// (ADR-0413 decision 3: within the 20 ms bound, not the retry pacing).
     /// Granted once until an acknowledgement travels on a stream again, so a
@@ -491,12 +547,43 @@ impl FollowerReceiver {
         owner.deadline = Instant::now() + LIFETIME;
         let mut projection = self.projection.take().ok_or_else(unavailable)?;
         let returned = run_step(owner, move |applier, _| {
-            let view = projection.capture_read_view(&applier)?;
-            Ok((applier, (projection, view)))
+            let history = applier.durable_history()?;
+            let marker =
+                riffdb_storage_redb::read_active_follower_prepared_marker(applier.database_path())?;
+            let silent_marker = marker
+                .as_ref()
+                .filter(|m| m.cutover().position() == history.tail())
+                .cloned();
+            let prepared_marker = marker
+                .as_ref()
+                .filter(|m| {
+                    m.lineage() == history.lineage() && m.cutover().predecessor() == history.tail()
+                })
+                .cloned();
+            let view = if silent_marker.is_some() {
+                None
+            } else {
+                Some(projection.capture_read_view(&applier)?)
+            };
+            Ok((
+                applier,
+                (projection, history, view, silent_marker, prepared_marker),
+            ))
         })
         .await?;
-        let (owner, (projection, view)) = returned.separate();
-        self.reads.publish(view, &[])?;
+        let (owner, (projection, history, view, silent_marker, prepared_marker)) =
+            returned.separate();
+        self.silent_unheld_cutover = silent_marker;
+        self.prepared_marker = prepared_marker;
+        if let Some(view) = view {
+            self.reads.publish(view, &[])?;
+        } else {
+            // Silent-at-`C` (`ADR-0380` decision 14): record durable history
+            // for frontier reports while keeping read views unpublished so
+            // every application read is refused until `C` is held or
+            // abandoned.
+            self.reads.durable_recorder().record(history);
+        }
         self.projection = Some(projection);
         self.owner = Some(owner);
         attempt.complete();
@@ -562,7 +649,11 @@ impl FollowerReceiver {
                         check_cancel(cancellation)?;
                         let changed = if swapped_generation {
                             projection = FollowerProjectionTail::default();
-                            Vec::new()
+                            projection.replay(
+                                &mut applier,
+                                crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
+                                cancellation,
+                            )?
                         } else {
                             projection.replay(&mut applier, changes, cancellation)?
                         };
@@ -754,7 +845,13 @@ impl FollowerReceiver {
                 let returned = run_step(owner, move |applier, cancellation| match online_migration
                     .advance_pending_backfill_step(&applier, cancellation, step_budget)
                 {
-                    Ok(_) => Ok((applier, (online_migration, Ok(())))),
+                    Ok(_) => {
+                        let ready = applier
+                            .durable_position()
+                            .ok()
+                            .and_then(|pos| online_migration.stage_ready_operation_id(pos));
+                        Ok((applier, (online_migration, Ok(()), ready)))
+                    }
                     Err(err)
                         if matches!(
                             err.kind(),
@@ -762,19 +859,22 @@ impl FollowerReceiver {
                                 | riffdb_storage_api::StorageErrorKind::LimitExceeded
                         ) =>
                     {
-                        Ok((applier, (online_migration, Err(err))))
+                        Ok((applier, (online_migration, Err(err), None)))
                     }
                     Err(err) => Err(err),
                 })
                 .await
                 .map_err(storage)?;
-                let (next_owner, (online_migration, step_outcome)) = returned.separate();
+                let (next_owner, (online_migration, step_outcome, now_ready)) = returned.separate();
                 self.online_migration = Some(online_migration);
                 self.owner = Some(next_owner);
+                let ready_changed = now_ready != self.cutover_reports.stage_ready;
+                if ready_changed {
+                    self.reopen_for_cutover_report = true;
+                }
                 // Only retain the open stream if `base_deadline` has not elapsed
-                // during the backfill slice; otherwise let the next iteration
-                // reconnect promptly so verified primary liveness refreshes (F-48).
-                if Instant::now() < base_deadline && step_outcome.is_ok() {
+                // during the backfill slice and cutover readiness did not change.
+                if !ready_changed && Instant::now() < base_deadline && step_outcome.is_ok() {
                     self.stream = Some(stream);
                 }
                 publication_attempt.complete();
@@ -803,9 +903,88 @@ impl FollowerReceiver {
             }
         };
         let Some(ReplicationItem::Frame(bytes)) = item else {
-            // A held notice (`ADR-0380` decision 10) ends the stream like a
-            // clean end; acting on it is the prepared follower's (WP-959).
-            if item.is_some() && !matches!(item, Some(ReplicationItem::CutoverHeld(_))) {
+            if let Some(ReplicationItem::CutoverHeld(held)) = item {
+                // ADR-0380 decisions 8 and 10: a prepared follower (or a
+                // silent-at-`C` follower) checks its vote under the report
+                // lock, commits `C` on its stage, renames, reopens, replays
+                // projections on the successor, deletes the marker, publishes
+                // reads, and only then acknowledges `C` on the next open.
+                owner.deadline = Instant::now() + LIFETIME;
+                let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
+                let mut projection = self.projection.take().ok_or_else(busy)?;
+                let startup_inputs = self.startup_inputs.clone();
+                let vote = self.vote.clone();
+                let durable = self.reads.durable_recorder();
+                let returned = run_step(owner, move |applier, cancellation| {
+                    use crate::follower_online_migration::FollowerHeldApplyOutcome as Outcome;
+                    match online_migration.apply_cutover_held_notice(
+                        applier,
+                        held,
+                        vote.as_deref(),
+                        &startup_inputs,
+                        cancellation,
+                    )? {
+                        Outcome::NotPrepared(applier) => {
+                            Ok((applier, (None, projection, online_migration, false)))
+                        }
+                        Outcome::VoteFenced(applier) => {
+                            Ok((applier, (None, projection, online_migration, true)))
+                        }
+                        Outcome::Activated {
+                            mut applier,
+                            covered,
+                            operation_id,
+                        } => {
+                            let applied_history = applier.durable_history()?;
+                            durable.record(applied_history);
+                            projection = FollowerProjectionTail::default();
+                            let changed = projection.replay(
+                                &mut applier,
+                                crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
+                                cancellation,
+                            )?;
+                            let view = projection.capture_read_view(&applier)?;
+                            riffdb_storage_redb::discard_follower_prepared_marker(
+                                applier.database_path(),
+                                operation_id,
+                            )?;
+                            Ok((
+                                applier,
+                                (
+                                    Some((covered, applied_history.lineage(), view, changed)),
+                                    projection,
+                                    online_migration,
+                                    false,
+                                ),
+                            ))
+                        }
+                    }
+                })
+                .await
+                .map_err(storage)?;
+                let (owner, (activated, projection, online_migration, fenced)) =
+                    returned.separate();
+                self.projection = Some(projection);
+                self.online_migration = Some(online_migration);
+                if let Some((covered, applied_lineage, view, changed)) = activated {
+                    self.prepared_marker = None;
+                    self.silent_unheld_cutover = None;
+                    self.prepare_refused = None;
+                    self.reopen_for_cutover_report = true;
+                    self.publish_received(view, changed).map_err(storage)?;
+                    self.follow_applied_lineage(applied_lineage);
+                    self.owner = Some(owner);
+                    publication_attempt.complete();
+                    return Ok(Some(covered));
+                }
+                self.owner = Some(owner);
+                publication_attempt.complete();
+                if fenced {
+                    return Err(vote_fenced());
+                }
+                return Ok(None);
+            }
+            if item.is_some() {
                 return Err(storage(corrupt()));
             }
             if !self.vote_admits_lineage() {
@@ -863,6 +1042,63 @@ impl FollowerReceiver {
             let _ = received.send(bytes.to_vec());
             release.await.map_err(|_| busy())?;
         }
+        // ADR-0380 decision 8: a proposed `C` frame shipped while the primary
+        // is `Proposed` carries `source_head == None` and a single
+        // `ContractMigrationCutoverV1` receipt. Never commit `C` here: trial
+        // apply on the ready stage, sync `RDBOMPV1` under the report lock, and
+        // immediately reopen to report `prepared_cutover` (or `prepare_refused`).
+        if bytes.source_head().is_none()
+            && let Ok(decoded_frame) = ChangelogFrameV3::decode(&bytes)
+            && crate::follower_online_migration::is_proposed_cutover_frame(&decoded_frame)
+                .map_err(storage)?
+        {
+            let stream_epoch = stream.lineage.leadership_epoch();
+            owner.deadline = Instant::now() + LIFETIME;
+            let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
+            let vote = self.vote.clone();
+            let returned = run_step(owner, move |applier, _| {
+                let outcome = online_migration.prepare_proposed_cutover_frame(
+                    &applier,
+                    &decoded_frame,
+                    stream_epoch,
+                    vote.as_deref(),
+                )?;
+                Ok((applier, (online_migration, outcome)))
+            })
+            .await
+            .map_err(storage)?;
+            let (owner, (online_migration, outcome)) = returned.separate();
+            self.online_migration = Some(online_migration);
+            match outcome {
+                crate::follower_online_migration::FollowerPrepareOutcome::Prepared(marker) => {
+                    self.prepared_marker = Some(*marker);
+                    self.prepare_refused = None;
+                    self.prepare_trial_failed = false;
+                    self.reopen_for_cutover_report = true;
+                }
+                crate::follower_online_migration::FollowerPrepareOutcome::Refused {
+                    refusal,
+                    trial_failed,
+                } => {
+                    self.prepare_refused = Some(refusal);
+                    self.reopen_for_cutover_report = true;
+                    if trial_failed {
+                        self.prepare_trial_failed = true;
+                        let _ = self.reads.set_source_stalled(true);
+                        crate::operational_logging::emit(
+                            crate::operational_logging::OperationalEvent::FollowerCutoverPrepareRefused {
+                                operation_id: refusal.operation_id,
+                                attempt: refusal.attempt.get(),
+                                reason: "trial_failed",
+                            },
+                        );
+                    }
+                }
+            }
+            self.owner = Some(owner);
+            publication_attempt.complete();
+            return Ok(None);
+        }
         // ADR-0415 decision 1: frames the transport has already delivered
         // join this one, never waiting for one, up to the frames one
         // acknowledgement may still cover (REP-006). The first frame after
@@ -893,6 +1129,10 @@ impl FollowerReceiver {
         let startup_inputs = self.startup_inputs.clone();
         let previous_head = self.source_head;
         let prior_offline_migration_in_flight = self.offline_migration_in_flight;
+        let silent_cutover_op = self
+            .silent_unheld_cutover
+            .as_ref()
+            .map(|marker| (marker.operation_id(), marker.cutover().position()));
         let durable = self.reads.durable_recorder();
         let returned = run_step(owner, move |applier, cancellation| {
             let (frames, leftover) = split_batch(&mut batch, frame_epoch)?;
@@ -943,6 +1183,21 @@ impl FollowerReceiver {
                     if applied != covered {
                         return Err(corrupt());
                     }
+                    // If this follower started silent-at-`C` and just applied
+                    // a committed frame past `C` from the primary/designee,
+                    // `C` is in the authoritative lineage: delete its marker.
+                    let cleared_silent_marker = if let Some((op_id, cutover_pos)) = silent_cutover_op
+                        && applied.sequence() > cutover_pos.sequence()
+                    {
+                        riffdb_storage_redb::discard_follower_prepared_marker(
+                            applier.database_path(),
+                            op_id,
+                        )?;
+                        true
+                    } else {
+                        false
+                    };
+                    let still_silent = silent_cutover_op.is_some() && !cleared_silent_marker;
                     let offline_in_flight = if swapped_generation {
                         false
                     } else if prior_offline_migration_in_flight || touches_offline_migration {
@@ -950,13 +1205,17 @@ impl FollowerReceiver {
                     } else {
                         false
                     };
-                    let published_view = if offline_in_flight {
+                    let published_view = if offline_in_flight || still_silent {
                         None
                     } else {
                         // Once per batch, after it is durable (decision 4).
-                        let changed = if swapped_generation {
+                        let changed = if swapped_generation || cleared_silent_marker {
                             projection = FollowerProjectionTail::default();
-                            Vec::new()
+                            projection.replay(
+                                &mut applier,
+                                crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
+                                cancellation,
+                            )?
                         } else {
                             projection.replay(&mut applier, changes, cancellation)?
                         };
@@ -964,6 +1223,7 @@ impl FollowerReceiver {
                         view.source_head = source_head;
                         Some((view, changed))
                     };
+                    let now_ready = online_migration.stage_ready_operation_id(applied);
                     Ok((
                         applier,
                         (
@@ -973,6 +1233,8 @@ impl FollowerReceiver {
                                 swapped_generation,
                                 offline_in_flight,
                                 published_view,
+                                cleared_silent_marker,
+                                now_ready,
                             )),
                             None,
                             projection,
@@ -1045,9 +1307,33 @@ impl FollowerReceiver {
             }
             return Ok(None);
         }
-        let (applied, applied_lineage, swapped_generation, offline_in_flight, published_view) =
-            completed.ok_or_else(|| storage(corrupt()))?;
+        let (
+            applied,
+            applied_lineage,
+            swapped_generation,
+            offline_in_flight,
+            published_view,
+            cleared_silent_marker,
+            now_ready,
+        ) = completed.ok_or_else(|| storage(corrupt()))?;
         self.offline_migration_in_flight = offline_in_flight;
+        if cleared_silent_marker || swapped_generation {
+            self.silent_unheld_cutover = None;
+        }
+        // Any committed frame past `P` clears stale prepared/refused reports
+        // for `P` (`ADR-0380` decision 12).
+        if self
+            .prepared_marker
+            .as_ref()
+            .is_some_and(|m| m.cutover().predecessor() != applied)
+        {
+            self.prepared_marker = None;
+            self.prepare_refused = None;
+        }
+        let ready_changed = now_ready != self.cutover_reports.stage_ready;
+        if ready_changed {
+            self.reopen_for_cutover_report = true;
+        }
         if stream.claim_pending {
             owner = retire_scratch(owner).await.map_err(storage)?;
             self.attachment = None;
@@ -1055,7 +1341,11 @@ impl FollowerReceiver {
         }
         stream.applied(applied, frames);
         self.applied_header_epoch = frame_epoch;
-        if refused_epoch.is_none() && !swapped_generation && Instant::now() < stream.deadline {
+        if !ready_changed
+            && refused_epoch.is_none()
+            && !swapped_generation
+            && Instant::now() < stream.deadline
+        {
             self.stream = Some(stream);
         }
         if let Some((view, changed)) = published_view {
@@ -1274,6 +1564,7 @@ impl FollowerReceiver {
         }
         let configured = self.lineage;
         let attachment = self.attachment;
+        let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
         let returned = run_step(owner, move |mut applier, flag| {
             let history = applier.durable_history()?;
             // The receiver's lineage, or it after epoch steps applied since
@@ -1293,12 +1584,53 @@ impl FollowerReceiver {
             if applier.acknowledge_durable_position()? != position {
                 return Err(corrupt());
             }
-            Ok((applier, (position, history.lineage())))
+            online_migration.ensure_resumed_stage_at_position(&applier, position)?;
+            let mut active_marker =
+                riffdb_storage_redb::read_active_follower_prepared_marker(applier.database_path())?;
+            if let Some(marker) = &active_marker
+                && marker.cutover().predecessor() != position
+                && marker.cutover().position() != position
+            {
+                let _ = riffdb_storage_redb::discard_follower_prepared_marker(
+                    applier.database_path(),
+                    marker.operation_id(),
+                );
+                active_marker = None;
+            }
+            let stage_ready = online_migration.stage_ready_operation_id(position);
+            Ok((
+                applier,
+                (
+                    position,
+                    history.lineage(),
+                    online_migration,
+                    stage_ready,
+                    active_marker,
+                ),
+            ))
         })
         .await
         .map_err(storage)?;
-        let (owner, (position, lineage)) = returned.separate();
+        let (owner, (position, lineage, online_migration, stage_ready, active_marker)) =
+            returned.separate();
+        self.online_migration = Some(online_migration);
         self.lineage = lineage;
+        self.silent_unheld_cutover = active_marker
+            .as_ref()
+            .filter(|m| m.cutover().position() == position)
+            .cloned();
+        self.prepared_marker = active_marker
+            .as_ref()
+            .filter(|m| m.lineage() == lineage && m.cutover().predecessor() == position)
+            .cloned();
+        let prepared = self
+            .prepared_marker
+            .as_ref()
+            .or(self.silent_unheld_cutover.as_ref())
+            .and_then(crate::follower_online_migration::marker_to_attempt);
+        if prepared.is_some() {
+            self.prepare_refused = None;
+        }
         // Every open acknowledges the durable position; later acknowledgements
         // travel on the open stream (ADR-0413 decision 2).
         let phase = match self.attachment {
@@ -1310,8 +1642,17 @@ impl FollowerReceiver {
             },
         };
         let mut reports_position = true;
+        let cutover_reports = riffdb_service::CutoverStreamReportsV1 {
+            stage_ready,
+            prepared,
+            refused: self.prepare_refused,
+        };
         let mut request = ReplicationRequest {
-            cutover_reports: Default::default(),
+            cutover_reports: if self.attachment.is_none() {
+                cutover_reports
+            } else {
+                riffdb_service::CutoverStreamReportsV1::NONE
+            },
             replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
@@ -1341,7 +1682,11 @@ impl FollowerReceiver {
             // nothing below its vote, and attaches once it has applied the
             // step, at the later point of the source's history it reached.
             request.phase = ReplicationPhase::Tail;
+            request.cutover_reports = riffdb_service::CutoverStreamReportsV1::NONE;
             reports_position = false;
+        }
+        if reports_position && self.attachment.is_none() {
+            self.cutover_reports = request.cutover_reports;
         }
         // The open is bounded by 30 s; the stream it opens by the receiver's
         // 15-minute lifetime (`REP-003`). A follower ends a stream that

@@ -36,18 +36,42 @@ use riffdb_storage_api::control_store::{
 
 use crate::control_plane_host::{self, VoterConfiguration};
 
-/// What the barrier's settle step found (annex 4.10).
+/// Mode passed to [`CutoverSettler`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CutoverSettlement {
-    /// No contract cutover is open, or a `Proposed` one was withdrawn.
-    Settled,
-    /// An `Activating` cutover is open: it must be quorum-acknowledged first.
-    Activating,
+pub(crate) enum CutoverSettleMode {
+    /// Settle for a voter-membership change: withdraw `Proposed` or report
+    /// `Activating` (`ADR-0380` decision 13).
+    SettleForMembership,
+    /// Inspect for `cluster switchover`: report `Proposed` (retryable refusal)
+    /// or `Activating` (wait for swap first) without withdrawing (`ADR-0380`
+    /// decision 13).
+    SwitchoverInspect,
+    /// Wait for an `Activating` cutover swap to finish.
+    WaitForSwapComplete,
 }
 
-/// Withdraws an open `Proposed` contract cutover and reports an
-/// `Activating` one; `None` when the receipts cannot be read, which refuses.
-pub(crate) type CutoverSettler = Arc<dyn Fn() -> Option<CutoverSettlement> + Send + Sync>;
+/// What the barrier's settle step found (annex 4.10, `ADR-0380` decision 13).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CutoverSettlement {
+    /// No contract cutover is open.
+    Settled,
+    /// A `Proposed` attempt is open (reported only to `SwitchoverInspect`).
+    Proposed,
+    /// A `Proposed` attempt was withdrawn; wait for the withdrawal record to
+    /// be quorum-acknowledged before appending a voter configuration.
+    Withdrawn,
+    /// An `Activating` (or just-completed) cutover is open: wait for swap
+    /// completion and for `C` to be quorum-acknowledged first.
+    Activating {
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        cutover_sequence: Option<u64>,
+    },
+}
+
+/// Settles or inspects an open contract cutover; `None` when receipts cannot
+/// be read or settlement failed, which refuses.
+pub(crate) type CutoverSettler =
+    Arc<dyn Fn(CutoverSettleMode) -> Option<CutoverSettlement> + Send + Sync>;
 
 /// The primary's side of a membership change over its own releases.
 ///
@@ -94,11 +118,23 @@ impl ReleaseBarrier {
     }
 
     /// The progress of `holds` as a release counts it: only points this
-    /// process counted in memory under its current epoch rank.
+    /// process counted in memory under its current epoch rank. Reads the
+    /// latest primary generation's handles if an in-place cutover swap
+    /// replaced this barrier's original graph (`ADR-0380` decision 13).
     fn release_progress(
         &self,
         holds: &[riffdb_storage_api::ReplicationSourceHoldIdV1],
     ) -> Option<riffdb_storage_api::ReplicationSourceProgressV3> {
+        if let Some(latest) = control_plane_host::current_primary_progress() {
+            return latest
+                .storage
+                .shared_read_ports()
+                .observe_replication_source_release_progress_v3(
+                    Some(holds),
+                    &latest.points.counted(),
+                )
+                .ok();
+        }
         self.storage
             .shared_read_ports()
             .observe_replication_source_release_progress_v3(Some(holds), &self.points.counted())
@@ -133,17 +169,23 @@ impl ReleaseBarrier {
             .try_fold(u64::MAX, |lowest, sequence| Some(lowest.min(sequence?)))
     }
 
-    /// Waits, at most the quorum timeout, until `held` is true, rechecking
-    /// it at each acknowledgement the source publishes.
-    async fn wait_until(&self, mut held: impl FnMut() -> Option<bool>) -> bool {
+    /// Waits, at most `budget`, until `held` is true, rechecking it at each
+    /// acknowledgement the latest primary source publishes.
+    async fn wait_until_within(
+        &self,
+        budget: Duration,
+        mut held: impl FnMut() -> Option<bool>,
+    ) -> bool {
         if held() == Some(true) {
             return true;
         }
-        let Some(acknowledgements) = &self.acknowledgements else {
+        let ack_rx = control_plane_host::current_primary_progress()
+            .map(|latest| latest.acknowledgements.clone())
+            .or_else(|| self.acknowledgements.clone());
+        let Some(mut acknowledgements) = ack_rx else {
             return false;
         };
-        let mut acknowledgements = acknowledgements.clone();
-        tokio::time::timeout(self.timeout, async move {
+        tokio::time::timeout(budget, async move {
             loop {
                 let _ = acknowledgements.borrow_and_update();
                 match held() {
@@ -152,12 +194,22 @@ impl ReleaseBarrier {
                     None => return false,
                 }
                 if acknowledgements.changed().await.is_err() {
+                    // The graph swapped in place: rebind to the successor's
+                    // acknowledgement channel if present.
+                    if let Some(latest) = control_plane_host::current_primary_progress() {
+                        acknowledgements = latest.acknowledgements.clone();
+                        continue;
+                    }
                     return false;
                 }
             }
         })
         .await
         .unwrap_or(false)
+    }
+
+    async fn wait_until(&self, held: impl FnMut() -> Option<bool>) -> bool {
+        self.wait_until_within(self.timeout, held).await
     }
 
     /// Whether learner `node` has attached to this primary's lineage and
@@ -187,11 +239,14 @@ impl ReleaseBarrier {
         })
     }
 
-    /// The store's current changelog tail.
+    /// The store's current changelog tail (reading the latest primary
+    /// generation if an in-place cutover swap replaced this barrier's graph).
     fn tail(&self) -> Option<u64> {
+        let ports = control_plane_host::current_primary_progress()
+            .map(|latest| latest.storage.shared_read_ports())
+            .unwrap_or_else(|| self.storage.shared_read_ports());
         Some(
-            self.storage
-                .shared_read_ports()
+            ports
                 .observe_replication_source_progress_v3()
                 .ok()?
                 .history()
@@ -205,13 +260,20 @@ impl ReleaseBarrier {
 impl ControlMembershipBarrier for ReleaseBarrier {
     fn settle_cutover(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
-            match (self.settler)() {
-                None => false,
+            let settler = Arc::clone(&self.settler);
+            let outcome = tokio::task::spawn_blocking(move || {
+                settler(CutoverSettleMode::SettleForMembership)
+            })
+            .await
+            .ok()
+            .flatten();
+            match outcome {
+                None | Some(CutoverSettlement::Proposed) => false,
                 Some(CutoverSettlement::Settled) => true,
-                // Annex 4.10: an activated cutover is on the primary's
-                // history; it must be quorum-acknowledged before a voter
-                // configuration is appended.
-                Some(CutoverSettlement::Activating) => {
+                // ADR-0380 decision 13: a membership command withdraws a
+                // `Proposed` attempt as pause does, so the withdrawal record
+                // must be quorum-acknowledged before membership changes.
+                Some(CutoverSettlement::Withdrawn) => {
                     let Some(k) = Self::designated_k() else {
                         return false;
                     };
@@ -222,6 +284,38 @@ impl ControlMembershipBarrier for ReleaseBarrier {
                         return false;
                     };
                     self.wait_until(|| Some(self.quorum_acknowledged(k)? >= target))
+                        .await
+                }
+                // Annex 4.10, ADR-0380 decision 13: an activated cutover must
+                // finish swapping and `C` must be quorum-acknowledged before a
+                // voter configuration is appended, bounded by the swap budget
+                // plus the quorum acknowledgement timeout.
+                Some(CutoverSettlement::Activating {
+                    operation_id: _,
+                    cutover_sequence,
+                }) => {
+                    let settler = Arc::clone(&self.settler);
+                    let swapped = tokio::task::spawn_blocking(move || {
+                        settler(CutoverSettleMode::WaitForSwapComplete)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if !matches!(swapped, Some(CutoverSettlement::Settled)) {
+                        return false;
+                    }
+                    let Some(k) = Self::designated_k() else {
+                        return false;
+                    };
+                    let Some(k) = k else {
+                        return true;
+                    };
+                    let Some(target) = cutover_sequence.or_else(|| self.tail()) else {
+                        return false;
+                    };
+                    let budget =
+                        crate::cutover_quorum::PROPOSAL_SWAP_BUDGET.saturating_add(self.timeout);
+                    self.wait_until_within(budget, || Some(self.quorum_acknowledged(k)? >= target))
                         .await
                 }
             }
@@ -779,6 +873,35 @@ async fn switchover(
     let Ok(_serial) = SWITCHOVER.try_lock() else {
         return refused(ClusterRefusal::InProgress);
     };
+    // ADR-0380 decision 13: `cluster switchover` answers a typed retryable
+    // refusal while a contract cutover is `Proposed`, and completes the swap
+    // first while `Activating`.
+    {
+        let settler = Arc::clone(&barrier.settler);
+        let state =
+            tokio::task::spawn_blocking(move || settler(CutoverSettleMode::SwitchoverInspect))
+                .await
+                .ok()
+                .flatten();
+        match state {
+            Some(CutoverSettlement::Proposed) | None => {
+                return Err(ClusterAdministrationPortError::Unavailable);
+            }
+            Some(CutoverSettlement::Activating { .. }) => {
+                let settler = Arc::clone(&barrier.settler);
+                let waited = tokio::task::spawn_blocking(move || {
+                    settler(CutoverSettleMode::WaitForSwapComplete)
+                })
+                .await
+                .ok()
+                .flatten();
+                if !matches!(waited, Some(CutoverSettlement::Settled)) {
+                    return Err(ClusterAdministrationPortError::Unavailable);
+                }
+            }
+            Some(CutoverSettlement::Settled | CutoverSettlement::Withdrawn) => {}
+        }
+    }
     let me = plane.node_id();
     let requested = target;
     let (epoch, target, hold) = match switchover_target(&plane, requested) {
@@ -802,9 +925,32 @@ async fn switchover(
     // admission for good, skips it, as it skips the drain and the record.
     if !admission.closed_for_handoff() {
         if !crate::member_streams::attached(target.get()) {
-            #[cfg(feature = "test-fixtures")]
-            control_plane_host::fixture::observe(&format!("switchover-detached\t{}", target.get()));
-            return refused(ClusterRefusal::TargetBehind);
+            let reattached = if let Some(swap_at) =
+                crate::control_plane_host::last_cutover_swap_at()
+                && swap_at.elapsed() < lease
+            {
+                let deadline = tokio::time::Instant::from_std(swap_at + lease);
+                loop {
+                    if crate::member_streams::attached(target.get()) {
+                        break true;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break false;
+                    }
+                    tokio::time::sleep(SWITCHOVER_TICK.min(deadline - now)).await;
+                }
+            } else {
+                false
+            };
+            if !reattached {
+                #[cfg(feature = "test-fixtures")]
+                control_plane_host::fixture::observe(&format!(
+                    "switchover-detached\t{}",
+                    target.get()
+                ));
+                return refused(ClusterRefusal::TargetBehind);
+            }
         }
         if !caught_up(&barrier, hold, lease).await {
             #[cfg(feature = "test-fixtures")]
@@ -1003,6 +1149,25 @@ async fn change(
                 new,
             }
         }
+    };
+    // ADR-0380 decision 13: track voter-changing membership operations (not
+    // pure learner additions or removals) so no cutover proposal starts while
+    // one is in flight.
+    let _voter_change_guard = match &membership {
+        ControlMembershipChange::Promote { .. } | ControlMembershipChange::Replace { .. } => {
+            Some(control_plane_host::enter_membership_voter_change())
+        }
+        ControlMembershipChange::Remove { node }
+            if plane
+                .applied()
+                .membership
+                .configurations()
+                .iter()
+                .any(|voters| voters.contains(node)) =>
+        {
+            Some(control_plane_host::enter_membership_voter_change())
+        }
+        ControlMembershipChange::AddLearner { .. } | ControlMembershipChange::Remove { .. } => None,
     };
     match plane.change_membership(membership, barrier.as_ref()).await {
         Ok(_) => {

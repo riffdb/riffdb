@@ -1915,6 +1915,7 @@ impl Database {
                     target: Some(replication.target.clone()),
                     registration_generation: replication.generation,
                     lossless_switchover: true,
+                    accept_cutover_loss_operation_id: Vec::new(),
                 },
                 &admin,
             ),

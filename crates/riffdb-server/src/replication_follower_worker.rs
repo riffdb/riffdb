@@ -157,9 +157,13 @@ async fn run(
                 refused_behind_a_step = 0;
                 receiver.report_source_stall(false);
                 refusals.accepted();
-                // An end that owes an acknowledging reopen reopens now: the
-                // acknowledgement is bounded by 20 ms, not by retry pacing.
-                if receiver.has_pending_cutover() || receiver.take_prompt_reopen() {
+                // An end that owes an acknowledging reopen or a cutover report
+                // update reopens now without retry pacing (`ADR-0380`
+                // decisions 2, 8 and 10; `ADR-0413` decision 3).
+                if receiver.has_pending_cutover()
+                    || receiver.take_prompt_reopen()
+                    || receiver.take_cutover_report_reopen()
+                {
                     continue;
                 }
             }
@@ -168,6 +172,12 @@ async fn run(
             Err(error) if transient(error) && receiver.owner.is_some() => {
                 if refusals.refused(error) {
                     receiver.report_source_refusal();
+                }
+                // ADR-0380 decision 10: a prepared follower awaiting
+                // `cutover_held` or the swapped successor retries without
+                // exponential backoff.
+                if receiver.is_prepared_awaiting_held() {
+                    retry = Duration::from_millis(25);
                 }
             }
             // A ready designee in another incarnation sent its `Fork` anchor
@@ -189,6 +199,14 @@ async fn run(
             // designee under its anchor registration, with no operator step
             // (Amendment 5 decision 3).
             Err(error @ Failure::BehindForkAnchor) if receiver.under_control_plane() => {
+                if let Some(marker) = receiver.silent_unheld_cutover() {
+                    crate::operational_logging::emit(
+                        crate::operational_logging::OperationalEvent::FollowerUnheldCutoverAbandoned {
+                            operation_id: marker.operation_id(),
+                            attempt: marker.attempt().get(),
+                        },
+                    );
+                }
                 if refusals.refused_terminally(error) {
                     receiver.report_source_refusal();
                 }
@@ -215,6 +233,36 @@ async fn run(
                 if refused_behind_a_step >= STALL_REPORT_ATTEMPTS {
                     receiver.report_source_stall(true);
                 }
+            }
+            // ADR-0380 decision 14: a silent-at-`C` follower whose primary
+            // diverged from `C` (`TruncateSuffix`, `HistoryDiverged`, or
+            // `InvalidPosition`) reports `unheld_cutover_abandoned`. Under a
+            // control plane, `TruncateSuffix` triggers sibling-store truncation
+            // through the daemon; without a control plane, the follower stops
+            // closed awaiting re-bootstrap.
+            Err(
+                error @ (Failure::TruncateSuffix
+                | Failure::BehindForkAnchor
+                | Failure::HistoryDiverged
+                | Failure::Source(riffdb_service::ReplicationStreamErrorV3::InvalidPosition)),
+            ) if receiver.silent_unheld_cutover().is_some() => {
+                if let Some(marker) = receiver.silent_unheld_cutover() {
+                    crate::operational_logging::emit(
+                        crate::operational_logging::OperationalEvent::FollowerUnheldCutoverAbandoned {
+                            operation_id: marker.operation_id(),
+                            attempt: marker.attempt().get(),
+                        },
+                    );
+                }
+                if refusals.refused_terminally(error) {
+                    receiver.report_source_refusal();
+                }
+                if receiver.under_control_plane()
+                    && matches!(error, Failure::TruncateSuffix | Failure::BehindForkAnchor)
+                {
+                    crate::control_plane_host::request_rebuild();
+                }
+                break Err(error);
             }
             // An authorization refusal stays terminal; it is reported once
             // (RDB-LOG-0309, retry=false) and degrades replication health.

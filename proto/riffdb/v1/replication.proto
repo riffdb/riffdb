@@ -45,6 +45,9 @@ message ReplicationFenceEvidence {
   ReplicationPosition anchor = 3;
   ReplicationPosition tail = 4;
   ReplicationPosition minimum_resume = 5;
+  // ADR-0380 decision 15 (`PrimaryFenceSourceEvidenceV2`): canonical `RDBOMHV1`
+  // envelope naming the fenced primary's latest quorum-held cutover, or empty.
+  bytes held_cutover_envelope = 6;
 }
 
 // Administrative-only negotiation. No application role or bootstrap credential
@@ -334,6 +337,9 @@ message PromoteFollowerRequest {
   // Coordinated lossless switchover: requires RPO=0 at S_handoff and preserves
   // history_incarnation while advancing leadership_epoch + 1.
   bool lossless_switchover = 6;
+  // ADR-0380 decision 15: names a fenced primary's held cutover that an explicit
+  // non-control-plane promotion accepts dropping when the target lacks it.
+  bytes accept_cutover_loss_operation_id = 7;
 }
 
 // Bounded summary, released only after ordinary source validation and exact
@@ -351,6 +357,9 @@ message FollowerPromotionReceipt {
   // Canonical AuthoritativeTransactionV3 promotion anchor receipt when
   // lossless_switchover is true; empty for crash/manual failover.
   bytes handoff_promotion_receipt = 10;
+  // ADR-0380 decision 15: held cutover dropped by an accepted-loss promotion.
+  bytes dropped_cutover_operation_id = 11;
+  bytes dropped_cutover_candidate_bundle_hash = 12;
 }
 
 message PromoteFollowerResponse {

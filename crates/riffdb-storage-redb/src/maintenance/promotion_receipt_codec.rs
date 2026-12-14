@@ -14,8 +14,9 @@ use riffdb_storage_api::{
     ReplicationPromotionStepV1 as Step,
 };
 use riffdb_types::{
-    AdministrationSequence, DualFrontier, LeadershipEpochV1, ReplicationFenceOperationId,
-    ReplicationFollowerAuditTargetV1, ReplicationPromotionOperationId, ReplicationSourceHoldIdV1,
+    AdministrationSequence, ContractMigrationOperationId, DualFrontier, LeadershipEpochV1,
+    ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1, ReplicationPromotionOperationId,
+    ReplicationSourceHoldIdV1,
 };
 use std::num::NonZeroU64;
 
@@ -30,6 +31,9 @@ const VERSION_DESIGNATION: u32 = 3;
 /// Amendment 2 item 3): version 3's layout, publishing the source
 /// incarnation.
 const VERSION_DESIGNATION_SWITCHOVER: u32 = 4;
+/// Explicit operator promotion carrying `accept_cutover_loss_operation_id`
+/// (`ADR-0380` decision 15).
+const VERSION_ACCEPT_CUTOVER_LOSS: u32 = 5;
 
 pub(in crate::maintenance) fn encode_promotion_receipt(
     receipt: &Receipt,
@@ -38,15 +42,22 @@ pub(in crate::maintenance) fn encode_promotion_receipt(
     out.bytes(MAGIC)?;
     let request = receipt.request();
     let designated = receipt.selection().is_some_and(Selection::is_designated);
+    let accept_cutover_loss = request.accept_cutover_loss_operation_id();
     out.u32(if designated && request.lossless_switchover() {
         VERSION_DESIGNATION_SWITCHOVER
     } else if designated {
         VERSION_DESIGNATION
+    } else if accept_cutover_loss.is_some() {
+        VERSION_ACCEPT_CUTOVER_LOSS
     } else if request.lossless_switchover() {
         VERSION_LOSSLESS_SWITCHOVER
     } else {
         VERSION
     })?;
+    if let Some(op_id) = accept_cutover_loss {
+        out.u8(u8::from(request.lossless_switchover()))?;
+        out.bytes(op_id.as_bytes())?;
+    }
     out.bytes(request.operation_id().as_bytes())?;
     out.bytes(request.fence_operation_id().as_bytes())?;
     let target = request.target();
@@ -134,11 +145,21 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
     if input.bytes(MAGIC.len())? != MAGIC {
         return Err(incompatible());
     }
-    let (lossless_switchover, designated) = match input.u32()? {
-        VERSION => (false, false),
-        VERSION_LOSSLESS_SWITCHOVER => (true, false),
-        VERSION_DESIGNATION => (false, true),
-        VERSION_DESIGNATION_SWITCHOVER => (true, true),
+    let (lossless_switchover, designated, accept_cutover_loss) = match input.u32()? {
+        VERSION => (false, false, None),
+        VERSION_LOSSLESS_SWITCHOVER => (true, false, None),
+        VERSION_DESIGNATION => (false, true, None),
+        VERSION_DESIGNATION_SWITCHOVER => (true, true, None),
+        VERSION_ACCEPT_CUTOVER_LOSS => {
+            let lossless = match input.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(corrupt()),
+            };
+            let op_id =
+                ContractMigrationOperationId::from_bytes(input.array()?).map_err(|_| corrupt())?;
+            (lossless, false, Some(op_id))
+        }
         _ => return Err(incompatible()),
     };
     let operation =
@@ -156,7 +177,8 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
         target,
         sequence(&mut input)?,
         lossless_switchover,
-    );
+    )
+    .with_accept_cutover_loss(accept_cutover_loss);
     let request_id = RequestId::from_bytes(input.array()?).map_err(|_| corrupt())?;
     let actor_kind = ActorKind::from_tag(input.u8()?).ok_or_else(corrupt)?;
     let actor = ActorId::new(input.text_u16(MAX_ACTOR_ID_BYTES)?).map_err(|_| corrupt())?;
@@ -415,6 +437,7 @@ fn failure_tag(failure: Failure) -> u8 {
         Failure::CounterExhausted => 6,
         Failure::StorageUnavailable => 7,
         Failure::ValidationFailed => 8,
+        Failure::HeldCutoverLossNotAccepted => 9,
     }
 }
 fn decode_failure(tag: u8) -> Result<Failure, StorageError> {
@@ -427,6 +450,7 @@ fn decode_failure(tag: u8) -> Result<Failure, StorageError> {
         6 => Ok(Failure::CounterExhausted),
         7 => Ok(Failure::StorageUnavailable),
         8 => Ok(Failure::ValidationFailed),
+        9 => Ok(Failure::HeldCutoverLossNotAccepted),
         _ => Err(corrupt()),
     }
 }

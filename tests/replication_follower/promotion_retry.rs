@@ -161,7 +161,7 @@ async fn scenario(profile: &str, abort: Option<&str>) {
             None,
         )
         .unwrap(),
-        proof,
+        proof.evidence().clone(),
     )
     .unwrap();
     let mut owner = RedbMaintenanceStorage::open_for_promotion_recovery(
@@ -217,6 +217,7 @@ async fn scenario(profile: &str, abort: Option<&str>) {
         target: Some(wire_target.clone()),
         registration_generation: registered.registration_generation,
         lossless_switchover: false,
+        accept_cutover_loss_operation_id: Vec::new(),
     };
     let mut foreign = invocation(207);
     foreign.operation_id = request_id(208);

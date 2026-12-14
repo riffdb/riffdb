@@ -49,7 +49,8 @@ impl RunningFollowerGeneration {
                 ReplicationFailure::Source(
                     riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
                 )
-                | ReplicationFailure::BehindForkAnchor,
+                | ReplicationFailure::BehindForkAnchor
+                | ReplicationFailure::TruncateSuffix,
             ) if crate::control_plane_host::fork_crossing_requested() => Ok(()),
             ended => ended.map_err(DaemonError::Replication),
         };
@@ -436,6 +437,7 @@ async fn start_inner(
         lifecycle,
         Some(promotion),
         demotion_replay,
+        Some(database.database_path().to_path_buf()),
     );
     let service = match service {
         Ok(service) => service,
@@ -537,7 +539,7 @@ impl ReplicationSourcePort for DesigneePeer {
         &self,
         request: riffdb_service::PrimaryFenceRequestV1,
         applied: riffdb_service::ChangelogHistoryPointV3,
-    ) -> riffdb_service::ReplicationFuture<'_, riffdb_service::PrimaryFenceSourceEvidenceV1> {
+    ) -> riffdb_service::ReplicationFuture<'_, riffdb_service::PrimaryFenceSourceEvidenceV2> {
         Box::pin(async move {
             self.peer()
                 .await?
@@ -642,6 +644,7 @@ pub(super) async fn open_managed_with_maintenance(
     let mut rebuilding = None;
     let mut rebuilding_primary = false;
     let mut suffix_receipt = None;
+    let mut abandoned_cutover_marker = None;
     let settled = match settled {
         Some(settled) => Some(settled),
         None => match maintenance_storage {
@@ -651,7 +654,23 @@ pub(super) async fn open_managed_with_maintenance(
     };
     if let Some(DeposedSettled { primary, start }) = settled {
         match start {
-            DeposedStart::Converted(converted) => lineage = converted,
+            DeposedStart::Converted(converted) => {
+                // ADR-0380 decision 16: a deposed primary re-attaching as a
+                // prefix discards its source online-migration stage, proposal
+                // sidecar, and non-terminal receipt before streaming as a
+                // follower.
+                if let Some(maint) = maintenance_storage.cloned() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(slot) = maint.read()
+                            && let Ok(owner) = slot.ordinary_ref()
+                        {
+                            let _ = owner.discard_all_online_contract_migration_state();
+                        }
+                    })
+                    .await;
+                }
+                lineage = converted;
+            }
             DeposedStart::Rebuild(receipt) => {
                 lineage = primary.lineage();
                 rebuilding = Some(primary);
@@ -710,6 +729,28 @@ pub(super) async fn open_managed_with_maintenance(
             // decision 3).
             if crate::control_plane_host::rebuild_pending() {
                 rebuilding = Some(local);
+                // ADR-0380 decision 14: a silent-at-`C` follower whose
+                // unheld cutover was abandoned under a control plane truncates
+                // its suffix `P -> C` through the sibling-store path under the
+                // designee's suffix receipt, then deletes the marker.
+                let marker_path = path.clone();
+                if let Ok(Ok(Some(marker))) = tokio::task::spawn_blocking(move || {
+                    riffdb_storage_redb::read_active_follower_prepared_marker(&marker_path)
+                })
+                .await
+                    && local.lineage() == marker.lineage()
+                    && local.tail() == marker.cutover().position()
+                {
+                    abandoned_cutover_marker = Some(marker.operation_id());
+                    if crate::control_plane_host::deposed_fork_point().is_some_and(
+                        |(_, fork_seq, fork_hash)| {
+                            fork_seq == marker.cutover().predecessor().sequence()
+                                && fork_hash == marker.cutover().predecessor().history_hash()
+                        },
+                    ) {
+                        suffix_receipt = Some((marker.cutover().predecessor(), local.tail()));
+                    }
+                }
             }
         }
     }
@@ -729,6 +770,32 @@ pub(super) async fn open_managed_with_maintenance(
         // in (ADR-0410 Amendment 8 decision 5).
         if rebuilt.is_ok() && suffix_receipt.is_some() {
             remove_suffix_intent(&intent_path, &source.database).await?;
+        }
+        // ADR-0380 decision 14: remove an abandoned unheld-cutover marker once
+        // sibling-store truncation has swapped in the designee's history.
+        if rebuilt.is_ok()
+            && let Some(op_id) = abandoned_cutover_marker
+        {
+            let marker_db = intent_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                riffdb_storage_redb::discard_follower_prepared_marker(&marker_db, op_id)
+            })
+            .await;
+        }
+        // ADR-0380 decision 14: a deposed primary that re-attaches via rebuild
+        // discards its online-migration receipts, sidecars, and stages.
+        if rebuilt.is_ok()
+            && rebuilding_primary
+            && let Some(maint) = maintenance_storage.cloned()
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(slot) = maint.read()
+                    && let Ok(owner) = slot.ordinary_ref()
+                {
+                    let _ = owner.discard_all_online_contract_migration_state();
+                }
+            })
+            .await;
         }
         #[cfg(feature = "test-fixtures")]
         crate::control_plane_host::fixture::observe(&match &rebuilt {
@@ -1151,6 +1218,28 @@ async fn deposed_primary_start(
             DeposedProbe::Diverged => {
                 #[cfg(feature = "test-fixtures")]
                 crate::control_plane_host::fixture::observe("deposed-answer\tdiverged");
+                // ADR-0380 decision 16: a deposed primary killed in `Proposed`
+                // at `P` whose crash restart wrote `DirtyActivation` at
+                // `P + 1` collides at the exact sequence of a prepared
+                // designee's `C = P + 1`, so the designee answers `Diverged`.
+                // Only when our active proposal sidecar matches the fork anchor
+                // `C` and our store retains exact predecessor `P`, truncate
+                // through the sibling-store path; genuine divergence stays
+                // fail-closed.
+                if let Some((_, fork_sequence, fork_hash)) =
+                    crate::control_plane_host::deposed_fork_point()
+                    && read_proposed_cutover_fork_point(
+                        maintenance_storage,
+                        fork_sequence,
+                        fork_hash,
+                    )
+                    .await?
+                    .is_some()
+                    && let Some(decided) =
+                        truncate(maintenance_storage, path, source, primary, rounds).await?
+                {
+                    return Ok(Some(decided));
+                }
             }
             DeposedProbe::Foreign => {
                 return Err(ReplicationFailure::Source(
@@ -1204,29 +1293,40 @@ async fn truncate(
     // receipt, and nothing is written.
     let corrupt =
         || ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::CorruptHistory);
-    let suffix = read_primary_suffix(maintenance_storage, fork_sequence)
-        .await?
-        .ok_or_else(corrupt)?;
-    let fork_point = suffix
-        .fork_point
-        .filter(|point| point.history_hash() == fork_hash)
-        .ok_or_else(corrupt)?;
-    if suffix.source_only() && suffix.tail != primary.tail() {
-        return Err(corrupt());
-    }
-    // Names the first frame that sends the range to a sibling rebuild.
-    #[cfg(feature = "test-fixtures")]
-    if let Some(attribution) = suffix.first_not_source_only {
-        crate::control_plane_host::fixture::observe(&format!(
-            "suffix-not-source-only\t{attribution:?}\t{}\t{}",
-            suffix.tail.sequence().get(),
-            fork_point.sequence().get()
-        ));
-    }
-    let discard = if suffix.source_only() {
-        Path::InPlace
+    let direct_suffix = read_primary_suffix(maintenance_storage, fork_sequence).await?;
+    let (fork_point, discard) = if let Some(suffix) = direct_suffix
+        && let Some(fork_point) = suffix
+            .fork_point
+            .filter(|point| point.history_hash() == fork_hash)
+    {
+        if suffix.source_only() && suffix.tail != primary.tail() {
+            return Err(corrupt());
+        }
+        // Names the first frame that sends the range to a sibling rebuild.
+        #[cfg(feature = "test-fixtures")]
+        if let Some(attribution) = suffix.first_not_source_only {
+            crate::control_plane_host::fixture::observe(&format!(
+                "suffix-not-source-only\t{attribution:?}\t{}\t{}",
+                suffix.tail.sequence().get(),
+                fork_point.sequence().get()
+            ));
+        }
+        let discard = if suffix.source_only() {
+            Path::InPlace
+        } else {
+            Path::Sibling
+        };
+        (fork_point, discard)
+    } else if let Some(fork_point) =
+        read_proposed_cutover_fork_point(maintenance_storage, fork_sequence, fork_hash).await?
+    {
+        // ADR-0380 decision 16: a deposed primary killed in `Proposed`/`Activating`
+        // at `P` whose crash restart wrote control-only frames (`DirtyActivation`/
+        // `Fence`) at `P + 1` while a prepared follower forked at `C = P + 1` has
+        // no application divergence past `P` and rebuilds cleanly via sibling store.
+        (fork_point, Path::Sibling)
     } else {
-        Path::Sibling
+        return Err(corrupt());
     };
     let intent = crate::replication_role_state::PersistedSuffixIntentV1 {
         path: discard,
@@ -1301,15 +1401,72 @@ async fn intent_points(
     let fork_sequence =
         riffdb_storage_api::ChangelogTransactionSequence::new(intent.fork_point_sequence)
             .ok_or_else(corrupt)?;
-    let fork_point = read_primary_suffix(maintenance_storage, fork_sequence)
+    let fork_point = match read_primary_suffix(maintenance_storage, fork_sequence)
         .await?
         .and_then(|suffix| suffix.fork_point)
         .filter(|point| {
             crate::replication_role_state::format_hex(&point.history_hash())
                 == intent.fork_point_history_hash
-        })
-        .ok_or_else(corrupt)?;
+        }) {
+        Some(point) => point,
+        None => {
+            let mut fork_hash = [0u8; 32];
+            if intent.fork_point_history_hash.len() == 64 {
+                for (i, chunk) in intent
+                    .fork_point_history_hash
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .enumerate()
+                {
+                    let hex = std::str::from_utf8(chunk).map_err(|_| corrupt())?;
+                    fork_hash[i] = u8::from_str_radix(hex, 16).map_err(|_| corrupt())?;
+                }
+            } else {
+                return Err(corrupt());
+            }
+            read_proposed_cutover_fork_point(maintenance_storage, fork_sequence, fork_hash)
+                .await?
+                .ok_or_else(corrupt)?
+        }
+    };
     Ok((fork_point, range_end))
+}
+
+/// Checks whether a deposed primary holds an active `Proposed`/`Activating`
+/// proposal sidecar whose cutover `C` equals `(fork_sequence, fork_hash)` and
+/// whose frames after `C`'s predecessor `P` are exclusively source-only
+/// control frames (`ADR-0380` decision 16).
+async fn read_proposed_cutover_fork_point(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+    fork_hash: [u8; 32],
+) -> Result<Option<riffdb_storage_api::ChangelogHistoryPointV3>, ReplicationFailure> {
+    let maint = maintenance_storage.clone();
+    let proposal = tokio::task::spawn_blocking(move || {
+        let slot = maint
+            .read()
+            .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
+        let owner = slot.ordinary_ref()?;
+        riffdb_storage_redb::RedbOnlineMigrationController::active_proposal_cutover_points(owner)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(storage)?;
+    let Some((predecessor, cutover)) = proposal else {
+        return Ok(None);
+    };
+    if cutover.sequence() != fork_sequence || cutover.history_hash() != fork_hash {
+        return Ok(None);
+    }
+    let Some(suffix) = read_primary_suffix(maintenance_storage, predecessor.sequence()).await?
+    else {
+        return Ok(None);
+    };
+    if suffix.fork_point == Some(predecessor) {
+        Ok(Some(cutover))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The in-place path (ADR-0410 Amendment 10 decision 3): opens at T, a point

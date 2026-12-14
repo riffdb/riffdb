@@ -3072,6 +3072,7 @@ fn fence_evidence_phase_checks_selection_and_complete_wire_bounds() {
         anchor: Some(point.clone()),
         tail: Some(point.clone()),
         minimum_resume: Some(point),
+        held_cutover_envelope: Vec::new(),
     };
     let response = v1::StreamChangelogResponse {
         replication_protocol: 3,

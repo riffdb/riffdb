@@ -718,6 +718,62 @@ impl RedbMaintenanceStorage {
         self.verify_path_ownership()
     }
 
+    /// Discards all source-side online migration receipts, proposal sidecars,
+    /// artifacts, and sibling source stages when a primary is deposed and
+    /// re-attaches as a follower (`ADR-0380` decision 14).
+    pub fn discard_all_online_contract_migration_state(&self) -> Result<(), StorageError> {
+        let online_root = self.online_migrations_directory();
+        match fs::symlink_metadata(&online_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                let mut ops = Vec::new();
+                for (seen, entry) in fs::read_dir(&online_root)
+                    .map_err(io_unavailable)?
+                    .enumerate()
+                {
+                    if seen >= MAX_OFFLINE_MAINTENANCE_RECEIPTS_V1 + 16 {
+                        return Err(limit_exceeded());
+                    }
+                    let entry = entry.map_err(io_unavailable)?;
+                    if let Ok(name) = entry.file_name().into_string()
+                        && let Some(op_id) = parse_contract_migration_operation_id(&name)
+                    {
+                        ops.push((op_id, entry.path()));
+                    } else {
+                        let path = entry.path();
+                        if entry.file_type().map_err(io_unavailable)?.is_dir() {
+                            fs::remove_dir_all(&path).map_err(io_unavailable)?;
+                        } else {
+                            remove_regular_file_if_present(&path)?;
+                        }
+                    }
+                }
+                for (op_id, dir_path) in ops {
+                    let keep_terminal = matches!(
+                        self.read_online_contract_migration_receipt(op_id),
+                        Ok(Some(receipt))
+                            if matches!(
+                                receipt.current_phase(),
+                                OnlineMigrationPhaseV1::Complete
+                                    | OnlineMigrationPhaseV1::Aborted
+                                    | OnlineMigrationPhaseV1::FailedClosed
+                            )
+                    );
+                    let _ = self.discard_online_contract_migration_stage(op_id);
+                    if !keep_terminal && dir_path.exists() {
+                        fs::remove_dir_all(&dir_path).map_err(io_unavailable)?;
+                    }
+                }
+                let _ = crate::backup::sync_directory(&online_root);
+            }
+            Ok(_) => return Err(corrupt()),
+        }
+        discard_deposed_primary_stage_files_beside(&self.database_file)?;
+        self.database_parent_guard.sync()?;
+        Ok(())
+    }
+
     fn online_migrations_directory(&self) -> PathBuf {
         self.migrations_directory
             .with_file_name(ONLINE_MIGRATIONS_DIRECTORY_NAME)
@@ -867,6 +923,46 @@ fn cleanup_unfinished_backup_staging(backup_directory: &Path) -> Result<(), Stor
     }
     if cleaned {
         crate::backup::sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+/// Removes any sibling online-migration stage files (`<db>.<op>.stage*`) left
+/// beside a deposed primary's database file (`ADR-0380` decision 14).
+pub(crate) fn discard_deposed_primary_stage_files_beside(
+    database_file: &Path,
+) -> Result<(), StorageError> {
+    const MAX_STAGE_SWEEP_ENTRIES: usize = 4_096;
+    let Some(parent) = database_file.parent() else {
+        return Ok(());
+    };
+    let Some(file_name) = database_file.file_name().and_then(OsStr::to_str) else {
+        return Ok(());
+    };
+    let prefix = format!("{file_name}.");
+    let dot_prefix = format!(".{file_name}.");
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_unavailable(error)),
+    };
+    let mut targets = Vec::new();
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_STAGE_SWEEP_ENTRIES {
+            return Err(limit_exceeded());
+        }
+        let entry = entry.map_err(io_unavailable)?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let is_source_stage = (name.starts_with(&prefix) || name.starts_with(&dot_prefix))
+            && (name.contains(".stage") || name.ends_with(".stage.copying"));
+        if is_source_stage {
+            targets.push(entry.path());
+        }
+    }
+    for target in targets {
+        remove_regular_file_if_present(&target)?;
     }
     Ok(())
 }

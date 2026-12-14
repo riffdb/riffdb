@@ -119,6 +119,7 @@ async fn promoted_and_relay(fixture: &Fixture) -> (Vec<ChildProcessController>, 
                 target: Some(target),
                 registration_generation: registered.registration_generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

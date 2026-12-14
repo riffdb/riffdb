@@ -298,18 +298,38 @@ a successful reconciliation emits `RDB-LOG-0102`.
 ## A promoted primary serves the previous contract
 
 `RDB-LOG-0306` (`replication`, warning, `"promotion abandoned an unfinished
-contract migration"`) is logged when a follower is promoted, by an accepted-loss
-promotion or an automatic failover, while it was still staging an online
-contract migration: it had not applied the former primary's cutover, so the new
-primary serves the previous contract. `operations` is the number of abandoned
-migration operations and `follower_stages_discarded` reports whether their
-partial stages beside the database were removed (a failed removal is retried at
-the next start). The migration is not carried over. Applying it again on the
+contract migration; this primary serves the previous contract"`) is logged when
+a follower is promoted, by an accepted-loss promotion (including
+`--accept-cutover-loss <operation-id>` without a control plane) or an automatic
+failover, while it had not applied or prepared the former primary's cutover, so
+the new primary serves the previous contract. `operations` is the number of
+abandoned migration operations, `follower_stages_discarded` reports whether
+their partial stages beside the database were removed (a failed removal is
+retried at the next start), and when a held cutover was explicitly dropped, the
+promotion receipt and event also record the dropped cutover operation ID and
+candidate hash. The migration is not carried over. Applying it again on the
 new primary is the repair where the running release can complete a contract
 migration on a promoted primary; where it cannot, the new operation ends failed
 closed and the previous contract keeps serving. See
 [follower administration](FOLLOWER-ADMINISTRATION.md) for when a cutover counts
 as acknowledged under quorum commit durability.
+
+## A follower refused or abandoned a proposed contract cutover
+
+- `RDB-LOG-0315` (`replication`, warning, `"follower refused to prepare a
+  proposed contract cutover; divergent stage discarded"`) is logged when a
+  follower's trial apply of a proposed cutover fails (for example because the
+  stage diverged or its vote superseded the stream epoch). The follower reports
+  `prepare_refused` so the primary withdraws the attempt, discards any
+  divergent stage, and re-stages on the next open.
+- `RDB-LOG-0316` (`replication`, warning, `"unheld contract cutover abandoned
+  after primary lineage diverged"`) is logged when a node whose store held an
+  unheld cutover `C` (with its prepared marker still present, serving no
+  application reads or writes) attaches to a designated primary whose lineage
+  lacks `C`. Under a control plane, the follower truncates its suffix from `P`
+  through the sibling-store path and removes the abandoned marker before
+  resuming on the primary's contract; without a control plane, re-bootstrap the
+  follower from the primary.
 
 ## A control-plane follower keeps being refused as behind an epoch step
 

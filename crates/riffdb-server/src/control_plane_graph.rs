@@ -14,7 +14,9 @@ use crate::promotion_admission::PromotionController;
 
 use riffdb_storage_api::ChangelogHistoryStateV3;
 
-use super::{EpochStepper, HandoffReader, HistoryReader};
+use super::{
+    EpochStepper, HandoffReader, HistoryReader, PreparedCutoverDrainer, PreparedCutoverReader,
+};
 
 /// One graph's bindings: its history reader, a primary's stepper and a
 /// follower's promotion owner.
@@ -26,6 +28,13 @@ struct Bound {
     promoter: Option<Arc<PromotionController>>,
     /// A primary's reader of its durable hand-off (ADR-0387 Amendment 2).
     handoff: Option<HandoffReader>,
+    /// Reads the prepared-cutover rank (`ADR-0380` decision 9) for the bound
+    /// store at its reported history tail: from the follower's `RDBOMPV1`
+    /// marker or the primary's `RDBOMXV1` sidecar while `Proposed`/`Activating`.
+    prepared_cutover: Option<PreparedCutoverReader>,
+    /// Drains a prepared cutover before designation (`ADR-0380` decision 14,
+    /// `ADR-0387` annex 4.2 / U11).
+    prepared_drainer: Option<PreparedCutoverDrainer>,
 }
 
 #[derive(Default)]
@@ -54,6 +63,8 @@ impl GraphCell {
         stepper: Option<EpochStepper>,
         promoter: Option<Arc<PromotionController>>,
         handoff: Option<HandoffReader>,
+        prepared_cutover: Option<PreparedCutoverReader>,
+        prepared_drainer: Option<PreparedCutoverDrainer>,
     ) -> u64 {
         let binding = self.bindings.fetch_add(1, Ordering::Relaxed);
         let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
@@ -63,6 +74,8 @@ impl GraphCell {
             stepper,
             promoter,
             handoff,
+            prepared_cutover,
+            prepared_drainer,
         });
         self.tell_plane(true);
         drop(bound);
@@ -116,23 +129,41 @@ impl GraphCell {
         reader()
     }
 
-    /// The bound primary graph's durable hand-off point, read with its
-    /// history: `Some` only while its admission row is handed off (ADR-0387
-    /// Amendment 2 item 2). The reader runs outside the lock.
-    pub(crate) fn history_and_handoff(
+    /// The bound graph's durable history, hand-off point, and optional
+    /// prepared-cutover rank (`ADR-0380` decision 9), read together under the
+    /// report lock. The readers run outside the cell lock.
+    pub(crate) fn history_handoff_and_prepared(
         &self,
     ) -> Option<(
         ChangelogHistoryStateV3,
         Option<riffdb_storage_api::ChangelogHistoryPointV3>,
+        Option<riffdb_replication::ControlPreparedCutoverRank>,
     )> {
-        let (history, handoff) = self
+        let (history, handoff, prepared_cutover) = self
             .bound
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|bound| (bound.history.clone(), bound.handoff.clone()))?;
+            .map(|bound| {
+                (
+                    bound.history.clone(),
+                    bound.handoff.clone(),
+                    bound.prepared_cutover.clone(),
+                )
+            })?;
         let read = history()?;
-        Some((read, handoff.and_then(|reader| reader())))
+        let handoff = handoff.and_then(|reader| reader());
+        let prepared = prepared_cutover.and_then(|reader| reader(&read));
+        Some((read, handoff, prepared))
+    }
+
+    /// The bound graph's prepared-cutover drainer (`ADR-0380` decision 14).
+    pub(crate) fn prepared_drainer(&self) -> Option<PreparedCutoverDrainer> {
+        self.bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|bound| bound.prepared_drainer.clone())
     }
 
     /// The bound graph's stepper; a follower graph has none.
@@ -209,7 +240,7 @@ mod tests {
     fn a_stopped_graphs_release_drops_its_handles_and_keeps_a_later_binding() {
         let graph = GraphCell::default();
         let held = reader(history(4, 3));
-        let first = graph.bind(Arc::clone(&held), None, None, None);
+        let first = graph.bind(Arc::clone(&held), None, None, None, None, None);
         assert_eq!(Arc::strong_count(&held), 2);
         graph.unbind(first);
         assert_eq!(
@@ -219,8 +250,8 @@ mod tests {
         );
         assert!(graph.history().is_none(), "an unbound cell reports nothing");
 
-        let earlier = graph.bind(reader(history(5, 3)), None, None, None);
-        let later = graph.bind(reader(history(6, 3)), None, None, None);
+        let earlier = graph.bind(reader(history(5, 3)), None, None, None, None, None);
+        let later = graph.bind(reader(history(6, 3)), None, None, None, None, None);
         graph.unbind(earlier);
         assert_eq!(graph.history().unwrap().tail().sequence().get(), 6);
         graph.unbind(later);
@@ -244,7 +275,7 @@ mod tests {
             graph: Arc::clone(&graph),
         };
         // The follower graph: no stepper.
-        graph.bind(reader(history(4, 3)), None, None, None);
+        graph.bind(reader(history(4, 3)), None, None, None, None, None);
         assert_eq!(frontier.frontier().unwrap().transaction_sequence, 4);
         let designation = ControlDesignatePrimaryV1 {
             node_id: ControlNodeIdV1::new(1).unwrap(),
@@ -270,7 +301,7 @@ mod tests {
         let stepper: EpochStepper = Arc::new(|request: riffdb_storage_api::EpochStepRequestV1| {
             Box::pin(async move { Some(request.to_epoch) })
         });
-        graph.bind(reader(history(9, 3)), Some(stepper), None, None);
+        graph.bind(reader(history(9, 3)), Some(stepper), None, None, None, None);
         assert_eq!(frontier.frontier().unwrap().transaction_sequence, 9);
         assert!(designee.step(cluster, designation).await);
     }
@@ -284,7 +315,7 @@ mod tests {
     fn a_designation_check_freezes_reports_only_at_its_epoch() {
         // req: CPC-028
         let graph = Arc::new(GraphCell::default());
-        graph.bind(reader(history(4, 3)), None, None, None);
+        graph.bind(reader(history(4, 3)), None, None, None, None, None);
         let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
         let frontier = super::super::HistoryFrontier {
             graph: Arc::clone(&graph),
@@ -320,7 +351,7 @@ mod tests {
         assert!(frontier.frontier().is_some());
         // The freeze is this cell's alone: another plane's cell serves.
         let other = Arc::new(GraphCell::default());
-        other.bind(reader(history(4, 3)), None, None, None);
+        other.bind(reader(history(4, 3)), None, None, None, None, None);
         let _frozen =
             super::super::freeze_reports(&vote, &graph, LeadershipEpochV1::new(6).unwrap())
                 .unwrap();

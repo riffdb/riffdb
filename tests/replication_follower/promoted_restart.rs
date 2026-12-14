@@ -172,7 +172,7 @@ pub(super) async fn cutover_pending_follower(fixture: &Fixture) -> CutoverPendin
             None,
         )
         .unwrap(),
-        proof,
+        proof.evidence().clone(),
     )
     .unwrap();
     assert_eq!(selection.application_rpo(), 0);

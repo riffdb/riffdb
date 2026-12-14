@@ -494,6 +494,54 @@ pub(crate) fn cutover_route() -> Option<Arc<crate::cutover_hold_gate::CutoverHol
         .and_then(std::sync::Weak::upgrade)
 }
 
+/// Live primary progress handles published by each primary generation so a
+/// membership barrier waiting across an in-place cutover swap observes the
+/// successor generation's acknowledgements (`ADR-0380` decision 13).
+pub(crate) struct PrimaryReleaseProgress {
+    pub(crate) storage: crate::storage::SharedRedbOperationalPorts,
+    pub(crate) points: Arc<crate::replication_source::AcknowledgedPoints>,
+    pub(crate) acknowledgements: tokio::sync::watch::Receiver<u64>,
+}
+
+static PRIMARY_PROGRESS_NEXT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+static PRIMARY_PROGRESS: Mutex<Option<(u64, Arc<PrimaryReleaseProgress>)>> = Mutex::new(None);
+
+/// RAII guard that releases this primary generation's `PRIMARY_PROGRESS` entry
+/// when the graph shuts down, so no `SharedRedbOperationalPorts` handle leaks
+/// across deposition, hibernation, or offline maintenance.
+pub(crate) struct PrimaryProgressGuard(u64);
+
+impl Drop for PrimaryProgressGuard {
+    fn drop(&mut self) {
+        let mut slot = PRIMARY_PROGRESS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.0) {
+            *slot = None;
+        }
+    }
+}
+
+/// Records the active primary generation's release progress handles and
+/// returns a guard that withdraws them on graph shutdown.
+pub(crate) fn publish_primary_progress(progress: PrimaryReleaseProgress) -> PrimaryProgressGuard {
+    let id = PRIMARY_PROGRESS_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *PRIMARY_PROGRESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some((id, Arc::new(progress)));
+    PrimaryProgressGuard(id)
+}
+
+/// The latest active primary generation's release progress handles.
+pub(crate) fn current_primary_progress() -> Option<Arc<PrimaryReleaseProgress>> {
+    PRIMARY_PROGRESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|(_, progress)| Arc::clone(progress))
+}
+
 /// Most draws `sample_registration_hold` takes; an all-zero draw names no
 /// hold.
 const MAX_HOLD_DRAWS: usize = 8;
@@ -669,6 +717,110 @@ pub(crate) fn begin_barrier(proposed: std::collections::BTreeSet<ControlNodeIdV1
 /// Stops counting the barrier's configuration.
 pub(crate) fn end_barrier() {
     *BARRIER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Active voter-membership changes in flight on this primary (`ADR-0380`
+/// decision 13: no proposal starts while a barrier, joint phase, or voter
+/// change / learner promotion is pending; learner additions/removals do not
+/// increment this).
+static MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard marking a voter-membership change in flight.
+#[must_use = "the membership-change guard ends when dropped"]
+pub(crate) struct MembershipVoterChangeGuard(());
+
+impl Drop for MembershipVoterChangeGuard {
+    fn drop(&mut self) {
+        MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Marks a voter-membership change in flight until the guard drops.
+pub(crate) fn enter_membership_voter_change() -> MembershipVoterChangeGuard {
+    MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    MembershipVoterChangeGuard(())
+}
+
+/// Monotonic instant when the most recent online contract cutover swap
+/// completed on this primary (`ADR-0380` decision 13). A `cluster switchover`
+/// that raced `Activating` waits for the swap (which closes member streams
+/// with `source_ended` while followers rename their stages); within one lease
+/// of that swap, `switchover` waits for the target's stream to re-attach
+/// rather than refusing `TargetBehind` instantaneously.
+static LAST_CUTOVER_SWAP_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+pub(crate) fn note_cutover_swap_completed() {
+    *LAST_CUTOVER_SWAP_AT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(std::time::Instant::now());
+}
+
+pub(crate) fn last_cutover_swap_at() -> Option<std::time::Instant> {
+    *LAST_CUTOVER_SWAP_AT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a voter-membership change, barrier, or joint configuration is in
+/// flight on the control plane (`ADR-0380` decisions 2 and 13). Fails closed
+/// (`true`) when the control plane is configured but not running.
+pub(crate) fn membership_change_in_flight() -> bool {
+    if !hosted() {
+        return false;
+    }
+    if MEMBERSHIP_VOTER_CHANGES_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        return true;
+    }
+    if BARRIER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+    {
+        return true;
+    }
+    let Some(plane) = running() else {
+        return true;
+    };
+    plane.applied().membership.configurations().len() != 1
+}
+
+/// One voter configuration's cutover counting set under a control plane
+/// (`ADR-0380` decision 1): `size` is the total number of voters in the
+/// configuration excluding the primary (even if one has not recorded a hold
+/// yet), and `members` are their registered holds. Learners never count.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CutoverCountingSetSpec {
+    pub(crate) size: usize,
+    pub(crate) members: std::collections::BTreeSet<[u8; 16]>,
+}
+
+/// The cutover counting sets in effect at the primary's epoch under a control
+/// plane (`ADR-0380` decision 1). `None` when the plane is not running or has
+/// no voter configuration yet (fail closed).
+pub(crate) fn cutover_counting_sets() -> Option<Vec<CutoverCountingSetSpec>> {
+    let plane = running()?;
+    let membership = plane.applied().membership;
+    let me = plane.node_id();
+    let to_spec = |voters: &std::collections::BTreeSet<ControlNodeIdV1>| {
+        let size = voters.iter().filter(|voter| **voter != me).count();
+        let members = voters
+            .iter()
+            .filter(|voter| **voter != me)
+            .filter_map(|voter| membership.members().get(voter)?.registration_hold)
+            .collect();
+        CutoverCountingSetSpec { size, members }
+    };
+    let mut sets: Vec<CutoverCountingSetSpec> =
+        membership.configurations().iter().map(to_spec).collect();
+    if let Some(proposed) = BARRIER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        sets.push(to_spec(proposed));
+    }
+    (!sets.is_empty()).then_some(sets)
 }
 
 /// The running control plane of this process, once started.
@@ -1640,6 +1792,13 @@ pub(crate) fn deposed_restart_pending() -> bool {
     DEPOSED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Whether this process's primary store has been deposed (either closing for
+/// follower restart or permanently fenced at a successor epoch).
+pub(crate) fn is_deposed() -> bool {
+    DEPOSED.load(std::sync::atomic::Ordering::SeqCst)
+        || DEPOSED_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != 0
+}
+
 /// Takes the deposed primary's pending follower start.
 pub(crate) fn take_deposed_restart() -> bool {
     DEPOSED.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -2190,6 +2349,22 @@ pub(crate) type HistoryReader = Arc<dyn Fn() -> Option<ChangelogHistoryStateV3> 
 pub(crate) type HandoffReader =
     Arc<dyn Fn() -> Option<riffdb_storage_api::ChangelogHistoryPointV3> + Send + Sync>;
 
+/// Reads the prepared-cutover rank (`ADR-0380` decision 9) for the bound store
+/// at its reported history tail: from a follower's `RDBOMPV1` prepared marker
+/// or a proposing primary's `RDBOMXV1` sidecar while `Proposed`/`Activating`.
+pub(crate) type PreparedCutoverReader = Arc<
+    dyn Fn(&ChangelogHistoryStateV3) -> Option<riffdb_replication::ControlPreparedCutoverRank>
+        + Send
+        + Sync,
+>;
+
+/// Drains a prepared cutover before designation (`ADR-0380` decision 14,
+/// `ADR-0387` annex 4.2 / U11): commits `C` from the marker or sidecar,
+/// renames, reopens, and returns the resulting frontier at `C`.
+pub(crate) type PreparedCutoverDrainer = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Option<ControlFrontierPosition>> + Send>> + Send + Sync,
+>;
+
 /// Writes one epoch step through the coordinator, with admission closed, and
 /// returns the store's lineage epoch when it reached the requested one
 /// (ADR-0403 decision 3). A primary's only; a follower has none.
@@ -2302,6 +2477,10 @@ impl EndpointInstaller {
 /// the endpoint to the new graph. Without a configured plane this does
 /// nothing, and the endpoint keeps refusing as not ready.
 #[must_use = "dropping the binding releases the graph from the control plane"]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attaching a generation binds its lifecycle, policy, history, stepper, promoter, registrar, handoff, prepared-cutover reader and drainer"
+)]
 pub(crate) fn attach(
     lifecycle: &Arc<ProductionLifecycleRoute>,
     policy: Arc<dyn CurrentPolicyPort>,
@@ -2310,6 +2489,8 @@ pub(crate) fn attach(
     promoter: Option<Arc<crate::promotion_admission::PromotionController>>,
     registrar: Option<Registrar>,
     handoff: Option<HandoffReader>,
+    prepared_cutover: Option<PreparedCutoverReader>,
+    prepared_drainer: Option<PreparedCutoverDrainer>,
 ) -> Option<ControlGraphBinding> {
     active()?;
     // A primary graph registers every member and learner before it admits
@@ -2319,7 +2500,14 @@ pub(crate) fn attach(
         Some(runtime.spawn(registrations::run(registrar)).abort_handle())
     });
     let binding = ControlGraphBinding {
-        binding: GRAPH.bind(history, stepper, promoter, handoff),
+        binding: GRAPH.bind(
+            history,
+            stepper,
+            promoter,
+            handoff,
+            prepared_cutover,
+            prepared_drainer,
+        ),
         lifecycle: Arc::downgrade(lifecycle),
         registrations,
     };
@@ -2495,11 +2683,11 @@ struct HistoryFrontier {
 
 impl ControlFrontierSource for HistoryFrontier {
     fn frontier(&self) -> Option<ControlFrontierPosition> {
-        let (history, handoff) = self.vote.under_report_lock(|_| {
+        let (history, handoff, prepared_cutover) = self.vote.under_report_lock(|_| {
             if self.graph.reports_frozen() {
                 return None;
             }
-            self.graph.history_and_handoff()
+            self.graph.history_handoff_and_prepared()
         })?;
         let lineage = history.lineage();
         let tail = history.tail();
@@ -2508,7 +2696,7 @@ impl ControlFrontierSource for HistoryFrontier {
             transaction_sequence: tail.sequence().get(),
             history_incarnation: lineage.history_incarnation(),
             history_hash: tail.history_hash(),
-            prepared_cutover: None,
+            prepared_cutover,
             // ADR-0387 Amendment 2 item 2: exactly when the store holds its
             // hand-off at its own epoch whose point is the reported head.
             handed_off: handoff == Some(tail),
@@ -2524,11 +2712,20 @@ struct StoreDesignee {
 }
 
 impl riffdb_replication::ControlDesignee for StoreDesignee {
-    /// The store's durable head. The follower receiver applies each frame it
-    /// receives before reporting it durable, so nothing it reported remains
-    /// to apply; a primary admits no write before its designation.
+    /// The store's durable head. When the node ranked prepared for a contract
+    /// cutover `C` at `P` (`ADR-0380` decisions 9 and 14, `ADR-0387` annex
+    /// 4.2 / U11), drains by committing `C` from the durable prepared marker
+    /// or proposal sidecar, renaming, and returning the frontier at `C`
+    /// before the designation entry is appended.
     fn drain(&self) -> Pin<Box<dyn Future<Output = Option<ControlFrontierPosition>> + Send + '_>> {
-        Box::pin(async move { self.frontier.frontier() })
+        Box::pin(async move {
+            let current = self.frontier.frontier()?;
+            if current.prepared_cutover.is_none() {
+                return Some(current);
+            }
+            let drainer = self.graph.prepared_drainer()?;
+            drainer().await
+        })
     }
 
     fn step(

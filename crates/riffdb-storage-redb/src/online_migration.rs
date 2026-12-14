@@ -735,6 +735,154 @@ impl RedbOnlineMigrationController {
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
     }
 
+    /// Reads the active `Proposed` or `Activating` receipt alongside its
+    /// validated proposal sidecar, if any (`ADR-0380` decisions 8, 9, and 14).
+    pub fn read_proposed_or_activating_cutover(
+        maintenance: &RedbMaintenanceStorage,
+    ) -> Result<
+        Option<(
+            OnlineContractMigrationReceiptV1,
+            OnlineMigrationProposalSidecarV1,
+        )>,
+        StorageError,
+    > {
+        let Some(receipt) = maintenance.active_online_contract_migration_receipt()? else {
+            return Ok(None);
+        };
+        if !matches!(
+            receipt.current_phase(),
+            OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating
+        ) {
+            return Ok(None);
+        }
+        let operation_id = receipt.operation_id();
+        let Some(sidecar) = read_proposal_sidecar(
+            &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
+        )?
+        else {
+            return Ok(None);
+        };
+        if Some(sidecar.attempt()) != receipt.proposal_attempt()
+            || sidecar.operation_id() != operation_id
+            || sidecar.database_id() != receipt.database_id()
+        {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        Ok(Some((receipt, sidecar)))
+    }
+
+    /// Commits a `Proposed` or `Activating` cutover from its proposal sidecar
+    /// onto the source stage during a `Continue` re-designation drain
+    /// (`ADR-0380` decisions 13 and 14). Transitions `Proposed` -> `Activating`
+    /// durably before committing `C` so a crash before rename resolves cleanly.
+    pub fn commit_proposed_cutover_for_redesignation(
+        maintenance: &RedbMaintenanceStorage,
+        stage: &RedbContractMigrationStage,
+        operation_id: ContractMigrationOperationId,
+        required_projections: &[riffdb_types::ProjectionId],
+    ) -> Result<ChangelogHistoryPointV3, StorageError> {
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if current.current_phase() == OnlineMigrationPhaseV1::Proposed {
+            let _ = Self::activate_cutover(maintenance, operation_id)?;
+        }
+        Self::commit_activated_cutover(maintenance, stage, operation_id, required_projections)
+    }
+
+    /// Returns `(predecessor P, cutover C)` from the active `Proposed` or
+    /// `Activating` proposal sidecar, if present (`ADR-0380` decision 16:
+    /// lets a deposed primary whose crash restart wrote control-only frames at
+    /// `P + 1` prove its suffix past `P` is source-only when a prepared
+    /// follower forked at `C = P + 1`).
+    pub fn active_proposal_cutover_points(
+        maintenance: &RedbMaintenanceStorage,
+    ) -> Result<Option<(ChangelogHistoryPointV3, ChangelogHistoryPointV3)>, StorageError> {
+        let Some(receipt) = maintenance.active_online_contract_migration_receipt()? else {
+            return Ok(None);
+        };
+        if !matches!(
+            receipt.current_phase(),
+            OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating
+        ) {
+            return Ok(None);
+        }
+        let Some(sidecar) = read_proposal_sidecar(
+            &maintenance.online_contract_migration_proposal_sidecar_path(receipt.operation_id()),
+        )?
+        else {
+            return Ok(None);
+        };
+        if Some(sidecar.attempt()) != receipt.proposal_attempt()
+            || sidecar.operation_id() != receipt.operation_id()
+            || sidecar.database_id() != receipt.database_id()
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            sidecar.cutover().predecessor(),
+            sidecar.cutover().position(),
+        )))
+    }
+
+    /// Returns the primary's latest quorum-held cutover for
+    /// `PrimaryFenceSourceEvidenceV2` (`ADR-0380` decision 15): either an
+    /// `Activating` receipt's composed cutover or the most recent `Complete`
+    /// online migration's committed `ContractMigrationCutover` point.
+    pub fn read_latest_held_cutover(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+    ) -> Result<Option<riffdb_storage_api::HeldCutoverV1>, StorageError> {
+        if let Some(receipt) = maintenance.active_online_contract_migration_receipt()?
+            && receipt.current_phase() == OnlineMigrationPhaseV1::Activating
+            && let Some(sidecar) = read_proposal_sidecar(
+                &maintenance
+                    .online_contract_migration_proposal_sidecar_path(receipt.operation_id()),
+            )?
+            && Some(sidecar.attempt()) == receipt.proposal_attempt()
+            && sidecar.operation_id() == receipt.operation_id()
+            && sidecar.database_id() == receipt.database_id()
+        {
+            return Ok(Some(riffdb_storage_api::HeldCutoverV1::new(
+                receipt.database_id(),
+                receipt.operation_id(),
+                sidecar.attempt(),
+                sidecar.cutover().position(),
+            )));
+        }
+        let receipts = maintenance.online_contract_migration_receipts()?;
+        let latest_complete = receipts
+            .into_iter()
+            .filter(|receipt| {
+                receipt.current_phase() == OnlineMigrationPhaseV1::Complete
+                    && receipt.cutover_administration_sequence().is_some()
+            })
+            .max_by_key(|receipt| {
+                (
+                    receipt.cutover_administration_sequence(),
+                    receipt.operation_id(),
+                )
+            });
+        let Some(receipt) = latest_complete else {
+            return Ok(None);
+        };
+        let Some(admin_seq) = receipt.cutover_administration_sequence() else {
+            return Ok(None);
+        };
+        let Some(point) = shared_ports.find_contract_migration_cutover_point(admin_seq)? else {
+            return Ok(None);
+        };
+        let attempt = receipt
+            .proposal_attempt()
+            .unwrap_or(std::num::NonZeroU64::MIN);
+        Ok(Some(riffdb_storage_api::HeldCutoverV1::new(
+            receipt.database_id(),
+            receipt.operation_id(),
+            attempt,
+            point,
+        )))
+    }
+
     /// Refuses a stage other than the source stage `operation_id`'s receipt
     /// staged at the operation's own stage path.
     fn require_receipt_stage(

@@ -275,16 +275,30 @@ impl Publication {
         if let Some(published) = &self.projections {
             return Ok(published.notifier.clone());
         }
-        let view = self.sender.borrow().clone().ok_or_else(unavailable)?;
-        let registry = crate::projection_adapter::active_projection_registry(view.snapshot())
-            .map_err(|_| unavailable())?;
         let empty = ProjectionSchemaRegistry::new(Vec::new()).map_err(|_| unavailable())?;
-        let notifier = ProjectionNotifier::from_registry(&registry);
+        if let Some(view) = self.sender.borrow().clone() {
+            let registry = crate::projection_adapter::active_projection_registry(view.snapshot())
+                .map_err(|_| unavailable())?;
+            let notifier = ProjectionNotifier::from_registry(&registry);
+            self.projections = Some(ProjectionPublication {
+                notifier: notifier.clone(),
+                registry,
+                empty,
+                pointer: view.catalog().map(|catalog| catalog.pointer().clone()),
+            });
+            return Ok(notifier);
+        }
+        // Silent-at-`C` follower startup (`ADR-0380` decision 14): no read
+        // view is published yet so every application read is refused, while
+        // the projection notifier starts empty and synchronizes on the first
+        // published view once `C` is held.
+        let notifier = ProjectionNotifier::from_registry(&empty);
+        let registry = ProjectionSchemaRegistry::new(Vec::new()).map_err(|_| unavailable())?;
         self.projections = Some(ProjectionPublication {
             notifier: notifier.clone(),
             registry,
             empty,
-            pointer: view.catalog().map(|catalog| catalog.pointer().clone()),
+            pointer: None,
         });
         Ok(notifier)
     }

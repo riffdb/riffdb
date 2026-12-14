@@ -474,6 +474,7 @@ async fn follower_applies_journaled_transitions_as_ordinary_history() {
                 target: Some(target),
                 registration_generation: registered.registration_generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

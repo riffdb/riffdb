@@ -4344,6 +4344,10 @@ pub struct StoredPromotionAdministrationV2 {
     pub incarnation_fact: ::core::option::Option<
         stored_source_inheritance_administration_v1::OriginReference,
     >,
+    #[prost(bytes = "vec", tag = "19")]
+    pub dropped_cutover_operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "20")]
+    pub dropped_cutover_candidate_bundle_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(oneof = "stored_promotion_administration_v2::FenceEvidence", tags = "8, 18")]
     pub fence_evidence: ::core::option::Option<
         stored_promotion_administration_v2::FenceEvidence,

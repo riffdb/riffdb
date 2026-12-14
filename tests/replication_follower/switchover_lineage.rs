@@ -182,6 +182,7 @@ pub(super) fn promotion(
         target: Some(current),
         registration_generation: generation,
         lossless_switchover: true,
+        accept_cutover_loss_operation_id: Vec::new(),
     }
 }
 
@@ -535,6 +536,7 @@ async fn catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does() {
                 target: Some(current),
                 registration_generation: generation,
                 lossless_switchover: false,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             &admin,
         )

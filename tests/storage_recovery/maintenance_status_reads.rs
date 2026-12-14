@@ -948,6 +948,7 @@ async fn migration_status_reads_answer_during_the_promotion_cutover() {
                     target: Some(second),
                     registration_generation: second_generation,
                     lossless_switchover: true,
+                    accept_cutover_loss_operation_id: Vec::new(),
                 },
                 &promotion_admin,
             )
@@ -1073,6 +1074,7 @@ async fn switchover(
                 target: Some(current.clone()),
                 registration_generation: generation,
                 lossless_switchover: true,
+                accept_cutover_loss_operation_id: Vec::new(),
             },
             admin,
         )

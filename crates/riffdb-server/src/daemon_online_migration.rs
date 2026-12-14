@@ -39,6 +39,11 @@ enum KeepV1Reason {
     /// so the receipt stays `Proposed` with the stage unpublished. Start-up
     /// resolution, or the promoted follower discarding its marker, ends it.
     Fenced,
+    /// Control-plane admission ended or the persisted vote moved away from the
+    /// proposing epoch while `Proposed` (`ADR-0380` decision 13): neither
+    /// withdrawn nor activated; backstops cleared and parked callers released
+    /// onto the service to receive admission loss.
+    AdmissionLost,
 }
 
 /// What the proposal came to while the predecessor was still serving.
@@ -93,56 +98,124 @@ async fn settle_on_live_predecessor(
         OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
             return Ok(Settled::Ended(CutoverSwap::KeepV1(KeepV1Reason::Terminal)));
         }
+        OnlineCutoverStageOutcome::AdmissionLost => {
+            return Ok(Settled::Ended(CutoverSwap::KeepV1(
+                KeepV1Reason::AdmissionLost,
+            )));
+        }
     };
     let operation_id = proposed.operation_id;
+    let proposing_epoch = proposed.epoch;
     let coordinator_seal = coordinator_seal.ok_or(())?;
     let backstops = coordinator_seal.clone();
     let binding = match &cutover_quorum {
         Some(quorum) => {
-            let binding = proposal_binding(&predecessor_ports, &proposed)?;
-            quorum.set_proposal(Some(binding));
-            let wait_deadline = tokio::time::Instant::from_std(
-                deadline
-                    .instant()
-                    .min(std::time::Instant::now() + quorum.policy().quorum_ack_timeout),
-            );
-            let waited = quorum
-                .wait_held(
-                    &binding,
-                    wait_deadline,
-                    || signal.requested().is_some(),
-                    signal.notified(),
-                )
-                .await;
-            #[cfg(feature = "test-fixtures")]
-            crate::online_cutover_probe::observe(
-                crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalWaitEnded,
-                None,
-            );
-            let cause = match waited {
-                crate::cutover_quorum::ProposalWait::Held
-                | crate::cutover_quorum::ProposalWait::Interrupted => None,
-                crate::cutover_quorum::ProposalWait::Deadline => {
-                    Some(CutoverWithdrawalCause::Deadline)
+            let (lineage, binding) = proposal_binding(&predecessor_ports, &proposed)?;
+            if quorum.is_local_at_epoch(binding.epoch) {
+                // ADR-0380 decision 13: local acknowledgement at this epoch
+                // means `Held(C)` is immediate; ship nothing and do not wait.
+                None
+            } else {
+                let frame_bytes = encode_proposed_cutover_frame(
+                    lineage,
+                    binding.predecessor,
+                    &proposed.composed,
+                )?;
+                quorum.set_proposal(Some(binding));
+                quorum.publish_proposed_frame(Some(crate::cutover_quorum::ProposedCutoverFrame {
+                    binding,
+                    frame_bytes,
+                }));
+                let wait_deadline = tokio::time::Instant::from_std(
+                    deadline
+                        .instant()
+                        .min(std::time::Instant::now() + quorum.policy().quorum_ack_timeout),
+                );
+                let waited = if crate::control_plane_host::hosted() {
+                    let wait_fut = quorum.wait_held(
+                        &binding,
+                        wait_deadline,
+                        || {
+                            signal.requested().is_some()
+                                || signal.has_redesignation_drain()
+                                || primary_admission_lost(proposing_epoch)
+                        },
+                        signal.notified(),
+                    );
+                    let mut wait_fut = std::pin::pin!(wait_fut);
+                    let mut admission_tick =
+                        tokio::time::interval(std::time::Duration::from_millis(25));
+                    loop {
+                        tokio::select! {
+                            res = &mut wait_fut => break res,
+                            _ = admission_tick.tick() => {
+                                if signal.has_redesignation_drain()
+                                    || primary_admission_lost(proposing_epoch)
+                                {
+                                    break crate::cutover_quorum::ProposalWait::Interrupted;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    quorum
+                        .wait_held(
+                            &binding,
+                            wait_deadline,
+                            || signal.requested().is_some() || signal.has_redesignation_drain(),
+                            signal.notified(),
+                        )
+                        .await
+                };
+                #[cfg(feature = "test-fixtures")]
+                crate::online_cutover_probe::observe(
+                    crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalWaitEnded,
+                    None,
+                );
+                // ADR-0380 decisions 13 and 14: a `Continue` re-designation of
+                // the proposing primary carries `C` forward through the
+                // designee drain instead of withdrawing.
+                if let Some(completion) = signal.take_redesignation_drain() {
+                    quorum.set_proposal(None);
+                    gate.commit_hold();
+                    coordinator_seal.seal();
+                    let activating = ActivatingOnlineCutover::for_redesignation_drain(
+                        *proposed, lineage, completion,
+                    )?;
+                    return Ok(Settled::Activating(Box::new(activating)));
                 }
-                crate::cutover_quorum::ProposalWait::Refused => {
-                    Some(CutoverWithdrawalCause::PrepareRefused)
+                if primary_admission_lost(proposing_epoch) {
+                    quorum.set_proposal(None);
+                    end_proposal_admission_lost(&predecessor_ports, audits, &backstops);
+                    return Ok(Settled::Ended(CutoverSwap::KeepV1(
+                        KeepV1Reason::AdmissionLost,
+                    )));
                 }
-            };
-            if let Some(cause) = cause {
-                quorum.set_proposal(None);
-                return withdraw_or_end_fenced(
-                    maintenance,
-                    predecessor_ports,
-                    audits,
-                    operation_id,
-                    cause,
-                    &backstops,
-                )
-                .await
-                .map(Settled::Ended);
+                let cause = match waited {
+                    crate::cutover_quorum::ProposalWait::Held
+                    | crate::cutover_quorum::ProposalWait::Interrupted => None,
+                    crate::cutover_quorum::ProposalWait::Deadline => {
+                        Some(CutoverWithdrawalCause::Deadline)
+                    }
+                    crate::cutover_quorum::ProposalWait::Refused => {
+                        Some(CutoverWithdrawalCause::PrepareRefused)
+                    }
+                };
+                if let Some(cause) = cause {
+                    quorum.set_proposal(None);
+                    return withdraw_or_end_fenced(
+                        maintenance,
+                        predecessor_ports,
+                        audits,
+                        operation_id,
+                        cause,
+                        &backstops,
+                    )
+                    .await
+                    .map(Settled::Ended);
+                }
+                Some(binding)
             }
-            Some(binding)
         }
         None => None,
     };
@@ -187,6 +260,12 @@ async fn settle_on_live_predecessor(
         }
         ActivationDecision::Withdraw(cause) => cause,
         ActivationDecision::Ended => CutoverWithdrawalCause::Superseded,
+        ActivationDecision::AdmissionLost => {
+            end_proposal_admission_lost(&predecessor_ports, audits, &backstops);
+            return Ok(Settled::Ended(CutoverSwap::KeepV1(
+                KeepV1Reason::AdmissionLost,
+            )));
+        }
     };
     withdraw_or_end_fenced(
         maintenance,
@@ -256,30 +335,88 @@ async fn freeze_hold_rows(
     Some(freeze)
 }
 
+/// Whether control-plane admission has ended or the persisted vote moved away
+/// from `epoch` (`ADR-0380` decision 13).
+fn primary_admission_lost(epoch: riffdb_types::LeadershipEpochV1) -> bool {
+    if !crate::control_plane_host::hosted() {
+        return false;
+    }
+    use crate::cutover_report_lock::{ControlReportLock as _, ProcessReportLock};
+    let vote_moved =
+        ProcessReportLock::current().with_vote(|vote| !vote.may_commit_primary_cutover_at(epoch));
+    if vote_moved {
+        return true;
+    }
+    crate::control_plane_host::current_admission()
+        .is_some_and(|admission| admission.admit().is_err())
+}
+
+/// Ends a `Proposed` attempt on control-plane admission loss without
+/// withdrawing or activating (`ADR-0380` decision 13): closes the proposal
+/// audit log and releases both backstops so parked requests observe admission
+/// loss.
+fn end_proposal_admission_lost(
+    predecessor_ports: &riffdb_storage_redb::RedbSharedPorts,
+    audits: &crate::proposal_audit::ProposalAuditDiversion,
+    coordinator_seal: &riffdb_commit::CoordinatorCutoverSealHandle,
+) {
+    audits.close_log();
+    predecessor_ports.release_cutover_seal();
+    coordinator_seal.unseal();
+}
+
+/// Encodes composed `C` as a single-transaction V3 frame bound to `P` for
+/// shipping to caught-up followers while `Proposed` (`ADR-0380` decision 8).
+fn encode_proposed_cutover_frame(
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    predecessor: riffdb_storage_api::ChangelogHistoryPointV3,
+    composed: &riffdb_storage_api::ComposedCutoverV1,
+) -> Result<Vec<u8>, ()> {
+    let binding = riffdb_storage_api::ChangelogFrameBindingV3::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch().get(),
+        lineage.catalog_digest(),
+        predecessor.history_hash(),
+    )
+    .map_err(|_| ())?;
+    riffdb_storage_api::ChangelogFrameV3::new(binding, vec![composed.receipt().clone()])
+        .and_then(|frame| frame.encode())
+        .map_err(|_| ())
+}
+
 /// The attempt the followers' reports must name: `C` at `P` under the
 /// primary's current epoch.
 fn proposal_binding(
     predecessor_ports: &riffdb_storage_redb::RedbSharedPorts,
     proposed: &crate::online_cutover_proposal::ProposedOnlineCutover,
-) -> Result<crate::cutover_quorum::ProposalBinding, ()> {
-    let epoch = predecessor_ports
+) -> Result<
+    (
+        riffdb_storage_api::ChangelogLineageV3,
+        crate::cutover_quorum::ProposalBinding,
+    ),
+    (),
+> {
+    let lineage = predecessor_ports
         .observe_replication_source_progress_for_voters_v3(None)
         .map_err(|_| ())?
         .history()
-        .lineage()
-        .leadership_epoch()
-        .get();
-    Ok(crate::cutover_quorum::ProposalBinding {
-        attempt: riffdb_service::CutoverAttemptV1 {
-            operation_id: proposed.operation_id,
-            attempt: proposed.attempt,
-            cutover_sequence: std::num::NonZeroU64::new(proposed.cutover.sequence().get())
-                .ok_or(())?,
-            cutover_history_hash: proposed.cutover.history_hash(),
+        .lineage();
+    let epoch = lineage.leadership_epoch().get();
+    Ok((
+        lineage,
+        crate::cutover_quorum::ProposalBinding {
+            attempt: riffdb_service::CutoverAttemptV1 {
+                operation_id: proposed.operation_id,
+                attempt: proposed.attempt,
+                cutover_sequence: std::num::NonZeroU64::new(proposed.cutover.sequence().get())
+                    .ok_or(())?,
+                cutover_history_hash: proposed.cutover.history_hash(),
+            },
+            predecessor: proposed.predecessor,
+            epoch,
         },
-        predecessor: proposed.predecessor,
-        epoch,
-    })
+    ))
 }
 
 /// Withdraws the attempt on the live predecessor. The audit log is closed
@@ -336,9 +473,11 @@ async fn after_ended_attempt(
         CutoverSwap::Withdrawn(CutoverWithdrawalCause::Deadline) => "deadline",
         CutoverSwap::Withdrawn(CutoverWithdrawalCause::Superseded) => "superseded",
         CutoverSwap::Withdrawn(CutoverWithdrawalCause::PrepareRefused) => "prepare_refused",
+        CutoverSwap::Withdrawn(CutoverWithdrawalCause::MembershipChange) => "membership_change",
         CutoverSwap::Withdrawn(CutoverWithdrawalCause::Pause) => "pause",
         CutoverSwap::Withdrawn(CutoverWithdrawalCause::Abort) => "abort",
         CutoverSwap::KeepV1(KeepV1Reason::Fenced) => "fenced",
+        CutoverSwap::KeepV1(KeepV1Reason::AdmissionLost) => "admission_lost",
         CutoverSwap::KeepV1(KeepV1Reason::Paused | KeepV1Reason::Terminal)
         | CutoverSwap::Activated => "none",
     });
@@ -411,6 +550,7 @@ async fn finish_swap(
             .map_err(|()| DaemonError::MaintenanceDriver)?;
             maintenance.end_cutover_proposal(operation_id);
             let _ = maintenance.finish_migration(operation_id);
+            crate::control_plane_host::note_cutover_swap_completed();
         }
         CutoverSwap::Withdrawn(CutoverWithdrawalCause::Abort)
         | CutoverSwap::KeepV1(KeepV1Reason::Terminal) => {
@@ -418,7 +558,10 @@ async fn finish_swap(
         }
         CutoverSwap::Withdrawn(_)
         | CutoverSwap::KeepV1(
-            KeepV1Reason::DeadlineBeforeProposal | KeepV1Reason::Paused | KeepV1Reason::Fenced,
+            KeepV1Reason::DeadlineBeforeProposal
+            | KeepV1Reason::Paused
+            | KeepV1Reason::Fenced
+            | KeepV1Reason::AdmissionLost,
         ) => {}
     }
     Ok(())
@@ -522,11 +665,23 @@ pub(crate) fn spawn_proposed_withdrawal(
         let ports = shared_ports.clone();
         let build = build.clone();
         async move {
+            if crate::control_plane_host::is_deposed() {
+                return crate::activating_completion::ActivatingCompletionAttempt::Settled;
+            }
+            if crate::control_plane_host::hosted()
+                && !crate::control_plane_host::current_admission()
+                    .is_some_and(|admission| admission.admit().is_ok())
+            {
+                return crate::activating_completion::ActivatingCompletionAttempt::Pending;
+            }
             let reconcile = maintenance.clone();
             let reconciled = tokio::task::spawn_blocking(move || {
                 reconcile.reconcile_online_migration_after_reopen(&ports, &build)
             })
             .await;
+            if crate::control_plane_host::is_deposed() {
+                return crate::activating_completion::ActivatingCompletionAttempt::Settled;
+            }
             if let Ok(Ok(Some(receipt))) = &reconciled
                 && matches!(
                     receipt.current_phase(),
@@ -567,12 +722,19 @@ pub(crate) fn spawn_activating_completion(
         let ports = shared_ports.clone();
         let build = build.clone();
         async move {
-            crate::activating_completion::classify_reconcile(
+            if crate::control_plane_host::is_deposed() {
+                return crate::activating_completion::ActivatingCompletionAttempt::Settled;
+            }
+            let attempt = crate::activating_completion::classify_reconcile(
                 tokio::task::spawn_blocking(move || {
                     maintenance.reconcile_online_migration_after_reopen(&ports, &build)
                 })
                 .await,
-            )
+            );
+            if crate::control_plane_host::is_deposed() {
+                return crate::activating_completion::ActivatingCompletionAttempt::Settled;
+            }
+            attempt
         }
     })
 }
@@ -723,6 +885,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     // 2. Replay the final <= 32 delta commits, compose C at P and propose it
     // while the predecessor keeps serving reads.
     let signal = maintenance.begin_cutover_proposal(operation_id);
+    cutover_route.set_proposal_signal(Some(&signal));
     let _freeze = hold_row_freeze;
     let opening_audits = audits.clone();
     let proposal_seal = graph.coordinator_cutover_seal();
@@ -822,6 +985,9 @@ pub(crate) async fn execute_single_db_online_cutover(
     // 4. `Activating` is durable and nothing more can commit on the
     // predecessor (decision 10): close reads for the swap, stop the graph and
     // commit C on the stage.
+    let mut activating = activating;
+    let redesignation_completion = activating.take_redesignation_completion();
+    let redesignation_frontier = activating.redesignation_frontier();
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
     let _ = cutover_route.clear_active_for_swap();
@@ -938,6 +1104,9 @@ pub(crate) async fn execute_single_db_online_cutover(
 
     // 7. Install the successor's routes and release the parked callers.
     cutover_route.install_and_release(next_graph.active_generation_routes());
+    if let Some(completion) = redesignation_completion {
+        let _ = completion.send(redesignation_frontier);
+    }
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
         crate::online_cutover_probe::OnlineCutoverTestPoint::SuccessorReleased,
@@ -1181,6 +1350,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         let storage = maintenance.storage();
         let commit_profile = config.redb_commit_profile();
         let signal = maintenance.begin_cutover_proposal(operation_id);
+        cutover_route.set_proposal_signal(Some(&signal));
         let _freeze = hold_row_freeze;
         let opening_audits = audits.clone();
         let proposal_seal = live_graph.coordinator_cutover_seal();
@@ -1297,6 +1467,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
     // `Held(C)` and durably `Activating`, with nothing more able to commit on
     // the predecessor (decision 10): close reads for the swap, stop the
     // predecessor's graph and commit C on the stage.
+    let mut activating = activating;
+    let redesignation_completion = activating.take_redesignation_completion();
+    let redesignation_frontier = activating.redesignation_frontier();
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
@@ -1425,6 +1598,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
         hibernatable.install_active(next_active.clone());
     }
     cutover_route.install_and_release(next_active);
+    if let Some(completion) = redesignation_completion {
+        let _ = completion.send(redesignation_frontier);
+    }
 
     generation.graph = Some(next_graph);
     if persistent_cutover.is_none() {
@@ -1474,11 +1650,26 @@ pub(crate) fn resolve_activating_cutover_at_startup(
     commit_profile: riffdb_storage_redb::RedbCommitProfile,
 ) -> Result<(), DaemonError> {
     use crate::cutover_report_lock::{ControlReportLock as _, ProcessReportLock};
+    let closed_epoch =
+        riffdb_storage_redb::read_closed_store_history(maintenance.configured_database_file())
+            .ok()
+            .flatten()
+            .map(|history| history.lineage().leadership_epoch())
+            .or_else(|| {
+                maintenance
+                    .active_online_contract_migration_receipt()
+                    .ok()
+                    .flatten()
+                    .and_then(|receipt| receipt.anchor_lineage())
+                    .map(|lineage| lineage.leadership_epoch())
+            });
     let resolution = ProcessReportLock::current().with_vote(|vote| {
+        let may_commit = closed_epoch
+            .is_some_and(|epoch| vote.may_commit_primary_cutover_at(epoch));
         riffdb_storage_redb::RedbOnlineMigrationController::resolve_activating_cutover_before_source_open(
             maintenance,
             commit_profile,
-            vote.may_commit_held_cutover(),
+            may_commit,
         )
     });
     match resolution.map_err(DaemonError::MaintenanceStorage)? {

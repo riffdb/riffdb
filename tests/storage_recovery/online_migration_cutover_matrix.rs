@@ -388,6 +388,10 @@ mod hold_deadline;
 mod quorum_proposal;
 
 #[cfg(feature = "test-fixtures")]
+#[path = "online_cutover_follower_prepare.rs"]
+mod follower_prepare;
+
+#[cfg(feature = "test-fixtures")]
 #[path = "online_cutover_write_park.rs"]
 mod write_park;
 

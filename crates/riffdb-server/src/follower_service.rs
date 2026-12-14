@@ -154,6 +154,7 @@ impl RunningFollowerService {
             lifecycle,
             promotion,
             None,
+            None,
         )
     }
 
@@ -175,22 +176,35 @@ impl RunningFollowerService {
         lifecycle: Arc<ProductionLifecycleRoute>,
         promotion: Option<Arc<crate::promotion_admission::PromotionController>>,
         demotion_replay: Option<FollowerDemotionReplayEvidence>,
+        database_path: Option<std::path::PathBuf>,
     ) -> Result<Self, ProductionGraphBuildError> {
-        let initial = reads
-            .latest()
-            .map_err(|_| ProductionGraphBuildError::CurrentView)?;
-        if initial.history().lineage().database_id() != startup.database_id
-            || initial.history().lineage().history_incarnation()
-                != startup.retained_metadata.history_incarnation()
-        {
-            return Err(ProductionGraphBuildError::CurrentView);
+        if let Ok(initial) = reads.latest() {
+            if initial.history().lineage().database_id() != startup.database_id
+                || initial.history().lineage().history_incarnation()
+                    != startup.retained_metadata.history_incarnation()
+            {
+                return Err(ProductionGraphBuildError::CurrentView);
+            }
+            crate::columnar_adapter::validate_follower_columnar_admission(&initial, projections)
+                .map_err(|source| ProductionGraphBuildError::ColumnarRegistration {
+                    source,
+                    cleanup: None,
+                })?;
+            drop(initial);
+        } else {
+            // Silent-at-`C` follower (`ADR-0380` decision 14): no read view is
+            // published yet so all application reads are refused, while
+            // durable history still proves lineage identity.
+            let history = reads
+                .durable_history()
+                .ok_or(ProductionGraphBuildError::CurrentView)?;
+            if history.lineage().database_id() != startup.database_id
+                || history.lineage().history_incarnation()
+                    != startup.retained_metadata.history_incarnation()
+            {
+                return Err(ProductionGraphBuildError::CurrentView);
+            }
         }
-        crate::columnar_adapter::validate_follower_columnar_admission(&initial, projections)
-            .map_err(|source| ProductionGraphBuildError::ColumnarRegistration {
-                source,
-                cleanup: None,
-            })?;
-        drop(initial);
         let FollowerStartupEvidence {
             database_id,
             retained_metadata,
@@ -289,9 +303,46 @@ impl RunningFollowerService {
             observability.clone(),
         ));
         // The control plane reports the durable received frontier, which a
-        // publication may trail (ADR-0387 annex 4.1).
+        // publication may trail (ADR-0387 annex 4.1), together with any
+        // durable `RDBOMPV1` prepared-cutover rank at that exact tail (`ADR-0380`
+        // decision 9) and its pre-designation drainer (`ADR-0380` decision 14).
         let control_binding = {
             let reads = reads.clone();
+            let prepared_cutover: Option<crate::control_plane_host::PreparedCutoverReader> =
+                database_path.map(|db_path| {
+                    Arc::new(
+                        move |history: &riffdb_storage_api::ChangelogHistoryStateV3| {
+                            let marker =
+                                riffdb_storage_redb::read_active_follower_prepared_marker(&db_path)
+                                    .ok()??;
+                            (marker.lineage() == history.lineage()
+                                && marker.cutover().predecessor() == history.tail())
+                            .then(|| riffdb_replication::ControlPreparedCutoverRank {
+                                attempt: marker.attempt().get(),
+                                cutover_hash: marker.cutover().position().history_hash(),
+                            })
+                        },
+                    ) as crate::control_plane_host::PreparedCutoverReader
+                });
+            let prepared_drainer: Option<crate::control_plane_host::PreparedCutoverDrainer> =
+                promotion.clone().map(|promoter| {
+                    Arc::new(move || {
+                        let promoter = Arc::clone(&promoter);
+                        Box::pin(async move {
+                            let receiver = promoter.submit_prepared_cutover_drain().ok()?;
+                            receiver.await.ok()?
+                        })
+                            as std::pin::Pin<
+                                Box<
+                                    dyn std::future::Future<
+                                            Output = Option<
+                                                riffdb_replication::ControlFrontierPosition,
+                                            >,
+                                        > + Send,
+                                >,
+                            >
+                    }) as crate::control_plane_host::PreparedCutoverDrainer
+                });
             crate::control_plane_host::attach(
                 &lifecycle,
                 policy.clone(),
@@ -300,6 +351,8 @@ impl RunningFollowerService {
                 promotion.clone(),
                 None,
                 None,
+                prepared_cutover,
+                prepared_drainer,
             )
         };
         if let Some(controller) = promotion {
@@ -512,6 +565,8 @@ impl RunningFollowerService {
         self.lifecycle
             .admit_authenticated(riffdb_types::ServiceOperationV1::GetHealth)
             .is_some()
+            || (self.lifecycle.runtime_routing().is_routing_allowed()
+                && self.lifecycle.follower_history().is_some())
     }
     pub(crate) fn hosted_mcp_dependencies(&self) -> Option<HostedMcpDependencies> {
         self.hosted.clone()

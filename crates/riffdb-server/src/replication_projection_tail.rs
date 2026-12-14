@@ -16,6 +16,14 @@ pub(super) struct ProjectionTailChanges {
     catalog_changed: bool,
 }
 
+impl ProjectionTailChanges {
+    pub(super) const fn catalog_changed() -> Self {
+        Self {
+            catalog_changed: true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FollowerProjectionTail {
     catalog: Option<ActiveCatalogSnapshot>,

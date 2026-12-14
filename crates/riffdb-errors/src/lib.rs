@@ -1483,17 +1483,25 @@ pub enum OperatorRemedyCode {
     /// than a lossless switchover is refused before drain, and the operator
     /// asks the control plane to promote instead (ADR-0405 decision 9).
     UseControlPlanePromotion,
+    /// A non-control-plane promotion would drop the fenced primary's latest
+    /// quorum-held contract cutover without naming it via
+    /// `--accept-cutover-loss` (`ADR-0380` decision 15).
+    HeldCutoverLossNotAccepted,
 }
 
 impl OperatorRemedyCode {
     /// Complete closed inventory of operator remedies.
-    pub const ALL: [Self; 1] = [Self::UseControlPlanePromotion];
+    pub const ALL: [Self; 2] = [
+        Self::UseControlPlanePromotion,
+        Self::HeldCutoverLossNotAccepted,
+    ];
 
     /// Returns the closed machine-safe remedy symbol.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UseControlPlanePromotion => "use_control_plane_promotion",
+            Self::HeldCutoverLossNotAccepted => "HELD_CUTOVER_LOSS_NOT_ACCEPTED",
         }
     }
 
@@ -1502,6 +1510,9 @@ impl OperatorRemedyCode {
     pub const fn fix(self) -> &'static str {
         match self {
             Self::UseControlPlanePromotion => "riffdb cluster promote --target",
+            Self::HeldCutoverLossNotAccepted => {
+                "riffdb follower promote --accept-cutover-loss <operation-id>"
+            }
         }
     }
 
@@ -1510,6 +1521,7 @@ impl OperatorRemedyCode {
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
             "use_control_plane_promotion" => Some(Self::UseControlPlanePromotion),
+            "HELD_CUTOVER_LOSS_NOT_ACCEPTED" => Some(Self::HeldCutoverLossNotAccepted),
             _ => None,
         }
     }

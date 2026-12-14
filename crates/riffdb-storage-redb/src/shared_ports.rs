@@ -932,6 +932,48 @@ impl RedbSharedPorts {
         &self.0
     }
 
+    /// Locates the committed `ContractMigrationCutover` V3 changelog point for
+    /// `administration_sequence` by scanning retained `HISTORY` in reverse
+    /// order, stopping as soon as the administration frontier drops below
+    /// `administration_sequence` (`ADR-0380` decision 15).
+    pub fn find_contract_migration_cutover_point(
+        &self,
+        administration_sequence: riffdb_types::AdministrationSequence,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryPointV3>, StorageError> {
+        use redb::ReadableDatabase as _;
+        use redb::ReadableTable as _;
+        let read = self
+            .0
+            .database
+            .begin_read()
+            .map_err(crate::error::transaction_error)?;
+        let table = match read.open_table(crate::changelog_v3_activation::HISTORY) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(err) => return Err(crate::error::table_error(err)),
+        };
+        let mut iter = table
+            .iter()
+            .map_err(crate::error::precommit_storage_error)?;
+        while let Some(entry) = iter.next_back() {
+            let (_, value) = entry.map_err(crate::error::precommit_storage_error)?;
+            let receipt = crate::history_stub::decode_history_value(value.value())?;
+            let covered_admin = receipt.binding().covered_frontier.administration();
+            if receipt.attribution()
+                == riffdb_storage_api::ChangelogAttributionV3::ContractMigrationCutover
+                && covered_admin == Some(administration_sequence)
+            {
+                let point = riffdb_storage_api::ChangelogHistoryPointV3::from_receipt(&receipt)
+                    .map_err(|_| StorageError::new(StorageErrorKind::CorruptData, None))?;
+                return Ok(Some(point));
+            }
+            if covered_admin.is_none_or(|seq| seq < administration_sequence) {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
     #[doc(hidden)]
     pub fn record_application_commit_sequence_for_test(
         &self,

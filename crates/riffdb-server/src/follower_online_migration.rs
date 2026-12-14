@@ -14,20 +14,24 @@ use riffdb_commit::{
     MigrationDeltaCatchUpTracker,
 };
 use riffdb_contract_ir::MigrationBundleV1;
+use riffdb_service::{CutoverAttemptV1, CutoverPrepareRefusalClassV1, CutoverPrepareRefusalV1};
 use riffdb_storage_api::{
     AuthoritativeTransactionV3, ChangelogFrameBindingV3, ChangelogFrameV3, ChangelogHistoryPointV3,
-    MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH, OnlineMigrationDeltaSliceV1,
-    OnlineMigrationDeltaStagePort, OnlineMigrationPrepareV1, OnlineMigrationReplicationEventV1,
-    StartupValidationInputs, StorageError, StorageErrorKind,
+    ComposedCutoverV1, CutoverHeldNoticeV1, MAX_DELTA_CATCH_UP_COMMITS_PER_BATCH,
+    OnlineMigrationDeltaSliceV1, OnlineMigrationDeltaStagePort, OnlineMigrationPrepareV1,
+    OnlineMigrationPreparedMarkerV1, OnlineMigrationReplicationEventV1, StartupValidationInputs,
+    StorageError, StorageErrorKind,
 };
 use riffdb_storage_redb::{
-    RedbContractMigrationStage, RedbFollowerApplier, RedbFollowerStore, decode_delta_transaction,
-    discard_follower_online_migration_stage, discard_follower_prepared_marker,
-    discard_stale_follower_prepared_marker, extract_online_migration_sync_events,
-    follower_online_migration_delta_spill_path, publish_follower_online_migration_stage,
-    snapshot_follower_for_online_migration, try_resume_follower_online_migration_stage,
+    OnlineFollowerStageStanding, RedbContractMigrationStage, RedbFollowerApplier,
+    RedbFollowerStore, decode_delta_transaction, discard_follower_online_migration_stage,
+    discard_follower_prepared_marker, discard_stale_follower_prepared_marker,
+    extract_online_migration_sync_events, follower_online_migration_delta_spill_path,
+    online_follower_stage_standing, publish_follower_online_migration_stage,
+    read_active_follower_prepared_marker, snapshot_follower_for_online_migration,
+    try_resume_follower_online_migration_stage,
 };
-use riffdb_types::ProjectionId;
+use riffdb_types::{ContractMigrationOperationId, ProjectionId};
 
 use crate::projection_worker::MigrationProjectionBuilder;
 use crate::startup::{RedbStartupError, open_redb_follower_startup_cancellable};
@@ -224,9 +228,365 @@ fn is_transient_or_resource_finding(code: &'static str) -> bool {
 #[derive(Default)]
 pub(crate) struct FollowerOnlineMigrationTracker {
     active: Option<ActiveFollowerMigrationStage>,
+    /// Operation whose proposed cutover failed trial apply (`ADR-0380`
+    /// decision 8, `CQA-010`): the follower stays out of readiness for this
+    /// operation (never silently re-staging into a repeated-withdrawal loop)
+    /// until the operation is aborted or the follower restarts cleanly.
+    refused_operation: Option<ContractMigrationOperationId>,
+}
+
+/// Outcome of preparing a proposed `C` frame on a caught-up follower
+/// (`ADR-0380` decision 8).
+pub(crate) enum FollowerPrepareOutcome {
+    /// Trial apply succeeded and `RDBOMPV1` prepared marker is durably synced
+    /// under the report lock; store stays at `P`.
+    Prepared(Box<OnlineMigrationPreparedMarkerV1>),
+    /// Prepare refused with a typed class; `trial_failed` degrades health and
+    /// discarded the divergent stage.
+    Refused {
+        refusal: CutoverPrepareRefusalV1,
+        trial_failed: bool,
+    },
+}
+
+/// Outcome of handling a `CutoverHeld` notice on a follower (`ADR-0380`
+/// decisions 8 and 10).
+pub(crate) enum FollowerHeldApplyOutcome {
+    /// Follower had no matching prepared marker for this notice; caller ends
+    /// stream and catches up normally.
+    NotPrepared(RedbFollowerApplier),
+    /// Persisted vote moved above the marker's epoch (`ADR-0387` decision 6a);
+    /// caller keeps store at `P` and waits for `C` as a frame from a later
+    /// designee.
+    VoteFenced(RedbFollowerApplier),
+    /// `C` is committed and published on the reopened successor (or was
+    /// already at `C` in silent mode); caller must replay projections on the
+    /// successor, delete the marker, publish reads, and only then acknowledge
+    /// `C`.
+    Activated {
+        applier: RedbFollowerApplier,
+        covered: ChangelogHistoryPointV3,
+        operation_id: ContractMigrationOperationId,
+    },
+}
+
+/// Resolves a follower's prepared marker and sibling stage before opening the
+/// follower store at start-up (`ADR-0380` decision 16): if the stage already
+/// holds `C` (`AtCutover`), renames it over the follower store while retaining
+/// the marker (so the follower starts silent-at-`C` per decision 14).
+pub(crate) fn resolve_follower_prepared_cutover_at_startup(
+    follower_db_path: &std::path::Path,
+) -> Result<Option<OnlineMigrationPreparedMarkerV1>, StorageError> {
+    let Some(marker) = read_active_follower_prepared_marker(follower_db_path)? else {
+        return Ok(None);
+    };
+    match online_follower_stage_standing(follower_db_path, &marker)? {
+        OnlineFollowerStageStanding::AtCutover => {
+            publish_follower_online_migration_stage(follower_db_path, marker.operation_id())?;
+        }
+        OnlineFollowerStageStanding::AtPredecessor | OnlineFollowerStageStanding::Absent => {}
+    }
+    Ok(Some(marker))
+}
+
+/// Converts a durable prepared marker into the wire report carried on
+/// `StreamChangelogRequest`.
+#[must_use]
+pub(crate) fn marker_to_attempt(
+    marker: &OnlineMigrationPreparedMarkerV1,
+) -> Option<CutoverAttemptV1> {
+    Some(CutoverAttemptV1 {
+        operation_id: marker.operation_id(),
+        attempt: marker.attempt(),
+        cutover_sequence: std::num::NonZeroU64::new(marker.cutover().position().sequence().get())?,
+        cutover_history_hash: marker.cutover().position().history_hash(),
+    })
+}
+
+/// Returns `true` when `frame` is a single-transaction frame carrying a
+/// `ContractMigrationCutoverV1` event (the shape of a proposed `C` frame
+/// shipped while the primary is `Proposed`, `ADR-0380` decision 8).
+pub(crate) fn is_proposed_cutover_frame(frame: &ChangelogFrameV3) -> Result<bool, StorageError> {
+    if frame.receipts().len() != 1 {
+        return Ok(false);
+    }
+    for event in extract_online_migration_sync_events(&frame.receipts()[0])? {
+        if matches!(event, OnlineMigrationReplicationEventV1::Cutover(_)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl FollowerOnlineMigrationTracker {
+    /// Resumes any on-disk follower migration stage at `position` (for example
+    /// after a follower restart while the primary is idle) so readiness can be
+    /// reported on the very first stream open (`ADR-0380` decisions 2 and 16).
+    pub(crate) fn ensure_resumed_stage_at_position(
+        &mut self,
+        applier: &RedbFollowerApplier,
+        position: ChangelogHistoryPointV3,
+    ) -> Result<(), StorageError> {
+        if self.active.is_some() {
+            return Ok(());
+        }
+        let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync() else {
+            return Ok(());
+        };
+        if let Some(prepare) = active_prepares.into_iter().next()
+            && self.refused_operation != Some(prepare.operation_id())
+            && let Ok((stage, _)) =
+                open_or_create_follower_stage(applier, prepare, position, position)
+        {
+            self.active = Some(stage);
+        }
+        Ok(())
+    }
+
+    /// Returns the operation ID for which this follower's stage has finished
+    /// backfill and replayed every receipt through `durable_position`
+    /// (`ADR-0380` decision 2).
+    #[must_use]
+    pub(crate) fn stage_ready_operation_id(
+        &self,
+        durable_position: ChangelogHistoryPointV3,
+    ) -> Option<ContractMigrationOperationId> {
+        let active = self.active.as_ref()?;
+        if !active.backfill_complete
+            || !active.pending_delta_receipts.is_empty()
+            || active.spilled_bytes != 0
+        {
+            return None;
+        }
+        let stage_point = active.stage.stage_delta_v3_point().ok()?;
+        (stage_point == durable_position).then_some(active.prepare.operation_id())
+    }
+
+    /// Trial-applies a proposed `C` frame on a caught-up follower stage at `P`
+    /// and durably syncs the `RDBOMPV1` prepared marker under ADR-0387's
+    /// report lock (`ADR-0380` decision 8). Never commits `C` to the stage or
+    /// advances the follower store.
+    pub(crate) fn prepare_proposed_cutover_frame(
+        &mut self,
+        applier: &RedbFollowerApplier,
+        frame: &ChangelogFrameV3,
+        stream_epoch: riffdb_types::LeadershipEpochV1,
+        vote: Option<&riffdb_commit::ControlVoteCell>,
+    ) -> Result<FollowerPrepareOutcome, StorageError> {
+        let [receipt] = frame.receipts() else {
+            return Err(corrupt());
+        };
+        let mut cutover_op = None;
+        for event in extract_online_migration_sync_events(receipt)? {
+            if let OnlineMigrationReplicationEventV1::Cutover(cutover) = event {
+                cutover_op = Some(cutover.operation_id());
+            }
+        }
+        let operation_id = cutover_op.ok_or_else(corrupt)?;
+        let history = applier.durable_history()?;
+        let durable_pos = history.tail();
+        let prepare = applier
+            .read_online_migration_prepare_sync(operation_id)?
+            .ok_or_else(corrupt)?;
+        let attempt = match prepare.withdrawn_attempt() {
+            None => std::num::NonZeroU64::MIN,
+            Some(prev) => prev.checked_add(1).ok_or_else(corrupt)?,
+        };
+        let refuse = |class, trial_failed| {
+            Ok(FollowerPrepareOutcome::Refused {
+                refusal: CutoverPrepareRefusalV1 {
+                    operation_id,
+                    attempt,
+                    class,
+                },
+                trial_failed,
+            })
+        };
+        let Ok(composed) = ComposedCutoverV1::from_receipt(durable_pos, receipt.clone()) else {
+            return refuse(CutoverPrepareRefusalClassV1::NotAtPredecessor, false);
+        };
+        self.ensure_resumed_stage_at_position(applier, durable_pos)?;
+        if self.stage_ready_operation_id(durable_pos) != Some(operation_id) {
+            return refuse(CutoverPrepareRefusalClassV1::NotAtPredecessor, false);
+        }
+        let marker = OnlineMigrationPreparedMarkerV1::new(
+            operation_id,
+            history.lineage(),
+            stream_epoch,
+            attempt,
+            composed,
+        )
+        .map_err(|_| corrupt())?;
+
+        let active = self.active.as_ref().ok_or_else(corrupt)?;
+        let run_prepare = || -> Result<Result<(), ()>, StorageError> {
+            match active.stage.prepare_follower_cutover(
+                applier,
+                &active.required_projections,
+                &marker,
+            ) {
+                Ok(()) => Ok(Ok(())),
+                Err(_) => Ok(Err(())),
+            }
+        };
+        let locked_outcome = if let Some(vote) = vote {
+            vote.under_report_lock(|voted| {
+                let persisted = match voted {
+                    Some(v) => crate::cutover_report_lock::PersistedVote::MapsTo(v),
+                    None => crate::cutover_report_lock::PersistedVote::Unvoted,
+                };
+                if !persisted.admits_follower_epoch(stream_epoch) {
+                    return Ok(None);
+                }
+                run_prepare().map(Some)
+            })?
+        } else {
+            Some(run_prepare()?)
+        };
+        match locked_outcome {
+            None => refuse(CutoverPrepareRefusalClassV1::VoteAboveStreamEpoch, false),
+            Some(Ok(())) => Ok(FollowerPrepareOutcome::Prepared(Box::new(marker))),
+            Some(Err(())) => {
+                // Decision 8: on trial failure, leave readiness, discard the
+                // divergent stage, and report `TrialFailed` (caller degrades
+                // health). Remember the refused operation so subsequent frames
+                // do not silently re-stage it into repeated withdrawals.
+                self.active = None;
+                self.refused_operation = Some(operation_id);
+                let _ =
+                    discard_follower_online_migration_stage(applier.database_path(), operation_id);
+                refuse(CutoverPrepareRefusalClassV1::TrialFailed, true)
+            }
+        }
+    }
+
+    /// Acts on a `CutoverHeld` notice under ADR-0387's report lock (`ADR-0380`
+    /// decisions 8 and 10): verifies the vote still admits the marker's epoch,
+    /// commits `C` on the stage, renames, and reopens the successor. The
+    /// caller replays projections on the successor, deletes the marker,
+    /// publishes reads, and only then acknowledges `C`.
+    pub(crate) fn apply_cutover_held_notice(
+        &mut self,
+        applier: RedbFollowerApplier,
+        held: CutoverAttemptV1,
+        vote: Option<&riffdb_commit::ControlVoteCell>,
+        startup_inputs: &StartupValidationInputs,
+        cancellation: &Arc<AtomicBool>,
+    ) -> Result<FollowerHeldApplyOutcome, StorageError> {
+        let follower_db_path = applier.database_path().to_path_buf();
+        let Some(marker) = read_active_follower_prepared_marker(&follower_db_path)? else {
+            return Ok(FollowerHeldApplyOutcome::NotPrepared(applier));
+        };
+        let pos = marker.cutover().position();
+        if held.operation_id != marker.operation_id()
+            || held.attempt != marker.attempt()
+            || held.cutover_sequence.get() != pos.sequence().get()
+            || held.cutover_history_hash != pos.history_hash()
+        {
+            return Ok(FollowerHeldApplyOutcome::NotPrepared(applier));
+        }
+        let notice = CutoverHeldNoticeV1::new(marker.operation_id(), marker.attempt(), pos);
+        let durable_pos = applier.durable_position()?;
+        // Silent-at-`C` follower learning `C` is held (`ADR-0380` decision 14):
+        // check the vote under the report lock and let caller replay/delete
+        // marker/publish reads.
+        if durable_pos == marker.cutover().position() {
+            let admitted = vote.is_none_or(|cell| {
+                cell.under_report_lock(|voted| {
+                    let persisted = match voted {
+                        Some(v) => crate::cutover_report_lock::PersistedVote::MapsTo(v),
+                        None => crate::cutover_report_lock::PersistedVote::Unvoted,
+                    };
+                    persisted.admits_follower_epoch(marker.epoch())
+                })
+            });
+            if !admitted {
+                return Ok(FollowerHeldApplyOutcome::VoteFenced(applier));
+            }
+            return Ok(FollowerHeldApplyOutcome::Activated {
+                applier,
+                covered: durable_pos,
+                operation_id: marker.operation_id(),
+            });
+        }
+        if durable_pos != marker.cutover().predecessor() {
+            return Ok(FollowerHeldApplyOutcome::NotPrepared(applier));
+        }
+        self.ensure_resumed_stage_at_position(&applier, durable_pos)?;
+        let Some(active) = self.active.as_ref() else {
+            return Ok(FollowerHeldApplyOutcome::NotPrepared(applier));
+        };
+        if active.prepare.operation_id() != marker.operation_id() {
+            return Ok(FollowerHeldApplyOutcome::NotPrepared(applier));
+        }
+        #[cfg(feature = "test-fixtures")]
+        if std::env::var("RIFFDB_ONLINE_CUTOVER_EDGE").as_deref()
+            == Ok("follower-held-before-commit")
+        {
+            std::process::exit(91);
+        }
+        let commit_res = if let Some(vote) = vote {
+            vote.under_report_lock(|voted| {
+                let persisted = match voted {
+                    Some(v) => crate::cutover_report_lock::PersistedVote::MapsTo(v),
+                    None => crate::cutover_report_lock::PersistedVote::Unvoted,
+                };
+                if !persisted.admits_follower_epoch(marker.epoch()) {
+                    return Ok(None);
+                }
+                let point = active
+                    .stage
+                    .commit_prepared_follower_cutover(
+                        &applier,
+                        &active.required_projections,
+                        &notice,
+                    )
+                    .map_err(|_| corrupt())?;
+                active.stage.checkpoint_for_cutover()?;
+                Ok(Some(point))
+            })?
+        } else {
+            let point = active
+                .stage
+                .commit_prepared_follower_cutover(&applier, &active.required_projections, &notice)
+                .map_err(|_| corrupt())?;
+            active.stage.checkpoint_for_cutover()?;
+            Some(point)
+        };
+        let Some(cutover_point) = commit_res else {
+            return Ok(FollowerHeldApplyOutcome::VoteFenced(applier));
+        };
+        let active = self.active.take().ok_or_else(corrupt)?;
+        let _ = active.stage.into_ports();
+        let verified_store = applier.durable_history()?;
+        applier.close()?;
+        riffdb_storage_redb::publish_follower_online_migration_stage_at_history(
+            &follower_db_path,
+            marker.operation_id(),
+            verified_store,
+        )?;
+        #[cfg(feature = "test-fixtures")]
+        if std::env::var("RIFFDB_ONLINE_CUTOVER_EDGE").as_deref() == Ok("follower-after-rename") {
+            std::process::exit(91);
+        }
+        let reopened = open_redb_follower_startup_cancellable(
+            &follower_db_path,
+            startup_inputs.clone(),
+            Arc::clone(cancellation),
+        )
+        .map_err(map_startup_err)?;
+        let mut new_applier = reopened.applier;
+        let covered = new_applier.resume_stream()?;
+        if covered != cutover_point {
+            return Err(corrupt());
+        }
+        Ok(FollowerHeldApplyOutcome::Activated {
+            applier: new_applier,
+            covered,
+            operation_id: marker.operation_id(),
+        })
+    }
+
     /// Returns `true` when a prepared follower online migration stage still has
     /// remaining backfill batches to execute incrementally between frames (F-48).
     #[must_use]
@@ -347,10 +707,14 @@ impl FollowerOnlineMigrationTracker {
     ) -> Result<FollowerMigrationApplyOutcome, StorageError> {
         let slice_time_budget = FOLLOWER_BACKFILL_STEP_TIME_BUDGET;
         let mut resumed_already_covers_frame = false;
+        if abort_in_frame.is_some() && abort_in_frame == self.refused_operation {
+            self.refused_operation = None;
+        }
         if self.active.is_none()
             && let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync()
             && let Some(prepare) = active_prepares.into_iter().next()
             && abort_in_frame != Some(prepare.operation_id())
+            && self.refused_operation != Some(prepare.operation_id())
             && let Ok((stage, already_covers_applied)) =
                 open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)
         {
@@ -781,8 +1145,13 @@ impl FollowerOnlineMigrationTracker {
         // otherwise refuse a C that arrived as a frame (`ADR-0380` decision 12).
         discard_stale_markers_after_frame(&applier, std::iter::once(cutover.operation_id()))?;
         // Close v1 applier, atomically swap stage -> follower_db, and reopen validated v2 follower applier.
+        let verified_store = applier.durable_history()?;
         applier.close()?;
-        publish_follower_online_migration_stage(&follower_db_path, cutover.operation_id())?;
+        riffdb_storage_redb::publish_follower_online_migration_stage_at_history(
+            &follower_db_path,
+            cutover.operation_id(),
+            verified_store,
+        )?;
 
         let reopened = open_redb_follower_startup_cancellable(
             &follower_db_path,

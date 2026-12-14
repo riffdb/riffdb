@@ -257,10 +257,70 @@ line prints them while a proposal is open, and whenever an attempt was
 proposed or a cause is recorded, for example
 `online_phase=proposed proposal_attempts=2 followers_stage_ready=1/1 followers_prepared=0/1 last_withdrawal=deadline`.
 
-Current release limit: followers do not yet prepare a proposed cutover. Until
-they do, a quorum primary with registered followers never proposes, and its
-migration waits in `CatchingUp` while the predecessor keeps serving. A
-primary without a follower quorum cuts over as described above.
+#### Follower preparation, counting sets, and failover across cutover
+
+Under quorum acknowledgement, followers participate in every cutover proposal
+before the primary activates:
+
+1. **Stage readiness.** Once a follower's migration stage finishes backfill and
+   replays every receipt through its acknowledged position, the follower
+   reports `stage_ready_operation_id` on each replication stream open. The
+   readiness report lives for twice the source's stream idle limit and is
+   renewed on every stream open; readiness never counts as evidence that a
+   cutover is held.
+2. **Counting sets and threshold.** Under a control plane, each voter
+   configuration in effect at the primary's epoch (excluding the primary;
+   learners never count) forms a counting set `S` with activation threshold
+   `T_S = min(K + 1, |S|)`, where `K` is the acknowledgement count carried by
+   the primary's epoch designation. A `riffdb cluster policy` change while a
+   proposal is open does not alter the active epoch's `K`. Without a control
+   plane, the registered followers form the counting set with `K` from
+   `quorum_ack_followers`. Under local acknowledgement or without replication,
+   `Held(C)` is immediate and no proposal wait occurs.
+3. **Follower trial apply and prepared marker.** On receiving a proposed
+   cutover `C`, a follower verifies its stream epoch under the report lock,
+   checks that its store and stage are at `C`'s exact predecessor `P`, trial-applies
+   `C` against its stage without mutating the store, writes the durable
+   prepared marker (`RDBOMPV1`), and reports `prepared_cutover` on its stream.
+   If the stage is behind `P`, a later control-plane vote superseded the stream
+   epoch, or trial apply fails, the follower reports a typed `prepare_refused`
+   (logging `RDB-LOG-0315` and discarding a divergent stage) so the primary
+   withdraws promptly.
+4. **Activation and swap.** Once every counting set reaches `T_S` prepared or
+   applied members under the primary's epoch, the primary durably writes
+   `Activating`, delivers `cutover_held` on every open stream, and swaps its
+   own stage to the successor. Each prepared follower that receives
+   `cutover_held` (and passes the epoch vote check) commits `C` on its stage,
+   renames and reopens the successor, replays projections, removes its marker,
+   and acknowledges `C`.
+5. **Membership and switchover races.** A proposal starts only when a single
+   voter configuration is in effect with no barrier or learner promotion in
+   flight. A voter-changing command (`member remove`, `member promote`,
+   `member replace`) arriving while `Proposed` withdraws the proposal with
+   reason `membership_change` before appending the membership change, and waits
+   for the swap while `Activating`. `riffdb cluster switchover` (and
+   `DemotePrimaryToFollower`) returns a retryable `StorageUnavailable` while
+   `Proposed` and waits for the swap to complete first while `Activating`.
+6. **Ranked election, prepared designee, and silent nodes.** A prepared voter's
+   frontier ranks above an unprepared voter at `P` and below any node holding a
+   real transaction at `P + 1` (newer attempt outranks older). A designated
+   primary that ranks prepared commits `C` from its marker (or sidecar on a
+   `Continue` re-designation of the proposing primary) during the designation
+   drain and serves the successor; a deposed primary discards its source stage,
+   sidecar, and proposal receipt and re-attaches cleanly. A node whose store
+   holds `C` while its marker is still present answers no application request
+   (reads included) until `Held(C)` is known via a held notice or primary
+   quorum (`min(K, |S|)` members). If a newly designated primary's lineage
+   lacks `C`, the silent node logs `RDB-LOG-0316` (`unheld_cutover_abandoned`),
+   truncates its suffix from `P` via the sibling-store path (or re-bootstraps
+   without a control plane), and removes the abandoned marker.
+7. **Direct-fence accepted-loss promotion (without a control plane).** The
+   fenced primary's evidence (`PrimaryFenceSourceEvidenceV2`) records its
+   latest held cutover. Promoting a follower that has neither applied nor
+   prepared that cutover is refused with `HELD_CUTOVER_LOSS_NOT_ACCEPTED`
+   unless `--accept-cutover-loss <operation-id>` explicitly names it on
+   `riffdb follower promote` or `riffdb follower failover`. The dropped cutover
+   is recorded in the promotion receipt, promotion audit, and `RDB-LOG-0306`.
 
 When a successor contract retains forward command shims for predecessor client
 versions, deployed `v1` and `v2` application instances serve concurrently across

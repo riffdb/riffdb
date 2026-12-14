@@ -38090,6 +38090,73 @@ work_packages:
   - A node whose store is at the cutover answers any application request before the cutover is known held.
   - A marker for a withdrawn, paused, or aborted proposal survives a quorum-held withdrawal and outranks it in a designation.
   - Any verify-first item in ADR-0380 Consequences proves false.
+  closure:
+    status: done
+    completed_at: '2026-12-14'
+    requirements_satisfied: [MIG-023, REP-004, REP-005, REP-006, CQA-010, CQA-011, CQA-012, CQA-013, CQA-014, CQA-015]
+    requirements_partial:
+    - id: REP-003
+      proven: >-
+        Followers emit stage_ready_operation_id, prepared_cutover, and typed prepare_refused
+        reports over StreamChangelog revision 2, and act on cutover_held notices under the
+        epoch vote check.
+      open: >-
+        Refusing another protocol revision at the handshake on both roles (WP-960).
+      owner: WP-960
+    evidence: >-
+      Public-boundary real-daemon proofs in tests/storage_recovery/online_cutover_follower_prepare.rs
+      (wired into online_migration_cutover_matrix) and tests/replication_control_plane/online_cutover.rs
+      (wired into replication_control_plane) prove all six WP-959 CQA requirements:
+      CQA-010 (a_follower_killed_at_each_prepare_edge_keeps_its_stage_and_converges),
+      CQA-011 (dead_readiness_and_withdrawn_markers_never_admit_or_revive_a_cutover),
+      CQA-012 (failover_at_each_cutover_phase_and_double_failover_preserve_the_observed_contract,
+      covering prepared-designee failover, new-epoch hold lift, deposed-primary cleanup, double
+      failover, and silent-at-C refusal + RDB-LOG-0316 unheld_cutover_abandoned + sibling truncation),
+      CQA-013 (an_accepted_loss_promotion_refuses_to_drop_a_held_cutover_without_the_named_flag),
+      CQA-014 (a_membership_change_or_designation_racing_each_cutover_phase_keeps_the_held_cutover),
+      and CQA-015 (cutover_without_a_control_plane_and_under_local_acknowledgement).
+      Verified: cargo clippy --workspace --all-targets --all-features -- -D warnings, cargo fmt --all
+      -- --check, cargo deny check, ./scripts/check-generated (33 generators), ./scripts/handbook check
+      (87 pages, 3643 links), ./scripts/check-version-topology, ./scripts/check-allowed-paths --wp WP-959,
+      ./scripts/check-file-size-guard (daemon.rs +0 lines), ./scripts/check-panic-allowances,
+      ./scripts/check-production-prints, ./scripts/check-dead-code-allowances,
+      ./scripts/check-requirement-coverage, ./scripts/check-adr-obligations,
+      ./scripts/check-production-refusals, ./scripts/check-row-noninterference,
+      ./scripts/check-cutover-write-park-evidence, and tests across riffdb-types, riffdb-proto,
+      riffdb-storage-api (480/480), riffdb-storage-redb (1641/1641), riffdb-replication,
+      riffdb-operation-registry, riffdb-client-rust, riffdb-service (292 lib + 22 replication_authorization),
+      riffdb-api-grpc (119 lib + 56 integration), riffdb-cli (246 lib + architecture +
+      online_migration_workflow), and riffdb-server (906 lib, cutover_hold_gate_schedules,
+      replication_control_plane 109/109, online_migration_cutover_matrix, contract_migration_recovery,
+      and replication_follower).
+    decisions_taken:
+    - >-
+      Classified ChangeCluster as CutoverHoldClassV1::Control at the operation registry and skipped
+      the outer transport cutover permit in GrpcInboundService so GrpcServer::change_cluster is the
+      sole owner of cutover coordination per arm (ADR-0380 decision 13): SwitchoverTo returns
+      retryable StorageUnavailable while Proposed and parks on Write while Activating (waiting up
+      to one lease for post-swap follower stream re-attachment); voter-changing arms
+      (RemoveMember, PromoteLearner, ReplaceVoter) signal MembershipChange withdrawal while
+      Proposed and park until the gate releases.
+    - Treated a StreamChangelog open returning InvalidPosition at the exact announced held cutover
+      point C as retryable Unavailable while CutoverQuorum still holds that announced cutover
+      (ADR-0380 decision 10), so a follower that swaps its stage to v2 faster than the primary
+      retries cleanly once the successor installs instead of quarantining.
+    - Guarded startup Proposed withdrawal behind active control-plane primary admission so a
+      restarting primary under a control plane does not eagerly write a withdrawal at P+1 before
+      Raft syncs a successor epoch, while deposed primaries clean up online migration receipts,
+      stages, and sidecars via the sibling-store/prefix re-attachment path.
+    - Bound PRIMARY_PROGRESS in control_plane_host to an RAII PrimaryProgressGuard owned by
+      RunningProductionGraph, stopped any online migration worker in restore_follower, and
+      incremented generation.generation on follower restore so deposed-primary transitions release
+      shared redb ports and never misattribute stale RuntimeStopped events.
+    - Handled Failure::BehindForkAnchor for a silent-at-C follower whose primary lineage diverged
+      without C so it emits RDB-LOG-0316 (unheld_cutover_abandoned), truncates via the sibling-store
+      path, and removes the abandoned RDBOMPV1 marker.
+    hazards: >-
+      Mixed-version protocol revision refusal at the StreamChangelog handshake remains owned by
+      WP-960 (CQA-016). Online migration on a promoted primary without a control plane keeps the
+      existing post-handoff re-bootstrap behavior for non-control-only divergence.
 
 - id: WP-960
   name: Replication protocol revision refusal
