@@ -358,6 +358,9 @@ const fn domain_failure_message(code: &str) -> &'static str {
         b"unsupported_format" => {
             "another release's format wrote the backup or archive; nothing was staged or replaced"
         }
+        b"maintenance_busy" => {
+            "another maintenance operation or role change holds database custody"
+        }
         _ => "command failed with a domain error",
     }
 }
@@ -369,6 +372,16 @@ pub(crate) fn domain_failure<T: Serialize>(
 ) -> Terminal {
     let message = domain_failure_message(code);
     let human = format!("{}: {code}: {message}", command.as_str());
+    domain_failure_with_human(command, code, details, human)
+}
+
+fn domain_failure_with_human<T: Serialize>(
+    command: CommandIdentity,
+    code: &'static str,
+    details: &T,
+    human: String,
+) -> Terminal {
+    let message = domain_failure_message(code);
     Terminal::new(
         command,
         false,
@@ -1224,6 +1237,73 @@ pub(crate) fn render_revoke(
     }
 }
 
+#[derive(Serialize)]
+struct MaintenanceBusyDto {
+    holder: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holder_operation_id: Option<String>,
+    status: &'static str,
+}
+
+fn maintenance_holder_kind(value: i32) -> Option<&'static str> {
+    match v1::MaintenanceHolderKind::try_from(value).ok()? {
+        v1::MaintenanceHolderKind::Unspecified => None,
+        v1::MaintenanceHolderKind::OnlineBackup => Some("online_backup"),
+        v1::MaintenanceHolderKind::OnlineScrub => Some("online_scrub"),
+        v1::MaintenanceHolderKind::OnlineRestore => Some("online_restore"),
+        v1::MaintenanceHolderKind::OfflineMaintenance => Some("offline_maintenance"),
+        v1::MaintenanceHolderKind::ContractMigration => Some("contract_migration"),
+        v1::MaintenanceHolderKind::Promotion => Some("promotion"),
+        v1::MaintenanceHolderKind::Demotion => Some("demotion"),
+        v1::MaintenanceHolderKind::StartupOrRecovery => Some("startup_or_recovery"),
+    }
+}
+
+pub(crate) fn render_maintenance_busy(
+    command: CommandIdentity,
+    busy: &v1::MaintenanceBusy,
+) -> Terminal {
+    let Some(holder) = maintenance_holder_kind(busy.holder) else {
+        return rendering_failure(command);
+    };
+    let is_startup_or_recovery = busy.holder == v1::MaintenanceHolderKind::StartupOrRecovery as i32;
+    let holder_operation_id = if busy.holder_operation_id.is_empty() {
+        if !is_startup_or_recovery {
+            return rendering_failure(command);
+        }
+        None
+    } else {
+        if is_startup_or_recovery {
+            return rendering_failure(command);
+        }
+        let Some(formatted) = format_uuid(&busy.holder_operation_id) else {
+            return rendering_failure(command);
+        };
+        Some(formatted)
+    };
+    let message = domain_failure_message("maintenance_busy");
+    let human = match holder_operation_id.as_deref() {
+        Some(operation_id) => format!(
+            "{}: maintenance_busy: {message} (holder={holder}, holder_operation_id={operation_id})",
+            command.as_str()
+        ),
+        None => format!(
+            "{}: maintenance_busy: {message} (holder={holder})",
+            command.as_str()
+        ),
+    };
+    domain_failure_with_human(
+        command,
+        "maintenance_busy",
+        &MaintenanceBusyDto {
+            status: "busy",
+            holder,
+            holder_operation_id,
+        },
+        human,
+    )
+}
+
 pub(crate) fn render_create_maintenance_start(
     response: &v1::CreateOfflineBackupResponse,
 ) -> Terminal {
@@ -1231,6 +1311,7 @@ pub(crate) fn render_create_maintenance_start(
         CommandIdentity::BackupCreate,
         response.disposition,
         response.operation.as_ref(),
+        response.busy.as_ref(),
     )
 }
 
@@ -1241,6 +1322,7 @@ pub(crate) fn render_restore_maintenance_start(
         CommandIdentity::BackupRestore,
         response.disposition,
         response.operation.as_ref(),
+        response.busy.as_ref(),
     )
 }
 
@@ -1251,6 +1333,7 @@ pub(crate) fn render_archive_restore_maintenance_start(
         CommandIdentity::StorageRestore,
         response.disposition,
         response.operation.as_ref(),
+        response.busy.as_ref(),
     )
 }
 
@@ -1261,6 +1344,7 @@ pub(crate) fn render_storage_scrub_maintenance_start(
         CommandIdentity::StorageScrub,
         response.disposition,
         response.operation.as_ref(),
+        response.busy.as_ref(),
     )
 }
 
@@ -1271,6 +1355,7 @@ pub(crate) fn render_retire_maintenance_start(
         CommandIdentity::BackupRetire,
         response.disposition,
         response.operation.as_ref(),
+        response.busy.as_ref(),
     )
 }
 
@@ -1278,13 +1363,26 @@ fn render_maintenance_start(
     command: CommandIdentity,
     disposition: i32,
     operation: Option<&v1::OfflineMaintenanceOperation>,
+    busy: Option<&v1::MaintenanceBusy>,
 ) -> Terminal {
     let status = match v1::OfflineMaintenanceStartDisposition::try_from(disposition) {
         Ok(v1::OfflineMaintenanceStartDisposition::Accepted) => "accepted",
         Ok(v1::OfflineMaintenanceStartDisposition::AlreadyAccepted) => "already_accepted",
         Ok(v1::OfflineMaintenanceStartDisposition::Terminal) => "terminal",
+        Ok(v1::OfflineMaintenanceStartDisposition::Busy) => {
+            if operation.is_some() {
+                return rendering_failure(command);
+            }
+            let Some(busy) = busy else {
+                return rendering_failure(command);
+            };
+            return render_maintenance_busy(command, busy);
+        }
         _ => return rendering_failure(command),
     };
+    if busy.is_some() {
+        return rendering_failure(command);
+    }
     let Some(operation) = operation else {
         return rendering_failure(command);
     };
@@ -1320,6 +1418,7 @@ pub(crate) fn render_contract_migration_start_with_notice(
     command: CommandIdentity,
     disposition: i32,
     operation: Option<&v1::ContractMigrationOperation>,
+    busy: Option<&v1::MaintenanceBusy>,
     breaking_client_cutover: bool,
 ) -> Terminal {
     let status = match v1::ContractMigrationStartDisposition::try_from(disposition) {
@@ -1327,8 +1426,20 @@ pub(crate) fn render_contract_migration_start_with_notice(
         Ok(v1::ContractMigrationStartDisposition::AlreadyAccepted) => "already_accepted",
         Ok(v1::ContractMigrationStartDisposition::Terminal) => "terminal",
         Ok(v1::ContractMigrationStartDisposition::AlreadyApplied) => "already_applied",
+        Ok(v1::ContractMigrationStartDisposition::Busy) => {
+            if operation.is_some() {
+                return rendering_failure(command);
+            }
+            let Some(busy) = busy else {
+                return rendering_failure(command);
+            };
+            return render_maintenance_busy(command, busy);
+        }
         _ => return rendering_failure(command),
     };
+    if busy.is_some() {
+        return rendering_failure(command);
+    }
     let Some(mut operation) =
         operation.and_then(|operation| MigrationOperationDto::new(status, operation))
     else {
@@ -1347,6 +1458,7 @@ pub(crate) fn render_contract_migration_start_with_notice(
 pub(crate) fn render_contract_migration_check_refused(
     disposition: i32,
     operation: Option<&v1::ContractMigrationOperation>,
+    busy: Option<&v1::MaintenanceBusy>,
     breaking_client_cutover: bool,
 ) -> Terminal {
     let command = CommandIdentity::MigrationCheck;
@@ -1355,8 +1467,20 @@ pub(crate) fn render_contract_migration_check_refused(
         Ok(v1::ContractMigrationStartDisposition::AlreadyAccepted) => "already_accepted",
         Ok(v1::ContractMigrationStartDisposition::Terminal) => "terminal",
         Ok(v1::ContractMigrationStartDisposition::AlreadyApplied) => "already_applied",
+        Ok(v1::ContractMigrationStartDisposition::Busy) => {
+            if operation.is_some() {
+                return rendering_failure(command);
+            }
+            let Some(busy) = busy else {
+                return rendering_failure(command);
+            };
+            return render_maintenance_busy(command, busy);
+        }
         _ => return rendering_failure(command),
     };
+    if busy.is_some() {
+        return rendering_failure(command);
+    }
     let Some(mut dto) =
         operation.and_then(|operation| MigrationOperationDto::new(status, operation))
     else {
@@ -4305,6 +4429,7 @@ mod tests {
             let start = render_restore_maintenance_start(&v1::RestoreOfflineBackupResponse {
                 disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
                 operation: Some(operation(retained, action, true)),
+                busy: None,
             });
             assert_eq!(start.exit, 1);
         }
@@ -4355,6 +4480,7 @@ mod tests {
             render_storage_scrub_maintenance_start(&v1::StartOfflineStorageScrubResponse {
                 disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
                 operation: Some(operation("")),
+                busy: None,
             });
         let value: JsonValue = serde_json::from_slice(terminal.json_bytes().unwrap()).unwrap();
         assert_eq!(value["command"], "storage.scrub");
@@ -4374,6 +4500,7 @@ mod tests {
             render_storage_scrub_maintenance_start(&v1::StartOfflineStorageScrubResponse {
                 disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
                 operation: Some(operation("baseline")),
+                busy: None,
             });
         assert!(
             refused.json_bytes().is_none(),
@@ -4412,6 +4539,7 @@ mod tests {
         let response = v1::RestoreArchivedBackupResponse {
             disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
             operation: Some(operation),
+            busy: None,
         };
         let terminal = render_archive_restore_maintenance_start(&response);
         let value: JsonValue = serde_json::from_slice(terminal.json_bytes().unwrap()).unwrap();
@@ -4746,7 +4874,7 @@ mod tests {
             );
             covered.insert(name);
         }
-        assert_eq!(covered.len(), 103);
+        assert_eq!(covered.len(), 104);
     }
 
     #[test]
@@ -5031,27 +5159,38 @@ mod tests {
             return render_health(&health_response(result));
         }
         if name.starts_with("backup.create.") {
+            if status == "busy" {
+                return render_create_maintenance_start(&v1::CreateOfflineBackupResponse {
+                    disposition: v1::OfflineMaintenanceStartDisposition::Busy as i32,
+                    operation: None,
+                    busy: Some(maintenance_busy_from_json(result)),
+                });
+            }
             return render_create_maintenance_start(&v1::CreateOfflineBackupResponse {
                 disposition: maintenance_disposition(status),
                 operation: Some(maintenance_operation(result)),
+                busy: None,
             });
         }
         if name.starts_with("backup.restore.") {
             return render_restore_maintenance_start(&v1::RestoreOfflineBackupResponse {
                 disposition: maintenance_disposition(status),
                 operation: Some(maintenance_operation(result)),
+                busy: None,
             });
         }
         if name.starts_with("backup.retire.") {
             return render_retire_maintenance_start(&v1::RetireOfflineBackupResponse {
                 disposition: maintenance_disposition(status),
                 operation: Some(maintenance_operation(result)),
+                busy: None,
             });
         }
         if name.starts_with("storage.scrub.") {
             return render_storage_scrub_maintenance_start(&v1::StartOfflineStorageScrubResponse {
                 disposition: maintenance_disposition(status),
                 operation: Some(maintenance_operation(result)),
+                busy: None,
             });
         }
         if name.starts_with("backup.operation.") {
@@ -5266,7 +5405,31 @@ mod tests {
             "accepted" => v1::OfflineMaintenanceStartDisposition::Accepted as i32,
             "already_accepted" => v1::OfflineMaintenanceStartDisposition::AlreadyAccepted as i32,
             "terminal" => v1::OfflineMaintenanceStartDisposition::Terminal as i32,
+            "busy" => v1::OfflineMaintenanceStartDisposition::Busy as i32,
             _ => panic!("unknown maintenance disposition {value}"),
+        }
+    }
+
+    fn maintenance_busy_from_json(value: &JsonValue) -> v1::MaintenanceBusy {
+        let holder = match value["holder"].as_str().expect("holder") {
+            "online_backup" => v1::MaintenanceHolderKind::OnlineBackup as i32,
+            "online_scrub" => v1::MaintenanceHolderKind::OnlineScrub as i32,
+            "online_restore" => v1::MaintenanceHolderKind::OnlineRestore as i32,
+            "offline_maintenance" => v1::MaintenanceHolderKind::OfflineMaintenance as i32,
+            "contract_migration" => v1::MaintenanceHolderKind::ContractMigration as i32,
+            "promotion" => v1::MaintenanceHolderKind::Promotion as i32,
+            "demotion" => v1::MaintenanceHolderKind::Demotion as i32,
+            "startup_or_recovery" => v1::MaintenanceHolderKind::StartupOrRecovery as i32,
+            other => panic!("unknown maintenance holder {other}"),
+        };
+        let holder_operation_id = value
+            .get("holder_operation_id")
+            .and_then(JsonValue::as_str)
+            .map(|text| parse_uuid(text).expect("holder UUID").to_vec())
+            .unwrap_or_default();
+        v1::MaintenanceBusy {
+            holder,
+            holder_operation_id,
         }
     }
 

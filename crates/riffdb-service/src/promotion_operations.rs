@@ -47,6 +47,12 @@ pub struct FollowerPromotionSubmission {
 }
 
 impl FollowerPromotionSubmission {
+    /// Returns the requested promotion parameters.
+    #[must_use]
+    pub fn request(&self) -> PromoteFollowerRequest {
+        self.request
+    }
+
     /// Transfers bounded invocation facts and the initial decision to the owner.
     #[must_use]
     pub fn into_parts(

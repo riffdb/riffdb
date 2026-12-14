@@ -36,6 +36,32 @@ name commits and outbox deliveries across hidden rows (amending `ADR-0040` via
 `ADR-0428`). Callers that need commit streams, outbox inspection, or server
 statistics must use an operator capability without a row-policy grant.
 
+## Narrowed maintenance custody and typed `MaintenanceBusy` responses (breaking operator change)
+
+Per-database maintenance exclusion now runs through `MaintenanceCustody`, and
+online backup, storage scrub, and restore preparation release the storage slot
+write lock during their artifact, scrub, and staging phases while running
+through `MaintenanceArtifactHandle` (`ADR-0389`, `WP-989`).
+
+- **Breaking change for operator clients and CLI:** Maintenance starts
+  (`CreateOfflineBackup`, `RestoreOfflineBackup`, `RestoreArchivedBackup`,
+  `RetireOfflineBackup`, `StartOfflineStorageScrub`, `CheckContractMigration`,
+  and `ApplyContractMigration`) that conflict with an active custody holder or
+  nonterminal operation, as well as migration controls
+  (`PauseContractMigration`, `ResumeContractMigration`, and
+  `AbortContractMigration`) that conflict with a role change, startup/recovery,
+  an offline loan, or a pending unhonoured worker stop, now return a typed
+  `MaintenanceBusy` payload (`BUSY` start disposition or `busy` response
+  variant) naming `holder` (`MaintenanceHolderKind`) and `holder_operation_id`
+  instead of `StorageUnavailable`.
+- The CLI renders `MaintenanceBusy` as domain failure `maintenance_busy` with
+  exit code `1`, naming the holder and its operation ID; operators should poll
+  the matching status command until the holder is terminal and retry.
+- Older operator clients or CLIs will see an unknown enum value or oneof case
+  for `BUSY` responses and should be upgraded alongside the server. Application
+  clients, MCP, SDKs, `PublicErrorKind`, follower `FollowerMode` maintenance
+  refusals, and on-disk formats are unchanged.
+
 # RiffDB v0.2.5
 
 ## Deferred-Pipeline Idempotency Disjointness, Commit-Check Diagnostics, and 7-Surface Remote Conformance (`0.2.5`)

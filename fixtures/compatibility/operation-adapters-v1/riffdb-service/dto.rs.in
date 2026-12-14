@@ -6926,6 +6926,180 @@ impl fmt::Debug for OfflineMaintenanceOperationObservation {
     }
 }
 
+/// Closed maintenance custody or lifecycle holder kind reported in
+/// [`MaintenanceBusyV1`] (`ADR-0389` decision 9).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum MaintenanceHolderKind {
+    /// An online backup task holds custody.
+    OnlineBackup,
+    /// An online integrity scrub task holds custody.
+    OnlineScrub,
+    /// An online restore preparation or cutover holds custody.
+    OnlineRestore,
+    /// An offline maintenance operation holds custody.
+    OfflineMaintenance,
+    /// A contract migration holds custody or the active migration lifecycle.
+    ContractMigration,
+    /// A promotion role change holds custody.
+    Promotion,
+    /// A demotion role change holds custody.
+    Demotion,
+    /// Startup, generation build, recovery, or restore retry holds custody.
+    StartupOrRecovery,
+}
+
+/// Typed conflict hint naming the active maintenance custody or lifecycle
+/// holder to poll before retrying (`ADR-0389` decision 9).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MaintenanceBusyV1 {
+    holder: MaintenanceHolderKind,
+    holder_operation_id: Option<[u8; 16]>,
+}
+
+impl MaintenanceBusyV1 {
+    /// Constructs a checked busy hint. `holder_operation_id` MUST be `None`
+    /// for [`MaintenanceHolderKind::StartupOrRecovery`] and `Some` valid
+    /// UUIDv7 bytes for every other holder kind.
+    pub fn new(
+        holder: MaintenanceHolderKind,
+        holder_operation_id: Option<[u8; 16]>,
+    ) -> Result<Self, ServiceDtoError> {
+        match (holder, holder_operation_id) {
+            (MaintenanceHolderKind::StartupOrRecovery, None) => Ok(Self {
+                holder,
+                holder_operation_id: None,
+            }),
+            (MaintenanceHolderKind::StartupOrRecovery, Some(_)) => {
+                Err(ServiceDtoError::InvalidShape)
+            }
+            (
+                MaintenanceHolderKind::OnlineBackup
+                | MaintenanceHolderKind::OnlineScrub
+                | MaintenanceHolderKind::OnlineRestore
+                | MaintenanceHolderKind::OfflineMaintenance,
+                Some(bytes),
+            ) => {
+                OfflineMaintenanceOperationId::from_bytes(bytes)
+                    .map_err(|_| ServiceDtoError::InvalidShape)?;
+                Ok(Self {
+                    holder,
+                    holder_operation_id: Some(bytes),
+                })
+            }
+            (MaintenanceHolderKind::ContractMigration, Some(bytes)) => {
+                ContractMigrationOperationId::from_bytes(bytes)
+                    .map_err(|_| ServiceDtoError::InvalidShape)?;
+                Ok(Self {
+                    holder,
+                    holder_operation_id: Some(bytes),
+                })
+            }
+            (MaintenanceHolderKind::Promotion, Some(bytes)) => {
+                riffdb_types::ReplicationPromotionOperationId::from_bytes(bytes)
+                    .map_err(|_| ServiceDtoError::InvalidShape)?;
+                Ok(Self {
+                    holder,
+                    holder_operation_id: Some(bytes),
+                })
+            }
+            (MaintenanceHolderKind::Demotion, Some(bytes)) => {
+                riffdb_types::ReplicationFenceOperationId::from_bytes(bytes)
+                    .map_err(|_| ServiceDtoError::InvalidShape)?;
+                Ok(Self {
+                    holder,
+                    holder_operation_id: Some(bytes),
+                })
+            }
+            (_, None) => Err(ServiceDtoError::InvalidShape),
+        }
+    }
+
+    /// Busy hint for an online backup holder.
+    #[must_use]
+    pub const fn online_backup(operation_id: OfflineMaintenanceOperationId) -> Self {
+        Self {
+            holder: MaintenanceHolderKind::OnlineBackup,
+            holder_operation_id: Some(operation_id.into_bytes()),
+        }
+    }
+
+    /// Busy hint for an online scrub holder.
+    #[must_use]
+    pub const fn online_scrub(operation_id: OfflineMaintenanceOperationId) -> Self {
+        Self {
+            holder: MaintenanceHolderKind::OnlineScrub,
+            holder_operation_id: Some(operation_id.into_bytes()),
+        }
+    }
+
+    /// Busy hint for an online restore holder.
+    #[must_use]
+    pub const fn online_restore(operation_id: OfflineMaintenanceOperationId) -> Self {
+        Self {
+            holder: MaintenanceHolderKind::OnlineRestore,
+            holder_operation_id: Some(operation_id.into_bytes()),
+        }
+    }
+
+    /// Busy hint for an offline maintenance holder.
+    #[must_use]
+    pub const fn offline_maintenance(operation_id: OfflineMaintenanceOperationId) -> Self {
+        Self {
+            holder: MaintenanceHolderKind::OfflineMaintenance,
+            holder_operation_id: Some(operation_id.into_bytes()),
+        }
+    }
+
+    /// Busy hint for a contract migration holder.
+    #[must_use]
+    pub const fn contract_migration(operation_id: ContractMigrationOperationId) -> Self {
+        Self {
+            holder: MaintenanceHolderKind::ContractMigration,
+            holder_operation_id: Some(operation_id.into_bytes()),
+        }
+    }
+
+    /// Busy hint for a promotion role-change holder.
+    #[must_use]
+    pub const fn promotion(operation_id: riffdb_types::ReplicationPromotionOperationId) -> Self {
+        Self {
+            holder: MaintenanceHolderKind::Promotion,
+            holder_operation_id: Some(operation_id.into_bytes()),
+        }
+    }
+
+    /// Busy hint for a demotion role-change holder.
+    #[must_use]
+    pub const fn demotion(operation_id: riffdb_types::ReplicationFenceOperationId) -> Self {
+        Self {
+            holder: MaintenanceHolderKind::Demotion,
+            holder_operation_id: Some(operation_id.into_bytes()),
+        }
+    }
+
+    /// Busy hint for startup, generation build, recovery, or restore retry.
+    #[must_use]
+    pub const fn startup_or_recovery() -> Self {
+        Self {
+            holder: MaintenanceHolderKind::StartupOrRecovery,
+            holder_operation_id: None,
+        }
+    }
+
+    /// Returns the conflicting holder kind.
+    #[must_use]
+    pub const fn holder(self) -> MaintenanceHolderKind {
+        self.holder
+    }
+
+    /// Returns the conflicting holder's 16-byte operation ID, absent only for
+    /// [`MaintenanceHolderKind::StartupOrRecovery`].
+    #[must_use]
+    pub const fn holder_operation_id(self) -> Option<[u8; 16]> {
+        self.holder_operation_id
+    }
+}
+
 /// Closed disposition after one exact start request resolves its receipt.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum OfflineMaintenanceStartDisposition {
@@ -6935,13 +7109,16 @@ pub enum OfflineMaintenanceStartDisposition {
     AlreadyAccepted,
     /// The same semantic input already has a terminal receipt.
     Terminal,
+    /// Another custody or lifecycle holder prevented start admission (`ADR-0389`).
+    Busy,
 }
 
 /// Receipt-derived result of starting or resolving offline maintenance.
 #[derive(Clone, Eq, PartialEq)]
 pub struct OfflineMaintenanceStartResult {
     disposition: OfflineMaintenanceStartDisposition,
-    operation: OfflineMaintenanceOperationObservation,
+    operation: Option<OfflineMaintenanceOperationObservation>,
+    busy: Option<MaintenanceBusyV1>,
 }
 
 impl OfflineMaintenanceStartResult {
@@ -6950,27 +7127,45 @@ impl OfflineMaintenanceStartResult {
         disposition: OfflineMaintenanceStartDisposition,
         operation: OfflineMaintenanceOperationObservation,
     ) -> Result<Self, ServiceDtoError> {
-        if matches!(disposition, OfflineMaintenanceStartDisposition::Terminal)
-            != operation.phase().is_terminal()
+        if disposition == OfflineMaintenanceStartDisposition::Busy
+            || matches!(disposition, OfflineMaintenanceStartDisposition::Terminal)
+                != operation.phase().is_terminal()
         {
             return Err(ServiceDtoError::InvalidShape);
         }
         Ok(Self {
             disposition,
-            operation,
+            operation: Some(operation),
+            busy: None,
         })
     }
 
-    /// Returns whether this request admitted work or resolved prior work.
+    /// Constructs a `Busy` start result naming the conflicting holder.
+    #[must_use]
+    pub const fn busy_result(busy: MaintenanceBusyV1) -> Self {
+        Self {
+            disposition: OfflineMaintenanceStartDisposition::Busy,
+            operation: None,
+            busy: Some(busy),
+        }
+    }
+
+    /// Returns whether this request admitted work, resolved prior work, or was busy.
     #[must_use]
     pub const fn disposition(&self) -> OfflineMaintenanceStartDisposition {
         self.disposition
     }
 
-    /// Borrows the complete receipt-derived observation.
+    /// Borrows the complete receipt-derived observation, absent when `Busy`.
     #[must_use]
-    pub const fn operation(&self) -> &OfflineMaintenanceOperationObservation {
-        &self.operation
+    pub const fn operation(&self) -> Option<&OfflineMaintenanceOperationObservation> {
+        self.operation.as_ref()
+    }
+
+    /// Returns the conflicting holder hint when `disposition == Busy`.
+    #[must_use]
+    pub const fn busy(&self) -> Option<MaintenanceBusyV1> {
+        self.busy
     }
 }
 
@@ -7650,13 +7845,16 @@ pub enum ContractMigrationStartDisposition {
     Terminal,
     /// Permanent catalog evidence proves the exact successor was applied.
     AlreadyApplied,
+    /// Another custody or lifecycle holder prevented start admission (`ADR-0389`).
+    Busy,
 }
 
 /// Receipt-derived result of starting or resolving migration work.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ContractMigrationStartResult {
     disposition: ContractMigrationStartDisposition,
-    operation: ContractMigrationOperationObservation,
+    operation: Option<ContractMigrationOperationObservation>,
+    busy: Option<MaintenanceBusyV1>,
 }
 
 impl ContractMigrationStartResult {
@@ -7666,11 +7864,12 @@ impl ContractMigrationStartResult {
         operation: ContractMigrationOperationObservation,
     ) -> Result<Self, ServiceDtoError> {
         let terminal = operation.phase().is_terminal();
-        if matches!(
-            disposition,
-            ContractMigrationStartDisposition::Terminal
-                | ContractMigrationStartDisposition::AlreadyApplied
-        ) != terminal
+        if disposition == ContractMigrationStartDisposition::Busy
+            || matches!(
+                disposition,
+                ContractMigrationStartDisposition::Terminal
+                    | ContractMigrationStartDisposition::AlreadyApplied
+            ) != terminal
             || disposition == ContractMigrationStartDisposition::AlreadyApplied
                 && (operation.kind() != ContractMigrationOperationKind::Apply
                     || operation.phase() != ContractMigrationObservationPhase::Succeeded)
@@ -7679,8 +7878,19 @@ impl ContractMigrationStartResult {
         }
         Ok(Self {
             disposition,
-            operation,
+            operation: Some(operation),
+            busy: None,
         })
+    }
+
+    /// Constructs a `Busy` start result naming the conflicting holder.
+    #[must_use]
+    pub const fn busy_result(busy: MaintenanceBusyV1) -> Self {
+        Self {
+            disposition: ContractMigrationStartDisposition::Busy,
+            operation: None,
+            busy: Some(busy),
+        }
     }
 
     /// Returns how the start request resolved.
@@ -7689,10 +7899,16 @@ impl ContractMigrationStartResult {
         self.disposition
     }
 
-    /// Borrows the receipt-derived operation observation.
+    /// Borrows the receipt-derived operation observation, absent when `Busy`.
     #[must_use]
-    pub const fn operation(&self) -> &ContractMigrationOperationObservation {
-        &self.operation
+    pub const fn operation(&self) -> Option<&ContractMigrationOperationObservation> {
+        self.operation.as_ref()
+    }
+
+    /// Returns the conflicting holder hint when `disposition == Busy`.
+    #[must_use]
+    pub const fn busy(&self) -> Option<MaintenanceBusyV1> {
+        self.busy
     }
 }
 
@@ -7727,6 +7943,8 @@ pub enum ControlContractMigrationResult {
     NotFound,
     /// The online migration receipt was updated (or observed terminal/idempotent) under current policy.
     Found(Box<ContractMigrationOperationObservation>),
+    /// A conflicting custody holder or pending worker stop prevented immediate control (`ADR-0389`).
+    Busy(MaintenanceBusyV1),
 }
 
 impl fmt::Debug for ControlContractMigrationResult {
@@ -7734,6 +7952,7 @@ impl fmt::Debug for ControlContractMigrationResult {
         formatter.write_str(match self {
             Self::NotFound => "ControlContractMigrationResult::NotFound",
             Self::Found(_) => "ControlContractMigrationResult::Found([REDACTED])",
+            Self::Busy(_) => "ControlContractMigrationResult::Busy([REDACTED])",
         })
     }
 }

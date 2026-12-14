@@ -58,6 +58,7 @@ mod inventory_reload;
 mod lifecycle;
 mod lifecycle_service;
 mod maintenance_adapter;
+pub mod maintenance_custody;
 mod maintenance_driver;
 mod maintenance_lifecycle;
 mod maintenance_migration;

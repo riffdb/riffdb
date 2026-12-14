@@ -2,166 +2,47 @@
 //! (ADR-0389 Amendments 2 and 3).
 //!
 //! A status read reports a terminal receipt as soon as it is renamed into
-//! place, while the online task that wrote it still holds the maintenance slot
+//! place, while the online task that wrote it still holds maintenance custody
 //! for its directory sync, lifecycle transition and release. A request that
-//! writes through the slot and is sent in that window must be admitted, not
-//! refused:
+//! requires custody or writes through the slot and is sent in that window must
+//! be admitted, not refused:
 //!
 //! - a repeat of an existing start's operation ID is answered from its
-//!   published receipt before the slot is consulted (decision 8's first
-//!   bullet);
+//!   published receipt before custody or the slot is consulted (decision 8's
+//!   first bullet);
 //! - any other start, and any other administrative slot writer such as the
-//!   promotion receipt-loss acknowledgement (Amendment 3), that finds the slot
+//!   promotion receipt-loss acknowledgement (Amendment 3), that finds custody
 //!   held by an online task whose own receipt is already terminal waits for
 //!   that task's release, on a blocking task and never on a port-pool worker,
 //!   for at most [`TERMINAL_RELEASE_WAIT`]. A writer against a holder whose
 //!   receipt is not terminal never waits. At most
 //!   [`MAX_TERMINAL_RELEASE_WAITERS`] writers wait at once; a writer that
-//!   finds them all taken is refused at once with the same retryable refusal
-//!   as a wait past its limit.
+//!   finds them all taken is refused at once with the busy response of
+//!   decision 9 (or the existing retryable refusal for non-start writers).
 
-use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLockWriteGuard};
 use std::time::Duration;
-
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use riffdb_service::{
     AcknowledgePromotionReceiptLossResult, AuthorizedContractMigrationStart,
     AuthorizedOfflineMaintenanceStart, BoxPortCapacityPermit, ContractMigrationStartPortError,
-    ContractMigrationStartResult, OfflineMaintenanceStartPortError, OfflineMaintenanceStartResult,
-    PortAdmissionError, PortCapacityPermit, PortReceipt, PromotionReceiptLossAcknowledgementMode,
+    ContractMigrationStartResult, MaintenanceBusyV1, MaintenanceHolderKind,
+    OfflineMaintenanceStartPortError, OfflineMaintenanceStartResult, PortAdmissionError,
+    PortCapacityPermit, PortReceipt, PromotionReceiptLossAcknowledgementMode,
     PromotionReceiptLossAcknowledgementPortError, port_completion_channel,
 };
-use riffdb_storage_redb::{
-    MaintenanceReceiptReader, OfflineMaintenanceReceiptReadV1, SourceOfflineStorageSlotV1,
-};
+use riffdb_storage_redb::{MaintenanceReceiptReader, OfflineMaintenanceReceiptReadV1};
 use riffdb_types::{ContractMigrationOperationId, OfflineMaintenanceOperationId};
 
 use super::{MaintenanceController, SharedMaintenanceStorage};
+#[cfg(test)]
+pub(crate) use crate::maintenance_custody::MAX_TERMINAL_RELEASE_WAITERS;
 use crate::port_driver::BlockingPortExecutor;
 use crate::storage::SharedRedbOperationalPorts;
 
-/// `terminal_release_wait_ms`: the longest a slot writer waits for a finished
-/// online task to release the slot (ADR-0389 Amendment 2, fixed at 2,000).
+/// `terminal_release_wait_ms`: the longest a start or slot writer waits for a
+/// finished online task to release custody (ADR-0389 Amendment 2, fixed at
+/// 2,000).
 pub(crate) const TERMINAL_RELEASE_WAIT: Duration = Duration::from_millis(2_000);
-
-/// The most slot writers that wait for a finished task's release at once.
-/// Each waits on its own blocking-pool thread, so the bound keeps a burst of
-/// writers
-/// from filling that pool, which would let waits outlast
-/// [`TERMINAL_RELEASE_WAIT`].
-pub(crate) const MAX_TERMINAL_RELEASE_WAITERS: usize = 8;
-
-/// The online maintenance task currently holding the slot write, if any, and
-/// the bounded set of slot writers waiting for its release.
-#[derive(Debug)]
-pub(crate) struct OnlineTaskHolder {
-    holder: Mutex<Option<OfflineMaintenanceOperationId>>,
-    released: Condvar,
-    waiters: Arc<Semaphore>,
-    /// Signalled each time a start takes a waiter permit.
-    #[cfg(test)]
-    waiter_claimed: tokio::sync::Notify,
-}
-
-impl Default for OnlineTaskHolder {
-    fn default() -> Self {
-        Self {
-            holder: Mutex::default(),
-            released: Condvar::new(),
-            waiters: Arc::new(Semaphore::new(MAX_TERMINAL_RELEASE_WAITERS)),
-            #[cfg(test)]
-            waiter_claimed: tokio::sync::Notify::new(),
-        }
-    }
-}
-
-impl OnlineTaskHolder {
-    fn current(&self) -> Option<OfflineMaintenanceOperationId> {
-        *self.holder.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn record(&self, operation: OfflineMaintenanceOperationId) {
-        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = Some(operation);
-    }
-
-    /// Clears the record only while it still names `operation`: a task that
-    /// took the slot after it was released keeps its own record.
-    fn clear(&self, operation: OfflineMaintenanceOperationId) {
-        let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
-        if *holder == Some(operation) {
-            *holder = None;
-            drop(holder);
-            self.released.notify_all();
-        }
-    }
-
-    /// One of the bounded waiter permits, held for the whole wait; `None`
-    /// when every permit is taken.
-    fn claim_waiter(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = Arc::clone(&self.waiters).try_acquire_owned().ok()?;
-        #[cfg(test)]
-        self.waiter_claimed.notify_one();
-        Some(permit)
-    }
-
-    /// Returns once every waiter permit is taken.
-    #[cfg(test)]
-    pub(super) async fn waiters_full(&self) {
-        while self.waiters.available_permits() > 0 {
-            self.waiter_claimed.notified().await;
-        }
-    }
-
-    /// Returns once a slot writer has taken a waiter permit since the last
-    /// call.
-    #[cfg(test)]
-    pub(super) async fn a_waiter_claimed(&self) {
-        self.waiter_claimed.notified().await;
-    }
-
-    #[cfg(test)]
-    pub(super) fn free_waiters(&self) -> usize {
-        self.waiters.available_permits()
-    }
-
-    /// Waits until `operation` no longer holds the slot, for at most `limit`.
-    pub(super) fn await_release(
-        &self,
-        operation: OfflineMaintenanceOperationId,
-        limit: Duration,
-    ) -> bool {
-        let guard = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
-        let (guard, _) = self
-            .released
-            .wait_timeout_while(guard, limit, |holder| *holder == Some(operation))
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard != Some(operation)
-    }
-}
-
-/// The slot write held by one online backup, scrub or restore preparation.
-/// Its fields drop in declaration order: the slot is released first and the
-/// holder cleared after it, so a start woken by the release finds the slot
-/// free.
-pub(crate) struct OnlineTaskSlotGuard<'a> {
-    slot: RwLockWriteGuard<'a, SourceOfflineStorageSlotV1>,
-    _release: HolderRelease<'a>,
-}
-
-/// Clears this task's holder record, and wakes waiting starts, when dropped.
-struct HolderRelease<'a>(&'a OnlineTaskHolder, OfflineMaintenanceOperationId);
-
-impl Drop for HolderRelease<'_> {
-    fn drop(&mut self) {
-        self.0.clear(self.1);
-        #[cfg(feature = "test-fixtures")]
-        crate::maintenance_status_probe::observe(
-            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineTaskReleased,
-        );
-    }
-}
 
 /// `terminal_release_wait_ms`, which only a fixture process may replace.
 fn release_wait() -> Duration {
@@ -170,34 +51,6 @@ fn release_wait() -> Duration {
         return wait;
     }
     TERMINAL_RELEASE_WAIT
-}
-
-impl<'a> OnlineTaskSlotGuard<'a> {
-    pub(super) fn new(
-        slot: RwLockWriteGuard<'a, SourceOfflineStorageSlotV1>,
-        holder: &'a OnlineTaskHolder,
-        operation: OfflineMaintenanceOperationId,
-    ) -> Self {
-        holder.record(operation);
-        Self {
-            slot,
-            _release: HolderRelease(holder, operation),
-        }
-    }
-}
-
-impl Deref for OnlineTaskSlotGuard<'_> {
-    type Target = SourceOfflineStorageSlotV1;
-
-    fn deref(&self) -> &Self::Target {
-        &self.slot
-    }
-}
-
-impl DerefMut for OnlineTaskSlotGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.slot
-    }
 }
 
 /// Whether a published receipt is terminal.
@@ -252,22 +105,32 @@ fn answers_repeat(
 }
 
 impl SharedMaintenanceStorage {
-    /// The online task holding the slot, when its own published receipt is
+    /// The online task holding custody, when its own published receipt is
     /// already terminal: what remains of its hold is its directory sync,
-    /// lifecycle transition and release.
-    pub(super) fn finished_online_task(&self) -> Option<OfflineMaintenanceOperationId> {
-        let operation = self.online_task.current()?;
+    /// lifecycle transition and custody release.
+    pub(super) fn finished_online_task(&self) -> Option<MaintenanceBusyV1> {
+        let holder = self.custody().current()?;
+        if !matches!(
+            holder.holder(),
+            MaintenanceHolderKind::OnlineBackup
+                | MaintenanceHolderKind::OnlineScrub
+                | MaintenanceHolderKind::OnlineRestore
+        ) {
+            return None;
+        }
+        let operation =
+            OfflineMaintenanceOperationId::from_bytes(holder.holder_operation_id()?).ok()?;
         match self.receipts.read_offline_maintenance_receipt(operation) {
-            Ok(Some(found)) if is_terminal(&found) => Some(operation),
+            Ok(Some(found)) if is_terminal(&found) => Some(holder),
             _ => None,
         }
     }
 }
 
 /// The receipt already published for `operation`, made durable, for answering
-/// a repeated start without the slot. `None` sends the start down the slot
-/// path, which answers it as before: nothing is published yet, or the read or
-/// the directory sync failed.
+/// a repeated start without custody or the slot. `None` sends the start down
+/// the custody path, which answers it as before: nothing is published yet, or
+/// the read or the directory sync failed.
 pub(super) fn published_for_repeat(
     controller: &MaintenanceController,
     operation: OfflineMaintenanceOperationId,
@@ -310,25 +173,31 @@ pub(crate) struct StartAttempt<Start> {
     pub(super) may_wait: bool,
 }
 
-/// What one attempt did: answered the start, or found the slot held by a
+/// What one attempt did: answered the start, or found custody held by a
 /// finished online task and handed the untouched start back to wait.
 pub(crate) enum StartAttemptOutcome<Start, Answer> {
     Answered(Answer),
     AwaitRelease {
-        holder: OfflineMaintenanceOperationId,
+        holder: MaintenanceBusyV1,
         start: Start,
     },
 }
 
-/// The retryable refusal a start returns when the finished task outlasts
-/// the wait, or no fresh permit is free for the retry.
+/// The refusal a start or administrative writer returns when the finished task
+/// outlasts the wait, every waiter slot is full, or no fresh permit is free
+/// for the retry.
 pub(crate) trait TerminalReleaseFailure: Send + 'static {
     fn unavailable() -> Self;
+    fn busy(holder: MaintenanceBusyV1) -> Self;
 }
 
 impl TerminalReleaseFailure for OfflineMaintenanceStartPortError {
     fn unavailable() -> Self {
         Self::Unavailable
+    }
+
+    fn busy(holder: MaintenanceBusyV1) -> Self {
+        Self::Busy(holder)
     }
 }
 
@@ -336,10 +205,20 @@ impl TerminalReleaseFailure for ContractMigrationStartPortError {
     fn unavailable() -> Self {
         Self::Unavailable
     }
+
+    fn busy(holder: MaintenanceBusyV1) -> Self {
+        Self::Busy(holder)
+    }
 }
 
 impl TerminalReleaseFailure for PromotionReceiptLossAcknowledgementPortError {
     fn unavailable() -> Self {
+        Self::Unavailable
+    }
+
+    fn busy(_holder: MaintenanceBusyV1) -> Self {
+        // ADR-0389 Amendment 3 decision 1: non-start slot writers return their
+        // existing retryable refusal past the bound or waiter limit.
         Self::Unavailable
     }
 }
@@ -354,7 +233,7 @@ pub(super) fn attempt_start(
     let StartAttempt { start, may_wait } = attempt;
     if may_wait && let Some(holder) = controller.storage.finished_online_task() {
         // A repeat its published receipt answers never waits. Any other
-        // start, including a repeat that only the slot path can resolve,
+        // start, including a repeat that only the custody path can resolve,
         // waits for the finished task's release.
         let answered_from_receipt = controller
             .storage
@@ -372,7 +251,7 @@ pub(super) fn attempt_start(
 
 /// Runs one contract migration start attempt under the same rules: a repeat
 /// of a published migration never waits, and any other start that finds a
-/// finished online task holding the slot is returned to wait for its release.
+/// finished online task holding custody is returned to wait for its release.
 pub(super) fn attempt_migration_start(
     controller: &MaintenanceController,
     storage: &SharedRedbOperationalPorts,
@@ -395,11 +274,9 @@ pub(super) fn attempt_migration_start(
 
 /// Runs one attempt of an administrative slot writer that no published
 /// receipt answers, such as the promotion receipt-loss acknowledgement
-/// (ADR-0389 Amendment 3). It never waits: a writer that finds the slot held
+/// (ADR-0389 Amendment 3). It never waits: a writer that finds custody held
 /// by a finished online task is handed back, untouched, to wait for its
-/// release off the port pool. Any other writer runs `write`, which takes the
-/// slot as before, so a holder whose receipt is not terminal still meets the
-/// writer's own non-waiting attempt and its existing refusal.
+/// release off the port pool.
 pub(super) fn attempt_slot_writer<Request, Answer, Failure>(
     storage: &SharedMaintenanceStorage,
     attempt: StartAttempt<Request>,
@@ -491,10 +368,10 @@ where
                 Ok(Err(failure)) => Err(failure),
                 Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(answer),
                 Ok(Ok(StartAttemptOutcome::AwaitRelease { holder, start })) => {
-                    let Some(waiter) = storage.online_task.claim_waiter() else {
-                        // Every waiter permit is taken: refused at once, as a
-                        // wait past its limit is.
-                        completion.complete(Err(Failure::unavailable()));
+                    let Some(waiter) = storage.custody().claim_waiter() else {
+                        // Every waiter permit is taken: refused at once with
+                        // the busy response (ADR-0389 Amendment 2 decision 2).
+                        completion.complete(Err(Failure::busy(holder)));
                         return;
                     };
                     let waiting = storage.clone();
@@ -504,9 +381,7 @@ where
                         crate::maintenance_status_probe::observe(
                             crate::maintenance_status_probe::MaintenanceStatusTestPoint::StartAwaitingTerminalRelease,
                         );
-                        waiting
-                            .online_task
-                            .await_release(holder, release_wait())
+                        waiting.custody().await_release(holder, release_wait())
                     })
                     .await
                     .unwrap_or(false);
@@ -522,9 +397,10 @@ where
                             Err(RetryLost) => return,
                         }
                     } else {
-                        // Past the limit: the busy response arrives with
-                        // WP-989; until then the retryable refusal.
-                        Err(Failure::unavailable())
+                        // Past `terminal_release_wait_ms`: return the typed
+                        // busy response naming the finished holder (ADR-0389
+                        // Amendment 2 decision 2).
+                        Err(Failure::busy(holder))
                     }
                 }
             };
@@ -561,7 +437,7 @@ where
     };
     match receipt.await {
         Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(Ok(answer)),
-        Ok(Ok(StartAttemptOutcome::AwaitRelease { .. })) => Ok(Err(Failure::unavailable())),
+        Ok(Ok(StartAttemptOutcome::AwaitRelease { holder, .. })) => Ok(Err(Failure::busy(holder))),
         Ok(Err(failure)) => Ok(Err(failure)),
         Err(_stopped) => Err(RetryLost),
     }
@@ -570,26 +446,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::maintenance_custody::MaintenanceCustody;
 
     fn operation(seed: u8) -> OfflineMaintenanceOperationId {
         OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1, [seed; 10])
             .expect("operation ID")
     }
 
-    // Task A releases the slot write, task B takes it and records itself,
-    // and only then does A's holder record drop. A's release must not erase
-    // B's record, or a start meeting B would never wait for it.
+    // Task A releases custody, task B takes it, and any stale identity check
+    // must never erase B's active holder record.
     #[test]
-    fn a_finished_holder_never_clears_the_next_holders_record() {
-        let holder = OnlineTaskHolder::default();
-        let (a, b) = (operation(1), operation(2));
-        holder.record(a);
-        let release_a = HolderRelease(&holder, a);
-        holder.record(b);
-        let release_b = HolderRelease(&holder, b);
-        drop(release_a);
-        assert_eq!(holder.current(), Some(b), "A's release erased B's record");
-        drop(release_b);
-        assert_eq!(holder.current(), None);
+    fn custody_guard_preserves_exclusion_and_notifies_next_holder() {
+        let custody = MaintenanceCustody::new();
+        let a = MaintenanceBusyV1::online_backup(operation(1));
+        let b = MaintenanceBusyV1::online_scrub(operation(2));
+        let guard_a = custody.try_acquire_online_task(a).expect("acquire a");
+        assert_eq!(custody.current(), Some(a));
+        assert_eq!(custody.try_acquire_online_task(b).unwrap_err(), a);
+        drop(guard_a);
+        assert_eq!(custody.current(), None);
+        let guard_b = custody.try_acquire_online_task(b).expect("acquire b");
+        assert_eq!(custody.current(), Some(b));
+        drop(guard_b);
+        assert_eq!(custody.current(), None);
     }
 }

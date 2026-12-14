@@ -4672,11 +4672,48 @@ pub fn list_pending_outbox_deliveries_result_to_proto(
     }
 }
 
+/// Converts one typed maintenance busy hint without adding internal detail.
+#[must_use]
+pub fn maintenance_busy_to_proto(busy: riffdb_service::MaintenanceBusyV1) -> v1::MaintenanceBusy {
+    let holder = match busy.holder() {
+        riffdb_service::MaintenanceHolderKind::OnlineBackup => {
+            v1::MaintenanceHolderKind::OnlineBackup
+        }
+        riffdb_service::MaintenanceHolderKind::OnlineScrub => {
+            v1::MaintenanceHolderKind::OnlineScrub
+        }
+        riffdb_service::MaintenanceHolderKind::OnlineRestore => {
+            v1::MaintenanceHolderKind::OnlineRestore
+        }
+        riffdb_service::MaintenanceHolderKind::OfflineMaintenance => {
+            v1::MaintenanceHolderKind::OfflineMaintenance
+        }
+        riffdb_service::MaintenanceHolderKind::ContractMigration => {
+            v1::MaintenanceHolderKind::ContractMigration
+        }
+        riffdb_service::MaintenanceHolderKind::Promotion => v1::MaintenanceHolderKind::Promotion,
+        riffdb_service::MaintenanceHolderKind::Demotion => v1::MaintenanceHolderKind::Demotion,
+        riffdb_service::MaintenanceHolderKind::StartupOrRecovery => {
+            v1::MaintenanceHolderKind::StartupOrRecovery
+        }
+    };
+    v1::MaintenanceBusy {
+        holder: holder as i32,
+        holder_operation_id: busy
+            .holder_operation_id()
+            .map_or_else(Vec::new, |bytes| bytes.to_vec()),
+    }
+}
+
 /// Converts one receipt-derived start result without adding filesystem detail.
 #[must_use]
 pub fn offline_maintenance_start_result_to_proto(
     result: &OfflineMaintenanceStartResult,
-) -> (i32, Option<v1::OfflineMaintenanceOperation>) {
+) -> (
+    i32,
+    Option<v1::OfflineMaintenanceOperation>,
+    Option<v1::MaintenanceBusy>,
+) {
     let disposition = match result.disposition() {
         OfflineMaintenanceStartDisposition::Accepted => {
             v1::OfflineMaintenanceStartDisposition::Accepted
@@ -4687,10 +4724,12 @@ pub fn offline_maintenance_start_result_to_proto(
         OfflineMaintenanceStartDisposition::Terminal => {
             v1::OfflineMaintenanceStartDisposition::Terminal
         }
+        OfflineMaintenanceStartDisposition::Busy => v1::OfflineMaintenanceStartDisposition::Busy,
     };
     (
         disposition as i32,
-        Some(offline_maintenance_operation_to_proto(result.operation())),
+        result.operation().map(offline_maintenance_operation_to_proto),
+        result.busy().map(maintenance_busy_to_proto),
     )
 }
 
@@ -4832,7 +4871,11 @@ fn archive_frontier_position(sequence: Option<u64>) -> v1::FrontierPosition {
 #[must_use]
 pub fn contract_migration_start_result_to_proto(
     result: &ContractMigrationStartResult,
-) -> (i32, Option<v1::ContractMigrationOperation>) {
+) -> (
+    i32,
+    Option<v1::ContractMigrationOperation>,
+    Option<v1::MaintenanceBusy>,
+) {
     let disposition = match result.disposition() {
         ContractMigrationStartDisposition::Accepted => {
             v1::ContractMigrationStartDisposition::Accepted
@@ -4846,10 +4889,12 @@ pub fn contract_migration_start_result_to_proto(
         ContractMigrationStartDisposition::AlreadyApplied => {
             v1::ContractMigrationStartDisposition::AlreadyApplied
         }
+        ContractMigrationStartDisposition::Busy => v1::ContractMigrationStartDisposition::Busy,
     };
     (
         disposition as i32,
-        Some(contract_migration_operation_to_proto(result.operation())),
+        result.operation().map(contract_migration_operation_to_proto),
+        result.busy().map(maintenance_busy_to_proto),
     )
 }
 
@@ -4887,6 +4932,9 @@ pub fn pause_contract_migration_result_to_proto(
                 contract_migration_operation_to_proto(operation),
             )
         }
+        ControlContractMigrationResult::Busy(busy) => {
+            v1::pause_contract_migration_response::Result::Busy(maintenance_busy_to_proto(*busy))
+        }
     };
     v1::PauseContractMigrationResponse {
         result: Some(result),
@@ -4907,6 +4955,9 @@ pub fn resume_contract_migration_result_to_proto(
                 contract_migration_operation_to_proto(operation),
             )
         }
+        ControlContractMigrationResult::Busy(busy) => {
+            v1::resume_contract_migration_response::Result::Busy(maintenance_busy_to_proto(*busy))
+        }
     };
     v1::ResumeContractMigrationResponse {
         result: Some(result),
@@ -4926,6 +4977,9 @@ pub fn abort_contract_migration_result_to_proto(
             v1::abort_contract_migration_response::Result::Found(
                 contract_migration_operation_to_proto(operation),
             )
+        }
+        ControlContractMigrationResult::Busy(busy) => {
+            v1::abort_contract_migration_response::Result::Busy(maintenance_busy_to_proto(*busy))
         }
     };
     v1::AbortContractMigrationResponse {

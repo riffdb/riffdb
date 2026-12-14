@@ -985,8 +985,10 @@ fn online_staged_restore_verifies_while_ready_and_cuts_over_atomically() {
     );
     let invalid_credential =
         RetainedOpaqueCredential::new(b"deliberately-invalid-restore-credential").unwrap();
+    let failed_shared =
+        crate::maintenance_adapter::SharedMaintenanceStorage::from_storage(failed_fixture.storage);
     let failed_prep = prepare_online_restore_stage(
-        &mut failed_fixture.storage,
+        &failed_shared,
         &lifecycle,
         &failed_dependencies,
         failed_id,
@@ -995,8 +997,11 @@ fn online_staged_restore_verifies_while_ready_and_cuts_over_atomically() {
     .expect("pre-cutover failure returns FailedReady");
     assert!(matches!(failed_prep, OnlineRestorePreparation::FailedReady));
     assert_eq!(
-        failed_fixture
-            .storage
+        failed_shared
+            .write()
+            .unwrap()
+            .ordinary_mut()
+            .unwrap()
             .read_archive_receipt(failed_id)
             .unwrap()
             .unwrap()
@@ -1022,8 +1027,10 @@ fn online_staged_restore_verifies_while_ready_and_cuts_over_atomically() {
     mark_draining(&mut valid_fixture.storage, &lifecycle, valid_id).unwrap();
     assert!(lifecycle.ordinary_admission_available());
     let valid_credential = RetainedOpaqueCredential::new(&valid_fixture.token).unwrap();
+    let valid_shared =
+        crate::maintenance_adapter::SharedMaintenanceStorage::from_storage(valid_fixture.storage);
     let prep = prepare_online_restore_stage(
-        &mut valid_fixture.storage,
+        &valid_shared,
         &lifecycle,
         &valid_dependencies,
         valid_id,
@@ -1038,8 +1045,10 @@ fn online_staged_restore_verifies_while_ready_and_cuts_over_atomically() {
         "ReadyForCutover must close ordinary admission for the bounded atomic file swap"
     );
 
+    let mut valid_slot = valid_shared.write().unwrap();
+    let mut valid_access = valid_slot.ordinary_mut().unwrap();
     let success = complete_prepared_online_restore(
-        &mut valid_fixture.storage,
+        &mut valid_access,
         &lifecycle,
         &valid_dependencies,
         *prepared,

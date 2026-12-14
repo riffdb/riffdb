@@ -80,10 +80,11 @@ pub use staged::{
 pub(crate) use store::{PromotionValidationBinding, advance_control_rollback_marker_at};
 mod retained_publication;
 pub use store::{
-    ControlRollbackWriter, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
-    MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, OfflineBackupNameRefusalV1,
-    OfflineMaintenanceReceiptReadV1, PrimarySuffixV1, RedbMaintenanceOperationEvidence,
-    RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,
+    ControlRollbackWriter, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceArtifactHandle,
+    MaintenanceMigrationReadV1, MaintenanceMigrationReceiptV1, MaintenanceReceiptReader,
+    OfflineBackupNameRefusalV1, OfflineMaintenanceReceiptReadV1, PrimarySuffixV1,
+    RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
+    RedbMigrationDiskReservation,
 };
 pub use store::{
     PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementFailureV1,

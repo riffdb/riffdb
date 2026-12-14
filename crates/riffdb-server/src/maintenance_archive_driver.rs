@@ -1,5 +1,6 @@
 //! Receipt V3 execution inside the existing exclusive offline lifecycle.
 use super::*;
+use riffdb_storage_api::OfflineArchiveReceiptPersistencePort as _;
 use riffdb_storage_api::{OfflineArchiveRestorePublicationV3, OfflineMaintenanceReceiptV3};
 use std::sync::atomic::AtomicBool;
 
@@ -141,7 +142,8 @@ pub(super) struct PreparedArchiveRestoreStage {
 }
 
 pub(super) fn prepare_online(
-    storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    shared_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    artifact_handle: riffdb_storage_redb::MaintenanceArtifactHandle,
     lifecycle: &MaintenanceLifecycle,
     dependencies: &MaintenanceDriverDependencies<'_>,
     mut receipt: OfflineMaintenanceReceiptV3,
@@ -154,7 +156,13 @@ pub(super) fn prepare_online(
         {
             return Err(DriverFault::ReceiptIntegrity);
         }
-        prepare_stage_and_authorize(storage, dependencies, &mut receipt, credential)
+        prepare_stage_and_authorize_online(
+            shared_storage,
+            &artifact_handle,
+            dependencies,
+            &mut receipt,
+            credential,
+        )
     })();
     match result {
         Ok(stage) => {
@@ -165,12 +173,22 @@ pub(super) fn prepare_online(
         }
         Err(fault) => {
             let failure = fault.receipt_failure();
-            if !receipt.current_phase().is_terminal()
-                && receipt
-                    .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
-                    .is_ok()
-                && storage.replace_archive_receipt(&receipt).is_ok()
-            {
+            let persisted = (|| {
+                let mut slot = shared_storage.write().ok()?;
+                let mut storage = slot.ordinary_mut().ok()?;
+                if !receipt.current_phase().is_terminal()
+                    && receipt
+                        .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
+                        .is_ok()
+                    && storage.replace_archive_receipt(&receipt).is_ok()
+                {
+                    Some(())
+                } else {
+                    None
+                }
+            })()
+            .is_some();
+            if persisted {
                 if lifecycle.finish_online_failed_ready(operation_id).is_ok() {
                     return Ok(OnlineRestorePreparation::FailedReady);
                 }
@@ -189,6 +207,98 @@ pub(super) fn prepare_online(
             ))
         }
     }
+}
+
+fn prepare_stage_and_authorize_online(
+    shared_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    artifact_handle: &riffdb_storage_redb::MaintenanceArtifactHandle,
+    dependencies: &MaintenanceDriverDependencies<'_>,
+    receipt: &mut OfflineMaintenanceReceiptV3,
+    credential: RetainedOpaqueCredential,
+) -> Result<PreparedArchiveRestoreStage, DriverFault> {
+    let configured = dependencies
+        .archives
+        .iter()
+        .find(|(database, archive)| {
+            database == artifact_handle.database_file() && archive.name() == receipt.archive_name()
+        })
+        .map(|(_, archive)| archive)
+        .ok_or(DriverFault::ArtifactUnavailable)?;
+    // Stage & begin archive replay without holding the maintenance slot
+    // (`ADR-0389` decision 7).
+    let repository = artifact_handle
+        .open_archive_restore_repository(receipt, configured.path(), configured.encryption())
+        .map_err(DriverFault::ArtifactStorage)?;
+    let stage = artifact_handle
+        .stage_archive_restore(receipt, dependencies.startup_inputs.clone())
+        .map_err(DriverFault::ArtifactStorage)?;
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let stage = match receipt.selection() {
+        Some(selection) => {
+            stage.begin_selected_archive_replay(repository, selection.clone(), &cancellation)
+        }
+        None => stage.begin_archive_replay(repository, &cancellation),
+    }
+    .map_err(DriverFault::ArtifactStorage)?;
+    let mut selected = receipt.clone();
+    selected
+        .record_selection(stage.selection().clone())
+        .map_err(|_| DriverFault::ReceiptValue)?;
+    // Short slot hold solely to persist the selected archive prefix onto the receipt.
+    {
+        let mut slot = shared_storage
+            .write()
+            .map_err(|_| DriverFault::ReceiptStorage)?;
+        let mut storage = slot
+            .ordinary_mut()
+            .map_err(|_| DriverFault::ReceiptStorage)?;
+        update(&mut storage, receipt, selected)?;
+    }
+    // Continue replay, projection rebuild, validation, and staged authorization
+    // with no slot guard held.
+    let mut prepared = stage
+        .prepare_restore_with_projection_rebuild(
+            receipt.stop(),
+            dependencies.startup_inputs.clone(),
+            cancellation,
+            &ArchiveProjectionRebuild,
+        )
+        .map_err(DriverFault::ArtifactStorage)?;
+    let database_id = prepared.selection().lineage().database_id();
+    let staged_incarnation = prepared.selection().lineage().history_incarnation();
+    let frontier = prepared.restored_frontier();
+    let joined = crate::startup::complete_owned_staged_authorization_join(
+        prepared
+            .take_owned_authorization_evidence()
+            .map_err(DriverFault::ArtifactStorage)?,
+        &dependencies.startup_inputs,
+    )
+    .map_err(|_| DriverFault::Validation)?;
+    let (checked_database, snapshot) = joined.into_reader();
+    if checked_database != database_id {
+        return Err(DriverFault::ValidationIdentity);
+    }
+    authorize_staged_restore(
+        snapshot,
+        database_id,
+        credential,
+        receipt.operation_id(),
+        receipt.input_hash(),
+        dependencies,
+    )
+    .map_err(|_| DriverFault::StagedAuthorization)?;
+    let sealed = prepared
+        .seal_after_authorization(database_id)
+        .map_err(DriverFault::ArtifactStorage)?;
+    dependencies
+        .recovery
+        .reached(MaintenanceRecoveryBoundary::StagedAuthorizationComplete);
+    Ok(PreparedArchiveRestoreStage {
+        sealed,
+        database_id,
+        frontier,
+        staged_incarnation,
+    })
 }
 
 pub(super) fn complete_online(

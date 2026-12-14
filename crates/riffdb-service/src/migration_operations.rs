@@ -150,14 +150,18 @@ async fn start_check(
         }
     };
     let result = await_start(&service, &context, receipt).await?;
-    if !start_result_matches(
-        &result,
-        result.operation(),
-        ContractMigrationOperationKind::Check,
-        expected.operation_id(),
-        expected.input_hash(),
-        expected.artifacts(),
-    ) {
+    if result.disposition() != crate::ContractMigrationStartDisposition::Busy
+        && !result.operation().is_some_and(|operation| {
+            start_result_matches(
+                &result,
+                operation,
+                ContractMigrationOperationKind::Check,
+                expected.operation_id(),
+                expected.input_hash(),
+                expected.artifacts(),
+            )
+        })
+    {
         return Err(integrity(&service));
     }
     ensure_response_budget(&result)?;
@@ -195,14 +199,18 @@ async fn start_apply(
         }
     };
     let result = await_start(&service, &context, receipt).await?;
-    if !start_result_matches(
-        &result,
-        result.operation(),
-        ContractMigrationOperationKind::Apply,
-        expected.operation_id(),
-        expected.input_hash(),
-        expected.artifacts(),
-    ) {
+    if result.disposition() != crate::ContractMigrationStartDisposition::Busy
+        && !result.operation().is_some_and(|operation| {
+            start_result_matches(
+                &result,
+                operation,
+                ContractMigrationOperationKind::Apply,
+                expected.operation_id(),
+                expected.input_hash(),
+                expected.artifacts(),
+            )
+        })
+    {
         return Err(integrity(&service));
     }
     ensure_response_budget(&result)?;
@@ -329,21 +337,24 @@ async fn control_operation(
             authorization,
         ))
         .map_err(pre_submit_failure)?;
-    let observation = match wait_with_control(
+    let result = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
         receipt,
     )
     .await
     {
-        Ok(Ok(Ok(observation))) => observation,
+        Ok(Ok(Ok(observation))) => observation
+            .map_or(ControlContractMigrationResult::NotFound, |operation| {
+                ControlContractMigrationResult::Found(Box::new(operation))
+            }),
+        Ok(Ok(Err(ContractMigrationControlPortError::Busy(busy)))) => {
+            ControlContractMigrationResult::Busy(busy)
+        }
         Ok(Ok(Err(error))) => return Err(control_failure(&service, error)),
         Ok(Err(PortDriverStopped)) => return Err(PublicError::storage_unavailable().into()),
         Err(error) => return Err(controlled_failure(error)),
     };
-    let result = observation.map_or(ControlContractMigrationResult::NotFound, |operation| {
-        ControlContractMigrationResult::Found(Box::new(operation))
-    });
     ensure_response_budget(&result)?;
     Ok(result)
 }
@@ -427,6 +438,9 @@ async fn await_start(
     .await
     {
         Ok(Ok(Ok(result))) => Ok(result),
+        Ok(Ok(Err(ContractMigrationStartPortError::Busy(busy)))) => {
+            Ok(ContractMigrationStartResult::busy_result(busy))
+        }
         Ok(Ok(Err(error))) => Err(start_failure(service, error)),
         Ok(Err(PortDriverStopped)) | Err(_) => Err(PublicError::outcome_unknown().into()),
     }
@@ -496,7 +510,9 @@ fn start_failure(
         }
         ContractMigrationStartPortError::Unavailable => PublicError::storage_unavailable().into(),
         ContractMigrationStartPortError::OutcomeUnknown => PublicError::outcome_unknown().into(),
-        ContractMigrationStartPortError::Integrity => integrity(service),
+        ContractMigrationStartPortError::Integrity | ContractMigrationStartPortError::Busy(_) => {
+            integrity(service)
+        }
     }
 }
 
@@ -525,7 +541,8 @@ fn control_failure(
             )))
             .into()
         }
-        ContractMigrationControlPortError::Integrity => integrity(service),
+        ContractMigrationControlPortError::Integrity
+        | ContractMigrationControlPortError::Busy(_) => integrity(service),
     }
 }
 

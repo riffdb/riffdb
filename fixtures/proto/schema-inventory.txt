@@ -2386,9 +2386,10 @@ messages
   riffdb.v1.AbortContractMigrationRequest fields=2
     1 request_id optional bytes
     2 operation_id optional bytes
-  riffdb.v1.AbortContractMigrationResponse fields=2
+  riffdb.v1.AbortContractMigrationResponse fields=3
     1 not_found optional .riffdb.v1.Unit oneof=result
     2 found optional .riffdb.v1.ContractMigrationOperation oneof=result
+    3 busy optional .riffdb.v1.MaintenanceBusy oneof=result
   riffdb.v1.AcknowledgeContextualSubscriptionRequest fields=5
     1 request_id optional bytes
     2 selection optional .riffdb.v1.EventConsumerSelection
@@ -2551,9 +2552,10 @@ messages
     5 confirmation optional .riffdb.v1.ContractMigrationApplyConfirmation
     6 confirmed_migration_hash optional bytes
     7 offline optional bool
-  riffdb.v1.ApplyContractMigrationResponse fields=2
+  riffdb.v1.ApplyContractMigrationResponse fields=3
     1 disposition optional .riffdb.v1.ContractMigrationStartDisposition
     2 operation optional .riffdb.v1.ContractMigrationOperation
+    3 busy optional .riffdb.v1.MaintenanceBusy
   riffdb.v1.ArchiveBackupFrontier fields=1
     1 application optional .riffdb.v1.FrontierPosition
   riffdb.v1.ArchiveRestoreObservation fields=4
@@ -2709,9 +2711,10 @@ messages
     2 operation_id optional bytes
     3 candidate_bundle optional bytes
     4 migration_bundle optional bytes
-  riffdb.v1.CheckContractMigrationResponse fields=2
+  riffdb.v1.CheckContractMigrationResponse fields=3
     1 disposition optional .riffdb.v1.ContractMigrationStartDisposition
     2 operation optional .riffdb.v1.ContractMigrationOperation
+    3 busy optional .riffdb.v1.MaintenanceBusy
   riffdb.v1.ClusterInitialization fields=1
     1 policy optional .riffdb.v1.ClusterPolicy
   riffdb.v1.ClusterLearner fields=2
@@ -2980,9 +2983,10 @@ messages
     1 request_id optional bytes
     2 operation_id optional bytes
     3 backup_name optional string
-  riffdb.v1.CreateOfflineBackupResponse fields=2
+  riffdb.v1.CreateOfflineBackupResponse fields=3
     1 disposition optional .riffdb.v1.OfflineMaintenanceStartDisposition
     2 operation optional .riffdb.v1.OfflineMaintenanceOperation
+    3 busy optional .riffdb.v1.MaintenanceBusy
   riffdb.v1.CutoverAttempt fields=4
     1 operation_id optional bytes
     2 attempt optional uint64
@@ -3445,6 +3449,9 @@ messages
     3 reset optional .riffdb.v1.LiveQueryReset oneof=update
     4 checkpoint optional .riffdb.v1.LiveQueryCheckpoint oneof=update
     5 terminal optional .riffdb.v1.LiveQueryTerminal oneof=update
+  riffdb.v1.MaintenanceBusy fields=2
+    1 holder optional .riffdb.v1.MaintenanceHolderKind
+    2 holder_operation_id optional bytes
   riffdb.v1.Money fields=2
     1 currency optional string
     2 amount optional .riffdb.v1.Decimal
@@ -3534,9 +3541,10 @@ messages
   riffdb.v1.PauseContractMigrationRequest fields=2
     1 request_id optional bytes
     2 operation_id optional bytes
-  riffdb.v1.PauseContractMigrationResponse fields=2
+  riffdb.v1.PauseContractMigrationResponse fields=3
     1 not_found optional .riffdb.v1.Unit oneof=result
     2 found optional .riffdb.v1.ContractMigrationOperation oneof=result
+    3 busy optional .riffdb.v1.MaintenanceBusy oneof=result
   riffdb.v1.PreBootstrapHealth fields=3
     1 lifecycle optional .riffdb.v1.PreBootstrapLifecycle
     2 liveness optional bool
@@ -3755,23 +3763,26 @@ messages
     4 replacement_confirmation optional .riffdb.v1.OfflineMaintenanceReplacementConfirmation
     5 archive_name optional string
     6 stop_at_sequence optional uint64 proto3-optional oneof=_stop_at_sequence
-  riffdb.v1.RestoreArchivedBackupResponse fields=2
+  riffdb.v1.RestoreArchivedBackupResponse fields=3
     1 disposition optional .riffdb.v1.OfflineMaintenanceStartDisposition
     2 operation optional .riffdb.v1.OfflineMaintenanceOperation
+    3 busy optional .riffdb.v1.MaintenanceBusy
   riffdb.v1.RestoreOfflineBackupRequest fields=4
     1 request_id optional bytes
     2 operation_id optional bytes
     3 backup_name optional string
     4 replacement_confirmation optional .riffdb.v1.OfflineMaintenanceReplacementConfirmation
-  riffdb.v1.RestoreOfflineBackupResponse fields=2
+  riffdb.v1.RestoreOfflineBackupResponse fields=3
     1 disposition optional .riffdb.v1.OfflineMaintenanceStartDisposition
     2 operation optional .riffdb.v1.OfflineMaintenanceOperation
+    3 busy optional .riffdb.v1.MaintenanceBusy
   riffdb.v1.ResumeContractMigrationRequest fields=2
     1 request_id optional bytes
     2 operation_id optional bytes
-  riffdb.v1.ResumeContractMigrationResponse fields=2
+  riffdb.v1.ResumeContractMigrationResponse fields=3
     1 not_found optional .riffdb.v1.Unit oneof=result
     2 found optional .riffdb.v1.ContractMigrationOperation oneof=result
+    3 busy optional .riffdb.v1.MaintenanceBusy oneof=result
   riffdb.v1.RetireEventStreamConsumerRequest fields=2
     1 request_id optional bytes
     2 selection optional .riffdb.v1.EventConsumerSelection
@@ -3786,9 +3797,10 @@ messages
     1 request_id optional bytes
     2 operation_id optional bytes
     3 backup_name optional string
-  riffdb.v1.RetireOfflineBackupResponse fields=2
+  riffdb.v1.RetireOfflineBackupResponse fields=3
     1 disposition optional .riffdb.v1.OfflineMaintenanceStartDisposition
     2 operation optional .riffdb.v1.OfflineMaintenanceOperation
+    3 busy optional .riffdb.v1.MaintenanceBusy
   riffdb.v1.RevokeCapabilityRequest fields=3
     1 request_id optional bytes
     2 capability_id optional bytes
@@ -3871,9 +3883,10 @@ messages
   riffdb.v1.StartOfflineStorageScrubRequest fields=2
     1 request_id optional bytes
     2 operation_id optional bytes
-  riffdb.v1.StartOfflineStorageScrubResponse fields=2
+  riffdb.v1.StartOfflineStorageScrubResponse fields=3
     1 disposition optional .riffdb.v1.OfflineMaintenanceStartDisposition
     2 operation optional .riffdb.v1.OfflineMaintenanceOperation
+    3 busy optional .riffdb.v1.MaintenanceBusy
   riffdb.v1.StatsRequest fields=1
     1 request_id optional bytes
   riffdb.v1.StatsResponse fields=7
@@ -4720,12 +4733,13 @@ enums
     12 CONTRACT_MIGRATION_PHASE_SUCCEEDED
     13 CONTRACT_MIGRATION_PHASE_FAILED_CLOSED
     14 CONTRACT_MIGRATION_PHASE_FAILED_ROLLED_BACK
-  riffdb.v1.ContractMigrationStartDisposition values=5
+  riffdb.v1.ContractMigrationStartDisposition values=6
     0 CONTRACT_MIGRATION_START_DISPOSITION_UNSPECIFIED
     1 CONTRACT_MIGRATION_START_DISPOSITION_ACCEPTED
     2 CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_ACCEPTED
     3 CONTRACT_MIGRATION_START_DISPOSITION_TERMINAL
     4 CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_APPLIED
+    5 CONTRACT_MIGRATION_START_DISPOSITION_BUSY
   riffdb.v1.CutoverPrepareRefusalClass values=4
     0 CUTOVER_PREPARE_REFUSAL_CLASS_UNSPECIFIED
     1 CUTOVER_PREPARE_REFUSAL_CLASS_TRIAL_FAILED
@@ -4851,6 +4865,16 @@ enums
     4 LIVE_QUERY_TERMINAL_REASON_SERVICE_UNAVAILABLE
     5 LIVE_QUERY_TERMINAL_REASON_INTEGRITY_FAILURE
     6 LIVE_QUERY_TERMINAL_REASON_DEFINITION_CHANGED
+  riffdb.v1.MaintenanceHolderKind values=9
+    0 MAINTENANCE_HOLDER_KIND_UNSPECIFIED
+    1 MAINTENANCE_HOLDER_KIND_ONLINE_BACKUP
+    2 MAINTENANCE_HOLDER_KIND_ONLINE_SCRUB
+    3 MAINTENANCE_HOLDER_KIND_ONLINE_RESTORE
+    4 MAINTENANCE_HOLDER_KIND_OFFLINE_MAINTENANCE
+    5 MAINTENANCE_HOLDER_KIND_CONTRACT_MIGRATION
+    6 MAINTENANCE_HOLDER_KIND_PROMOTION
+    7 MAINTENANCE_HOLDER_KIND_DEMOTION
+    8 MAINTENANCE_HOLDER_KIND_STARTUP_OR_RECOVERY
   riffdb.v1.NullValue values=1
     0 NULL_VALUE
   riffdb.v1.OfflineMaintenanceFailureClass values=10
@@ -4886,11 +4910,12 @@ enums
   riffdb.v1.OfflineMaintenanceReplacementConfirmation values=2
     0 OFFLINE_MAINTENANCE_REPLACEMENT_CONFIRMATION_UNSPECIFIED
     1 OFFLINE_MAINTENANCE_REPLACEMENT_CONFIRMATION_ALLOW_REPLACE_NONEMPTY_TARGET
-  riffdb.v1.OfflineMaintenanceStartDisposition values=4
+  riffdb.v1.OfflineMaintenanceStartDisposition values=5
     0 OFFLINE_MAINTENANCE_START_DISPOSITION_UNSPECIFIED
     1 OFFLINE_MAINTENANCE_START_DISPOSITION_ACCEPTED
     2 OFFLINE_MAINTENANCE_START_DISPOSITION_ALREADY_ACCEPTED
     3 OFFLINE_MAINTENANCE_START_DISPOSITION_TERMINAL
+    4 OFFLINE_MAINTENANCE_START_DISPOSITION_BUSY
   riffdb.v1.OnlineContractMigrationPhase values=11
     0 ONLINE_CONTRACT_MIGRATION_PHASE_UNSPECIFIED
     1 ONLINE_CONTRACT_MIGRATION_PHASE_SNAPSHOTTING

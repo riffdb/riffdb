@@ -138,83 +138,159 @@ pub(super) fn run(
 }
 
 pub(crate) fn run_online(
-    storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    shared_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     shared_ports: &riffdb_storage_redb::RedbSharedPorts,
     lifecycle: &MaintenanceLifecycle,
     startup_inputs: StartupValidationInputs,
     operation_id: OfflineMaintenanceOperationId,
 ) -> Result<bool, MaintenanceDriverFailure> {
-    let receipt = read(storage, lifecycle, operation_id)?.ok_or_else(|| {
-        lifecycle.fail_closed(operation_id);
-        MaintenanceDriverFailure::without_receipt(
-            operation_id,
-            OfflineMaintenanceReceiptFailureV1::InternalFailure,
-        )
-    })?;
-    mark_phase(
-        storage,
-        lifecycle,
-        receipt,
-        OfflineMaintenanceReceiptPhaseV1::Offline,
-    )?;
-    let mut receipt = read(storage, lifecycle, operation_id)?.ok_or_else(|| {
-        lifecycle.fail_closed(operation_id);
-        MaintenanceDriverFailure::without_receipt(
-            operation_id,
-            OfflineMaintenanceReceiptFailureV1::InternalFailure,
-        )
-    })?;
-    let result = (|| -> Result<(), DriverFault> {
-        match receipt.current_phase() {
+    // Phase 1 (short slot hold): advance receipt to Offline -> Validating and
+    // release the slot before running the O(database size) scrub walk
+    // (`ADR-0389` decision 7).
+    let mut receipt = {
+        let mut slot = shared_storage.write().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let receipt = read(&mut storage, lifecycle, operation_id)?.ok_or_else(|| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            )
+        })?;
+        mark_phase(
+            &mut storage,
+            lifecycle,
+            receipt,
+            OfflineMaintenanceReceiptPhaseV1::Offline,
+        )?;
+        let mut receipt = read(&mut storage, lifecycle, operation_id)?.ok_or_else(|| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            )
+        })?;
+        let prep_result = match receipt.current_phase() {
             OfflineMaintenanceReceiptPhaseV1::Offline => advance(
-                storage,
+                &mut storage,
                 &mut receipt,
                 OfflineMaintenanceReceiptPhaseV1::Validating,
-            )?,
-            OfflineMaintenanceReceiptPhaseV1::Validating => {}
-            _ => return Err(DriverFault::ReceiptIntegrity),
-        }
-        shared_ports
-            .run_online_integrity_scrub(startup_inputs)
-            .map_err(|error| match error.kind() {
-                StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown => {
-                    DriverFault::ScrubUnavailable
-                }
-                _ => DriverFault::Validation,
-            })?;
-        mark_lifecycle_validating(lifecycle, operation_id)?;
-        advance(
-            storage,
-            &mut receipt,
-            OfflineMaintenanceReceiptPhaseV1::Succeeded,
-        )?;
-        #[cfg(feature = "test-fixtures")]
-        crate::maintenance_status_probe::observe(
-            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineScrubTerminalReceipt,
-        );
-        lifecycle
-            .finish_ready(operation_id)
-            .map_err(|_| DriverFault::Lifecycle)?;
-        #[cfg(feature = "test-fixtures")]
-        crate::maintenance_status_probe::observe(
-            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineTaskReady,
-        );
-        Ok(())
-    })();
-    match result {
-        Ok(()) => Ok(true),
-        Err(fault) => {
+            ),
+            OfflineMaintenanceReceiptPhaseV1::Validating => Ok(()),
+            _ => Err(DriverFault::ReceiptIntegrity),
+        };
+        if let Err(fault) = prep_result {
             let failure = crate::maintenance_driver::outside_restore(fault.receipt_failure());
             if !receipt.current_phase().is_terminal()
                 && receipt
                     .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
                     .is_ok()
                 && storage.replace_scrub_receipt(&receipt).is_ok()
-                && lifecycle.finish_online_failed_ready(operation_id).is_ok()
             {
-                return Ok(false);
+                drop(storage);
+                drop(slot);
+                if lifecycle.finish_online_failed_ready(operation_id).is_ok() {
+                    return Ok(false);
+                }
+                lifecycle.fail_closed(operation_id);
+                return Err(MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    failure,
+                ));
             }
-            Err(fail(storage, lifecycle, receipt, fault))
+            return Err(fail(&mut storage, lifecycle, receipt, fault));
         }
+        receipt
+    };
+
+    // Phase 2 (no slot guard held — runs under MaintenanceCustody): perform
+    // the MVCC online integrity scrub.
+    let scrub_result = shared_ports
+        .run_online_integrity_scrub(startup_inputs)
+        .map_err(|error| match error.kind() {
+            StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown => {
+                DriverFault::ScrubUnavailable
+            }
+            _ => DriverFault::Validation,
+        });
+
+    // Phase 3 (short slot hold): publish Succeeded or FailedClosed receipt,
+    // then release the slot before terminal probes and lifecycle finish_ready.
+    let final_outcome = {
+        let mut slot = shared_storage.write().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        match scrub_result.and_then(|_| {
+            mark_lifecycle_validating(lifecycle, operation_id)?;
+            advance(
+                &mut storage,
+                &mut receipt,
+                OfflineMaintenanceReceiptPhaseV1::Succeeded,
+            )
+        }) {
+            Ok(()) => Ok(true),
+            Err(fault) => {
+                let failure = crate::maintenance_driver::outside_restore(fault.receipt_failure());
+                if !receipt.current_phase().is_terminal()
+                    && receipt
+                        .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
+                        .is_ok()
+                    && storage.replace_scrub_receipt(&receipt).is_ok()
+                {
+                    drop(storage);
+                    drop(slot);
+                    if lifecycle.finish_online_failed_ready(operation_id).is_ok() {
+                        return Ok(false);
+                    }
+                    lifecycle.fail_closed(operation_id);
+                    return Err(MaintenanceDriverFailure::without_receipt(
+                        operation_id,
+                        failure,
+                    ));
+                }
+                Err(fail(&mut storage, lifecycle, receipt, fault))
+            }
+        }
+    }?;
+    if final_outcome {
+        #[cfg(feature = "test-fixtures")]
+        crate::maintenance_status_probe::observe(
+            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineScrubTerminalReceipt,
+        );
+        if lifecycle.finish_ready(operation_id).is_err() {
+            lifecycle.fail_closed(operation_id);
+            return Err(MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            ));
+        }
+        #[cfg(feature = "test-fixtures")]
+        crate::maintenance_status_probe::observe(
+            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineTaskReady,
+        );
     }
+    Ok(final_outcome)
 }

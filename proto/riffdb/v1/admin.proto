@@ -512,11 +512,32 @@ enum OfflineMaintenanceReplacementConfirmation {
   OFFLINE_MAINTENANCE_REPLACEMENT_CONFIRMATION_ALLOW_REPLACE_NONEMPTY_TARGET = 1;
 }
 
+enum MaintenanceHolderKind {
+  MAINTENANCE_HOLDER_KIND_UNSPECIFIED = 0;
+  MAINTENANCE_HOLDER_KIND_ONLINE_BACKUP = 1;
+  MAINTENANCE_HOLDER_KIND_ONLINE_SCRUB = 2;
+  MAINTENANCE_HOLDER_KIND_ONLINE_RESTORE = 3;
+  MAINTENANCE_HOLDER_KIND_OFFLINE_MAINTENANCE = 4;
+  MAINTENANCE_HOLDER_KIND_CONTRACT_MIGRATION = 5;
+  MAINTENANCE_HOLDER_KIND_PROMOTION = 6;
+  MAINTENANCE_HOLDER_KIND_DEMOTION = 7;
+  MAINTENANCE_HOLDER_KIND_STARTUP_OR_RECOVERY = 8;
+}
+
+// ADR-0389: typed conflict response naming the active custody or lifecycle
+// holder to poll before retrying. Carries no path, credential, or duration.
+message MaintenanceBusy {
+  MaintenanceHolderKind holder = 1;
+  // Empty only for MAINTENANCE_HOLDER_KIND_STARTUP_OR_RECOVERY.
+  bytes holder_operation_id = 2;
+}
+
 enum OfflineMaintenanceStartDisposition {
   OFFLINE_MAINTENANCE_START_DISPOSITION_UNSPECIFIED = 0;
   OFFLINE_MAINTENANCE_START_DISPOSITION_ACCEPTED = 1;
   OFFLINE_MAINTENANCE_START_DISPOSITION_ALREADY_ACCEPTED = 2;
   OFFLINE_MAINTENANCE_START_DISPOSITION_TERMINAL = 3;
+  OFFLINE_MAINTENANCE_START_DISPOSITION_BUSY = 4;
 }
 
 enum OfflineMaintenancePhase {
@@ -585,6 +606,7 @@ message CreateOfflineBackupRequest {
 message CreateOfflineBackupResponse {
   OfflineMaintenanceStartDisposition disposition = 1;
   OfflineMaintenanceOperation operation = 2;
+  MaintenanceBusy busy = 3;
 }
 
 message RestoreOfflineBackupRequest {
@@ -597,6 +619,7 @@ message RestoreOfflineBackupRequest {
 message RestoreOfflineBackupResponse {
   OfflineMaintenanceStartDisposition disposition = 1;
   OfflineMaintenanceOperation operation = 2;
+  MaintenanceBusy busy = 3;
 }
 
 // Distinct archive-only request: no ordinary-restore fallback is possible.
@@ -613,6 +636,7 @@ message RestoreArchivedBackupRequest {
 message RestoreArchivedBackupResponse {
   OfflineMaintenanceStartDisposition disposition = 1;
   OfflineMaintenanceOperation operation = 2;
+  MaintenanceBusy busy = 3;
 }
 
 message ArchiveBackupFrontier {
@@ -636,6 +660,7 @@ message RetireOfflineBackupRequest {
 message RetireOfflineBackupResponse {
   OfflineMaintenanceStartDisposition disposition = 1;
   OfflineMaintenanceOperation operation = 2;
+  MaintenanceBusy busy = 3;
 }
 
 message GetOfflineMaintenanceOperationRequest {
@@ -653,6 +678,7 @@ message StartOfflineStorageScrubRequest {
 message StartOfflineStorageScrubResponse {
   OfflineMaintenanceStartDisposition disposition = 1;
   OfflineMaintenanceOperation operation = 2;
+  MaintenanceBusy busy = 3;
 }
 
 message GetOfflineMaintenanceOperationResponse {
@@ -679,6 +705,7 @@ enum ContractMigrationStartDisposition {
   CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_ACCEPTED = 2;
   CONTRACT_MIGRATION_START_DISPOSITION_TERMINAL = 3;
   CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_APPLIED = 4;
+  CONTRACT_MIGRATION_START_DISPOSITION_BUSY = 5;
 }
 
 enum ContractMigrationPhase {
@@ -774,6 +801,7 @@ message CheckContractMigrationRequest {
 message CheckContractMigrationResponse {
   ContractMigrationStartDisposition disposition = 1;
   ContractMigrationOperation operation = 2;
+  MaintenanceBusy busy = 3;
 }
 
 message ApplyContractMigrationRequest {
@@ -789,6 +817,7 @@ message ApplyContractMigrationRequest {
 message ApplyContractMigrationResponse {
   ContractMigrationStartDisposition disposition = 1;
   ContractMigrationOperation operation = 2;
+  MaintenanceBusy busy = 3;
 }
 
 message GetContractMigrationOperationRequest {
@@ -812,6 +841,7 @@ message PauseContractMigrationResponse {
   oneof result {
     Unit not_found = 1;
     ContractMigrationOperation found = 2;
+    MaintenanceBusy busy = 3;
   }
 }
 
@@ -824,6 +854,7 @@ message ResumeContractMigrationResponse {
   oneof result {
     Unit not_found = 1;
     ContractMigrationOperation found = 2;
+    MaintenanceBusy busy = 3;
   }
 }
 
@@ -836,6 +867,7 @@ message AbortContractMigrationResponse {
   oneof result {
     Unit not_found = 1;
     ContractMigrationOperation found = 2;
+    MaintenanceBusy busy = 3;
   }
 }
 

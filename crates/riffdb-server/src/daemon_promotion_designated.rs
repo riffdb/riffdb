@@ -140,6 +140,15 @@ pub(super) async fn drain_prepared_cutover(
         let _ = completion.send(None);
         return Ok(false);
     };
+    let storage = generation
+        .maintenance
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .storage();
+    let drain_custody = storage
+        .acquire_custody_async(riffdb_service::MaintenanceBusyV1::startup_or_recovery())
+        .await
+        .map_err(|()| DaemonError::MaintenanceDriver)?;
     // Take the follower offline so its `.redb` file lock is released before
     // committing `C` on the stage and renaming over the store.
     generation.lifecycle.stop();
@@ -175,6 +184,7 @@ pub(super) async fn drain_prepared_cutover(
     })
     .await
     .map_err(|_| DaemonError::MaintenanceDriver)?;
+    drop(drain_custody);
 
     // Restart the follower over the store (now at `C` with marker retained ->
     // silent-at-`C`, refusing all application reads until designated and held).
@@ -232,7 +242,7 @@ pub(super) async fn run(
         .iter()
         .find(|db| db.alias() == &generation.alias)
         .ok_or(DaemonError::MaintenanceDriver)?;
-    let Some(admitted) = admit(config, generation, database, designated)? else {
+    let Some(admitted) = admit(config, generation, database, designated).await? else {
         let _ = completion.send(false);
         return Ok(false);
     };
@@ -240,6 +250,7 @@ pub(super) async fn run(
         mut attempt,
         evidence,
         prepared,
+        custody,
     } = admitted;
     let storage = generation
         .maintenance
@@ -267,11 +278,13 @@ pub(super) async fn run(
     match outcome {
         Ok(()) => {
             drop(frozen);
+            drop(custody);
             let _ = completion.send(true);
             Ok(true)
         }
         Err(failure) => {
             let uncertain = record_failure(&storage, &mut attempt, failure);
+            drop(custody);
             // From CutoverPending the frozen record is completed or
             // reconciled at restart before the plane serves a report.
             if let (Ok(true) | Err(_), Some(frozen)) = (&uncertain, frozen) {
@@ -406,6 +419,7 @@ struct Admitted {
     attempt: Receipt,
     evidence: DesignationFenceEvidenceV1,
     prepared: GenerationInputs,
+    custody: crate::maintenance_custody::MaintenanceCustodyGuard,
 }
 
 /// Builds the evidence at this follower's durable head, audits the attempt
@@ -413,7 +427,7 @@ struct Admitted {
 /// follower, evidence the designation does not describe, or another attempt
 /// not yet terminal (decision 6). A failed check fails the audited attempt
 /// closed with the follower intact.
-fn admit(
+async fn admit(
     config: &ServerConfig,
     generation: &mut MultiDatabaseGraph,
     database: &DatabaseConfig,
@@ -490,6 +504,10 @@ fn admit(
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .storage();
+    let custody = storage
+        .acquire_custody_async(riffdb_service::MaintenanceBusyV1::promotion(operation))
+        .await
+        .map_err(|()| DaemonError::MaintenanceDriver)?;
     let mut owner_slot = storage
         .write()
         .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -522,6 +540,7 @@ fn admit(
         attempt,
         evidence,
         prepared,
+        custody,
     }))
 }
 

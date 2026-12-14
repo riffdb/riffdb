@@ -464,14 +464,18 @@ artifacts, as `TERMINAL` or `ALREADY_ACCEPTED`, without waiting for a
 maintenance task.
 
 An online backup, storage scrub or restore preparation can report a terminal
-phase while it still holds the database for its last directory sync and
+phase while it still holds maintenance custody for its last directory sync and
 release. A new migration start that meets such a finished task waits up to 2
 seconds for its release. When several starts are waiting, one is admitted and
-each of the others receives the retryable `StorageUnavailable`. So does a start
-whose wait runs past 2 seconds, and a start that finds the server's few waiting
-places all taken. Retry it. A later release replaces this refusal with a busy
-response. A start never waits for a maintenance task whose receipt is not yet
-terminal.
+each of the others receives disposition `BUSY` with a `MaintenanceBusy` detail
+naming the conflicting holder and its operation ID (the CLI renders domain
+failure `maintenance_busy` with exit code `1`). A start whose wait runs past 2
+seconds, a start that finds the server's few waiting places all taken, or a
+start that conflicts with a nonterminal maintenance task, active migration,
+role change, or startup/recovery receives the same `BUSY` response without
+waiting. Poll the matching status operation until the holder is terminal, then
+repeat the start. A start never waits for a maintenance task whose receipt is
+not yet terminal.
 
 During a promotion, the node is not serving the promoted routes until its
 cutover and startup reconciliation finish. A status call on that node in that
@@ -894,15 +898,21 @@ deployed.
 
 `pause` and `abort` first stop the background migration worker and wait up to
 10 seconds for it. If the worker is in a step it cannot interrupt for that
-long, the call returns `STORAGE_UNAVAILABLE` and the receipt is unchanged; the
-request is not withdrawn. The worker records it when it next checks, so the
-operation becomes `Paused` (and can be resumed) or `Aborted` without another
-call, and repeating the call is safe. While such a request is pending, `resume`
-also returns `STORAGE_UNAVAILABLE`; retry it once the operation is `Paused`. A
-pending `abort` is never withdrawn or downgraded by a later `pause` or
-`resume`. The process-wide migration claim is
-released only once the receipt is terminal, so a new migration is refused
-until an abort has actually been recorded.
+long, the call returns the `busy` response (`MaintenanceBusy` naming
+`CONTRACT_MIGRATION` and the migration's operation ID; CLI domain failure
+`maintenance_busy`, exit code `1`) and the receipt is unchanged; the request is
+not withdrawn. The worker records it when it next checks, so the operation
+becomes `Paused` (and can be resumed) or `Aborted` without another call, and
+repeating the call is safe. While such a request is pending, `resume` also
+returns `busy` naming that migration; poll `migrate status` until the operation
+is `Paused` before retrying `resume`. A pending `abort` is never withdrawn or
+downgraded by a later `pause` or `resume`. The process-wide migration claim is
+released only once the receipt is terminal, so a new migration start receives
+`BUSY` naming that migration until an abort has actually been recorded.
+`pause`, `resume`, and `abort` proceed without contending with an online
+backup, online scrub, or online restore preparation; they return `busy` only
+when a role change, startup/recovery, an offline maintenance loan, or an
+unhonoured stop on the same migration conflicts.
 
 An aborted operation ends with phase `FAILED_CLOSED`, online phase `ABORTED`
 and failure class `OPERATOR_ABORTED` (`operator_aborted` in CLI output), which

@@ -1129,3 +1129,572 @@ async fn attach(
     };
     assert!(attached.attached_as_follower);
 }
+
+const DEMOTION_WAITING_FOR_CUSTODY: &str = "reached.DemotionWaitingForCustody";
+
+// While a real daemon's online backup is held inside its artifact build,
+// Pause, Resume and Abort of an earlier migration return what they return for
+// its terminal state, and Abort of an absent/unknown operation returns
+// not_found (or authorization_denied for an unknown exact ID, matching idle);
+// none returns StorageUnavailable or Busy.
+// req: MSC-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controls_during_an_online_backup_return_terminal_or_not_found_never_unavailable() {
+    let mut held = HeldBackup::start("controls-during-backup", 0x61).await;
+
+    // Baseline while idle: Pause, Resume, and Abort of the completed migration
+    // each return Found(Complete/Succeeded), and Abort of an unknown exact ID
+    // returns AuthorizationDenied (no receipt lineage to authorize against).
+    let idle_pause = held
+        .client
+        .pause_contract_migration(
+            v1::PauseContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: held.migration.as_bytes().to_vec(),
+            },
+            &held.app,
+        )
+        .await
+        .expect("idle Pause of completed migration");
+    let idle_resume = held
+        .client
+        .resume_contract_migration(
+            v1::ResumeContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: held.migration.as_bytes().to_vec(),
+            },
+            &held.app,
+        )
+        .await
+        .expect("idle Resume of completed migration");
+    let idle_abort = held
+        .client
+        .abort_contract_migration(
+            v1::AbortContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: held.migration.as_bytes().to_vec(),
+            },
+            &held.app,
+        )
+        .await
+        .expect("idle Abort of completed migration");
+    let unknown_id = operation_id(0x6F).as_bytes().to_vec();
+    let idle_unknown_abort = held
+        .client
+        .abort_contract_migration(
+            v1::AbortContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: unknown_id.clone(),
+            },
+            &held.app,
+        )
+        .await
+        .expect_err("idle Abort of unknown exact ID returns AuthorizationDenied")
+        .public_error()
+        .map(|error| error.kind());
+    assert_eq!(
+        idle_unknown_abort,
+        Some(PublicErrorKind::AuthorizationDenied)
+    );
+
+    // Now hold an online backup inside its artifact build and repeat every control.
+    let mut held = held.hold_backup().await;
+
+    let during_pause = tokio::time::timeout(
+        RPC_TIMEOUT,
+        held.client.pause_contract_migration(
+            v1::PauseContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: held.migration.as_bytes().to_vec(),
+            },
+            &held.app,
+        ),
+    )
+    .await
+    .expect("Pause answers during held online backup")
+    .expect("Pause must not return StorageUnavailable during online backup");
+    assert_eq!(during_pause.result, idle_pause.result);
+    assert!(matches!(
+        during_pause.result,
+        Some(v1::pause_contract_migration_response::Result::Found(ref op))
+            if op.phase == v1::ContractMigrationPhase::Succeeded as i32
+                && op.online_phase == v1::OnlineContractMigrationPhase::Complete as i32
+    ));
+
+    let during_resume = tokio::time::timeout(
+        RPC_TIMEOUT,
+        held.client.resume_contract_migration(
+            v1::ResumeContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: held.migration.as_bytes().to_vec(),
+            },
+            &held.app,
+        ),
+    )
+    .await
+    .expect("Resume answers during held online backup")
+    .expect("Resume must not return StorageUnavailable during online backup");
+    assert_eq!(during_resume.result, idle_resume.result);
+    assert!(matches!(
+        during_resume.result,
+        Some(v1::resume_contract_migration_response::Result::Found(ref op))
+            if op.phase == v1::ContractMigrationPhase::Succeeded as i32
+                && op.online_phase == v1::OnlineContractMigrationPhase::Complete as i32
+    ));
+
+    let during_abort = tokio::time::timeout(
+        RPC_TIMEOUT,
+        held.client.abort_contract_migration(
+            v1::AbortContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: held.migration.as_bytes().to_vec(),
+            },
+            &held.app,
+        ),
+    )
+    .await
+    .expect("Abort answers during held online backup")
+    .expect("Abort must not return StorageUnavailable during online backup");
+    assert_eq!(during_abort.result, idle_abort.result);
+    assert!(matches!(
+        during_abort.result,
+        Some(v1::abort_contract_migration_response::Result::Found(ref op))
+            if op.phase == v1::ContractMigrationPhase::Succeeded as i32
+                && op.online_phase == v1::OnlineContractMigrationPhase::Complete as i32
+    ));
+
+    let during_unknown_abort = tokio::time::timeout(
+        RPC_TIMEOUT,
+        held.client.abort_contract_migration(
+            v1::AbortContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: unknown_id,
+            },
+            &held.app,
+        ),
+    )
+    .await
+    .expect("Abort of unknown exact ID answers during held online backup")
+    .expect_err("Abort of unknown exact ID matches idle authorization refusal")
+    .public_error()
+    .map(|error| error.kind());
+    assert_eq!(during_unknown_abort, idle_unknown_abort);
+
+    held.release_and_finish().await;
+
+    // On a database with no prior migration, Abort with an absent selector
+    // returns NotFound while an online backup is held inside its artifact build.
+    let fixture = ClusterFixture::new("controls-not-found-during-backup");
+    let hold_dir = fixture.root.path().join("status-holds");
+    let cutover_dir = fixture.root.path().join("cutover-barriers");
+    fs::create_dir_all(&hold_dir).expect("create hold dir");
+    fs::create_dir_all(&cutover_dir).expect("create cutover dir");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin) = fixture.seed_primary_bootstrap();
+    let hold = hold_dir.to_str().expect("hold dir path").to_owned();
+    let mut primary = fixture.start_cutover_fixture(
+        &cutover_dir,
+        &[("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR", hold.as_str())],
+    );
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+    let (parent, candidate, _) = gate_a_artifacts();
+    let app = create_union_capability(
+        &mut client,
+        &admin,
+        GATE_A_LINEAGE,
+        &parent,
+        &candidate,
+        0x62,
+    )
+    .await;
+    let backup_op = next_request_id();
+    let started = client
+        .create_offline_backup(create_backup(&backup_op, "not-found-held-backup"), &admin)
+        .await
+        .expect("online backup accepted");
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&hold_dir, BACKUP_HELD).await;
+
+    let not_found_abort = tokio::time::timeout(
+        RPC_TIMEOUT,
+        client.abort_contract_migration(
+            v1::AbortContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: Vec::new(),
+            },
+            &app,
+        ),
+    )
+    .await
+    .expect("Abort of absent operation answers during held online backup")
+    .expect("Abort must return NotFound, never StorageUnavailable");
+    assert!(
+        matches!(
+            not_found_abort.result,
+            Some(v1::abort_contract_migration_response::Result::NotFound(_))
+        ),
+        "expected NotFound during held backup, got {not_found_abort:?}"
+    );
+
+    release_barrier_file(&hold_dir, BACKUP_RELEASE);
+    wait_for_succeeded(&mut client, &admin, &backup_op, false).await;
+    drop(client);
+    fixture.stop(&mut primary);
+}
+
+// While an online backup is held inside its artifact build, CreateOfflineBackup,
+// StartOfflineStorageScrub, and ApplyContractMigration under new operation IDs
+// each return BUSY naming holder ONLINE_BACKUP and the backup's operation ID,
+// and a repeat of the backup's own start returns ALREADY_ACCEPTED.
+// req: MSC-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_starts_during_an_online_backup_return_busy_naming_the_backup() {
+    let fixture = ClusterFixture::new("starts-busy-during-backup");
+    let hold_dir = fixture.root.path().join("status-holds");
+    let cutover_dir = fixture.root.path().join("cutover-barriers");
+    fs::create_dir_all(&hold_dir).expect("create hold dir");
+    fs::create_dir_all(&cutover_dir).expect("create cutover dir");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin) = fixture.seed_primary_bootstrap();
+    let hold = hold_dir.to_str().expect("hold dir path").to_owned();
+    let mut primary = fixture.start_cutover_fixture(
+        &cutover_dir,
+        &[("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR", hold.as_str())],
+    );
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+    let (parent, candidate, artifacts) = gate_a_artifacts();
+    let app = create_union_capability(
+        &mut client,
+        &admin,
+        GATE_A_LINEAGE,
+        &parent,
+        &candidate,
+        0x71,
+    )
+    .await;
+    for id in 1..=5_u64 {
+        exec_save_row(&mut client, &app, Some(1), id, id as i64).await;
+    }
+
+    let backup_op = next_request_id();
+    let started = client
+        .create_offline_backup(create_backup(&backup_op, "busy-held-backup"), &admin)
+        .await
+        .expect("online backup accepted");
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&hold_dir, BACKUP_HELD).await;
+
+    // 1. Conflicting CreateOfflineBackup under a new operation ID -> BUSY.
+    let second_backup = tokio::time::timeout(
+        RPC_TIMEOUT,
+        client.create_offline_backup(
+            create_backup(&next_request_id(), "conflicting-backup"),
+            &admin,
+        ),
+    )
+    .await
+    .expect("conflicting CreateOfflineBackup answers without waiting")
+    .expect("conflicting CreateOfflineBackup returns typed BUSY, not StorageUnavailable");
+    assert_eq!(
+        second_backup.disposition,
+        v1::OfflineMaintenanceStartDisposition::Busy as i32
+    );
+    assert!(second_backup.operation.is_none(), "{second_backup:?}");
+    let busy = second_backup.busy.expect("MaintenanceBusy payload");
+    assert_eq!(busy.holder, v1::MaintenanceHolderKind::OnlineBackup as i32);
+    assert_eq!(busy.holder_operation_id, backup_op);
+
+    // 2. Conflicting StartOfflineStorageScrub under a new operation ID -> BUSY.
+    let scrub = tokio::time::timeout(
+        RPC_TIMEOUT,
+        client.start_offline_storage_scrub(start_scrub(&next_request_id()), &admin),
+    )
+    .await
+    .expect("conflicting StartOfflineStorageScrub answers without waiting")
+    .expect("conflicting StartOfflineStorageScrub returns typed BUSY, not StorageUnavailable");
+    assert_eq!(
+        scrub.disposition,
+        v1::OfflineMaintenanceStartDisposition::Busy as i32
+    );
+    assert!(scrub.operation.is_none(), "{scrub:?}");
+    let busy = scrub.busy.expect("MaintenanceBusy payload");
+    assert_eq!(busy.holder, v1::MaintenanceHolderKind::OnlineBackup as i32);
+    assert_eq!(busy.holder_operation_id, backup_op);
+
+    // 3. Conflicting ApplyContractMigration under a new operation ID -> BUSY.
+    let mig_op = operation_id(0x72);
+    let migration = tokio::time::timeout(
+        RPC_TIMEOUT,
+        client.apply_contract_migration(online_apply(&artifacts, mig_op), &app),
+    )
+    .await
+    .expect("conflicting ApplyContractMigration answers without waiting")
+    .expect("conflicting ApplyContractMigration returns typed BUSY, not StorageUnavailable");
+    assert_eq!(
+        migration.disposition,
+        v1::ContractMigrationStartDisposition::Busy as i32
+    );
+    assert!(migration.operation.is_none(), "{migration:?}");
+    let busy = migration.busy.expect("MaintenanceBusy payload");
+    assert_eq!(busy.holder, v1::MaintenanceHolderKind::OnlineBackup as i32);
+    assert_eq!(busy.holder_operation_id, backup_op);
+
+    // 4. Repeat of the backup's own start -> ALREADY_ACCEPTED (never BUSY).
+    let repeat = tokio::time::timeout(
+        RPC_TIMEOUT,
+        client.create_offline_backup(create_backup(&backup_op, "busy-held-backup"), &admin),
+    )
+    .await
+    .expect("repeat of held backup answers without waiting")
+    .expect("repeat of held backup returns ALREADY_ACCEPTED");
+    assert_eq!(
+        repeat.disposition,
+        v1::OfflineMaintenanceStartDisposition::AlreadyAccepted as i32
+    );
+    assert!(repeat.busy.is_none(), "{repeat:?}");
+    let op = repeat.operation.expect("repeat carries operation");
+    assert_eq!(op.operation_id, backup_op);
+
+    release_barrier_file(&hold_dir, BACKUP_RELEASE);
+    wait_for_succeeded(&mut client, &admin, &backup_op, false).await;
+    drop(client);
+    fixture.stop(&mut primary);
+}
+
+// On a real primary whose online backup is held inside its artifact build, a
+// switchover's demotion is not applied until the backup's receipt is terminal;
+// the published backup manifest names the pre-demotion lineage and frontier,
+// and the demotion then completes.
+// req: MSC-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn demotion_waits_for_an_online_backup_artifact_and_never_interleaves() {
+    let fixture = ClusterFixture::new("demotion-waits-for-backup");
+    let hold_dir = fixture.root.path().join("status-holds");
+    let cutover_dir = fixture.root.path().join("cutover-barriers");
+    fs::create_dir_all(&hold_dir).expect("create hold dir");
+    fs::create_dir_all(&cutover_dir).expect("create cutover dir");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (lineage, admin) = fixture.seed_primary_bootstrap();
+    let hold = hold_dir.to_str().expect("hold dir path").to_owned();
+    let mut a = fixture.start_cutover_fixture(
+        &cutover_dir,
+        &[("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR", hold.as_str())],
+    );
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+    let replication = fixture
+        .create_replication_capability(&mut client, &admin)
+        .await;
+    let fence = super::promotion_mid_backfill::create_fence_capability(&mut client, &admin).await;
+    let (parent, candidate, _) = gate_a_artifacts();
+    let app = create_union_capability(
+        &mut client,
+        &admin,
+        GATE_A_LINEAGE,
+        &parent,
+        &candidate,
+        0x81,
+    )
+    .await;
+    for id in 1..=20_u64 {
+        exec_save_row(&mut client, &app, Some(1), id, id as i64).await;
+    }
+    let first = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let generation = register_on(&mut client, &admin, first.clone()).await;
+    fixture.configure_follower(lineage, &replication);
+    let mut b = fixture.start("follower", Some("follower"));
+    let mut follower_client = fixture.client("follower").await;
+    wait_until_entity_present(&mut follower_client, &app, 1, 20, &[2]).await;
+    drop(follower_client);
+
+    // Start an online backup on primary A and hold it inside OnlineBackupArtifactBuild.
+    let backup_op = next_request_id();
+    let backup_name = "backup-before-demotion";
+    let started = client
+        .create_offline_backup(create_backup(&backup_op, backup_name), &admin)
+        .await
+        .expect("online backup accepted");
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&hold_dir, BACKUP_HELD).await;
+
+    // Issue Phase 1 demotion (PrepareHandoff) concurrently while the backup is held.
+    let prepare_request = v1::DemotePrimaryToFollowerRequest {
+        request_id: next_request_id(),
+        fence_operation_id: next_request_id(),
+        target: Some(first.clone()),
+        registration_generation: generation,
+        ..Default::default()
+    };
+    let demote_task = {
+        let mut demote_client = fixture.client("primary").await;
+        let fence = fence.clone();
+        let req = prepare_request.clone();
+        tokio::spawn(async move { demote_client.demote_primary_to_follower(req, &fence).await })
+    };
+
+    // Wait deterministically until demotion reaches the custody wait.
+    wait_for_barrier_file(&hold_dir, DEMOTION_WAITING_FOR_CUSTODY).await;
+
+    // While the backup is still held:
+    // 1. Demotion must not have finished or fenced the primary.
+    assert!(
+        !demote_task.is_finished(),
+        "demotion must wait for online backup custody instead of interleaving"
+    );
+    // 2. The backup receipt is still non-terminal (Offline).
+    let during_backup = maintenance_status(&mut client, &admin, &backup_op)
+        .await
+        .expect("backup status answers while demotion waits")
+        .expect("backup receipt present");
+    assert_eq!(
+        during_backup.phase,
+        v1::OfflineMaintenancePhase::Offline as i32,
+        "backup must still be non-terminal before release"
+    );
+    // 3. Primary writes still succeed (PrimaryFence has not run yet).
+    exec_save_row(&mut client, &app, Some(1), 21, 21).await;
+
+    // Release the backup; it builds its MVCC snapshot on the pre-demotion
+    // lineage, publishes its terminal receipt, and releases custody so the
+    // waiting demotion proceeds.
+    release_barrier_file(&hold_dir, BACKUP_RELEASE);
+    let handoff = match tokio::time::timeout(STARTUP_TIMEOUT, demote_task)
+        .await
+        .expect("demotion completes after backup releases custody")
+        .expect("demotion task joined")
+        .expect("demotion Phase 1 succeeds")
+        .result
+    {
+        Some(v1::demote_primary_to_follower_response::Result::Receipt(receipt)) => receipt,
+        other => panic!("expected demotion handoff receipt, got {other:?}"),
+    };
+    assert!(!handoff.attached_as_follower);
+
+    // The backup receipt must already be terminal Succeeded once demotion ran.
+    let completed_backup = maintenance_status(&mut client, &admin, &backup_op)
+        .await
+        .expect("backup status after demotion")
+        .expect("backup receipt present");
+    assert_eq!(
+        completed_backup.phase,
+        v1::OfflineMaintenancePhase::Succeeded as i32
+    );
+
+    // Complete the switchover: promote B to epoch 2 and attach A as follower.
+    let promoted = fixture
+        .client("follower")
+        .await
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: next_request_id(),
+                operation_id: next_request_id(),
+                fence_operation_id: prepare_request.fence_operation_id.clone(),
+                target: Some(first.clone()),
+                registration_generation: generation,
+                lossless_switchover: true,
+                accept_cutover_loss_operation_id: Vec::new(),
+            },
+            &admin,
+        )
+        .await
+        .expect("lossless promotion of B")
+        .receipt
+        .expect("promotion receipt");
+    assert_eq!(
+        promoted.leadership_epoch,
+        lineage.leadership_epoch().get() + 1
+    );
+    let reattached = v1::ReplicationFollowerTarget {
+        leadership_epoch: promoted.leadership_epoch,
+        hold_id: vec![2; 16],
+        ..first
+    };
+    let _ = register_on(
+        &mut fixture.client("follower").await,
+        &admin,
+        reattached.clone(),
+    )
+    .await;
+    attach(
+        &fixture,
+        "primary",
+        "follower",
+        &fence,
+        &(prepare_request, promoted),
+        &reattached,
+    )
+    .await;
+
+    drop(client);
+    fixture.stop(&mut a);
+    fixture.stop(&mut b);
+
+    // Verify the published backup manifest names the pre-demotion lineage and
+    // frontier (and does not contain the post-demotion lineage or PrimaryFence).
+    let (maint, _) =
+        RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
+            .expect("open maintenance storage on demoted node");
+    let backup_name_v1 = BackupNameV1::new(backup_name).expect("backup name");
+    let stage = maint
+        .stage_recovery_restore_candidate(
+            riffdb_types::OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(
+                9, [0x89; 10],
+            )
+            .expect("stage op id"),
+            &backup_name_v1,
+            startup_inputs(),
+        )
+        .expect("stage and verify published backup manifest");
+    let manifest = stage.manifest();
+    assert_eq!(manifest.database_id(), lineage.database_id());
+    assert_eq!(
+        manifest.history_incarnation(),
+        Some(lineage.history_incarnation())
+    );
+    assert_eq!(
+        manifest.last_commit_sequence(),
+        riffdb_types::CommitSequence::new(21),
+        "backup manifest must name the exact pre-demotion application frontier"
+    );
+    let backup_ports = open_primary_ports(stage.staged_database_file());
+    let backup_history = backup_ports
+        .read_current_history_state_v3()
+        .expect("read backup changelog history state");
+    drop(backup_ports);
+    stage.discard().expect("discard verified stage");
+
+    assert_eq!(
+        backup_history.lineage(),
+        lineage,
+        "published backup must belong to the pre-demotion lineage (epoch 1)"
+    );
+    let handoff_seq = handoff
+        .handoff_position
+        .as_ref()
+        .expect("handoff position")
+        .transaction_sequence;
+    assert!(
+        backup_history.tail().sequence().get() < handoff_seq,
+        "published backup tail ({}) must precede the demotion PrimaryFence ({handoff_seq})",
+        backup_history.tail().sequence().get()
+    );
+}

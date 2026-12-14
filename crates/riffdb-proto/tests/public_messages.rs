@@ -2442,8 +2442,61 @@ fn offline_maintenance_identity_phase_and_exchange_are_closed() {
     let response = v1::CreateOfflineBackupResponse {
         disposition: v1::OfflineMaintenanceStartDisposition::Accepted as i32,
         operation: Some(operation.clone()),
+        busy: None,
     };
     validate_create_offline_backup_exchange(&request, &response).expect("exact create exchange");
+
+    let busy_response = v1::CreateOfflineBackupResponse {
+        disposition: v1::OfflineMaintenanceStartDisposition::Busy as i32,
+        operation: None,
+        busy: Some(v1::MaintenanceBusy {
+            holder: v1::MaintenanceHolderKind::OnlineBackup as i32,
+            holder_operation_id: uuid_v7(),
+        }),
+    };
+    validate_create_offline_backup_exchange(&request, &busy_response)
+        .expect("busy start carries holder without operation");
+    assert_eq!(
+        validate_public_message(&v1::CreateOfflineBackupResponse {
+            disposition: v1::OfflineMaintenanceStartDisposition::Busy as i32,
+            operation: Some(operation.clone()),
+            busy: busy_response.busy.clone(),
+        }),
+        Err(PublicWireError::InconsistentFields)
+    );
+    assert_eq!(
+        validate_public_message(&v1::CreateOfflineBackupResponse {
+            disposition: v1::OfflineMaintenanceStartDisposition::Busy as i32,
+            operation: None,
+            busy: Some(v1::MaintenanceBusy {
+                holder: v1::MaintenanceHolderKind::StartupOrRecovery as i32,
+                holder_operation_id: uuid_v7(),
+            }),
+        }),
+        Err(PublicWireError::InconsistentFields)
+    );
+    assert_eq!(
+        validate_public_message(&v1::CreateOfflineBackupResponse {
+            disposition: v1::OfflineMaintenanceStartDisposition::Busy as i32,
+            operation: None,
+            busy: Some(v1::MaintenanceBusy {
+                holder: v1::MaintenanceHolderKind::StartupOrRecovery as i32,
+                holder_operation_id: Vec::new(),
+            }),
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        validate_public_message(&v1::CreateOfflineBackupResponse {
+            disposition: v1::OfflineMaintenanceStartDisposition::Busy as i32,
+            operation: None,
+            busy: Some(v1::MaintenanceBusy {
+                holder: v1::MaintenanceHolderKind::OnlineBackup as i32,
+                holder_operation_id: Vec::new(),
+            }),
+        }),
+        Err(PublicWireError::InvalidIdentity)
+    );
 
     let mut terminal_nonterminal = response.clone();
     terminal_nonterminal.disposition = v1::OfflineMaintenanceStartDisposition::Terminal as i32;
@@ -2458,6 +2511,7 @@ fn offline_maintenance_identity_phase_and_exchange_are_closed() {
         validate_public_message(&v1::CreateOfflineBackupResponse {
             disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
             operation: Some(failed_without_class),
+            busy: None,
         }),
         Err(PublicWireError::InconsistentFields)
     );
@@ -2499,6 +2553,7 @@ fn offline_maintenance_identity_phase_and_exchange_are_closed() {
         &v1::RestoreOfflineBackupResponse {
             disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
             operation: Some(restore_operation.clone()),
+            busy: None,
         },
     )
     .expect("exact restore exchange");

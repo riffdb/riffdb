@@ -126,7 +126,7 @@ report an earlier phase than one seen before the restart. The operation resumes
 from its durable receipt, and its status moves forward again from there.
 
 `backup operation` can report a terminal phase while the task that wrote it
-still holds the database for its last directory sync and release.
+still holds maintenance custody for its last directory sync and release.
 
 - Repeating the same operation ID (the same `backup create`, `backup restore`,
   archive restore, `backup retire`, storage scrub, `ApplyContractMigration` or
@@ -138,12 +138,20 @@ still holds the database for its last directory sync and release.
   finished task waits up to 2 seconds for its release. When one start is
   waiting, it is then admitted.
 - When several starts are waiting, one is admitted and each of the others
-  receives the retryable `StorageUnavailable`. So does a start whose wait runs
-  past 2 seconds, and a start that finds the server's few waiting places all
-  taken. Retry it. A later release replaces this refusal with a busy response.
+  receives disposition `BUSY` with a `MaintenanceBusy` payload naming the
+  conflicting holder kind (`ONLINE_BACKUP`, `ONLINE_SCRUB`, `ONLINE_RESTORE`,
+  `OFFLINE_MAINTENANCE`, `CONTRACT_MIGRATION`, `PROMOTION`, `DEMOTION`, or
+  `STARTUP_OR_RECOVERY`) and its `holder_operation_id` (empty only for
+  `STARTUP_OR_RECOVERY`). A start whose wait runs past 2 seconds, a start that
+  finds the server's few waiting places all taken, or a start that conflicts
+  with any active custody holder or nonterminal operation receives the same
+  `BUSY` response without waiting. The CLI renders `BUSY` as domain failure
+  `maintenance_busy` (exit code `1`), naming the holder and its operation ID.
+  Poll the matching status operation until the holder is terminal, then repeat
+  the start; `StorageUnavailable` is reserved for real I/O failures.
 - A start never waits for a task whose receipt is not yet terminal.
 - Every other administrative request that writes maintenance state follows
-  the same rule. `riffdb follower acknowledge-receipt-loss`
+  the same bounded-wait rule. `riffdb follower acknowledge-receipt-loss`
   (`AcknowledgePromotionReceiptLoss`) waits up to 2 seconds for a finished
   task's release, shares the same waiting places, and returns the retryable
   `StorageUnavailable` past the wait or when every place is taken. It never

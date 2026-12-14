@@ -5235,9 +5235,25 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
             &v1::CreateOfflineBackupResponse {
                 disposition: disposition as i32,
                 operation: Some(create_operation.clone()),
+                busy: None,
             },
         );
     }
+    append_client_vector(
+        &mut output,
+        "AdminService.CreateOfflineBackup",
+        "response",
+        "busy",
+        "riffdb.v1.CreateOfflineBackupResponse",
+        &v1::CreateOfflineBackupResponse {
+            disposition: v1::OfflineMaintenanceStartDisposition::Busy as i32,
+            operation: None,
+            busy: Some(v1::MaintenanceBusy {
+                holder: v1::MaintenanceHolderKind::OnlineBackup as i32,
+                holder_operation_id: public_request_id(),
+            }),
+        },
+    );
 
     let restore_operation = public_maintenance_operation(
         OfflineMaintenanceOperationKind::RestoreBackup,
@@ -5283,6 +5299,7 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
         &v1::RestoreOfflineBackupResponse {
             disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
             operation: Some(restore_operation.clone()),
+            busy: None,
         },
     );
 
@@ -5346,6 +5363,7 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
             &v1::RestoreArchivedBackupResponse {
                 disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
                 operation: Some(operation),
+                busy: None,
             },
         );
     }
@@ -8160,6 +8178,7 @@ fn response_charge_candidate(
             v1::CreateOfflineBackupResponse {
                 disposition: disposition as i32,
                 operation: Some(response_charge_offline_maintenance_operation(shape)?),
+                busy: None,
             }
             .encode_to_vec()
         }

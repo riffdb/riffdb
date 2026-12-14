@@ -400,7 +400,11 @@ async fn start_create_backup(
         }
     };
     let result = await_start_result(&service, &context, receipt).await?;
-    if !observation_matches_create(result.operation(), &expected) {
+    if result.disposition() != crate::OfflineMaintenanceStartDisposition::Busy
+        && !result
+            .operation()
+            .is_some_and(|op| observation_matches_create(op, &expected))
+    {
         return Err(service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity));
     }
     ensure_response_budget(&result)?;
@@ -456,7 +460,11 @@ async fn start_restore_backup(
         }
     };
     let result = await_start_result(&service, &context, receipt).await?;
-    if !observation_matches_restore(result.operation(), &expected) {
+    if result.disposition() != crate::OfflineMaintenanceStartDisposition::Busy
+        && !result
+            .operation()
+            .is_some_and(|op| observation_matches_restore(op, &expected))
+    {
         return Err(service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity));
     }
     ensure_response_budget(&result)?;
@@ -508,7 +516,11 @@ async fn start_retire_backup(
         }
     };
     let result = await_start_result(&service, &context, receipt).await?;
-    if !observation_matches_retire(result.operation(), &expected) {
+    if result.disposition() != crate::OfflineMaintenanceStartDisposition::Busy
+        && !result
+            .operation()
+            .is_some_and(|op| observation_matches_retire(op, &expected))
+    {
         return Err(service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity));
     }
     ensure_response_budget(&result)?;
@@ -558,7 +570,11 @@ async fn start_storage_scrub(
         }
     };
     let result = await_start_result(&service, &context, receipt).await?;
-    if !observation_matches_storage_scrub(result.operation(), &expected) {
+    if result.disposition() != crate::OfflineMaintenanceStartDisposition::Busy
+        && !result
+            .operation()
+            .is_some_and(|op| observation_matches_storage_scrub(op, &expected))
+    {
         return Err(service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity));
     }
     ensure_response_budget(&result)?;
@@ -684,12 +700,19 @@ async fn start_restore_retry(
     .await
     {
         Ok(Ok(Ok(result))) => result,
+        Ok(Ok(Err(OfflineMaintenanceStartPortError::Busy(busy)))) => {
+            OfflineMaintenanceStartResult::busy_result(busy)
+        }
         Ok(Ok(Err(error))) => return Err(restore_retry_port_failure(&service, error)),
         Ok(Err(PortDriverStopped)) | Err(_) => {
             return Err(post_submit_start_uncertainty());
         }
     };
-    if !observation_matches_restore(result.operation(), &expected) {
+    if result.disposition() != crate::OfflineMaintenanceStartDisposition::Busy
+        && !result
+            .operation()
+            .is_some_and(|op| observation_matches_restore(op, &expected))
+    {
         return Err(restore_retry_internal_failure(
             &service,
             MaintenanceInternalDefect::LowerIntegrity,
@@ -739,7 +762,11 @@ async fn start_recovery_restore(
                 return Err(post_submit_start_uncertainty());
             }
         };
-    if !observation_matches_restore(result.operation(), &expected) {
+    if result.disposition() != crate::OfflineMaintenanceStartDisposition::Busy
+        && !result
+            .operation()
+            .is_some_and(|op| observation_matches_restore(op, &expected))
+    {
         return Err(recovery_internal_failure(
             &service,
             MaintenanceInternalDefect::LowerIntegrity,
@@ -844,6 +871,9 @@ async fn await_start_result(
     .await
     {
         Ok(Ok(Ok(result))) => Ok(result),
+        Ok(Ok(Err(OfflineMaintenanceStartPortError::Busy(busy)))) => {
+            Ok(OfflineMaintenanceStartResult::busy_result(busy))
+        }
         Ok(Ok(Err(error))) => Err(start_port_failure(service, error)),
         Ok(Err(PortDriverStopped)) | Err(_) => Err(post_submit_start_uncertainty()),
     }
@@ -940,6 +970,9 @@ fn start_port_failure(
         }
         OfflineMaintenanceStartPortError::ArchiveNameNotConfigured => {
             archive_name_refusal_failure()
+        }
+        OfflineMaintenanceStartPortError::Busy(_) => {
+            service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity)
         }
     }
 }
@@ -1066,6 +1099,9 @@ fn restore_retry_port_failure(
         OfflineMaintenanceStartPortError::ArchiveNameNotConfigured => {
             archive_name_refusal_failure()
         }
+        OfflineMaintenanceStartPortError::Busy(_) => {
+            restore_retry_internal_failure(service, MaintenanceInternalDefect::LowerIntegrity)
+        }
     }
 }
 
@@ -1178,7 +1214,8 @@ mod tests {
             observation,
         )
         .expect("result");
-        assert!(observation_matches_create(result.operation(), &create));
+        let observation = result.operation().expect("accepted observation");
+        assert!(observation_matches_create(observation, &create));
 
         let restore = RestoreOfflineBackupRequest::new(
             operation_id(),
@@ -1186,7 +1223,7 @@ mod tests {
             OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
         )
         .expect("request");
-        assert!(!observation_matches_restore(result.operation(), &restore));
+        assert!(!observation_matches_restore(observation, &restore));
     }
 
     #[test]

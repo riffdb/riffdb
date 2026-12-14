@@ -541,6 +541,13 @@ pub struct ListPendingOutboxDeliveriesResponse {
     #[prost(message, optional, tag = "1")]
     pub page: ::core::option::Option<OutboxDeliveryPage>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MaintenanceBusy {
+    #[prost(enumeration = "MaintenanceHolderKind", tag = "1")]
+    pub holder: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub holder_operation_id: ::prost::alloc::vec::Vec<u8>,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OfflineMaintenanceFormatRefusal {
     #[prost(uint32, tag = "1")]
@@ -588,6 +595,8 @@ pub struct CreateOfflineBackupResponse {
     pub disposition: i32,
     #[prost(message, optional, tag = "2")]
     pub operation: ::core::option::Option<OfflineMaintenanceOperation>,
+    #[prost(message, optional, tag = "3")]
+    pub busy: ::core::option::Option<MaintenanceBusy>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RestoreOfflineBackupRequest {
@@ -606,6 +615,8 @@ pub struct RestoreOfflineBackupResponse {
     pub disposition: i32,
     #[prost(message, optional, tag = "2")]
     pub operation: ::core::option::Option<OfflineMaintenanceOperation>,
+    #[prost(message, optional, tag = "3")]
+    pub busy: ::core::option::Option<MaintenanceBusy>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RestoreArchivedBackupRequest {
@@ -628,6 +639,8 @@ pub struct RestoreArchivedBackupResponse {
     pub disposition: i32,
     #[prost(message, optional, tag = "2")]
     pub operation: ::core::option::Option<OfflineMaintenanceOperation>,
+    #[prost(message, optional, tag = "3")]
+    pub busy: ::core::option::Option<MaintenanceBusy>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ArchiveBackupFrontier {
@@ -660,6 +673,8 @@ pub struct RetireOfflineBackupResponse {
     pub disposition: i32,
     #[prost(message, optional, tag = "2")]
     pub operation: ::core::option::Option<OfflineMaintenanceOperation>,
+    #[prost(message, optional, tag = "3")]
+    pub busy: ::core::option::Option<MaintenanceBusy>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetOfflineMaintenanceOperationRequest {
@@ -681,6 +696,8 @@ pub struct StartOfflineStorageScrubResponse {
     pub disposition: i32,
     #[prost(message, optional, tag = "2")]
     pub operation: ::core::option::Option<OfflineMaintenanceOperation>,
+    #[prost(message, optional, tag = "3")]
+    pub busy: ::core::option::Option<MaintenanceBusy>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetOfflineMaintenanceOperationResponse {
@@ -763,6 +780,8 @@ pub struct CheckContractMigrationResponse {
     pub disposition: i32,
     #[prost(message, optional, tag = "2")]
     pub operation: ::core::option::Option<ContractMigrationOperation>,
+    #[prost(message, optional, tag = "3")]
+    pub busy: ::core::option::Option<MaintenanceBusy>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ApplyContractMigrationRequest {
@@ -787,6 +806,8 @@ pub struct ApplyContractMigrationResponse {
     pub disposition: i32,
     #[prost(message, optional, tag = "2")]
     pub operation: ::core::option::Option<ContractMigrationOperation>,
+    #[prost(message, optional, tag = "3")]
+    pub busy: ::core::option::Option<MaintenanceBusy>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetContractMigrationOperationRequest {
@@ -821,7 +842,7 @@ pub struct PauseContractMigrationRequest {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PauseContractMigrationResponse {
-    #[prost(oneof = "pause_contract_migration_response::Result", tags = "1, 2")]
+    #[prost(oneof = "pause_contract_migration_response::Result", tags = "1, 2, 3")]
     pub result: ::core::option::Option<pause_contract_migration_response::Result>,
 }
 /// Nested message and enum types in `PauseContractMigrationResponse`.
@@ -832,6 +853,8 @@ pub mod pause_contract_migration_response {
         NotFound(super::Unit),
         #[prost(message, tag = "2")]
         Found(super::ContractMigrationOperation),
+        #[prost(message, tag = "3")]
+        Busy(super::MaintenanceBusy),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -843,7 +866,7 @@ pub struct ResumeContractMigrationRequest {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ResumeContractMigrationResponse {
-    #[prost(oneof = "resume_contract_migration_response::Result", tags = "1, 2")]
+    #[prost(oneof = "resume_contract_migration_response::Result", tags = "1, 2, 3")]
     pub result: ::core::option::Option<resume_contract_migration_response::Result>,
 }
 /// Nested message and enum types in `ResumeContractMigrationResponse`.
@@ -854,6 +877,8 @@ pub mod resume_contract_migration_response {
         NotFound(super::Unit),
         #[prost(message, tag = "2")]
         Found(super::ContractMigrationOperation),
+        #[prost(message, tag = "3")]
+        Busy(super::MaintenanceBusy),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -865,7 +890,7 @@ pub struct AbortContractMigrationRequest {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AbortContractMigrationResponse {
-    #[prost(oneof = "abort_contract_migration_response::Result", tags = "1, 2")]
+    #[prost(oneof = "abort_contract_migration_response::Result", tags = "1, 2, 3")]
     pub result: ::core::option::Option<abort_contract_migration_response::Result>,
 }
 /// Nested message and enum types in `AbortContractMigrationResponse`.
@@ -876,6 +901,8 @@ pub mod abort_contract_migration_response {
         NotFound(super::Unit),
         #[prost(message, tag = "2")]
         Found(super::ContractMigrationOperation),
+        #[prost(message, tag = "3")]
+        Busy(super::MaintenanceBusy),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2179,11 +2206,63 @@ impl OfflineMaintenanceReplacementConfirmation {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
+pub enum MaintenanceHolderKind {
+    Unspecified = 0,
+    OnlineBackup = 1,
+    OnlineScrub = 2,
+    OnlineRestore = 3,
+    OfflineMaintenance = 4,
+    ContractMigration = 5,
+    Promotion = 6,
+    Demotion = 7,
+    StartupOrRecovery = 8,
+}
+impl MaintenanceHolderKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MAINTENANCE_HOLDER_KIND_UNSPECIFIED",
+            Self::OnlineBackup => "MAINTENANCE_HOLDER_KIND_ONLINE_BACKUP",
+            Self::OnlineScrub => "MAINTENANCE_HOLDER_KIND_ONLINE_SCRUB",
+            Self::OnlineRestore => "MAINTENANCE_HOLDER_KIND_ONLINE_RESTORE",
+            Self::OfflineMaintenance => "MAINTENANCE_HOLDER_KIND_OFFLINE_MAINTENANCE",
+            Self::ContractMigration => "MAINTENANCE_HOLDER_KIND_CONTRACT_MIGRATION",
+            Self::Promotion => "MAINTENANCE_HOLDER_KIND_PROMOTION",
+            Self::Demotion => "MAINTENANCE_HOLDER_KIND_DEMOTION",
+            Self::StartupOrRecovery => "MAINTENANCE_HOLDER_KIND_STARTUP_OR_RECOVERY",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MAINTENANCE_HOLDER_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "MAINTENANCE_HOLDER_KIND_ONLINE_BACKUP" => Some(Self::OnlineBackup),
+            "MAINTENANCE_HOLDER_KIND_ONLINE_SCRUB" => Some(Self::OnlineScrub),
+            "MAINTENANCE_HOLDER_KIND_ONLINE_RESTORE" => Some(Self::OnlineRestore),
+            "MAINTENANCE_HOLDER_KIND_OFFLINE_MAINTENANCE" => {
+                Some(Self::OfflineMaintenance)
+            }
+            "MAINTENANCE_HOLDER_KIND_CONTRACT_MIGRATION" => Some(Self::ContractMigration),
+            "MAINTENANCE_HOLDER_KIND_PROMOTION" => Some(Self::Promotion),
+            "MAINTENANCE_HOLDER_KIND_DEMOTION" => Some(Self::Demotion),
+            "MAINTENANCE_HOLDER_KIND_STARTUP_OR_RECOVERY" => {
+                Some(Self::StartupOrRecovery)
+            }
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
 pub enum OfflineMaintenanceStartDisposition {
     Unspecified = 0,
     Accepted = 1,
     AlreadyAccepted = 2,
     Terminal = 3,
+    Busy = 4,
 }
 impl OfflineMaintenanceStartDisposition {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2198,6 +2277,7 @@ impl OfflineMaintenanceStartDisposition {
                 "OFFLINE_MAINTENANCE_START_DISPOSITION_ALREADY_ACCEPTED"
             }
             Self::Terminal => "OFFLINE_MAINTENANCE_START_DISPOSITION_TERMINAL",
+            Self::Busy => "OFFLINE_MAINTENANCE_START_DISPOSITION_BUSY",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2211,6 +2291,7 @@ impl OfflineMaintenanceStartDisposition {
                 Some(Self::AlreadyAccepted)
             }
             "OFFLINE_MAINTENANCE_START_DISPOSITION_TERMINAL" => Some(Self::Terminal),
+            "OFFLINE_MAINTENANCE_START_DISPOSITION_BUSY" => Some(Self::Busy),
             _ => None,
         }
     }
@@ -2449,6 +2530,7 @@ pub enum ContractMigrationStartDisposition {
     AlreadyAccepted = 2,
     Terminal = 3,
     AlreadyApplied = 4,
+    Busy = 5,
 }
 impl ContractMigrationStartDisposition {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2466,6 +2548,7 @@ impl ContractMigrationStartDisposition {
             Self::AlreadyApplied => {
                 "CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_APPLIED"
             }
+            Self::Busy => "CONTRACT_MIGRATION_START_DISPOSITION_BUSY",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2480,6 +2563,7 @@ impl ContractMigrationStartDisposition {
             "CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_APPLIED" => {
                 Some(Self::AlreadyApplied)
             }
+            "CONTRACT_MIGRATION_START_DISPOSITION_BUSY" => Some(Self::Busy),
             _ => None,
         }
     }

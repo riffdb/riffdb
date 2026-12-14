@@ -63,10 +63,11 @@ fn archive_restore_conversion_retains_exact_frontier_and_bounds_maximum_width_va
         )
         .unwrap();
         let charge = result.service_response_charge_v1().unwrap();
-        let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
+        let (disposition, operation, busy) = offline_maintenance_start_result_to_proto(&result);
         let response = v1::RestoreArchivedBackupResponse {
             disposition,
             operation,
+            busy,
         };
         validate_restore_archived_backup_exchange(&wire, &response).unwrap();
         assert!(

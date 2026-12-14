@@ -92,7 +92,7 @@ use crate::output::{
     render_contract_migration_operation, render_contract_migration_start_with_notice,
     render_contract_migration_waited_terminal, render_contract_retire_before,
     render_contract_validation,
-    render_create_maintenance_start, render_entity, render_execution,
+    render_create_maintenance_start, render_entity, render_execution, render_maintenance_busy,
     render_follower_status, render_health, render_installation_observation,
     render_installation_start, render_maintenance_operation, render_normal_create, render_outcome,
     render_projection, render_restore_maintenance_start, render_retire_maintenance_start,
@@ -2454,6 +2454,7 @@ async fn migration_command(
                     identity,
                     response.disposition,
                     response.operation.as_ref(),
+                    response.busy.as_ref(),
                     breaking_cutover,
                 ),
                 Err(ClientError::OutcomeUnknown(_)) => {
@@ -2531,6 +2532,7 @@ async fn migration_command(
                     identity,
                     response.disposition,
                     response.operation.as_ref(),
+                    response.busy.as_ref(),
                     breaking_cutover,
                 ),
                 Err(ClientError::OutcomeUnknown(_)) => {
@@ -2623,6 +2625,7 @@ async fn migration_command(
                             return render_contract_migration_check_refused(
                                 response.disposition,
                                 response.operation.as_ref(),
+                                response.busy.as_ref(),
                                 breaking_cutover,
                             );
                         }
@@ -2653,11 +2656,14 @@ async fn migration_command(
                     if !wait_for_completion
                         || response.disposition
                             == v1::ContractMigrationStartDisposition::AlreadyApplied as i32
+                        || response.disposition
+                            == v1::ContractMigrationStartDisposition::Busy as i32
                     {
                         return render_contract_migration_start_with_notice(
                             identity,
                             response.disposition,
                             response.operation.as_ref(),
+                            response.busy.as_ref(),
                             breaking_cutover,
                         );
                     }
@@ -2723,6 +2729,7 @@ async fn migration_command(
                         Some(R::Found(op)) => {
                             render_contract_migration_control(identity, "paused", Some(op), false)
                         }
+                        Some(R::Busy(busy)) => render_maintenance_busy(identity, busy),
                         None => crate::output::rendering_failure(identity),
                     }
                 }
@@ -2751,6 +2758,7 @@ async fn migration_command(
                         Some(R::Found(op)) => {
                             render_contract_migration_control(identity, "resumed", Some(op), false)
                         }
+                        Some(R::Busy(busy)) => render_maintenance_busy(identity, busy),
                         None => crate::output::rendering_failure(identity),
                     }
                 }
@@ -2779,6 +2787,7 @@ async fn migration_command(
                         Some(R::Found(op)) => {
                             render_contract_migration_control(identity, "aborted", Some(op), false)
                         }
+                        Some(R::Busy(busy)) => render_maintenance_busy(identity, busy),
                         None => crate::output::rendering_failure(identity),
                     }
                 }
@@ -4857,6 +4866,15 @@ async fn apply_deployment_installation_migration(
     if response.disposition == v1::ContractMigrationStartDisposition::AlreadyApplied as i32 {
         return Ok(InstallationMigrationExecution::Complete);
     }
+    if response.disposition == v1::ContractMigrationStartDisposition::Busy as i32 {
+        return Err(render_contract_migration_start_with_notice(
+            identity,
+            response.disposition,
+            response.operation.as_ref(),
+            response.busy.as_ref(),
+            false,
+        ));
+    }
     let initial = classify_installation_migration_response(
         installation,
         operation_id,
@@ -4923,6 +4941,7 @@ async fn execute_inline_deploy_migration(
                     return Err(render_contract_migration_check_refused(
                         response.disposition,
                         response.operation.as_ref(),
+                        response.busy.as_ref(),
                         breaking_cutover,
                     ));
                 }
@@ -4967,6 +4986,15 @@ async fn execute_inline_deploy_migration(
             .and_then(|op| format_uuid(&op.operation_id))
             .unwrap_or_else(|| apply_operation_id.to_string());
         return Ok((resolved_id, breaking_cutover));
+    }
+    if response.disposition == v1::ContractMigrationStartDisposition::Busy as i32 {
+        return Err(render_contract_migration_start_with_notice(
+            identity,
+            response.disposition,
+            response.operation.as_ref(),
+            response.busy.as_ref(),
+            breaking_cutover,
+        ));
     }
     let final_op = wait_for_contract_migration_completion(
         client,

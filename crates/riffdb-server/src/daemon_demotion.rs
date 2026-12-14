@@ -53,6 +53,7 @@ pub(super) async fn execute_prepare_handoff(
     database: &DatabaseConfig,
     graph: &RunningProductionGraph,
     cutover_route: Option<&Arc<CutoverHoldRoute>>,
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     trigger: DemotionTrigger,
 ) {
     let DemotionTrigger {
@@ -78,6 +79,20 @@ pub(super) async fn execute_prepare_handoff(
             completion.complete(Err(PrimaryDemotionPortError::Unavailable));
             return;
         }
+    };
+
+    #[cfg(feature = "test-fixtures")]
+    crate::maintenance_status_probe::observe(
+        crate::maintenance_status_probe::MaintenanceStatusTestPoint::DemotionWaitingForCustody,
+    );
+    let Ok(_custody) = maintenance_storage
+        .acquire_custody_async(riffdb_service::MaintenanceBusyV1::demotion(
+            request.fence_operation_id(),
+        ))
+        .await
+    else {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return;
     };
 
     if let Some(route) = cutover_route {
@@ -623,13 +638,23 @@ pub(super) async fn run_multi(
         let Some(database) = config.databases().iter().find(|db| db.alias() == &db_alias) else {
             return Ok(false);
         };
-        let Some(graph) = generation.graph.as_ref() else {
+        let (Some(graph), Some(maintenance)) =
+            (generation.graph.as_ref(), generation.maintenance.as_ref())
+        else {
             trigger
                 .completion
                 .complete(Err(PrimaryDemotionPortError::Unavailable));
             return Ok(false);
         };
-        execute_prepare_handoff(database, graph, generation.cutover_route.as_ref(), trigger).await;
+        let maintenance_storage = maintenance.storage();
+        execute_prepare_handoff(
+            database,
+            graph,
+            generation.cutover_route.as_ref(),
+            &maintenance_storage,
+            trigger,
+        )
+        .await;
         return Ok(false);
     }
 
@@ -772,6 +797,17 @@ pub(super) async fn run_multi(
         &handoff_promotion_receipt,
     );
 
+    let Ok(demotion_custody) = maintenance
+        .storage()
+        .acquire_custody_async(riffdb_service::MaintenanceBusyV1::demotion(
+            request.fence_operation_id(),
+        ))
+        .await
+    else {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Ok(false);
+    };
+
     // Park and drain active transport routes before closing the primary graph.
     if let Some(cutover_route) = generation.cutover_route.as_ref() {
         cutover_route.gate().begin_hold();
@@ -898,6 +934,7 @@ pub(super) async fn run_multi(
         return Err(DaemonError::MaintenanceDriver);
     }
     let _ = remove_attachment_intent(database_snapshot.database_path(), database_snapshot.alias());
+    drop(demotion_custody);
 
     if let Some(db_mut) = config
         .databases_mut()
@@ -1140,6 +1177,17 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         &handoff_promotion_receipt,
     );
 
+    let Ok(demotion_custody) = maintenance
+        .storage()
+        .acquire_custody_async(riffdb_service::MaintenanceBusyV1::demotion(
+            request.fence_operation_id(),
+        ))
+        .await
+    else {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return Err(DaemonError::MaintenanceDriver);
+    };
+
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
     let _ = cutover_route.clear_active_for_swap();
@@ -1233,6 +1281,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
         return Err(DaemonError::MaintenanceDriver);
     }
     let _ = remove_attachment_intent(database_snapshot.database_path(), database_snapshot.alias());
+    drop(demotion_custody);
 
     follower_config.databases_mut()[0].set_follower_override(Some(source_cfg));
     follower_config.set_mode_override(crate::config::ServerMode::Follower);

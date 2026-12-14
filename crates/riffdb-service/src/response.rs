@@ -2002,13 +2002,33 @@ impl ServiceResponseCharge for OfflineMaintenanceOperationObservation {
     }
 }
 
+impl sealed::Sealed for crate::MaintenanceBusyV1 {}
+
+impl ServiceResponseCharge for crate::MaintenanceBusyV1 {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        let mut charge = ChargeAccumulator::message();
+        charge.fields(1)?;
+        if let Some(id) = self.holder_operation_id() {
+            charge.bytes(id.len())?;
+        }
+        Ok(charge.finish())
+    }
+}
+
 impl ServiceResponseCharge for OfflineMaintenanceStartResult {
     fn service_response_charge_v1(
         &self,
     ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
         let mut charge = ChargeAccumulator::message();
         charge.fields(1)?;
-        charge.nested(self.operation())?;
+        if let Some(operation) = self.operation() {
+            charge.nested(operation)?;
+        }
+        if let Some(busy) = self.busy() {
+            charge.nested(&busy)?;
+        }
         Ok(charge.finish())
     }
 }
@@ -2063,7 +2083,12 @@ impl ServiceResponseCharge for ContractMigrationStartResult {
     ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
         let mut charge = ChargeAccumulator::message();
         charge.fields(1)?;
-        charge.nested(self.operation())?;
+        if let Some(operation) = self.operation() {
+            charge.nested(operation)?;
+        }
+        if let Some(busy) = self.busy() {
+            charge.nested(&busy)?;
+        }
         Ok(charge.finish())
     }
 }
@@ -2087,8 +2112,10 @@ impl ServiceResponseCharge for ControlContractMigrationResult {
     ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
         let mut charge = ChargeAccumulator::message();
         charge.fields(1)?;
-        if let Self::Found(operation) = self {
-            charge.nested(operation.as_ref())?;
+        match self {
+            Self::NotFound => {}
+            Self::Found(operation) => charge.nested(operation.as_ref())?,
+            Self::Busy(busy) => charge.nested(busy)?,
         }
         Ok(charge.finish())
     }

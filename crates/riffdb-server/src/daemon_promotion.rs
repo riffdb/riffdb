@@ -89,6 +89,13 @@ pub(super) async fn run(
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .storage();
+    let operation_id = trigger
+        .explicit_operation_id()
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let _custody = storage
+        .acquire_custody_async(riffdb_service::MaintenanceBusyV1::promotion(operation_id))
+        .await
+        .map_err(|()| DaemonError::MaintenanceDriver)?;
     let (mut attempt, authorization, ingress, completion) = {
         let audited = trigger
             .audit(

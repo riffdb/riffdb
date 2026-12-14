@@ -1041,6 +1041,8 @@ async fn convert_deposed_primary(
     use riffdb_storage_api::StorageErrorKind;
     let maint_write = maintenance_storage.clone();
     tokio::task::spawn_blocking(move || {
+        let _custody = maint_write
+            .acquire_custody_blocking(riffdb_service::MaintenanceBusyV1::startup_or_recovery());
         let mut slot = maint_write
             .write()
             .map_err(|_| StorageErrorKind::Unavailable)?;
@@ -1846,6 +1848,8 @@ async fn try_cross_fork_anchor(
     }
     let maint_write = maintenance_storage.clone();
     let crossed = tokio::task::spawn_blocking(move || {
+        let _custody = maint_write
+            .acquire_custody_blocking(riffdb_service::MaintenanceBusyV1::startup_or_recovery());
         let mut slot = maint_write.write().ok()?;
         let mut owner = slot.ordinary_mut().ok()?;
         owner
@@ -1925,6 +1929,8 @@ async fn try_repoint_follower_across_switchover(
     let maint_write = maintenance_storage.clone();
     let new_lineage = source.lineage;
     let advanced = tokio::task::spawn_blocking(move || {
+        let _custody = maint_write
+            .acquire_custody_blocking(riffdb_service::MaintenanceBusyV1::startup_or_recovery());
         let mut slot = maint_write.write().ok()?;
         let mut owner = slot.ordinary_mut().ok()?;
         owner

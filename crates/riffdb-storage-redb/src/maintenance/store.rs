@@ -84,6 +84,9 @@ pub(super) use native_recovery::{NativePublicationStartup, NativeStartupOwner};
 pub(crate) mod online_migration_store;
 pub use online_migration_store::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES;
 use online_migration_store::ONLINE_MIGRATIONS_DIRECTORY_NAME;
+#[path = "artifact_handle.rs"]
+mod artifact_handle;
+pub use artifact_handle::MaintenanceArtifactHandle;
 #[path = "receipt_reader.rs"]
 mod receipt_reader;
 pub use receipt_reader::{
@@ -907,6 +910,23 @@ impl RedbMaintenanceStorage {
             &crate::control_store_path(&self.database_file),
             &self.control_custody,
             Some(self.control_rollback_marker_path()),
+        )
+    }
+
+    /// Returns a path-guarded [`MaintenanceArtifactHandle`] so long online
+    /// backup, scrub, and restore staging phases run under `MaintenanceCustody`
+    /// with no slot guard (`ADR-0389` decision 7).
+    pub fn artifact_handle(&self) -> Result<MaintenanceArtifactHandle, StorageError> {
+        self.verify_path_ownership()?;
+        MaintenanceArtifactHandle::retain(
+            self.database_file.clone(),
+            self.backup_root.clone(),
+            self.staged_directory.clone(),
+            &self.database_parent_guard,
+            &self.backup_root_guard,
+            &self.maintenance_directory_guard,
+            &self.staged_directory_guard,
+            self.test_controller.clone(),
         )
     }
 

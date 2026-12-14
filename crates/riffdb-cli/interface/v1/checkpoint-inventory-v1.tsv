@@ -1,5 +1,6 @@
 path	bytes	sha256
 crates/riffdb-cli/fixtures/output-v1/backup.create.accepted.jsonl	320	5d287f7c5f78fdad85d9372fc4cade12a0dbee62eabdf845dfc9d3eab6c965ce
+crates/riffdb-cli/fixtures/output-v1/backup.create.maintenance_busy.jsonl	317	cce37aacabf4a09d58024664290639aaa469061a91267c42517bcd51f7892e17
 crates/riffdb-cli/fixtures/output-v1/backup.create.uncertain.jsonl	300	2ca60cc8c6a0d9c6591af0a49dace11b0e7780dd6435646c678963a1a66d66db
 crates/riffdb-cli/fixtures/output-v1/backup.operation.failed_closed.jsonl	499	5d270191e31020b8c6a3672ec9c363369314e0e1f280e10c13a1eeb33381a17f
 crates/riffdb-cli/fixtures/output-v1/backup.operation.found.jsonl	321	0f3a43fa6d75f190d7e3696ba8d18a5443b5a087f25b619a45821776ca50e3a9
@@ -76,7 +77,7 @@ crates/riffdb-cli/fixtures/output-v1/entity.get.found.jsonl	622	9027474f6a287ce7
 crates/riffdb-cli/fixtures/output-v1/entity.get.local_error.jsonl	145	d88b06cc8b7f3d02be1f9f7564d45baafe4a1a74cc8c3f37b57f1f814e7c82ee
 crates/riffdb-cli/fixtures/output-v1/entity.get.not_found.jsonl	99	195c2316f07179364c00d2f848e6cc2aa7306c09c17d36d6f0970bf75027839d
 crates/riffdb-cli/fixtures/output-v1/entity.get.public_error.jsonl	202	c23eece00c05f8dd3bdb6766d0cbab2735fd803ebadddab9f369dd0f749659b6
-crates/riffdb-cli/fixtures/output-v1/manifest.tsv	15007	5c848f3c514afe206ee81006295d4bb69c04f23019cf4e54b44df7d4b25718d1
+crates/riffdb-cli/fixtures/output-v1/manifest.tsv	15153	b276aa3d9f288a0597a8e605ccb08c4dc3e18e36e937392fc0ee21087374b7cf
 crates/riffdb-cli/fixtures/output-v1/projection.query.degraded_building.jsonl	248	fb6e979f50f2db09034df69bda75216d2f492120d7d054d80877e8bba5089f96
 crates/riffdb-cli/fixtures/output-v1/projection.query.degraded_failure.jsonl	290	8f0f5c1d61034f635cee597fa8fb90d922108950e7e42c8b26cc2a71177e6669
 crates/riffdb-cli/fixtures/output-v1/projection.query.degraded_rebuilding.jsonl	269	8c85e3a2e92697bb8ab896792441779eeff1cdd9ecfe1f1a1ccffbfee464df4a
@@ -112,4 +113,4 @@ crates/riffdb-cli/interface/v1/configuration.md	2243	0d880c516bb4cdd63f6d926d913
 crates/riffdb-cli/interface/v1/dto-declarations.rs.txt	24454	ccf592f28e4f87dd42231b0e1af6119529d95985767b8c73028015150aef848e
 crates/riffdb-cli/interface/v1/exit-codes.md	3132	f573ef6d0992e787c84b1c96968f471b86935eba29ab0103ee180997e2ef83c3
 crates/riffdb-cli/interface/v1/human-output.md	1843	2d3f10e5fc51a0224ed95cc7ed2a6c666cb3d61f2b8cf184e7b4f366d81bd734
-crates/riffdb-cli/interface/verify-checkpoint	10416	b2578df13482822c3cd0fde06ec6861571a32f457a265b89b77ee5d7079ea3d3
+crates/riffdb-cli/interface/verify-checkpoint	10416	97e11a52c4c87d2195c5aab74299ae7b6d9ac72b23f490e70e2c87c2868ae930

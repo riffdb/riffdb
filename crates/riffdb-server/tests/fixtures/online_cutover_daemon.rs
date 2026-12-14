@@ -443,6 +443,11 @@ fn main() -> std::process::ExitCode {
                     write_marker(&dir, "reached.StartAwaitingTerminalRelease");
                     return;
                 }
+                // Reported every time, never held: demotion is waiting on custody.
+                MaintenanceStatusTestPoint::DemotionWaitingForCustody => {
+                    write_marker(&dir, "reached.DemotionWaitingForCustody");
+                    return;
+                }
                 // Recorded after a held terminal receipt, never held.
                 MaintenanceStatusTestPoint::OnlineTaskReady => {
                     if let Some(after) = after_terminal.lock().expect("after terminal").as_mut() {

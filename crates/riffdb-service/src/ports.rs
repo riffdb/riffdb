@@ -3127,6 +3127,8 @@ pub enum OfflineMaintenanceStartPortError {
     /// was refused before any receipt or drain (ADR-0050 pre-migration backup
     /// retirement and archive-name amendment, part b).
     ArchiveNameNotConfigured,
+    /// Another custody or lifecycle holder prevented start admission (ADR-0389).
+    Busy(crate::MaintenanceBusyV1),
 }
 
 /// Why a maintenance start's backup name can never be used. Closed; it
@@ -3373,6 +3375,8 @@ pub enum ContractMigrationStartPortError {
     OutcomeUnknown,
     /// Receipt-derived state violated a checked semantic invariant.
     Integrity,
+    /// Another custody or lifecycle holder prevented start admission (ADR-0389).
+    Busy(crate::MaintenanceBusyV1),
 }
 
 /// Closed failure while resolving or reading a migration receipt.
@@ -3393,6 +3397,8 @@ pub enum ContractMigrationControlPortError {
     InvalidState,
     /// Receipt-derived state violated a checked semantic invariant.
     Integrity,
+    /// A conflicting custody holder or pending worker stop prevented immediate control (ADR-0389).
+    Busy(crate::MaintenanceBusyV1),
 }
 
 /// Permit to start or resolve one exact migration operation.

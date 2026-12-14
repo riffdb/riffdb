@@ -29,7 +29,6 @@ use riffdb_policy::{
     OfflineMaintenanceDecision, OutputClassification, TrustedAudienceCatalog,
 };
 use riffdb_service::{CurrentPolicyPort, RestoreOfflineBackupRequest};
-#[cfg(test)]
 use riffdb_storage_api::OfflineMaintenanceReceiptPersistencePort;
 use riffdb_storage_api::{
     BackupBuildMetadataV1, OfflineMaintenanceAdmissionV1, OfflineMaintenanceReceiptCreateResultV1,
@@ -1230,117 +1229,201 @@ fn run_create(
 }
 
 pub(crate) fn run_online_create_backup(
-    storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    shared_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     shared_ports: &riffdb_storage_redb::RedbSharedPorts,
     lifecycle: &MaintenanceLifecycle,
     operation_id: OfflineMaintenanceOperationId,
 ) -> Result<(), MaintenanceDriverFailure> {
-    mark_offline(storage, lifecycle, operation_id)?;
-    let mut receipt = storage
-        .read_receipt(operation_id)
-        .map_err(|_| {
+    // Phase 1 (short slot hold): transition to Offline, validate receipt,
+    // reconcile, and acquire a path-guarded MaintenanceArtifactHandle.
+    let (mut receipt, evidence, artifact_handle) = {
+        let mut slot = shared_storage.write().map_err(|_| {
             lifecycle.fail_closed(operation_id);
             MaintenanceDriverFailure::without_receipt(
                 operation_id,
                 OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
             )
-        })?
-        .ok_or_else(|| {
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
             lifecycle.fail_closed(operation_id);
             MaintenanceDriverFailure::without_receipt(
                 operation_id,
-                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
             )
         })?;
-    if receipt.operation_kind() != OfflineMaintenanceOperationKind::CreateBackup
-        || receipt.source_database_id().is_none()
-    {
-        lifecycle.fail_closed(operation_id);
-        return Err(fail_receipt(
-            storage,
-            receipt,
-            OfflineMaintenanceReceiptFailureV1::InternalFailure,
-        ));
-    }
-    let backup_name = receipt.backup_name().clone();
-    let result = (|| -> Result<(), DriverFault> {
-        let evidence = reconcile_operation(storage, operation_id)?;
-        match receipt.current_phase() {
-            OfflineMaintenanceReceiptPhaseV1::Offline => {
-                let build = production_backup_build_metadata()?;
-                #[cfg(feature = "test-fixtures")]
+        mark_offline(&mut storage, lifecycle, operation_id)?;
+        let receipt = storage
+            .read_receipt(operation_id)
+            .map_err(|_| {
+                lifecycle.fail_closed(operation_id);
+                MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+                )
+            })?
+            .ok_or_else(|| {
+                lifecycle.fail_closed(operation_id);
+                MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::InternalFailure,
+                )
+            })?;
+        if receipt.operation_kind() != OfflineMaintenanceOperationKind::CreateBackup
+            || receipt.source_database_id().is_none()
+        {
+            lifecycle.fail_closed(operation_id);
+            return Err(fail_receipt(
+                &mut storage,
+                receipt,
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            ));
+        }
+        let evidence = match reconcile_operation(&mut storage, operation_id) {
+            Ok(evidence) => evidence,
+            Err(fault) => {
+                let failure = fail_receipt(&mut storage, receipt, fault.receipt_failure());
+                if failure.terminal_receipt().is_some()
+                    && lifecycle.finish_online_failed_ready(operation_id).is_ok()
+                {
+                    return Ok(());
+                }
+                lifecycle.fail_closed(operation_id);
+                return Err(failure);
+            }
+        };
+        let handle = match storage.ordinary_ref().artifact_handle() {
+            Ok(handle) => handle,
+            Err(error) => {
+                let fault = DriverFault::ArtifactStorage(error);
+                let failure = fail_receipt(&mut storage, receipt, fault.receipt_failure());
+                if failure.terminal_receipt().is_some()
+                    && lifecycle.finish_online_failed_ready(operation_id).is_ok()
+                {
+                    return Ok(());
+                }
+                lifecycle.fail_closed(operation_id);
+                return Err(failure);
+            }
+        };
+        (receipt, evidence, handle)
+    };
+
+    // Phase 2 (no slot guard held — runs under MaintenanceCustody via
+    // MaintenanceArtifactHandle, ADR-0389 decision 7): build the MVCC
+    // snapshot backup artifact.
+    let published_identity =
+        (|| -> Result<Option<riffdb_storage_api::OfflineBackupManifestIdentityV1>, DriverFault> {
+            match receipt.current_phase() {
+                OfflineMaintenanceReceiptPhaseV1::Offline => {
+                    let build = production_backup_build_metadata()?;
+                    #[cfg(feature = "test-fixtures")]
                 crate::maintenance_status_probe::observe(
                     crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineBackupArtifactBuild,
                 );
-                let (manifest, identity) = storage
-                    .ordinary_ref()
-                    .create_online_named_backup(shared_ports, operation_id, &backup_name, &build)
-                    .map_err(DriverFault::ArtifactStorage)?;
-                if manifest.database_id() != identity.database_id()
-                    || manifest.last_commit_sequence() != identity.included_application_frontier()
-                    || receipt.source_database_id() != Some(identity.database_id())
-                {
-                    return Err(DriverFault::ArtifactInvalid);
+                    let (manifest, identity) = artifact_handle
+                        .create_online_named_backup(shared_ports, &receipt, &build)
+                        .map_err(DriverFault::ArtifactStorage)?;
+                    if manifest.database_id() != identity.database_id()
+                        || manifest.last_commit_sequence()
+                            != identity.included_application_frontier()
+                        || receipt.source_database_id() != Some(identity.database_id())
+                    {
+                        return Err(DriverFault::ArtifactInvalid);
+                    }
+                    Ok(Some(identity))
                 }
-                update_receipt(storage, &mut receipt, |candidate| {
+                OfflineMaintenanceReceiptPhaseV1::ArtifactPublished
+                | OfflineMaintenanceReceiptPhaseV1::Validating
+                | OfflineMaintenanceReceiptPhaseV1::Succeeded => {
+                    if !evidence.named_backup_matches() {
+                        return Err(DriverFault::ArtifactInvalid);
+                    }
+                    Ok(None)
+                }
+                OfflineMaintenanceReceiptPhaseV1::Accepted
+                | OfflineMaintenanceReceiptPhaseV1::Draining
+                | OfflineMaintenanceReceiptPhaseV1::FailedClosed => {
+                    Err(DriverFault::ReceiptIntegrity)
+                }
+            }
+        })();
+
+    // Phase 3 (short slot hold): publish ArtifactPublished -> Validating ->
+    // Succeeded (or FailedClosed on fault) and release the slot before
+    // terminal-receipt probes and lifecycle completion.
+    let final_result: Result<(), DriverFault> = {
+        let mut slot = shared_storage.write().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let transition_result = published_identity.and_then(|identity| {
+            if let Some(identity) = identity {
+                update_receipt(&mut storage, &mut receipt, |candidate| {
                     candidate.record_manifest_identity(identity)
                 })?;
                 advance_receipt(
-                    storage,
+                    &mut storage,
                     &mut receipt,
                     OfflineMaintenanceReceiptPhaseV1::ArtifactPublished,
                 )?;
             }
-            OfflineMaintenanceReceiptPhaseV1::ArtifactPublished
-            | OfflineMaintenanceReceiptPhaseV1::Validating
-            | OfflineMaintenanceReceiptPhaseV1::Succeeded => {
-                if !evidence.named_backup_matches() {
-                    return Err(DriverFault::ArtifactInvalid);
-                }
+            if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::ArtifactPublished {
+                advance_receipt(
+                    &mut storage,
+                    &mut receipt,
+                    OfflineMaintenanceReceiptPhaseV1::Validating,
+                )?;
             }
-            OfflineMaintenanceReceiptPhaseV1::Accepted
-            | OfflineMaintenanceReceiptPhaseV1::Draining
-            | OfflineMaintenanceReceiptPhaseV1::FailedClosed => {
-                return Err(DriverFault::ReceiptIntegrity);
+            mark_lifecycle_validating(lifecycle, operation_id)?;
+            if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Validating {
+                advance_receipt(
+                    &mut storage,
+                    &mut receipt,
+                    OfflineMaintenanceReceiptPhaseV1::Succeeded,
+                )?;
             }
+            Ok(())
+        });
+        if let Err(fault) = transition_result {
+            let failure = fail_receipt(&mut storage, receipt, fault.receipt_failure());
+            drop(storage);
+            drop(slot);
+            if failure.terminal_receipt().is_some()
+                && lifecycle.finish_online_failed_ready(operation_id).is_ok()
+            {
+                return Ok(());
+            }
+            lifecycle.fail_closed(operation_id);
+            return Err(failure);
         }
-        if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::ArtifactPublished {
-            advance_receipt(
-                storage,
-                &mut receipt,
-                OfflineMaintenanceReceiptPhaseV1::Validating,
-            )?;
-        }
-        mark_lifecycle_validating(lifecycle, operation_id)?;
-        if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Validating {
-            advance_receipt(
-                storage,
-                &mut receipt,
-                OfflineMaintenanceReceiptPhaseV1::Succeeded,
-            )?;
-        }
+        Ok(())
+    };
+    if final_result.is_ok() {
         #[cfg(feature = "test-fixtures")]
         crate::maintenance_status_probe::observe(
             crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineBackupTerminalReceipt,
         );
-        lifecycle
-            .finish_ready(operation_id)
-            .map_err(|_| DriverFault::Lifecycle)?;
+        if lifecycle.finish_ready(operation_id).is_err() {
+            lifecycle.fail_closed(operation_id);
+            return Err(MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            ));
+        }
         #[cfg(feature = "test-fixtures")]
         crate::maintenance_status_probe::observe(
             crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineTaskReady,
         );
-        Ok(())
-    })();
-    if let Err(fault) = result {
-        let failure = fail_receipt(storage, receipt, fault.receipt_failure());
-        if failure.terminal_receipt().is_some()
-            && lifecycle.finish_online_failed_ready(operation_id).is_ok()
-        {
-            return Ok(());
-        }
-        lifecycle.fail_closed(operation_id);
-        return Err(failure);
     }
     Ok(())
 }
@@ -1348,6 +1431,7 @@ pub(crate) fn run_online_create_backup(
 /// Verified, authorized, and sealed staged restore ready for atomic cutover.
 pub(crate) struct PreparedOnlineRestore {
     kind: PreparedOnlineRestoreKind,
+    custody: Option<crate::maintenance_custody::MaintenanceCustodyGuard>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1364,7 +1448,32 @@ enum PreparedOnlineRestoreKind {
 
 impl PreparedOnlineRestore {
     const fn new(kind: PreparedOnlineRestoreKind) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            custody: None,
+        }
+    }
+
+    pub(crate) fn attach_custody(
+        &mut self,
+        guard: crate::maintenance_custody::MaintenanceCustodyGuard,
+    ) {
+        self.custody = Some(guard);
+    }
+
+    pub(crate) fn take_custody(
+        &mut self,
+    ) -> Option<crate::maintenance_custody::MaintenanceCustodyGuard> {
+        self.custody.take()
+    }
+
+    pub(crate) fn take_custody_with(
+        prepared: Option<&mut Self>,
+        trigger: Option<&mut crate::maintenance_adapter::MaintenanceTrigger>,
+    ) -> Option<crate::maintenance_custody::MaintenanceCustodyGuard> {
+        trigger
+            .and_then(crate::maintenance_adapter::MaintenanceTrigger::take_custody)
+            .or_else(|| prepared.and_then(Self::take_custody))
     }
 
     #[must_use]
@@ -1382,48 +1491,139 @@ pub(crate) enum OnlineRestorePreparation {
     FailedReady,
 }
 
+impl OnlineRestorePreparation {
+    pub(crate) fn with_custody(
+        self,
+        custody: Option<crate::maintenance_custody::MaintenanceCustodyGuard>,
+    ) -> Self {
+        match self {
+            Self::ReadyForCutover(mut prepared) => {
+                if let Some(guard) = custody {
+                    prepared.attach_custody(guard);
+                }
+                Self::ReadyForCutover(prepared)
+            }
+            Self::FailedReady => {
+                drop(custody);
+                Self::FailedReady
+            }
+        }
+    }
+}
+
 /// Stages, replays archives, verifies scrub integrity, pre-builds the locator
 /// snapshot, and authorizes the restore bearer while live admission remains open.
+///
+/// Holds the maintenance slot write only for short receipt transitions; the
+/// staging, replay, scrub, and authorization work runs lock-free under
+/// `MaintenanceCustody` via [`riffdb_storage_redb::MaintenanceArtifactHandle`]
+/// (`ADR-0389` decision 7).
 pub(crate) fn prepare_online_restore_stage(
-    storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    shared_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     lifecycle: &MaintenanceLifecycle,
     dependencies: &MaintenanceDriverDependencies<'_>,
     operation_id: OfflineMaintenanceOperationId,
     credential: RetainedOpaqueCredential,
 ) -> Result<OnlineRestorePreparation, MaintenanceDriverFailure> {
-    mark_offline(storage, lifecycle, operation_id)?;
-    if let Some(receipt) = archive::read(storage, lifecycle, operation_id)? {
-        return archive::prepare_online(storage, lifecycle, dependencies, receipt, credential);
+    enum RestoreTarget {
+        Archived(
+            riffdb_storage_api::OfflineMaintenanceReceiptV3,
+            riffdb_storage_redb::MaintenanceArtifactHandle,
+        ),
+        Ordinary(
+            OfflineMaintenanceReceiptV1,
+            riffdb_storage_redb::MaintenanceArtifactHandle,
+        ),
     }
-    let receipt = match read_required_receipt(storage, operation_id) {
-        Ok(receipt) => receipt,
-        Err(fault) => {
+
+    // Phase 1 (short slot hold): mark Offline, read V3 or V1 receipt, and
+    // retain a path-guarded MaintenanceArtifactHandle.
+    let target = {
+        let mut slot = shared_storage.write().map_err(|_| {
             lifecycle.fail_closed(operation_id);
-            return Err(MaintenanceDriverFailure::without_receipt(
+            MaintenanceDriverFailure::without_receipt(
                 operation_id,
-                fault.receipt_failure(),
-            ));
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        let mut storage = slot.ordinary_mut().map_err(|_| {
+            lifecycle.fail_closed(operation_id);
+            MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            )
+        })?;
+        mark_offline(&mut storage, lifecycle, operation_id)?;
+        if let Some(receipt) = archive::read(&mut storage, lifecycle, operation_id)? {
+            let handle = storage.ordinary_ref().artifact_handle().map_err(|_| {
+                lifecycle.fail_closed(operation_id);
+                MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+                )
+            })?;
+            RestoreTarget::Archived(receipt, handle)
+        } else {
+            let receipt = match read_required_receipt(&mut storage, operation_id) {
+                Ok(receipt) => receipt,
+                Err(fault) => {
+                    lifecycle.fail_closed(operation_id);
+                    return Err(MaintenanceDriverFailure::without_receipt(
+                        operation_id,
+                        fault.receipt_failure(),
+                    ));
+                }
+            };
+            if receipt.operation_kind() != OfflineMaintenanceOperationKind::RestoreBackup
+                || receipt.source_database_id().is_none()
+                || receipt.current_phase() != OfflineMaintenanceReceiptPhaseV1::Offline
+            {
+                lifecycle.fail_closed(operation_id);
+                return Err(fail_receipt(
+                    &mut storage,
+                    receipt,
+                    OfflineMaintenanceReceiptFailureV1::InternalFailure,
+                ));
+            }
+            let handle = match storage.ordinary_ref().artifact_handle() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let fault = DriverFault::ArtifactStorage(error);
+                    let failure = fail_receipt(&mut storage, receipt, fault.receipt_failure());
+                    drop(storage);
+                    drop(slot);
+                    if failure.terminal_receipt.is_some()
+                        && lifecycle.finish_online_failed_ready(operation_id).is_ok()
+                    {
+                        return Ok(OnlineRestorePreparation::FailedReady);
+                    }
+                    lifecycle.fail_closed(operation_id);
+                    return Err(failure);
+                }
+            };
+            RestoreTarget::Ordinary(receipt, handle)
         }
     };
-    if receipt.operation_kind() != OfflineMaintenanceOperationKind::RestoreBackup
-        || receipt.source_database_id().is_none()
-        || receipt.current_phase() != OfflineMaintenanceReceiptPhaseV1::Offline
-    {
-        lifecycle.fail_closed(operation_id);
-        return Err(fail_receipt(
-            storage,
-            receipt,
-            OfflineMaintenanceReceiptFailureV1::InternalFailure,
-        ));
-    }
+
+    let (receipt, artifact_handle) = match target {
+        RestoreTarget::Archived(receipt, handle) => {
+            return archive::prepare_online(
+                shared_storage,
+                handle,
+                lifecycle,
+                dependencies,
+                receipt,
+                credential,
+            );
+        }
+        RestoreTarget::Ordinary(receipt, handle) => (receipt, handle),
+    };
+
+    // Phase 2 (no slot guard held): materialize, validate, and authorize the
+    // staged restore through MaintenanceArtifactHandle.
     let result = (|| -> Result<PreparedStagedRestore, DriverFault> {
-        let stage = storage
-            .ordinary_ref()
-            .stage_restore_for_receipt_stamp(
-                receipt.operation_id(),
-                receipt.backup_name(),
-                dependencies.startup_inputs.clone(),
-            )
+        let stage = artifact_handle
+            .stage_restore_for_receipt_stamp(&receipt, dependencies.startup_inputs.clone())
             .map_err(DriverFault::ArtifactStorage)?;
         let prepared = validate_and_authorize_stage(
             stage,
@@ -1451,7 +1651,24 @@ pub(crate) fn prepare_online_restore_stage(
             )))
         }
         Err(fault) => {
-            let failure = fail_receipt(storage, receipt, fault.receipt_failure());
+            // Phase 3 on failure (short slot hold): persist FailedClosed receipt.
+            let mut slot = shared_storage.write().map_err(|_| {
+                lifecycle.fail_closed(operation_id);
+                MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+                )
+            })?;
+            let mut storage = slot.ordinary_mut().map_err(|_| {
+                lifecycle.fail_closed(operation_id);
+                MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+                )
+            })?;
+            let failure = fail_receipt(&mut storage, receipt, fault.receipt_failure());
+            drop(storage);
+            drop(slot);
             if failure.terminal_receipt.is_some()
                 && lifecycle.finish_online_failed_ready(operation_id).is_ok()
             {
@@ -3647,7 +3864,8 @@ mod tests {
 
         let (storage, _) = RedbMaintenanceStorage::open(&database, &backup_root)
             .expect("open maintenance storage");
-        let mut slot = riffdb_storage_redb::SourceOfflineStorageSlotV1::new(storage);
+        let shared_storage =
+            crate::maintenance_adapter::SharedMaintenanceStorage::from_storage(storage);
         let backup_name = BackupNameV1::new("online-snapshot-fixture").expect("backup name");
         let confirmation = OfflineMaintenanceReplacementConfirmation::NotProvided;
         let operation_id =
@@ -3674,7 +3892,10 @@ mod tests {
                 OfflineMaintenanceReceiptPhaseV1::Draining,
             ))
             .expect("advance to draining");
-        slot.ordinary_mut()
+        shared_storage
+            .write()
+            .expect("write slot")
+            .ordinary_mut()
             .expect("ordinary mut")
             .create_or_read_receipt(&receipt)
             .expect("persist draining receipt");
@@ -3691,8 +3912,7 @@ mod tests {
             "concurrent maintenance operations must remain excluded while online backup runs"
         );
 
-        let mut access = slot.ordinary_mut().expect("ordinary mut");
-        run_online_create_backup(&mut access, &shared_ports, &lifecycle, operation_id)
+        run_online_create_backup(&shared_storage, &shared_ports, &lifecycle, operation_id)
             .expect("online snapshot backup succeeds while live store remains open");
         assert!(
             lifecycle.ordinary_admission_available(),
@@ -3703,6 +3923,8 @@ mod tests {
             "maintenance start gate reopens after online backup completes"
         );
 
+        let mut slot = shared_storage.write().expect("write slot");
+        let mut access = slot.ordinary_mut().expect("ordinary mut");
         let completed = access
             .read_receipt(operation_id)
             .expect("read receipt")
@@ -3763,7 +3985,8 @@ mod tests {
 
         let (storage, _) = RedbMaintenanceStorage::open(&database, &backup_root)
             .expect("open maintenance storage");
-        let mut slot = riffdb_storage_redb::SourceOfflineStorageSlotV1::new(storage);
+        let shared_storage =
+            crate::maintenance_adapter::SharedMaintenanceStorage::from_storage(storage);
         let operation_id =
             OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1, [0x95; 10])
                 .expect("operation ID");
@@ -3772,19 +3995,21 @@ mod tests {
             fixture_admission(0x95),
         )
         .expect("accepted scrub receipt");
-        slot.ordinary_mut()
-            .expect("ordinary mut")
-            .create_or_read_scrub_receipt(&receipt)
-            .expect("persist accepted scrub receipt");
-        receipt
-            .advance(OfflineMaintenanceReceiptTransitionV1::phase(
-                OfflineMaintenanceReceiptPhaseV1::Draining,
-            ))
-            .expect("advance to draining");
-        slot.ordinary_mut()
-            .expect("ordinary mut")
-            .replace_scrub_receipt(&receipt)
-            .expect("persist draining scrub receipt");
+        {
+            let mut slot = shared_storage.write().expect("write slot");
+            let mut access = slot.ordinary_mut().expect("ordinary mut");
+            access
+                .create_or_read_scrub_receipt(&receipt)
+                .expect("persist accepted scrub receipt");
+            receipt
+                .advance(OfflineMaintenanceReceiptTransitionV1::phase(
+                    OfflineMaintenanceReceiptPhaseV1::Draining,
+                ))
+                .expect("advance to draining");
+            access
+                .replace_scrub_receipt(&receipt)
+                .expect("persist draining scrub receipt");
+        }
 
         let lifecycle = MaintenanceLifecycle::ready();
         lifecycle.set_online_execution_enabled(true);
@@ -3794,9 +4019,8 @@ mod tests {
             "online scrub must keep ordinary read/write admission open"
         );
 
-        let mut access = slot.ordinary_mut().expect("ordinary mut");
         let scrub_clean = run_online_storage_scrub(
-            &mut access,
+            &shared_storage,
             &shared_ports,
             &lifecycle,
             fixture_startup_inputs(),
@@ -3805,7 +4029,11 @@ mod tests {
         .expect("online storage scrub completes while live store remains open");
         assert!(scrub_clean);
         assert!(lifecycle.ordinary_admission_available());
-        let completed = access
+        let completed = shared_storage
+            .write()
+            .expect("write slot")
+            .ordinary_mut()
+            .expect("ordinary mut")
             .read_scrub_receipt(operation_id)
             .expect("read scrub receipt")
             .expect("completed scrub receipt");
@@ -3813,7 +4041,6 @@ mod tests {
             completed.current_phase(),
             OfflineMaintenanceReceiptPhaseV1::Succeeded
         );
-        drop(access);
         drop(shared_ports);
         drop(operational_ports);
 
@@ -3838,23 +4065,26 @@ mod tests {
             fixture_admission(0x96),
         )
         .expect("accepted corrupt scrub receipt");
-        let mut access = slot.ordinary_mut().expect("ordinary mut");
-        access
-            .create_or_read_scrub_receipt(&corrupt_receipt)
-            .expect("persist accepted corrupt scrub receipt");
-        corrupt_receipt
-            .advance(OfflineMaintenanceReceiptTransitionV1::phase(
-                OfflineMaintenanceReceiptPhaseV1::Draining,
-            ))
-            .expect("advance to draining");
-        access
-            .replace_scrub_receipt(&corrupt_receipt)
-            .expect("persist draining corrupt scrub receipt");
+        {
+            let mut slot = shared_storage.write().expect("write slot");
+            let mut access = slot.ordinary_mut().expect("ordinary mut");
+            access
+                .create_or_read_scrub_receipt(&corrupt_receipt)
+                .expect("persist accepted corrupt scrub receipt");
+            corrupt_receipt
+                .advance(OfflineMaintenanceReceiptTransitionV1::phase(
+                    OfflineMaintenanceReceiptPhaseV1::Draining,
+                ))
+                .expect("advance to draining");
+            access
+                .replace_scrub_receipt(&corrupt_receipt)
+                .expect("persist draining corrupt scrub receipt");
+        }
         lifecycle
             .begin(corrupt_op_id)
             .expect("begin corrupt online scrub");
         let scrub_clean = run_online_storage_scrub(
-            &mut access,
+            &shared_storage,
             &corrupt_shared,
             &lifecycle,
             fixture_startup_inputs(),
@@ -3866,7 +4096,11 @@ mod tests {
             lifecycle.ordinary_admission_available(),
             "failed online scrub keeps ordinary admission open while degrading storage health"
         );
-        let failed_receipt = access
+        let failed_receipt = shared_storage
+            .write()
+            .expect("write slot")
+            .ordinary_mut()
+            .expect("ordinary mut")
             .read_scrub_receipt(corrupt_op_id)
             .expect("read failed scrub receipt")
             .expect("failed scrub receipt");

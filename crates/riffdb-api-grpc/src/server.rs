@@ -683,6 +683,7 @@ pub fn cutover_hold_class_for_path(path: &str) -> CutoverHoldClassV1 {
         "/riffdb.v1.AdminService/GetContractMigrationOperation" => {
             GrpcContractMigrationOperation::GetOperation.cutover_hold_class()
         }
+        "/riffdb.v1.AdminService/GetOfflineMaintenanceOperation" => CutoverHoldClassV1::Read,
         "/riffdb.v1.AdminService/PauseContractMigration" => {
             GrpcContractMigrationOperation::Pause.cutover_hold_class()
         }
@@ -692,6 +693,13 @@ pub fn cutover_hold_class_for_path(path: &str) -> CutoverHoldClassV1 {
         "/riffdb.v1.AdminService/AbortContractMigration" => {
             GrpcContractMigrationOperation::Abort.cutover_hold_class()
         }
+        // ADR-0380 decision 4 & ADR-0389 decision 8: offline maintenance starts
+        // bypass the proposal hold so `admit_start` returns the typed
+        // `MaintenanceBusy` response immediately instead of parking on the gate
+        // until the cutover hold timeout expires.
+        "/riffdb.v1.AdminService/CreateOfflineBackup"
+        | "/riffdb.v1.AdminService/RetireOfflineBackup"
+        | "/riffdb.v1.AdminService/StartOfflineStorageScrub" => CutoverHoldClassV1::Control,
         _ => CutoverHoldClassV1::Write,
     }
 }
@@ -6500,10 +6508,11 @@ impl AdminService for GrpcApplication {
         let (context, _cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.create_offline_backup(context, request).await)?;
-        let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
+        let (disposition, operation, busy) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::CreateOfflineBackupResponse {
             disposition,
             operation,
+            busy,
         }))
     }
 
@@ -6568,10 +6577,11 @@ impl AdminService for GrpcApplication {
             }
             _ => return Err(maintenance_not_admitted(lifecycle.as_ref(), &metadata)),
         };
-        let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
+        let (disposition, operation, busy) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::RestoreOfflineBackupResponse {
             disposition,
             operation,
+            busy,
         }))
     }
 
@@ -6654,10 +6664,11 @@ impl AdminService for GrpcApplication {
             }
             _ => return Err(maintenance_not_admitted(lifecycle.as_ref(), &metadata)),
         };
-        let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
+        let (disposition, operation, busy) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::RestoreArchivedBackupResponse {
             disposition,
             operation,
+            busy,
         }))
     }
 
@@ -6677,10 +6688,11 @@ impl AdminService for GrpcApplication {
         let (context, _cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.retire_offline_backup(context, request).await)?;
-        let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
+        let (disposition, operation, busy) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::RetireOfflineBackupResponse {
             disposition,
             operation,
+            busy,
         }))
     }
 
@@ -6700,10 +6712,11 @@ impl AdminService for GrpcApplication {
         let (context, _cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.start_offline_storage_scrub(context, request).await)?;
-        let (disposition, operation) = offline_maintenance_start_result_to_proto(&result);
+        let (disposition, operation, busy) = offline_maintenance_start_result_to_proto(&result);
         Ok(Response::new(v1::StartOfflineStorageScrubResponse {
             disposition,
             operation,
+            busy,
         }))
     }
 
@@ -6745,10 +6758,11 @@ impl AdminService for GrpcApplication {
         let (context, _cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.check_contract_migration(context, request).await)?;
-        let (disposition, operation) = contract_migration_start_result_to_proto(&result);
+        let (disposition, operation, busy) = contract_migration_start_result_to_proto(&result);
         Ok(Response::new(v1::CheckContractMigrationResponse {
             disposition,
             operation,
+            busy,
         }))
     }
 
@@ -6765,10 +6779,11 @@ impl AdminService for GrpcApplication {
         let (context, _cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.apply_contract_migration(context, request).await)?;
-        let (disposition, operation) = contract_migration_start_result_to_proto(&result);
+        let (disposition, operation, busy) = contract_migration_start_result_to_proto(&result);
         Ok(Response::new(v1::ApplyContractMigrationResponse {
             disposition,
             operation,
+            busy,
         }))
     }
 

@@ -330,6 +330,9 @@ pub fn validate_create_offline_backup_exchange(
 ) -> Result<(), PublicWireError> {
     validate_public_message(request)?;
     validate_public_message(response)?;
+    if response.disposition == v1::OfflineMaintenanceStartDisposition::Busy as i32 {
+        return Ok(());
+    }
     validate_offline_maintenance_exchange(
         &request.operation_id,
         &request.backup_name,
@@ -349,6 +352,9 @@ pub fn validate_restore_offline_backup_exchange(
 ) -> Result<(), PublicWireError> {
     validate_public_message(request)?;
     validate_public_message(response)?;
+    if response.disposition == v1::OfflineMaintenanceStartDisposition::Busy as i32 {
+        return Ok(());
+    }
     let confirmation = match v1::OfflineMaintenanceReplacementConfirmation::try_from(
         request.replacement_confirmation,
     )
@@ -378,6 +384,9 @@ pub fn validate_restore_archived_backup_exchange(request: &v1::RestoreArchivedBa
     response: &v1::RestoreArchivedBackupResponse) -> Result<(), PublicWireError> {
     validate_public_message(request)?;
     validate_public_message(response)?;
+    if response.disposition == v1::OfflineMaintenanceStartDisposition::Busy as i32 {
+        return Ok(());
+    }
     let backup = BackupNameV1::new(request.backup_name.clone()).map_err(|_| PublicWireError::InvalidIdentity)?;
     let archive = riffdb_types::ArchiveNameV1::new(request.archive_name.clone()).map_err(|_| PublicWireError::InvalidIdentity)?;
     let stop = archive_stop(request.stop_at_sequence)?;
@@ -403,6 +412,9 @@ pub fn validate_retire_offline_backup_exchange(
 ) -> Result<(), PublicWireError> {
     validate_public_message(request)?;
     validate_public_message(response)?;
+    if response.disposition == v1::OfflineMaintenanceStartDisposition::Busy as i32 {
+        return Ok(());
+    }
     validate_offline_maintenance_exchange(
         &request.operation_id,
         &request.backup_name,
@@ -423,6 +435,9 @@ pub fn validate_start_offline_storage_scrub_exchange(
 ) -> Result<(), PublicWireError> {
     validate_public_message(request)?;
     validate_public_message(response)?;
+    if response.disposition == v1::OfflineMaintenanceStartDisposition::Busy as i32 {
+        return Ok(());
+    }
     let operation = response
         .operation
         .as_ref()
@@ -460,6 +475,9 @@ pub fn validate_check_contract_migration_exchange(
 ) -> Result<(), PublicWireError> {
     validate_public_message(request)?;
     validate_public_message(response)?;
+    if response.disposition == v1::ContractMigrationStartDisposition::Busy as i32 {
+        return Ok(());
+    }
     let operation = response
         .operation
         .as_ref()
@@ -480,6 +498,9 @@ pub fn validate_apply_contract_migration_exchange(
 ) -> Result<(), PublicWireError> {
     validate_public_message(request)?;
     validate_public_message(response)?;
+    if response.disposition == v1::ContractMigrationStartDisposition::Busy as i32 {
+        return Ok(());
+    }
     let operation = response
         .operation
         .as_ref()
@@ -4243,14 +4264,69 @@ fn validate_offline_maintenance_format_refusal(
     Ok(())
 }
 
+fn validate_maintenance_busy(busy: &v1::MaintenanceBusy) -> Result<(), PublicWireError> {
+    let holder = v1::MaintenanceHolderKind::try_from(busy.holder)
+        .map_err(|_| PublicWireError::InvalidEnum)?;
+    match holder {
+        v1::MaintenanceHolderKind::Unspecified => Err(PublicWireError::InvalidEnum),
+        v1::MaintenanceHolderKind::StartupOrRecovery => {
+            if busy.holder_operation_id.is_empty() {
+                Ok(())
+            } else {
+                Err(PublicWireError::InconsistentFields)
+            }
+        }
+        v1::MaintenanceHolderKind::OnlineBackup
+        | v1::MaintenanceHolderKind::OnlineScrub
+        | v1::MaintenanceHolderKind::OnlineRestore
+        | v1::MaintenanceHolderKind::OfflineMaintenance => {
+            offline_maintenance_operation_id(&busy.holder_operation_id)
+        }
+        v1::MaintenanceHolderKind::ContractMigration => {
+            contract_migration_operation_id(&busy.holder_operation_id)
+        }
+        v1::MaintenanceHolderKind::Promotion => {
+            let bytes: [u8; 16] = busy
+                .holder_operation_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| PublicWireError::InvalidIdentity)?;
+            riffdb_types::ReplicationPromotionOperationId::from_bytes(bytes)
+                .map(|_| ())
+                .map_err(|_| PublicWireError::InvalidIdentity)
+        }
+        v1::MaintenanceHolderKind::Demotion => {
+            let bytes: [u8; 16] = busy
+                .holder_operation_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| PublicWireError::InvalidIdentity)?;
+            riffdb_types::ReplicationFenceOperationId::from_bytes(bytes)
+                .map(|_| ())
+                .map_err(|_| PublicWireError::InvalidIdentity)
+        }
+    }
+}
+
 fn validate_offline_maintenance_start(
     disposition: i32,
     operation: Option<&v1::OfflineMaintenanceOperation>,
+    busy: Option<&v1::MaintenanceBusy>,
 ) -> Result<(), PublicWireError> {
-    let operation = operation.ok_or(PublicWireError::MissingRequiredField)?;
-    validate_offline_maintenance_operation(operation)?;
     let disposition = v1::OfflineMaintenanceStartDisposition::try_from(disposition)
         .map_err(|_| PublicWireError::InvalidEnum)?;
+    if disposition == v1::OfflineMaintenanceStartDisposition::Busy {
+        if operation.is_some() {
+            return Err(PublicWireError::InconsistentFields);
+        }
+        let busy = busy.ok_or(PublicWireError::MissingRequiredField)?;
+        return validate_maintenance_busy(busy);
+    }
+    if busy.is_some() {
+        return Err(PublicWireError::InconsistentFields);
+    }
+    let operation = operation.ok_or(PublicWireError::MissingRequiredField)?;
+    validate_offline_maintenance_operation(operation)?;
     let terminal_phase = matches!(
         v1::OfflineMaintenancePhase::try_from(operation.phase),
         Ok(v1::OfflineMaintenancePhase::Succeeded | v1::OfflineMaintenancePhase::FailedClosed)
@@ -4278,7 +4354,11 @@ fn validate_create_offline_backup_request(
 fn validate_create_offline_backup_response(
     message: &v1::CreateOfflineBackupResponse,
 ) -> Result<(), PublicWireError> {
-    validate_offline_maintenance_start(message.disposition, message.operation.as_ref())
+    validate_offline_maintenance_start(
+        message.disposition,
+        message.operation.as_ref(),
+        message.busy.as_ref(),
+    )
 }
 
 fn validate_restore_offline_backup_request(
@@ -4301,7 +4381,11 @@ fn validate_restore_offline_backup_request(
 fn validate_restore_offline_backup_response(
     message: &v1::RestoreOfflineBackupResponse,
 ) -> Result<(), PublicWireError> {
-    validate_offline_maintenance_start(message.disposition, message.operation.as_ref())?;
+    validate_offline_maintenance_start(
+        message.disposition,
+        message.operation.as_ref(),
+        message.busy.as_ref(),
+    )?;
     if message.operation.as_ref().is_some_and(|operation| operation.archive_restore.is_some()) { return Err(PublicWireError::InconsistentFields); }
     Ok(())
 }
@@ -4319,8 +4403,16 @@ fn validate_restore_archived_backup_request(message: &v1::RestoreArchivedBackupR
     Ok(())
 }
 fn validate_restore_archived_backup_response(message: &v1::RestoreArchivedBackupResponse) -> Result<(), PublicWireError> {
-    validate_offline_maintenance_start(message.disposition, message.operation.as_ref())?;
-    if message.operation.as_ref().is_none_or(|operation| operation.archive_restore.is_none()) { return Err(PublicWireError::MissingRequiredField); }
+    validate_offline_maintenance_start(
+        message.disposition,
+        message.operation.as_ref(),
+        message.busy.as_ref(),
+    )?;
+    if message.disposition != v1::OfflineMaintenanceStartDisposition::Busy as i32
+        && message.operation.as_ref().is_none_or(|operation| operation.archive_restore.is_none())
+    {
+        return Err(PublicWireError::MissingRequiredField);
+    }
     Ok(())
 }
 
@@ -4335,7 +4427,11 @@ fn validate_retire_offline_backup_request(
 fn validate_retire_offline_backup_response(
     message: &v1::RetireOfflineBackupResponse,
 ) -> Result<(), PublicWireError> {
-    validate_offline_maintenance_start(message.disposition, message.operation.as_ref())
+    validate_offline_maintenance_start(
+        message.disposition,
+        message.operation.as_ref(),
+        message.busy.as_ref(),
+    )
 }
 
 fn validate_start_offline_storage_scrub_request(
@@ -4348,7 +4444,11 @@ fn validate_start_offline_storage_scrub_request(
 fn validate_start_offline_storage_scrub_response(
     message: &v1::StartOfflineStorageScrubResponse,
 ) -> Result<(), PublicWireError> {
-    validate_offline_maintenance_start(message.disposition, message.operation.as_ref())
+    validate_offline_maintenance_start(
+        message.disposition,
+        message.operation.as_ref(),
+        message.busy.as_ref(),
+    )
 }
 
 fn validate_get_offline_maintenance_operation_request(
@@ -4461,11 +4561,22 @@ fn validate_contract_migration_operation(
 fn validate_contract_migration_start(
     disposition: i32,
     operation: Option<&v1::ContractMigrationOperation>,
+    busy: Option<&v1::MaintenanceBusy>,
 ) -> Result<(), PublicWireError> {
-    let operation = operation.ok_or(PublicWireError::MissingRequiredField)?;
-    validate_contract_migration_operation(operation)?;
     let disposition = v1::ContractMigrationStartDisposition::try_from(disposition)
         .map_err(|_| PublicWireError::InvalidEnum)?;
+    if disposition == v1::ContractMigrationStartDisposition::Busy {
+        if operation.is_some() {
+            return Err(PublicWireError::InconsistentFields);
+        }
+        let busy = busy.ok_or(PublicWireError::MissingRequiredField)?;
+        return validate_maintenance_busy(busy);
+    }
+    if busy.is_some() {
+        return Err(PublicWireError::InconsistentFields);
+    }
+    let operation = operation.ok_or(PublicWireError::MissingRequiredField)?;
+    validate_contract_migration_operation(operation)?;
     let terminal = matches!(
         v1::ContractMigrationPhase::try_from(operation.phase),
         Ok(v1::ContractMigrationPhase::Succeeded
@@ -4528,7 +4639,11 @@ fn validate_check_contract_migration_request(
 fn validate_check_contract_migration_response(
     message: &v1::CheckContractMigrationResponse,
 ) -> Result<(), PublicWireError> {
-    validate_contract_migration_start(message.disposition, message.operation.as_ref())
+    validate_contract_migration_start(
+        message.disposition,
+        message.operation.as_ref(),
+        message.busy.as_ref(),
+    )
 }
 
 fn validate_apply_contract_migration_request(
@@ -4551,7 +4666,11 @@ fn validate_apply_contract_migration_request(
 fn validate_apply_contract_migration_response(
     message: &v1::ApplyContractMigrationResponse,
 ) -> Result<(), PublicWireError> {
-    validate_contract_migration_start(message.disposition, message.operation.as_ref())
+    validate_contract_migration_start(
+        message.disposition,
+        message.operation.as_ref(),
+        message.busy.as_ref(),
+    )
 }
 
 fn optional_contract_migration_operation_id(bytes: &[u8]) -> Result<(), PublicWireError> {
@@ -4602,6 +4721,9 @@ fn validate_pause_contract_migration_response(
         v1::pause_contract_migration_response::Result::Found(operation) => {
             validate_contract_migration_operation(operation)
         }
+        v1::pause_contract_migration_response::Result::Busy(busy) => {
+            validate_maintenance_busy(busy)
+        }
     }
 }
 
@@ -4624,6 +4746,9 @@ fn validate_resume_contract_migration_response(
         v1::resume_contract_migration_response::Result::Found(operation) => {
             validate_contract_migration_operation(operation)
         }
+        v1::resume_contract_migration_response::Result::Busy(busy) => {
+            validate_maintenance_busy(busy)
+        }
     }
 }
 
@@ -4645,6 +4770,9 @@ fn validate_abort_contract_migration_response(
         v1::abort_contract_migration_response::Result::NotFound(_) => Ok(()),
         v1::abort_contract_migration_response::Result::Found(operation) => {
             validate_contract_migration_operation(operation)
+        }
+        v1::abort_contract_migration_response::Result::Busy(busy) => {
+            validate_maintenance_busy(busy)
         }
     }
 }
@@ -13105,7 +13233,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 25, operation: "ExplainQuery", request: "riffdb.app.v1.ExplainQueryRequest", request_fields: 5, response: "riffdb.app.v1.ExplainQueryResponse", response_fields: 4, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 26, operation: "ExecuteQuery", request: "riffdb.app.v1.ExecuteQueryRequest", request_fields: 10, response: "riffdb.app.v1.ExecuteQueryResponse", response_fields: 9, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 27, operation: "DeployQueryModule", request: "riffdb.app.v1.DeployQueryModuleRequest", request_fields: 8, response: "riffdb.app.v1.DeployQueryModuleResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 28, operation: "ApplyContractMigration", request: "riffdb.v1.ApplyContractMigrationRequest", request_fields: 7, response: "riffdb.v1.ApplyContractMigrationResponse", response_fields: 2, request_bytes: 33554432, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 28, operation: "ApplyContractMigration", request: "riffdb.v1.ApplyContractMigrationRequest", request_fields: 7, response: "riffdb.v1.ApplyContractMigrationResponse", response_fields: 3, request_bytes: 33554432, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 29, operation: "DescribeEvent", request: "riffdb.v1.DescribeEventRequest", request_fields: 2, response: "riffdb.v1.DescribeEventResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 30, operation: "ReplayEvents", request: "riffdb.v1.ReplayEventsRequest", request_fields: 5, response: "riffdb.v1.ReplayEventsResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 31, operation: "TailEvents", request: "riffdb.v1.TailEventsRequest", request_fields: 6, response: "riffdb.v1.TailEventsResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
@@ -13166,15 +13294,15 @@ pub struct GeneratedMaintenanceValidationMessage {
 }
 /// Descriptor-checked receipted-maintenance RPCs in `AdminService` order.
 pub const GENERATED_MAINTENANCE_VALIDATION_MESSAGES: &[GeneratedMaintenanceValidationMessage] = &[
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/CreateOfflineBackup", request: "riffdb.v1.CreateOfflineBackupRequest", request_fields: 3, response: "riffdb.v1.CreateOfflineBackupResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/RestoreOfflineBackup", request: "riffdb.v1.RestoreOfflineBackupRequest", request_fields: 4, response: "riffdb.v1.RestoreOfflineBackupResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/RestoreArchivedBackup", request: "riffdb.v1.RestoreArchivedBackupRequest", request_fields: 6, response: "riffdb.v1.RestoreArchivedBackupResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/RetireOfflineBackup", request: "riffdb.v1.RetireOfflineBackupRequest", request_fields: 3, response: "riffdb.v1.RetireOfflineBackupResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/CreateOfflineBackup", request: "riffdb.v1.CreateOfflineBackupRequest", request_fields: 3, response: "riffdb.v1.CreateOfflineBackupResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/RestoreOfflineBackup", request: "riffdb.v1.RestoreOfflineBackupRequest", request_fields: 4, response: "riffdb.v1.RestoreOfflineBackupResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/RestoreArchivedBackup", request: "riffdb.v1.RestoreArchivedBackupRequest", request_fields: 6, response: "riffdb.v1.RestoreArchivedBackupResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/RetireOfflineBackup", request: "riffdb.v1.RetireOfflineBackupRequest", request_fields: 3, response: "riffdb.v1.RetireOfflineBackupResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/GetOfflineMaintenanceOperation", request: "riffdb.v1.GetOfflineMaintenanceOperationRequest", request_fields: 2, response: "riffdb.v1.GetOfflineMaintenanceOperationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/StartOfflineStorageScrub", request: "riffdb.v1.StartOfflineStorageScrubRequest", request_fields: 2, response: "riffdb.v1.StartOfflineStorageScrubResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/PauseContractMigration", request: "riffdb.v1.PauseContractMigrationRequest", request_fields: 2, response: "riffdb.v1.PauseContractMigrationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/ResumeContractMigration", request: "riffdb.v1.ResumeContractMigrationRequest", request_fields: 2, response: "riffdb.v1.ResumeContractMigrationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/AbortContractMigration", request: "riffdb.v1.AbortContractMigrationRequest", request_fields: 2, response: "riffdb.v1.AbortContractMigrationResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/StartOfflineStorageScrub", request: "riffdb.v1.StartOfflineStorageScrubRequest", request_fields: 2, response: "riffdb.v1.StartOfflineStorageScrubResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/PauseContractMigration", request: "riffdb.v1.PauseContractMigrationRequest", request_fields: 2, response: "riffdb.v1.PauseContractMigrationResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/ResumeContractMigration", request: "riffdb.v1.ResumeContractMigrationRequest", request_fields: 2, response: "riffdb.v1.ResumeContractMigrationResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/AbortContractMigration", request: "riffdb.v1.AbortContractMigrationRequest", request_fields: 2, response: "riffdb.v1.AbortContractMigrationResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedMaintenanceValidationMessage { method: "riffdb.v1.AdminService/DemotePrimaryToFollower", request: "riffdb.v1.DemotePrimaryToFollowerRequest", request_fields: 11, response: "riffdb.v1.DemotePrimaryToFollowerResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
 ];
 

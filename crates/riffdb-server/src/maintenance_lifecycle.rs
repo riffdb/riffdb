@@ -141,6 +141,23 @@ impl MaintenanceLifecycle {
         self.stage() == MaintenanceLifecycleStage::Ready
     }
 
+    /// Names the nonterminal maintenance or migration operation currently
+    /// owning this lifecycle, if any (`ADR-0389` decision 8 & 9).
+    pub(crate) fn active_holder(&self) -> Option<riffdb_service::MaintenanceBusyV1> {
+        let state = self.lock();
+        if let Some(migration_id) = state.migration_operation_id {
+            return Some(riffdb_service::MaintenanceBusyV1::contract_migration(
+                migration_id,
+            ));
+        }
+        if let Some(operation_id) = state.operation_id {
+            return Some(riffdb_service::MaintenanceBusyV1::offline_maintenance(
+                operation_id,
+            ));
+        }
+        None
+    }
+
     pub(crate) fn credential_retry_restore_available(&self) -> bool {
         self.stage() == MaintenanceLifecycleStage::AwaitingRestoreRetry
     }

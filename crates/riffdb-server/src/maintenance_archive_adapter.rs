@@ -75,7 +75,13 @@ fn admit_candidate(
             None => {}
         }
     }
-    let mut storage_slot = lock_start_storage(controller, id)?;
+    let is_online = controller.lifecycle.online_execution_enabled();
+    let holder = if is_online {
+        riffdb_service::MaintenanceBusyV1::online_restore(id)
+    } else {
+        riffdb_service::MaintenanceBusyV1::offline_maintenance(id)
+    };
+    let (custody_guard, mut storage_slot) = lock_start_storage(controller, id, holder, is_online)?;
     let mut storage = storage_slot
         .ordinary_mut()
         .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
@@ -140,7 +146,20 @@ fn admit_candidate(
         }
         None => {
             if !controller.lifecycle.maintenance_start_available() {
-                return Err(OfflineMaintenanceStartPortError::Unavailable);
+                return Err(controller
+                    .lifecycle
+                    .active_holder()
+                    .or_else(|| {
+                        controller.migration_exclusion.current_owner().map(|owner| {
+                            riffdb_service::MaintenanceBusyV1::contract_migration(
+                                owner.operation_id,
+                            )
+                        })
+                    })
+                    .map_or(
+                        OfflineMaintenanceStartPortError::Unavailable,
+                        OfflineMaintenanceStartPortError::Busy,
+                    ));
             }
             // ADR-0050 amendment decision 3: a backup name with no published
             // backup, or a retired one, is refused before any receipt or
@@ -222,13 +241,15 @@ fn admit_candidate(
         }
     }
     let (start_ready, ready) = oneshot::channel();
+    let mut custody_guard = Some(custody_guard);
     let trigger = MaintenanceTrigger::RestoreArchivedBackup {
         request,
         credential,
         start_ready: ready,
+        custody: custody_guard.take(),
     };
     if let Err(error) = controller.triggers.try_send(trigger) {
-        drop(error.into_inner());
+        custody_guard = error.into_inner().take_custody();
         controller.lifecycle.fail_closed(id);
         receipt
             .advance(OfflineMaintenanceReceiptTransitionV1::failed(
@@ -238,11 +259,16 @@ fn admit_candidate(
         storage
             .replace_archive_receipt(&receipt)
             .map_err(|_| OfflineMaintenanceStartPortError::OutcomeUnknown)?;
-        return start_result(OfflineMaintenanceStartDisposition::Terminal, &receipt);
+        let result = start_result(OfflineMaintenanceStartDisposition::Terminal, &receipt);
+        drop(storage);
+        drop(storage_slot);
+        drop(custody_guard);
+        return result;
     }
     let result = start_result(disposition, &receipt);
     drop(storage);
     drop(storage_slot);
+    drop(custody_guard);
     let _ = start_ready.send(());
     result
 }

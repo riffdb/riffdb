@@ -164,12 +164,13 @@ async fn archive_admission_persists_before_trigger_and_exact_retry_has_one_drive
         OfflineMaintenanceStartDisposition::Accepted
     );
     assert_eq!(
-        accepted.operation().phase(),
+        accepted.operation().expect("operation").phase(),
         OfflineMaintenanceObservationPhase::Draining
     );
     assert_eq!(
         accepted
             .operation()
+            .expect("operation")
             .archive_restore()
             .unwrap()
             .archive_name(),
@@ -291,7 +292,7 @@ fn archive_admission_closed_queue_persists_terminal_failure_and_retry_does_not_r
         OfflineMaintenanceStartDisposition::Terminal
     );
     assert_eq!(
-        result.operation().phase(),
+        result.operation().expect("operation").phase(),
         OfflineMaintenanceObservationPhase::FailedClosed
     );
     let stored = controller

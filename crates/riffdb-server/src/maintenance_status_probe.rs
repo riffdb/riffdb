@@ -31,6 +31,9 @@ pub enum MaintenanceStatusTestPoint {
     /// An online backup, scrub or restore preparation released the slot and
     /// cleared its holder record. An observer must not block it.
     OnlineTaskReleased,
+    /// A switchover demotion is about to wait on `MaintenanceCustody`
+    /// (`ADR-0389` decision 6, `MSC-008`). An observer must not block it.
+    DemotionWaitingForCustody,
 }
 
 type Probe = dyn Fn(MaintenanceStatusTestPoint) + Send + Sync;

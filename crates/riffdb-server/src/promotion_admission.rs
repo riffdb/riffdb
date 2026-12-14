@@ -139,6 +139,18 @@ pub(crate) struct AuditedPromotion {
 }
 
 impl PromotionTrigger {
+    /// Returns the explicit promotion operation identifier when this trigger
+    /// carries an operator promotion submission.
+    #[must_use]
+    pub(crate) fn explicit_operation_id(
+        &self,
+    ) -> Option<riffdb_types::ReplicationPromotionOperationId> {
+        match self {
+            Self::Explicit { submission, .. } => Some(submission.request().operation_id()),
+            Self::Designated { .. } | Self::DrainPreparedCutover { .. } => None,
+        }
+    }
+
     /// Called by the sole lifecycle owner before changing ordinary admission.
     /// A storage error requires quarantine: even an initial receipt publication
     /// may be uncertain. No receiver or reader has been changed by this method.

@@ -67,6 +67,7 @@ fn exchange(
             }),
             format_refusal: None,
         }),
+        busy: None,
     };
     (request, response)
 }
@@ -112,7 +113,8 @@ fn archive_restore_exchange_binds_every_input_and_rejects_ordinary_restore() {
                 &ordinary,
                 &v1::RestoreOfflineBackupResponse {
                     disposition: response.disposition,
-                    operation: response.operation.clone()
+                    operation: response.operation.clone(),
+                    busy: None,
                 }
             )
             .is_err()

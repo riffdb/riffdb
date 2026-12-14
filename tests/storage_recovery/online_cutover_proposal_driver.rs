@@ -1016,7 +1016,26 @@ async fn offline_maintenance_is_refused_retryably_while_a_proposal_is_open() {
             },
             &admin,
         )
-        .await;
+        .await
+        .expect("CreateOfflineBackup returns typed BUSY while Proposed");
+    assert_eq!(
+        backup.disposition,
+        v1::OfflineMaintenanceStartDisposition::Busy as i32,
+        "CreateOfflineBackup is refused BUSY while Proposed: {backup:?}"
+    );
+    assert!(backup.operation.is_none(), "{backup:?}");
+    let backup_busy = backup
+        .busy
+        .expect("BUSY backup response carries MaintenanceBusy");
+    assert_eq!(
+        backup_busy.holder,
+        v1::MaintenanceHolderKind::ContractMigration as i32
+    );
+    assert_eq!(
+        backup_busy.holder_operation_id,
+        parked.operation_id.as_bytes().to_vec()
+    );
+
     let scrub = parked
         .client
         .start_offline_storage_scrub(
@@ -1026,18 +1045,25 @@ async fn offline_maintenance_is_refused_retryably_while_a_proposal_is_open() {
             },
             &admin,
         )
-        .await;
-    for (name, answer) in [
-        ("CreateOfflineBackup", backup.map(|_| ())),
-        ("StartOfflineStorageScrub", scrub.map(|_| ())),
-    ] {
-        let error = answer.expect_err(name);
-        assert_eq!(
-            error.public_error().map(|public| public.kind()),
-            Some(PublicErrorKind::StorageUnavailable),
-            "{name} is refused retryably while Proposed: {error:?}"
-        );
-    }
+        .await
+        .expect("StartOfflineStorageScrub returns typed BUSY while Proposed");
+    assert_eq!(
+        scrub.disposition,
+        v1::OfflineMaintenanceStartDisposition::Busy as i32,
+        "StartOfflineStorageScrub is refused BUSY while Proposed: {scrub:?}"
+    );
+    assert!(scrub.operation.is_none(), "{scrub:?}");
+    let scrub_busy = scrub
+        .busy
+        .expect("BUSY scrub response carries MaintenanceBusy");
+    assert_eq!(
+        scrub_busy.holder,
+        v1::MaintenanceHolderKind::ContractMigration as i32
+    );
+    assert_eq!(
+        scrub_busy.holder_operation_id,
+        parked.operation_id.as_bytes().to_vec()
+    );
     release_barrier_file(
         &parked.barrier_dir,
         &ParkAt::Edge("ProposalDurable").release(),

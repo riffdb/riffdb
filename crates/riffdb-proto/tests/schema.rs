@@ -351,8 +351,12 @@ fn offline_maintenance_surface_is_exact_and_additive() {
             vec![("request_id", 1), ("operation_id", 2), ("backup_name", 3)],
         ),
         (
+            "riffdb.v1.MaintenanceBusy",
+            vec![("holder", 1), ("holder_operation_id", 2)],
+        ),
+        (
             "riffdb.v1.CreateOfflineBackupResponse",
-            vec![("disposition", 1), ("operation", 2)],
+            vec![("disposition", 1), ("operation", 2), ("busy", 3)],
         ),
         (
             "riffdb.v1.RestoreOfflineBackupRequest",
@@ -365,7 +369,7 @@ fn offline_maintenance_surface_is_exact_and_additive() {
         ),
         (
             "riffdb.v1.RestoreOfflineBackupResponse",
-            vec![("disposition", 1), ("operation", 2)],
+            vec![("disposition", 1), ("operation", 2), ("busy", 3)],
         ),
         (
             "riffdb.v1.RestoreArchivedBackupRequest",
@@ -380,7 +384,7 @@ fn offline_maintenance_surface_is_exact_and_additive() {
         ),
         (
             "riffdb.v1.RestoreArchivedBackupResponse",
-            vec![("disposition", 1), ("operation", 2)],
+            vec![("disposition", 1), ("operation", 2), ("busy", 3)],
         ),
         (
             "riffdb.v1.ArchiveRestoreObservation",
@@ -398,7 +402,7 @@ fn offline_maintenance_surface_is_exact_and_additive() {
         ),
         (
             "riffdb.v1.RetireOfflineBackupResponse",
-            vec![("disposition", 1), ("operation", 2)],
+            vec![("disposition", 1), ("operation", 2), ("busy", 3)],
         ),
         (
             "riffdb.v1.GetOfflineMaintenanceOperationRequest",
@@ -436,12 +440,27 @@ fn offline_maintenance_surface_is_exact_and_additive() {
             ],
         ),
         (
+            "MaintenanceHolderKind",
+            vec![
+                ("MAINTENANCE_HOLDER_KIND_UNSPECIFIED", 0),
+                ("MAINTENANCE_HOLDER_KIND_ONLINE_BACKUP", 1),
+                ("MAINTENANCE_HOLDER_KIND_ONLINE_SCRUB", 2),
+                ("MAINTENANCE_HOLDER_KIND_ONLINE_RESTORE", 3),
+                ("MAINTENANCE_HOLDER_KIND_OFFLINE_MAINTENANCE", 4),
+                ("MAINTENANCE_HOLDER_KIND_CONTRACT_MIGRATION", 5),
+                ("MAINTENANCE_HOLDER_KIND_PROMOTION", 6),
+                ("MAINTENANCE_HOLDER_KIND_DEMOTION", 7),
+                ("MAINTENANCE_HOLDER_KIND_STARTUP_OR_RECOVERY", 8),
+            ],
+        ),
+        (
             "OfflineMaintenanceStartDisposition",
             vec![
                 ("OFFLINE_MAINTENANCE_START_DISPOSITION_UNSPECIFIED", 0),
                 ("OFFLINE_MAINTENANCE_START_DISPOSITION_ACCEPTED", 1),
                 ("OFFLINE_MAINTENANCE_START_DISPOSITION_ALREADY_ACCEPTED", 2),
                 ("OFFLINE_MAINTENANCE_START_DISPOSITION_TERMINAL", 3),
+                ("OFFLINE_MAINTENANCE_START_DISPOSITION_BUSY", 4),
             ],
         ),
         (
@@ -892,6 +911,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         "ChangeClusterRequest",
         "ChangeClusterResponse",
         "IdempotencyKeyReuseDetails",
+        "MaintenanceBusy",
     ];
     assert!(
         completed
@@ -903,7 +923,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        350
+        351
     );
     assert_eq!(
         messages

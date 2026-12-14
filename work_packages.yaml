@@ -41534,6 +41534,27 @@ work_packages:
   - Custody is acquired or released at a point other than ADR-0389 decision 6, or the slot write is held across an artifact, scrub, or restore-staging phase.
   - A demotion or promotion cutover can begin while an online backup, scrub, or restore preparation holds custody.
   - A control or start returns StorageUnavailable for contention, or busy for a call decision 8 does not make conflict.
+  closure:
+    status: complete
+    completed_at: '2026-12-14'
+    requirements_satisfied:
+    - MIG-024
+    - MSC-006
+    - MSC-007
+    - MSC-008
+    - MSC-009
+    evidence:
+    - tests/storage_recovery/maintenance_status_reads.rs::controls_during_an_online_backup_return_terminal_or_not_found_never_unavailable
+    - tests/storage_recovery/maintenance_status_reads.rs::conflicting_starts_during_an_online_backup_return_busy_naming_the_backup
+    - tests/storage_recovery/maintenance_status_reads.rs::demotion_waits_for_an_online_backup_artifact_and_never_interleaves
+    - tests/storage_recovery/online_migration_cutover_matrix.rs::abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_receipt_is_terminal
+    - tests/replication_follower/follower_maintenance.rs::a_follower_refuses_every_maintenance_start_as_follower_mode_until_promoted
+    - crates/riffdb-server/tests/maintenance_custody_schedules.rs::promotion_cutover_waits_for_custody_held_by_an_online_backup
+    - crates/riffdb-cli/interface/verify-checkpoint
+    decisions_taken:
+    - Used std::sync::{Mutex, Condvar} in MaintenanceCustody with acquire_with_yield for Shuttle schedules so --all-features Tokio tests never panic outside shuttle::check_random.
+    - Classified GetOfflineMaintenanceOperation as CutoverHoldClassV1::Read and CreateOfflineBackup, RetireOfflineBackup, StartOfflineStorageScrub as CutoverHoldClassV1::Control so open cutover proposals return MaintenanceBusy immediately from admit_start instead of timing out on the cutover hold gate.
+    - Added observe-only MaintenanceStatusTestPoint::DemotionWaitingForCustody under test-fixtures so MSC-008 synchronizes deterministically without sleeps.
 - id: WP-990
   name: Return a typed Validation error for structurally invalid riffdb.v1 requests
   tier: surface

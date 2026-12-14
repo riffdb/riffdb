@@ -2590,7 +2590,8 @@ impl ParkedSnapshotMigration {
 async fn pause_that_outlives_the_worker_stop_wait_still_pauses_and_resume_completes() {
     let mut parked = ParkedSnapshotMigration::start("online-pause-stop-timeout", 0xA1).await;
 
-    // The worker is parked mid-snapshot, so the stop wait expires.
+    // The worker is parked mid-snapshot, so the stop wait expires and returns
+    // typed MaintenanceBusy naming the contract migration (ADR-0389 decision 8).
     let pause = parked
         .client
         .pause_contract_migration(
@@ -2601,11 +2602,20 @@ async fn pause_that_outlives_the_worker_stop_wait_still_pauses_and_resume_comple
             &parked.app_meta,
         )
         .await
-        .expect_err("Pause cannot be confirmed while the worker is still running");
-    assert_eq!(
-        pause.public_error().map(|error| error.kind()),
-        Some(PublicErrorKind::StorageUnavailable)
-    );
+        .expect("Pause returns typed MaintenanceBusy while the worker is still running");
+    match pause.result {
+        Some(v1::pause_contract_migration_response::Result::Busy(busy)) => {
+            assert_eq!(
+                busy.holder,
+                v1::MaintenanceHolderKind::ContractMigration as i32
+            );
+            assert_eq!(
+                busy.holder_operation_id,
+                parked.operation_id.as_bytes().to_vec()
+            );
+        }
+        other => panic!("expected MaintenanceBusy for pending Pause, got {other:?}"),
+    }
     assert_eq!(
         parked.online_phase().await,
         v1::OnlineContractMigrationPhase::Snapshotting,
@@ -2613,7 +2623,7 @@ async fn pause_that_outlives_the_worker_stop_wait_still_pauses_and_resume_comple
     );
 
     // The Pause is still pending. A Resume now must not report success and
-    // then be overridden by the stale request: it is refused, retryably.
+    // then be overridden by the stale request: it returns MaintenanceBusy.
     let early_resume = parked
         .client
         .resume_contract_migration(
@@ -2624,11 +2634,20 @@ async fn pause_that_outlives_the_worker_stop_wait_still_pauses_and_resume_comple
             &parked.app_meta,
         )
         .await
-        .expect_err("Resume while a Pause is pending and unhonoured must not succeed");
-    assert_eq!(
-        early_resume.public_error().map(|error| error.kind()),
-        Some(PublicErrorKind::StorageUnavailable)
-    );
+        .expect("Resume while a Pause is pending returns typed MaintenanceBusy");
+    match early_resume.result {
+        Some(v1::resume_contract_migration_response::Result::Busy(busy)) => {
+            assert_eq!(
+                busy.holder,
+                v1::MaintenanceHolderKind::ContractMigration as i32
+            );
+            assert_eq!(
+                busy.holder_operation_id,
+                parked.operation_id.as_bytes().to_vec()
+            );
+        }
+        other => panic!("expected MaintenanceBusy for early Resume, got {other:?}"),
+    }
 
     // Once the worker runs again it observes the request and records it: the
     // receipt says Paused exactly when no worker is left.
@@ -2679,18 +2698,27 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
             &parked.app_meta,
         )
         .await
-        .expect_err("Abort cannot be confirmed while the worker is still running");
-    assert_eq!(
-        abort.public_error().map(|error| error.kind()),
-        Some(PublicErrorKind::StorageUnavailable)
-    );
+        .expect("Abort returns typed MaintenanceBusy while the worker is still running");
+    match abort.result {
+        Some(v1::abort_contract_migration_response::Result::Busy(busy)) => {
+            assert_eq!(
+                busy.holder,
+                v1::MaintenanceHolderKind::ContractMigration as i32
+            );
+            assert_eq!(
+                busy.holder_operation_id,
+                parked.operation_id.as_bytes().to_vec()
+            );
+        }
+        other => panic!("expected MaintenanceBusy for pending Abort, got {other:?}"),
+    }
     assert_eq!(
         parked.online_phase().await,
         v1::OnlineContractMigrationPhase::Snapshotting
     );
 
     // The receipt is not terminal, so the migration claim must still be held:
-    // a different migration operation is refused.
+    // a different migration operation is refused as BUSY naming the holder.
     let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
     let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
     let migration =
@@ -2715,21 +2743,28 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
     let refused = parked
         .client
         .apply_contract_migration(second_apply(operation_id(0xB7)), &parked.app_meta)
-        .await;
-    // The claim is held, so the second start is refused retryably, not
-    // accepted, queued, or reported as already applied.
+        .await
+        .expect("a second migration returns typed BUSY while the first receipt is non-terminal");
     assert_eq!(
-        refused
-            .as_ref()
-            .err()
-            .and_then(|error| error.public_error())
-            .map(|error| error.kind()),
-        Some(PublicErrorKind::StorageUnavailable),
-        "a second migration must be refused while the first receipt is non-terminal: {refused:?}"
+        refused.disposition,
+        v1::ContractMigrationStartDisposition::Busy as i32,
+        "a second migration must return BUSY while the first receipt is non-terminal: {refused:?}"
+    );
+    assert!(refused.operation.is_none(), "{refused:?}");
+    let refused_busy = refused
+        .busy
+        .expect("BUSY response must carry MaintenanceBusy");
+    assert_eq!(
+        refused_busy.holder,
+        v1::MaintenanceHolderKind::ContractMigration as i32
+    );
+    assert_eq!(
+        refused_busy.holder_operation_id,
+        parked.operation_id.as_bytes().to_vec()
     );
 
     // A later Pause must not downgrade the pending Abort, and a Resume must
-    // not silently withdraw it: both are refused while it is unhonoured.
+    // not silently withdraw it: both return MaintenanceBusy while it is unhonoured.
     let late_pause = parked
         .client
         .pause_contract_migration(
@@ -2740,11 +2775,20 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
             &parked.app_meta,
         )
         .await
-        .expect_err("Pause cannot be confirmed while the worker is still running");
-    assert_eq!(
-        late_pause.public_error().map(|error| error.kind()),
-        Some(PublicErrorKind::StorageUnavailable)
-    );
+        .expect("Pause returns typed MaintenanceBusy while the worker is still running");
+    match late_pause.result {
+        Some(v1::pause_contract_migration_response::Result::Busy(busy)) => {
+            assert_eq!(
+                busy.holder,
+                v1::MaintenanceHolderKind::ContractMigration as i32
+            );
+            assert_eq!(
+                busy.holder_operation_id,
+                parked.operation_id.as_bytes().to_vec()
+            );
+        }
+        other => panic!("expected MaintenanceBusy for late Pause, got {other:?}"),
+    }
     let late_resume = parked
         .client
         .resume_contract_migration(
@@ -2755,11 +2799,20 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
             &parked.app_meta,
         )
         .await
-        .expect_err("Resume must not withdraw a pending Abort");
-    assert_eq!(
-        late_resume.public_error().map(|error| error.kind()),
-        Some(PublicErrorKind::StorageUnavailable)
-    );
+        .expect("Resume returns typed MaintenanceBusy while Abort is pending");
+    match late_resume.result {
+        Some(v1::resume_contract_migration_response::Result::Busy(busy)) => {
+            assert_eq!(
+                busy.holder,
+                v1::MaintenanceHolderKind::ContractMigration as i32
+            );
+            assert_eq!(
+                busy.holder_operation_id,
+                parked.operation_id.as_bytes().to_vec()
+            );
+        }
+        other => panic!("expected MaintenanceBusy for late Resume, got {other:?}"),
+    }
 
     // The worker observes the request, records the abort (not the later
     // Pause), and only then is the claim released.
@@ -2836,9 +2889,8 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
             {
                 break;
             }
-            Err(error)
-                if error.public_error().map(|public| public.kind())
-                    == Some(PublicErrorKind::StorageUnavailable) => {}
+            Ok(response)
+                if response.disposition == v1::ContractMigrationStartDisposition::Busy as i32 => {}
             other => panic!("the claim release must end in acceptance, got {other:?}"),
         }
         assert!(

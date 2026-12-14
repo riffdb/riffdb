@@ -60,6 +60,7 @@ use riffdb_types::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::maintenance_custody::{MaintenanceCustody, MaintenanceCustodyGuard};
 use crate::maintenance_lifecycle::{MaintenanceLifecycle, MaintenanceReceiptClaim};
 use crate::maintenance_migration::classify_preflight_finding;
 use crate::online_cutover_proposal::{CutoverProposalSignal, CutoverWithdrawalCause};
@@ -88,14 +89,60 @@ pub(crate) struct SharedMaintenanceStorage {
     slot: Arc<RwLock<SourceOfflineStorageSlotV1>>,
     online_receipt_lock: Arc<Mutex<()>>,
     receipts: MaintenanceReceiptReader,
-    online_task: Arc<terminal_release::OnlineTaskHolder>,
+    custody: Arc<MaintenanceCustody>,
 }
 
 impl SharedMaintenanceStorage {
     /// The lock-free reader every status read goes through (ADR-0389
-    /// decision 2). It takes neither the slot nor the online receipt lock.
+    /// decision 2). It takes neither custody, the slot nor the online receipt lock.
     pub(crate) const fn receipts(&self) -> &MaintenanceReceiptReader {
         &self.receipts
+    }
+
+    /// The exclusive per-database maintenance custody claim (`ADR-0389`
+    /// decision 6). Lock order: `custody` -> `online_receipt_lock` -> `slot`.
+    pub(crate) const fn custody(&self) -> &Arc<MaintenanceCustody> {
+        &self.custody
+    }
+
+    /// Waits for and acquires maintenance custody on a blocking thread
+    /// (`ADR-0389` decision 6). Never call from a `BlockingPortDriver` worker.
+    pub(crate) fn acquire_custody_blocking(
+        &self,
+        holder: riffdb_service::MaintenanceBusyV1,
+    ) -> MaintenanceCustodyGuard {
+        self.custody.acquire_blocking(holder)
+    }
+
+    /// Acquires `StartupOrRecovery` maintenance custody off the async runtime
+    /// via `spawn_blocking` (`ADR-0389` decision 6).
+    pub(crate) async fn acquire_startup_custody_async(
+        &self,
+    ) -> Result<MaintenanceCustodyGuard, crate::daemon::DaemonError> {
+        self.acquire_custody_async(riffdb_service::MaintenanceBusyV1::startup_or_recovery())
+            .await
+            .map_err(|()| crate::daemon::DaemonError::MaintenanceDriver)
+    }
+
+    /// Takes an admitted trigger's custody guard or acquires `StartupOrRecovery`
+    /// custody off the async runtime (`ADR-0389` decision 6).
+    pub(crate) async fn take_or_acquire_startup_custody(
+        &self,
+        trigger: &mut MaintenanceTrigger,
+    ) -> Result<MaintenanceCustodyGuard, crate::daemon::DaemonError> {
+        match trigger.take_custody() {
+            Some(guard) => Ok(guard),
+            None => self.acquire_startup_custody_async().await,
+        }
+    }
+
+    /// Waits for and acquires maintenance custody off the async runtime via
+    /// `spawn_blocking` (`ADR-0389` decision 6).
+    pub(crate) async fn acquire_custody_async(
+        &self,
+        holder: riffdb_service::MaintenanceBusyV1,
+    ) -> Result<MaintenanceCustodyGuard, ()> {
+        self.custody.acquire_async(holder).await
     }
 
     pub(crate) fn read(
@@ -134,30 +181,25 @@ impl SharedMaintenanceStorage {
         self.slot.try_write()
     }
 
-    /// Takes the slot write for one online backup, scrub or restore
-    /// preparation, recorded as held by `operation` until the guard drops, so
-    /// a start that finds the task's receipt terminal waits for its release
-    /// (ADR-0389 Amendment 2).
-    pub(crate) fn write_for_online_task(
-        &self,
-        operation: OfflineMaintenanceOperationId,
-    ) -> Result<terminal_release::OnlineTaskSlotGuard<'_>, ()> {
-        let slot = self.slot.write().map_err(|_| ())?;
-        Ok(terminal_release::OnlineTaskSlotGuard::new(
-            slot,
-            &self.online_task,
-            operation,
-        ))
-    }
-
     /// Serializes read-compare-write-rename updates to online migration
     /// receipts (`F-143`) without blocking concurrent read-only observers.
-    /// Always acquire BEFORE `read()` / `try_read()`.
+    /// Always acquire AFTER `custody` and BEFORE `read()` / `try_read()`.
     pub(crate) fn lock_online_receipt(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, ()>, std::sync::PoisonError<std::sync::MutexGuard<'_, ()>>>
     {
         self.online_receipt_lock.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_storage(storage: RedbMaintenanceStorage) -> Self {
+        let receipts = storage.receipt_reader();
+        Self {
+            slot: Arc::new(RwLock::new(SourceOfflineStorageSlotV1::new(storage))),
+            online_receipt_lock: Arc::new(Mutex::new(())),
+            receipts,
+            custody: MaintenanceCustody::new(),
+        }
     }
 
     #[cfg(test)]
@@ -193,21 +235,22 @@ impl MigrationProcessExclusion {
         }
     }
 
+    fn current_owner(&self) -> Option<MigrationProcessOwner> {
+        self.owner.lock().ok().and_then(|guard| *guard)
+    }
+
     fn claim(
         self: &Arc<Self>,
         database_id: DatabaseId,
         operation_id: ContractMigrationOperationId,
-    ) -> Result<MigrationProcessLease, MigrationProcessExclusionError> {
+    ) -> Result<MigrationProcessLease, Option<MigrationProcessOwner>> {
         let owner = MigrationProcessOwner {
             database_id,
             operation_id,
         };
-        let mut current = self
-            .owner
-            .lock()
-            .map_err(|_| MigrationProcessExclusionError)?;
-        if current.is_some() {
-            return Err(MigrationProcessExclusionError);
+        let mut current = self.owner.lock().map_err(|_| None)?;
+        if let Some(active) = *current {
+            return Err(Some(active));
         }
         *current = Some(owner);
         Ok(MigrationProcessLease {
@@ -276,7 +319,7 @@ pub(crate) fn shared_maintenance_storage(
         slot: Arc::new(RwLock::new(SourceOfflineStorageSlotV1::new(storage))),
         online_receipt_lock: Arc::new(Mutex::new(())),
         receipts,
-        online_task: Arc::new(terminal_release::OnlineTaskHolder::default()),
+        custody: MaintenanceCustody::new(),
     }
 }
 
@@ -285,24 +328,29 @@ pub(crate) enum MaintenanceTrigger {
     CreateBackup {
         request: CreateOfflineBackupRequest,
         start_ready: oneshot::Receiver<()>,
+        custody: Option<MaintenanceCustodyGuard>,
     },
     RestoreBackup {
         request: RestoreOfflineBackupRequest,
         credential: riffdb_auth::RetainedOpaqueCredential,
         start_ready: oneshot::Receiver<()>,
+        custody: Option<MaintenanceCustodyGuard>,
     },
     RestoreArchivedBackup {
         request: riffdb_service::RestoreArchivedBackupRequest,
         credential: riffdb_auth::RetainedOpaqueCredential,
         start_ready: oneshot::Receiver<()>,
+        custody: Option<MaintenanceCustodyGuard>,
     },
     RetireBackup {
         request: RetireOfflineBackupRequest,
         start_ready: oneshot::Receiver<()>,
+        custody: Option<MaintenanceCustodyGuard>,
     },
     StorageScrub {
         request: riffdb_service::StartOfflineStorageScrubRequest,
         start_ready: oneshot::Receiver<()>,
+        custody: Option<MaintenanceCustodyGuard>,
     },
     RecoveryRestore {
         restore: RecoveryOfflineMaintenanceRestore,
@@ -311,6 +359,7 @@ pub(crate) enum MaintenanceTrigger {
     ContractMigrationApply {
         operation_id: riffdb_types::ContractMigrationOperationId,
         start_ready: oneshot::Receiver<()>,
+        custody: Option<MaintenanceCustodyGuard>,
     },
     OnlineContractMigrationApply {
         operation_id: riffdb_types::ContractMigrationOperationId,
@@ -319,6 +368,33 @@ pub(crate) enum MaintenanceTrigger {
 }
 
 impl MaintenanceTrigger {
+    /// Attaches the custody guard acquired at start admission so custody stays
+    /// held continuously until the daemon driver task finishes (`ADR-0389`
+    /// decision 6).
+    pub(crate) fn attach_custody(&mut self, guard: MaintenanceCustodyGuard) {
+        match self {
+            Self::CreateBackup { custody, .. }
+            | Self::RestoreBackup { custody, .. }
+            | Self::RestoreArchivedBackup { custody, .. }
+            | Self::RetireBackup { custody, .. }
+            | Self::StorageScrub { custody, .. }
+            | Self::ContractMigrationApply { custody, .. } => *custody = Some(guard),
+            Self::RecoveryRestore { .. } | Self::OnlineContractMigrationApply { .. } => {}
+        }
+    }
+
+    /// Transfers the custody guard from this trigger into its executing task.
+    pub(crate) fn take_custody(&mut self) -> Option<MaintenanceCustodyGuard> {
+        match self {
+            Self::CreateBackup { custody, .. }
+            | Self::RestoreBackup { custody, .. }
+            | Self::RestoreArchivedBackup { custody, .. }
+            | Self::RetireBackup { custody, .. }
+            | Self::StorageScrub { custody, .. }
+            | Self::ContractMigrationApply { custody, .. } => custody.take(),
+            Self::RecoveryRestore { .. } | Self::OnlineContractMigrationApply { .. } => None,
+        }
+    }
     /// Returns the caller-stable operation identity.
     pub(crate) const fn offline_operation_id(&self) -> Option<OfflineMaintenanceOperationId> {
         match self {
@@ -634,19 +710,27 @@ impl MaintenanceController {
         )
     }
 
-    /// Whether a cutover proposal is open: from the driver's registration of
-    /// its attempt until the receipt leaves `Proposed` and `Activating`.
-    /// Maintenance that bypasses admission answers the typed retryable
-    /// refusal meanwhile (`ADR-0380` decision 4). A poisoned slot counts as
-    /// open, so the refusal fails closed.
-    pub(crate) fn cutover_proposal_open(&self) -> bool {
-        self.active_proposal
-            .lock()
-            .map_or(true, |slot| slot.is_some())
+    /// Returns the open cutover proposal's migration operation ID when present.
+    /// Maintenance that bypasses admission answers the typed busy refusal
+    /// meanwhile (`ADR-0380` decision 4, `ADR-0389` decision 8). A poisoned
+    /// slot returns `Err(())`, so the refusal fails closed.
+    fn active_cutover_proposal_id(&self) -> Result<Option<ContractMigrationOperationId>, ()> {
+        let slot = self.active_proposal.lock().map_err(|_| ())?;
+        Ok(slot.as_ref().map(|signal| signal.operation_id()))
+    }
+
+    /// Names the conflicting lifecycle or active migration holder when a new
+    /// start cannot be admitted (`ADR-0389` decision 8 & 9).
+    pub(super) fn busy_for_unavailable_start(&self) -> Option<riffdb_service::MaintenanceBusyV1> {
+        self.lifecycle.active_holder().or_else(|| {
+            self.migration_exclusion.current_owner().map(|owner| {
+                riffdb_service::MaintenanceBusyV1::contract_migration(owner.operation_id)
+            })
+        })
     }
 
     /// Asks the driver to withdraw the attempt in flight (`ADR-0380`
-    /// decision 12). Refuses retryably when no attempt is registered.
+    /// decision 12). Refuses busy when no attempt is registered (`ADR-0389`).
     fn request_cutover_withdrawal(
         &self,
         operation_id: ContractMigrationOperationId,
@@ -659,7 +743,11 @@ impl MaintenanceController {
             .as_ref()
             .filter(|signal| signal.operation_id() == operation_id)
             .cloned()
-            .ok_or(ContractMigrationControlPortError::Unavailable)?;
+            .ok_or_else(|| {
+                ContractMigrationControlPortError::Busy(
+                    riffdb_service::MaintenanceBusyV1::contract_migration(operation_id),
+                )
+            })?;
         signal.request(cause);
         #[cfg(feature = "test-fixtures")]
         crate::online_cutover_probe::observe(
@@ -728,7 +816,9 @@ impl MaintenanceController {
         if let Some(handle) = handle
             && !handle.request_stop_and_wait(reason, timeout)
         {
-            return Err(ContractMigrationControlPortError::Unavailable);
+            return Err(ContractMigrationControlPortError::Busy(
+                riffdb_service::MaintenanceBusyV1::contract_migration(operation_id),
+            ));
         }
         Ok(())
     }
@@ -747,15 +837,7 @@ impl MaintenanceController {
                 .map(|g| *g)
                 .map_err(|_| ContractMigrationControlPortError::Integrity)?;
             {
-                let maintenance_slot = match self.storage.try_read() {
-                    Ok(slot) => slot,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        return Err(ContractMigrationControlPortError::Unavailable);
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        return Err(ContractMigrationControlPortError::Integrity);
-                    }
-                };
+                let maintenance_slot = read_slot_for_control(self)?;
                 let maintenance = maintenance_slot
                     .ordinary_ref()
                     .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -774,7 +856,9 @@ impl MaintenanceController {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(ContractMigrationControlPortError::Unavailable);
+                return Err(ContractMigrationControlPortError::Busy(
+                    riffdb_service::MaintenanceBusyV1::contract_migration(operation_id),
+                ));
             }
             let guard = self
                 .cutover_finished
@@ -1359,6 +1443,11 @@ fn acknowledge_promotion_receipt_loss(
         PromotionReceiptLossAcknowledgementModeV1 as StoredMode,
         PromotionReceiptLossAcknowledgementV1 as Stored,
     };
+    let _custody = controller
+        .storage
+        .custody()
+        .try_acquire(riffdb_service::MaintenanceBusyV1::startup_or_recovery())
+        .map_err(|_| PortError::Unavailable)?;
     let mut slot = controller
         .storage
         .try_write()
@@ -1695,6 +1784,18 @@ fn admit_contract_migration_start(
         return answer;
     }
 
+    // ADR-0389 decision 6 & 8: acquire custody BEFORE online_receipt_lock and
+    // slot (fixed lock order). Any active custody holder refuses the start as
+    // Busy naming that holder without waiting.
+    let mut custody_guard = Some(
+        controller
+            .storage
+            .custody()
+            .try_acquire(riffdb_service::MaintenanceBusyV1::contract_migration(
+                operation_id,
+            ))
+            .map_err(ContractMigrationStartPortError::Busy)?,
+    );
     let _receipt_guard = controller
         .storage
         .lock_online_receipt()
@@ -1702,7 +1803,13 @@ fn admit_contract_migration_start(
     let maintenance_slot = match controller.storage.try_read() {
         Ok(slot) => slot,
         Err(std::sync::TryLockError::WouldBlock) => {
-            return Err(ContractMigrationStartPortError::Unavailable);
+            // Custody is already held exclusively, so any concurrent slot
+            // writer holds it only for a single bounded record (vote,
+            // acknowledgement, or offline activation).
+            controller
+                .storage
+                .read()
+                .map_err(|_| ContractMigrationStartPortError::Integrity)?
         }
         Err(std::sync::TryLockError::Poisoned(_)) => {
             return Err(ContractMigrationStartPortError::Integrity);
@@ -1759,13 +1866,22 @@ fn admit_contract_migration_start(
         return Err(ContractMigrationStartPortError::AlreadyAppliedMismatch);
     }
     if !controller.lifecycle.maintenance_start_available() {
-        return Err(ContractMigrationStartPortError::Unavailable);
+        return Err(controller.busy_for_unavailable_start().map_or(
+            ContractMigrationStartPortError::Unavailable,
+            ContractMigrationStartPortError::Busy,
+        ));
     }
 
     let migration_lease = controller
         .migration_exclusion
         .claim(authorization.database_id(), operation_id)
-        .map_err(|_| ContractMigrationStartPortError::Unavailable)?;
+        .map_err(|active| {
+            active.map_or(ContractMigrationStartPortError::Unavailable, |owner| {
+                ContractMigrationStartPortError::Busy(
+                    riffdb_service::MaintenanceBusyV1::contract_migration(owner.operation_id),
+                )
+            })
+        })?;
 
     let durable_artifacts = ContractMigrationArtifactsV1::new(
         artifacts.parent_hash(),
@@ -1821,6 +1937,8 @@ fn admit_contract_migration_start(
             &compat,
         );
         drop(maintenance_slot);
+        drop(_receipt_guard);
+        drop(custody_guard);
         let _ = start_ready.send(());
         migration_lease.retain();
         return result;
@@ -1866,10 +1984,14 @@ fn admit_contract_migration_start(
             let trigger = MaintenanceTrigger::ContractMigrationApply {
                 operation_id,
                 start_ready: ready,
+                custody: custody_guard.take(),
             };
             if let Err(error) = controller.triggers.try_send(trigger) {
-                drop(error.into_inner());
+                custody_guard = error.into_inner().take_custody();
                 controller.lifecycle.fail_migration_closed(operation_id);
+                drop(maintenance_slot);
+                drop(_receipt_guard);
+                drop(custody_guard);
                 return Err(ContractMigrationStartPortError::OutcomeUnknown);
             }
             let result = contract_migration_start_result(
@@ -1878,6 +2000,7 @@ fn admit_contract_migration_start(
                 &receipt,
             );
             drop(maintenance_slot);
+            drop(_receipt_guard);
             let _ = start_ready.send(());
             migration_lease.retain();
             result
@@ -2157,17 +2280,14 @@ fn control_contract_migration(
         }
     };
 
+    // ADR-0389 decision 8: Pause, Resume, and Abort conflict only with a role
+    // change, startup/recovery, or an offline loan holding custody. Under an
+    // online backup, scrub, or restore task's custody they proceed normally.
+    check_control_custody(controller)?;
+
     // First inspect lineage and current online phase under maintenance lock.
     let mut current_phase = {
-        let maintenance_slot = match controller.storage.try_read() {
-            Ok(slot) => slot,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(ContractMigrationControlPortError::Unavailable);
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err(ContractMigrationControlPortError::Integrity);
-            }
-        };
+        let maintenance_slot = read_slot_for_control(controller)?;
         let maintenance = maintenance_slot
             .ordinary_ref()
             .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -2221,19 +2341,12 @@ fn control_contract_migration(
             controller
                 .stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause)?;
             let saw_cutting_over = {
+                check_control_custody(controller)?;
                 let _receipt_guard = controller
                     .storage
                     .lock_online_receipt()
                     .map_err(|_| ContractMigrationControlPortError::Integrity)?;
-                let maintenance_slot = match controller.storage.try_read() {
-                    Ok(slot) => slot,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        return Err(ContractMigrationControlPortError::Unavailable);
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        return Err(ContractMigrationControlPortError::Integrity);
-                    }
-                };
+                let maintenance_slot = read_slot_for_control(controller)?;
                 let maintenance = maintenance_slot
                     .ordinary_ref()
                     .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -2273,19 +2386,12 @@ fn control_contract_migration(
         (ContractMigrationControlAction::Resume, O::Paused) => {
             controller
                 .stop_online_worker_if_matching(operation_id, OnlineWorkerStopReason::Pause)?;
+            check_control_custody(controller)?;
             let _receipt_guard = controller
                 .storage
                 .lock_online_receipt()
                 .map_err(|_| ContractMigrationControlPortError::Integrity)?;
-            let maintenance_slot = match controller.storage.try_read() {
-                Ok(slot) => slot,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    return Err(ContractMigrationControlPortError::Unavailable);
-                }
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(ContractMigrationControlPortError::Integrity);
-                }
-            };
+            let maintenance_slot = read_slot_for_control(controller)?;
             let maintenance = maintenance_slot
                 .ordinary_ref()
                 .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -2316,9 +2422,11 @@ fn control_contract_migration(
             // A Pause or Abort that gave up waiting is still pending and the
             // worker will honour it. Reporting this Resume as a successful
             // no-op would be contradicted moments later, and a Resume never
-            // withdraws an Abort: refuse retryably until the worker stops.
+            // withdraws an Abort: return busy naming this migration (ADR-0389).
             if controller.has_unhonoured_online_stop_request(operation_id) {
-                return Err(ContractMigrationControlPortError::Unavailable);
+                return Err(ContractMigrationControlPortError::Busy(
+                    riffdb_service::MaintenanceBusyV1::contract_migration(operation_id),
+                ));
             }
         }
         (
@@ -2338,19 +2446,12 @@ fn control_contract_migration(
             let mut aborted_now = false;
             let mut saw_cutting_over = false;
             {
+                check_control_custody(controller)?;
                 let _receipt_guard = controller
                     .storage
                     .lock_online_receipt()
                     .map_err(|_| ContractMigrationControlPortError::Integrity)?;
-                let maintenance_slot = match controller.storage.try_read() {
-                    Ok(slot) => slot,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        return Err(ContractMigrationControlPortError::Unavailable);
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        return Err(ContractMigrationControlPortError::Integrity);
-                    }
-                };
+                let maintenance_slot = read_slot_for_control(controller)?;
                 let maintenance = maintenance_slot
                     .ordinary_ref()
                     .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -2394,15 +2495,7 @@ fn control_contract_migration(
         ) => {}
     }
 
-    let maintenance_slot = match controller.storage.try_read() {
-        Ok(slot) => slot,
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return Err(ContractMigrationControlPortError::Unavailable);
-        }
-        Err(std::sync::TryLockError::Poisoned(_)) => {
-            return Err(ContractMigrationControlPortError::Integrity);
-        }
-    };
+    let maintenance_slot = read_slot_for_control(controller)?;
     let maintenance = maintenance_slot
         .ordinary_ref()
         .map_err(|_| ContractMigrationControlPortError::Unavailable)?;
@@ -2414,6 +2507,41 @@ fn control_contract_migration(
     contract_migration_observation(maintenance, &compat)
         .map(Some)
         .map_err(|_| ContractMigrationControlPortError::Integrity)
+}
+
+fn check_control_custody(
+    controller: &MaintenanceController,
+) -> Result<(), ContractMigrationControlPortError> {
+    if let Some(holder) = controller.storage.custody().current()
+        && MaintenanceCustody::holder_conflicts_with_control(holder)
+    {
+        return Err(ContractMigrationControlPortError::Busy(holder));
+    }
+    Ok(())
+}
+
+fn read_slot_for_control(
+    controller: &MaintenanceController,
+) -> Result<
+    std::sync::RwLockReadGuard<'_, SourceOfflineStorageSlotV1>,
+    ContractMigrationControlPortError,
+> {
+    check_control_custody(controller)?;
+    match controller.storage.try_read() {
+        Ok(slot) => Ok(slot),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            check_control_custody(controller)?;
+            // Any remaining writer that does not hold conflicting custody
+            // holds the slot only for a single bounded receipt write or vote.
+            controller
+                .storage
+                .read()
+                .map_err(|_| ContractMigrationControlPortError::Integrity)
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            Err(ContractMigrationControlPortError::Integrity)
+        }
+    }
 }
 
 fn receipt_lineage(
@@ -2810,8 +2938,14 @@ fn admit_restore_retry(
     input_hash: OfflineMaintenanceInputHash,
     retry: AuthorizedRestoreRetryStart,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
-    if controller.cutover_proposal_open() {
-        return Err(OfflineMaintenanceStartPortError::Unavailable);
+    match controller.active_cutover_proposal_id() {
+        Ok(Some(proposal_op)) => {
+            return Err(OfflineMaintenanceStartPortError::Busy(
+                riffdb_service::MaintenanceBusyV1::contract_migration(proposal_op),
+            ));
+        }
+        Err(()) => return Err(OfflineMaintenanceStartPortError::Unavailable),
+        Ok(None) => {}
     }
     if retry.request().operation_id() != operation_id || retry.request().input_hash() != input_hash
     {
@@ -2897,11 +3031,17 @@ fn admit_start(
     controller: &MaintenanceController,
     request: AuthorizedOfflineMaintenanceStart,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
-    // `ADR-0380` decision 4: offline maintenance bypasses the cutover gate,
-    // so while a proposal is open it is refused retryably before anything
-    // is read or staged.
-    if controller.cutover_proposal_open() {
-        return Err(OfflineMaintenanceStartPortError::Unavailable);
+    // `ADR-0380` decision 4 & `ADR-0389` decision 8: offline maintenance
+    // bypasses the cutover gate, so while a proposal is open it is refused
+    // busy naming the migration before anything is read or staged.
+    match controller.active_cutover_proposal_id() {
+        Ok(Some(proposal_op)) => {
+            return Err(OfflineMaintenanceStartPortError::Busy(
+                riffdb_service::MaintenanceBusyV1::contract_migration(proposal_op),
+            ));
+        }
+        Err(()) => return Err(OfflineMaintenanceStartPortError::Unavailable),
+        Ok(None) => {}
     }
     let request = match request {
         archive @ AuthorizedOfflineMaintenanceStart::RestoreArchivedBackup { .. } => {
@@ -2919,9 +3059,9 @@ fn admit_start(
     let operation_id = prepared.receipt.operation_id();
     let kind = prepared.receipt.operation_kind();
     // ADR-0389 Amendment 2: a repeat is answered from its published receipt
-    // before the slot is consulted. A receipt of another kind is the stable
-    // mismatch (decision 7); a V1 receipt of the other kind is refused by
-    // check_repeat_matches.
+    // before custody or the slot is consulted. A receipt of another kind is
+    // the stable mismatch (decision 7); a V1 receipt of the other kind is
+    // refused by check_repeat_matches.
     match terminal_release::published_for_repeat(controller, operation_id) {
         Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Maintenance(existing)) => {
             if let Some(answer) = answer_repeat(controller, &prepared.receipt, &existing) {
@@ -2931,7 +3071,19 @@ fn admit_start(
         Some(_) => return Err(OfflineMaintenanceStartPortError::InputMismatch),
         None => {}
     }
-    let mut storage_slot = lock_start_storage(controller, operation_id)?;
+    let is_online = controller.lifecycle.online_execution_enabled();
+    let holder = match (kind, is_online) {
+        (OfflineMaintenanceOperationKind::CreateBackup, true) => {
+            riffdb_service::MaintenanceBusyV1::online_backup(operation_id)
+        }
+        (OfflineMaintenanceOperationKind::RestoreBackup, true) => {
+            riffdb_service::MaintenanceBusyV1::online_restore(operation_id)
+        }
+        _ => riffdb_service::MaintenanceBusyV1::offline_maintenance(operation_id),
+    };
+    let (custody_guard, mut storage_slot) =
+        lock_start_storage(controller, operation_id, holder, is_online)?;
+    let mut custody_guard = Some(custody_guard);
     let mut storage = storage_slot
         .ordinary_mut()
         .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
@@ -2944,7 +3096,13 @@ fn admit_start(
         .take()
         .expect("a prepared maintenance start owns one readiness sender");
     let result = if let Some(existing) = existing {
-        resolve_existing(controller, &mut storage, prepared, existing)
+        resolve_existing(
+            controller,
+            &mut storage,
+            prepared,
+            existing,
+            &mut custody_guard,
+        )
     } else {
         archive::refuse_archive_collision(controller, &mut storage, operation_id)?;
         scrub::refuse_scrub_collision(controller, &mut storage, operation_id)?;
@@ -2952,7 +3110,10 @@ fn admit_start(
         // request reserved its blocking permit. Only exact duplicates above may
         // resolve while ordinary admission is frozen.
         if !controller.lifecycle.maintenance_start_available() {
-            return Err(OfflineMaintenanceStartPortError::Unavailable);
+            return Err(controller.busy_for_unavailable_start().map_or(
+                OfflineMaintenanceStartPortError::Unavailable,
+                OfflineMaintenanceStartPortError::Busy,
+            ));
         }
         // A name this start can never use is refused before any receipt is
         // written, so the refusal leaves nothing durable behind.
@@ -2972,16 +3133,21 @@ fn admit_start(
             .create_or_read_receipt(&prepared.receipt)
             .map_err(|error| map_receipt_create_error(controller, operation_id, kind, error))?
         {
-            OfflineMaintenanceReceiptCreateResultV1::Existing(existing) => {
-                resolve_existing(controller, &mut storage, prepared, *existing)
-            }
+            OfflineMaintenanceReceiptCreateResultV1::Existing(existing) => resolve_existing(
+                controller,
+                &mut storage,
+                prepared,
+                *existing,
+                &mut custody_guard,
+            ),
             OfflineMaintenanceReceiptCreateResultV1::Created => {
-                admit_created(controller, &mut storage, prepared)
+                admit_created(controller, &mut storage, prepared, &mut custody_guard)
             }
         }
     };
     drop(storage);
     drop(storage_slot);
+    drop(custody_guard);
     let _ = start_ready.send(());
     result
 }
@@ -3035,7 +3201,12 @@ fn admit_retire_start(
         }
         _ => {}
     }
-    let mut storage_slot = lock_start_storage(controller, operation_id)?;
+    let (custody_guard, mut storage_slot) = lock_start_storage(
+        controller,
+        operation_id,
+        riffdb_service::MaintenanceBusyV1::offline_maintenance(operation_id),
+        false,
+    )?;
     let mut storage = storage_slot
         .ordinary_mut()
         .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
@@ -3072,7 +3243,10 @@ fn admit_retire_start(
         existing
     } else {
         if !controller.lifecycle.maintenance_start_available() {
-            return Err(OfflineMaintenanceStartPortError::Unavailable);
+            return Err(controller.busy_for_unavailable_start().map_or(
+                OfflineMaintenanceStartPortError::Unavailable,
+                OfflineMaintenanceStartPortError::Busy,
+            ));
         }
         archive::refuse_archive_collision(controller, &mut storage, operation_id)?;
         scrub::refuse_scrub_collision(controller, &mut storage, operation_id)?;
@@ -3171,18 +3345,24 @@ fn admit_retire_start(
             .map_err(|_| OfflineMaintenanceStartPortError::OutcomeUnknown)?;
         receipt = draining;
     }
+    let mut custody_guard = Some(custody_guard);
     let trigger = MaintenanceTrigger::RetireBackup {
         request,
         start_ready: ready,
+        custody: custody_guard.take(),
     };
-    controller.triggers.try_send(trigger).map_err(|error| {
-        drop(error.into_inner());
+    if let Err(error) = controller.triggers.try_send(trigger) {
+        custody_guard = error.into_inner().take_custody();
         controller.lifecycle.fail_closed(operation_id);
-        OfflineMaintenanceStartPortError::OutcomeUnknown
-    })?;
+        drop(storage);
+        drop(storage_slot);
+        drop(custody_guard);
+        return Err(OfflineMaintenanceStartPortError::OutcomeUnknown);
+    }
     let result = retire_start_result(disposition, &receipt);
     drop(storage);
     drop(storage_slot);
+    drop(custody_guard);
     let _ = start_ready.send(());
     result
 }
@@ -3219,6 +3399,7 @@ fn prepare_start(
                 trigger: MaintenanceTrigger::CreateBackup {
                     request,
                     start_ready: ready,
+                    custody: None,
                 },
                 start_ready: Some(start_ready),
             })
@@ -3253,6 +3434,7 @@ fn prepare_start(
                     request,
                     credential,
                     start_ready: ready,
+                    custody: None,
                 },
                 start_ready: Some(start_ready),
             })
@@ -3291,6 +3473,7 @@ fn admit_created(
     controller: &MaintenanceController,
     storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
     prepared: PreparedStart,
+    custody_guard: &mut Option<MaintenanceCustodyGuard>,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
     let PreparedStart {
         receipt, trigger, ..
@@ -3307,6 +3490,7 @@ fn admit_created(
         storage,
         receipt,
         trigger,
+        custody_guard,
         OfflineMaintenanceStartDisposition::Accepted,
     )
 }
@@ -3315,7 +3499,8 @@ fn enqueue_claimed(
     controller: &MaintenanceController,
     storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
     receipt: OfflineMaintenanceReceiptV1,
-    trigger: MaintenanceTrigger,
+    mut trigger: MaintenanceTrigger,
+    custody_guard: &mut Option<MaintenanceCustodyGuard>,
     disposition: OfflineMaintenanceStartDisposition,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
     let operation_id = receipt.operation_id();
@@ -3337,10 +3522,13 @@ fn enqueue_claimed(
         receipt
     };
 
+    if let Some(guard) = custody_guard.take() {
+        trigger.attach_custody(guard);
+    }
     match controller.triggers.try_send(trigger) {
         Ok(()) => start_result(disposition, &receipt),
         Err(error) => {
-            drop(error.into_inner());
+            *custody_guard = error.into_inner().take_custody();
             controller.lifecycle.fail_closed(operation_id);
             fail_without_driver(storage, receipt)
         }
@@ -3396,6 +3584,7 @@ fn resolve_existing(
     storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
     prepared: PreparedStart,
     existing: OfflineMaintenanceReceiptV1,
+    custody_guard: &mut Option<MaintenanceCustodyGuard>,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
     let PreparedStart {
         receipt, trigger, ..
@@ -3423,6 +3612,7 @@ fn resolve_existing(
             storage,
             existing,
             trigger,
+            custody_guard,
             OfflineMaintenanceStartDisposition::AlreadyAccepted,
         ),
     }
@@ -3649,21 +3839,39 @@ pub(crate) fn format_refusal(
 fn lock_start_storage(
     controller: &MaintenanceController,
     operation_id: OfflineMaintenanceOperationId,
+    holder: riffdb_service::MaintenanceBusyV1,
+    is_online_task: bool,
 ) -> Result<
-    std::sync::RwLockWriteGuard<'_, SourceOfflineStorageSlotV1>,
+    (
+        MaintenanceCustodyGuard,
+        std::sync::RwLockWriteGuard<'_, SourceOfflineStorageSlotV1>,
+    ),
     OfflineMaintenanceStartPortError,
 > {
-    match controller.storage.try_write() {
-        Ok(storage) => Ok(storage),
+    let custody = if is_online_task {
+        controller.storage.custody().try_acquire_online_task(holder)
+    } else {
+        controller.storage.custody().try_acquire(holder)
+    }
+    .map_err(OfflineMaintenanceStartPortError::Busy)?;
+    let slot = match controller.storage.try_write() {
+        Ok(storage) => storage,
         Err(std::sync::TryLockError::WouldBlock) => {
-            Err(OfflineMaintenanceStartPortError::Unavailable)
+            // Custody is already held exclusively; any transient slot holder
+            // is a bounded read or single-record follower vote.
+            controller.storage.write().map_err(|poisoned| {
+                drop(poisoned.into_inner());
+                controller.lifecycle.fail_closed(operation_id);
+                OfflineMaintenanceStartPortError::Integrity
+            })?
         }
         Err(std::sync::TryLockError::Poisoned(poisoned)) => {
             drop(poisoned.into_inner());
             controller.lifecycle.fail_closed(operation_id);
-            Err(OfflineMaintenanceStartPortError::Integrity)
+            return Err(OfflineMaintenanceStartPortError::Integrity);
         }
-    }
+    };
+    Ok((custody, slot))
 }
 
 /// ADR-0404: a restore's storage refusal that decided from a decoded identity
@@ -3842,6 +4050,7 @@ mod tests {
             trigger: MaintenanceTrigger::CreateBackup {
                 request,
                 start_ready: ready,
+                custody: None,
             },
             start_ready: Some(start_ready),
         }
@@ -4002,7 +4211,7 @@ mod tests {
                 .expect("persist accepted receipt"),
             OfflineMaintenanceReceiptCreateResultV1::Created
         );
-        let result = resolve_existing(&controller, &mut storage, prepared, existing)
+        let result = resolve_existing(&controller, &mut storage, prepared, existing, &mut None)
             .expect("resolve existing");
 
         assert_eq!(
@@ -4010,7 +4219,7 @@ mod tests {
             OfflineMaintenanceStartDisposition::AlreadyAccepted
         );
         assert_eq!(
-            result.operation().phase(),
+            result.operation().expect("operation").phase(),
             OfflineMaintenanceObservationPhase::Draining
         );
         assert_eq!(
@@ -4048,6 +4257,7 @@ mod tests {
                 .expect("installed storage"),
             prepared,
             existing,
+            &mut None,
         )
         .expect("resolve duplicate");
 
@@ -4180,8 +4390,10 @@ mod tests {
         let worker_handle = Arc::new(OnlineWorkerSyncHandle::new(op_id));
         controller.register_online_worker(Arc::clone(&worker_handle));
 
-        // While the worker has not exited, Pause/Abort MUST fail closed with Unavailable rather
-        // than proceeding to overwrite the receipt concurrently with the live worker (F-143).
+        // While the worker has not exited, Pause/Abort MUST fail closed with
+        // typed MaintenanceBusy naming the contract migration rather than
+        // overwriting the receipt concurrently with the live worker
+        // (F-143, ADR-0389 decision 4, MIG-024).
         let err = controller
             .stop_online_worker_if_matching_with_timeout(
                 op_id,
@@ -4189,7 +4401,12 @@ mod tests {
                 Duration::from_millis(20),
             )
             .expect_err("unstopped worker must fail closed");
-        assert_eq!(err, ContractMigrationControlPortError::Unavailable);
+        assert_eq!(
+            err,
+            ContractMigrationControlPortError::Busy(
+                riffdb_service::MaintenanceBusyV1::contract_migration(op_id),
+            )
+        );
         // The request is not withdrawn: the worker still sees it and records
         // it in the receipt when it stops.
         assert_eq!(
@@ -4311,12 +4528,15 @@ mod tests {
         let (_directory, controller, _receiver) = controller(lifecycle);
         let mut receipt = prepared_create(31).receipt;
         let operation = receipt.operation_id();
+        let holder = riffdb_service::MaintenanceBusyV1::online_backup(operation);
         let storage = controller.storage.clone();
-        let mut held = storage
-            .write_for_online_task(operation)
-            .expect("online task slot");
+        let held_custody = storage
+            .custody()
+            .try_acquire_online_task(holder)
+            .expect("online task custody");
         {
-            let mut owner = held.ordinary_mut().expect("installed owner");
+            let mut slot = storage.write().expect("slot write");
+            let mut owner = slot.ordinary_mut().expect("installed owner");
             assert_eq!(
                 owner
                     .create_or_read_receipt(&receipt)
@@ -4334,17 +4554,20 @@ mod tests {
                 OfflineMaintenanceReceiptFailureV1::InternalFailure,
             ))
             .expect("fail the receipt");
-        held.ordinary_mut()
-            .expect("installed owner")
-            .replace_receipt(&receipt)
-            .expect("publish the terminal receipt");
-        assert_eq!(controller.storage.finished_online_task(), Some(operation));
+        {
+            let mut slot = storage.write().expect("slot write");
+            slot.ordinary_mut()
+                .expect("installed owner")
+                .replace_receipt(&receipt)
+                .expect("publish the terminal receipt");
+        }
+        assert_eq!(controller.storage.finished_online_task(), Some(holder));
         assert!(
             !controller
                 .storage
-                .online_task
-                .await_release(operation, Duration::from_millis(1)),
-            "the wait is bounded while the task still holds the slot"
+                .custody()
+                .await_release(holder, Duration::from_millis(1)),
+            "the wait is bounded while the task still holds custody"
         );
 
         let waiting = controller.storage.clone();
@@ -4352,23 +4575,23 @@ mod tests {
         let waiter = std::thread::spawn(move || {
             started.send(()).expect("signal waiting");
             let released = waiting
-                .online_task
-                .await_release(operation, terminal_release::TERMINAL_RELEASE_WAIT);
-            (released, waiting.try_write().is_ok())
+                .custody()
+                .await_release(holder, terminal_release::TERMINAL_RELEASE_WAIT);
+            (released, waiting.custody().current().is_none())
         });
         started_signal.recv().expect("waiter started");
-        drop(held);
-        let (released, slot_free) = waiter.join().expect("waiter");
+        drop(held_custody);
+        let (released, custody_free) = waiter.join().expect("waiter");
         assert!(released, "the release wakes the waiting start");
-        assert!(slot_free, "the slot is free when the waiting start wakes");
+        assert!(custody_free, "custody is free when the waiting start wakes");
         assert_eq!(controller.storage.finished_online_task(), None);
     }
 
     // At most MAX_TERMINAL_RELEASE_WAITERS starts wait for a finished task's
     // release at once, each holding its waiter permit for the whole wait. A
-    // start that finds every permit taken is refused at once with the
-    // retryable refusal: it never takes a blocking thread, so the waiting
-    // starts are still waiting, not timed out, when the task releases.
+    // start that finds every permit taken is refused at once with the busy
+    // response naming the holder: it never takes a blocking thread, so the
+    // waiting starts are still waiting, not timed out, when the task releases.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waiting_starts_are_bounded_and_a_start_past_the_bound_is_refused_at_once() {
         use riffdb_service::PortCapacityPermit;
@@ -4380,10 +4603,12 @@ mod tests {
         let lifecycle = Arc::new(MaintenanceLifecycle::ready());
         let (_directory, controller, _receiver) = controller(lifecycle);
         let operation = operation_id(41);
+        let holder = riffdb_service::MaintenanceBusyV1::online_backup(operation);
         let storage = controller.storage.clone();
         let held = storage
-            .write_for_online_task(operation)
-            .expect("online task slot");
+            .custody()
+            .try_acquire_online_task(holder)
+            .expect("online task custody");
         let driver = BlockingPortDriver::with_limits(
             crate::runtime_support::RuntimeRoutingState::new(),
             2,
@@ -4395,7 +4620,7 @@ mod tests {
         let executor = driver.executor(move |attempt: StartAttempt<usize>| {
             Ok::<_, OfflineMaintenanceStartPortError>(if attempt.may_wait {
                 StartAttemptOutcome::AwaitRelease {
-                    holder: operation,
+                    holder,
                     start: attempt.start,
                 }
             } else {
@@ -4417,7 +4642,7 @@ mod tests {
         let waiting: Vec<_> = (0..MAX_TERMINAL_RELEASE_WAITERS).map(submit).collect();
         tokio::time::timeout(
             terminal_release::TERMINAL_RELEASE_WAIT,
-            storage.online_task.waiters_full(),
+            storage.custody().waiters_full(),
         )
         .await
         .expect("the bounded starts are all waiting");
@@ -4425,11 +4650,11 @@ mod tests {
             assert!(
                 matches!(
                     submit(MAX_TERMINAL_RELEASE_WAITERS + extra).await,
-                    Ok(Err(OfflineMaintenanceStartPortError::Unavailable))
+                    Ok(Err(OfflineMaintenanceStartPortError::Busy(found))) if found == holder
                 ),
-                "a start past the bound is refused"
+                "a start past the bound is refused busy naming the holder"
             );
-            assert_eq!(storage.online_task.free_waiters(), 0);
+            assert_eq!(storage.custody().free_waiters(), 0);
         }
         drop(held);
         for (value, receipt) in waiting.into_iter().enumerate() {
@@ -4439,7 +4664,7 @@ mod tests {
             );
         }
         assert_eq!(
-            storage.online_task.free_waiters(),
+            storage.custody().free_waiters(),
             MAX_TERMINAL_RELEASE_WAITERS,
             "every waiter permit is returned"
         );
@@ -4468,6 +4693,7 @@ mod tests {
         let (_directory, controller, _receiver) = controller(lifecycle);
         let mut receipt = prepared_create(43).receipt;
         let operation = receipt.operation_id();
+        let holder = riffdb_service::MaintenanceBusyV1::online_backup(operation);
         let storage = controller.storage.clone();
         let driver = BlockingPortDriver::with_limits(
             crate::runtime_support::RuntimeRoutingState::new(),
@@ -4478,13 +4704,17 @@ mod tests {
         let port = controller.promotion_receipt_loss_acknowledgement(&driver);
         let control = RequestControl::new(std::time::Instant::now() + Duration::from_secs(60)).0;
 
-        let mut held = storage
-            .write_for_online_task(operation)
-            .expect("online task slot");
-        held.ordinary_mut()
-            .expect("installed owner")
-            .create_or_read_receipt(&receipt)
-            .expect("persist accepted receipt");
+        let held_custody = storage
+            .custody()
+            .try_acquire_online_task(holder)
+            .expect("online task custody");
+        {
+            let mut slot = storage.write().expect("online task slot");
+            slot.ordinary_mut()
+                .expect("installed owner")
+                .create_or_read_receipt(&receipt)
+                .expect("persist accepted receipt");
+        }
         let running = port
             .reserve_acknowledgement(&control)
             .await
@@ -4497,7 +4727,7 @@ mod tests {
             "a running holder is not waited for: {running:?}"
         );
         assert_eq!(
-            storage.online_task.free_waiters(),
+            storage.custody().free_waiters(),
             MAX_TERMINAL_RELEASE_WAITERS,
             "a refused writer took no waiter place"
         );
@@ -4507,10 +4737,13 @@ mod tests {
                 OfflineMaintenanceReceiptFailureV1::InternalFailure,
             ))
             .expect("fail the receipt");
-        held.ordinary_mut()
-            .expect("installed owner")
-            .replace_receipt(&receipt)
-            .expect("publish the terminal receipt");
+        {
+            let mut slot = storage.write().expect("online task slot");
+            slot.ordinary_mut()
+                .expect("installed owner")
+                .replace_receipt(&receipt)
+                .expect("publish the terminal receipt");
+        }
         let waiting = port
             .reserve_acknowledgement(&control)
             .await
@@ -4519,18 +4752,18 @@ mod tests {
             .expect("acknowledgement submitted");
         tokio::time::timeout(
             terminal_release::TERMINAL_RELEASE_WAIT,
-            storage.online_task.a_waiter_claimed(),
+            storage.custody().a_waiter_claimed(),
         )
         .await
         .expect("the acknowledgement waits for the finished task");
-        drop(held);
+        drop(held_custody);
         let answered = waiting.await;
         assert!(
             matches!(answered, Ok(Ok(Outcome::NoRetiredPromotion))),
             "the acknowledgement is answered after the release: {answered:?}"
         );
         assert_eq!(
-            storage.online_task.free_waiters(),
+            storage.custody().free_waiters(),
             MAX_TERMINAL_RELEASE_WAITERS
         );
         drop(port);

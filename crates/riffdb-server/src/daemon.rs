@@ -1102,6 +1102,7 @@ async fn run_server(
                     None,
                 )?;
                 let storage = maintenance.storage();
+                let _custody = storage.acquire_startup_custody_async().await?;
                 let mut storage_slot = storage
                     .write()
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -1140,6 +1141,7 @@ async fn run_server(
                     None,
                 )?;
                 let storage = maintenance.storage();
+                let _custody = storage.acquire_startup_custody_async().await?;
                 let mut storage_slot = storage
                     .write()
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -1987,6 +1989,7 @@ async fn run_multi_database_server(
                         None,
                     )?;
                     let storage = maintenance.storage();
+                    let _custody = storage.acquire_startup_custody_async().await?;
                     let mut storage_slot = storage
                         .write()
                         .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -2030,6 +2033,7 @@ async fn run_multi_database_server(
                         None,
                     )?;
                     let storage = maintenance.storage();
+                    let _custody = storage.acquire_startup_custody_async().await?;
                     let mut storage_slot = storage
                         .write()
                         .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -2965,17 +2969,14 @@ async fn run_multi_database_server(
                                         return;
                                     };
                                     match trigger {
-                                        MaintenanceTrigger::CreateBackup { request, .. } => {
+                                        MaintenanceTrigger::CreateBackup {
+                                            request, custody, ..
+                                        } => {
                                             let op_id = request.operation_id();
                                             let res = tokio::task::spawn_blocking(move || {
-                                                let mut slot = storage
-                                                    .write_for_online_task(op_id)
-                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                                                let mut maint = slot
-                                                    .ordinary_mut()
-                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
+                                                let _custody = custody;
                                                 run_online_create_backup(
-                                                    &mut maint,
+                                                    &storage,
                                                     &shared_ports,
                                                     &maintenance_lifecycle,
                                                     op_id,
@@ -2985,19 +2986,16 @@ async fn run_multi_database_server(
                                             .await;
                                             (!matches!(res, Ok(Ok(()))), false)
                                         }
-                                        MaintenanceTrigger::StorageScrub { request, .. } => {
+                                        MaintenanceTrigger::StorageScrub {
+                                            request, custody, ..
+                                        } => {
                                             let op_id = request.operation_id();
                                             let res = tokio::task::spawn_blocking(move || {
+                                                let _custody = custody;
                                                 let prepared =
                                                     GenerationInputs::load(&config_clone)?;
-                                                let mut slot = storage
-                                                    .write_for_online_task(op_id)
-                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
-                                                let mut maint = slot
-                                                    .ordinary_mut()
-                                                    .map_err(|_| DaemonError::MaintenanceDriver)?;
                                                 run_online_storage_scrub(
-                                                    &mut maint,
+                                                    &storage,
                                                     &shared_ports,
                                                     &maintenance_lifecycle,
                                                     prepared.startup_inputs,
@@ -3450,9 +3448,12 @@ async fn await_multi_restore_retry(
     }
 
     let prepared = GenerationInputs::load(config)?;
+    let storage = maintenance.storage();
+    let _custody = storage
+        .take_or_acquire_startup_custody(&mut trigger)
+        .await?;
     let request = normal_driver_request(trigger)?;
     let success = {
-        let storage = maintenance.storage();
         let mut storage_slot = storage
             .write()
             .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -3555,6 +3556,7 @@ async fn await_multi_recovery(
         let (_request_id, request, credential) = restore.into_parts();
         let attempt = {
             let storage = maintenance.storage();
+            let _custody = storage.acquire_startup_custody_async().await?;
             match storage.write() {
                 Err(poisoned) => {
                     drop(poisoned.into_inner());
@@ -3705,6 +3707,7 @@ async fn replace_multi_database_generation(
         && let MaintenanceTrigger::CreateBackup { request, .. } = &trigger
     {
         let operation_id = request.operation_id();
+        let custody = trigger.take_custody();
         let shared_ports = generation
             .graph
             .as_ref()
@@ -3717,14 +3720,9 @@ async fn replace_multi_database_generation(
             .storage();
         let maintenance_lifecycle = Arc::clone(&generation.maintenance_lifecycle);
         tokio::task::spawn_blocking(move || {
-            let mut storage_slot = storage
-                .write_for_online_task(operation_id)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let mut storage = storage_slot
-                .ordinary_mut()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
+            let _custody = custody;
             run_online_create_backup(
-                &mut storage,
+                &storage,
                 &shared_ports,
                 &maintenance_lifecycle,
                 operation_id,
@@ -3739,6 +3737,7 @@ async fn replace_multi_database_generation(
         && let MaintenanceTrigger::StorageScrub { request, .. } = &trigger
     {
         let operation_id = request.operation_id();
+        let custody = trigger.take_custody();
         let prepared = GenerationInputs::load(config)?;
         let startup_inputs = prepared.startup_inputs;
         let graph = generation
@@ -3753,14 +3752,9 @@ async fn replace_multi_database_generation(
             .storage();
         let maintenance_lifecycle = Arc::clone(&generation.maintenance_lifecycle);
         let scrub_clean = tokio::task::spawn_blocking(move || {
-            let mut storage_slot = storage
-                .write_for_online_task(operation_id)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let mut storage = storage_slot
-                .ordinary_mut()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
+            let _custody = custody;
             run_online_storage_scrub(
-                &mut storage,
+                &storage,
                 &shared_ports,
                 &maintenance_lifecycle,
                 startup_inputs,
@@ -3796,10 +3790,11 @@ async fn replace_multi_database_generation(
             )
         )
     {
-        let trigger = unconsumed_trigger
+        let mut trigger = unconsumed_trigger
             .take()
             .ok_or(DaemonError::MaintenanceDriver)?;
         let operation_id = offline_operation_id.ok_or(DaemonError::MaintenanceDriver)?;
+        let custody = trigger.take_custody();
         let MaintenanceDriverRequest::RestoreBackup { credential, .. } =
             normal_driver_request(trigger)?
         else {
@@ -3822,12 +3817,6 @@ async fn replace_multi_database_generation(
             .map(RunningProductionGraph::metrics);
         let stage_outcome = tokio::task::spawn_blocking(move || {
             let recovery = MaintenanceRecoveryController::disabled();
-            let mut storage_slot = storage
-                .write_for_online_task(operation_id)
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let mut storage = storage_slot
-                .ordinary_mut()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
             let dependencies = maintenance_driver_dependencies(
                 &config_clone,
                 &environment,
@@ -3839,14 +3828,15 @@ async fn replace_multi_database_generation(
                 retained_target_history_incarnation,
                 retained_metrics,
             )?;
-            prepare_online_restore_stage(
-                &mut storage,
+            let outcome = prepare_online_restore_stage(
+                &storage,
                 &maintenance_lifecycle,
                 &dependencies,
                 operation_id,
                 credential,
             )
-            .map_err(|_| DaemonError::MaintenanceDriver)
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+            Ok::<_, DaemonError>(outcome.with_custody(custody))
         })
         .await
         .map_err(|_| DaemonError::MaintenanceDriver)??;
@@ -3913,6 +3903,10 @@ async fn replace_multi_database_generation(
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .clone();
+    let _custody = PreparedOnlineRestore::take_custody_with(
+        prepared_online_restore.as_mut(),
+        unconsumed_trigger.as_mut(),
+    );
     let (startup, pending_offline_cutover) = {
         let storage = maintenance.storage();
         let mut storage_slot = storage
@@ -4198,34 +4192,42 @@ async fn run_ready_generations(
                 return Err(source);
             }
         };
-        let (offline_operation_id, migration_operation_id, prepared_online_restore, trigger) =
-            match completion {
-                ReadyProcessCompletion::Stopped => return Ok(()),
-                ReadyProcessCompletion::NextGeneration(mut next) => {
-                    retained_hosted_mcp = next.hosted_mcp.take();
-                    generation = *next;
-                    continue;
-                }
-                ReadyProcessCompletion::OnlineRestoreCutover(prepared) => {
-                    (Some(prepared.operation_id()), None, Some(*prepared), None)
-                }
-                ReadyProcessCompletion::Maintenance(trigger) => {
-                    let offline_operation_id = trigger.offline_operation_id();
-                    let migration_operation_id = trigger.migration_operation_id();
-                    if offline_operation_id.is_some() == migration_operation_id.is_some() {
-                        if let Some(mut hosted) = retained_hosted_mcp.take() {
-                            let _ = hosted.drain_after_signal().await;
-                        }
-                        return Err(DaemonError::MaintenanceDriver);
+        let (
+            offline_operation_id,
+            migration_operation_id,
+            mut prepared_online_restore,
+            mut trigger,
+        ) = match completion {
+            ReadyProcessCompletion::Stopped => return Ok(()),
+            ReadyProcessCompletion::NextGeneration(mut next) => {
+                retained_hosted_mcp = next.hosted_mcp.take();
+                generation = *next;
+                continue;
+            }
+            ReadyProcessCompletion::OnlineRestoreCutover(prepared) => {
+                (Some(prepared.operation_id()), None, Some(*prepared), None)
+            }
+            ReadyProcessCompletion::Maintenance(trigger) => {
+                let offline_operation_id = trigger.offline_operation_id();
+                let migration_operation_id = trigger.migration_operation_id();
+                if offline_operation_id.is_some() == migration_operation_id.is_some() {
+                    if let Some(mut hosted) = retained_hosted_mcp.take() {
+                        let _ = hosted.drain_after_signal().await;
                     }
-                    (
-                        offline_operation_id,
-                        migration_operation_id,
-                        None,
-                        Some(trigger),
-                    )
+                    return Err(DaemonError::MaintenanceDriver);
                 }
-            };
+                (
+                    offline_operation_id,
+                    migration_operation_id,
+                    None,
+                    Some(trigger),
+                )
+            }
+        };
+        let _custody = PreparedOnlineRestore::take_custody_with(
+            prepared_online_restore.as_mut(),
+            trigger.as_mut(),
+        );
         let driver_step = (|| -> Result<
             (
                 GenerationInputs,
@@ -4528,7 +4530,7 @@ async fn run_restore_retry_until_ready(
     };
 
     let RestoreRetryProcessTrigger::Maintenance(Some(
-        trigger @ (MaintenanceTrigger::RestoreBackup { .. }
+        mut trigger @ (MaintenanceTrigger::RestoreBackup { .. }
         | MaintenanceTrigger::RestoreArchivedBackup { .. }),
     )) = trigger
     else {
@@ -4584,9 +4586,12 @@ async fn run_restore_retry_until_ready(
     drop(lifecycle);
 
     let prepared = GenerationInputs::load(config)?;
+    let storage = maintenance.storage();
+    let _custody = storage
+        .take_or_acquire_startup_custody(&mut trigger)
+        .await?;
     let request = normal_driver_request(trigger)?;
     let driver_result = {
-        let storage = maintenance.storage();
         let mut storage_slot = storage
             .write()
             .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -4741,6 +4746,7 @@ async fn run_recovery_until_ready(
         let (_request_id, request, credential) = restore.into_parts();
         let attempt = {
             let storage = maintenance.storage();
+            let _custody = storage.acquire_startup_custody_async().await?;
             match storage.write() {
                 Err(poisoned) => {
                     drop(poisoned.into_inner());
@@ -5512,17 +5518,14 @@ async fn supervise_ready_process(
                         let operation_id = trigger
                             .offline_operation_id()
                             .ok_or(DaemonError::MaintenanceDriver)?;
+                        let custody = trigger.take_custody();
                         let shared_ports = graph.shared_read_ports();
                         let storage = maintenance.storage();
                         let lifecycle = Arc::clone(maintenance_lifecycle);
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
-                            let mut storage_slot =
-                                storage.write_for_online_task(operation_id).map_err(|_| DaemonError::MaintenanceDriver)?;
-                            let mut storage = storage_slot
-                                .ordinary_mut()
-                                .map_err(|_| DaemonError::MaintenanceDriver)?;
+                            let _custody = custody;
                             run_online_create_backup(
-                                &mut storage,
+                                &storage,
                                 &shared_ports,
                                 &lifecycle,
                                 operation_id,
@@ -5542,19 +5545,16 @@ async fn supervise_ready_process(
                         let operation_id = trigger
                             .offline_operation_id()
                             .ok_or(DaemonError::MaintenanceDriver)?;
+                        let custody = trigger.take_custody();
                         let prepared = GenerationInputs::load(config)?;
                         let startup_inputs = prepared.startup_inputs;
                         let shared_ports = graph.shared_read_ports();
                         let storage = maintenance.storage();
                         let lifecycle = Arc::clone(maintenance_lifecycle);
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
-                            let mut storage_slot =
-                                storage.write_for_online_task(operation_id).map_err(|_| DaemonError::MaintenanceDriver)?;
-                            let mut storage = storage_slot
-                                .ordinary_mut()
-                                .map_err(|_| DaemonError::MaintenanceDriver)?;
+                            let _custody = custody;
                             let passed = run_online_storage_scrub(
-                                &mut storage,
+                                &storage,
                                 &shared_ports,
                                 &lifecycle,
                                 startup_inputs,
@@ -5580,6 +5580,7 @@ async fn supervise_ready_process(
                         let operation_id = trigger
                             .offline_operation_id()
                             .ok_or(DaemonError::MaintenanceDriver)?;
+                        let custody = trigger.take_custody();
                         let MaintenanceDriverRequest::RestoreBackup { credential, .. } =
                             normal_driver_request(trigger)?
                         else {
@@ -5595,11 +5596,6 @@ async fn supervise_ready_process(
                         let retained_metrics = Some(graph.metrics());
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let recovery = MaintenanceRecoveryController::disabled();
-                            let mut storage_slot =
-                                storage.write_for_online_task(operation_id).map_err(|_| DaemonError::MaintenanceDriver)?;
-                            let mut storage = storage_slot
-                                .ordinary_mut()
-                                .map_err(|_| DaemonError::MaintenanceDriver)?;
                             let dependencies = maintenance_driver_dependencies(
                                 &config_clone,
                                 &environment,
@@ -5612,20 +5608,21 @@ async fn supervise_ready_process(
                                 retained_metrics,
                             )?;
                             match prepare_online_restore_stage(
-                                &mut storage,
+                                &storage,
                                 &lifecycle,
                                 &dependencies,
                                 operation_id,
                                 credential,
                             )
                             .map_err(|_| DaemonError::MaintenanceDriver)?
+                            .with_custody(custody)
                             {
                                 OnlineRestorePreparation::FailedReady => {
                                     Ok(OnlineMaintenanceBackgroundOutcome::Completed)
                                 }
-                                OnlineRestorePreparation::ReadyForCutover(prepared) => Ok(
-                                    OnlineMaintenanceBackgroundOutcome::RestoreReady(prepared),
-                                ),
+                                OnlineRestorePreparation::ReadyForCutover(prepared) => {
+                                    Ok(OnlineMaintenanceBackgroundOutcome::RestoreReady(prepared))
+                                }
                             }
                         }));
                         None
@@ -5647,10 +5644,12 @@ async fn supervise_ready_process(
                         if demotion::is_complete_attachment(&trigger) {
                             Some(ReadyProcessTrigger::DemoteToFollower(Box::new(trigger)))
                         } else {
+                            let maintenance_storage = maintenance.storage();
                             demotion::execute_prepare_handoff(
                                 &config.databases()[0],
                                 &graph,
                                 Some(cutover_route),
+                                &maintenance_storage,
                                 trigger,
                             )
                             .await;

@@ -1,0 +1,1 @@
+{"schema":"riffdb.cli.output/v1","command":"backup.create","ok":false,"error":{"type":"domain","code":"maintenance_busy","message":"another maintenance operation or role change holds database custody","details":{"holder":"online_backup","holder_operation_id":"019bf6aa-a640-7de6-89c9-8a7f70bbbd23","status":"busy"}}}
