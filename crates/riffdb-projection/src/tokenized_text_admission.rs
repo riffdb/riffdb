@@ -263,7 +263,9 @@ fn rebuild_maximum(
                     // count and total source length are bounded by source bytes;
                     // folding uses the existing frozen expansion constant, and
                     // Porter2 stemming never expands beyond folded length.
-                    TextAnalyzerV1::StandardV1 | TextAnalyzerV1::EnglishStemV1 => (
+                    TextAnalyzerV1::StandardV1
+                    | TextAnalyzerV1::EnglishStemV1
+                    | TextAnalyzerV1::EnglishStemV2 => (
                         value.len(),
                         mul(value.len(), UNICODE_FOLD_V1_MAXIMUM_EXPANSION)?,
                     ),
@@ -278,7 +280,9 @@ fn rebuild_maximum(
                 )?;
                 if matches!(
                     config.analyzer,
-                    TextAnalyzerV1::StandardV1 | TextAnalyzerV1::EnglishStemV1
+                    TextAnalyzerV1::StandardV1
+                        | TextAnalyzerV1::EnglishStemV1
+                        | TextAnalyzerV1::EnglishStemV2
                 ) {
                     // NFKC's bounded decomposition/recomposition workspace,
                     // stable-sort scratch and successive String growth are

@@ -1162,7 +1162,7 @@ layout!(VECTOR_PRODUCTION_SPEC_LAYOUT, "VectorProductionSpecV1", {
 layout!(TEXT_INDEX_SPEC_LAYOUT, "TextIndexSpecV1", {
     "entity" => "EntityTypeId",
     "index" => "IndexId",
-    "analyzer" => "u8 (0x01 keyword_v1, 0x02 standard_v1)",
+    "analyzer" => "u8 (0x01 keyword_v1, 0x02 standard_v1, 0x03 english_stem_v1, 0x04 english_stem_v2)",
     "source_fields" => "u32 count + canonical (FieldId, u32 weight)[]",
     "stale_entity_count_threshold" => "u32 positive stale-entity count threshold",
     "replay_age_seconds" => "u64 (1..=31536000)",

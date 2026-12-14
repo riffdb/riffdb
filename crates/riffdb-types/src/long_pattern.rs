@@ -799,7 +799,7 @@ fn compile_thompson_regex_v1(
 ) -> Result<(CompiledThompsonNfaV1, Vec<[u8; 3]>), LongPatternErrorV1> {
     let chars = source.chars().collect::<Vec<_>>();
     let mut pos = 0_usize;
-    let ast = parse_regex_alt(&chars, &mut pos, profile)?;
+    let ast = parse_regex_alt(&chars, &mut pos, profile, 0)?;
     if pos != chars.len() {
         return Err(LongPatternErrorV1::InvalidRegex);
     }
@@ -820,11 +820,12 @@ fn parse_regex_alt(
     chars: &[char],
     pos: &mut usize,
     profile: LongPatternProfileV1,
+    depth: usize,
 ) -> Result<RegexAstV1, LongPatternErrorV1> {
-    let mut branches = vec![parse_regex_seq(chars, pos, profile)?];
+    let mut branches = vec![parse_regex_seq(chars, pos, profile, depth)?];
     while *pos < chars.len() && chars[*pos] == '|' {
         *pos += 1;
-        branches.push(parse_regex_seq(chars, pos, profile)?);
+        branches.push(parse_regex_seq(chars, pos, profile, depth)?);
     }
     if branches.len() == 1 {
         Ok(branches.pop().unwrap_or(RegexAstV1::Empty))
@@ -856,6 +857,7 @@ fn parse_regex_seq(
     chars: &[char],
     pos: &mut usize,
     profile: LongPatternProfileV1,
+    depth: usize,
 ) -> Result<RegexAstV1, LongPatternErrorV1> {
     let mut items = Vec::new();
     let mut literal_run = String::new();
@@ -913,7 +915,7 @@ fn parse_regex_seq(
             }
         }
         flush_literal_run(&mut items, &mut literal_run, profile);
-        let atom = parse_regex_atom(chars, pos, profile)?;
+        let atom = parse_regex_atom(chars, pos, profile, depth)?;
         let quantified = parse_regex_quantifier(chars, pos, atom)?;
         items.push(quantified);
     }
@@ -931,6 +933,7 @@ fn parse_regex_atom(
     chars: &[char],
     pos: &mut usize,
     profile: LongPatternProfileV1,
+    depth: usize,
 ) -> Result<RegexAstV1, LongPatternErrorV1> {
     let Some(&ch) = chars.get(*pos) else {
         return Err(LongPatternErrorV1::InvalidRegex);
@@ -946,7 +949,11 @@ fn parse_regex_atom(
         }
         '(' => {
             *pos += 1;
-            let inner = parse_regex_alt(chars, pos, profile)?;
+            // Bound parser stack separately from the number of emitted states.
+            if depth >= 64 {
+                return Err(LongPatternErrorV1::PatternAtoms);
+            }
+            let inner = parse_regex_alt(chars, pos, profile, depth + 1)?;
             if chars.get(*pos) != Some(&')') {
                 return Err(LongPatternErrorV1::InvalidRegex);
             }
@@ -1212,13 +1219,14 @@ fn extract_mandatory_grams_from_ast(ast: &RegexAstV1) -> Vec<[u8; 3]> {
                     RegexAstV1::Matcher(RegexCharMatcherV1::Exact(ch)) => {
                         current_literal.push(*ch);
                     }
-                    RegexAstV1::Repeat {
-                        inner, min: 1.., ..
-                    } => {
+                    RegexAstV1::Repeat { inner, min, max } if *min > 0 => {
                         if let RegexAstV1::Matcher(RegexCharMatcherV1::Exact(ch)) = inner.as_ref() {
-                            current_literal.push(*ch);
-                            grams.extend(distinct_grams(current_literal.as_bytes()));
-                            current_literal.clear();
+                            // Only an exact repeat preserves adjacency to the following run.
+                            current_literal.extend(std::iter::repeat_n(*ch, *min));
+                            if *max != Some(*min) {
+                                grams.extend(distinct_grams(current_literal.as_bytes()));
+                                current_literal.clear();
+                            }
                         } else {
                             grams.extend(distinct_grams(current_literal.as_bytes()));
                             current_literal.clear();
@@ -1244,10 +1252,12 @@ fn extract_mandatory_grams_from_ast(ast: &RegexAstV1) -> Vec<[u8; 3]> {
                 grams.extend(common);
             }
         }
-        RegexAstV1::Repeat {
-            inner, min: 1.., ..
-        } => {
-            grams.extend(extract_mandatory_grams_from_ast(inner));
+        RegexAstV1::Repeat { inner, min, .. } if *min > 0 => {
+            if let RegexAstV1::Matcher(RegexCharMatcherV1::Exact(ch)) = inner.as_ref() {
+                grams.extend(distinct_grams(ch.to_string().repeat(*min).as_bytes()));
+            } else {
+                grams.extend(extract_mandatory_grams_from_ast(inner));
+            }
         }
         _ => {}
     }
@@ -1326,7 +1336,13 @@ impl ThompsonBuilderV1 {
                 };
                 let mut current = tail;
                 for _ in 0..*min {
-                    current = self.compile_node(inner, current)?;
+                    let next = self.compile_node(inner, current)?;
+                    // An empty subexpression emits no state. Repeating it
+                    // cannot change the continuation, even in nested groups.
+                    if next == current {
+                        break;
+                    }
+                    current = next;
                 }
                 Ok(current)
             }

@@ -3641,6 +3641,7 @@ fn encode_schema(writer: &mut Writer, schema: &SchemaIr) -> Result<(), IrValidat
                 riffdb_types::TextAnalyzerV1::KeywordV1 => 1,
                 riffdb_types::TextAnalyzerV1::StandardV1 => 2,
                 riffdb_types::TextAnalyzerV1::EnglishStemV1 => 3,
+                riffdb_types::TextAnalyzerV1::EnglishStemV2 => 4,
             })?;
             writer.u32(spec.source_fields().len() as u32)?;
             for source in spec.source_fields() {
@@ -5706,6 +5707,7 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<SchemaIr, IrValidationError>
                 1 => riffdb_types::TextAnalyzerV1::KeywordV1,
                 2 => riffdb_types::TextAnalyzerV1::StandardV1,
                 3 => riffdb_types::TextAnalyzerV1::EnglishStemV1,
+                4 => riffdb_types::TextAnalyzerV1::EnglishStemV2,
                 tag => {
                     return Err(IrValidationError::UnknownTag {
                         kind: "text analyzer",

@@ -33699,8 +33699,9 @@ work_packages:
   name: Porter2 English stemming, bounded Levenshtein fuzzy search, linear-time Thompson NFA regex, and match snippets
   tier: guarantee
   depends_on: [WP-910]
-  objective: Implement ADR-0339 Decision 3. Add TextAnalyzerV1::EnglishStemV1
-    (english_stem_v1), bounded Levenshtein fuzzy term matching (edit distance
+  objective: Implement ADR-0339 Decision 3 as amended by ADR-0434. Preserve
+    english_stem_v1 and add corrected Porter2 stemming as english_stem_v2,
+    bounded Levenshtein fuzzy term matching (edit distance
     1..=2) in riff_bm25_v1, backtracking-free Thompson NFA regular expression
     matching (LongPatternOperatorV1::MatchesRegex) with mandatory literal 3-gram
     prefiltering in long_pattern_v1, and UTF-8 bounded snippet extraction
@@ -33720,7 +33721,7 @@ work_packages:
   - crates/riffdb-service/**
   - crates/riffdb-cli/src/generated/app.rs
   deliverables:
-  - Deterministic Porter2 English stemmer analyzer (TextAnalyzerV1::EnglishStemV1 / english_stem_v1)
+  - Deterministic Porter2 English stemmer analyzer (english_stem_v2) with frozen english_stem_v1 compatibility
   - Bounded Levenshtein fuzzy matching in tokenized_text with fixed-point edit-distance score attenuation
   - Backtracking-free Thompson NFA regex engine (LongPatternOperatorV1::MatchesRegex / matches_regex) with mandatory literal trigram prefilter extraction
   - UTF-8 codepoint-bounded snippet extractor (extract_snippet_v1) for tokenized text and long pattern matches
@@ -33735,13 +33736,30 @@ work_packages:
     scale: Trigram prefiltering narrows regex candidates before NFA verification, and fuzzy expansion scans only the partition's bounded term dictionary.
   human_review_triggers:
   - A regex operator uses backtracking or unbounded state allocation.
-  status: done
   closure:
-    completed_at: "2026-11-06"
-    verified_with:
+    status: implementation_complete_pending_acceptance
+    completed_at: "2026-12-13"
+    requirements_satisfied: [QRY-001, QRY-002, PRJ-001, PRJ-004]
+    decisions_taken:
+    - Follow ADR-0434 by preserving english_stem_v1 and selecting the corrected analyzer only through english_stem_v2.
+    - Retain the best 64 distinct terms by distance and bytes for each query token across all fields.
+    - Use a fixed diagonal band for Unicode edit distance and limit regex nesting independently of emitted states.
+    - Enable the existing storage fixtures only in projection tests so the crate runs independently.
+    summary:
+    - Bound the new analyzer identity to compiled indexes and reject mismatched checkpoints.
+    - Enforced the fuzzy cap in both ranking paths and extracted required grams from literal repeats.
+    - Verified Unicode snippet bounds, regex resource limits and recovered fuzzy rankings.
+    verification:
     - cargo test -p riffdb-types
     - cargo test -p riffdb-projection
-    - ./scripts/acceptance --wp WP-911
+    - cargo test -p riffdb-types -p riffdb-projection -p riffdb-query-compiler -p riffdb-query-executor --features riffdb-storage-api/test-fixtures
+    - cargo test -p riffdb-contract-compiler --test text_index_contract
+    - Compared corrected stemming with all 42649 English vocabulary pairs in the Snowball test data.
+    - Verified unchanged V1 results on the same vocabulary and ran 650 types, projection, query compiler and executor tests.
+    - The standalone projection and types suites passed with 123 and 307 tests respectively.
+    - The workspace policy check, CLI diagnostic tests and generated Go identity regression passed after isolated fixture corrections.
+    - Full package acceptance remains outstanding across 42 crates.
+    known_limitations: Opting into english_stem_v2 requires a new contract and an index rebuild.
     deferred: []
     follow_ups: [WP-912]
 - id: WP-912
