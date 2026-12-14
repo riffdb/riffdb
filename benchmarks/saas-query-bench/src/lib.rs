@@ -1561,6 +1561,9 @@ fn application_role_permission_to_proto(
             Permission::ApplicationRoleIdentity(role_hash.as_bytes().to_vec())
         }
         CapabilityPermissionV1::Unparameterized(kind) => match kind {
+            CapabilityPermissionKindV1::InspectVectorState => {
+                Permission::InspectVectorState(v1::Unit {})
+            }
             CapabilityPermissionKindV1::ReadContract => Permission::ReadContract(v1::Unit {}),
             CapabilityPermissionKindV1::ExecuteAdHocQuery => {
                 Permission::ExecuteAdHocQuery(v1::Unit {})
@@ -1621,6 +1624,8 @@ impl SpawnedRiffdbd {
             .arg(&database_path)
             .arg("--backup-root")
             .arg(&backup_root)
+            .arg("--projections-root")
+            .arg(work_dir.join("projections"))
             .arg("--listen")
             .arg("127.0.0.1:0")
             .arg("--environment")
@@ -3567,6 +3572,13 @@ pub fn run_saas_query_benchmark(
 
     let org_ids: Vec<String> = dataset.orgs.iter().map(|o| o.org_id.clone()).collect();
 
+    // Gate every advanced read before any timed query.
+    let advanced_search_and_cursor = run_advanced_search_and_cursor_benchmark_with_riffdbd(
+        Some((&rt, riffdbd_bin, work_dir)),
+        postgres_url,
+        scale,
+    )?;
+
     // 1. Unary latency measurements (`c = 1`) for all 5 SaaS workloads.
     let mut unary_workloads = Vec::with_capacity(SaasWorkloadKind::ALL.len());
     for workload in SaasWorkloadKind::ALL {
@@ -3696,12 +3708,6 @@ pub fn run_saas_query_benchmark(
 
     let write_and_saga =
         run_write_and_saga_benchmark(&rt, riffdbd_bin, work_dir, postgres_url, scale)?;
-    let advanced_search_and_cursor = run_advanced_search_and_cursor_benchmark_with_riffdbd(
-        Some((&rt, riffdbd_bin, work_dir)),
-        postgres_url,
-        scale,
-    )?;
-
     Ok(SaasQueryBenchReport {
         schema_version: SAAS_QUERY_BENCH_SCHEMA_VERSION.to_owned(),
         postgres_connect_path: Some(
@@ -4069,7 +4075,7 @@ pub fn format_markdown_summary(report: &SaasQueryBenchReport) -> String {
             let desc = item.construct_description.as_str();
             let _ = writeln!(
                 out,
-                "| `{name}` | {desc} | RiffDB (compiled plan) | {} | {} | {} | {} | {} |",
+                "| `{name}` | {desc} | RiffDB (in process) | {} | {} | {} | {} | {} |",
                 item.riffdb.p50_us,
                 item.riffdb.p95_us,
                 item.riffdb.p99_us,
@@ -4102,8 +4108,15 @@ pub fn format_markdown_summary(report: &SaasQueryBenchReport) -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "## 6. Concurrent `ADR-0339` Search, Cursor, and Vector Mix Throughput (higher QPS / lower µs is better)"
+            "## 6. Concurrent `ADR-0339` Seven-Workload Mix Throughput (higher QPS / lower µs is better)"
         );
+        for (workers, routes) in &adv.vector_routes {
+            let _ = writeln!(
+                out,
+                "- At {workers} workers the in-process mix used HNSW for {} joins and exact search for {} joins.",
+                routes.hnsw, routes.exact
+            );
+        }
         let _ = writeln!(out);
         let _ = writeln!(
             out,

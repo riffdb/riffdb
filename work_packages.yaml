@@ -33793,7 +33793,7 @@ work_packages:
     with snippets, HNSW vector join, and hybrid vector + BM25 RRF) into
     benchmarks/saas-query-bench against PostgreSQL (minimal and safe-app
     profiles), execute and verify on C3D (8 vCPU, AMD EPYC 9B14), and update
-    SPEC.md, docs/known-limitations.md, and handbook documentation.
+    SPEC.md and the current query and projection handbook pages.
   requirements: [QRY-001, QRY-002, PRJ-001, VEC-006, VEC-010]
   required_adrs: [ADR-0339, ADR-0091, ADR-0173, ADR-0174]
   allowed_paths:
@@ -33805,26 +33805,19 @@ work_packages:
   deliverables:
   - Five new head-to-head RiffDB vs PostgreSQL query scenarios in benchmarks/saas-query-bench
   - C3D (8 vCPU, AMD EPYC 9B14) benchmark execution and report in docs/performance/
-  - Updated SPEC.md, docs/query-and-projection-population.md, and removal of resolved Queries, Search, and Projections items from docs/known-limitations.md
+  - Updated SPEC.md, docs/query-and-projection-population.md, and current handbook coverage of query and projection limits
   acceptance_commands:
   - cargo test --manifest-path benchmarks/saas-query-bench/Cargo.toml
   - ./scripts/handbook check
   - ./scripts/acceptance --wp WP-912
-  exit_gate: All new query shapes are benchmarked against PostgreSQL in benchmarks/saas-query-bench, verified on C3D, and docs/known-limitations.md and ./scripts/handbook check pass.
+  exit_gate: All new query shapes are benchmarked against PostgreSQL in benchmarks/saas-query-bench, verified on C3D, and documented with current limits in the handbook. ./scripts/handbook check passes.
   standing_design_tests:
     interface_safety: Every benchmark scenario verifies exact result-count and semantic parity between RiffDB and PostgreSQL before recording latency/throughput.
     scale: Head-to-head benchmark covers both minimal and safe-app PostgreSQL durability baselines on C3D hardware.
   human_review_triggers:
   - Benchmark scenarios omit result-count parity validation or record machine network identifiers.
-  status: done
-  closure:
-    completed_at: "2026-11-06"
-    verified_with:
-    - cargo test --manifest-path benchmarks/saas-query-bench/Cargo.toml
-    - ./scripts/handbook check
-    - ./scripts/acceptance --wp WP-912
-    deferred: []
-    follow_ups: []
+  # The November report checked advanced row counts only. Ordered parity and
+  # new C3D measurements are required before closing the package.
 - id: WP-913
   name: Operational bootstrap presets, external deployment state, live driver credential reload, and handbook alignment
   tier: surface

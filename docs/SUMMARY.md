@@ -74,6 +74,7 @@
 - [Tokenized Text Search](riffql/TOKENIZED-TEXT.md)
 - [Exact Predicate and Order Families](riffql/EXACT-PREDICATES.md)
 - [Planning and Bounds](riffql/PLANNING.md)
+- [Checking Query Results](query-and-projection-population.md)
 - [Immutable Query Modules](riffql/MODULES.md)
 - [Query IR Reference](riffql/IR.md)
 

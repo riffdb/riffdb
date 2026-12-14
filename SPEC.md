@@ -7961,6 +7961,15 @@ normal dependency review. Every benchmark records:
 
 Benchmark scripts MUST be checked into the repository. Results used for an architecture decision MUST be attached to the relevant ADR.
 
+The ADR-0339 SaaS query comparison checks the ordered result of each
+advanced read against an independent answer before timing. It records row
+counts, verifies cursor page boundaries, joined fields, snippets and ranking,
+and reports in-process execution separately from public gRPC. The PostgreSQL
+minimal and safe-app profiles share the same data and result checks. A
+warm HNSW measurement requires observed graph execution and comparison
+with the exact top K at the same frontier. Public nearest-query timings
+without routing evidence are reported as end-to-end timings.
+
 The repository maintains one long-lived budget comparison application beginning immediately after the budget contract and typed IR stabilize. A transport-neutral workload specification, deterministic seed data, operation mix, result oracle, and guarantee profile are shared by:
 
 - A PostgreSQL implementation in a nested non-production workspace, using explicit SQL transactions and constraints appropriate to PostgreSQL.

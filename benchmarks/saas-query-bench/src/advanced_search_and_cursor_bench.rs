@@ -1,14 +1,14 @@
 //! Head-to-head RiffDB vs PostgreSQL benchmark for ADR-0339 query capabilities:
-//! 1. `multi_page_cursor_scan`: Multi-page streaming cursor pagination with cryptographic `CursorToken`
-//!    and snapshot-epoch pinning vs PostgreSQL keyset pagination.
-//! 2. `stemmed_fuzzy_bm25_with_snippets`: Porter2 English stemming (`english_stem_v1`), bounded Levenshtein
-//!    fuzzy search (`edit_distance <= 2`), and UTF-8 snippet extraction vs PostgreSQL `tsvector` + fuzzy + `ts_headline`.
+//! 1. `multi_page_cursor_scan`: Bounded public stream and compiled index continuation
+//!    on an immutable seed vs PostgreSQL keyset pagination.
+//! 2. `stemmed_fuzzy_bm25_with_snippets`: Porter2 English stemming (`english_stem_v2`), bounded Levenshtein
+//!    fuzzy search (`edit_distance <= 1`), and UTF-8 snippet extraction vs PostgreSQL `tsvector` + `fuzzystrmatch`.
 //! 3. `trigram_regex_with_snippets`: Trigram-prefiltered linear-time Thompson NFA regular expression
-//!    search (`matches_regex`) + snippet extraction vs PostgreSQL `~*` regex + substring snippet.
+//!    search (`matches_regex`) + snippet extraction vs PostgreSQL `~*` regex + matched-span highlighting.
 //! 4. `hnsw_vector_multi_source_join`: Partitioned HNSW (`PartitionedHnswIndex`) top-k `nearest(...)`
 //!    joined with related `Project` entities at a unified snapshot epoch vs PostgreSQL vector top-k + `JOIN`.
 //! 5. `hybrid_vector_bm25_rrf`: Single-query hybrid vector + `riff_bm25_v1` Reciprocal Rank Fusion
-//!    (`hybrid_rrf_v1`) vs PostgreSQL CTE combining vector rank and `ts_rank_cd` rank.
+//!    (`hybrid_rrf_v1`) vs PostgreSQL CTE combining vector rank and fixed-point BM25 rank.
 //! 6. `runtime_byte_budgeted_wide_page`: Runtime byte-budgeted cursor pagination over 1 MiB (`string<1048576>`)
 //!    `TraceSpan` columns with `Limit<100>` vs PostgreSQL keyset pagination over wide text columns.
 //! 7. `composable_eav_joined_order_nulls_last`: Composable multi-clause EAV candidate intersection (`RunDatum`)
@@ -66,6 +66,47 @@ use crate::{
     bootstrap_request, fresh_request_id_bytes, hex_encode, role_capability_request,
 };
 
+mod parity;
+use parity::{Answer, app_text, app_u64, canonical_text, canonical_u64, verify};
+
+fn regex_bounds() -> LongPatternBoundsV1 {
+    LongPatternBoundsV1::new(
+        8_000, 144_000, 128, 1_000_000, 20_000, 100_000, 4_000_000, 10_000, 8_000, 144_000, 8_000,
+        128, 1_000_000, 128,
+    )
+    .expect("long pattern bounds")
+}
+const REGEX: &str = r"error \[conn-40[0-9]{2}\] leader (lease|quorum) timeout";
+const SEARCH: &str = "conect fail";
+fn log_line(idx: u64) -> String {
+    if idx <= 6 {
+        format!("error [conn-40{idx:02}] leader lease timeout")
+    } else {
+        format!("info [conn-10{idx:02}] heartbeat ok")
+    }
+}
+fn incident(idx: u64) -> String {
+    match idx {
+        1..=8 => format!("Café connections failed {idx:03}"),
+        9..=16 => format!("Café connected worker {idx:03}"),
+        _ => format!("Café stable worker {idx:03}"),
+    }
+}
+fn embedding(idx: u64) -> CanonicalVector {
+    let base = idx as f32 * 0.05;
+    CanonicalVector::new(vec![
+        base,
+        base * 0.5,
+        1.0 / idx as f32,
+        (idx % 7) as f32 * 0.1,
+        0.25,
+        0.75,
+        (idx % 5) as f32 * 0.2,
+        1.0,
+    ])
+    .expect("seed vector")
+}
+
 const ADV_CONTRACT_LINEAGE: &str = "AdvVectorTasks";
 const ADV_CONTRACT_VERSION: u64 = 1;
 const ADV_MODULE_NAME: &str = "adv_search_bench";
@@ -79,9 +120,9 @@ contract AdvVectorTasks version 1 {
     field project_id: string<32>
     field priority_rank: i64
     field body: string<512>
-    vector_field embedding(8, euclidean, (project_id), staleness_slo 60, model "adv-bench", current_version "v1", replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, ann_threshold 32, recall_target_bps 9500)
+    vector_field embedding(8, euclidean, (project_id), staleness_slo 60, model "bench", current_version "v1", replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, ann_threshold 32, recall_target_bps 9500)
     index by_org_priority (org_id, priority_rank, task_id) cover (project_id, body)
-    text_index search((body weight 10), analyzer english_stem_v1, staleness_slo 60, replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, result boolean_v1, max_terms 16, max_candidates 10000, max_results 1000)
+    text_index search((body weight 10), analyzer english_stem_v2, staleness_slo 60, replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, result boolean_v1, max_terms 16, max_candidates 10000, max_results 1000)
   }
 
   entity LogEntry {
@@ -102,9 +143,10 @@ contract AdvVectorTasks version 1 {
   }
 
   entity AdvProject {
-    key (org_id: uuid, project_id: string<32>, rev: u64)
+    key (org_id: uuid, task_id: u64, project_id: string<32>)
     field tier: string<32>
-    index by_org_project (org_id, project_id, rev) cover (tier)
+    index by_org_project (org_id, task_id, project_id) cover (tier)
+    reference task (org_id, task_id) -> TaskVec(org_id, task_id)
   }
 
   enum RunOrder {
@@ -153,7 +195,7 @@ contract AdvVectorTasks version 1 {
   aggregate AdvProjects {
     root AdvProject
     partition_by org_id
-    conflict_key (org_id, project_id, rev)
+    conflict_key (org_id, task_id, project_id)
   }
 
   aggregate TraceSpans {
@@ -190,9 +232,21 @@ contract AdvVectorTasks version 1 {
     set t.project_id = project_id
     set t.priority_rank = priority_rank
     set t.body = body
-    embed t.embedding = embedding
-      from (submitted_model, submitted_version)
+    embed t.embedding = embedding from (submitted_model, submitted_version)
     return Created { task_id: task_id }
+  }
+
+  command RefreshTaskVector {
+    input idempotency_key: string<128>
+    input org_id: uuid
+    input task_id: u64
+    input embedding: vector<8>
+    input submitted_model: string<128>
+    input submitted_version: string<128>
+    idempotency_key idempotency_key
+    mutate TaskVec(org_id, task_id) as task else Missing {}
+    embed task.embedding = embedding from (submitted_model, submitted_version)
+    return Refreshed {}
   }
 
   command SeedLogEntry {
@@ -211,10 +265,11 @@ contract AdvVectorTasks version 1 {
     input idempotency_key: string<128>
     input org_id: uuid
     input project_id: string<32>
-    input rev: u64
+    input task_id: u64
     input tier: string<32>
     idempotency_key idempotency_key
-    create AdvProject(org_id, project_id, rev) as p
+    read TaskVec(org_id, task_id) as task else TaskMissing { task_id: task_id }
+    create AdvProject(org_id, task_id, project_id) as p
       else ProjectExists { project_id: project_id }
     set p.tier = tier
     return Created { project_id: project_id }
@@ -376,55 +431,25 @@ query SearchIncidentsHybridRrf(
 }
 "#;
 
-const LIST_ORG_PROJECTS_QUERY: &str = r#"
-query ListOrgProjects(
-    $org_id: AdvProject.org_id
-) {
-    many projects from AdvProject
-        where org_id == $org_id
-        order by project_id asc, rev asc
-        take 16
-
-    return Found {
-        projects: projects {
-            project_id
-            tier
-        }
-    }
-
-    outcomes Found
-}
-"#;
-
-const SEARCH_TASKS_VECTOR_JOIN_QUERY: &str = r#"
-query SearchTasksVectorJoin(
-    $org_id: TaskVec.org_id,
-    $query_vec: TaskVec.embedding
-) {
+const NEAREST_PROJECTS_QUERY: &str = r#"
+query NearestProjects($org_id: TaskVec.org_id, $vec: TaskVec.embedding) {
     source projected TaskVec.embedding
-    freshness available
-
+    freshness causal inherit_session_commit true max_wait_ms 5000
     many tasks from TaskVec
         where org_id == $org_id
-        nearest(embedding, $query_vec, 10)
-
+        nearest(embedding, $vec, 10)
     many projects from AdvProject
         for each task in tasks
-        where org_id == $org_id && project_id == task.project_id
-        order by rev asc
+        where org_id == $org_id && task_id == task.task_id
+        order by project_id asc
         take 1 per task
-
     return Found {
         tasks: tasks {
             task_id
             project_id
-            projects: projects {
-                project_id
-                tier
-            }
+            projects: projects { project_id tier }
         }
     }
-
     outcomes Found
 }
 "#;
@@ -541,8 +566,8 @@ query SearchRunsComposable(
 }
 "#;
 
-const ADV_SEARCH_QUERY_SOURCES: [(&str, &str); 8] = [
-    ("ListOrgProjects", LIST_ORG_PROJECTS_QUERY),
+const ADV_SEARCH_QUERY_SOURCES: [(&str, &str); 7] = [
+    ("NearestProjects", NEAREST_PROJECTS_QUERY),
     ("PaginateTasks", PAGINATE_TASKS_QUERY),
     ("PaginateWideTraceSpans", PAGINATE_WIDE_TRACE_SPANS_QUERY),
     (
@@ -555,7 +580,6 @@ const ADV_SEARCH_QUERY_SOURCES: [(&str, &str); 8] = [
     ),
     ("SearchLogsRegex", SEARCH_LOGS_REGEX_QUERY),
     ("SearchRunsComposable", SEARCH_RUNS_COMPOSABLE_QUERY),
-    ("SearchTasksVectorJoin", SEARCH_TASKS_VECTOR_JOIN_QUERY),
 ];
 
 /// Compiled contract, query module, manifest, and application role for the ADR-0339 search benchmark.
@@ -635,6 +659,7 @@ pub fn compile_adv_search_artifacts() -> Result<CompiledAdvSearchArtifacts, Stri
         "roles": [
             {
                 "commands": [
+                    "RefreshTaskVector",
                     "SeedAdvProject",
                     "SeedExperimentRun",
                     "SeedLogEntry",
@@ -721,10 +746,10 @@ impl AdvancedSearchWorkloadKind {
     pub const fn construct_description(self) -> &'static str {
         match self {
             Self::MultiPageCursorScan => {
-                "Snapshot-pinned CursorToken 4-page stream (32 rows/page, 128 rows total)"
+                "Covered executor continuation and public 4-page stream (32 rows/page, 128 rows total)"
             }
             Self::StemmedFuzzyBm25WithSnippets => {
-                "english_stem_v1 + Levenshtein fuzzy (d<=1) + extract_snippet_v1"
+                "english_stem_v2 + Levenshtein fuzzy (d<=1) + extract_snippet_v1"
             }
             Self::TrigramRegexWithSnippets => {
                 "long_pattern_v1 MatchesRegex (3-gram prefilter + Thompson NFA) + snippet"
@@ -733,7 +758,7 @@ impl AdvancedSearchWorkloadKind {
                 "PartitionedHnswIndex nearest(k=10) + related Project entity join"
             }
             Self::HybridVectorBm25Rrf => {
-                "Single-query PartitionedHnswIndex + riff_bm25_v1 integer RRF (k=60)"
+                "Text-admitted Euclidean rank + riff_bm25_v1 integer RRF (k=60)"
             }
             Self::RuntimeByteBudgetedWidePage => {
                 "Runtime 4 MiB byte-budgeted cursor page over string<1048576> with Limit<100>"
@@ -763,14 +788,29 @@ pub struct UnaryAdvancedSearchComparison {
     pub postgres_safe_app: LatencyDistribution,
 }
 
+/// Search routing for the measured vector joins within one shared-cache mix.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VectorRoutes {
+    /// Joined reads served by the warmed graph.
+    pub hnsw: usize,
+    /// Joined reads served by the exact evaluator while the cache was busy.
+    pub exact: usize,
+}
+
 /// Complete ADR-0339 benchmark report section.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdvancedSearchAndCursorBenchReport {
-    /// Number of pre-timing semantic and parity assertions verified across the 5 workloads.
+    /// Number of workloads passing pre-timing count and ordered-result checks.
     pub verified_parity_checks: usize,
-    /// Unary (`c = 1`) latency comparison across all 5 ADR-0339 workloads.
+    /// Observed row counts for the workloads whose ordered results matched on all paths.
+    #[serde(default)]
+    pub verified_ordered_rows: BTreeMap<String, usize>,
+    /// In-process measured join counts by concurrency, excluding warmup.
+    #[serde(default)]
+    pub vector_routes: BTreeMap<usize, VectorRoutes>,
+    /// Unary (`c = 1`) latency comparison across all 7 workloads.
     pub unary_workloads: Vec<UnaryAdvancedSearchComparison>,
-    /// Concurrent throughput and tail latency across the 5-workload mix.
+    /// Concurrent throughput and tail latency across the 7-workload mix.
     pub concurrent_cells: Vec<ConcurrentComparisonCell>,
 }
 
@@ -823,6 +863,7 @@ fn adv_bench_predicates_match(row: &ExecQueryRow, predicates: &[BoundPredicate])
 }
 
 struct AdvBenchInMemoryReadView<'a> {
+    tasks: &'a [ExecQueryRow],
     trace_spans: &'a [ExecQueryRow],
     experiment_runs: &'a [ExecQueryRow],
     run_data: &'a [ExecQueryRow],
@@ -898,14 +939,21 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
         step: &QueryAccessStep,
         predicates: &[BoundPredicate],
         limit: u64,
-        _after: Option<&[u8]>,
+        after: Option<&[u8]>,
         _policy: &PolicyScopedView,
     ) -> Result<Option<CoveredResultBatch>, Self::Error> {
         let Some(layout) = step.covered_result_layout() else {
             return Ok(None);
         };
-        let matched = self
-            .run_data
+        let tasks = step.entity() == "TaskVec";
+        let source = if tasks { self.tasks } else { self.run_data };
+        let start = after
+            .map(|token| token.try_into().map(u64::from_be_bytes).map_err(|_| ()))
+            .transpose()?
+            .unwrap_or(0) as usize;
+        let matched = source
+            .get(start..)
+            .ok_or(())?
             .iter()
             .filter(|r| adv_bench_predicates_match(r, predicates))
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
@@ -918,9 +966,18 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
             })
             .collect::<Vec<_>>();
         let scanned = matched.len() as u64;
-        CoveredResultBatch::checked(layout.clone(), matched, 1, scanned, 0, None)
-            .map(Some)
-            .ok_or(())
+        let end = start + matched.len();
+        let next = (tasks && end < source.len()).then(|| (end as u64).to_be_bytes().to_vec());
+        CoveredResultBatch::checked(
+            layout.clone(),
+            matched,
+            1,
+            scanned + u64::from(next.is_some()),
+            0,
+            next,
+        )
+        .map(Some)
+        .ok_or(())
     }
 
     fn nearest(
@@ -936,7 +993,10 @@ impl QueryReadView for AdvBenchInMemoryReadView<'_> {
 
 /// Pre-built deterministic RiffDB state for the 7 benchmark workloads.
 pub struct RiffdbAdvancedSearchState {
-    cursor_rows: Vec<(i64, String, QueryRow)>,
+    cursor_rows: Vec<ExecQueryRow>,
+    cursor_program: OwnedCapacitySharedV1<QueryAccessProgramV1>,
+    cursor_params: QueryParameters,
+    text_columns: [riffdb_types::FieldId; 3],
     tokenized_index: TokenizedTextPartitionIndexV1,
     fuzzy_snippets_query: OwnedCapacitySharedV1<CompiledTokenizedTextResultSetV1>,
     hybrid_rrf_query: OwnedCapacitySharedV1<CompiledTokenizedTextResultSetV1>,
@@ -957,31 +1017,33 @@ pub struct RiffdbAdvancedSearchState {
 }
 
 impl RiffdbAdvancedSearchState {
-    /// Builds deterministic RiffDB state covering 128 paginated tasks, 64 technical incident documents,
+    /// Builds deterministic RiffDB state covering 128 paginated tasks, 128 technical incident documents,
     /// 64 structured log lines, and 128 8-dimensional embedding vectors across 8 projects.
     #[must_use]
     pub fn build_deterministic() -> Self {
         // 1. Multi-page cursor dataset: 128 ordered tasks split into 4 bounded pages of 32 rows.
         let mut cursor_rows = Vec::with_capacity(128);
         for idx in 1..=128_u64 {
-            let task_id = format!("task-{idx:04}");
-            let priority_rank = idx as i64;
-            let proj_id = format!("proj-{:02}", ((idx - 1) % 8) + 1);
-            let mut fields = BTreeMap::new();
-            fields.insert(
-                Arc::<str>::from("task_id"),
-                CanonicalValue::string(task_id.clone()).expect("task_id"),
+            cursor_rows.push(
+                ExecQueryRow::checked(
+                    "TaskVec".into(),
+                    BTreeMap::from([
+                        ("org_id".to_owned(), CanonicalValue::Uuid([7; 16])),
+                        ("task_id".to_owned(), CanonicalValue::U64(idx)),
+                        ("priority_rank".to_owned(), CanonicalValue::I64(idx as i64)),
+                        (
+                            "project_id".to_owned(),
+                            CanonicalValue::string(format!("proj-{:02}", (idx - 1) % 8 + 1))
+                                .unwrap(),
+                        ),
+                        (
+                            "body".to_owned(),
+                            CanonicalValue::string(incident(idx)).unwrap(),
+                        ),
+                    ]),
+                )
+                .expect("task"),
             );
-            fields.insert(
-                Arc::<str>::from("priority_rank"),
-                CanonicalValue::I64(priority_rank),
-            );
-            fields.insert(
-                Arc::<str>::from("project_id"),
-                CanonicalValue::string(proj_id).expect("proj_id"),
-            );
-            let row = QueryRow::from_shared(Arc::from("Task"), fields).expect("task row");
-            cursor_rows.push((priority_rank, task_id, row));
         }
 
         // 2. Compile the RiffQL named queries
@@ -991,11 +1053,9 @@ impl RiffdbAdvancedSearchState {
             QueryModuleName::new("adv_search_bench").expect("module name"),
             QueryModuleVersion::new(1).expect("v1"),
             vec![
-                NamedQuerySource::new(
-                    "PaginateWideTraceSpans",
-                    PAGINATE_WIDE_TRACE_SPANS_QUERY,
-                )
-                .expect("paginate wide trace spans query"),
+                NamedQuerySource::new("PaginateTasks", PAGINATE_TASKS_QUERY).unwrap(),
+                NamedQuerySource::new("PaginateWideTraceSpans", PAGINATE_WIDE_TRACE_SPANS_QUERY)
+                    .expect("paginate wide trace spans query"),
                 NamedQuerySource::new(
                     "SearchIncidentsFuzzySnippets",
                     SEARCH_INCIDENTS_FUZZY_SNIPPETS_QUERY,
@@ -1064,7 +1124,7 @@ impl RiffdbAdvancedSearchState {
             .collect();
         let config = TokenizedTextConfigV1::new(
             fuzzy_snippets_query.tokenized_plan().index_identity(),
-            TextAnalyzerV1::EnglishStemV1,
+            TextAnalyzerV1::EnglishStemV2,
             plan_fields,
         )
         .expect("tokenized config");
@@ -1073,39 +1133,16 @@ impl RiffdbAdvancedSearchState {
             PartitionKeyHash::from_bytes([0x11; 32]),
             ProjectionGeneration::new(1).expect("gen 1"),
         );
-        let mut mutations = Vec::with_capacity(64);
+        let mut mutations = Vec::with_capacity(128);
         let org_uuid = [7_u8; 16];
-        for idx in 1..=64_u64 {
+        for idx in 1..=128_u64 {
             let mut kb = EntityKeyBuilder::new(entity_id);
             kb.push_uuid(&org_uuid).expect("org uuid");
             kb.push_u64(idx).expect("key u64");
             let key = kb.finish().expect("entity key");
             let proj_id = format!("proj-{:02}", ((idx - 1) % 8) + 1);
-            let body = if idx <= 8 {
-                format!(
-                    "Incident {idx:02}: Distributed database connections failed during leader failover replication on shard {idx}."
-                )
-            } else if idx <= 16 {
-                format!(
-                    "Incident {idx:02}: Connecting client workers experienced transient TLS handshake timeouts."
-                )
-            } else {
-                format!(
-                    "Incident {idx:02}: Routine background checkpoint compaction completed on partition {idx}."
-                )
-            };
-            let base = idx as f32 * 0.05;
-            let cvec = CanonicalVector::new(vec![
-                base,
-                base * 0.5,
-                1.0 / (idx as f32),
-                (idx % 7) as f32 * 0.1,
-                0.25,
-                0.75,
-                (idx % 5) as f32 * 0.2,
-                1.0,
-            ])
-            .expect("cvec");
+            let body = incident(idx);
+            let cvec = embedding(idx);
             let record = CanonicalRecord::new(vec![
                 (task_id_field, CanonicalValue::U64(idx)),
                 (
@@ -1129,26 +1166,14 @@ impl RiffdbAdvancedSearchState {
             .expect("apply tokenized mutations");
 
         // 3. LongPatternPartitionV1 with 64 log lines and a trigram-prefiltered Thompson NFA regex.
-        let bounds = LongPatternBoundsV1::new(
-            8_000, 144_000, 128, 1_000_000, 20_000, 100_000, 4_000_000, 10_000, 8_000, 144_000,
-            8_000, 128, 1_000_000, 128,
-        )
-        .expect("long pattern bounds");
+        let bounds = regex_bounds();
         let mut long_pattern_partition =
             LongPatternPartitionV1::new(LongPatternProfileV1::UnicodeFoldV1, bounds);
         for idx in 1..=64_u8 {
             let mut key_bytes = [0_u8; 32];
             key_bytes[31] = idx;
             let key_hash = EntityKeyHash::from_bytes(key_bytes);
-            let log_line = if idx <= 6 {
-                format!(
-                    "2026-11-06T12:00:{idx:02}Z ERROR [conn-40{idx:02}] leader lease timeout on shard {idx}"
-                )
-            } else {
-                format!(
-                    "2026-11-06T12:00:{idx:02}Z INFO [conn-10{idx:02}] healthy heartbeat acknowledged on node {idx}"
-                )
-            };
+            let log_line = log_line(idx as u64);
             long_pattern_partition
                 .upsert(key_hash, &log_line, vec![idx])
                 .expect("upsert long pattern");
@@ -1189,18 +1214,7 @@ impl RiffdbAdvancedSearchState {
             let pk = PrimaryKeyBytes::from_entity_key_bytes(
                 kb.finish().expect("key").as_bytes().to_vec(),
             );
-            let base = idx as f32 * 0.05;
-            let cvec = CanonicalVector::new(vec![
-                base,
-                base * 0.5,
-                1.0 / (idx as f32),
-                (idx % 7) as f32 * 0.1,
-                0.25,
-                0.75,
-                (idx % 5) as f32 * 0.2,
-                1.0,
-            ])
-            .expect("cvec");
+            let cvec = embedding(idx);
             if first_vec.is_none() {
                 first_vec = Some(cvec.clone());
             }
@@ -1229,7 +1243,7 @@ impl RiffdbAdvancedSearchState {
             },
         };
         let ann_cache = NearestGraphCache::new();
-        // Warm the HNSW cache once so benchmark iterations exercise the warm PartitionedHnswIndex.
+        // Start the cold build and wait for it. The unary join must use the warm graph.
         let mut admission = AllowAllAdmission;
         let _ = nearest_query_snapshot_with_cache(
             &ann_def,
@@ -1240,6 +1254,7 @@ impl RiffdbAdvancedSearchState {
         )
         .expect("warm HNSW build");
 
+        ann_cache.wait_for_idle();
         let mut related_project_rows = Vec::with_capacity(8);
         for proj_num in 1..=8_u64 {
             let proj_id = format!("proj-{proj_num:02}");
@@ -1254,7 +1269,12 @@ impl RiffdbAdvancedSearchState {
             );
             fields.insert(
                 Arc::<str>::from("tier"),
-                CanonicalValue::string("mission-critical").expect("tier"),
+                CanonicalValue::string(if proj_num % 2 == 0 {
+                    "enterprise"
+                } else {
+                    "growth"
+                })
+                .expect("tier"),
             );
             related_project_rows
                 .push(QueryRow::from_shared(Arc::from("Project"), fields).expect("project row"));
@@ -1338,7 +1358,11 @@ impl RiffdbAdvancedSearchState {
             } else {
                 500
             };
-            let optimizer_sort = if (17..=24).contains(&idx) { 99_i64 } else { 10_i64 };
+            let optimizer_sort = if (17..=24).contains(&idx) {
+                99_i64
+            } else {
+                10_i64
+            };
             let stage_sort = 20_i64;
             let mut entries = vec![
                 ("metric", "val_loss", val_loss),
@@ -1470,6 +1494,16 @@ impl RiffdbAdvancedSearchState {
 
         Self {
             cursor_rows,
+            cursor_program: search_module
+                .query("PaginateTasks")
+                .and_then(|q| q.shared_ordinary_program())
+                .unwrap(),
+            cursor_params: QueryParameters::checked(BTreeMap::from([
+                ("org_id".to_owned(), CanonicalValue::Uuid([7; 16])),
+                ("limit".to_owned(), CanonicalValue::U64(32)),
+            ]))
+            .unwrap(),
+            text_columns: [task_id_field, body_field, proj_field],
             tokenized_index,
             fuzzy_snippets_query,
             hybrid_rrf_query,
@@ -1492,55 +1526,84 @@ impl RiffdbAdvancedSearchState {
 
     /// Executes one ADR-0339 workload in RiffDB and returns the result count.
     pub fn execute_workload(&self, workload: AdvancedSearchWorkloadKind) -> Result<usize, String> {
+        self.observe(workload).map(|rows| rows.len())
+    }
+    fn observe(&self, workload: AdvancedSearchWorkloadKind) -> Result<Vec<Answer>, String> {
+        self.read(workload, None)
+    }
+    fn read(
+        &self,
+        workload: AdvancedSearchWorkloadKind,
+        mix: Option<&mut VectorRoutes>,
+    ) -> Result<Vec<Answer>, String> {
         match workload {
             AdvancedSearchWorkloadKind::MultiPageCursorScan => {
-                let pinned_epoch = CommitSequence::new(10).expect("epoch 10");
-                let mut cursor_token: Option<riffdb_service::CursorToken> = None;
-                let mut total_rows = 0_usize;
-                for _page_idx in 0..4 {
-                    let start_idx = if let Some(ref token) = cursor_token {
-                        let raw = token.as_bytes();
-                        let token_epoch = u64::from_be_bytes(raw[0..8].try_into().expect("8"));
-                        if token_epoch != pinned_epoch.get() {
-                            return Err("snapshot epoch drift".to_owned());
-                        }
-                        let last_rank = i64::from_be_bytes(raw[8..16].try_into().expect("8"));
-                        let last_id = format!("task-{last_rank:04}");
-                        self.cursor_rows.partition_point(|(r, id, _)| {
-                            (*r, id.as_str()) <= (last_rank, last_id.as_str())
-                        })
-                    } else {
-                        0
+                let mut view = AdvBenchInMemoryReadView {
+                    tasks: &self.cursor_rows,
+                    trace_spans: &[],
+                    experiment_runs: &[],
+                    run_data: &[],
+                };
+                let policy = PolicyScopedView::test_unprotected_fixture(
+                    self.cursor_program
+                        .steps()
+                        .iter()
+                        .map(|step| step.internal_entity_id()),
+                );
+                let mut prior = None;
+                let mut results = Vec::new();
+                for page in 0..4 {
+                    let snap = execute_page_in_snapshot(
+                        &self.cursor_program,
+                        &self.cursor_params,
+                        prior.as_ref(),
+                        &mut view,
+                        &policy,
+                    )
+                    .map_err(|e| format!("cursor: {e:?}"))?;
+                    let Some(covered) = snap.covered_result() else {
+                        return Err("missing covered cursor tasks".into());
                     };
-                    let end_idx = (start_idx + 32).min(self.cursor_rows.len());
-                    let page_slice = &self.cursor_rows[start_idx..end_idx];
-                    if page_slice.is_empty() {
-                        break;
-                    }
-                    let mut page_rows = Vec::with_capacity(page_slice.len());
-                    for (_, _, row) in page_slice {
-                        let fields_map: BTreeMap<Arc<str>, CanonicalValue> = row
+                    let tasks = covered.rows();
+                    let pos = |field: &str| {
+                        covered
                             .fields()
-                            .map(|(k, v)| (Arc::from(k), v.clone()))
-                            .collect();
-                        let cloned = QueryRow::from_shared(Arc::from(row.entity()), fields_map)
-                            .ok_or_else(|| "row materialization failed".to_owned())?;
-                        if cloned.fields().len() == 3 {
-                            page_rows.push(cloned);
-                        }
+                            .position(|name| name == field)
+                            .ok_or("missing covered field")
+                    };
+                    let id = pos("task_id")?;
+                    let rank_pos = pos("priority_rank")?;
+                    let project = pos("project_id")?;
+                    if tasks.len() != 32
+                        || snap.application_head() != 1
+                        || snap.continuation().is_some() != (page < 3)
+                    {
+                        return Err("compiled cursor boundary".into());
                     }
-                    total_rows += page_rows.len();
-                    if end_idx < self.cursor_rows.len() {
-                        let (last_rank, _, _) = page_slice[page_slice.len() - 1];
-                        let mut token_bytes = [0_u8; 16];
-                        token_bytes[0..8].copy_from_slice(&pinned_epoch.get().to_be_bytes());
-                        token_bytes[8..16].copy_from_slice(&last_rank.to_be_bytes());
-                        cursor_token = Some(riffdb_service::CursorToken::from_bytes(token_bytes));
-                    } else {
-                        cursor_token = None;
+                    for row in tasks {
+                        let Some(CanonicalValue::I64(rank)) = row.get(rank_pos) else {
+                            return Err("missing rank".into());
+                        };
+                        results.push(Answer::Task(
+                            canonical_u64(row.get(id))?,
+                            *rank,
+                            canonical_text(row.get(project))?,
+                        ));
+                    }
+                    if let Some(token) = snap.continuation() {
+                        prior = Some(
+                            riffdb_query_executor::QueryContinuation::checked(
+                                snap.continuation_binding()
+                                    .ok_or("cursor binding")?
+                                    .to_owned(),
+                                token.to_vec(),
+                                snap.index_epochs().clone(),
+                            )
+                            .ok_or("cursor invalid")?,
+                        );
                     }
                 }
-                Ok(total_rows)
+                Ok(results)
             }
             AdvancedSearchWorkloadKind::StemmedFuzzyBm25WithSnippets => {
                 let page = execute_tokenized_text_v1(
@@ -1548,29 +1611,57 @@ impl RiffdbAdvancedSearchState {
                     &self.tokenized_index,
                     ProjectionGeneration::new(1).expect("gen 1"),
                     CommitSequence::new(10).expect("epoch 10"),
-                    "connected replicaton",
+                    SEARCH,
                     0,
                     10,
                 )
                 .map_err(|e| format!("compiled fuzzy snippets query failed: {e}"))?;
-                Ok(page.rows().len())
+                if page.exact_total() != 16 || page.epoch().get() != 10 {
+                    return Err("text corpus or epoch mismatch".into());
+                }
+                page.rows()
+                    .iter()
+                    .map(|row| {
+                        let field = |id| {
+                            row.output()
+                                .fields()
+                                .iter()
+                                .find(|(k, _)| *k == id)
+                                .map(|(_, v)| v)
+                        };
+                        let [id, body, _] = self.text_columns;
+                        Ok(Answer::Hit(
+                            canonical_u64(field(id))?,
+                            canonical_text(field(body))?,
+                            None,
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::TrigramRegexWithSnippets => {
                 let observed = self
                     .long_pattern_partition
                     .query_observed(&self.compiled_regex, None)
                     .map_err(|e| format!("regex query failed: {e:?}"))?;
-                let mut count = 0_usize;
-                for row in observed.results() {
-                    if self
-                        .long_pattern_partition
-                        .extract_row_snippet(row.key(), &self.compiled_regex, 48)
-                        .is_some()
-                    {
-                        count += 1;
-                    }
+                if self.compiled_regex.mandatory_grams().is_empty() || observed.scanned_rows() >= 64
+                {
+                    return Err("regex prefilter missing".into());
                 }
-                Ok(count)
+                observed
+                    .results()
+                    .iter()
+                    .map(|row| {
+                        let [id] = row.release() else {
+                            return Err("log identity".into());
+                        };
+                        Ok(Answer::Log(
+                            u64::from(*id),
+                            self.long_pattern_partition
+                                .extract_row_snippet(row.key(), &self.compiled_regex, 48)
+                                .ok_or("missing snippet")?,
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::HnswVectorMultiSourceJoin => {
                 let mut admission = AllowAllAdmission;
@@ -1582,6 +1673,22 @@ impl RiffdbAdvancedSearchState {
                     Some((&self.ann_cache, b"adv-bench-cache-key")),
                 )
                 .map_err(|e| format!("nearest query failed: {e}"))?;
+                // A contended shared graph cache can legitimately route a mixed
+                // read to exact search. Count both routes without retry or omission.
+                // The dedicated unary comparison and parity gate require HNSW.
+                match (nearest.search_kind, mix) {
+                    (riffdb_columnar::NearestSearchKind::Approximate, counts)
+                        if nearest
+                            .ann_stats
+                            .is_some_and(|stats| stats.node_count == 128) =>
+                    {
+                        if let Some(counts) = counts {
+                            counts.hnsw += 1
+                        }
+                    }
+                    (riffdb_columnar::NearestSearchKind::Exact, Some(counts)) => counts.exact += 1,
+                    _ => return Err("expected warm 128-node HNSW graph".into()),
+                }
                 let epoch = CommitSequence::new(10).expect("epoch 10");
                 let primary_rows = nearest
                     .rows
@@ -1608,7 +1715,25 @@ impl RiffdbAdvancedSearchState {
                     &self.related_project_rows,
                 )
                 .map_err(|e| format!("vector join failed: {e:?}"))?;
-                Ok(joined.len())
+                joined
+                    .iter()
+                    .map(|row| {
+                        let [child] = row
+                            .nested()
+                            .get("project")
+                            .ok_or("missing related project")?
+                            .as_slice()
+                        else {
+                            return Err("project multiplicity".into());
+                        };
+                        Ok(Answer::Project(
+                            canonical_u64(row.fields().get("task_id"))?,
+                            canonical_text(row.fields().get("project_id"))?,
+                            canonical_text(child.fields().get("project_id"))?,
+                            canonical_text(child.fields().get("tier"))?,
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::HybridVectorBm25Rrf => {
                 let page = execute_tokenized_text_with_vector_v1(
@@ -1616,16 +1741,37 @@ impl RiffdbAdvancedSearchState {
                     &self.tokenized_index,
                     ProjectionGeneration::new(1).expect("gen 1"),
                     CommitSequence::new(10).expect("epoch 10"),
-                    "connected replication",
+                    SEARCH,
                     Some(self.ann_request.query_vector.components()),
                     0,
                     10,
                 )
                 .map_err(|e| format!("compiled hybrid rrf query failed: {e}"))?;
-                Ok(page.rows().len())
+                if page.exact_total() != 16 || page.epoch().get() != 10 {
+                    return Err("text corpus or epoch mismatch".into());
+                }
+                page.rows()
+                    .iter()
+                    .map(|row| {
+                        let field = |id| {
+                            row.output()
+                                .fields()
+                                .iter()
+                                .find(|(k, _)| *k == id)
+                                .map(|(_, v)| v)
+                        };
+                        let [id, body, project] = self.text_columns;
+                        Ok(Answer::Hit(
+                            canonical_u64(field(id))?,
+                            canonical_text(field(body))?,
+                            Some(canonical_text(field(project))?),
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::RuntimeByteBudgetedWidePage => {
                 let mut view = AdvBenchInMemoryReadView {
+                    tasks: &[],
                     trace_spans: &self.trace_span_rows,
                     experiment_runs: &[],
                     run_data: &[],
@@ -1647,10 +1793,23 @@ impl RiffdbAdvancedSearchState {
                 let Some(QueryResultValue::Many(spans)) = snapshot.fields().get("spans") else {
                     return Err("PaginateWideTraceSpans missing spans".to_owned());
                 };
-                Ok(spans.len())
+                spans
+                    .iter()
+                    .map(|r| {
+                        let Some(CanonicalValue::I64(t)) = r.field("start_time_ns") else {
+                            return Err("span time".into());
+                        };
+                        Ok(Answer::Span(
+                            canonical_text(r.field("span_id"))?,
+                            *t,
+                            canonical_text(r.field("packed_span_json"))?,
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::ComposableEavJoinedOrderNullsLast => {
                 let mut view = AdvBenchInMemoryReadView {
+                    tasks: &[],
                     trace_spans: &[],
                     experiment_runs: &self.experiment_run_rows,
                     run_data: &self.run_datum_rows,
@@ -1672,19 +1831,19 @@ impl RiffdbAdvancedSearchState {
                 let Some(QueryResultValue::Many(runs)) = snapshot.fields().get("runs") else {
                     return Err("SearchRunsComposable missing runs".to_owned());
                 };
-                if runs.len() != 8 {
-                    return Err(format!("expected 8 runs, got {}", runs.len()));
-                }
-                let first_id = runs.first().and_then(|r| r.field("run_id"));
-                let last_id = runs.last().and_then(|r| r.field("run_id"));
-                if !matches!(first_id, Some(CanonicalValue::String(s)) if s.as_str() == "run-0006")
-                    || !matches!(last_id, Some(CanonicalValue::String(s)) if s.as_str() == "run-0007")
-                {
-                    return Err(format!(
-                        "unexpected NULLS LAST order: first={first_id:?}, last={last_id:?}"
-                    ));
-                }
-                Ok(runs.len())
+                runs.iter()
+                    .map(|r| {
+                        let Some(CanonicalValue::I64(t)) = r.field("start_time") else {
+                            return Err("run time".into());
+                        };
+                        Ok(Answer::Run(
+                            canonical_text(r.field("run_id"))?,
+                            canonical_text(r.field("status"))?,
+                            *t,
+                            canonical_text(r.field("packed_payload"))?,
+                        ))
+                    })
+                    .collect()
             }
         }
     }
@@ -1710,9 +1869,11 @@ impl PostgresAdvancedSearchWorker {
             .batch_execute(
                 r#"
                 CREATE EXTENSION IF NOT EXISTS pg_trgm;
+                CREATE EXTENSION IF NOT EXISTS fuzzystrmatch;
 
                 DROP TABLE IF EXISTS adv_bench_tasks CASCADE;
                 DROP TABLE IF EXISTS adv_bench_projects CASCADE;
+                DROP TABLE IF EXISTS adv_bench_terms;
                 DROP TABLE IF EXISTS adv_bench_docs CASCADE;
                 DROP TABLE IF EXISTS adv_bench_logs CASCADE;
                 DROP TABLE IF EXISTS adv_bench_trace_spans CASCADE;
@@ -1726,7 +1887,7 @@ impl PostgresAdvancedSearchWorker {
                 );
 
                 CREATE TABLE adv_bench_tasks (
-                    task_id TEXT PRIMARY KEY,
+                    task_id BIGINT PRIMARY KEY,
                     priority_rank BIGINT NOT NULL,
                     project_id TEXT NOT NULL REFERENCES adv_bench_projects(project_id),
                     emb_0 REAL NOT NULL,
@@ -1742,11 +1903,14 @@ impl PostgresAdvancedSearchWorker {
 
                 CREATE TABLE adv_bench_docs (
                     doc_id BIGINT PRIMARY KEY,
-                    body TEXT NOT NULL,
-                    tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', body)) STORED
+                    body TEXT NOT NULL
                 );
-                CREATE INDEX idx_adv_bench_docs_tsv ON adv_bench_docs USING GIN (tsv);
-                CREATE INDEX idx_adv_bench_docs_trgm ON adv_bench_docs USING GIN (body gin_trgm_ops);
+                CREATE TABLE adv_bench_terms (
+                    doc_id BIGINT NOT NULL REFERENCES adv_bench_docs(doc_id),
+                    pos BIGINT NOT NULL, word TEXT NOT NULL, stem TEXT NOT NULL,
+                    PRIMARY KEY (doc_id, pos)
+                );
+                CREATE INDEX adv_terms_by_stem ON adv_bench_terms(stem,doc_id);
 
                 CREATE TABLE adv_bench_logs (
                     log_id SMALLINT PRIMARY KEY,
@@ -1789,13 +1953,21 @@ impl PostgresAdvancedSearchWorker {
             let proj_id = format!("proj-{proj_num:02}");
             let name = format!("Project {proj_num:02}");
             tx.execute(
-                "INSERT INTO adv_bench_projects (project_id, name, tier) VALUES ($1, $2, 'mission-critical')",
-                &[&proj_id, &name],
+                "INSERT INTO adv_bench_projects (project_id, name, tier) VALUES ($1, $2, $3)",
+                &[
+                    &proj_id,
+                    &name,
+                    &if proj_num % 2 == 0 {
+                        "enterprise"
+                    } else {
+                        "growth"
+                    },
+                ],
             )
             .map_err(|e| format!("pg insert project: {e}"))?;
         }
         for idx in 1..=128_u64 {
-            let task_id = format!("task-{idx:04}");
+            let task_id = idx as i64;
             let rank = idx as i64;
             let proj_id = format!("proj-{:02}", ((idx - 1) % 8) + 1);
             let base = idx as f32 * 0.05;
@@ -1813,20 +1985,8 @@ impl PostgresAdvancedSearchWorker {
             )
             .map_err(|e| format!("pg insert task: {e}"))?;
         }
-        for idx in 1..=64_i64 {
-            let body = if idx <= 8 {
-                format!(
-                    "Incident {idx:02}: Distributed database connections failed during leader failover replication on shard {idx}."
-                )
-            } else if idx <= 16 {
-                format!(
-                    "Incident {idx:02}: Connecting client workers experienced transient TLS handshake timeouts."
-                )
-            } else {
-                format!(
-                    "Incident {idx:02}: Routine background checkpoint compaction completed on partition {idx}."
-                )
-            };
+        for idx in 1..=128_i64 {
+            let body = incident(idx as u64);
             tx.execute(
                 "INSERT INTO adv_bench_docs (doc_id, body) VALUES ($1, $2)",
                 &[&idx, &body],
@@ -1834,15 +1994,7 @@ impl PostgresAdvancedSearchWorker {
             .map_err(|e| format!("pg insert doc: {e}"))?;
         }
         for idx in 1..=64_i16 {
-            let log_line = if idx <= 6 {
-                format!(
-                    "2026-11-06T12:00:{idx:02}Z ERROR [conn-40{idx:02}] leader lease timeout on shard {idx}"
-                )
-            } else {
-                format!(
-                    "2026-11-06T12:00:{idx:02}Z INFO [conn-10{idx:02}] healthy heartbeat acknowledged on node {idx}"
-                )
-            };
+            let log_line = log_line(idx as u64);
             tx.execute(
                 "INSERT INTO adv_bench_logs (log_id, line) VALUES ($1, $2)",
                 &[&idx, &log_line],
@@ -1883,7 +2035,11 @@ impl PostgresAdvancedSearchWorker {
             } else {
                 500
             };
-            let optimizer_sort = if (17..=24).contains(&idx) { 99_i64 } else { 10_i64 };
+            let optimizer_sort = if (17..=24).contains(&idx) {
+                99_i64
+            } else {
+                10_i64
+            };
             let stage_sort = 20_i64;
             let mut entries = vec![
                 ("metric", "val_loss", val_loss),
@@ -1902,10 +2058,42 @@ impl PostgresAdvancedSearchWorker {
                 .map_err(|e| format!("pg insert run datum: {e}"))?;
             }
         }
+        // A positional posting for each token of the fixed four-word corpus.
+        // Index-time stemming and document statistics are outside query timing on both engines.
+        tx.batch_execute(r#"
+            INSERT INTO adv_bench_terms
+            SELECT doc_id, pos, word, (tsvector_to_array(to_tsvector('english',word)))[1]
+            FROM adv_bench_docs CROSS JOIN LATERAL
+                unnest(string_to_array(body,' ')) WITH ORDINALITY AS words(word,pos);
+            CREATE VIEW adv_text_rank AS
+            WITH terms AS (
+                SELECT stem, min(levenshtein_less_equal(stem,query_term,1)) AS edits
+                FROM (SELECT DISTINCT stem FROM adv_bench_terms) vocabulary
+                CROSS JOIN unnest(tsvector_to_array(to_tsvector('english','conect fail'))) q(query_term)
+                GROUP BY stem
+            ), weights AS (
+                SELECT stem, edits, 1000000::bigint * ((SELECT count(*) FROM adv_bench_docs) - count(*) + 1)
+                    / (count(*) + 1) AS idf
+                FROM adv_bench_terms JOIN terms USING(stem)
+                WHERE edits <= 1 GROUP BY stem,edits
+            )
+            SELECT doc_id,
+                string_agg(CASE WHEN idf IS NULL THEN word ELSE '<<'||word||'>>' END, ' ' ORDER BY pos) AS snippet,
+                sum(10 * idf * (CASE edits WHEN 0 THEN 10000 ELSE 7500 END) / 10000)::bigint AS score
+            FROM adv_bench_terms LEFT JOIN weights USING(stem)
+            GROUP BY doc_id HAVING count(idf)>0;
+            CREATE VIEW adv_distance AS
+            SELECT task_id, project_id,
+                (emb_0::float8 - 0.05::real)^2 + (emb_1::float8 - 0.025::real)^2 +
+                (emb_2::float8 - 1)^2 + (emb_3::float8 - 0.1::real)^2 +
+                (emb_4::float8 - 0.25)^2 + (emb_5::float8 - 0.75)^2 +
+                (emb_6::float8 - 0.2::real)^2 + (emb_7::float8 - 1)^2 AS distance
+            FROM adv_bench_tasks;
+        "#).map_err(|e|format!("prepare search corpus: {e}"))?;
         tx.commit().map_err(|e| format!("pg commit: {e}"))?;
         client
             .batch_execute(
-                "VACUUM ANALYZE adv_bench_projects, adv_bench_tasks, adv_bench_docs, adv_bench_logs, adv_bench_trace_spans, adv_bench_runs, adv_bench_run_data;",
+                "VACUUM ANALYZE adv_bench_terms, adv_bench_projects, adv_bench_tasks, adv_bench_docs, adv_bench_logs, adv_bench_trace_spans, adv_bench_runs, adv_bench_run_data;",
             )
             .map_err(|e| format!("pg vacuum analyze: {e}"))?;
         Ok(())
@@ -1922,24 +2110,17 @@ impl PostgresAdvancedSearchWorker {
         let stmt_stemmed_fuzzy_bm25 = client
             .prepare(
                 r#"
-                SELECT doc_id,
-                       ts_rank_cd(tsv, plainto_tsquery('english', 'connected')) + similarity(body, 'replicaton') AS score,
-                       ts_headline('english', body, plainto_tsquery('english', 'connected'), 'MaxWords=12, MinWords=4') AS snippet
-                FROM adv_bench_docs
-                WHERE tsv @@ plainto_tsquery('english', 'connected')
-                   OR body % 'replicaton'
-                ORDER BY score DESC, doc_id ASC
-                LIMIT 10
+                SELECT doc_id, snippet, score FROM adv_text_rank
+                ORDER BY score DESC, doc_id ASC LIMIT 10
                 "#,
             )
             .map_err(|e| format!("prepare stemmed_fuzzy: {e}"))?;
         let stmt_trigram_regex = client
             .prepare(
                 r#"
-                SELECT log_id,
-                       substring(line from 'ERROR \[conn-40[0-9]{2}\] leader (lease|quorum) timeout') AS snippet
+                SELECT log_id, regexp_replace(lower(line), $1, '<<\&>>') AS snippet
                 FROM adv_bench_logs
-                WHERE line ~* 'error \[conn-40[0-9]{2}\] leader (lease|quorum) timeout'
+                WHERE line ~* $1
                 ORDER BY log_id ASC
                 "#,
             )
@@ -1947,41 +2128,25 @@ impl PostgresAdvancedSearchWorker {
         let stmt_vector_join = client
             .prepare(
                 r#"
-                SELECT t.task_id, t.project_id, p.name, p.tier,
-                       ((t.emb_0 - 0.05)*(t.emb_0 - 0.05) + (t.emb_1 - 0.025)*(t.emb_1 - 0.025) + (t.emb_2 - 1.0)*(t.emb_2 - 1.0) + (t.emb_3 - 0.1)*(t.emb_3 - 0.1)) AS l2_dist
-                FROM adv_bench_tasks t
+                SELECT t.task_id, t.project_id, p.project_id, p.tier
+                FROM adv_distance t
                 JOIN adv_bench_projects p ON p.project_id = t.project_id
-                ORDER BY l2_dist ASC, t.task_id ASC
-                LIMIT 10
+                ORDER BY t.distance ASC, t.task_id ASC LIMIT 10
                 "#,
             )
             .map_err(|e| format!("prepare vector_join: {e}"))?;
         let stmt_hybrid_rrf = client
             .prepare(
                 r#"
-                WITH vec_top AS (
-                    SELECT CAST(substring(task_id from 6) AS BIGINT) AS doc_id,
-                           ROW_NUMBER() OVER (
-                               ORDER BY ((emb_0 - 0.05)*(emb_0 - 0.05) + (emb_1 - 0.025)*(emb_1 - 0.025) + (emb_2 - 1.0)*(emb_2 - 1.0)) ASC, task_id ASC
-                           ) AS r_vec
-                    FROM adv_bench_tasks
-                    LIMIT 10
-                ),
-                txt_top AS (
-                    SELECT doc_id,
-                           ROW_NUMBER() OVER (
-                               ORDER BY ts_rank_cd(tsv, plainto_tsquery('english', 'connected')) DESC, doc_id ASC
-                           ) AS r_txt
-                    FROM adv_bench_docs
-                    WHERE tsv @@ plainto_tsquery('english', 'connected')
-                    LIMIT 10
+                WITH ranked AS (
+                    SELECT doc_id, project_id, snippet,
+                        row_number() OVER (ORDER BY distance, doc_id) AS vr,
+                        row_number() OVER (ORDER BY score DESC, doc_id) AS tr
+                    FROM adv_text_rank JOIN adv_distance ON doc_id=task_id
                 )
-                SELECT COALESCE(v.doc_id, t.doc_id) AS id,
-                       COALESCE(1000000 / (60 + v.r_vec), 0) + COALESCE(1000000 / (60 + t.r_txt), 0) AS rrf_score
-                FROM vec_top v
-                FULL OUTER JOIN txt_top t ON v.doc_id = t.doc_id
-                ORDER BY rrf_score DESC, id ASC
-                LIMIT 10
+                SELECT doc_id, snippet, project_id,
+                    5000 * (1000000 / (60+vr)) + 5000 * (1000000 / (60+tr)) AS fused
+                FROM ranked ORDER BY fused DESC, doc_id ASC LIMIT 10
                 "#,
             )
             .map_err(|e| format!("prepare hybrid_rrf: {e}"))?;
@@ -2023,6 +2188,13 @@ impl PostgresAdvancedSearchWorker {
     }
 
     fn execute_workload(&mut self, workload: AdvancedSearchWorkloadKind) -> Result<usize, String> {
+        self.observe(workload, false).map(|rows| rows.len())
+    }
+    fn observe(
+        &mut self,
+        workload: AdvancedSearchWorkloadKind,
+        check_scores: bool,
+    ) -> Result<Vec<Answer>, String> {
         if self.profile == PostgresProfile::SafeApp {
             self.client
                 .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;")
@@ -2031,7 +2203,7 @@ impl PostgresAdvancedSearchWorker {
         let res = match workload {
             AdvancedSearchWorkloadKind::MultiPageCursorScan => {
                 let mut last_rank = 0_i64;
-                let mut total = 0_usize;
+                let mut answers = Vec::new();
                 for _ in 0..4 {
                     let rows = self
                         .client
@@ -2040,37 +2212,73 @@ impl PostgresAdvancedSearchWorker {
                     if let Some(last) = rows.last() {
                         last_rank = last.get::<_, i64>(1);
                     }
-                    total += rows.len();
+                    if rows.len() != 32 {
+                        return Err("PostgreSQL cursor page length".into());
+                    }
+                    for row in rows {
+                        answers.push(Answer::Task(
+                            row.get::<_, i64>(0) as u64,
+                            row.get(1),
+                            row.get(2),
+                        ))
+                    }
                 }
-                Ok(total)
+                Ok(answers)
             }
             AdvancedSearchWorkloadKind::StemmedFuzzyBm25WithSnippets => {
                 let rows = self
                     .client
                     .query(&self.stmt_stemmed_fuzzy_bm25, &[])
                     .map_err(|e| format!("pg stemmed fuzzy query: {e}"))?;
-                Ok(rows.len())
+                if check_scores {
+                    parity::verify_scores(false, &rows, 2)?;
+                }
+                Ok(rows
+                    .iter()
+                    .map(|row| Answer::Hit(row.get::<_, i64>(0) as u64, row.get(1), None))
+                    .collect())
             }
             AdvancedSearchWorkloadKind::TrigramRegexWithSnippets => {
                 let rows = self
                     .client
-                    .query(&self.stmt_trigram_regex, &[])
+                    .query(&self.stmt_trigram_regex, &[&REGEX])
                     .map_err(|e| format!("pg trigram regex query: {e}"))?;
-                Ok(rows.len())
+                Ok(rows
+                    .iter()
+                    .map(|row| Answer::Log(row.get::<_, i16>(0) as u64, row.get(1)))
+                    .collect())
             }
             AdvancedSearchWorkloadKind::HnswVectorMultiSourceJoin => {
                 let rows = self
                     .client
                     .query(&self.stmt_vector_join, &[])
                     .map_err(|e| format!("pg vector join query: {e}"))?;
-                Ok(rows.len())
+                Ok(rows
+                    .iter()
+                    .map(|row| {
+                        Answer::Project(
+                            row.get::<_, i64>(0) as u64,
+                            row.get(1),
+                            row.get(2),
+                            row.get(3),
+                        )
+                    })
+                    .collect())
             }
             AdvancedSearchWorkloadKind::HybridVectorBm25Rrf => {
                 let rows = self
                     .client
                     .query(&self.stmt_hybrid_rrf, &[])
                     .map_err(|e| format!("pg hybrid rrf query: {e}"))?;
-                Ok(rows.len())
+                if check_scores {
+                    parity::verify_scores(true, &rows, 3)?;
+                }
+                Ok(rows
+                    .iter()
+                    .map(|row| {
+                        Answer::Hit(row.get::<_, i64>(0) as u64, row.get(1), Some(row.get(2)))
+                    })
+                    .collect())
             }
             AdvancedSearchWorkloadKind::RuntimeByteBudgetedWidePage => {
                 let last_start = 0_i64;
@@ -2078,7 +2286,10 @@ impl PostgresAdvancedSearchWorker {
                     .client
                     .query(&self.stmt_wide_trace_spans, &[&last_start])
                     .map_err(|e| format!("pg wide trace spans query: {e}"))?;
-                Ok(rows.len())
+                Ok(rows
+                    .iter()
+                    .map(|row| Answer::Span(row.get(0), row.get(1), row.get(2)))
+                    .collect())
             }
             AdvancedSearchWorkloadKind::ComposableEavJoinedOrderNullsLast => {
                 let c1_kind = "metric";
@@ -2102,11 +2313,16 @@ impl PostgresAdvancedSearchWorker {
                         ],
                     )
                     .map_err(|e| format!("pg composable runs query: {e}"))?;
-                Ok(rows.len())
+                Ok(rows
+                    .iter()
+                    .map(|row| Answer::Run(row.get(0), row.get(1), row.get(2), row.get(3)))
+                    .collect())
             }
         };
         if self.profile == PostgresProfile::SafeApp {
-            let _ = self.client.batch_execute("COMMIT;");
+            self.client
+                .batch_execute("COMMIT;")
+                .map_err(|e| format!("pg end read: {e}"))?;
         }
         res
     }
@@ -2128,7 +2344,7 @@ pub struct RiffdbPublicSearchRunner {
 impl RiffdbPublicSearchRunner {
     /// Bootstraps a live `riffdbd` instance, deploys `AdvVectorTasks` and `adv_search_bench`,
     /// issues the least-privilege application role capability, and seeds 128 `TaskVec`,
-    /// 64 `LogEntry`, and 8 `AdvProject` records.
+    /// 64 `LogEntry`, and 128 `AdvProject` links to eight projects.
     pub async fn setup_and_seed(
         endpoint_url: &str,
         credential: &RetainedBootstrapCredential,
@@ -2268,6 +2484,7 @@ impl RiffdbPublicSearchRunner {
             query_module_hash,
         };
         runner.seed_all().await?;
+        runner.nearest_projects(true).await?;
         Ok(runner)
     }
 
@@ -2309,92 +2526,12 @@ impl RiffdbPublicSearchRunner {
 
     async fn seed_all(&self) -> Result<(), String> {
         let org_uuid = [7_u8; 16];
-        // Commit parent AdvProject rows first so TaskVec foreign-key references resolve.
-        let mut project_commands = Vec::with_capacity(8);
-
-        for proj_idx in 1..=8_u64 {
-            let proj_id = format!("proj-{proj_idx:02}");
-            let tier = if proj_idx % 2 == 0 {
-                "enterprise"
-            } else {
-                "growth"
-            };
-            project_commands.push(
-                ApplicationCommand::new(
-                    "SeedAdvProject",
-                    Some(ADV_CONTRACT_VERSION),
-                    BTreeMap::from([
-                        (
-                            "idempotency_key".to_owned(),
-                            ApplicationValue::String(format!("seed-adv-proj-{proj_idx}")),
-                        ),
-                        ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
-                        ("project_id".to_owned(), ApplicationValue::String(proj_id)),
-                        ("rev".to_owned(), ApplicationValue::U64(1)),
-                        ("tier".to_owned(), ApplicationValue::String(tier.to_owned())),
-                    ]),
-                )
-                .map_err(|e| format!("{e}"))?,
-            );
-        }
-
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(64));
-        let mut project_handles = Vec::with_capacity(project_commands.len());
-        for cmd in project_commands {
-            let sem = Arc::clone(&semaphore);
-            let mut transport = self.transport.clone();
-            let metadata = self.metadata.clone();
-            let attempts = self.attempts;
-            project_handles.push(tokio::spawn(async move {
-                let _permit = sem.acquire_owned().await.map_err(|e| format!("{e}"))?;
-                let resp = transport
-                    .execute_command(cmd, attempts, &metadata)
-                    .await
-                    .map_err(|e| format!("seed project execute_command: {e}"))?;
-                if resp.outcome.as_deref() != Some("Created") {
-                    return Err(format!(
-                        "unexpected seed project outcome: {:?}",
-                        resp.outcome
-                    ));
-                }
-                Ok::<(), String>(())
-            }));
-        }
-        for handle in project_handles {
-            handle
-                .await
-                .map_err(|e| format!("seed project task join: {e}"))??;
-        }
-
         let mut commands = Vec::with_capacity(128 + 64 + 16 + 32);
 
         for idx in 1..=128_u64 {
             let proj_id = format!("proj-{:02}", ((idx - 1) % 8) + 1);
-            let body = if idx <= 8 {
-                format!(
-                    "Incident {idx:02}: Distributed database connections failed during leader failover replication on shard {idx}."
-                )
-            } else if idx <= 16 {
-                format!(
-                    "Incident {idx:02}: Connecting client workers experienced transient TLS handshake timeouts."
-                )
-            } else {
-                format!(
-                    "Incident {idx:02}: Routine background checkpoint compaction completed on partition {idx}."
-                )
-            };
-            let base = idx as f32 * 0.05;
-            let vec_vals = CanonicalVector::new(vec![
-                base,
-                base * 0.5,
-                1.0 / (idx as f32),
-                (idx % 7) as f32 * 0.1,
-                0.25,
-                0.75,
-                (idx % 5) as f32 * 0.2,
-                1.0,
-            ])
-            .map_err(|e| format!("{e}"))?;
+            let body = incident(idx);
+            let vec_vals = embedding(idx);
             commands.push(
                 ApplicationCommand::new(
                     "SeedTaskVec",
@@ -2415,7 +2552,7 @@ impl RiffdbPublicSearchRunner {
                         ("embedding".to_owned(), ApplicationValue::Vector(vec_vals)),
                         (
                             "submitted_model".to_owned(),
-                            ApplicationValue::String("adv-bench".to_owned()),
+                            ApplicationValue::String("bench".to_owned()),
                         ),
                         (
                             "submitted_version".to_owned(),
@@ -2428,14 +2565,7 @@ impl RiffdbPublicSearchRunner {
         }
 
         for idx in 1..=64_u64 {
-            let line = if idx % 10 == 0 {
-                format!(
-                    "2026-11-01T12:00:{idx:02}Z ERROR [shard-3] commit timeout latency={}ms error=ERR_QUORUM_TIMEOUT",
-                    100 + idx
-                )
-            } else {
-                format!("2026-11-01T12:00:{idx:02}Z INFO [shard-1] steady heartbeat ok seq={idx}")
-            };
+            let line = log_line(idx);
             commands.push(
                 ApplicationCommand::new(
                     "SeedLogEntry",
@@ -2525,9 +2655,9 @@ impl RiffdbPublicSearchRunner {
             );
         }
 
-        // Commit the remaining parent runs, spans, tasks, and logs before seeding child RunDatum rows.
+        // First commit the parent runs and spans before seeding child RunDatum rows (foreign key reference).
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(64));
         let mut handles = Vec::with_capacity(commands.len());
-        let mut max_parent_commit = 0_u64;
         for cmd in commands {
             let sem = Arc::clone(&semaphore);
             let mut transport = self.transport.clone();
@@ -2545,15 +2675,41 @@ impl RiffdbPublicSearchRunner {
                         resp.outcome
                     ));
                 }
-                Ok::<u64, String>(resp.commit_sequence.unwrap_or(0))
+                Ok::<(), String>(())
             }));
         }
         for handle in handles {
-            let seq = handle.await.map_err(|e| format!("seed task join: {e}"))??;
-            max_parent_commit = max_parent_commit.max(seq);
+            handle.await.map_err(|e| format!("seed task join: {e}"))??;
         }
 
         let mut datum_commands = Vec::new();
+        for idx in 1..=128_u64 {
+            let proj_idx = (idx - 1) % 8 + 1;
+            let proj_id = format!("proj-{proj_idx:02}");
+            let tier = if proj_idx % 2 == 0 {
+                "enterprise"
+            } else {
+                "growth"
+            };
+            datum_commands.push(
+                ApplicationCommand::new(
+                    "SeedAdvProject",
+                    Some(ADV_CONTRACT_VERSION),
+                    BTreeMap::from([
+                        (
+                            "idempotency_key".to_owned(),
+                            ApplicationValue::String(format!("seed-adv-proj-{idx}")),
+                        ),
+                        ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
+                        ("project_id".to_owned(), ApplicationValue::String(proj_id)),
+                        ("task_id".to_owned(), ApplicationValue::U64(idx)),
+                        ("tier".to_owned(), ApplicationValue::String(tier.to_owned())),
+                    ]),
+                )
+                .map_err(|e| format!("{e}"))?,
+            );
+        }
+
         for idx in 1..=32_u64 {
             let run_id = format!("run-{idx:04}");
             let val_loss = if idx <= 8 || idx > 16 {
@@ -2561,7 +2717,11 @@ impl RiffdbPublicSearchRunner {
             } else {
                 500
             };
-            let optimizer_sort = if (17..=24).contains(&idx) { 99_i64 } else { 10_i64 };
+            let optimizer_sort = if (17..=24).contains(&idx) {
+                99_i64
+            } else {
+                10_i64
+            };
             let stage_sort = 20_i64;
             let mut entries = vec![
                 ("metric", "val_loss", val_loss),
@@ -2590,10 +2750,7 @@ impl RiffdbPublicSearchRunner {
                                 ApplicationValue::String(run_id.clone()),
                             ),
                             ("entry_id".to_owned(), ApplicationValue::String(entry_id)),
-                            (
-                                "kind".to_owned(),
-                                ApplicationValue::String(kind.to_owned()),
-                            ),
+                            ("kind".to_owned(), ApplicationValue::String(kind.to_owned())),
                             (
                                 "item_key".to_owned(),
                                 ApplicationValue::String(item_key.to_owned()),
@@ -2631,58 +2788,88 @@ impl RiffdbPublicSearchRunner {
                 .await
                 .map_err(|e| format!("seed datum task join: {e}"))??;
         }
-
-        // Demand and warm the projected TaskVec.embedding HNSW index until all seeded
-        // tasks are servable via the WP-910 server-side post-nearest join query.
-        let warm_deadline = Instant::now() + Duration::from_secs(30);
-        let qvec = CanonicalVector::new(vec![0.15, 0.075, 0.33, 0.3, 0.25, 0.75, 0.6, 1.0])
-            .map_err(|e| format!("{e}"))?;
-        let mut transport = self.transport.clone();
-        loop {
-            let warm_query = NamedQuery::new(
-                self.contract_selector(),
-                "SearchTasksVectorJoin".to_owned(),
-                Some(self.query_module_hash),
-                BTreeMap::from([
-                    ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
-                    ("query_vec".to_owned(), ApplicationValue::Vector(qvec.clone())),
-                ]),
-                None,
-            )
-            .map_err(|e| format!("{e}"))?;
-            match transport
-                .execute_named_query_shared(warm_query, &self.metadata)
-                .await
-            {
-                Ok(res)
-                    if res.application_head >= max_parent_commit
-                        && res
-                            .fields
-                            .get("tasks")
-                            .is_some_and(|field| field.records.len() == 10) =>
-                {
-                    break;
-                }
-                Ok(_) | Err(_) if Instant::now() < warm_deadline => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Ok(res) => {
-                    return Err(format!(
-                        "SearchTasksVectorJoin projection did not reach head {max_parent_commit} (observed head={}, rows={})",
-                        res.application_head,
-                        res.fields
-                            .get("tasks")
-                            .map_or(0, |field| field.records.len())
-                    ));
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "SearchTasksVectorJoin projection never became servable: {error}"
-                    ));
-                }
-            }
+        // End the immutable read fixture with a vector write. The joined
+        // index and projected vector epoch must share the same application head.
+        let refresh = ApplicationCommand::new(
+            "RefreshTaskVector",
+            Some(ADV_CONTRACT_VERSION),
+            BTreeMap::from([
+                (
+                    "idempotency_key".to_owned(),
+                    ApplicationValue::String("final-vector".to_owned()),
+                ),
+                ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
+                ("task_id".to_owned(), ApplicationValue::U64(1)),
+                (
+                    "embedding".to_owned(),
+                    ApplicationValue::Vector(embedding(1)),
+                ),
+                (
+                    "submitted_model".to_owned(),
+                    ApplicationValue::String("bench".to_owned()),
+                ),
+                (
+                    "submitted_version".to_owned(),
+                    ApplicationValue::String("v1".to_owned()),
+                ),
+            ]),
+        )
+        .map_err(|e| e.to_string())?;
+        let result = self
+            .transport
+            .clone()
+            .execute_command(refresh, self.attempts, &self.metadata)
+            .await
+            .map_err(|e| e.to_string())?;
+        if result.outcome.as_deref() != Some("Refreshed") {
+            return Err("vector refresh refused".into());
         }
         Ok(())
+    }
+
+    async fn nearest_projects(
+        &self,
+        preparing: bool,
+    ) -> Result<Arc<riffdb_client_rust::NamedQueryResult>, String> {
+        use riffdb_client_rust::{ApplicationClientError, ApplicationErrorCode};
+        let org_uuid = [7u8; 16];
+        let mut transport = self.transport.clone();
+        let query = NamedQuery::new(
+            self.contract_selector(),
+            "NearestProjects".to_owned(),
+            Some(self.query_module_hash),
+            BTreeMap::from([
+                ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
+                ("vec".to_owned(), ApplicationValue::Vector(embedding(1))),
+            ]),
+            None,
+        )
+        .map_err(|e| format!("{e}"))?;
+        let query = query
+            .with_options(QueryOptions::new().at_least_admission_head())
+            .map_err(|e| format!("{e}"))?;
+
+        // On initial deployment the provider may still be publishing the final seed.
+        // A successful fenced read is the readiness signal. Never retry a measured read.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match transport
+                .execute_named_query_shared(query.clone(), &self.metadata)
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(ApplicationClientError::Client(error))
+                    if preparing
+                        && Instant::now() < deadline
+                        && error.application_error().is_some_and(|e| {
+                            e.code() == ApplicationErrorCode::FreshnessUnsatisfied
+                        }) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("NearestProjects: {e}")),
+            }
+        }
     }
 
     fn contract_selector(&self) -> ApplicationContract {
@@ -2693,11 +2880,15 @@ impl RiffdbPublicSearchRunner {
         }
     }
 
-    /// Executes one ADR-0339 workload over the public `StableApplicationClient` gRPC surface.
+    /// Executes one benchmark workload over the public `StableApplicationClient` gRPC surface.
     pub async fn execute_workload(
         &self,
         workload: AdvancedSearchWorkloadKind,
     ) -> Result<usize, String> {
+        self.observe(workload).await.map(|rows| rows.len())
+    }
+
+    async fn observe(&self, workload: AdvancedSearchWorkloadKind) -> Result<Vec<Answer>, String> {
         let org_uuid = [7_u8; 16];
         let mut transport = self.transport.clone();
         match workload {
@@ -2718,7 +2909,8 @@ impl RiffdbPublicSearchRunner {
                 let mut stream = transport
                     .stream_named_query(query, &self.metadata)
                     .with_max_pages(4);
-                let mut total_rows = 0_usize;
+                let mut answers = Vec::new();
+                let mut epoch = None;
                 for _ in 0..4 {
                     let Some(page) = stream
                         .next_page()
@@ -2736,9 +2928,27 @@ impl RiffdbPublicSearchRunner {
                     let Some(field) = page.fields.get("tasks") else {
                         return Err("PaginateTasks missing tasks field".to_owned());
                     };
-                    total_rows += field.records.len();
+                    if field.records.len() != 32
+                        || page.next_cursor.is_some() != (answers.len() < 96)
+                        || epoch
+                            .replace(page.application_head)
+                            .is_some_and(|head| head != page.application_head)
+                    {
+                        return Err("task stream page or epoch mismatch".into());
+                    }
+                    for row in &field.records {
+                        let Some(ApplicationValue::I64(rank)) = row.fields.get("priority_rank")
+                        else {
+                            return Err("rank".into());
+                        };
+                        answers.push(Answer::Task(
+                            app_u64(row.fields.get("task_id"))?,
+                            *rank,
+                            app_text(row.fields.get("project_id"))?,
+                        ));
+                    }
                 }
-                Ok(total_rows)
+                Ok(answers)
             }
             AdvancedSearchWorkloadKind::StemmedFuzzyBm25WithSnippets => {
                 let query = NamedQuery::new(
@@ -2749,7 +2959,7 @@ impl RiffdbPublicSearchRunner {
                         ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
                         (
                             "query".to_owned(),
-                            ApplicationValue::String("conection failur".to_owned()),
+                            ApplicationValue::String(SEARCH.to_owned()),
                         ),
                         ("limit".to_owned(), ApplicationValue::U64(10)),
                         ("offset".to_owned(), ApplicationValue::U64(0)),
@@ -2764,15 +2974,17 @@ impl RiffdbPublicSearchRunner {
                 let Some(field) = res.fields.get("incidents") else {
                     return Err("SearchIncidentsFuzzySnippets missing incidents field".to_owned());
                 };
-                for rec in &field.records {
-                    let Some(ApplicationValue::String(snippet)) = rec.fields.get("body") else {
-                        return Err("incident missing body".to_owned());
-                    };
-                    if !snippet.contains("<<") || !snippet.contains(">>") {
-                        return Err(format!("expected highlighted snippet, got: {snippet}"));
-                    }
-                }
-                Ok(field.records.len())
+                field
+                    .records
+                    .iter()
+                    .map(|rec| {
+                        Ok(Answer::Hit(
+                            app_u64(rec.fields.get("task_id"))?,
+                            app_text(rec.fields.get("body"))?,
+                            None,
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::TrigramRegexWithSnippets => {
                 let query = NamedQuery::new(
@@ -2783,7 +2995,7 @@ impl RiffdbPublicSearchRunner {
                         ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
                         (
                             "pattern".to_owned(),
-                            ApplicationValue::String("[0-9]+ms".to_owned()),
+                            ApplicationValue::String(REGEX.to_owned()),
                         ),
                         ("limit".to_owned(), ApplicationValue::U64(50)),
                     ]),
@@ -2797,93 +3009,51 @@ impl RiffdbPublicSearchRunner {
                 let Some(field) = res.fields.get("logs") else {
                     return Err("SearchLogsRegex missing logs field".to_owned());
                 };
-                for rec in &field.records {
-                    let Some(ApplicationValue::String(line)) = rec.fields.get("line") else {
-                        return Err("log missing line".to_owned());
-                    };
-                    let snippet = riffdb_projection::extract_snippet_v1(
-                        line,
-                        TextAnalyzerV1::EnglishStemV1,
-                        "latency",
-                        1,
-                        48,
-                    );
-                    if !snippet.contains("<<") {
-                        return Err("regex snippet missing highlight".to_owned());
-                    }
-                }
-                Ok(field.records.len())
+                let bounds = regex_bounds();
+                let pattern = CompiledLongPatternV1::compile_bounded(
+                    LongPatternOperatorV1::MatchesRegex,
+                    LongPatternProfileV1::UnicodeFoldV1,
+                    REGEX,
+                    bounds,
+                )
+                .map_err(|_| "pattern")?;
+                field
+                    .records
+                    .iter()
+                    .map(|rec| {
+                        let line = app_text(rec.fields.get("line"))?;
+                        let snippet =
+                            riffdb_projection::extract_pattern_snippet_v1(&line, &pattern, 48)
+                                .ok_or("missing public snippet")?;
+                        Ok(Answer::Log(app_u64(rec.fields.get("log_id"))?, snippet))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::HnswVectorMultiSourceJoin => {
-                let qvec = CanonicalVector::new(vec![0.15, 0.075, 0.33, 0.3, 0.25, 0.75, 0.6, 1.0])
-                    .map_err(|e| format!("{e}"))?;
-                let query = NamedQuery::new(
-                    self.contract_selector(),
-                    "SearchTasksVectorJoin".to_owned(),
-                    Some(self.query_module_hash),
-                    BTreeMap::from([
-                        ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
-                        ("query_vec".to_owned(), ApplicationValue::Vector(qvec)),
-                    ]),
-                    None,
-                )
-                .map_err(|e| format!("{e}"))?;
-                let res = transport
-                    .execute_named_query_shared(query, &self.metadata)
-                    .await
-                    .map_err(|e| format!("SearchTasksVectorJoin: {e}"))?;
-                if res.outcome != "Found" {
-                    return Err(format!(
-                        "SearchTasksVectorJoin unexpected outcome: {}",
-                        res.outcome
-                    ));
-                }
-                let Some(tasks_field) = res.fields.get("tasks") else {
-                    return Err("SearchTasksVectorJoin missing tasks field".to_owned());
-                };
-                for rec in &tasks_field.records {
-                    let Some(ApplicationValue::U64(_)) = rec.fields.get("task_id") else {
-                        return Err("SearchTasksVectorJoin task missing task_id".to_owned());
-                    };
-                    let Some(ApplicationValue::String(pid)) = rec.fields.get("project_id") else {
-                        return Err("SearchTasksVectorJoin task missing project_id".to_owned());
-                    };
-                    let Some(ApplicationValue::List(projects)) = rec.fields.get("projects") else {
-                        return Err(
-                            "SearchTasksVectorJoin task missing joined projects list".to_owned()
-                        );
-                    };
-                    let [ApplicationValue::Record(project)] = projects.as_slice() else {
-                        return Err(format!(
-                            "SearchTasksVectorJoin expected 1 joined project record, got {}",
-                            projects.len()
-                        ));
-                    };
-                    let Some(ApplicationValue::String(joined_pid)) = project.get("project_id")
-                    else {
-                        return Err(
-                            "SearchTasksVectorJoin joined project missing project_id".to_owned()
-                        );
-                    };
-                    if joined_pid != pid {
-                        return Err(format!(
-                            "SearchTasksVectorJoin joined project mismatch: {joined_pid} != {pid}"
-                        ));
-                    }
-                    let Some(ApplicationValue::String(tier)) = project.get("tier") else {
-                        return Err("SearchTasksVectorJoin joined project missing tier".to_owned());
-                    };
-                    if tier != "enterprise" && tier != "growth" {
-                        return Err(format!(
-                            "SearchTasksVectorJoin unexpected project tier: {tier}"
-                        ));
-                    }
-                }
-                Ok(tasks_field.records.len())
+                let res = self.nearest_projects(false).await?;
+                let tasks = res.fields.get("tasks").ok_or("missing tasks")?;
+                tasks
+                    .records
+                    .iter()
+                    .map(|task| {
+                        let Some(ApplicationValue::List(projects)) = task.fields.get("projects")
+                        else {
+                            return Err("missing projects".into());
+                        };
+                        let [ApplicationValue::Record(child)] = projects.as_slice() else {
+                            return Err("missing task project".into());
+                        };
+                        Ok(Answer::Project(
+                            app_u64(task.fields.get("task_id"))?,
+                            app_text(task.fields.get("project_id"))?,
+                            app_text(child.get("project_id"))?,
+                            app_text(child.get("tier"))?,
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::HybridVectorBm25Rrf => {
-                let qvec = CanonicalVector::new(vec![0.15, 0.075, 0.33, 0.3, 0.25, 0.75, 0.6, 1.0])
-                    .map_err(|e| format!("{e}"))?;
+                let qvec = embedding(1);
                 let query = NamedQuery::new(
                     self.contract_selector(),
                     "SearchIncidentsHybridRrf".to_owned(),
@@ -2892,7 +3062,7 @@ impl RiffdbPublicSearchRunner {
                         ("org_id".to_owned(), ApplicationValue::Uuid(org_uuid.into())),
                         (
                             "query".to_owned(),
-                            ApplicationValue::String("conection failur".to_owned()),
+                            ApplicationValue::String(SEARCH.to_owned()),
                         ),
                         ("query_vec".to_owned(), ApplicationValue::Vector(qvec)),
                         ("limit".to_owned(), ApplicationValue::U64(10)),
@@ -2908,15 +3078,17 @@ impl RiffdbPublicSearchRunner {
                 let Some(field) = res.fields.get("incidents") else {
                     return Err("SearchIncidentsHybridRrf missing incidents field".to_owned());
                 };
-                for rec in &field.records {
-                    let Some(ApplicationValue::String(snippet)) = rec.fields.get("body") else {
-                        return Err("incident missing body".to_owned());
-                    };
-                    if !snippet.contains("<<") || !snippet.contains(">>") {
-                        return Err(format!("expected highlighted snippet, got: {snippet}"));
-                    }
-                }
-                Ok(field.records.len())
+                field
+                    .records
+                    .iter()
+                    .map(|rec| {
+                        Ok(Answer::Hit(
+                            app_u64(rec.fields.get("task_id"))?,
+                            app_text(rec.fields.get("body"))?,
+                            Some(app_text(rec.fields.get("project_id"))?),
+                        ))
+                    })
+                    .collect()
             }
             AdvancedSearchWorkloadKind::RuntimeByteBudgetedWidePage => {
                 let query = NamedQuery::new(
@@ -2935,7 +3107,8 @@ impl RiffdbPublicSearchRunner {
                 let mut stream = transport
                     .stream_named_query(query, &self.metadata)
                     .with_max_pages(4);
-                let mut total_rows = 0_usize;
+                let mut answers = Vec::new();
+                let mut epoch = None;
                 for _ in 0..4 {
                     let Some(page) = stream
                         .next_page()
@@ -2953,9 +3126,24 @@ impl RiffdbPublicSearchRunner {
                     let Some(field) = page.fields.get("spans") else {
                         return Err("PaginateWideTraceSpans missing spans field".to_owned());
                     };
-                    total_rows += field.records.len();
+                    if epoch
+                        .replace(page.application_head)
+                        .is_some_and(|head| head != page.application_head)
+                    {
+                        return Err("span epoch mismatch".into());
+                    }
+                    for row in &field.records {
+                        let Some(ApplicationValue::I64(t)) = row.fields.get("start_time_ns") else {
+                            return Err("span time".into());
+                        };
+                        answers.push(Answer::Span(
+                            app_text(row.fields.get("span_id"))?,
+                            *t,
+                            app_text(row.fields.get("packed_span_json"))?,
+                        ));
+                    }
                 }
-                Ok(total_rows)
+                Ok(answers)
             }
             AdvancedSearchWorkloadKind::ComposableEavJoinedOrderNullsLast => {
                 let query = NamedQuery::new(
@@ -3019,25 +3207,27 @@ impl RiffdbPublicSearchRunner {
                 let Some(field) = res.fields.get("runs") else {
                     return Err("SearchRunsComposable missing runs field".to_owned());
                 };
-                if field.records.len() != 8 {
-                    return Err(format!("expected 8 runs, got {}", field.records.len()));
-                }
-                let first_id = field.records.first().and_then(|r| r.fields.get("run_id"));
-                let last_id = field.records.last().and_then(|r| r.fields.get("run_id"));
-                if !matches!(first_id, Some(ApplicationValue::String(s)) if s == "run-0006")
-                    || !matches!(last_id, Some(ApplicationValue::String(s)) if s == "run-0007")
-                {
-                    return Err(format!(
-                        "unexpected public client NULLS LAST order: first={first_id:?}, last={last_id:?}"
-                    ));
-                }
-                Ok(field.records.len())
+                field
+                    .records
+                    .iter()
+                    .map(|r| {
+                        let Some(ApplicationValue::I64(t)) = r.fields.get("start_time") else {
+                            return Err("run time".into());
+                        };
+                        Ok(Answer::Run(
+                            app_text(r.fields.get("run_id"))?,
+                            app_text(r.fields.get("status"))?,
+                            *t,
+                            app_text(r.fields.get("packed_payload"))?,
+                        ))
+                    })
+                    .collect()
             }
         }
     }
 }
 
-/// Runs the 5 ADR-0339 head-to-head query benchmarks against PostgreSQL (`minimal` and `safe-app`).
+/// Runs the 7 head-to-head query benchmarks against PostgreSQL (`minimal` and `safe-app`).
 pub fn run_advanced_search_and_cursor_benchmark(
     postgres_url: &str,
     scale: SeedScale,
@@ -3045,7 +3235,7 @@ pub fn run_advanced_search_and_cursor_benchmark(
     run_advanced_search_and_cursor_benchmark_with_riffdbd(None, postgres_url, scale)
 }
 
-/// Runs the 5 ADR-0339 head-to-head query benchmarks against PostgreSQL (`minimal` and `safe-app`),
+/// Runs the 7 head-to-head query benchmarks against PostgreSQL (`minimal` and `safe-app`),
 /// optionally including public-client (`StableApplicationClient` over live `riffdbd` gRPC) timings.
 pub fn run_advanced_search_and_cursor_benchmark_with_riffdbd(
     riffdbd_env: Option<(&tokio::runtime::Runtime, &Path, &Path)>,
@@ -3070,31 +3260,20 @@ pub fn run_advanced_search_and_cursor_benchmark_with_riffdbd(
         None
     };
 
-    // Verify exact result-count parity across all 5 workloads before timing.
+    // Every engine must match the independent ordered reference before warmup.
     let mut pg_min = PostgresAdvancedSearchWorker::connect(postgres_url, PostgresProfile::Minimal)?;
     let mut pg_safe =
         PostgresAdvancedSearchWorker::connect(postgres_url, PostgresProfile::SafeApp)?;
-    let mut verified_parity_checks = 0_usize;
+    let mut verified_ordered_rows = BTreeMap::new();
     for workload in AdvancedSearchWorkloadKind::ALL {
-        let riff_count = riff_state.execute_workload(workload)?;
-        let min_count = pg_min.execute_workload(workload)?;
-        let safe_count = pg_safe.execute_workload(workload)?;
-        if riff_count == 0 || riff_count != min_count || riff_count != safe_count {
-            return Err(format!(
-                "parity mismatch on {}: riffdb={riff_count}, pg_min={min_count}, pg_safe={safe_count}",
-                workload.as_str()
-            ));
-        }
+        let observed = riff_state.observe(workload)?;
+        verify(workload, "in-process", &observed)?;
+        verify(workload, "minimal", &pg_min.observe(workload, true)?)?;
+        verify(workload, "safe-app", &pg_safe.observe(workload, true)?)?;
         if let Some((rt, runner)) = &public_runner {
-            let pub_count = rt.block_on(runner.execute_workload(workload))?;
-            if pub_count != riff_count {
-                return Err(format!(
-                    "public client parity mismatch on {}: pub_count={pub_count}, riffdb={riff_count}",
-                    workload.as_str()
-                ));
-            }
+            verify(workload, "gRPC", &rt.block_on(runner.observe(workload))?)?;
         }
-        verified_parity_checks += 1;
+        verified_ordered_rows.insert(workload.as_str().to_owned(), observed.len());
     }
 
     let warmup = scale.warmup_iterations();
@@ -3122,9 +3301,12 @@ pub fn run_advanced_search_and_cursor_benchmark_with_riffdbd(
     }
 
     let mut concurrent_cells = Vec::new();
+    let mut vector_routes = BTreeMap::new();
     for &concurrency in scale.concurrency_levels() {
         let ops_per_worker = scale.ops_per_worker();
-        let riff_conc = measure_riffdb_concurrent(&riff_state, concurrency, ops_per_worker)?;
+        let (riff_conc, routes) =
+            measure_riffdb_concurrent(&riff_state, concurrency, ops_per_worker)?;
+        vector_routes.insert(concurrency, routes);
         let min_conc = measure_pg_concurrent(
             postgres_url,
             PostgresProfile::Minimal,
@@ -3163,7 +3345,9 @@ pub fn run_advanced_search_and_cursor_benchmark_with_riffdbd(
     drop(spawned_daemon);
 
     Ok(AdvancedSearchAndCursorBenchReport {
-        verified_parity_checks,
+        verified_parity_checks: verified_ordered_rows.len(),
+        verified_ordered_rows,
+        vector_routes,
         unary_workloads,
         concurrent_cells,
     })
@@ -3289,18 +3473,20 @@ fn measure_riffdb_concurrent(
     state: &Arc<RiffdbAdvancedSearchState>,
     concurrency: usize,
     ops_per_worker: usize,
-) -> Result<LatencyDistribution, String> {
+) -> Result<(LatencyDistribution, VectorRoutes), String> {
     let barrier = Arc::new(Barrier::new(concurrency));
     let mut handles = Vec::with_capacity(concurrency);
     for worker_idx in 0..concurrency {
         let state_clone = Arc::clone(state);
         let barrier_clone = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
+            let mut routes = VectorRoutes::default();
             for w in 0..2 {
                 let wl = AdvancedSearchWorkloadKind::ALL
                     [(worker_idx + w) % AdvancedSearchWorkloadKind::ALL.len()];
-                state_clone.execute_workload(wl)?;
+                state_clone.read(wl, Some(&mut routes))?;
             }
+            routes = VectorRoutes::default();
             barrier_clone.wait();
             let wall_t0 = Instant::now();
             let mut local = Vec::with_capacity(ops_per_worker);
@@ -3308,27 +3494,29 @@ fn measure_riffdb_concurrent(
                 let wl = AdvancedSearchWorkloadKind::ALL
                     [(worker_idx + op) % AdvancedSearchWorkloadKind::ALL.len()];
                 let t0 = Instant::now();
-                state_clone.execute_workload(wl)?;
+                state_clone.read(wl, Some(&mut routes))?;
                 local.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
             }
-            Ok::<(Vec<u64>, Duration), String>((local, wall_t0.elapsed()))
+            Ok::<_, String>((local, wall_t0.elapsed(), routes))
         }));
     }
     let mut all_samples = Vec::with_capacity(concurrency * ops_per_worker);
     let mut max_wall = Duration::ZERO;
+    let mut totals = VectorRoutes::default();
     for handle in handles {
-        let (local, wall) = handle
+        let (local, wall, routes) = handle
             .join()
             .map_err(|_| "riffdb worker panicked".to_owned())??;
+        totals.hnsw += routes.hnsw;
+        totals.exact += routes.exact;
         all_samples.extend(local);
         if wall > max_wall {
             max_wall = wall;
         }
     }
-    Ok(LatencyDistribution::from_samples(
-        all_samples,
-        concurrency,
-        max_wall,
+    Ok((
+        LatencyDistribution::from_samples(all_samples, concurrency, max_wall),
+        totals,
     ))
 }
 
@@ -3390,8 +3578,12 @@ mod tests {
     fn advanced_search_and_cursor_riffdb_scenarios_verify_parity() {
         let artifacts =
             compile_adv_search_artifacts().expect("ADR-0339 contract and queries must compile");
-        assert_eq!(artifacts.query_module.queries().len(), 8);
+        assert_eq!(artifacts.query_module.queries().len(), 7);
         let state = RiffdbAdvancedSearchState::build_deterministic();
+        for kind in AdvancedSearchWorkloadKind::ALL {
+            let actual = state.observe(kind).unwrap();
+            assert_eq!(actual, parity::reference(kind), "{kind:?}");
+        }
         assert_eq!(
             state.execute_workload(AdvancedSearchWorkloadKind::MultiPageCursorScan),
             Ok(128)
@@ -3422,13 +3614,37 @@ mod tests {
         );
     }
 
+    // req: VEC-006, VEC-010
+    #[test]
+    fn shared_cache_mix_accounts_for_every_join_without_counting_warmup() {
+        let state = Arc::new(RiffdbAdvancedSearchState::build_deterministic());
+        // Seven requests per worker visit every workload once at any starting offset.
+        let (stats, routes) = measure_riffdb_concurrent(&state, 4, 7).unwrap();
+        assert_eq!(stats.operations, 28);
+        assert_eq!(routes.hnsw + routes.exact, 4);
+    }
+
     // req: QRY-001, QRY-002, PRJ-001, VEC-006, VEC-010
     #[test]
-    fn public_search_runner_executes_all_five_workloads_over_live_riffdbd() {
+    fn public_search_runner_checks_all_seven_workloads_over_live_riffdbd() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let bin_path = manifest_dir.join("../../target/debug/riffdbd");
-        if !bin_path.exists() {
-            return;
+        let root = manifest_dir.join("../..");
+        let bin_path = root.join("target/debug/riffdbd");
+        // A skipped public client check would let the in-process oracle validate itself.
+        if !bin_path.is_file() {
+            let build = std::process::Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .args([
+                    "build",
+                    "--locked",
+                    "--bin",
+                    "riffdbd",
+                    "--target-dir",
+                    "target",
+                ])
+                .status()
+                .expect("build live daemon");
+            assert!(build.success(), "the live gRPC test requires riffdbd");
         }
         let work_dir =
             std::env::temp_dir().join(format!("riffdb-adv-search-test-{}", std::process::id()));
@@ -3446,6 +3662,51 @@ mod tests {
                 &daemon.bootstrap_credential,
             ))
             .expect("setup and seed public search runner");
+        assert!(
+            work_dir.join("projections").is_dir(),
+            "projection state must stay inside the trial"
+        );
+        // Equal counts hid disjoint logs. Require the same six leader timeout rows as SQL.
+        let probe = NamedQuery::new(
+            runner.contract_selector(),
+            "SearchLogsRegex".to_owned(),
+            Some(runner.query_module_hash),
+            BTreeMap::from([
+                (
+                    "org_id".to_owned(),
+                    ApplicationValue::Uuid([7_u8; 16].into()),
+                ),
+                (
+                    "pattern".to_owned(),
+                    ApplicationValue::String(
+                        r"error \[conn-40[0-9]{2}\] leader (lease|quorum) timeout".to_owned(),
+                    ),
+                ),
+                ("limit".to_owned(), ApplicationValue::U64(50)),
+            ]),
+            None,
+        )
+        .unwrap();
+        let response = rt
+            .block_on(
+                runner
+                    .transport
+                    .clone()
+                    .execute_named_query_shared(probe, &runner.metadata),
+            )
+            .unwrap();
+        for kind in AdvancedSearchWorkloadKind::ALL {
+            let actual = rt.block_on(runner.observe(kind)).unwrap();
+            assert_eq!(actual, parity::reference(kind), "{kind:?}");
+        }
+        assert_eq!(
+            response.fields["logs"]
+                .records
+                .iter()
+                .map(|row| row.fields["log_id"].clone())
+                .collect::<Vec<_>>(),
+            (1..=6).map(ApplicationValue::U64).collect::<Vec<_>>()
+        );
         assert_eq!(
             rt.block_on(runner.execute_workload(AdvancedSearchWorkloadKind::MultiPageCursorScan)),
             Ok(128)
