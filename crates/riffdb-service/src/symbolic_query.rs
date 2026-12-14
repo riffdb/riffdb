@@ -3870,16 +3870,25 @@ async fn execute_projected_vector_named_query(
         .predicates()
         .iter()
         .map(|predicate| {
-            if predicate.operator() != QueryPredicateOperator::Equal {
-                return None;
-            }
             let QueryPredicateValue::Parameter(parameter) = predicate.value() else {
                 return None;
             };
-            Some(ColumnPredicate::Eq {
-                field: access.internal_field_id(predicate.field())?,
-                value: parameters.get(parameter)?.clone(),
-            })
+            let field = access.internal_field_id(predicate.field())?;
+            let value = parameters.get(parameter)?.clone();
+            match predicate.operator() {
+                QueryPredicateOperator::Equal => Some(ColumnPredicate::Eq { field, value }),
+                QueryPredicateOperator::GreaterEqual => Some(ColumnPredicate::Range {
+                    field,
+                    low: Some(value),
+                    high: None,
+                }),
+                QueryPredicateOperator::Less => Some(ColumnPredicate::Range {
+                    field,
+                    low: None,
+                    high: Some(value),
+                }),
+                _ => None,
+            }
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
@@ -3907,9 +3916,20 @@ async fn execute_projected_vector_named_query(
                         .ok_or_else(|| validation_failure(ValidationCode::InvalidValue))
                 })
                 .transpose()?);
-    let max_lag_ms = match source.freshness() {
-        ProjectedVectorFreshnessV1::Bounded { max_lag_ms } => Some(max_lag_ms),
-        ProjectedVectorFreshnessV1::Available | ProjectedVectorFreshnessV1::Causal { .. } => None,
+    // ADR-0412: only Bounded opts into lag refusals. The contract can
+    // tighten, but never relax, the bound selected by the named query.
+    let (max_lag_ms, max_lag_commits) = match source.freshness() {
+        ProjectedVectorFreshnessV1::Bounded { max_lag_ms } => (
+            Some(
+                vector_spec
+                    .staleness_max_age_ms()
+                    .map_or(max_lag_ms, |age| age.min(max_lag_ms)),
+            ),
+            vector_spec.staleness_max_lag_commits(),
+        ),
+        ProjectedVectorFreshnessV1::Available | ProjectedVectorFreshnessV1::Causal { .. } => {
+            (None, None)
+        }
     };
     let request = VectorProjectionRequest::new(
         source.name(),
@@ -3924,10 +3944,11 @@ async fn execute_projected_vector_named_query(
         fetch_k,
         vector_spec.metric(),
         predicates,
-        row_policy,
+        row_policy.clone(),
         minimum_epoch,
         max_lag_ms,
-    );
+    )
+    .with_max_lag_commits(max_lag_commits);
     // A continuation, or a first page whose K is below the declared maximum,
     // can be paged: every such page searches exactly (ADR-0229 decision 7).
     let exact_search = prior.is_some() || k < maximum_k;
@@ -3975,6 +3996,11 @@ async fn execute_projected_vector_named_query(
             minimum_application_head,
             response_plan_hash,
             exact_search,
+            (program.steps().len() > 1).then_some(crate::symbolic_query_continuation::VectorJoin {
+                program: &program,
+                parameters: &parameters,
+                policy: row_policy.as_ref(),
+            }),
         ) {
             Ok(paginated) => paginated,
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
@@ -4001,16 +4027,30 @@ async fn execute_projected_vector_named_query(
         authorize_post_started,
     );
     let response_build_started = Instant::now();
-    let mut result = vector_projection_response(
-        &program,
-        document.as_ref(),
-        module_hash,
-        response_plan_hash,
-        observed,
-        (bundle.enum_variant_names()).clone(),
-        entity,
-    )
-    .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    use crate::symbolic_query_continuation::VectorPage;
+    let mut result = match observed {
+        VectorPage::Joined(snapshot) => {
+            let mut result = ExecuteSymbolicQueryResult::from_named_snapshot(
+                &program,
+                module_hash,
+                snapshot,
+                bundle.enum_variant_names().clone(),
+            );
+            result.identity =
+                SymbolicQueryIdentity::from_named_plan(&program, module_hash, response_plan_hash);
+            result
+        }
+        VectorPage::Direct(observed) => vector_projection_response(
+            &program,
+            document.as_ref(),
+            module_hash,
+            response_plan_hash,
+            observed,
+            (bundle.enum_variant_names()).clone(),
+            entity,
+        )
+        .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?,
+    };
     if let Err(failure) = result.ensure_enum_variants_representable(&service, &context, &bundle) {
         return Err(finish_failure(&service, &context, &begun, failure).await);
     }

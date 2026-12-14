@@ -24,7 +24,8 @@ For example, use `origin`, `origin_label`, or `source_label` instead of the
 reserved field name `source`.
 
 The vector search words `cosine`, `euclidean`, `dot_product`,
-`staleness_slo`, `ann_threshold`, and `recall_target_bps` are contextual, not
+`staleness_slo`, `staleness_max_lag_commits`, `staleness_max_age_ms`,
+`ann_threshold`, and `recall_target_bps` are contextual, not
 reserved: they are meaningful only inside a `vector_field` declaration and
 remain usable as ordinary field and declaration identifiers everywhere else.
 The same is true of `nearest` in RiffQL — a contract field named `nearest`
@@ -414,10 +415,14 @@ bundle, where it is part of the contract's durable identity:
 - The source fields name 1 to 1,024 distinct existing fields on the same
   entity — the fields whose edits make a stored embedding stale. A repeated
   name or the vector field itself is a compile error at its span.
-- `staleness_slo` is the positive v1 stale-entity count threshold. A staleness
-  observer breaches the SLO only when `stale_count > staleness_slo`; equality
-  does not breach it. Duration-based or clock-based staleness is a named future
-  amendment, not a v1 interpretation of this declaration.
+- `staleness_slo` sets the positive stale-entity count threshold. Equality
+  satisfies the threshold.
+- After the count you can add `staleness_max_lag_commits 4`,
+  `staleness_max_age_ms 500`, or both, each at most once. Use unsigned
+  integers. Zero requires zero lag on that axis. For bounded reads, the
+  tighter of the declared age and the query's `max_lag_ms` applies. Commit
+  lag is checked independently. Omitting both preserves prior bundle bytes.
+  Upgrade readers before deploying a contract with these clauses.
 - The production clause is atomic: `model`, `current_version`,
   `replay_age_seconds`, `replay_bytes`, and `replay_backlog` must all appear in
   that order or all be absent. Model strings are nonempty and at most 128
@@ -434,7 +439,7 @@ bundle, where it is part of the contract's durable identity:
   selects contract IR V15; earlier vector and ANN records remain byte-frozen.
 - The optional ANN clause is atomic: `ann_threshold` and
   `recall_target_bps` must appear together in that order. The threshold is
-  1 to 65,536 rows per organization. Search remains exact at or below the
+  1 to 1,048,576 rows per organization. Search remains exact at or below the
   threshold. Above it, a matching warm graph may engage; a cold or unavailable
   graph uses the exact path.
 - `recall_target_bps` is 1 to 10,000 basis points. For example, `9500`

@@ -168,7 +168,15 @@ pub(crate) fn lower_schema(hir: &TypedContractHir) -> Result<SchemaIr, CompilerD
                     vector_field.source_fields.clone(),
                     vector_field.stale_entity_count_threshold,
                 )
-                .map(|spec| (spec, vector_field.span))
+                .map(|spec| {
+                    (
+                        spec.with_staleness_limits(
+                            vector_field.staleness_max_lag_commits,
+                            vector_field.staleness_max_age_ms,
+                        ),
+                        vector_field.span,
+                    )
+                })
                 .map_err(|_| {
                     CompilerDiagnostics::single(CompilerDiagnostic::new(
                         CompilerDiagnosticCode::InvalidType,

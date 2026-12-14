@@ -298,6 +298,9 @@ const LONG_PATTERN_SPEC_SCHEMA_EXTENSION: u32 = 0xffff_fff3;
 const COLUMNAR_PROJECTION_SPEC_SCHEMA_EXTENSION: u32 = 0xffff_fff2;
 const ROLE_SPEC_SCHEMA_EXTENSION: u32 = 0xffff_fff1;
 const SAGA_SPEC_SCHEMA_EXTENSION: u32 = 0xffff_fff0;
+// ADR-0339. Replace the vector section marker only if a limit is declared.
+// Legacy readers reject the new section instead of silently ignoring a ceiling.
+const VECTOR_LIMITS_SCHEMA_EXTENSION: u32 = 0xffff_ffef;
 // The second word cannot be a valid following source-name length. Keeping the
 // extension magic eight bytes wide prevents a future stable event ID equal to
 // the first word from being misread as a partition extension.
@@ -3584,7 +3587,14 @@ fn encode_schema(writer: &mut Writer, schema: &SchemaIr) -> Result<(), IrValidat
         }
     }
     if !schema.vector_field_specs().is_empty() {
-        writer.u32(VECTOR_FIELD_SPEC_SCHEMA_EXTENSION)?;
+        let extended = schema.vector_field_specs().iter().any(|spec| {
+            spec.staleness_max_lag_commits().is_some() || spec.staleness_max_age_ms().is_some()
+        });
+        writer.u32(if extended {
+            VECTOR_LIMITS_SCHEMA_EXTENSION
+        } else {
+            VECTOR_FIELD_SPEC_SCHEMA_EXTENSION
+        })?;
         writer.u32(schema.vector_field_specs().len() as u32)?;
         for spec in schema.vector_field_specs() {
             writer.u32(spec.entity().get())?;
@@ -3595,6 +3605,17 @@ fn encode_schema(writer: &mut Writer, schema: &SchemaIr) -> Result<(), IrValidat
                 writer.u32(source.get())?;
             }
             writer.u64(spec.stale_entity_count_threshold())?;
+            if extended {
+                for limit in [
+                    spec.staleness_max_lag_commits(),
+                    spec.staleness_max_age_ms(),
+                ] {
+                    writer.bool(limit.is_some())?;
+                    if let Some(value) = limit {
+                        writer.u64(value)?;
+                    }
+                }
+            }
         }
     }
     // Conditional extension (ADR-0118): contracts without secret-classified
@@ -5607,7 +5628,10 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<SchemaIr, IrValidationError>
         }
     }
     let mut vector_field_specs = Vec::new();
-    if reader.remaining() >= 4 && reader.peek_u32()? == VECTOR_FIELD_SPEC_SCHEMA_EXTENSION {
+    let extended = reader.remaining() >= 4 && reader.peek_u32()? == VECTOR_LIMITS_SCHEMA_EXTENSION;
+    if extended
+        || (reader.remaining() >= 4 && reader.peek_u32()? == VECTOR_FIELD_SPEC_SCHEMA_EXTENSION)
+    {
         let _marker = reader.u32()?;
         let spec_count = decode_len(
             reader,
@@ -5635,13 +5659,32 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<SchemaIr, IrValidationError>
                 source_fields.push(decode_field_id(reader)?);
             }
             let stale_entity_count_threshold = reader.u64()?;
-            vector_field_specs.push(crate::VectorFieldSpecV1::new(
-                entity,
-                field,
-                metric,
-                source_fields,
-                stale_entity_count_threshold,
-            )?);
+            let mut limit = || -> Result<Option<u64>, IrValidationError> {
+                if extended && reader.bool()? {
+                    Ok(Some(reader.u64()?))
+                } else {
+                    Ok(None)
+                }
+            };
+            vector_field_specs.push(
+                crate::VectorFieldSpecV1::new(
+                    entity,
+                    field,
+                    metric,
+                    source_fields,
+                    stale_entity_count_threshold,
+                )?
+                .with_staleness_limits(limit()?, limit()?),
+            );
+        }
+        if extended
+            && vector_field_specs.iter().all(|spec| {
+                spec.staleness_max_lag_commits().is_none() && spec.staleness_max_age_ms().is_none()
+            })
+        {
+            return Err(IrValidationError::InvalidReference {
+                kind: "empty vector staleness extension",
+            });
         }
     }
     let mut secret_field_specs = Vec::new();

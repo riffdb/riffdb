@@ -244,15 +244,17 @@ pub fn execute_tokenized_text_with_vector_v1(
                 .then_with(|| left.2.as_bytes().cmp(right.2.as_bytes()))
         });
         const RRF_K: u64 = 60;
-        const RRF_SCALE: u64 = 1_000_000_000;
+        // ADR-0339 rounds each reciprocal to micro units before weighting.
+        // The two-argument hybrid syntax gives each leg half of 10,000 bps.
+        let contribution = |rank: usize| {
+            let rank = rank as u64 + 1; // bounded by plan.max_results()
+            5_000 * (1_000_000 / (RRF_K + rank))
+        };
         ranked = with_ranks
             .into_iter()
             .enumerate()
             .map(|(vector_rank, (bm25_rank, _dist, key, output))| {
-                let rrf_score = RRF_SCALE
-                    / (RRF_K + u64::try_from(vector_rank).unwrap_or(u64::MAX - RRF_K - 1) + 1)
-                    + RRF_SCALE
-                        / (RRF_K + u64::try_from(bm25_rank).unwrap_or(u64::MAX - RRF_K - 1) + 1);
+                let rrf_score = contribution(vector_rank) + contribution(bm25_rank);
                 (rrf_score, key, output)
             })
             .collect();

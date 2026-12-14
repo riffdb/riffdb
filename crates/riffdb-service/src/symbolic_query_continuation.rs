@@ -205,6 +205,95 @@ pub(crate) fn resolve_projected_vector_cursor(
     Ok((cursor_lookup, prior, prior_offset, fetch_k, resolved_head))
 }
 
+pub(crate) enum VectorPage {
+    Direct(VectorProjectionResult),
+    Joined(QueryOwnedSnapshot),
+}
+
+pub(crate) struct VectorJoin<'a> {
+    pub(crate) program: &'a QueryAccessProgramV1,
+    pub(crate) parameters: &'a QueryParameters,
+    pub(crate) policy: &'a riffdb_policy::PolicyScopedView,
+}
+
+impl VectorJoin<'_> {
+    fn execute(
+        self,
+        service: &RiffDbServiceInner,
+        context: &RequestContext,
+        epoch: CommitSequence,
+        nearest: riffdb_columnar::NearestQueryResult,
+        continuing: bool,
+    ) -> ServiceResult<QueryOwnedSnapshot> {
+        const OP: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
+        let invalid = || service.internal_failure(OP, InternalDefect::ProofMismatch);
+        let root = self.program.steps().first().ok_or_else(invalid)?;
+        let access = self
+            .program
+            .internal_entity_access(root.entity())
+            .ok_or_else(invalid)?;
+        // Retain only the compiler-authorized fields needed by the driver.
+        let columns = access
+            .internal_fields()
+            .map(|(name, id)| (id, name))
+            .collect::<BTreeMap<_, _>>();
+        let mut rows = Vec::with_capacity(nearest.rows.len());
+        for row in nearest.rows {
+            if row.primary_key.len() != nearest.primary_key_fields.len()
+                || row.cells.len() != nearest.projected_fields.len()
+            {
+                return Err(invalid());
+            }
+            let fields = nearest
+                .primary_key_fields
+                .iter()
+                .zip(row.primary_key)
+                .chain(nearest.projected_fields.iter().zip(row.cells))
+                .filter_map(|(id, value)| columns.get(id).map(|name| ((*name).to_owned(), value)))
+                .collect();
+            rows.push(QueryRow::checked(root.entity().to_owned(), fields).ok_or_else(invalid)?);
+        }
+        let executor = service
+            .providers
+            .query_executor
+            .as_ref()
+            .ok_or_else(PublicError::storage_unavailable)?;
+        let ranked = riffdb_query_executor::QueryNearestPage {
+            rows,
+            scanned_rows: nearest.scanned_rows,
+        };
+        let snapshot =
+            riffdb_query_executor::with_ingress_page_budget_v1(context.ingress(), || {
+                executor.execute_vector_join(
+                    self.program,
+                    self.parameters,
+                    self.policy,
+                    epoch,
+                    ranked,
+                )
+            })
+            .map_err(|error| {
+                if !continuing
+                    && matches!(
+                        error,
+                        riffdb_query_executor::QueryExecutionError::StaleCursor
+                    )
+                {
+                    application_validation_failure(
+                        ValidationCode::InvalidValue,
+                        ApplicationErrorCode::FreshnessUnsatisfied,
+                    )
+                } else {
+                    execution_failure(service, OP, error)
+                }
+            })?;
+        if snapshot.application_head() != epoch.get() || snapshot.continuation().is_some() {
+            return Err(invalid());
+        }
+        Ok(snapshot)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paginate_projected_vector_result<'a>(
     service: &'a RiffDbServiceInner,
@@ -218,7 +307,8 @@ pub(crate) fn paginate_projected_vector_result<'a>(
     minimum_application_head: Option<u64>,
     plan_hash: QueryPlanHash,
     exact_search: bool,
-) -> Result<(VectorProjectionResult, Option<CursorPublicationGuard<'a>>), ServiceFailure> {
+    join: Option<VectorJoin<'_>>,
+) -> Result<(VectorPage, Option<CursorPublicationGuard<'a>>), ServiceFailure> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
     let (mut nearest, frontier, head) = observed.into_parts();
     // A pageable request is sliced by offset across pages, so a provider that
@@ -231,11 +321,8 @@ pub(crate) fn paginate_projected_vector_result<'a>(
         return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
     };
     let history_incarnation = frontier.history_incarnation();
-    let digest = *plan_hash.as_bytes();
     if prior.is_some_and(|prior_state| {
-        prior_state.epoch() != epoch
-            || prior_state.history_incarnation() != history_incarnation
-            || prior_state.statistics_identity() != digest
+        prior_state.epoch() != epoch || prior_state.history_incarnation() != history_incarnation
     }) {
         return Err(application_validation_failure(
             ValidationCode::InvalidValue,
@@ -260,6 +347,32 @@ pub(crate) fn paginate_projected_vector_result<'a>(
         && total_fetched > offset_usize.saturating_add(page_rows.len())
         && next_offset < maximum_k;
     nearest.rows = page_rows;
+    let (page, digest) = if let Some(join) = join {
+        let snapshot = join.execute(service, context, epoch, nearest, prior.is_some())?;
+        // Bind each observed expansion index generation as well as the
+        // projection frontier. The executor orders the map canonically.
+        let mut identity = plan_hash.as_bytes().to_vec();
+        for (index, generation) in snapshot.index_epochs() {
+            identity.extend_from_slice(&(index.len() as u64).to_be_bytes());
+            identity.extend_from_slice(index.as_bytes());
+            identity.extend_from_slice(&generation.to_be_bytes());
+        }
+        (
+            VectorPage::Joined(snapshot),
+            *riffdb_types::hash_generated_artifact(&identity).as_bytes(),
+        )
+    } else {
+        (
+            VectorPage::Direct(VectorProjectionResult::new(nearest, frontier, head)),
+            *plan_hash.as_bytes(),
+        )
+    };
+    if prior.is_some_and(|state| state.statistics_identity() != digest) {
+        return Err(application_validation_failure(
+            ValidationCode::InvalidValue,
+            ApplicationErrorCode::CursorInvalid,
+        ));
+    }
     let cursor_guard = if has_more {
         let floor = minimum_application_head.unwrap_or_else(|| epoch.get());
         match service.cursors.register_tokenized_text_unpublished(
@@ -290,10 +403,7 @@ pub(crate) fn paginate_projected_vector_result<'a>(
     } else {
         None
     };
-    Ok((
-        VectorProjectionResult::new(nearest, frontier, head),
-        cursor_guard,
-    ))
+    Ok((page, cursor_guard))
 }
 
 pub(crate) type ResolvedProviderCursor = (
@@ -1706,8 +1816,12 @@ query ListCategoryDocs(
                 Some(42),
                 plan_hash,
                 true,
+                None,
             )
             .expect("paginate vector result");
+            let super::VectorPage::Direct(paginated) = paginated else {
+                panic!("direct page")
+            };
             let (nearest, _, _) = paginated.into_parts();
             for row in nearest.rows {
                 if let CanonicalValue::String(s) = &row.primary_key[1] {

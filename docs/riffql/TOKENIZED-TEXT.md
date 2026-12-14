@@ -204,9 +204,10 @@ are formatted as UTF-8 codepoint-bounded snippets (`extract_snippet_v1`, up to
 `hybrid_rrf_v1` or `hybrid_rrf_snippets_v1` is selected, the vector leg ranks
 using the contract-declared distance metric (`cosine`, `euclidean`, or
 `dot_product`) for the named vector field.
-`hybrid_rrf_snippets_v1` is selected, candidates are ranked by deterministic
-integer Reciprocal Rank Fusion (`k = 60`, `RRF_SCALE_V1 = 1,000,000,000`) over
-their BM25 rank and vector distance rank.
+Both hybrid forms assign one-based ranks within the admitted text matches.
+Each leg contributes `5,000 × floor(1,000,000 / (60 + rank))`. The combined
+score sorts descending, with ties broken by ascending canonical primary key.
+Both legs use the same provider snapshot.
 
 Ranked execution computes each distinct query term's document frequency and
 each field's corpus length once for the captured provider snapshot. Scores and

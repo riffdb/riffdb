@@ -166,8 +166,11 @@ is evicted between pages never skips or repeats a row. Model, policy, or
 capability changes cannot reuse a mismatched graph. Graphs reopen cold and are
 not part of backup identity.
 
-Vector staleness health evaluates stale-entity count alongside optional
-commit-sequence lag and maximum stale age (`VectorStalenessThresholdsV1`).
+For a bounded read, add `staleness_max_lag_commits 4, staleness_max_age_ms 500`
+after `staleness_slo 60` to require both limits. The age check uses trusted
+commit timestamps. The count threshold still governs stale-entity health.
+Available and causal reads retain their own freshness rules.
+
 A freshly deployed contract with a vector field and no vector entity reports
 the `vector_staleness` health component `healthy` once the `projection`
 component is also healthy (it reports `degraded` while `projection` is not):

@@ -637,7 +637,7 @@ Fields below are listed in exact byte order. A collection field includes its cou
 | 5 | `relationships` | optional u32 marker 0xfffffffe + u32 count + RelationshipSchema[]; omitted when empty |
 | 6 | `unique_keys` | optional u32 marker 0xfffffffd + u32 count + UniqueKeySchema[]; omitted when empty |
 | 7 | `delete_policies` | IR v5+: optional u32 marker 0xfffffffc + u32 count + DeletePolicySchemaV1[]; omitted when empty |
-| 8 | `vector_field_specs` | IR v6+: optional u32 marker 0xfffffffb + u32 count + VectorFieldSpecV1[]; omitted when empty |
+| 8 | `vector_field_specs` | IR v6+: optional u32 marker 0xfffffffb (0xffffffef with ADR-0339 limits) + u32 count + VectorFieldSpecV1[]; omitted when empty |
 | 9 | `secret_field_specs` | IR v8+: optional u32 marker 0xfffffff8 + u32 count + SecretFieldSpecV1[]; omitted when empty |
 | 10 | `vector_ann_specs` | IR v12+: optional u32 marker 0xfffffff7 + u32 count + VectorAnnSpecV1[]; omitted when empty |
 | 11 | `vector_production_specs` | IR v15+: optional u32 marker 0xfffffff5 + u32 count + VectorProductionSpecV1[]; omitted when empty |
@@ -680,6 +680,8 @@ Fields below are listed in exact byte order. A collection field includes its cou
 | 3 | `metric` | distance metric tag (0x01 cosine, 0x02 euclidean, 0x03 dot_product) |
 | 4 | `source_fields` | u32 count + FieldId[] |
 | 5 | `stale_entity_count_threshold` | u64 declared stale-entity count threshold |
+| 6 | `staleness_max_lag_commits` | only under marker 0xffffffef: bool + optional u64 |
+| 7 | `staleness_max_age_ms` | only under marker 0xffffffef: bool + optional u64 |
 
 ### SecretFieldSpecV1
 
@@ -694,7 +696,7 @@ Fields below are listed in exact byte order. A collection field includes its cou
 |---:|---|---|
 | 1 | `entity` | EntityTypeId |
 | 2 | `field` | FieldId |
-| 3 | `row_threshold` | u32 rows per organization (1..=65536) |
+| 3 | `row_threshold` | u32 rows per organization (1..=1048576) |
 | 4 | `recall_target_bps` | u32 basis points (1..=10000) |
 
 ### VectorProductionSpecV1

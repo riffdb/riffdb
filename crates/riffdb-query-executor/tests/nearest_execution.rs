@@ -148,6 +148,36 @@ fn scopeless_nearest_query_is_uncompilable() {
     );
 }
 
+#[test]
+// req: QRY-001, VEC-006, VEC-007
+fn projected_nearest_refuses_open_lower_bound_at_the_predicate() {
+    let bundle = compile_contract_source(CONTRACT).expect("vector contract compiles");
+    let catalog = SymbolicCatalog::from_bundle(&bundle).expect("catalog");
+    let predicate = "org_id == $org_id && nearest > $floor";
+    let query = NEAREST_QUERY
+        .replace(
+            "$query_vec: Document.embedding,",
+            "$query_vec: Document.embedding, $floor: Document.nearest,",
+        )
+        .replace("org_id == $org_id", predicate);
+    let diagnostics = compile_query(&parse_query(&query).expect("parse"), &catalog)
+        .expect_err("only inclusive lower bounds can be pushed down");
+    let diagnostic = &diagnostics.as_slice()[0];
+    assert_eq!(diagnostic.code(), PlannerDiagnosticCode::Cardinality);
+    assert_eq!(
+        diagnostic.summary(),
+        "projected nearest requires typed equality or half-open range parameters"
+    );
+    let start = query.find(predicate).expect("predicate") as u32;
+    assert_eq!(
+        diagnostic.primary(),
+        Span {
+            start,
+            end: start + predicate.len() as u32
+        }
+    );
+}
+
 /// S1 static side: a nearest step charges the partition-scan ceiling as its
 /// scan cost, not K. Charging K under-billed a whole-partition scan by
 /// orders of magnitude.
