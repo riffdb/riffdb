@@ -33668,6 +33668,10 @@ work_packages:
   - adr/*.md
   - crates/riffdb-contract-ir/**
   - crates/riffdb-contract-compiler/**
+  - crates/riffdb-contract-syntax/**
+  - crates/riffdb-query-compiler/**
+  - crates/riffdb-query-ir/**
+  - crates/riffdb-query-executor/**
   - crates/riffdb-columnar/**
   - crates/riffdb-server/**
   - crates/riffdb-service/**
