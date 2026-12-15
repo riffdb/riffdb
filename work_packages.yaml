@@ -33631,7 +33631,7 @@ work_packages:
   human_review_triggers:
   - A cursor continuation accepts a mismatched snapshot epoch, parameter digest, or capability revision.
   closure:
-    status: implementation_complete_pending_acceptance
+    status: complete
     completed_at: "2026-12-13"
     requirements_satisfied: [QRY-001, QRY-002, QRY-004]
     decisions_taken:
@@ -33691,7 +33691,7 @@ work_packages:
   human_review_triggers:
   - HNSW shard construction or RRF scoring includes rows before policy admission or across organization partitions.
   closure:
-    status: implementation_complete_pending_acceptance
+    status: complete
     completed_at: "2026-12-13"
     requirements_satisfied: [QRY-001, QRY-002, PRJ-001, PRJ-004, VEC-001, VEC-004, VEC-006, VEC-007, VEC-008, VEC-009, VEC-010, VEC-011]
     decisions_taken:
@@ -33756,7 +33756,7 @@ work_packages:
   human_review_triggers:
   - A regex operator uses backtracking or unbounded state allocation.
   closure:
-    status: implementation_complete_pending_acceptance
+    status: complete
     completed_at: "2026-12-13"
     requirements_satisfied: [QRY-001, QRY-002, PRJ-001, PRJ-004]
     decisions_taken:
