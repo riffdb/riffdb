@@ -46331,6 +46331,71 @@ work_packages:
     interface_safety: No surface can acknowledge before the sync, skip a check, read an unmaterialized frame, or report the materialized point as durable.
     scale: Per follower at most 32,768 suffix transitions, 128 MiB of frames and 128 MiB of overlay; one sync per batch of at most 32 frames.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-15'
+    requirements_satisfied: [REP-002, REP-004, REP-005, REP-006, REP-008]
+    evidence: >-
+      Implemented ADR-0422 Decisions 1 to 11 (d020bf04e) and ADR-0422 Amendment 1 Decisions 1 and 2
+      (b529a8d38, 6cd5e7a98). All six obligations pass:
+      (1) OBL-0422-1 to OBL-0422-5 real-daemon boundary tests in
+      tests/replication_control_plane/follower_journal.rs verify crash recovery across all 7
+      journal/checkpoint kill steps under quorum K = 1, promotion replay of a near-ceiling suffix
+      under Fork and Continue (including mid-replay kill), journal-tail vs materialized-point
+      separation across frontier reports and causal reads, journal and read lag exposure across
+      gRPC/MCP/CLI, and vote-gated Fork crossing and accepted-loss reanchoring;
+      (2) Amendment 1 unit regressions prove immediate open-stream acknowledgement under a paused
+      clock without the 20 ms quiet stall while 32-frame backlogs still coalesce
+      (open_stream_acknowledges_each_durable_batch_immediately_without_quiet_delay_while_backlog_coalesces)
+      and immediate drain_journal bypass of the 50 ms inter-checkpoint spacing
+      (standard_follower_drain_journal_bypasses_checkpoint_pacing_immediately);
+      (3) OBL-0422-6 performance gate passed on a two-host pair (2 x 8 vCPU, AMD EPYC 9B14,
+      750 GB pd-balanced, release profile, commit_acknowledgement = quorum, K = 1, 32 writers,
+      10,000 rows, 15 s per run, fresh database per run, interleaved base 2b7315d44 vs candidate
+      6cd5e7a98):
+      two-host Standard quorum (5 pairs): base median 974 ops/s (spread 967..980, p50 32.66 ms,
+      p99 36.00 ms) vs candidate median 6,106 ops/s (spread 5,814..6,411, p50 4.93 ms,
+      p99 11.23 ms) = 6.27x base (gate >= 1.8x, p50 -85%, p99 -69%; max journal lag 0 sequences,
+      max read lag 707..779 sequences, end read lag 422..590 sequences);
+      two-host Hardened quorum (3 pairs): base median 975 ops/s (spread 971..980, p50 32.62 ms,
+      p99 35.92 ms) vs candidate median 2,357 ops/s (spread 2,355..2,359, p50 13.65 ms,
+      p99 16.08 ms) = 2.42x base (candidate Standard vs candidate Hardened = 2.59x);
+      single-host Standard quorum (3 pairs): base median 944 ops/s (spread 942..967, p50 33.66 ms,
+      p99 36.81 ms) vs candidate median 6,174 ops/s (spread 6,040..6,258, p50 4.83 ms,
+      p99 11.72 ms) = 6.54x base;
+      promotion replay: 222.72 ms for 2,048 writes and 1,658.56 ms for 16,000 writes
+      (~32,000 transitions, near the 32,768-transition suffix ceiling).
+      All replication_follower (97/97), replication_control_plane follower_journal,
+      batched_acknowledgement_crash, replication_acceptance, seam-sim-sweep --budget change,
+      handbook, clippy, and governance acceptance checks pass.
+    decisions_taken:
+    - >-
+      Aligned follower suffix admission ceilings with the primary's live ADR-0435 scheduled
+      checkpoint triggers (32,768 transitions, 64 MiB frames, 32 MiB overlay under the 256 MiB
+      hard overlay ceiling) so Review Trigger 4 holds.
+    - >-
+      Combined durable journal tail and validated source head into one atomic
+      DurableJournalObservation watch slot so concurrent Health/Stats RPCs never pair an advanced
+      journal tail with a stale source head.
+    - >-
+      Preserved existing Compact vs Standard extent profiles across offline recovery, crossings,
+      online migration cutovers, and prepared-marker promotion drains; gated profile-defaulting
+      follower startup helpers behind #[cfg(test)].
+    - >-
+      Kept acknowledgement_owed in the quiet-window fallback solely so a concurrent vote race
+      between acknowledgement_sendable and acknowledge_on_stream preserves fail-closed vote gating.
+    - >-
+      Inspected active .riffjournal extents read-only in materialize_follower_journal_if_present
+      so empty cleanly-anchored extents skip writable redb open and preserve byte-identical stores
+      on refused cutovers and anchor checks.
+    hazards:
+    - >-
+      Follower reads pin only materialized redb roots (lagging acknowledged writes by up to one
+      paced checkpoint window under sustained load, ~707..779 sequences at 6,100 ops/s); overlay
+      reads and non-durable materialization remain deferred per ADR-0422 option 6.
+    - >-
+      Serving source history directly from a promoted follower's received journal extents remains
+      deferred per ADR-0422 consequences.
 - id: WP-1020
   name: Deterministic simulation runs the production control and data plane seam
   tier: guarantee
