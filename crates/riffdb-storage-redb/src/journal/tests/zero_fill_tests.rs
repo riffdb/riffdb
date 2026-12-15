@@ -12,12 +12,18 @@ struct WriteSyncCensus {
     unsynced: usize,
     max_unsynced: usize,
     data_syncs: usize,
+    positional_writes: Vec<(usize, usize)>,
 }
 
 impl WriteSyncCensus {
     fn wrote(&mut self, bytes: usize) {
         self.unsynced += bytes;
         self.max_unsynced = self.max_unsynced.max(self.unsynced);
+    }
+
+    fn wrote_at(&mut self, offset: usize, bytes: usize) {
+        self.wrote(bytes);
+        self.positional_writes.push((offset, bytes));
     }
 }
 
@@ -45,7 +51,7 @@ impl JournalMediaFile for CountedFile {
     }
     fn write_all_at(&mut self, data: &[u8], offset: usize) -> io::Result<()> {
         write_all_at(&mut self.file, data, offset)?;
-        self.census.lock().unwrap().wrote(data.len());
+        self.census.lock().unwrap().wrote_at(offset, data.len());
         Ok(())
     }
     fn read_exact_at(&mut self, out: &mut [u8], offset: usize) -> io::Result<()> {
@@ -441,4 +447,85 @@ fn paced_recycled_spare_zero_fill_pauses_only_between_synced_chunks() {
         "a recycled extent's fill is paced like a fresh one"
     );
     assert!(pauses.iter().all(|(_, unsynced)| *unsynced == 0));
+}
+
+// req: STO-032, REC-001, PERF-008
+#[test]
+fn coalesced_flush_tail_sentinel_stays_4kib_page_aligned() {
+    let database_path = TestPath::new("coalesced-flush-4kib-aligned");
+    let database_id = database_id(77);
+    let media = CountingMedia::default();
+    let header = JournalFileHeader::new(database_id, None, [0_u8; 32]);
+    let extent_path = journal_path(&database_path.0);
+    let lane = JournalLane::open_with_media_and_capacity(
+        &media,
+        &extent_path,
+        &header,
+        EXTENT_DATA_BYTES,
+        #[cfg(feature = "test-fixtures")]
+        None,
+    )
+    .expect("open journal lane");
+    media.census.lock().unwrap().positional_writes.clear();
+
+    let first = recovery_frame(database_id).encode().expect("encode first");
+    let second = JournalFrame::new(
+        database_id,
+        sequence(2),
+        sequence(2),
+        1,
+        first.frame_hash(),
+        vec![
+            JournalMutation::put(
+                JournalTable::Commits,
+                crate::keys::encode_application_sequence_key(sequence(2)).to_vec(),
+                vec![0x42; 64],
+            )
+            .expect("commit mutation"),
+        ],
+    )
+    .expect("second frame")
+    .encode()
+    .expect("encode second");
+    lane.submit(first.clone())
+        .expect("submit first")
+        .wait()
+        .expect("first durable");
+    lane.submit(second.clone())
+        .expect("submit second")
+        .wait()
+        .expect("second durable");
+    drop(lane);
+
+    let writes = media.census.lock().unwrap().positional_writes.clone();
+    assert!(
+        writes.len() >= 2,
+        "expected at least two coalesced frame flushes, observed {writes:?}"
+    );
+    for (offset, len) in &writes {
+        assert!(
+            *offset >= EXTENT_DATA_OFFSET,
+            "data flush offset {offset} must be inside extent data region"
+        );
+        assert_eq!(
+            offset % EXTENT_FRAME_ALIGNMENT,
+            0,
+            "coalesced flush offset {offset} must be 4 KiB aligned"
+        );
+        assert_eq!(
+            len % EXTENT_FRAME_ALIGNMENT,
+            0,
+            "coalesced flush length {len} must be 4 KiB aligned to avoid ext4 read-modify-write"
+        );
+    }
+
+    let (_, tail, _) = scan_extent_with_media(
+        &RealJournalMedia,
+        &extent_path,
+        Some(database_id),
+        |_, _| Ok(()),
+    )
+    .expect("recover extent");
+    assert_eq!(tail.last_sequence, Some(sequence(2)));
+    assert_eq!(tail.last_hash, second.frame_hash());
 }

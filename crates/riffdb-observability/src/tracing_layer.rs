@@ -683,7 +683,10 @@ impl SafeRequestSpan {
     where
         F: Future,
     {
-        SafeRequestSpan::instrument(&self, future).await
+        let Self { span, _permit } = self;
+        let output = future.instrument(span).await;
+        drop(_permit);
+        output
     }
 
     /// Runs synchronous work inside the span without exposing the raw span.

@@ -306,12 +306,13 @@ fn allowed_target(target: &str) -> bool {
     target == events::TARGET || target == riffdb_observability::SAFE_TRACE_TARGET
 }
 
-struct RequestCorrelation(String);
-struct CorrelationVisitor(Option<String>);
+struct RequestCorrelation([u8; 36]);
+struct CorrelationVisitor(Option<[u8; 36]>);
 impl CorrelationVisitor {
     fn accept(&mut self, value: &str) {
-        if value.len() == 36
-            && value.bytes().enumerate().all(|(index, byte)| {
+        let bytes = value.as_bytes();
+        if bytes.len() == 36
+            && bytes.iter().enumerate().all(|(index, &byte)| {
                 if matches!(index, 8 | 13 | 18 | 23) {
                     byte == b'-'
                 } else {
@@ -319,7 +320,9 @@ impl CorrelationVisitor {
                 }
             })
         {
-            self.0 = Some(value.to_owned());
+            let mut fixed = [0_u8; 36];
+            fixed.copy_from_slice(bytes);
+            self.0 = Some(fixed);
         }
     }
 }
@@ -333,19 +336,31 @@ impl Visit for CorrelationVisitor {
         if field.name() != "request_id" {
             return;
         }
-        struct Bounded(String);
+        struct Bounded {
+            buf: [u8; 36],
+            len: usize,
+        }
         impl std::fmt::Write for Bounded {
             fn write_str(&mut self, value: &str) -> std::fmt::Result {
-                if self.0.len().saturating_add(value.len()) > 36 {
+                let bytes = value.as_bytes();
+                let next = self.len.saturating_add(bytes.len());
+                if next > self.buf.len() {
                     return Err(std::fmt::Error);
                 }
-                self.0.push_str(value);
+                self.buf[self.len..next].copy_from_slice(bytes);
+                self.len = next;
                 Ok(())
             }
         }
-        let mut text = Bounded(String::with_capacity(36));
-        if write!(&mut text, "{value:?}").is_ok() {
-            self.accept(&text.0);
+        let mut text = Bounded {
+            buf: [0_u8; 36],
+            len: 0,
+        };
+        if write!(&mut text, "{value:?}").is_ok()
+            && text.len == 36
+            && let Ok(parsed) = std::str::from_utf8(&text.buf)
+        {
+            self.accept(parsed);
         }
     }
 }
@@ -476,8 +491,10 @@ impl<S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> Layer
         }
         if let Some(scope) = context.event_scope(event) {
             for span in scope.from_root() {
-                if let Some(request) = span.extensions().get::<RequestCorrelation>() {
-                    value["request_id"] = json!(request.0);
+                if let Some(request) = span.extensions().get::<RequestCorrelation>()
+                    && let Ok(text) = std::str::from_utf8(&request.0)
+                {
+                    value["request_id"] = json!(text);
                 }
             }
         }

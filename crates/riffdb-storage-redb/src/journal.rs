@@ -4121,7 +4121,12 @@ fn journal_worker(
             // zero header at the new tail in the same coalesced write and
             // durability fence so recovery cannot mistake stale frame
             // interior bytes for a torn current-generation frame.
-            coalesced.extend_from_slice(&[0_u8; EXTENT_FRAME_HEADER_BYTES]);
+            // Pad the zero sentinel to a full 4 KiB page (clamped to extent
+            // end) so the coalesced `pwrite` stays page-aligned in both
+            // offset and length, avoiding a synchronous ext4 read-modify-write
+            // disk read on cold pre-zeroed tail pages.
+            let tail_zero_bytes = (file_bytes - tail_position).min(EXTENT_FRAME_ALIGNMENT);
+            coalesced.resize(coalesced.len() + tail_zero_bytes, 0);
         }
         let encode_elapsed = encode_started.elapsed();
         let write_started = Instant::now();
