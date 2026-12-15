@@ -224,9 +224,52 @@ fn extent_frames(ports: &RedbOperationalPorts) -> usize {
 #[test]
 fn an_in_lease_drain_keeps_the_extent_frame_count() {
     let (_scope, mut ports, _) = crate::changelog_v3_control_tests::fixture();
-    // Each frame carries a group of audits, several alignment units long, so
-    // the byte bound would overcount it.
-    let group = |from: u64| (from..from + 48).map(audit_intent).collect::<Vec<_>>();
+    // Each frame carries a large group of audits with distinct random IDs so
+    // even under ADR-0435 V4 LZ4 compression each physical frame spans several
+    // 4 KiB alignment units and the byte bound strictly overcounts `frames`.
+    let distinct_audit = |ordinal: u64| {
+        use riffdb_storage_api::{AuditPrincipalV1, ServiceAuditAppendIntentV1};
+        use riffdb_types::{
+            ActorId, ActorKind, CapabilityId, RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1,
+            ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1, Timestamp,
+        };
+        let mix = |seed: u64| -> [u8; 10] {
+            let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut out = [0_u8; 10];
+            for b in &mut out {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                *b = (z ^ (z >> 31)) as u8;
+            }
+            out
+        };
+        let actor_bytes = mix(ordinal.wrapping_mul(17) + 3);
+        let actor_hex: String = actor_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        ServiceAuditAppendIntentV1::new(
+            RequestId::from_unix_milliseconds_and_random(29 + ordinal, mix(ordinal)).unwrap(),
+            Timestamp::new(1_700_000_000 + i64::try_from(ordinal).unwrap(), 0).unwrap(),
+            ServiceOperationV1::GetHealth,
+            ServiceAuditPhaseV1::Denied,
+            AuditPrincipalV1::new(
+                ActorId::new(&actor_hex).unwrap(),
+                ActorKind::Human,
+                CapabilityId::from_unix_milliseconds_and_random(
+                    29 + ordinal,
+                    mix(ordinal.wrapping_mul(31) + 7),
+                )
+                .unwrap(),
+                std::num::NonZeroU64::MIN,
+            ),
+            ServiceIngressKindV1::Grpc,
+            ServiceAuditTargetsV1::empty(),
+            None,
+            ServiceAuditLinkV1::None,
+        )
+        .unwrap()
+    };
+    let group = |from: u64| (from..from + 96).map(distinct_audit).collect::<Vec<_>>();
     let mut next = 1;
     for _ in 0..4 {
         let ServiceAuditGroupAppend::Submitted(fence) =
@@ -234,8 +277,8 @@ fn an_in_lease_drain_keeps_the_extent_frame_count() {
         else {
             panic!("the standard native writer must acknowledge through its journal");
         };
-        assert_eq!(fence.wait().unwrap().len(), 48);
-        next += 48;
+        assert_eq!(fence.wait().unwrap().len(), 96);
+        next += 96;
     }
     let frames = extent_frames(&ports);
     let used = ports

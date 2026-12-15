@@ -946,7 +946,7 @@ impl FollowerReceiver {
                     }
                 }
                 #[cfg(feature = "test-fixtures")]
-                Some(WaitOutcome::GenerationRestart) => {}
+                Some(WaitOutcome::GenerationRestart) => break None,
                 Some(WaitOutcome::TimedOut) => {}
             }
             if self.under_control_plane()

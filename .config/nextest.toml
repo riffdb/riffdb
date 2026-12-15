@@ -33,15 +33,15 @@ command = { command-line = "scripts/nextest-sibling-binaries riffdb-client-pytho
 slow-timeout = { period = "60s", terminate-after = 20 }
 
 [[profile.default.scripts]]
-filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement) | binary_id(=riffdb-testkit-server::public_guarantees)'
+filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement) | binary_id(=riffdb-server::capability_lineage_outcomes) | binary_id(=riffdb-testkit-server::public_guarantees)'
 setup = "sibling-clients"
 
 [[profile.default.scripts]]
-filter = 'binary_id(=riffdb-cli::online_migration_workflow) | binary_id(=riffdb-cli::provisioning_lifecycle)'
+filter = 'binary_id(=riffdb-cli::online_migration_workflow) | binary_id(=riffdb-cli::provisioning_lifecycle) | binary_id(=riffdb-server::capability_lineage_outcomes)'
 setup = "sibling-daemons"
 
 [[profile.default.scripts]]
-filter = 'binary_id(=riffdb-testkit-server::public_guarantees)'
+filter = 'binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-server::capability_lineage_outcomes)'
 setup = "sibling-python-native"
 
 [profile.ci]
@@ -262,6 +262,12 @@ threads-required = 4
 filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance) & test(=multi_node_endurance_validator_rejects_every_failure_class)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# Seeds large hidden-cascade subgraphs in debug (~63 s alone); on a loaded CI
+# runner it needs margin over the generic 120 s watchdog. Keep every row.
+filter = 'binary_id(=riffdb-commit::command_observation_recheck) & test(=hidden_cascade_children_never_tip_a_count_bound)'
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"
@@ -272,13 +278,13 @@ filter = "all()"
 setup = "test-scratch"
 
 [[profile.ci.scripts]]
-filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement) | binary_id(=riffdb-testkit-server::public_guarantees)'
+filter = 'binary_id(=riffdb-server::consumer_batched_acknowledgement) | binary_id(=riffdb-server::capability_lineage_outcomes) | binary_id(=riffdb-testkit-server::public_guarantees)'
 setup = "sibling-clients"
 
 [[profile.ci.scripts]]
-filter = 'binary_id(=riffdb-cli::online_migration_workflow) | binary_id(=riffdb-cli::provisioning_lifecycle)'
+filter = 'binary_id(=riffdb-cli::online_migration_workflow) | binary_id(=riffdb-cli::provisioning_lifecycle) | binary_id(=riffdb-server::capability_lineage_outcomes)'
 setup = "sibling-daemons"
 
 [[profile.ci.scripts]]
-filter = 'binary_id(=riffdb-testkit-server::public_guarantees)'
+filter = 'binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-server::capability_lineage_outcomes)'
 setup = "sibling-python-native"

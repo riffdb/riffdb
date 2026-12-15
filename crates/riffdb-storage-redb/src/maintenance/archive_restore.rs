@@ -325,8 +325,12 @@ impl RedbArchiveRestoreStage {
         cancellation: &AtomicBool,
     ) -> Result<ChangelogHistoryStateV3, StorageError> {
         cancelled(cancellation)?;
-        self.verify()?;
         applier.verify_database_file(&self.file)?;
+        // Private offline archive replay materializes every frame synchronously
+        // into redb and leaves no follower journal sidecar on the restore stage
+        // (even if the caller opened the applier under Standard profile).
+        applier.disable_journal_for_synchronous_replay()?;
+        self.verify()?;
         if applier.materialized_history()? != self.history {
             return Err(corrupt());
         }

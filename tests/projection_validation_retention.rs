@@ -31,7 +31,11 @@ use support::{Fixture, seed_primary, stop};
 
 const CONTRACT: &str = include_str!("../contracts/examples/budget.riff");
 const ORG: [u8; 16] = [0x31; 16];
-const TIMEOUT: Duration = Duration::from_secs(60);
+// Under ADR-0435 V4 LZ4 extent compression, sealing one Standard extent of
+// small `CreateBudget` commands commits ~26,000 commands (~55 s unloaded); keep
+// the projection-catch-up timeout well inside `.config/nextest.toml`'s 240 s
+// CI budget so loaded runs do not flake right below completion.
+const TIMEOUT: Duration = Duration::from_secs(180);
 /// Commits whose `BudgetAllocated` events give the projection its row. They
 /// follow the event-free prefix, because an undelivered outbox event fences
 /// retention at its own sequence.

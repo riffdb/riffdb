@@ -27,12 +27,28 @@ async fn a_follower_with_progress_is_never_bootstrapped_again() {
     let resumed = released_on(&voters, 1, 0x81, deadline).await;
     assert!(resumed.commit_sequence > first.commit_sequence);
 
-    // Its store moved aside, its bootstrap is refused for good.
+    // With node 3's entire local state moved aside (fresh empty disk trying
+    // to re-bootstrap under node 3's progressed registration), the primary
+    // refuses `bootstrap_not_permitted` for good (ADR-0410 Amendment 3).
     voters.stop(3);
     let store = voters.fixture.database(name(3));
-    let aside = store.with_extension("aside");
-    std::fs::rename(&store, &aside).unwrap();
-    voters.start_logged(3, &[]);
+    let data_dir = store.parent().unwrap().to_path_buf();
+    let data_aside = voters.fixture.root().join("peer-data.aside");
+    let backup_dir = voters.fixture.root().join(format!("{}-backups", name(3)));
+    let backup_aside = voters.fixture.root().join("peer-backups.aside");
+    std::fs::rename(&data_dir, &data_aside).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::rename(&backup_dir, &backup_aside).unwrap();
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    let first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    voters.start_logged(
+        3,
+        &[("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str())],
+    );
     let mut printed = Vec::new();
     loop {
         assert!(Instant::now() < deadline, "node 3 kept running");
@@ -73,10 +89,10 @@ async fn a_follower_with_progress_is_never_bootstrapped_again() {
     );
 
     // Moved back, it resumes under its unchanged registration.
-    if store.exists() {
-        std::fs::remove_dir_all(&store).unwrap();
-    }
-    std::fs::rename(&aside, &store).unwrap();
+    std::fs::remove_dir_all(&data_dir).unwrap();
+    std::fs::rename(&data_aside, &data_dir).unwrap();
+    std::fs::remove_dir_all(&backup_dir).unwrap();
+    std::fs::rename(&backup_aside, &backup_dir).unwrap();
     voters.start(3, &[]);
     expect_line(voters.node(3), &format!("{OBSERVED}\tmember\t3"), deadline);
     let last = released_on(&voters, 1, 0x82, deadline).await;
@@ -163,14 +179,30 @@ fn hold_rows(voters: &Voters, id: u64, member: u64) -> (bool, bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_step() {
     let deadline = Instant::now() + 16 * GROUP_TIMEOUT;
-    let mut voters = Voters::prepare(63).await;
+    let mut voters = Voters::prepare_with_learner(63).await;
     let crossing = voters.fixture.root().join("crossing.hold");
     std::fs::write(&crossing, b"").unwrap();
     let crossing_path = crossing.to_str().unwrap().to_owned();
+    let round = voters.fixture.root().join("round.hold");
+    std::fs::write(&round, b"").unwrap();
+    let round_path = round.to_str().unwrap().to_owned();
     let step = voters.fixture.root().join("bootstrap.hold");
     let step_path = step.to_str().unwrap().to_owned();
     let attach = voters.fixture.root().join("attach.hold");
     let attach_path = attach.to_str().unwrap().to_owned();
+    let first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    // Start LEARNER genuinely empty before the control plane forms so it holds
+    // its applied Fork designation with zero acknowledged progress (ADR-0387
+    // Amendment 10).
+    super::designee_view::empty_store(&voters, super::failover::LEARNER);
+    voters.learner_environment = vec![
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP".into(), first.clone()),
+        ("RIFFDB_TEST_JOIN_ROUND_HOLD".into(), round_path),
+    ];
     let environment = [
         ("RIFFDB_TEST_CROSSING_HOLD", crossing_path.as_str()),
         ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
@@ -179,36 +211,18 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
     released_on(&voters, 1, 0x72, deadline).await;
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
-    let other = 5 - designee;
+    let other_voter = 5 - designee;
     expect_line(
-        voters.node(other),
+        voters.node(other_voter),
         &format!("{OBSERVED}\tcrossing-held"),
         deadline,
     );
-    // Its store is lost before it crosses; its control store survives.
+    let other = super::failover::LEARNER;
     voters.kill(other);
+    std::fs::remove_file(&round).unwrap();
     let database = voters.fixture.database(name(other));
-    let control = riffdb_storage_redb::control_store_path(&database);
-    for entry in std::fs::read_dir(database.parent().unwrap()).unwrap() {
-        let path = entry.unwrap().path();
-        if path == control {
-            continue;
-        }
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).unwrap();
-        } else {
-            std::fs::remove_file(&path).unwrap();
-        }
-    }
-    std::fs::remove_file(&crossing).unwrap();
-    // The deposed primary returns over its own store: refused writes, but a
-    // serving generation that reports.
-    voters.start(1, &environment);
-    let first = format!(
-        "1:{}:{}",
-        hex(voters.lineage.database_id().as_bytes()),
-        voters.lineage.history_incarnation()
-    );
+    // Keep `other_voter` held at `crossing.hold` until after the attach-held
+    // check so `designee` maintains Raft quorum while no follower counts yet.
     let member = [
         ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str()),
         ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
@@ -263,15 +277,13 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
         &format!("{OBSERVED}\tattach-held"),
         deadline,
     );
-    voters.kill(1);
     unreleased_on(&voters, designee, 0x73, deadline).await;
     voters.kill(other);
     std::fs::remove_file(&attach).unwrap();
-    voters.start(1, &environment);
-    // The deposed primary attaches first, in place or rebuilt from the
-    // source under its own bootstrap hold, and its acknowledgement releases
-    // the held write. Only then are the source's attachment steps held, so
-    // they hold the member's attachment and never the deposed primary's.
+    std::fs::remove_file(&crossing).unwrap();
+    // Now `other_voter` crosses and its acknowledgement releases the held
+    // write. Only then are the source's attachment steps held, so they hold
+    // the empty member's attachment and never `other_voter`'s.
     released_on(&voters, designee, 0x73, deadline).await;
 
     // 4. The source, before and then after the attachment's commit.
@@ -300,6 +312,7 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
     super::failover::applied_through(&voters, other, fresh.commit_sequence.unwrap(), deadline)
         .await;
     voters.stop(other);
+    voters.stop(other_voter);
     voters.stop(designee);
     assert!(!custody(&voters), "no bootstrap hold remains");
     use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
@@ -342,48 +355,33 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bootstrap_resumed_across_an_epoch_step_completes() {
     let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
-    let mut voters = Voters::prepare(71).await;
-    let crossing = voters.fixture.root().join("crossing.hold");
-    std::fs::write(&crossing, b"").unwrap();
-    let crossing_path = crossing.to_str().unwrap().to_owned();
+    let mut voters = Voters::prepare_with_learner(71).await;
+    let round = voters.fixture.root().join("round.hold");
+    std::fs::write(&round, b"").unwrap();
+    let round_path = round.to_str().unwrap().to_owned();
     let step = voters.fixture.root().join("bootstrap.hold");
     let step_path = step.to_str().unwrap().to_owned();
-    let environment = [
-        ("RIFFDB_TEST_CROSSING_HOLD", crossing_path.as_str()),
-        ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
-    ];
-    voters.form(&environment, deadline).await;
-    let acknowledged = released_on(&voters, 1, 0x75, deadline).await;
-    voters.kill(1);
-    let (designee, _) = await_designee(&voters, None, deadline);
-    let other = 5 - designee;
-    expect_line(
-        voters.node(other),
-        &format!("{OBSERVED}\tcrossing-held"),
-        deadline,
-    );
-    // The joiner's store is lost; its control store survives.
-    voters.kill(other);
-    let database = voters.fixture.database(name(other));
-    let control = riffdb_storage_redb::control_store_path(&database);
-    for entry in std::fs::read_dir(database.parent().unwrap()).unwrap() {
-        let path = entry.unwrap().path();
-        if path == control {
-            continue;
-        }
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).unwrap();
-        } else {
-            std::fs::remove_file(&path).unwrap();
-        }
-    }
-    std::fs::remove_file(&crossing).unwrap();
-    voters.start(1, &environment);
     let first = format!(
         "1:{}:{}",
         hex(voters.lineage.database_id().as_bytes()),
         voters.lineage.history_incarnation()
     );
+    super::designee_view::empty_store(&voters, super::failover::LEARNER);
+    voters.learner_environment = vec![
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP".into(), first.clone()),
+        ("RIFFDB_TEST_JOIN_ROUND_HOLD".into(), round_path),
+    ];
+    let environment = [("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str())];
+    voters.form(&environment, deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x75, deadline).await;
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other_voter = 5 - designee;
+    let other = super::failover::LEARNER;
+    voters.kill(other);
+    std::fs::remove_file(&round).unwrap();
+    let database = voters.fixture.database(name(other));
+    voters.start(1, &environment);
     let member = [
         ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str()),
         ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
@@ -439,11 +437,13 @@ async fn a_bootstrap_resumed_across_an_epoch_step_completes() {
     );
     assert_eq!(fields[2], 1, "a resume of the recovered transfer: {stated}");
     expect_line(voters.node(other), "riffdbd-ready-v1\t", deadline);
-    // With the deposed primary stopped, only the joiner can acknowledge.
     voters.stop(1);
     let fresh = released_on(&voters, designee, 0x76, deadline).await;
     assert!(fresh.commit_sequence > acknowledged.commit_sequence);
+    super::failover::applied_through(&voters, other, fresh.commit_sequence.unwrap(), deadline)
+        .await;
     voters.stop(other);
+    voters.stop(other_voter);
     voters.stop(designee);
     let (registered, held) = hold_rows(&voters, designee, other);
     assert!(registered && !held, "attached: one registration, no hold");

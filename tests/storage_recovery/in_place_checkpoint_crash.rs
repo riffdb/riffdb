@@ -853,6 +853,37 @@ struct Notes {
     written: Vec<Written>,
 }
 
+/// Deterministic incompressible ASCII text of `size` bytes so ADR-0435 V4 LZ4
+/// compression does not collapse synthetic near-limit frames to tiny payloads.
+fn incompressible_ascii(seed: u64, size: usize) -> String {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut out = String::with_capacity(size);
+    for _ in 0..size {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        out.push(char::from(0x21 + (z % 94) as u8));
+    }
+    out
+}
+
+/// Deterministic incompressible byte payload of `size` bytes.
+fn incompressible_bytes(seed: u64, size: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_add(0x6a09_e667_f3bc_c909);
+    let mut out = Vec::with_capacity(size);
+    for _ in 0..size {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        out.push(z as u8);
+    }
+    out
+}
+
 impl Notes {
     fn command(
         index: u64,
@@ -866,7 +897,10 @@ impl Notes {
             ("req_key".to_owned(), ApplicationValue::String(key.clone())),
             (
                 "text".to_owned(),
-                ApplicationValue::String("n".repeat(size)),
+                ApplicationValue::String(incompressible_ascii(
+                    index.wrapping_mul(2).wrapping_add(u64::from(wide)),
+                    size,
+                )),
             ),
         ]);
         inputs.insert("shelf".to_owned(), ApplicationValue::String(key));
@@ -882,7 +916,7 @@ impl Notes {
             inputs.insert("slot".to_owned(), ApplicationValue::I64(0));
             inputs.insert(
                 "blob".to_owned(),
-                ApplicationValue::Bytes(vec![u8::try_from(index % 251)?; size]),
+                ApplicationValue::Bytes(incompressible_bytes(index.wrapping_mul(3) + 7, size)),
             );
         }
         let name = if wide { "PutWideNotes" } else { "PutNote" };

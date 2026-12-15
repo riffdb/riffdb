@@ -1329,10 +1329,26 @@ async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it() {
     let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
-    let mut voters = Voters::prepare(58).await;
+    let mut voters = Voters::prepare_with_learner(58).await;
     let held = voters.fixture.root().join("crossing.hold");
     std::fs::write(&held, b"").unwrap();
     let held_path = held.to_str().unwrap().to_owned();
+    let round = voters.fixture.root().join("round.hold");
+    std::fs::write(&round, b"").unwrap();
+    let round_path = round.to_str().unwrap().to_owned();
+    let first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    // Start LEARNER genuinely empty before the control plane forms so it holds
+    // the applied `Fork` designation with zero acknowledged progress (ADR-0387
+    // Amendment 10).
+    super::designee_view::empty_store(&voters, LEARNER);
+    voters.learner_environment = vec![
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP".into(), first.clone()),
+        ("RIFFDB_TEST_JOIN_ROUND_HOLD".into(), round_path),
+    ];
     voters
         .form(
             &[("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())],
@@ -1343,52 +1359,59 @@ async fn a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it() {
     assert!(!acknowledged.replayed);
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
-    let other = 5 - designee;
+    let other_voter = 5 - designee;
     expect_line(
-        voters.node(other),
+        voters.node(other_voter),
         &format!("{OBSERVED}\tcrossing-held"),
         deadline,
     );
-    // Held before crossing, the other member has acknowledged nothing under
-    // the new epoch: a new write is admitted but not released.
+    // Held before crossing, `other_voter` has acknowledged nothing under the
+    // new epoch and `LEARNER` is still empty: a write is admitted, unreleased.
     unreleased_on(&voters, designee, 0x73, deadline).await;
 
-    // Its store is lost; its control store, holding the applied `Fork`
-    // designation, survives.
-    voters.kill(other);
-    let database = voters.fixture.database(name(other));
-    let control = riffdb_storage_redb::control_store_path(&database);
-    for entry in std::fs::read_dir(database.parent().unwrap()).unwrap() {
-        let path = entry.unwrap().path();
-        if path == control {
-            continue;
-        }
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).unwrap();
-        } else {
-            std::fs::remove_file(&path).unwrap();
-        }
-    }
-    std::fs::remove_file(&held).unwrap();
-    // Started as an empty joiner whose join file predates the failover: it
+    // Restart the empty learner with a join file predating the failover: it
     // names the dead primary and the incarnation the designee forked from.
-    let first = format!(
-        "1:{}:{}",
-        hex(voters.lineage.database_id().as_bytes()),
-        voters.lineage.history_incarnation()
-    );
+    let other = LEARNER;
+    voters.kill(other);
+    std::fs::remove_file(&round).unwrap();
     voters.start(
         other,
         &[("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str())],
     );
     expect_line(voters.node(other), "riffdbd-ready-v1\t", deadline);
-    // Counted: the held write's retry is released as the original commit,
-    // and a new one is released.
+    // Promote the bootstrapped learner to replace dead voter 1 so it becomes a
+    // counted voter while `other_voter` is still held at `crossing.hold`.
+    let mut backoff = PollBackoff::new();
+    loop {
+        assert!(Instant::now() < deadline, "ReplaceVoter timed out");
+        match super::membership::change(
+            &voters,
+            designee,
+            Some(v1::change_cluster_request::Change::ReplaceVoter(
+                v1::ClusterVoterReplacement {
+                    voter_node_id: 1,
+                    learner_node_id: other,
+                },
+            )),
+        )
+        .await
+        {
+            Ok(_) => break,
+            Err(v1::ClusterRefusal::LearnerBehind | v1::ClusterRefusal::InProgress) => {
+                backoff.pause_async().await;
+            }
+            Err(err) => panic!("ReplaceVoter refused: {err:?}"),
+        }
+    }
+    // Counted: with `other_voter` still held before crossing, the bootstrapped
+    // member alone releases the held write's retry and a fresh write.
     let retried = released_on(&voters, designee, 0x73, deadline).await;
     assert!(retried.replayed, "the retry answers the original commit");
     let fresh = released_on(&voters, designee, 0x74, deadline).await;
     assert!(!fresh.replayed);
+    applied_through(&voters, other, fresh.commit_sequence.unwrap(), deadline).await;
     voters.stop(other);
+    voters.kill(other_voter);
     voters.stop(designee);
     let lineage = assert_promoted_once(&voters, designee);
     // The rebuilt store is the designee's incarnation, holding every

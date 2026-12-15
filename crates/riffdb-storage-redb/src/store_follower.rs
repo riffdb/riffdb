@@ -667,6 +667,39 @@ impl RedbFollowerApplier {
         }
     }
 
+    /// Drains any pending follower journal frames, shuts down the asynchronous
+    /// follower journal runtime, and removes empty follower journal sidecars so
+    /// private offline archive replay materializes every frame synchronously
+    /// into redb with no leftover sidecars.
+    pub(crate) fn disable_journal_for_synchronous_replay(&mut self) -> Result<(), StorageError> {
+        self.ensure_live()?;
+        let Some(mut journal) = self.journal.take() else {
+            return Ok(());
+        };
+        journal.drain_journal()?;
+        drop(journal);
+        let media = self.shared.journal_media.as_ref();
+        for sidecar in [
+            crate::journal::journal_path(&self.shared.path),
+            crate::journal::checkpoint_journal_path(&self.shared.path),
+            crate::journal::spare_journal_path(&self.shared.path),
+            crate::journal::sealing_journal_path(&self.shared.path),
+        ] {
+            if media
+                .try_exists(&sidecar)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+            {
+                media
+                    .remove_file(&sidecar)
+                    .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            }
+        }
+        media
+            .sync_parent_all(&self.shared.path)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        Ok(())
+    }
+
     fn read_redb_history(&self) -> Result<ChangelogHistoryStateV3, StorageError> {
         let read = self
             .shared

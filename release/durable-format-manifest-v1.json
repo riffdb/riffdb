@@ -293,7 +293,7 @@
     {"record_type":"riffdb.storage.v1.StoredCommandCapsuleV9","tag":54,"revision":8,"schema_hash":"e5d37e6be844453787e540aab07996278eff508116175dac1ea5212c80ade2be"},
     {"record_type":"riffdb.storage.v1.StoredCommandSegmentV8","tag":55,"revision":8,"schema_hash":"ce316257ad5b04ebb250484e66d1a3fa6a8347935649187f1cf94ea12accf057"}
   ],
-  "compatibility_fixture_digest": "315b5703dfbf5534e88b176d3eefe47b6f891e83203c5822c95a03291c4ab4e8",
+  "compatibility_fixture_digest": "d4ca1b84dbb4d6b1efeef6829b8fc2f885e1f1bfff9bbd131975b70a69d033ed",
   "upgrade_table": "compatibility/release-pairs-v1.json",
   "physical_format_inventory": "compatibility/physical-formats-v1.json",
   "backup_required_before_upgrade": true,

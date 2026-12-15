@@ -1171,6 +1171,9 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
                     || name == "store_graceful_close.rs"
                     // Sole follower frame/ack owner, checked explicitly below.
                     || name == "store_follower.rs"
+                    // Follower journal checkpoint/recovery submodule under that same owner,
+                    // checked explicitly below.
+                    || name == "store_follower_journal.rs"
                     // Derived persistence under that same move-only owner.
                     || name == "store_follower_projection.rs"
                     // The extracted store-owned checkpoint is checked below:
@@ -1281,6 +1284,31 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert!(!follower.contains("RedbOperationalPorts"));
     assert!(!follower.contains("complete_graceful_close("));
     assert!(!follower.contains("allocate_one("));
+    let follower_journal = without_whitespace(&production_source(
+        source_dir.join("store_follower_journal.rs"),
+    ));
+    assert_eq!(
+        follower_journal.matches(".database.begin_write()").count(),
+        2
+    );
+    assert_eq!(
+        follower_journal
+            .matches("shared.commit_with_source_usage_footprint(")
+            .count(),
+        2
+    );
+    assert!(!follower_journal.contains("LocatorCapability"));
+    assert!(!follower_journal.contains("commit_durable("));
+    assert_eq!(follower_journal.matches(".commit()").count(), 0);
+    assert_eq!(
+        follower_journal
+            .matches("set_durability(Durability::Immediate)")
+            .count(),
+        2
+    );
+    assert!(!follower_journal.contains("RedbOperationalPorts"));
+    assert!(!follower_journal.contains("complete_graceful_close("));
+    assert!(!follower_journal.contains("allocate_one("));
     let projection_source = production_source(source_dir.join("store_follower_projection.rs"));
     let projection = without_whitespace(&projection_source);
     assert!(projection.contains("implRedbFollowerApplier{"));

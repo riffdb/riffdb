@@ -703,7 +703,13 @@ fn archive_replay_derives_exact_locator_and_pending_rows() {
         .replay(applier, &AtomicBool::new(false))
         .expect("replay the archive");
     let replayed_path = replayed.staged_database_file().to_path_buf();
-    assert_follower_validates(&replayed_path);
+    // Validate the staged restore candidate under Hardened so inspecting the
+    // private archive stage does not materialize a new follower journal file
+    // before `replayed.discard()` verifies the stage directory.
+    drop(prefix_predecessors::open_follower_with_profile(
+        &replayed_path,
+        RedbCommitProfile::Hardened,
+    ));
     assert_exact_derived_rows(&replayed_path, "the replayed archive restore");
     assert_eq!(
         first_retained_sequence(&replayed_path),

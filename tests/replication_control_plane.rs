@@ -1261,7 +1261,7 @@ async fn await_quorum_acknowledged_write(
 async fn await_quorum_acknowledged_probe(
     fixture: &Fixture,
     application: &riffdb_client_rust::CallMetadata,
-    probe: u8,
+    probe: u32,
     deadline: Instant,
 ) {
     use riffdb_ticketdesk::*;
@@ -1275,7 +1275,11 @@ async fn await_quorum_acknowledged_probe(
         application.clone(),
         riffdb_client_rust::AttemptBudget::new(2).unwrap(),
     );
-    let organization_id = riffdb_app_baseline_core::format_uuid([probe; 16]);
+    let mut organization_bytes = [u8::try_from(probe & 0xff).unwrap(); 16];
+    if probe > u32::from(u8::MAX) {
+        organization_bytes[12..16].copy_from_slice(&probe.to_be_bytes());
+    }
+    let organization_id = riffdb_app_baseline_core::format_uuid(organization_bytes);
     let idempotency_key = if probe == 0x5a {
         "acknowledgement-probe".to_owned()
     } else {

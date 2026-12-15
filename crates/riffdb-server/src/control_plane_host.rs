@@ -3531,7 +3531,7 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
         Box::pin(async move {
             let refuse = |refusal| wire::encode_reply(method, &Err(refusal));
             #[cfg(feature = "test-fixtures")]
-            if fixture::control_cut() {
+            if fixture::control_cut_for(method) {
                 return refuse(ControlRpcRefusal::Unavailable);
             }
             // ADR-0393 Amendment 1 decision 2: the member leaf and the
@@ -4075,15 +4075,13 @@ impl ControlPeerTransport for GrpcControlTransport {
         let client = self.client(member, others);
         let encoded = wire::encode_request(&request);
         let database = Arc::clone(&self.database);
-        #[cfg(feature = "test-fixtures")]
-        let cut = fixture::control_cut();
         Box::pin(async move {
+            let (method, bytes) = encoded?;
             #[cfg(feature = "test-fixtures")]
-            if cut {
+            if fixture::control_cut_for(method) {
                 return Err(ControlTransportError::Unreachable);
             }
             let client = client.ok_or(ControlTransportError::Unreachable)?;
-            let (method, bytes) = encoded?;
             let response = client
                 .call(method, bytes, &database, timeout)
                 .await
@@ -4551,11 +4549,24 @@ pub(crate) mod fixture {
     /// `RIFFDB_TEST_CONTROL_CUT` exists, every control RPC this node sends
     /// fails as unreachable and every one it receives is refused as
     /// unavailable, so its peers hear nothing from it and it hears nothing
-    /// from them; the data plane is untouched. Reports `control-cut` once.
-    pub(crate) fn control_cut() -> bool {
-        let cut = held("RIFFDB_TEST_CONTROL_CUT");
-        report_once(&CUT_REPORTED, cut, "control-cut");
-        cut
+    /// from them; the data plane is untouched. If the file contains
+    /// `after-rollback-check`, pre-participation `RollbackCheck` RPCs pass so
+    /// a test can isolate post-startup Raft participation from leader contact
+    /// without bypassing ADR-0387 Amendment 10. Reports `control-cut` once.
+    pub(crate) fn control_cut_for(method: super::ControlRpcMethodV1) -> bool {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_CONTROL_CUT").map(PathBuf::from) else {
+            return false;
+        };
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        if method == super::ControlRpcMethodV1::RollbackCheck
+            && contents.trim() == "after-rollback-check"
+        {
+            return false;
+        }
+        report_once(&CUT_REPORTED, true, "control-cut");
+        true
     }
 
     /// Whether the test's hold on the replication stream is raised: the file

@@ -794,6 +794,9 @@ async fn open_stream_acknowledges_each_durable_batch_immediately_without_quiet_d
     let first = receiver.advance(&quiet).await.unwrap().unwrap();
     let second = receiver.advance(&quiet).await.unwrap().unwrap();
     assert_eq!(peer.acknowledgements.points(), [first]);
+    // Drain the notification stored when `first` was acknowledged so `sent`
+    // below waits for `second`'s acknowledgement rather than returning at once.
+    peer.acknowledgements.sent.notified().await;
     // Pause virtual time so any 20 ms `ACKNOWLEDGEMENT_QUIET` wait would stall
     // forever; immediate per-batch ack fires without advancing the clock.
     tokio::time::pause();
