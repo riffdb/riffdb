@@ -46308,6 +46308,8 @@ work_packages:
   - adr/0422-followers-acknowledge-a-frame-once-it-is-durable-in-their-own-journal.md
   - crates/**
   - fixtures/**
+  - proto/riffdb/v1/admin.proto
+  - release/distribution/manifest-v1.json
   - release/durable-format-manifest-v1.json
   - release/version-topology-v1.json
   - tests/**
