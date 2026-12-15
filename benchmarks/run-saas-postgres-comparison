@@ -86,4 +86,4 @@ for setting in 'fsync|on|' 'full_page_writes|on|' 'synchronous_commit|on|' \
     'work_mem|4096|kB' 'shared_buffers|32768|8kB' 'C.UTF-8|C.UTF-8'; do
     grep -Fxq "$setting" "$out/settings"
 done
-./benchmarks/run-saas-query-bench "--$scale" --json-out "$out/report.json" --markdown-out "$out/report.md"
+RIFFDB_SAAS_PAIRED_MODE="$mode" ./benchmarks/run-saas-query-bench "--$scale" --json-out "$out/report.json" --markdown-out "$out/report.md"

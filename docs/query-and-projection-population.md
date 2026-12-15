@@ -38,20 +38,20 @@ export PATH="$(pg_config --bindir):$PATH"
 ./benchmarks/run-saas-query-bench --smoke --json-out smoke.json
 ```
 
-When native PostgreSQL tools are unavailable, skip the `pg_config` step.
-The launcher can use Docker with the `postgres:18` image and a fresh
-database volume. The container and native configurations differ in work
-memory, so record which one you used when comparing runs.
+`benchmarks/run-saas-query-bench` provisions a fresh local native
+PostgreSQL 18 cluster on loopback (`postgres_connect_path: native_loopback`)
+and fails closed if native PostgreSQL 18 tools are missing rather than
+silently falling back to Docker.
 
-For a direct comparison, use `benchmarks/run-saas-postgres-comparison`
-with `native` or `docker`, then `smoke` or `full`, then a fresh output
-directory. Set `PG_BIN_DIR` to the absolute path of the PostgreSQL 18
-tools. Docker mode checks that the server executable matches the native
-one. Both modes use 4 MiB of work memory and the same UTF-8 locale.
-Compare the saved `settings` files and alternate which mode goes first.
-Use the native results when comparing two databases running directly on
-the host. The paired difference includes the network path and runtime
-environment as well as the container itself.
+For a paired host-versus-container comparison, use
+`benchmarks/run-saas-postgres-comparison` with `native` or `docker`, then
+`smoke` or `full`, then a fresh output directory. Set `PG_BIN_DIR` to the
+absolute path of the PostgreSQL 18 tools. Docker mode checks that the server
+executable matches the native one. Both modes use 4 MiB of work memory and
+the same UTF-8 locale. Compare the saved `settings` files and alternate which
+mode goes first. Use the native results when comparing two databases running
+directly on the host. The paired difference includes the network path and
+runtime environment as well as the container itself.
 
 The self-test checks compilation and seed bounds. The smoke run checks the
 actual results from RiffDB and both PostgreSQL profiles. For a longer run,

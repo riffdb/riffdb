@@ -1561,9 +1561,6 @@ fn application_role_permission_to_proto(
             Permission::ApplicationRoleIdentity(role_hash.as_bytes().to_vec())
         }
         CapabilityPermissionV1::Unparameterized(kind) => match kind {
-            CapabilityPermissionKindV1::InspectVectorState => {
-                Permission::InspectVectorState(v1::Unit {})
-            }
             CapabilityPermissionKindV1::ReadContract => Permission::ReadContract(v1::Unit {}),
             CapabilityPermissionKindV1::ExecuteAdHocQuery => {
                 Permission::ExecuteAdHocQuery(v1::Unit {})
