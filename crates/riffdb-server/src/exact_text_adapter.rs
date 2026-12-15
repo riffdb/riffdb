@@ -64,13 +64,14 @@ use crate::exact_provider_owner::{CapturedProviderSlot, OwnedProviderSlot, Provi
 // Capture only the exact immutable frontier; do not decode a command row.
 fn read_application_head(
     storage: &ProjectionReadSource,
+    snapshot_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
 ) -> Result<FrontierPosition, riffdb_storage_api::StorageError> {
     use riffdb_storage_api::{SnapshotFenceReader, StorageError, StorageErrorKind};
     let _work = budget
         .reserve(32 * 1024)
         .map_err(|_| StorageError::new(StorageErrorKind::Unavailable, None))?;
-    let snapshot = storage.pin_admitted_v1(budget)?;
+    let snapshot = storage.pin_admitted_v1(snapshot_budget)?;
     Ok(snapshot.application_frontier()?.map_or(
         FrontierPosition::BeforeFirst,
         FrontierPosition::AppliedThrough,
@@ -1853,8 +1854,12 @@ impl ExactTextProjectionPort for ExactTextRuntime {
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
         }
-        let head = read_application_head(&self.storage, &self.ownership_graph.budget)
-            .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
+        let head = read_application_head(
+            &self.storage,
+            &self.ownership_graph.snapshot_budget,
+            &self.ownership_graph.budget,
+        )
+        .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
         let FrontierPosition::AppliedThrough(head) = head else {
             return Err(ExactTextProjectionPortError::Building);
         };
@@ -2025,8 +2030,12 @@ impl LongPatternProjectionPort for ExactTextRuntime {
         {
             return Err(ExactTextProjectionPortError::Integrity);
         }
-        let head = read_application_head(&self.storage, &self.ownership_graph.budget)
-            .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
+        let head = read_application_head(
+            &self.storage,
+            &self.ownership_graph.snapshot_budget,
+            &self.ownership_graph.budget,
+        )
+        .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
         let FrontierPosition::AppliedThrough(head) = head else {
             return Err(ExactTextProjectionPortError::Building);
         };
@@ -2165,8 +2174,12 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
         }
-        let head = read_application_head(&self.storage, &self.ownership_graph.budget)
-            .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
+        let head = read_application_head(
+            &self.storage,
+            &self.ownership_graph.snapshot_budget,
+            &self.ownership_graph.budget,
+        )
+        .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
         let FrontierPosition::AppliedThrough(head) = head else {
             return Err(ExactTextProjectionPortError::Building);
         };
@@ -2354,8 +2367,12 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
         }
-        let head = read_application_head(&self.storage, &self.ownership_graph.budget)
-            .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
+        let head = read_application_head(
+            &self.storage,
+            &self.ownership_graph.snapshot_budget,
+            &self.ownership_graph.budget,
+        )
+        .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
         let FrontierPosition::AppliedThrough(head) = head else {
             return Err(ExactTextProjectionPortError::Building);
         };
@@ -2456,8 +2473,12 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
         if !policy_binding_is_exact {
             return Err(ExactTextProjectionPortError::Integrity);
         }
-        let head = read_application_head(&self.storage, &self.ownership_graph.budget)
-            .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
+        let head = read_application_head(
+            &self.storage,
+            &self.ownership_graph.snapshot_budget,
+            &self.ownership_graph.budget,
+        )
+        .map_err(|_| ExactTextProjectionPortError::Unavailable)?;
         let FrontierPosition::AppliedThrough(head) = head else {
             return Err(ExactTextProjectionPortError::Building);
         };
@@ -2696,8 +2717,12 @@ fn refresh_registered_text_slots(
         if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
             continue;
         }
-        let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
-            .map_err(|_| ())?;
+        let head = read_application_head(
+            &runtime.storage,
+            &runtime.ownership_graph.snapshot_budget,
+            &runtime.ownership_graph.budget,
+        )
+        .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
             continue;
         };
@@ -2809,20 +2834,23 @@ fn capture_derived_source_pin(
     work.ensure_active().ok()?;
     let snapshot = runtime
         .storage
-        .pin_admitted_v1(&runtime.ownership_graph.budget)
+        .pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)
         .ok()?;
     if snapshot.application_frontier().ok()? != Some(head) {
         return None;
     }
     let pin = snapshot
-        .pin_derived_source_admitted_v1(&runtime.ownership_graph.budget)
+        .pin_derived_source_admitted_v1(
+            &runtime.ownership_graph.snapshot_budget,
+            &runtime.ownership_graph.budget,
+        )
         .ok()?;
     if pin.history().lineage().history_incarnation() != runtime.history_incarnation
         || pin.position().frontier().application() != Some(head)
     {
         return None;
     }
-    Some(pin)
+    Some(pin.into_detached())
 }
 
 fn partition_unchanged_since_pin(
@@ -2838,7 +2866,7 @@ fn partition_unchanged_since_pin(
         .map_err(|_| RebuildFailure::Transient)?;
     let snapshot = runtime
         .storage
-        .pin_admitted_v1(&runtime.ownership_graph.budget)
+        .pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)
         .map_err(|_| RebuildFailure::Transient)?;
     if snapshot
         .application_frontier()
@@ -2847,7 +2875,10 @@ fn partition_unchanged_since_pin(
     {
         return Err(RebuildFailure::Transient);
     }
-    let next_pin = match snapshot.pin_derived_source_admitted_v1(&runtime.ownership_graph.budget) {
+    let next_pin = match snapshot.pin_derived_source_admitted_v1(
+        &runtime.ownership_graph.snapshot_budget,
+        &runtime.ownership_graph.budget,
+    ) {
         Ok(pin) => {
             if pin.history().lineage().history_incarnation() != runtime.history_incarnation
                 || pin.position().frontier().application() != Some(head)
@@ -2874,7 +2905,7 @@ fn partition_unchanged_since_pin(
             .next_receipt_admitted_v1(&runtime.ownership_graph.budget)
             .map_err(|_| RebuildFailure::Transient)?
         else {
-            return Ok(Some(next_pin));
+            return Ok(Some(next_pin.into_detached()));
         };
         receipts_seen += 1;
         if receipts_seen > 64 {
@@ -2917,8 +2948,12 @@ fn refresh_registered_long_pattern_slots(
         if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
             continue;
         }
-        let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
-            .map_err(|_| ())?;
+        let head = read_application_head(
+            &runtime.storage,
+            &runtime.ownership_graph.snapshot_budget,
+            &runtime.ownership_graph.budget,
+        )
+        .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
             continue;
         };
@@ -3182,7 +3217,7 @@ fn rebuild_long_pattern_partition(
         .map_err(|_| RebuildFailure::Transient)?;
     let snapshot = runtime
         .storage
-        .pin_admitted_v1(&runtime.ownership_graph.budget)
+        .pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)
         .map_err(|_| RebuildFailure::Transient)?;
     if snapshot
         .application_frontier()
@@ -3211,7 +3246,7 @@ fn rebuild_long_pattern_partition(
         )
         .map_err(|_| RebuildFailure::Integrity)?;
         let page = storage
-            .pin_admitted_v1(&runtime.ownership_graph.budget)
+            .pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)
             .map_err(|_| RebuildFailure::Transient)?
             .read_provider_entity_partition_records_v1(&request, &runtime.ownership_graph.budget)
             .map_err(|error| map_provider_policy_admission_error(error, generation))?;
@@ -3240,7 +3275,7 @@ fn rebuild_long_pattern_partition(
         let candidates = records.keys().cloned().collect::<Vec<_>>();
         let candidate_set = records.keys().cloned().collect::<BTreeSet<_>>();
         let policy_snapshot = storage
-            .pin_admitted_v1(&runtime.ownership_graph.budget)
+            .pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)
             .map_err(|_| RebuildFailure::Transient)?;
         let admission = authorize_provider_projected_candidates(
             &policy_snapshot,
@@ -3332,8 +3367,12 @@ fn refresh_registered_tokenized_slots(
         if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
             continue;
         }
-        let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
-            .map_err(|_| ())?;
+        let head = read_application_head(
+            &runtime.storage,
+            &runtime.ownership_graph.snapshot_budget,
+            &runtime.ownership_graph.budget,
+        )
+        .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
             continue;
         };
@@ -3518,8 +3557,12 @@ fn refresh_registered_predicate_slots(
         if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
             continue;
         }
-        let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
-            .map_err(|_| ())?;
+        let head = read_application_head(
+            &runtime.storage,
+            &runtime.ownership_graph.snapshot_budget,
+            &runtime.ownership_graph.budget,
+        )
+        .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
             continue;
         };
@@ -3650,8 +3693,12 @@ fn refresh_registered_nullable_predicate_slots(
         if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
             continue;
         }
-        let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
-            .map_err(|_| ())?;
+        let head = read_application_head(
+            &runtime.storage,
+            &runtime.ownership_graph.snapshot_budget,
+            &runtime.ownership_graph.budget,
+        )
+        .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
             continue;
         };
@@ -4303,7 +4350,7 @@ fn read_complete_tokenized_partition(
         .collect::<BTreeSet<_>>();
     let snapshot = runtime
         .storage
-        .pin_admitted_v1(&runtime.ownership_graph.budget)
+        .pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)
         .map_err(|_| RebuildFailure::Transient)?;
     let catalog = snapshot
         .read_active_catalog()
@@ -4724,7 +4771,7 @@ fn read_complete_predicate_partition<R: ExactPredicateRegistrationView>(
             .map_err(|_| RebuildFailure::Integrity)?;
         let page = captured
             .storage
-            .read_provider_index_page_v1(&request, &captured.budget)
+            .read_provider_index_page_v1(&request, &captured.snapshot_budget, &captured.budget)
             .map_err(|_| RebuildFailure::Transient)?;
         for item in page.entries() {
             observed_entries = observed_entries
@@ -4748,7 +4795,7 @@ fn read_complete_predicate_partition<R: ExactPredicateRegistrationView>(
                 .map_err(|_| RebuildFailure::Integrity)?;
             let source = captured
                 .storage
-                .read_provider_entity_v1(&target, &captured.budget)
+                .read_provider_entity_v1(&target, &captured.snapshot_budget, &captured.budget)
                 .map_err(|_| RebuildFailure::Transient)?
                 .ok_or(RebuildFailure::Transient)?;
             let record = captured.materialize(access_program, &source)?;
@@ -4927,7 +4974,7 @@ fn read_complete_partition(
             .map_err(|_| RebuildFailure::Integrity)?;
         let page = captured
             .storage
-            .read_provider_index_page_v1(&request, &captured.budget)
+            .read_provider_index_page_v1(&request, &captured.snapshot_budget, &captured.budget)
             .map_err(|_| RebuildFailure::Transient)?;
         for item in page.entries() {
             observed_entries = observed_entries
@@ -4951,7 +4998,7 @@ fn read_complete_partition(
                 .map_err(|_| RebuildFailure::Integrity)?;
             let source = captured
                 .storage
-                .read_provider_entity_v1(&target, &captured.budget)
+                .read_provider_entity_v1(&target, &captured.snapshot_budget, &captured.budget)
                 .map_err(|_| RebuildFailure::Transient)?
                 .ok_or(RebuildFailure::Transient)?;
             let record = captured.materialize(program, &source)?;
@@ -6401,7 +6448,9 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
             .0;
         let compact = rebuild.split_whitespace().collect::<String>();
         assert!(
-            compact.contains("runtime.storage.pin_admitted_v1(&runtime.ownership_graph.budget)")
+            compact.contains(
+                "runtime.storage.pin_admitted_v1(&runtime.ownership_graph.snapshot_budget)"
+            )
         );
         assert!(rebuild.contains("read_provider_entity_partition_records_v1(&request"));
     }

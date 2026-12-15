@@ -12,14 +12,19 @@ amends:
 supersedes: []
 requirements: [RAP-006, RAP-007, FTS-007]
 packages: [WP-1035]
-# Obligations OBL-0437-1 and OBL-0437-3 (listed in Checks) are declared in
-# this front matter alongside their proof tests when WP-1035 lands, per the
-# 2026-09-21 cutover.
 obligations:
+  - id: OBL-0437-1
+    package: WP-1035
+    proof: protected_text_rebuild_ignores_hidden_uncheckpointed_write_volume
+    says: 'Under production Group durability and a tight free ProviderBudget window strictly smaller than a burst of uncheckpointed hidden writes, a protected tokenized text-index rebuild over a caller''s visible rows returns the exact same Found answer with and without the hidden write burst, never refusing with Capacity or QueryUnavailable.'
   - id: OBL-0437-2
     package: WP-1035
     proof: protected_text_rebuild_ignores_hidden_payload_size
     says: 'In the real-daemon Group-durability payload non-interference proof, the fixture''s free ProviderBudget window is tightened below one 500 x 64 KiB hidden page (no longer padded to 128 MiB for uncheckpointed snapshot ownership), and 1-byte versus 64 KiB hidden payloads return identical answers.'
+  - id: OBL-0437-3
+    package: WP-1035
+    proof: idle_provider_slot_releases_uncheckpointed_overlay_after_selection
+    says: 'Once a provider slot finishes rebuilding over an uncheckpointed overlay and becomes idle, its retained resume pin drops the composite read view and snapshot-ownership charge to zero while preserving V3 delta catch-up.'
 review_triggers:
   - Uncheckpointed overlay or changelog-suffix ownership is charged back into ProviderBudget or counted toward a protected rebuild's Capacity refusal.
   - A retained idle provider slot pins a composite read view or redb read transaction past selection.

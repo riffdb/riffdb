@@ -48,6 +48,8 @@ use tonic::transport::Endpoint;
 mod regressions;
 #[path = "hidden_row_noninterference/row_policy_defects.rs"]
 mod row_policy_defects;
+#[path = "hidden_row_noninterference/snapshot_ownership_isolation.rs"]
+mod snapshot_ownership_isolation;
 #[path = "hidden_row_noninterference/storage_corruption_readiness.rs"]
 mod storage_corruption_readiness;
 #[path = "hidden_row_noninterference/tokenized_rebuild_budget.rs"]
@@ -1050,20 +1052,28 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        let _fixture_provider_work = match tokenized_rebuild_budget::install_child_wp1033_probes() {
-            Ok(Some(work)) => work,
-            Ok(None) => match regressions::reserve_fixture_provider_work() {
-                Ok(work) => work,
+        let _fixture_provider_work =
+            match snapshot_ownership_isolation::install_child_wp1035_probes() {
+                Ok(Some(work)) => work,
+                Ok(None) => match tokenized_rebuild_budget::install_child_wp1033_probes() {
+                    Ok(Some(work)) => work,
+                    Ok(None) => match regressions::reserve_fixture_provider_work() {
+                        Ok(work) => work,
+                        Err(error) => {
+                            eprintln!("fixture provider work: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("wp1033 probes: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                },
                 Err(error) => {
-                    eprintln!("fixture provider work: {error}");
+                    eprintln!("wp1035 probes: {error}");
                     return ExitCode::FAILURE;
                 }
-            },
-            Err(error) => {
-                eprintln!("wp1033 probes: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
+            };
         return riffdb_server::riffdbd_main();
     }
 
@@ -1107,7 +1117,7 @@ fn main() -> ExitCode {
     }
 }
 
-const PROOFS: [&str; 35] = [
+const PROOFS: [&str; 37] = [
     "a_protected_query_past_the_hidden_work_ceiling_answers_bounded_progress",
     "hidden_candidates_charge_no_visible_bound",
     "protected_event_pulls_charge_hidden_and_visible_work_separately",
@@ -1121,6 +1131,8 @@ const PROOFS: [&str; 35] = [
     "a_new_protected_reaction_cannot_use_a_retired_trigger_bundle",
     "ordinary_commit_wakeups_do_not_report_hidden_progress",
     "protected_text_rebuild_ignores_hidden_payload_size",
+    "protected_text_rebuild_ignores_hidden_uncheckpointed_write_volume",
+    "idle_provider_slot_releases_uncheckpointed_overlay_after_selection",
     "protected_text_relationship_ignores_unrelated_cover",
     "tokenized_over_budget_partition_answers_query_unavailable_in_bounded_attempts",
     "tokenized_transient_budget_pressure_completes_after_release",
@@ -1239,6 +1251,34 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         executed += 1;
         if let Err(err) = regressions::protected_text_rebuild_ignores_hidden_payload_size().await {
             failures.push(format!("protected text rebuild: {err}"));
+        }
+    }
+    if should_run(
+        filter,
+        "protected_text_rebuild_ignores_hidden_uncheckpointed_write_volume",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            snapshot_ownership_isolation::protected_text_rebuild_ignores_hidden_uncheckpointed_write_volume()
+                .await
+        {
+            failures.push(format!(
+                "WP-1035 hidden uncheckpointed write volume: {err}"
+            ));
+        }
+    }
+    if should_run(
+        filter,
+        "idle_provider_slot_releases_uncheckpointed_overlay_after_selection",
+    ) {
+        executed += 1;
+        if let Err(err) =
+            snapshot_ownership_isolation::idle_provider_slot_releases_uncheckpointed_overlay_after_selection()
+                .await
+        {
+            failures.push(format!(
+                "WP-1035 idle slot overlay release: {err}"
+            ));
         }
     }
     if should_run(

@@ -17,6 +17,17 @@ pub(crate) fn process_budget() -> ProviderBudget {
         .clone()
 }
 
+/// Separate compiled 1 GiB ledger for shared native storage-snapshot and
+/// source-pin custody (`ADR-0437` Decision 1), isolated from
+/// [`PROCESS_GRAPH_BUDGET`] so database-wide uncheckpointed write volume never
+/// starves or misclassifies a protected derived rebuild.
+static PROCESS_GRAPH_SNAPSHOT_BUDGET: OnceLock<ProviderBudget> = OnceLock::new();
+pub(crate) fn process_snapshot_budget() -> ProviderBudget {
+    PROCESS_GRAPH_SNAPSHOT_BUDGET
+        .get_or_init(ProviderBudget::new)
+        .clone()
+}
+
 const REGISTRY_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,21 +38,25 @@ pub(super) enum ProviderAdmissionError {
 
 pub(super) struct ProviderOwnershipGraph {
     pub(super) budget: ProviderBudget,
+    pub(super) snapshot_budget: ProviderBudget,
     // Last: registry data is destroyed before its fixed metadata allowance.
     _registry_metadata: SharedOwnershipCharge,
 }
 impl ProviderOwnershipGraph {
     pub(super) fn new() -> Result<Self, BudgetUnavailable> {
         let budget = process_budget();
+        let snapshot_budget = process_snapshot_budget();
         let metadata = budget.reserve(REGISTRY_METADATA_BYTES)?.commit()?;
         Ok(Self {
             budget,
+            snapshot_budget,
             _registry_metadata: metadata,
         })
     }
     #[cfg(test)]
     pub(crate) fn isolated_for_test() -> Self {
         let budget = ProviderBudget::new();
+        let snapshot_budget = ProviderBudget::new();
         let metadata = budget
             .reserve(REGISTRY_METADATA_BYTES)
             .unwrap()
@@ -49,6 +64,7 @@ impl ProviderOwnershipGraph {
             .unwrap();
         Self {
             budget,
+            snapshot_budget,
             _registry_metadata: metadata,
         }
     }
@@ -191,6 +207,7 @@ mod tests {
             .unwrap();
         ProviderOwnershipGraph {
             budget,
+            snapshot_budget: ProviderBudget::new(),
             _registry_metadata: metadata,
         }
     }

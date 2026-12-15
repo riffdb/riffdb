@@ -289,8 +289,9 @@ impl Delta {
             return Err(RebuildFailure::Integrity);
         }
         let pin = next
-            .at_admitted_v1(point, &captured.budget)
-            .map_err(|error| cursor_failure(error, plan.generation))?;
+            .at_admitted_v1(point, &captured.snapshot_budget, &captured.budget)
+            .map_err(|error| cursor_failure(error, plan.generation))?
+            .into_detached();
         Ok(Some(Self {
             changes,
             work,

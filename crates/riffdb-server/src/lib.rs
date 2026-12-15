@@ -165,6 +165,14 @@ pub mod test_fixtures {
         crate::exact_provider_graph::process_budget().reserve(bytes)
     }
 
+    /// Returns active owned + reserved bytes in the separate compiled
+    /// snapshot-ownership ledger (`ADR-0437` Decision 1) for fixture tests.
+    pub fn exact_provider_snapshot_budget_used_bytes()
+    -> Result<u64, riffdb_types::exact_provider_budget_v1::BudgetUnavailable> {
+        let obs = crate::exact_provider_graph::process_snapshot_budget().observation()?;
+        Ok(obs.owned_bytes.saturating_add(obs.reserved_bytes))
+    }
+
     pub use crate::follower_online_migration::{
         FollowerBackfillTestPoint, install_follower_backfill_probe,
     };

@@ -48133,6 +48133,31 @@ work_packages:
     interface_safety: No request, contract or configuration surface lets a caller or author choose the budget or opt out of the decision.
     scale: Any ownership charged elsewhere or capped stays bounded by the existing provider budget and per-partition bounds.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: "2026-12-15"
+    requirements_satisfied: [RAP-006, RAP-007, FTS-007]
+    decisions_taken:
+    - Add a separate compiled, non-configurable process-wide ProviderOwnershipGraph::snapshot_budget (1 GiB, EXACT_PROVIDER_BUDGET_BYTES) for shared native storage-snapshot and source-pin custody, amending ADR-0266 Decisions 2 and 3.
+    - Split RedbOwnedSnapshot::pin_derived_source_admitted_v1, RedbDerivedSourcePin::at_admitted_v1, ProjectionReadSource::read_provider_entity_v1, ProjectionReadSource::read_provider_index_page_v1, and exact_text_adapter::read_application_head to charge snapshot custody on snapshot_budget and per-rebuild/delta work on ProviderBudget.
+    - Add RedbDerivedSourcePin::into_detached (optional RedbReadAccess + Option<ProviderSnapshotOwnership>) and detach stored resume pins in Selected::from_shared, Delta::read, capture_derived_source_pin, and partition_unchanged_since_pin while preserving DerivedSourcePins reclamation flooring and V3 delta catch-up.
+    - Tighten the protected text payload fixture free window in hidden_row_noninterference_regressions.rs from 128 MiB down to 48 MiB (~40.3 MiB peak for 8 MiB registry metadata + 500-key protected rebuild with relationship-policy index scan scratch, strictly below the ~80-100 MiB uncheckpointed snapshot charge and > 64 MiB admitted 500 x 64 KiB hidden page).
+    - Keep docs/security/ROW-SECURITY.md and ADR-0427 accepted inferences unchanged per ADR-0437 Decision 5 because the hidden-write-volume channel is closed with zero new public surface.
+    summary:
+    - Accepted ADR-0437 in standalone commit 9b5954019 and bound all three public-boundary obligations (OBL-0437-1, OBL-0437-2, OBL-0437-3).
+    - Verified RED before fix on 9b5954019 for protected_text_rebuild_ignores_hidden_uncheckpointed_write_volume and protected_text_rebuild_ignores_hidden_payload_size (both failed with RDB-QUERY-0102 QueryUnavailable), then verified GREEN after implementing ADR-0437.
+    - Verified OBL-0437-3 (idle_provider_slot_releases_uncheckpointed_overlay_after_selection) on a real riffdbd under Group durability: rebuild over a 256 x 64 KiB uncheckpointed overlay peaks > 40 MiB (~68.4 MiB) in snapshot_budget, drops its snapshot capsule immediately on AfterSelection, releases >= 16 MiB (~21 MiB retired overlay) when a background checkpoint rotates the overlay while the slot stays idle, advances over unrelated commits via V3 delta inspection with zero FullPartitionRead, and catches up on visible writes.
+    - Added storage unit proof detached_derived_source_pin_releases_snapshot_ownership_and_resumes_delta proving detached pins drop snapshot ownership to 0 bytes once the store drops while retaining DerivedSourcePins reclamation flooring and V3 delta resume.
+    verification:
+    - cargo test -p riffdb-storage-redb --lib derived_source_pin
+    - cargo test -p riffdb-server --lib exact_
+    - cargo test --features test-fixtures --test hidden_row_noninterference -- protected_text_
+    - cargo test --features test-fixtures --test hidden_row_noninterference -- tokenized_
+    - cargo test --features test-fixtures --test hidden_row_noninterference -- idle_provider_slot_releases_uncheckpointed_overlay_after_selection
+    - ./scripts/check-row-noninterference && ./scripts/check-row-noninterference --self-test
+    - ./scripts/acceptance --wp WP-1035 (17/18 steps passed; 6,251/6,309 nextest passed; 37/37 hidden_row_noninterference passed after re-running 2 contention timeouts; 56 unrelated pre-existing failures on main from WP-1019 store_follower_journal/replication and WP-1040 V4 compressed journal tests)
+    known_limitations: Full nextest battery on main currently carries 56 pre-existing failures unrelated to WP-1035 from WP-1019 (store_follower_journal epoch-boundary check, replication_control_plane, archive replay) and WP-1040 (compressed V4 journal frame/extent assertions); all WP-1035, exact-provider, derived-source-pin, owned-snapshot, row-noninterference, and 37/37 hidden_row_noninterference tests pass.
+    deferred: []
 - id: WP-1036
   name: The online cutover hold-deadline proof counts proposal attempts deterministically under load
   tier: internal

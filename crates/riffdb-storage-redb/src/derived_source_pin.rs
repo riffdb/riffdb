@@ -164,7 +164,7 @@ impl Reclamation<'_> {
 /// Clones share one bounded registration. Dropping the last clone releases it.
 #[derive(Clone)]
 pub struct RedbDerivedSourcePin {
-    access: RedbReadAccess,
+    access: Option<RedbReadAccess>,
     history: ChangelogHistoryStateV3,
     position: Arc<Position>,
     pins: Arc<DerivedSourcePins>,
@@ -205,7 +205,7 @@ impl RedbDerivedSourcePin {
         )?);
         let position = pins.register(history.lineage(), history.tail())?;
         Ok(Self {
-            access,
+            access: Some(access),
             history,
             position,
             pins,
@@ -216,15 +216,16 @@ impl RedbDerivedSourcePin {
     pub(crate) fn capture_admitted_v1(
         access: RedbReadAccess,
         pins: Arc<DerivedSourcePins>,
-        budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        snapshot_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        work_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
         ownership: riffdb_types::OwnedCapacitySharedV1<
             crate::owned_snapshot::provider_ownership::ProviderSnapshotOwnership,
         >,
     ) -> Result<Self, ChangelogCursorErrorV3> {
-        if !ownership.belongs_to(budget) {
+        if !ownership.belongs_to(snapshot_budget) {
             return Err(integrity().into());
         }
-        let history = crate::changelog_v3_cursor::history_admitted_v1(&access, budget)?;
+        let history = crate::changelog_v3_cursor::history_admitted_v1(&access, work_budget)?;
         // Attached follower roots may legitimately retain only the exact applied
         // receipt hash and no SourceOnly history rows. `history` has already
         // validated that special root shape. It supports a full snapshot rebuild,
@@ -246,16 +247,28 @@ impl RedbDerivedSourcePin {
             &access,
             history.lineage(),
             history.tail(),
-            budget,
+            work_budget,
         )?);
         let position = pins.register(history.lineage(), history.tail())?;
         Ok(Self {
-            access,
+            access: Some(access),
             history,
             position,
             pins,
             provider_ownership: Some(ownership),
         })
+    }
+
+    /// Drops the retained snapshot read view and its `ProviderSnapshotOwnership`
+    /// while keeping the registered resume position and reclamation floor
+    /// (`ADR-0437` Decision 3). An idle provider slot retains this detached pin
+    /// so it pins zero composite overlays and can still serve as `previous` in
+    /// [`Self::receipts_after_admitted_v1`].
+    #[must_use]
+    pub fn into_detached(mut self) -> Self {
+        self.access = None;
+        self.provider_ownership = None;
+        self
     }
 
     /// Exact immutable lineage and retained history observed by this view.
@@ -287,14 +300,17 @@ impl RedbDerivedSourcePin {
         {
             return Err(ChangelogCursorErrorV3::ForeignLineage);
         }
-        crate::changelog_v3_cursor::open(&self.access, self.history.lineage(), previous.position())
+        let Some(access) = &self.access else {
+            return Err(storage_error(StorageErrorKind::Unavailable).into());
+        };
+        crate::changelog_v3_cursor::open(access, self.history.lineage(), previous.position())
     }
 
     #[doc(hidden)]
     pub fn receipts_after_admitted_v1(
         &self,
         previous: &Self,
-        budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        work_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     ) -> Result<Box<dyn ChangelogReceiptCursorV3>, ChangelogCursorErrorV3> {
         // An epoch step between the two views continues the previous
         // lineage (ADR-0403 decisions 1 and 6); the cursor then reads the
@@ -307,25 +323,31 @@ impl RedbDerivedSourcePin {
         {
             return Err(ChangelogCursorErrorV3::ForeignLineage);
         }
+        let Some(access) = &self.access else {
+            return Err(storage_error(StorageErrorKind::Unavailable).into());
+        };
         crate::changelog_v3_cursor::open_admitted_v1(
-            &self.access,
+            access,
             self.history.lineage(),
             previous.position(),
-            budget,
+            work_budget,
         )
     }
 
     /// Retains a proved interior position after a bounded worker pass. The
     /// caller cannot invent an intermediate application frontier inside a receipt.
     pub fn at(&self, point: ChangelogHistoryPointV3) -> Result<Self, ChangelogCursorErrorV3> {
+        let Some(access) = &self.access else {
+            return Err(storage_error(StorageErrorKind::Unavailable).into());
+        };
         drop(crate::changelog_v3_cursor::open(
-            &self.access,
+            access,
             self.history.lineage(),
             point,
         )?);
         let position = self.pins.register(self.history.lineage(), point)?;
         Ok(Self {
-            access: self.access.clone(),
+            access: Some(access.clone()),
             history: self.history,
             position,
             pins: self.pins.clone(),
@@ -336,26 +358,30 @@ impl RedbDerivedSourcePin {
     pub fn at_admitted_v1(
         &self,
         point: ChangelogHistoryPointV3,
-        budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        snapshot_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        work_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     ) -> Result<Self, ChangelogCursorErrorV3> {
+        let Some(access) = &self.access else {
+            return Err(storage_error(StorageErrorKind::Unavailable).into());
+        };
         let ownership = match &self.provider_ownership {
-            Some(ownership) if ownership.belongs_to(budget) => (ownership).clone(),
+            Some(ownership) if ownership.belongs_to(snapshot_budget) => (ownership).clone(),
             Some(_) => return Err(integrity().into()),
             None => crate::owned_snapshot::provider_ownership::ProviderSnapshotOwnership::admit(
-                &self.access,
+                access,
                 None,
-                budget,
+                snapshot_budget,
             )?,
         };
         drop(crate::changelog_v3_cursor::open_admitted_v1(
-            &self.access,
+            access,
             self.history.lineage(),
             point,
-            budget,
+            work_budget,
         )?);
         let position = self.pins.register(self.history.lineage(), point)?;
         Ok(Self {
-            access: self.access.clone(),
+            access: Some(access.clone()),
             history: self.history,
             position,
             pins: self.pins.clone(),
@@ -477,5 +503,115 @@ mod tests {
             matches!(worker.join().unwrap(), Err(error) if error.kind() == StorageErrorKind::HistoryPruned)
         );
         assert!(pins.register(lineage, later).is_ok());
+    }
+
+    // req: RAP-006, RAP-007, FTS-007
+    #[test]
+    fn detached_derived_source_pin_releases_snapshot_ownership_and_resumes_delta() {
+        use riffdb_storage_api::OwnedSnapshotReader;
+        use riffdb_types::exact_provider_budget_v1::ProviderBudget;
+
+        let (_scope, ports, states) = crate::changelog_v3_control_tests::fixture();
+        let snapshot_budget = ProviderBudget::new();
+        let work_budget = ProviderBudget::new();
+        let lineage = states[0].lineage();
+
+        let snap_1 = ports
+            .open_owned_snapshot()
+            .unwrap()
+            .with_provider_ownership_admitted_v1(&snapshot_budget)
+            .unwrap();
+        let attached_1 = snap_1
+            .pin_derived_source_admitted_v1(&snapshot_budget, &work_budget)
+            .unwrap();
+        let tail_1 = attached_1.position();
+        drop(snap_1);
+
+        // Attached pin holds snapshot ownership in `snapshot_budget` (both the
+        // live engine/root attachments and its own 32 KiB ownership capsule)
+        // and charges zero bytes to `work_budget`.
+        let attached_bytes = snapshot_budget.observation().unwrap().owned_bytes;
+        assert!(attached_bytes > 0);
+        assert_eq!(work_budget.observation().unwrap().owned_bytes, 0);
+
+        // Detaching drops `RedbReadAccess` and `ProviderSnapshotOwnership`
+        // immediately (releasing its capsule charge while `ports` stays open,
+        // and holding zero references to any engine or composite overlay),
+        // while preserving reclamation flooring and V3 delta resume capability.
+        let detached_1 = attached_1.into_detached();
+        assert!(
+            snapshot_budget.observation().unwrap().owned_bytes < attached_bytes,
+            "detaching must immediately release the pin's ProviderSnapshotOwnership capsule"
+        );
+        assert_eq!(work_budget.observation().unwrap().owned_bytes, 0);
+        assert_eq!(
+            ports
+                .shared
+                .derived_source_pins
+                .reclamation()
+                .unwrap()
+                .oldest(lineage),
+            Some(tail_1.sequence().get())
+        );
+
+        // Detached pin refuses direct read/re-anchor calls cleanly as Unavailable.
+        assert!(matches!(
+            detached_1.receipts_after(&detached_1),
+            Err(ChangelogCursorErrorV3::Storage(error))
+                if error.kind() == StorageErrorKind::Unavailable
+        ));
+        assert!(matches!(
+            detached_1.receipts_after_admitted_v1(&detached_1, &work_budget),
+            Err(ChangelogCursorErrorV3::Storage(error))
+                if error.kind() == StorageErrorKind::Unavailable
+        ));
+        assert!(matches!(
+            detached_1.at(tail_1),
+            Err(ChangelogCursorErrorV3::Storage(error))
+                if error.kind() == StorageErrorKind::Unavailable
+        ));
+        assert!(matches!(
+            detached_1.at_admitted_v1(tail_1, &snapshot_budget, &work_budget),
+            Err(ChangelogCursorErrorV3::Storage(error))
+                if error.kind() == StorageErrorKind::Unavailable
+        ));
+
+        // A freshly attached successor pin opens a V3 delta cursor against the
+        // detached `previous` pin cleanly.
+        let snap_2 = ports
+            .open_owned_snapshot()
+            .unwrap()
+            .with_provider_ownership_admitted_v1(&snapshot_budget)
+            .unwrap();
+        let attached_2 = snap_2
+            .pin_derived_source_admitted_v1(&snapshot_budget, &work_budget)
+            .unwrap();
+        let mut cursor = attached_2
+            .receipts_after_admitted_v1(&detached_1, &work_budget)
+            .unwrap();
+        assert!(
+            cursor
+                .next_receipt_admitted_v1(&work_budget)
+                .unwrap()
+                .is_none()
+        );
+        drop(cursor);
+        drop(attached_2);
+        drop(snap_2);
+
+        // Grab a clone of `derived_source_pins`, then drop `ports` completely
+        // while keeping `detached_1` alive: `snapshot_budget` must drop all the
+        // way to 0 bytes (proving `detached_1` pins neither engine caches nor
+        // any composite read view), while the reclamation floor stays pinned
+        // until `detached_1` itself drops.
+        let pins = std::sync::Arc::clone(&ports.shared.derived_source_pins);
+        drop(ports);
+        assert_eq!(snapshot_budget.observation().unwrap().owned_bytes, 0);
+        assert_eq!(
+            pins.reclamation().unwrap().oldest(lineage),
+            Some(tail_1.sequence().get())
+        );
+        drop(detached_1);
+        assert_eq!(pins.reclamation().unwrap().oldest(lineage), None);
     }
 }

@@ -85,25 +85,30 @@ impl ProjectionReadSource {
         self.pin()?.with_provider_ownership_admitted_v1(budget)
     }
 
-    /// Provider workers admit source copies and decoding on the same immutable
-    /// snapshot. Ordinary readers retain their existing contracts.
+    /// Provider workers admit snapshot custody on `snapshot_budget`
+    /// (`ADR-0437` Decision 1) and entity copies/decoding on `work_budget`.
+    /// Ordinary readers retain their existing contracts.
     pub(crate) fn read_provider_entity_v1(
         &self,
         target: &EntityTarget,
-        budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        snapshot_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        work_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     ) -> Result<Option<riffdb_storage_api::AdmittedProviderEntityRecordV1>, StorageError> {
-        self.pin_admitted_v1(budget)?
-            .read_provider_entity_record_v1(target, budget)
+        self.pin_admitted_v1(snapshot_budget)?
+            .read_provider_entity_record_v1(target, work_budget)
     }
 
-    /// The provider worker's index page shares its captured root and admission.
+    /// The provider worker's index page shares its captured root and
+    /// `snapshot_budget` custody while admitting scan/decode work on
+    /// `work_budget`.
     pub(crate) fn read_provider_index_page_v1(
         &self,
         request: &AuthoritativeIndexScanRequest,
-        budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        snapshot_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
+        work_budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     ) -> Result<riffdb_storage_api::AdmittedProviderIndexPageV1, StorageError> {
-        self.pin_admitted_v1(budget)?
-            .read_provider_index_page_v1(request, budget)
+        self.pin_admitted_v1(snapshot_budget)?
+            .read_provider_index_page_v1(request, work_budget)
     }
 
     pub(crate) fn query_executor(&self) -> StorageQueryExecutor<Self> {
