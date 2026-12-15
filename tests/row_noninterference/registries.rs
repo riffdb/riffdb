@@ -459,6 +459,11 @@ pub(crate) const GRPC_OPERATIONS: &[RegisteredOperation] = &[
         "ApplicationQueryService.ExecuteQuery",
         "grpc_query",
     ),
+    tpl(
+        SurfaceKind::GrpcMethod,
+        "ApplicationQueryService.StreamQuery",
+        "sdk_rust",
+    ),
     admin(
         SurfaceKind::GrpcMethod,
         "ApplicationQueryService.DeployQueryModule",
@@ -1626,6 +1631,11 @@ pub(crate) const STREAM_KINDS: &[RegisteredOperation] = &[
         SurfaceKind::StreamKind,
         "grpc::EventService.StreamEventConsumer",
         "grpc_event_consumer",
+    ),
+    tpl(
+        SurfaceKind::StreamKind,
+        "grpc::ApplicationQueryService.StreamQuery",
+        "sdk_rust",
     ),
     tpl(
         SurfaceKind::StreamKind,
