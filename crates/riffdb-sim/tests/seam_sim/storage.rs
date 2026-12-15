@@ -674,7 +674,18 @@ pub(crate) fn read_durable_control_snapshot(disk: &SimDisk) -> Option<DurableCon
 /// the follower is quarantined (as occurs when `b8add1e54` is reverted or the
 /// Decision 5 liveness negative control is armed).
 pub(crate) async fn exercise_pending_manifest_fork_crossing(seed: u64) -> Result<(), String> {
-    let temp = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
+    // Prefer tmpfs (`/dev/shm`) when available so real-filesystem RedbStore
+    // fsyncs do not dominate large seed sweeps while running the exact same
+    // production `RedbStore` + `daemon_follower::try_cross_fork_anchor` code.
+    let temp = if std::path::Path::new("/dev/shm").is_dir() {
+        tempfile::Builder::new()
+            .prefix("riffdb-seam-cross-")
+            .tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+    } else {
+        tempfile::tempdir()
+    }
+    .map_err(|e| format!("tempdir failed: {e}"))?;
     let root = temp.path();
 
     // Steps 1-4 prepare a real source store, bootstrap two followers (one

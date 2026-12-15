@@ -46399,7 +46399,7 @@ work_packages:
   objective: After exact acceptance of ADR-0423, wire decision 7 and decision 9's SIM-010 text,
     with scripts/seam-sim-sweep for the per-change and nightly budgets, its tiers.yaml trigger,
     the nightly workflow, and the replayed seed corpus.
-  requirements: [SIM-001, SIM-004]
+  requirements: [SIM-001, SIM-004, SIM-010]
   required_adrs: [ADR-0423, ADR-0113]
   allowed_paths:
   - SPEC.md
@@ -46424,6 +46424,19 @@ work_packages:
     interface_safety: No surface changes; the sweep is CI-only.
     scale: Fixed seed and time budgets per run; the corpus only grows by failing seeds.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: "2026-12-15"
+    decisions_taken:
+    - Added SIM-010 verbatim from ADR-0423 decision 9 into SPEC.md section 17.10 and tagged seam_sim, seam_architecture, and scripts/seam-sim-sweep with SIM-010.
+    - Compiled the seam_sim test binary in release profile with CARGO_PROFILE_RELEASE_LTO=off and CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 for fast, linker-portable sweeps without altering Cargo.toml or shipped release builds.
+    - Parallelized corpus replay and range sweeps across available CPU cores via std::thread::scope inside seam_sim_sweep_driver (safe because all seam port/state/fence scopes are thread-local), and preferred tmpfs (/dev/shm) for the real-filesystem Fork crossing tempdir to preserve byte-identical digests while keeping 2,000-seed sweeps well inside 10 minutes and 200,000-seed nightly runs well inside 4 hours.
+    - Sharded .github/workflows/nightly-seam-sim.yml across 4 parallel matrix shards (200,000 total seeds) plus a nightly scripts/seam-sim-teeth verification job.
+    evidence:
+    - ./scripts/seam-sim-sweep --self-test
+    - ./scripts/seam-sim-sweep --replay 1
+    - ./scripts/seam-sim-sweep --budget change
+    - ./scripts/acceptance --wp WP-1021
 - id: WP-1022
   name: Commands authorize every protected row they observe and answer a hidden row as absent
   tier: guarantee

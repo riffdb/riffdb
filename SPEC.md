@@ -8070,6 +8070,16 @@ implementing package exists.
   complete cargo-resolved workspace member set — enforced by an architecture
   test that drives from cargo's own metadata; dev-dependencies are the only
   sanctioned consumption.
+- `SIM-010`: The production designation, hand-off, crossing, promotion,
+  bootstrap and follower code MUST run under a seeded deterministic simulation
+  of nodes, network, disks and clocks that checks, after every step, that no
+  quorum-acknowledged write is lost, that at most one node admits writes per
+  epoch, that no member crosses an anchor holding acknowledged data past it,
+  that every permission is consumed at most once, and that a
+  majority-connected cluster designates within a bound. Seam code MUST reach
+  clocks, timers, tasks, network, disk and entropy only through ports whose
+  release implementations are unchanged, a bounded sweep MUST run on every
+  change to the seam, and failing seeds MUST be replayed per `SIM-004`.
 
 ---
 

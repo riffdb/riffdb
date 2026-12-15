@@ -151,6 +151,33 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
       crates/riffdb-storage-api/src/online_migration_delta.rs,
       release/evidence/wp-958/**, scripts/check-cutover-write-park-evidence]
     run: [./scripts/check-cutover-write-park-evidence]
+  # ADR-0423 decision 7 (WP-1021, SIM-010): deterministic seam simulation
+  # corpus replay and 2,000-seed sweep on every change to the control/data seam.
+  - when: [crates/riffdb-replication/**,
+      crates/riffdb-commit/src/seam_ports.rs, crates/riffdb-commit/src/seam_ports/**,
+      crates/riffdb-commit/src/control_authority.rs,
+      crates/riffdb-storage-redb/src/control_store.rs,
+      crates/riffdb-storage-redb/src/vote_fence.rs,
+      crates/riffdb-storage-redb/src/changelog_v3_progress.rs,
+      crates/riffdb-storage-redb/src/primary_admission_roots.rs,
+      crates/riffdb-storage-redb/src/replication_administration_write.rs,
+      crates/riffdb-storage-redb/src/store_changelog_lifecycle.rs,
+      crates/riffdb-storage-redb/src/journal.rs,
+      crates/riffdb-server/src/control_plane_host.rs,
+      crates/riffdb-server/src/control_plane_host/**,
+      crates/riffdb-server/src/daemon_follower.rs,
+      crates/riffdb-server/src/daemon_promotion.rs,
+      crates/riffdb-server/src/daemon_promotion_designated.rs,
+      crates/riffdb-server/src/daemon_promotion_retry.rs,
+      crates/riffdb-server/src/daemon_demotion.rs,
+      crates/riffdb-server/src/cluster_administration.rs,
+      crates/riffdb-server/src/member_streams.rs,
+      crates/riffdb-server/src/member_registration_log.rs,
+      crates/riffdb-server/src/replication_*,
+      crates/riffdb-server/src/seam_*,
+      crates/riffdb-sim/**, fixtures/seam-sim/**,
+      scripts/seam-sim-sweep, scripts/seam-sim-teeth]
+    run: [./scripts/seam-sim-sweep --self-test, ./scripts/seam-sim-sweep --budget change]
   - when: [crates/**]
     run: [./scripts/check-file-size-guard, ./scripts/check-panic-allowances,
       ./scripts/check-production-prints --self-test, ./scripts/check-production-prints]

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-// req: SIM-007, CPC-004
+// req: SIM-007, SIM-010, CPC-004
 
 //! ADR-0423 decision 3 architecture test (`OBL-0423-4`).
 //!

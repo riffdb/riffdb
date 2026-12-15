@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+# req: SIM-001, SIM-004, SIM-010
+"""Deterministic seam simulation sweep and replay runner (ADR-0423 decision 7).
+
+Modes:
+  --budget change   Replay every seed in fixtures/seam-sim/corpus.json (checking
+                    pinned digests) and then sweep 2,000 fresh seeds within a
+                    10-minute wall-clock budget.
+  --budget nightly  Replay every seed in fixtures/seam-sim/corpus.json and then
+                    sweep 200,000 fresh seeds within a 4-hour wall-clock budget.
+                    Supports --shard <index>/<total> for parallel CI matrices.
+  --replay <seed>   Replay a single seed, printing its trace version and digest.
+                    Checks pinned corpus digest automatically if the seed is in
+                    the corpus, or --expect-digest when supplied explicitly.
+  --self-test       Prove that pinned replay succeeds, digest drift is refused,
+                    drifted corpus entries are refused, and range sweeps run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CORPUS = ROOT / "fixtures" / "seam-sim" / "corpus.json"
+
+CHANGE_SEED_COUNT = 2_000
+CHANGE_SEED_START = 1_000
+CHANGE_DEADLINE_SECS = 600
+
+NIGHTLY_SEED_COUNT = 200_000
+NIGHTLY_SEED_START = 10_000
+NIGHTLY_DEADLINE_SECS = 14_400
+
+
+def build_test_binary(debug: bool) -> Path:
+    """Compile the seam_sim test binary once and return its executable path."""
+    cmd = [
+        "cargo",
+        "test",
+        "--locked",
+        "--no-run",
+        "--message-format=json",
+        "-p",
+        "riffdb-sim",
+        "--test",
+        "seam_sim",
+    ]
+    env = os.environ.copy()
+    if not debug:
+        cmd.insert(2, "--release")
+        # Keep release optimization without workspace thin-LTO so test-binary
+        # linking stays fast and portable across linkers.
+        env.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
+        env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
+
+    completed = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        sys.stderr.write(completed.stderr)
+        raise SystemExit(
+            f"seam-sim-sweep: failed to compile seam_sim test binary (exit {completed.returncode})"
+        )
+
+    executable: Path | None = None
+    for line in completed.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and msg.get("target", {}).get("name") == "seam_sim"
+            and msg.get("executable")
+        ):
+            executable = Path(msg["executable"])
+    if executable is None or not executable.is_file():
+        raise SystemExit("seam-sim-sweep: could not locate compiled seam_sim test binary")
+    return executable
+
+
+def load_corpus_map(corpus_path: Path) -> dict[int, dict]:
+    data = json.loads(corpus_path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != 1:
+        raise SystemExit(
+            f"seam-sim-sweep: unsupported corpus schema_version in {corpus_path}"
+        )
+    seeds = data.get("seeds")
+    if not isinstance(seeds, list) or not seeds:
+        raise SystemExit(f"seam-sim-sweep: corpus {corpus_path} has no seeds")
+    return {int(entry["seed"]): entry for entry in seeds}
+
+
+def run_driver(
+    binary: Path,
+    extra_env: dict[str, str],
+    timeout_secs: float | None = None,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    for key in (
+        "RIFFDB_SEAM_SIM_CORPUS",
+        "RIFFDB_SEAM_SIM_REPLAY",
+        "RIFFDB_SEAM_SIM_EXPECT_DIGEST",
+        "RIFFDB_SEAM_SIM_EXPECT_VERSION",
+        "RIFFDB_SEAM_SIM_START",
+        "RIFFDB_SEAM_SIM_COUNT",
+        "RIFFDB_SEAM_SIM_WORKERS",
+        "RIFFDB_SEAM_SIM_FORCE_CROSSING",
+    ):
+        env.pop(key, None)
+    env.update(extra_env)
+
+    cmd = [
+        str(binary),
+        "--exact",
+        "seam_sim_sweep_driver",
+        "--ignored",
+        "--nocapture",
+    ]
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=ROOT,
+            env=env,
+            check=False,
+            timeout=timeout_secs,
+            capture_output=capture,
+            text=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            f"seam-sim-sweep: exceeded budget timeout of {timeout_secs:.0f}s"
+        ) from exc
+
+
+def parse_shard(spec: str) -> tuple[int, int]:
+    parts = spec.split("/")
+    if len(parts) != 2:
+        raise SystemExit(f"seam-sim-sweep: invalid --shard {spec!r}; expected <index>/<total>")
+    index, total = int(parts[0]), int(parts[1])
+    if total < 1 or index < 0 or index >= total:
+        raise SystemExit(
+            f"seam-sim-sweep: invalid --shard {spec!r}; require 0 <= index < total"
+        )
+    return index, total
+
+
+def shard_range(start: int, count: int, index: int, total: int) -> tuple[int, int]:
+    base = count // total
+    rem = count % total
+    offset = index * base + min(index, rem)
+    shard_count = base + (1 if index < rem else 0)
+    return start + offset, shard_count
+
+
+def cmd_replay(
+    binary: Path,
+    seed: int,
+    corpus_path: Path,
+    expect_digest: str | None,
+    expect_version: int | None,
+    force_crossing: bool,
+) -> int:
+    env = {"RIFFDB_SEAM_SIM_REPLAY": str(seed)}
+    if force_crossing:
+        env["RIFFDB_SEAM_SIM_FORCE_CROSSING"] = "1"
+
+    if expect_digest is None and corpus_path.is_file():
+        corpus = load_corpus_map(corpus_path)
+        if seed in corpus:
+            entry = corpus[seed]
+            expect_digest = str(entry["digest"])
+            if expect_version is None:
+                expect_version = int(entry["trace_format_version"])
+            print(
+                f"seam-sim-sweep: seed {seed} is pinned in {corpus_path.relative_to(ROOT)} "
+                f"(trace_v={expect_version}, digest={expect_digest})"
+            )
+
+    if expect_digest is not None:
+        env["RIFFDB_SEAM_SIM_EXPECT_DIGEST"] = expect_digest
+    if expect_version is not None:
+        env["RIFFDB_SEAM_SIM_EXPECT_VERSION"] = str(expect_version)
+
+    res = run_driver(binary, env)
+    return res.returncode
+
+
+def cmd_budget(
+    binary: Path,
+    budget: str,
+    corpus_path: Path,
+    workers: int | None,
+    start_override: int | None,
+    count_override: int | None,
+    shard_spec: str | None,
+) -> int:
+    if budget == "change":
+        default_start = CHANGE_SEED_START
+        min_count = CHANGE_SEED_COUNT
+        deadline_secs = CHANGE_DEADLINE_SECS
+    elif budget == "nightly":
+        default_start = NIGHTLY_SEED_START
+        min_count = NIGHTLY_SEED_COUNT
+        deadline_secs = NIGHTLY_DEADLINE_SECS
+    else:
+        raise SystemExit(f"seam-sim-sweep: unknown budget {budget!r}")
+
+    start = default_start if start_override is None else start_override
+    count = min_count if count_override is None else count_override
+    if count < min_count:
+        raise SystemExit(
+            f"seam-sim-sweep: --budget {budget} requires at least {min_count} seeds (got {count})"
+        )
+
+    if shard_spec is not None:
+        idx, total = parse_shard(shard_spec)
+        start, count = shard_range(start, count, idx, total)
+        shard_label = f" shard={idx}/{total}"
+    else:
+        shard_label = ""
+
+    started = time.monotonic()
+    worker_env = {"RIFFDB_SEAM_SIM_WORKERS": str(workers)} if workers else {}
+
+    # 1. Always replay every pinned corpus seed first (SIM-004).
+    print(f"seam-sim-sweep: replaying checked corpus {corpus_path.relative_to(ROOT)}...")
+    corpus_env = {"RIFFDB_SEAM_SIM_CORPUS": str(corpus_path), **worker_env}
+    corpus_res = run_driver(binary, corpus_env, timeout_secs=deadline_secs)
+    if corpus_res.returncode != 0:
+        return corpus_res.returncode
+
+    elapsed = time.monotonic() - started
+    remaining = max(1.0, deadline_secs - elapsed)
+
+    # 2. Sweep the budget's fresh seed range within the remaining wall-clock budget.
+    print(
+        f"seam-sim-sweep: running --budget {budget}{shard_label} "
+        f"(start={start}, count={count}, budget={deadline_secs}s, remaining={remaining:.0f}s)..."
+    )
+    range_env = {
+        "RIFFDB_SEAM_SIM_START": str(start),
+        "RIFFDB_SEAM_SIM_COUNT": str(count),
+        **worker_env,
+    }
+    range_res = run_driver(binary, range_env, timeout_secs=remaining)
+    if range_res.returncode != 0:
+        return range_res.returncode
+
+    total_elapsed = time.monotonic() - started
+    if total_elapsed > deadline_secs:
+        print(
+            f"seam-sim-sweep: --budget {budget} exceeded {deadline_secs}s "
+            f"(elapsed {total_elapsed:.1f}s)",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"seam-sim-sweep: --budget {budget}{shard_label} PASSED "
+        f"(corpus + {count} seeds in {total_elapsed:.1f}s <= {deadline_secs}s)"
+    )
+    return 0
+
+
+def cmd_self_test(binary: Path, corpus_path: Path) -> int:
+    corpus = load_corpus_map(corpus_path)
+    if 1 not in corpus:
+        raise SystemExit("self-test: corpus must contain seed 1")
+    pinned = corpus[1]
+
+    # 1. Positive replay of pinned corpus seed 1.
+    ok = run_driver(
+        binary,
+        {
+            "RIFFDB_SEAM_SIM_REPLAY": "1",
+            "RIFFDB_SEAM_SIM_EXPECT_DIGEST": str(pinned["digest"]),
+            "RIFFDB_SEAM_SIM_EXPECT_VERSION": str(pinned["trace_format_version"]),
+        },
+        capture=True,
+    )
+    if ok.returncode != 0 or f"digest={pinned['digest']}" not in ok.stdout:
+        raise SystemExit(
+            f"self-test: pinned replay of seed 1 failed:\n{ok.stdout}\n{ok.stderr}"
+        )
+
+    # 2. Negative replay: wrong expected digest MUST be refused.
+    bad_replay = run_driver(
+        binary,
+        {
+            "RIFFDB_SEAM_SIM_REPLAY": "1",
+            "RIFFDB_SEAM_SIM_EXPECT_DIGEST": "0x0000000000000000",
+        },
+        capture=True,
+    )
+    if bad_replay.returncode == 0:
+        raise SystemExit("self-test: drifted expected digest on --replay was not refused")
+
+    # 3. Negative corpus check: drifted digest in a corpus file MUST be refused.
+    with tempfile.TemporaryDirectory(prefix="riffdb-seam-sim-selftest-") as tmpdir:
+        drifted_path = Path(tmpdir) / "drifted-corpus.json"
+        drifted_payload = {
+            "schema_version": 1,
+            "trace_format_version": pinned["trace_format_version"],
+            "seeds": [
+                {
+                    "seed": 1,
+                    "trace_format_version": pinned["trace_format_version"],
+                    "digest": "0xffffffffffffffff",
+                    "reason": "intentional self-test drift",
+                }
+            ],
+        }
+        drifted_path.write_text(json.dumps(drifted_payload), encoding="utf-8")
+        bad_corpus = run_driver(
+            binary,
+            {"RIFFDB_SEAM_SIM_CORPUS": str(drifted_path), "RIFFDB_SEAM_SIM_WORKERS": "1"},
+            capture=True,
+        )
+        if bad_corpus.returncode == 0:
+            raise SystemExit("self-test: drifted corpus digest was not refused")
+
+    # 4. Parallel small range sweep succeeds deterministically.
+    sweep = run_driver(
+        binary,
+        {
+            "RIFFDB_SEAM_SIM_START": "101",
+            "RIFFDB_SEAM_SIM_COUNT": "4",
+            "RIFFDB_SEAM_SIM_WORKERS": "2",
+        },
+        capture=True,
+    )
+    if sweep.returncode != 0 or "SEAM_SIM_SWEEP_OK start=101 count=4 passed=4" not in sweep.stdout:
+        raise SystemExit(
+            f"self-test: parallel range sweep failed:\n{sweep.stdout}\n{sweep.stderr}"
+        )
+
+    print("seam-sim-sweep (self-test): pinned replay, drift refusal, corpus check, and parallel sweep all verified.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--budget",
+        choices=["change", "nightly"],
+        help="run the per-change (2,000 seeds, <=10m) or nightly (200,000 seeds, <=4h) sweep",
+    )
+    group.add_argument(
+        "--replay",
+        type=int,
+        metavar="SEED",
+        help="replay a single seed and check its digest",
+    )
+    group.add_argument(
+        "--self-test",
+        action="store_true",
+        help="prove replay, drift refusal, corpus validation, and parallel execution",
+    )
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=DEFAULT_CORPUS,
+        help="path to checked seed corpus JSON (default: fixtures/seam-sim/corpus.json)",
+    )
+    parser.add_argument(
+        "--expect-digest",
+        help="expected 64-bit hex digest for --replay (overrides corpus lookup)",
+    )
+    parser.add_argument(
+        "--expect-version",
+        type=int,
+        help="expected trace_format_version for --replay",
+    )
+    parser.add_argument(
+        "--force-crossing",
+        action="store_true",
+        help="force pending-bootstrap-manifest Fork crossing on --replay",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        help="worker thread count inside seam_sim (default: available CPU cores)",
+    )
+    parser.add_argument(
+        "--start",
+        type=int,
+        help="override starting seed for --budget sweeps",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        help="override seed count for --budget sweeps (cannot be below budget minimum)",
+    )
+    parser.add_argument(
+        "--shard",
+        help="shard a --budget sweep as <index>/<total> (0-indexed)",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="use the dev/test profile instead of optimized no-LTO release",
+    )
+    args = parser.parse_args()
+
+    binary = build_test_binary(debug=args.debug)
+    if args.self_test:
+        return cmd_self_test(binary, args.corpus)
+    if args.replay is not None:
+        return cmd_replay(
+            binary=binary,
+            seed=args.replay,
+            corpus_path=args.corpus,
+            expect_digest=args.expect_digest,
+            expect_version=args.expect_version,
+            force_crossing=args.force_crossing,
+        )
+    return cmd_budget(
+        binary=binary,
+        budget=args.budget,
+        corpus_path=args.corpus,
+        workers=args.workers,
+        start_override=args.start,
+        count_override=args.count,
+        shard_spec=args.shard,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

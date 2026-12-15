@@ -384,6 +384,7 @@ pub(crate) fn run_seed(seed: u64, options: RunOptions) -> Result<RunSummary, Inv
 
         let cs = open_sim_control_store(&node.control_disk).expect("open sim control store");
         let cs_port: Arc<dyn ControlStorePort> = Arc::new(cs);
+        let cs_for_vote = Arc::clone(&cs_port);
         let transport = net.transport_for(node_id, node.tls_identity.clone());
         let start_result: StartedPlaneCell = Arc::new(Mutex::new(None));
         let start_out = Arc::clone(&start_result);
@@ -422,10 +423,10 @@ pub(crate) fn run_seed(seed: u64, options: RunOptions) -> Result<RunSummary, Inv
             .take()
             .expect("sim plane must start");
 
-        // Publish persisted vote into VoteCell so vote_fence reads durable vote.
-        let cs_read = open_sim_control_store(&node.control_disk).expect("reopen cs for vote");
-        let _ = ControlPlane::publish_persisted_vote(&cs_read, &cells.vote);
-        drop(cs_read);
+        // Publish persisted vote into VoteCell using the single live control
+        // store handle (never opening a second redb::Database over a live disk).
+        let _ = ControlPlane::publish_persisted_vote(cs_for_vote.as_ref(), &cells.vote);
+        drop(cs_for_vote);
 
         // Now install final node scope whose vote_epoch reads this node's live ControlVoteCell!
         let vote_cell = Arc::clone(&cells.vote);
@@ -1529,15 +1530,44 @@ pub(crate) fn run_seed(seed: u64, options: RunOptions) -> Result<RunSummary, Inv
     });
     let elapsed_ns = exec.global_nanos().saturating_sub(heal_start_ns);
     if !converged || !final_has_designation || elapsed_ns > liveness_bound_ns {
+        let diag: Vec<String> = nodes
+            .iter()
+            .map(|(&id, n)| {
+                let p = n.plane.as_ref();
+                let is_leader = p.is_some_and(|p| p.is_leader());
+                let des = p.and_then(|p| p.applied().designation).map(|d| (d.node_id.get() % 10, d.epoch.get()));
+                let rb = p.is_some_and(|p| p.rollback_watch().borrow().is_some());
+                let snap = read_durable_control_snapshot(&n.control_disk);
+                let vote = snap.as_ref().and_then(|s| s.vote).map(|v| (v.term, v.node_id.get() % 10, v.committed));
+                let m_leader = p.and_then(|p| p.membership().ok()).and_then(|m| m.leader()).map(|l| l.get() % 10);
+                let attempt = p.and_then(|p| *p.designation_attempts().borrow());
+                let cs_counters = n.control_disk.counters();
+                format!(
+                    "n{}(v={},crash={},q={},lead={},m_lead={:?},vote={:?},des={:?},att={:?},rb={},cs_err={})",
+                    id.get() % 10,
+                    n.is_voter,
+                    n.crashed,
+                    n.durable_obs.quarantined,
+                    is_leader,
+                    m_leader,
+                    vote,
+                    des,
+                    attempt,
+                    rb,
+                    cs_counters.transient_errors
+                )
+            })
+            .collect();
         return Err(oracle.violation(
             InvariantKind::Liveness,
             exec.steps(),
             exec.trace_digest(),
             format!(
-                "cluster failed to converge and designate within bound (elapsed={}ms, leader={:?}, has_des={})",
+                "cluster failed to converge and designate within bound (elapsed={}ms, leader={:?}, has_des={}, nodes=[{}])",
                 elapsed_ns / 1_000_000,
                 final_leader.map(|l| l.get()),
                 final_has_designation,
+                diag.join(", "),
             ),
         ));
     }

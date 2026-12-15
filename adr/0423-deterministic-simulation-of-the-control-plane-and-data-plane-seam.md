@@ -10,7 +10,7 @@ requires: [ADR-0113, ADR-0387, ADR-0403, ADR-0405, ADR-0408, ADR-0410, ADR-0413]
 amends:
   - SPEC section 17.10, by adding SIM-010 (decision 9).
 supersedes: []
-requirements: [CPC-004, SIM-001, SIM-002, SIM-004, SIM-007]
+requirements: [CPC-004, SIM-001, SIM-002, SIM-004, SIM-007, SIM-010]
 packages: [WP-1020, WP-1021]
 obligations:
   - id: OBL-0423-1
@@ -29,7 +29,10 @@ obligations:
     package: WP-1020
     proof: seam_ports_have_no_ambient_effects
     says: "Decision 3 architecture test forbidding ambient clocks, timers, spawns, threads, and OS entropy outside the seam port implementation modules."
-# OBL-0423-5 (owner WP-1021, proof scripts/seam-sim-sweep): decision 7, path-triggered and nightly sweeps and seed replay.
+  - id: OBL-0423-5
+    package: WP-1021
+    proof: scripts/seam-sim-sweep
+    says: "Decision 7 and SIM-010: path-triggered per-change corpus + 2,000-seed sweep in <=10m via governance/tiers.yaml, single-seed --replay with pinned corpus digest enforcement, and 200,000-seed nightly workflow."
 review_triggers:
   - Code on the seam (decision 2) reaches a clock, timer, spawn, thread, socket, file or entropy source other than through a decision 3 port.
   - The simulator runs a re-implementation of seam logic where the production function exists, or a production port gains behaviour only the simulator uses.

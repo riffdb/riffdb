@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "trace_format_version": 3,
+  "policy": "SIM-004 / ADR-0423 decision 7: every failing seed joins this corpus and is replayed on every seam change; seeds are never dropped, and a fix that changes the trace re-pins the digest with a reason.",
+  "seeds": [
+    {
+      "seed": 1,
+      "trace_format_version": 3,
+      "digest": "0xb50e808fc50b931a",
+      "reason": "WP-984 teeth regression for c21aca4e0 (lifecycle receipt past S_handoff) and d0ebe107e (accepted-loss permission surviving switchover)"
+    },
+    {
+      "seed": 2,
+      "trace_format_version": 3,
+      "digest": "0xecfa732c3f848b72",
+      "reason": "WP-984 teeth regression for 3bc494e31 (restarted deposed Fork designee answering older than its durable vote)"
+    },
+    {
+      "seed": 3,
+      "trace_format_version": 3,
+      "digest": "0xc3261cfb8b1b319d",
+      "reason": "Baseline 3-node multi-phase partition, crash, and switchover coverage"
+    },
+    {
+      "seed": 4,
+      "trace_format_version": 3,
+      "digest": "0x745b3f44d8bbc822",
+      "reason": "Baseline 4-node voter+learner quorum, failover, and crash recovery coverage"
+    },
+    {
+      "seed": 5,
+      "trace_format_version": 3,
+      "digest": "0xd113b9e39fd22339",
+      "reason": "Baseline 5-node asymmetric partition, clock-rate skew, and ranking coverage"
+    },
+    {
+      "seed": 6,
+      "trace_format_version": 3,
+      "digest": "0x2766660a684860c5",
+      "reason": "Baseline leadership transfer, hand-off revert, and membership change coverage"
+    },
+    {
+      "seed": 7,
+      "trace_format_version": 3,
+      "digest": "0x0ca0871c5982fb73",
+      "reason": "Baseline accepted-loss permission single-use and slow-disk coverage"
+    },
+    {
+      "seed": 8,
+      "trace_format_version": 3,
+      "digest": "0x930cf4d55b190314",
+      "reason": "WP-984 teeth regression for b8add1e54 (follower Fork crossing with retained bootstrap manifest)"
+    },
+    {
+      "seed": 16,
+      "trace_format_version": 3,
+      "digest": "0xb4c2edd46c39828d",
+      "reason": "Multi-node Fork crossing with retained bootstrap manifest under alternative fault schedule"
+    },
+    {
+      "seed": 24,
+      "trace_format_version": 3,
+      "digest": "0x8226539f39537432",
+      "reason": "Multi-node Fork crossing with retained bootstrap manifest under third topology schedule"
+    },
+    {
+      "seed": 1001,
+      "trace_format_version": 3,
+      "digest": "0x268faf5238045984",
+      "reason": "SIM-004 retained regression: first 2,000-seed sweep uncovered duplicate live redb::Database open of control_disk in start_node causing StoreWorker shutdown"
+    },
+    {
+      "seed": 69402625,
+      "trace_format_version": 3,
+      "digest": "0xc99198cee7ad455e",
+      "reason": "SIM-001 determinism anchor seed 0x04230001"
+    },
+    {
+      "seed": 69402626,
+      "trace_format_version": 3,
+      "digest": "0x3bb476cc8486df3e",
+      "reason": "SIM-001 determinism companion seed 0x04230002"
+    }
+  ]
+}
