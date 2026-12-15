@@ -7202,12 +7202,25 @@ uses a disjoint generation and cannot lower its published frontier.
 `PRJ-004` Projection state MUST be rebuildable from complete authoritative
 commit-log inputs, or a coordinator-published same-identity authoritative replay
 checkpoint plus a contiguous retained tail. Derived state MUST NOT establish or
-repair that source's authority.
+repair that source's authority. A source MUST be evaluated from every commit
+when all are retained, and otherwise from the identity's selected published
+source plus every retained commit after it; a retention-pruned range whose
+authoritative tombstone records zero events counts as read. A projection whose
+pruned input no exact source covers MUST be reported `SourceUnavailable` in
+status and queries with its retained point and in health, and one whose source
+would exceed the database's source charge budget MUST report a typed finding
+naming that budget; retention MUST stay held for either, and either MUST NOT be
+served from an origin later than the first commit.
 
 The follower-only columnar-view amendment in section 4.10 explicitly qualifies
 PRJ-005 through PRJ-009 for disposable, independently validated follower V2
-views. It permits no locally originated follower control or generation write;
-the primary requirements below remain unchanged.
+views. It permits no locally originated follower columnar control or columnar
+generation write. A follower's history-projection generations and their
+controls are local derived state in its own sidecar, seeded from replicated
+sources (ADR-0324 decision 19); no follower writes projection state to its
+authoritative store, and a follower's acknowledgement of a durable frame MUST
+NOT wait for projection replay, except where ADR-0380 decision 10's generation
+swap requires it. The primary requirements below remain unchanged.
 
 `PRJ-005` Every scalar or vector columnar projection MUST have one schema-bound,
 lineage-scoped stable source identity. Scalar identity MUST bind the accepted physical

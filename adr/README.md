@@ -424,7 +424,7 @@ record with no front matter.
 | [0389](0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md) | Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody | Accepted | guarantee |
 | [0390](0390-query-deadline-propagation-and-routed-replica-budget.md) | Query Deadline Propagation And Routed Replica Budget | Accepted | surface |
 | [0391](0391-typed-validation-errors-for-structurally-invalid-requests.md) | Typed Validation Errors for Structurally Invalid Requests | Accepted | surface |
-| [0392](0392-projection-sources-on-catalog-v3-across-retention-pruning.md) | Projection Sources On Catalog V3 Across Retention Pruning | Proposed | guarantee |
+| [0392](0392-projection-sources-on-catalog-v3-across-retention-pruning.md) | Projection Sources On Catalog V3 Across Retention Pruning | Accepted | guarantee |
 | [0393](0393-member-certificate-binding-for-the-raft-control-plane.md) | Member Certificate Binding For The Raft Control Plane | Accepted | guarantee |
 | [0394](0394-restore-rpcs-as-a-named-exception-to-authentication-before-decoding.md) | Restore RPCs as a Named Exception to Authentication Before Decoding | Accepted | surface |
 | [0395](0395-catalog-v3-lossless-switchover-writes-no-inheritance-fact.md) | Catalog V3 Lossless Switchover Writes No Inheritance Fact | Accepted | guarantee |

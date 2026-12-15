@@ -41728,7 +41728,7 @@ work_packages:
     retention on source closure, measure publication interference, and delete
     the cache-copy checkpoint. Verify first, ADR-0392 Consequences, WP-991 list.
   requirements: [REC-003, PRJ-003, PRJ-004]
-  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380, ADR-0399, ADR-0422]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -41771,13 +41771,13 @@ work_packages:
   name: Sidecar binding and stores pruned before sources
   tier: guarantee
   depends_on: [WP-991]
-  objective: Implement ADR-0392 decisions 7 to 9 without the converted-store
-    parts, which ADR-0399 removes (no store is converted; ADR-0392 is still
-    proposed and must be revised to match before this package builds). Bind the
-    sidecar to its store, count zero-event pruned ranges as read, and report
-    every other unsourced projection as SourceUnavailable with retention held.
+  objective: Implement ADR-0392 decisions 7 to 9 (aligned with ADR-0399; no
+    offline V2-to-V3 conversion). Bind the sidecar to its store, advance
+    ADR-0399's durable format identity for the binding record, count zero-event
+    pruned ranges as read, and report every other unsourced projection as
+    SourceUnavailable with retention held.
   requirements: [REC-003, PRJ-003, PRJ-004]
-  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380, ADR-0399]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380, ADR-0399, ADR-0422]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -41805,8 +41805,8 @@ work_packages:
     interface_safety: No operation accepts a retained-point origin or serves an unsourced projection under a later origin.
     scale: One binding record per sidecar, one finding per unsourced identity, and no scan beyond the retained tail.
   human_review_triggers:
-  - A converted sidecar seeds or certifies a source.
-  - An inherited generation keeps the refusal exemption after its first rollover.
+  - Any path weakens ADR-0399's pre-1.0 format refusal or opens a non-FreshV3 store.
+  - A cached row, frontier or marker hash seeds, validates or certifies a source.
   - Any verify-first item in ADR-0392 Consequences proves false.
 
 - id: WP-993
@@ -41820,7 +41820,7 @@ work_packages:
     ADR-0380 generation swap, and carry sources through bootstrap. ADR-0392's
     acceptance commit installs its SPEC text.
   requirements: [REC-003, PRJ-003, PRJ-004, REP-002]
-  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380, ADR-0399, ADR-0422]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -41866,7 +41866,7 @@ work_packages:
     truncation stops it and rebinds its sidecar, and columnar and vector
     followers are shown to survive a prune.
   requirements: [REC-003, PRJ-003, PRJ-004, REP-005, REP-006]
-  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380, ADR-0399, ADR-0422]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
