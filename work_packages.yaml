@@ -48111,7 +48111,7 @@ work_packages:
     capping it independently of hidden volume, or admits it as an accepted inference in
     docs/security/ROW-SECURITY.md, then implement the accepted decision.
   requirements: [RAP-006, RAP-007, FTS-007]
-  required_adrs: [ADR-0427, ADR-0173]
+  required_adrs: [ADR-0437, ADR-0427, ADR-0173, ADR-0266]
   allowed_paths:
   - SPEC.md
   - work_packages.yaml
