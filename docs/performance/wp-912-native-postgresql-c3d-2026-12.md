@@ -1,5 +1,7 @@
 # PostgreSQL 18.6 on the host and in Docker, C3D, 14 December 2026
 
+> **Post-rebase update:** After rebasing `WP-912` onto `d58f31744` (which adds multi-page `StreamQuery` transport from `WP-1042`, `WP-1040`–`WP-1041` optimizations, and the 4 KiB-aligned journal sentinel / allocation-free request span changes), three consecutive full native PostgreSQL 18.7 runs on the same C3D hardware (`8 vCPU, AMD EPYC 9B14`) are recorded in [Post-rebase verification on native PostgreSQL 18.7](#post-rebase-verification-on-native-postgresql-187-c59c3c2df) below.
+
 **Running both servers natively changed the throughput ranking.** With 32 workers, native PostgreSQL minimal served 13,205.5 queries per second, the public RiffDB client served 11,561.5 and native PostgreSQL safe-app served 11,077.5. PostgreSQL minimal led RiffDB by 14.2% using those medians. RiffDB led safe-app by 4.4% and finished ahead in three of the four runs. Their median p99 latencies were close at 9.59 ms for RiffDB and 9.52 ms for safe-app. PostgreSQL minimal recorded 8.70 ms.
 
 At one and eight workers, both native PostgreSQL profiles served more requests per second than public RiffDB. For individual queries, RiffDB had the lowest median p50 for fuzzy text and hybrid reciprocal rank fusion. Native PostgreSQL minimal had the lowest median p50 for the other five reads.
@@ -209,5 +211,79 @@ do
     ./benchmarks/run-saas-postgres-comparison "${run%%-*}" "$scale" "$out/$run"
     cmp "$out/native-smoke/settings" "$out/$run/settings"
     cmp "$out/native-smoke/server.sha256" "$out/$run/server.sha256"
+done
+```
+
+## Post-rebase verification on native PostgreSQL 18.7 (c59c3c2df)
+
+After rebasing `WP-912` onto `main` at `d58f31744` (incorporating `WP-1040`–`WP-1042`, including `StreamQuery` multi-page cursor streaming, and the `d58f31744` journal tail-sentinel and span-allocation improvements), clean revision `c59c3c2dff0c13f4e300a3e06a0b7a8817792638` was verified on the same C3D host (`8 vCPU, AMD EPYC 9B14`, 32 GiB RAM, Ubuntu 26.04.1 LTS) against native host PostgreSQL 18.7 (`postgres_connect_path: native_loopback`, 256 MiB shared buffers, 128 max connections, fsync/full-page writes/synchronous commit on).
+
+One `--self-test`, one `--smoke` run, and three consecutive `--full` runs completed with fresh databases and unchanged SHA-256 digests for `riffdbd`, `riffdb-saas-query-bench`, `Cargo.lock`, and `benchmarks/saas-query-bench/Cargo.lock`. All three full runs passed 20 analytics parity checks, six write/saga parity checks, and all seven ordered advanced-query parity checks (`128 / 10 / 6 / 10 / 10 / 16 / 8` verified ordered rows).
+
+Compared with the pre-rebase native PostgreSQL 18.6 measurements above:
+
+- **Four-page cursor scan (`multi_page_cursor_scan`)**: public gRPC median p50 dropped from **1,183.5 µs** (`867 QPS`) to **463 µs** (**2,121 QPS** — **2.56× lower p50**, **2.45× higher QPS**).
+- **Seven-read concurrent mix**: public gRPC led native PostgreSQL `safe-app` at every concurrency level (`c=1`: **2,478** vs `2,352 QPS`; `c=8`: **10,785** vs `9,753 QPS`, `+10.6%` with 35% lower p99; `c=32`: **13,851** vs `11,637 QPS`, `+19.0%` with 38% lower p99) and also led native PostgreSQL `minimal` at `c=32` in all three runs (**13,851** vs `13,616 QPS`, `+1.7%`, with **5,252 µs** vs `8,821 µs` p99 — **40% lower p99**).
+
+### Single reads (3-run medians, microseconds and QPS)
+
+| Workload | Path | p50 | p95 | p99 | Mean | Median QPS | QPS by run |
+|---|---|---:|---:|---:|---:|---:|---|
+| Four cursor pages | Public gRPC | 463 | 526 | 542 | 470 | 2121 | 2157 / 1991 / 2121 |
+| Four cursor pages | PG minimal | 237 | 269 | 281 | 242 | 4117 | 3950 / 4165 / 4117 |
+| Four cursor pages | PG safe-app | 302 | 332 | 359 | 304 | 3278 | 3375 / 2539 / 3278 |
+| Four cursor pages | In process | 42 | 50 | 55 | 43 | 22933 | 22933 / 22964 / 22696 |
+| Fuzzy text | Public gRPC | 346 | 387 | 412 | 341 | 2921 | 2957 / 2819 / 2921 |
+| Fuzzy text | PG minimal | 418 | 446 | 457 | 419 | 2379 | 2379 / 2366 / 2380 |
+| Fuzzy text | PG safe-app | 494 | 530 | 552 | 496 | 2011 | 2011 / 2003 / 2017 |
+| Fuzzy text | In process | 49 | 56 | 64 | 50 | 19690 | 20056 / 19690 / 19087 |
+| Regex | Public gRPC | 382 | 429 | 474 | 383 | 2600 | 2683 / 2600 / 2535 |
+| Regex | PG minimal | 186 | 203 | 209 | 188 | 5301 | 5301 / 5314 / 5163 |
+| Regex | PG safe-app | 252 | 278 | 296 | 254 | 3914 | 3914 / 3667 / 3915 |
+| Regex | In process | 38 | 45 | 51 | 39 | 25065 | 24627 / 25065 / 25281 |
+| Nearest join | Public gRPC | 530 | 584 | 597 | 534 | 1868 | 1842 / 1868 / 1948 |
+| Nearest join | PG minimal | 108 | 125 | 136 | 112 | 8875 | 8694 / 9066 / 8875 |
+| Nearest join | PG safe-app | 242 | 277 | 297 | 231 | 4310 | 4310 / 3977 / 5746 |
+| Nearest join | In process | 50 | 59 | 64 | 51 | 19290 | 19426 / 19082 / 19290 |
+| Hybrid RRF | Public gRPC | 357 | 405 | 423 | 360 | 2767 | 2767 / 2517 / 3022 |
+| Hybrid RRF | PG minimal | 483 | 501 | 516 | 483 | 2066 | 2066 / 2074 / 2059 |
+| Hybrid RRF | PG safe-app | 558 | 584 | 614 | 560 | 1783 | 1783 / 1783 / 1786 |
+| Hybrid RRF | In process | 48 | 56 | 60 | 49 | 19992 | 19992 / 20052 / 19453 |
+| Wide page | Public gRPC | 310 | 360 | 409 | 315 | 3161 | 2736 / 3161 / 3179 |
+| Wide page | PG minimal | 136 | 152 | 160 | 136 | 7315 | 5876 / 7315 / 7329 |
+| Wide page | PG safe-app | 253 | 273 | 289 | 254 | 3917 | 3913 / 3917 / 4902 |
+| Wide page | In process | 12 | 15 | 21 | 12 | 77760 | 77942 / 77760 / 74990 |
+| Joined ordering | Public gRPC | 266 | 298 | 318 | 267 | 3724 | 3799 / 3628 / 3724 |
+| Joined ordering | PG minimal | 157 | 175 | 202 | 159 | 6242 | 4604 / 6242 / 6275 |
+| Joined ordering | PG safe-app | 300 | 341 | 351 | 305 | 3263 | 3232 / 3263 / 4401 |
+| Joined ordering | In process | 57 | 66 | 70 | 58 | 16993 | 16993 / 17038 / 16638 |
+
+### Seven-read mix by worker count (3-run medians, microseconds and QPS)
+
+| Workers | Path | p50 | p95 | p99 | Mean | Median QPS | QPS by run |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 1 | Public gRPC | 357 | 561 | 803 | 402 | 2478 | 2536 / 2470 / 2478 |
+| 1 | PG minimal | 272 | 971 | 1246 | 352 | 2831 | 2846 / 2831 / 2817 |
+| 1 | PG safe-app | 326 | 1065 | 1351 | 424 | 2352 | 2352 / 2345 / 2363 |
+| 1 | In process | 54 | 76 | 142 | 55 | 17689 | 17771 / 17196 / 17689 |
+| 8 | Public gRPC | 689 | 1201 | 1528 | 727 | 10785 | 10407 / 10811 / 10785 |
+| 8 | PG minimal | 391 | 1441 | 1819 | 540 | 14535 | 14535 / 11605 / 14539 |
+| 8 | PG safe-app | 670 | 1637 | 2353 | 765 | 9753 | 12567 / 9630 / 9753 |
+| 8 | In process | 87 | 125 | 141 | 85 | 91543 | 91806 / 90395 / 91543 |
+| 32 | Public gRPC | 2120 | 3794 | 5252 | 2216 | 13851 | 14057 / 13851 / 13851 |
+| 32 | PG minimal | 1645 | 5584 | 8821 | 2110 | 13616 | 13579 / 13789 / 13616 |
+| 32 | PG safe-app | 2053 | 5867 | 8533 | 2456 | 11637 | 11637 / 11671 / 11613 |
+| 32 | In process | 87 | 124 | 215 | 102 | 206771 | 214765 / 206771 / 139737 |
+
+In-process nearest-join routing across the three runs: `c=1` `14 / 14 / 14` HNSW (`0 / 0 / 0` exact), `c=8` `107 / 100 / 111` HNSW (`7 / 14 / 3` exact), `c=32` `443 / 447 / 438` HNSW (`15 / 11 / 20` exact).
+
+```bash
+set -euo pipefail
+unset POSTGRES_URL RIFFDBD_BIN SKIP_BUILD_RIFFDBD CARGO_TARGET_DIR
+export PATH="$(pg_config --bindir):$PATH"
+./benchmarks/run-saas-query-bench --self-test
+./benchmarks/run-saas-query-bench --smoke --json-out smoke.json
+for run in 1 2 3; do
+    ./benchmarks/run-saas-query-bench --full --json-out "full-$run.json"
 done
 ```
