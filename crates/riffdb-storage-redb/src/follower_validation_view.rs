@@ -3,9 +3,12 @@
 //! suffix overlay, over redb's materialized `ReadTransaction`. Never exposed to
 //! follower application reads.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use redb::{ReadTransaction, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
+use redb::{
+    ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition, TableHandle, WriteTransaction,
+};
 use riffdb_storage_api::{
     AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N, MAX_CHANGELOG_FRAME_BYTES,
     StorageError, StorageErrorKind,
@@ -81,6 +84,8 @@ impl AuthoritativeReadView for WriteTransaction {
     }
 }
 
+type CachedByteTables = BTreeMap<&'static str, ReadOnlyTable<&'static [u8], &'static [u8]>>;
+
 /// Three-layer composite view for Standard follower pre-sync validation:
 /// `staged` (current in-flight batch) -> `suffix` (synced unmaterialized
 /// journal suffix) -> `base` (materialized redb `ReadTransaction`).
@@ -88,6 +93,8 @@ pub(crate) struct FollowerOverlayView<'a> {
     base: &'a ReadTransaction,
     suffix: &'a OverlayMap,
     staged: &'a OverlayMap,
+    byte_tables: RefCell<CachedByteTables>,
+    meta_table: RefCell<Option<ReadOnlyTable<&'static str, &'static [u8]>>>,
 }
 
 impl<'a> FollowerOverlayView<'a> {
@@ -100,6 +107,8 @@ impl<'a> FollowerOverlayView<'a> {
             base,
             suffix,
             staged,
+            byte_tables: RefCell::new(BTreeMap::new()),
+            meta_table: RefCell::new(None),
         }
     }
 
@@ -124,8 +133,14 @@ impl AuthoritativeReadView for FollowerOverlayView<'_> {
         if let Some(found) = self.lookup_overlay(table, key) {
             return Ok(found.map(<[u8]>::to_vec));
         }
-        let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(table);
-        let opened = self.base.open_table(definition).map_err(table_error)?;
+        let mut tables = self.byte_tables.borrow_mut();
+        let opened = match tables.entry(table) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(table);
+                entry.insert(self.base.open_table(definition).map_err(table_error)?)
+            }
+        };
         Ok(opened
             .get(key)
             .map_err(precommit_storage_error)?
@@ -136,7 +151,11 @@ impl AuthoritativeReadView for FollowerOverlayView<'_> {
         if let Some(found) = self.lookup_overlay(META.name(), key.as_bytes()) {
             return Ok(found.map(<[u8]>::to_vec));
         }
-        let opened = self.base.open_table(META).map_err(table_error)?;
+        let mut slot = self.meta_table.borrow_mut();
+        let opened = match slot.as_mut() {
+            Some(table) => table,
+            None => slot.insert(self.base.open_table(META).map_err(table_error)?),
+        };
         Ok(opened
             .get(key)
             .map_err(precommit_storage_error)?
@@ -253,24 +272,35 @@ pub(crate) fn overlay_entry_bytes(key: &OverlayKey, value: &Option<Box<[u8]>>) -
 /// pending-outbox transitions) against `view` before a follower journal sync
 /// (`ADR-0422` decision 3). Also updates `pending_segment_events` for any segment
 /// event keys inserted/removed in the current unmaterialized suffix/batch.
-pub(crate) fn validate_derived_index_mutation_on_view(
+pub(crate) fn validate_derived_index_mutation_on_view_with_segments(
     view: &dyn AuthoritativeReadView,
     mutation: &AuthoritativeMutationV3,
     pending_segment_events: &mut BTreeMap<Box<[u8]>, bool>,
+    decoded_segments: &[(&[u8], riffdb_storage_api::StoredCommandSegmentV1)],
 ) -> Result<(), StorageError> {
     let table = mutation.namespace().table();
     if table == crate::layout::COMMITS.name() {
-        let prior = view.get_table_row(crate::layout::COMMITS.name(), mutation.key())?;
+        let prior = if mutation.expected_hash().is_none() {
+            None
+        } else {
+            view.get_table_row(crate::layout::COMMITS.name(), mutation.key())?
+        };
         let before = prior
             .as_deref()
             .map(crate::command_locators::commits_value_rows)
             .transpose()?
             .flatten();
-        let after = mutation
-            .value()
-            .map(crate::command_locators::commits_value_rows)
-            .transpose()?
-            .flatten();
+        let after = if let Some((_, predecoded)) =
+            decoded_segments.iter().find(|(k, _)| *k == mutation.key())
+        {
+            Some(crate::command_locators::segment_rows(predecoded)?)
+        } else {
+            mutation
+                .value()
+                .map(crate::command_locators::commits_value_rows)
+                .transpose()?
+                .flatten()
+        };
         if before == after {
             return Ok(());
         }

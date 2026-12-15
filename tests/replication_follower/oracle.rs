@@ -25,7 +25,23 @@ pub(super) fn follower(path: &Path) -> RedbFollowerApplier {
         ReadableCapabilityDigestInventory::new(vec![ReadableDigestKey::v1(key)]).unwrap(),
         ReadableIdempotencyDigestInventory::new(vec![ReadableDigestKey::v1(key)]).unwrap(),
     );
-    let mut session = RedbFollowerStore::open(path)
+    let has_journal = [
+        ".riffjournal",
+        ".riffjournal.checkpoint",
+        ".riffjournal.sealing",
+    ]
+    .iter()
+    .any(|suffix| {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        std::path::PathBuf::from(sidecar).exists()
+    });
+    let profile = if has_journal {
+        riffdb_storage_redb::RedbCommitProfile::Standard
+    } else {
+        riffdb_storage_redb::RedbCommitProfile::Hardened
+    };
+    let mut session = RedbFollowerStore::open_with_commit_profile(path, profile)
         .unwrap()
         .begin_structural_evidence_cancellable(inputs, Arc::new(AtomicBool::new(false)))
         .unwrap();

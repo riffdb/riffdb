@@ -83,12 +83,13 @@ pub(super) fn validate_received_catalog_images_on_view<'a>(
     view: &dyn crate::follower_validation_view::AuthoritativeReadView,
     tables: &std::collections::BTreeSet<&'static str>,
     commands: impl IntoIterator<Item = &'a StoredCommandCapsuleV2>,
+    bundles: Option<&BundleMemo>,
 ) -> Result<(), StorageError> {
     validate_catalog_sequence(
         CatalogRead::View(view, tables),
         commands,
         Some((view, tables)),
-        None,
+        bundles,
     )
 }
 

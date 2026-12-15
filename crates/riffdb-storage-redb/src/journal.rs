@@ -8765,6 +8765,16 @@ pub(crate) fn write_test_journal_header(database_path: &Path, database_id: Datab
     initialize_or_validate_file(&journal_path(database_path), &header).expect("journal header");
 }
 
+pub(crate) fn read_extent_database_id_with_media(
+    media: &dyn JournalMedia,
+    path: &Path,
+) -> Result<DatabaseId, riffdb_storage_api::StorageError> {
+    let file = media.open_read(path).map_err(|_| {
+        crate::error::storage_error(riffdb_storage_api::StorageErrorKind::Unavailable)
+    })?;
+    read_journal_header_database_id(file)
+}
+
 fn read_journal_header_database_id(
     mut file: MediaFile,
 ) -> Result<DatabaseId, riffdb_storage_api::StorageError> {
