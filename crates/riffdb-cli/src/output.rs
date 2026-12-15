@@ -1747,6 +1747,10 @@ pub(crate) fn render_follower_status(response: &v1::HealthResponse) -> Terminal 
         application_lag_sequences: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         administration_lag_sequences: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        journal_application_lag_sequences: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        journal_administration_lag_sequences: Option<String>,
     }
     success(
         CommandIdentity::FollowerStatus,
@@ -1779,6 +1783,12 @@ pub(crate) fn render_follower_status(response: &v1::HealthResponse) -> Terminal 
                 .map(|value| value.to_string()),
             administration_lag_sequences: replication
                 .administration_lag_sequences
+                .map(|value| value.to_string()),
+            journal_application_lag_sequences: replication
+                .journal_application_lag_sequences
+                .map(|value| value.to_string()),
+            journal_administration_lag_sequences: replication
+                .journal_administration_lag_sequences
                 .map(|value| value.to_string()),
         },
     )
@@ -4084,6 +4094,12 @@ impl Serialize for ReplicationStatisticsDto<'_> {
         if let Some(value) = v.administration_lag_sequences {
             map.serialize_entry("administration_lag_sequences", &value.to_string())?;
         }
+        if let Some(value) = v.journal_application_lag_sequences {
+            map.serialize_entry("journal_application_lag_sequences", &value.to_string())?;
+        }
+        if let Some(value) = v.journal_administration_lag_sequences {
+            map.serialize_entry("journal_administration_lag_sequences", &value.to_string())?;
+        }
         map.end()
     }
 }
@@ -4307,6 +4323,8 @@ mod tests {
                     acknowledged_frontier: known.then_some(start),
                     application_lag_sequences: known.then_some(u64::MAX),
                     administration_lag_sequences: known.then_some(0),
+                    journal_application_lag_sequences: known.then_some(u64::MAX),
+                    journal_administration_lag_sequences: known.then_some(0),
                     registered_followers: None,
                 }),
                 promotion_receipt: None,

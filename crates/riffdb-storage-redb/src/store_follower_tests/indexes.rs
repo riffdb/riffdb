@@ -23,6 +23,12 @@ fn indexed_applier(path: &Path) -> RedbFollowerApplier {
     isolated_applier(follower)
 }
 
+fn hardened_indexed_applier(path: &Path) -> RedbFollowerApplier {
+    let follower =
+        RedbFollowerStore::open_with_commit_profile(path, RedbCommitProfile::Hardened).unwrap();
+    isolated_applier(follower)
+}
+
 fn assert_membership(applier: &RedbFollowerApplier, pending: bool, undelivered: bool, route: bool) {
     let expected = |present| {
         if present {
@@ -87,17 +93,20 @@ fn follower_updates_outbox_and_route_indexes_without_rebuilding_history() {
     puts.sort_by_key(|m| (m.namespace(), m.key().to_vec()));
     let bytes = frame(history, vec![puts]);
     applier.apply_frame(&bytes).unwrap();
+    applier.drain_journal().unwrap();
     assert_membership(&applier, true, true, true);
     applier.apply_frame(&bytes).unwrap();
+    applier.drain_journal().unwrap();
     assert_membership(&applier, true, true, true);
     applier.resume_stream().unwrap();
     let bytes = frame(
-        applier.durable_history().unwrap(),
+        applier.journal_tail_history().unwrap(),
         vec![vec![
             Mutation::put(N::OutboxStatus, &key, None, delivered.as_bytes()).unwrap(),
         ]],
     );
     applier.apply_frame(&bytes).unwrap();
+    applier.drain_journal().unwrap();
     assert_membership(&applier, false, false, true);
     applier.resume_stream().unwrap();
     let mut deletes = vec![
@@ -106,8 +115,9 @@ fn follower_updates_outbox_and_route_indexes_without_rebuilding_history() {
         Mutation::delete_matching(N::EventRoutes, &route_key, route.as_bytes()).unwrap(),
     ];
     deletes.sort_by_key(|m| (m.namespace(), m.key().to_vec()));
-    let bytes = frame(applier.durable_history().unwrap(), vec![deletes]);
+    let bytes = frame(applier.journal_tail_history().unwrap(), vec![deletes]);
     applier.apply_frame(&bytes).unwrap();
+    applier.drain_journal().unwrap();
     assert_membership(&applier, false, false, false);
 }
 
@@ -116,7 +126,7 @@ fn follower_index_publication_releases_its_lock_across_durability() {
     let scope = crate::test_path::ScopedDirectory::new("follower-index-publication");
     let path = scope.join("db.redb");
     let history = fixture(&path);
-    let mut applier = indexed_applier(&path);
+    let mut applier = hardened_indexed_applier(&path);
     let event = event();
     let key = crate::keys::encode_event_key(event.event_id());
     let intent = crate::codec::encode_outbox_intent_v1(&StoredOutboxIntentV1::new(event)).unwrap();
@@ -249,12 +259,12 @@ fn follower_index_process_child() {
     let Ok(path) = std::env::var("RIFFDB_FOLLOWER_INDEX_DATABASE") else {
         return;
     };
-    let mut applier = indexed_applier(Path::new(&path));
+    let mut applier = hardened_indexed_applier(Path::new(&path));
     if std::env::var_os("RIFFDB_FOLLOWER_INDEX_BATCH").is_some() {
-        let (first, second) = pending_batch(applier.durable_history().unwrap());
+        let (first, second) = pending_batch(applier.journal_tail_history().unwrap());
         applier.apply_batch(&[&first, &second]).unwrap();
     } else {
-        let bytes = pending_frame(applier.durable_history().unwrap());
+        let bytes = pending_frame(applier.journal_tail_history().unwrap());
         applier.apply_frame(&bytes).unwrap();
     }
     panic!("requested follower index crash edge was not reached");
@@ -278,7 +288,7 @@ fn follower_index_crashes_rebuild_only_the_durable_prefix_before_retry() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(93));
-        let mut applier = indexed_applier(&path);
+        let mut applier = hardened_indexed_applier(&path);
         let committed = edge == "committed";
         assert_membership(&applier, committed, committed, false);
         applier.apply_frame(&bytes).unwrap();
@@ -314,18 +324,18 @@ fn follower_index_batch_crashes_reopen_before_or_after_the_whole_batch() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(93), "edge {edge}");
-        let mut applier = indexed_applier(&path);
+        let mut applier = hardened_indexed_applier(&path);
         let committed = edge == "committed";
         assert_membership(&applier, committed, committed, false);
         if committed {
             assert_eq!(
-                applier.durable_position().unwrap().sequence().get(),
+                applier.journal_tail_position().unwrap().sequence().get(),
                 history.tail().sequence().get() + 2,
                 "edge {edge}: the whole batch is durable"
             );
         } else {
             assert_eq!(
-                applier.durable_position().unwrap(),
+                applier.journal_tail_position().unwrap(),
                 history.tail(),
                 "edge {edge}"
             );

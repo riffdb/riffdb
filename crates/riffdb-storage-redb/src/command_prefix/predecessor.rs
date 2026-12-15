@@ -4,30 +4,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, EntityChainStateV1 as State, IndexEpochPosition, StorageError,
     StorageErrorKind, StoredCommandCapsuleV2,
 };
 
-use crate::error::{codec_error, precommit_storage_error, storage_error, table_error};
+use crate::error::{codec_error, storage_error};
+use crate::follower_validation_view::AuthoritativeReadView;
 
 fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)
 }
 
-pub(super) type PhysicalPrior<'a> = Option<(&'a WriteTransaction, &'a BTreeSet<&'static str>)>;
+pub(super) type PhysicalPrior<'a> =
+    Option<(&'a dyn AuthoritativeReadView, &'a BTreeSet<&'static str>)>;
 
 pub(super) type PriorImages<'a> = BTreeMap<(N, &'a [u8]), Option<&'a [u8]>>;
 
 /// The caller has already bounded all prefixes, validated their row inventories
 /// and net reduction, and checked each first observation's physical row hash.
-pub(super) fn validate_commands<'a>(
-    transaction: &WriteTransaction,
+pub(super) fn validate_commands_on_view<'a>(
+    view: &dyn AuthoritativeReadView,
     tables: &BTreeSet<&'static str>,
     commands: impl IntoIterator<Item = &'a StoredCommandCapsuleV2>,
 ) -> Result<(), StorageError> {
-    validate_sequence(Some((transaction, tables)), commands)
+    validate_sequence(Some((view, tables)), commands)
 }
 
 /// A retained segment may outlive its original receipt and physical prior rows.
@@ -150,17 +151,15 @@ pub(super) fn with_prior(
     if let Some(bytes) = prior.get(&(namespace, key)) {
         return check(*bytes);
     }
-    let Some((transaction, tables)) = physical else {
+    let Some((view, tables)) = physical else {
         return Ok(());
     };
     if !tables.contains(namespace.table()) {
         // redb's write-transaction open_table would otherwise create a table.
         return Err(corrupt());
     }
-    let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(namespace.table());
-    let table = transaction.open_table(definition).map_err(table_error)?;
-    let row = table.get(key).map_err(precommit_storage_error)?;
-    let resolved = match row.as_ref().map(|row| row.value()) {
+    let row = view.get_table_row(namespace.table(), key)?;
+    let resolved = match row.as_deref() {
         // A prior image binds a history stub's resolved segment (ADR-0263 C3).
         Some(stored) if namespace == N::Commits => {
             Some(crate::history_stub::resolve_commits_value(stored)?)

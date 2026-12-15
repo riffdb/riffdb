@@ -188,7 +188,24 @@ fn impossible_progress_refuses_instead_of_saturating_negative_lag() {
         assert!(ReplicationStatistics::follower(applied, Some(applied), Some(source)).is_err());
         assert!(ReplicationStatistics::primary(source, 1, Some(applied)).is_err());
     }
-    assert!(ReplicationStatistics::follower(applied, Some(frontier(104, 22)), None).is_err());
+    assert!(ReplicationStatistics::follower(applied, Some(frontier(104, 20)), None).is_err());
+    assert!(
+        ReplicationStatistics::follower(applied, Some(frontier(105, 22)), Some(frontier(104, 22)))
+            .is_err()
+    );
+    // ADR-0422 decision 5: under Standard, journal tail (acknowledged) may lead
+    // materialized applied while checkpoints catch up, and health reports both
+    // read lag (source - applied) and journal lag (source - acknowledged).
+    let journal_ahead =
+        ReplicationStatistics::follower(applied, Some(frontier(110, 24)), Some(frontier(110, 24)))
+            .unwrap();
+    assert_eq!(journal_ahead.application_lag_sequences(), Some(7));
+    assert_eq!(journal_ahead.administration_lag_sequences(), Some(3));
+    assert_eq!(journal_ahead.journal_application_lag_sequences(), Some(0));
+    assert_eq!(
+        journal_ahead.journal_administration_lag_sequences(),
+        Some(0)
+    );
     assert!(ReplicationStatistics::primary(applied, 0, Some(applied)).is_err());
     assert!(ReplicationStatistics::primary(applied, 1, None).is_err());
     let caught_up = ReplicationStatistics::follower(applied, Some(applied), Some(applied)).unwrap();

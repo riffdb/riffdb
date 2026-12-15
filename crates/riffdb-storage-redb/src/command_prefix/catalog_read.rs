@@ -1,13 +1,14 @@
 //! Read-only catalog metadata from the exact startup or received predecessor.
 use crate::error::{codec_error, precommit_storage_error, table_error};
+use crate::follower_validation_view::AuthoritativeReadView;
 use redb::{ReadableTable, TableDefinition};
 use riffdb_storage_api::{AuthoritativeNamespaceV1 as N, CatalogRepository, StorageError};
 
 #[derive(Clone, Copy)]
 pub(super) enum CatalogRead<'a> {
     Retained(&'a redb::ReadTransaction),
-    Received(
-        &'a redb::WriteTransaction,
+    View(
+        &'a dyn AuthoritativeReadView,
         &'a std::collections::BTreeSet<&'static str>,
     ),
 }
@@ -26,15 +27,13 @@ impl CatalogRead<'_> {
                 key,
                 decode,
             ),
-            Self::Received(transaction, tables) => {
+            Self::View(view, tables) => {
                 if !tables.contains(namespace.table()) {
                     return Err(super::corrupt());
                 }
-                decode_row(
-                    &transaction.open_table(definition).map_err(table_error)?,
-                    key,
-                    decode,
-                )
+                view.get_table_row(namespace.table(), key)?
+                    .map(|bytes| decode(&bytes))
+                    .transpose()
             }
         }
     }

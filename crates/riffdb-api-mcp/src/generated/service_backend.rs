@@ -6359,6 +6359,10 @@ struct ReplicationPayload {
     application_lag_sequences: Option<McpPresentedU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     administration_lag_sequences: Option<McpPresentedU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_application_lag_sequences: Option<McpPresentedU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_administration_lag_sequences: Option<McpPresentedU64>,
 }
 fn replication_payload(value: riffdb_service::ReplicationStatistics) -> ReplicationPayload {
     fn position(value: Option<u64>) -> FrontierPayload {
@@ -6378,6 +6382,8 @@ fn replication_payload(value: riffdb_service::ReplicationStatistics) -> Replicat
         registered_followers: value.registered_followers(),
         application_lag_sequences: value.application_lag_sequences().map(McpPresentedU64::new),
         administration_lag_sequences: value.administration_lag_sequences().map(McpPresentedU64::new),
+        journal_application_lag_sequences: value.journal_application_lag_sequences().map(McpPresentedU64::new),
+        journal_administration_lag_sequences: value.journal_administration_lag_sequences().map(McpPresentedU64::new),
     }
 }
 

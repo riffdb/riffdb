@@ -6721,7 +6721,7 @@ async fn rebuild_bootstrap_from_stopped_budget_daemon(database_path: &Path) -> T
     let live = root.join("bootstrap-live.redb");
     let mut applier = rebuild.publish_and_activate(live.clone()).await?;
     assert!(riffdb_storage_redb::RedbFollowerStore::open(&live).is_err());
-    assert_eq!(applier.durable_history()?, manifest.fence().history());
+    assert_eq!(applier.journal_tail_history()?, manifest.fence().history());
     let acknowledged = applier.acknowledge_durable_position()?;
     assert_eq!(acknowledged, manifest.fence().history().tail());
     ports.attach_replication_bootstrap_v3(manifest, acknowledged)?;

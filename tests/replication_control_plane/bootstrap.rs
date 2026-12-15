@@ -86,7 +86,9 @@ async fn a_follower_with_progress_is_never_bootstrapped_again() {
     assert!(only.commit_sequence > last.commit_sequence);
     voters.stop(3);
     voters.stop(1);
-    let history = super::oracle::follower(&store).durable_history().unwrap();
+    let history = super::oracle::follower(&store)
+        .journal_tail_history()
+        .unwrap();
     assert!(
         history
             .tail()
@@ -311,7 +313,7 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
         "the source stepped its epoch during the bootstrap"
     );
     let history = super::oracle::follower(&database)
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         history.lineage(),
@@ -446,7 +448,7 @@ async fn a_bootstrap_resumed_across_an_epoch_step_completes() {
     let (registered, held) = hold_rows(&voters, designee, other);
     assert!(registered && !held, "attached: one registration, no hold");
     let history = super::oracle::follower(&database)
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert!(history.lineage().leadership_epoch().get() > cut);
     assert!(
@@ -618,7 +620,7 @@ async fn a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration
     voters.stop(2);
     let lineage = super::failover::assert_promoted_once(&voters, 2);
     let history = super::oracle::follower(&voters.fixture.database(name(3)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         history.lineage().history_incarnation(),
@@ -1323,7 +1325,7 @@ async fn a_bootstrap_from_a_sender_the_vote_does_not_admit_writes_nothing() {
         .unwrap()
         .lineage();
     let history = super::oracle::follower(&voters.fixture.database(name(LEARNER)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         history.lineage().history_incarnation(),

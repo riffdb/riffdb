@@ -120,7 +120,7 @@ impl RedbReplayedArchiveRestore {
             .open_archive_follower(inputs.clone(), cancellation)?;
         applier.verify_database_file(&stage.file)?;
         let result = replay_predecessor(&stage, &mut applier, stop, cancellation);
-        let predecessor = applier.durable_history();
+        let predecessor = applier.materialized_history();
         let closed = applier.close();
         let stopped = result?;
         let predecessor = predecessor?;
@@ -222,7 +222,7 @@ fn replay_predecessor(
     stop: CommitSequence,
     cancellation: &AtomicBool,
 ) -> Result<ReplayStop, StorageError> {
-    if applier.durable_history()? != stage.history {
+    if applier.materialized_history()? != stage.history {
         return Err(corrupt());
     }
     if stage.history.tail().frontier().application() == Some(stop) {
@@ -247,7 +247,7 @@ fn replay_predecessor(
                 // Prove the crossing receipt's original predecessor before
                 // releasing the only follower mutation capability.
                 applier
-                    .durable_history()?
+                    .materialized_history()?
                     .advance(receipt)
                     .map_err(|_| corrupt())?;
                 return Ok(ReplayStop::Interior(receipt.clone()));
@@ -272,7 +272,7 @@ fn replay_predecessor(
             .map_err(|_| corrupt())?;
             applier.apply_frame(&wrapper)?;
             if binding.covered_frontier.application() == Some(stop) {
-                return Ok(ReplayStop::Physical(applier.durable_history()?));
+                return Ok(ReplayStop::Physical(applier.materialized_history()?));
             }
         }
     }

@@ -39,8 +39,17 @@ fn bootstrap_publication_preserves_lineage_and_holds_engine_exclusion_until_rele
     crate::startup::RedbOfflineIntegrityScrub::from_inputs(&path, inputs())
         .run_follower()
         .unwrap();
-    drop(crate::RedbFollowerStore::open(&path).unwrap());
     assert!(!crate::journal::journal_path(&path).exists());
+    drop(
+        crate::RedbFollowerStore::open_with_commit_profile(
+            &path,
+            crate::RedbCommitProfile::Hardened,
+        )
+        .unwrap(),
+    );
+    assert!(!crate::journal::journal_path(&path).exists());
+    drop(crate::RedbFollowerStore::open(&path).unwrap());
+    assert!(crate::journal::journal_path(&path).exists());
     // The private candidate remains available after publication for crash
     // retries. Both names retain the same engine lock and exact source roots.
     let candidate = RedbBootstrapMaterializer::open(
@@ -83,8 +92,17 @@ fn follower_startup_cannot_release_a_store_after_an_uncertain_namespace_sync() {
     );
     // Refusal releases the real engine lock and no source journal/lifecycle is
     // introduced. A fresh open must establish its own successful sync boundary.
-    drop(crate::RedbFollowerStore::open(&path).unwrap());
     assert!(!crate::journal::journal_path(&path).exists());
+    drop(
+        crate::RedbFollowerStore::open_with_commit_profile(
+            &path,
+            crate::RedbCommitProfile::Hardened,
+        )
+        .unwrap(),
+    );
+    assert!(!crate::journal::journal_path(&path).exists());
+    drop(crate::RedbFollowerStore::open(&path).unwrap());
+    assert!(crate::journal::journal_path(&path).exists());
     let database = redb::ReadOnlyDatabase::open(&path).unwrap();
     use redb::ReadableDatabase;
     assert_eq!(

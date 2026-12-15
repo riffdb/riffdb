@@ -124,7 +124,7 @@ pub(super) fn ship_frames_through(
 ) -> ChangelogHistoryPointV3 {
     let pin = ports.published_changelog_snapshot_v3().unwrap();
     let mut applier = open_follower_applier(follower);
-    let lineage = applier.durable_history().unwrap().lineage();
+    let lineage = applier.journal_tail_history().unwrap().lineage();
     let mut cursor = pin.changelog_receipts_v3(lineage, from).unwrap();
     let mut receipts = Vec::new();
     while let Some(receipt) = cursor.next_receipt().unwrap() {
@@ -1024,7 +1024,7 @@ fn a_process_killed_at_each_cutover_edge_reopens_whole_and_finishes() {
                 } else {
                     let applier = open_follower_applier(&stage_path);
                     assert_eq!(
-                        applier.durable_history().unwrap().tail(),
+                        applier.journal_tail_history().unwrap().tail(),
                         composed.position()
                     );
                 }
@@ -1045,7 +1045,7 @@ pub(super) fn ship_all_after(
 ) -> ChangelogHistoryPointV3 {
     let pin = ports.published_changelog_snapshot_v3().unwrap();
     let lineage = open_follower_applier(follower)
-        .durable_history()
+        .journal_tail_history()
         .unwrap()
         .lineage();
     let mut cursor = pin.changelog_receipts_v3(lineage, from).unwrap();
@@ -1123,7 +1123,7 @@ fn a_follower_store_past_p_or_on_another_lineage_is_refused_by_prepare_and_commi
     assert!(past.sequence() > built.predecessor.sequence());
     let store = open_follower_applier(&layout.follower);
     let follower = layout.follower_stage(built.predecessor, &store);
-    assert_eq!(store.durable_history().unwrap().tail(), past);
+    assert_eq!(store.journal_tail_history().unwrap().tail(), past);
     let before = stage_state(&follower);
     assert!(
         follower
@@ -1185,7 +1185,7 @@ fn a_committed_follower_marker_survives_publication_and_the_startup_sweeps() {
     discard_follower_online_migration_stage(&layout.follower, harness_operation())
         .expect("discard the stage");
     let reopened = open_follower_applier(&layout.follower);
-    assert_eq!(reopened.durable_history().unwrap().tail(), reached);
+    assert_eq!(reopened.journal_tail_history().unwrap().tail(), reached);
     // The cutover commit recorded the acknowledged point with the applied
     // one, so the swap needs no second transaction (ADR-0415 decision 3).
     assert_eq!(reopened.recorded_acknowledgement().unwrap(), Some(reached));
@@ -1399,14 +1399,14 @@ fn a_follower_stage_is_refused_with_another_followers_store_at_the_same_p() {
     copy_store_files(&layout.follower, &other_store_path);
     let other_store = open_follower_applier(&other_store_path);
     assert_eq!(
-        other_store.durable_history().unwrap().tail(),
+        other_store.journal_tail_history().unwrap().tail(),
         built.predecessor
     );
 
     let store = open_follower_applier(&layout.follower);
     let follower = layout.follower_stage(built.predecessor, &store);
     assert_eq!(
-        other_store.durable_history().unwrap().lineage(),
+        other_store.journal_tail_history().unwrap().lineage(),
         follower.stage_v3_history().unwrap().unwrap().lineage()
     );
     let prepared = marker(&composed, 1, &follower);

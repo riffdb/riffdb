@@ -635,7 +635,16 @@ impl RedbStore {
             )?;
         }
         if open_mode.is_follower() {
-            follower::validate_open(&database, path, journal_media.as_ref())?;
+            if open_mode.is_offline_scrub() {
+                follower::validate_offline_scrub_open(&database, path, journal_media.as_ref())?;
+            } else {
+                follower::validate_open(
+                    &database,
+                    path,
+                    journal_media.as_ref(),
+                    application_commit_profile,
+                )?;
+            }
         }
         let command_segment_preparation =
             crate::command_segment_preparation::CommandSegmentPreparationPool::new(

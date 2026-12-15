@@ -353,7 +353,7 @@ fn open_successor_and_complete(layout: &Layout, predecessor: ChangelogHistoryPoi
     let composed = sidecar(&maintenance).cutover().clone();
     let lineage = {
         let applier = super::online_cutover_compose_commit::open_follower_applier(&layout.follower);
-        applier.durable_history().unwrap().lineage()
+        applier.journal_tail_history().unwrap().lineage()
     };
     let ports = open_operational_standard(&layout.database, primary_database_id());
     let shared = ports.shared_ports();

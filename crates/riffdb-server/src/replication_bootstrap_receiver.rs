@@ -37,6 +37,8 @@ const LIFETIME: Duration = Duration::from_secs(15 * 60);
 pub struct BootstrapReceiverJobs {
     capacity: Arc<Semaphore>,
     repository: Option<RedbBootstrapReceiverRepository>,
+    commit_profile: riffdb_storage_redb::RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
 }
 impl Default for BootstrapReceiverJobs {
     fn default() -> Self {
@@ -58,6 +60,8 @@ impl BootstrapReceiverJobs {
         Self {
             capacity: Arc::new(Semaphore::new(1)),
             repository: None,
+            commit_profile: riffdb_storage_redb::RedbCommitProfile::Standard,
+            extent_profile: riffdb_storage_redb::JournalExtentProfile::Standard,
         }
     }
 
@@ -68,7 +72,22 @@ impl BootstrapReceiverJobs {
         Self {
             capacity: Arc::new(Semaphore::new(1)),
             repository: Some(repository),
+            commit_profile: riffdb_storage_redb::RedbCommitProfile::Standard,
+            extent_profile: riffdb_storage_redb::JournalExtentProfile::Standard,
         }
+    }
+
+    /// Configures the follower's commit and journal extent profiles (`ADR-0422`
+    /// decisions 1 and 2).
+    #[must_use]
+    pub const fn with_storage_profiles(
+        mut self,
+        commit_profile: riffdb_storage_redb::RedbCommitProfile,
+        extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    ) -> Self {
+        self.commit_profile = commit_profile;
+        self.extent_profile = extent_profile;
+        self
     }
 
     /// Creates a new private transfer after admission; existing paths refuse.
@@ -118,6 +137,8 @@ impl BootstrapReceiverJobs {
             owner: Some(owner),
             requested: None,
             stated: None,
+            commit_profile: self.commit_profile,
+            extent_profile: self.extent_profile,
         })
     }
 }
@@ -184,6 +205,8 @@ pub struct BootstrapReceiverTransferJob {
     /// one: a rebuild swaps in only while the vote maps to its epoch
     /// (ADR-0410 Amendment 6 decision 5). Never persisted.
     stated: Option<riffdb_storage_api::ChangelogLineageV3>,
+    commit_profile: riffdb_storage_redb::RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
 }
 impl BootstrapReceiverTransferJob {
     /// Last durable page boundary, never a source acknowledgement.
@@ -236,6 +259,8 @@ impl BootstrapReceiverTransferJob {
             rebuilding: None,
             suffix_receipt: None,
             rebuilding_primary: false,
+            commit_profile: self.commit_profile,
+            extent_profile: self.extent_profile,
         })
     }
     /// Transfers complete durable pages into a private physical candidate. Resume
@@ -272,6 +297,8 @@ impl BootstrapReceiverTransferJob {
             rebuilding: None,
             suffix_receipt: None,
             rebuilding_primary: false,
+            commit_profile: self.commit_profile,
+            extent_profile: self.extent_profile,
         })
     }
 }
@@ -304,6 +331,8 @@ pub struct BootstrapReceiverBuildJob {
         riffdb_storage_api::ChangelogHistoryPointV3,
         riffdb_storage_api::ChangelogHistoryPointV3,
     )>,
+    commit_profile: riffdb_storage_redb::RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
 }
 
 /// Whether a store whose history is `old`, past the fork point of `new`'s
@@ -486,6 +515,8 @@ impl BootstrapReceiverBuildJob {
         let rebuilding_primary = self.rebuilding_primary;
         let receipt = self.suffix_receipt;
         let stated = self.stated;
+        let commit_profile = self.commit_profile;
+        let extent_profile = self.extent_profile;
         let returned = run_step(owner, move |state, cancellation| {
             let Build::Ready(candidate) = state else {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
@@ -553,7 +584,12 @@ impl BootstrapReceiverBuildJob {
                 }
             };
             check_cancel(cancellation)?;
-            let applier = published.activate_cancellable(inputs, Arc::clone(cancellation))?;
+            let applier = published.activate_with_profiles_cancellable(
+                inputs,
+                commit_profile,
+                extent_profile,
+                Arc::clone(cancellation),
+            )?;
             Ok((applier, manifest))
         })
         .await?;

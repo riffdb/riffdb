@@ -89,7 +89,7 @@ async fn receiver_job_resumes_real_pages_and_construction_before_checked_publica
     assert!(!live.exists());
     let mut applier = build.publish_and_activate(live.clone()).await.unwrap();
     assert_eq!(
-        applier.durable_history().unwrap(),
+        applier.journal_tail_history().unwrap(),
         manifest.fence().history()
     );
     assert!(riffdb_storage_redb::RedbFollowerStore::open(&live).is_err());
@@ -99,7 +99,10 @@ async fn receiver_job_resumes_real_pages_and_construction_before_checked_publica
         .attach_replication_bootstrap_v3(manifest, acknowledged)
         .unwrap();
     drop(applier);
-    assert!(!root.join("live.redb.riffjournal").exists());
+    // ADR-0422 decision 8: Standard bootstrap installs the archive with an
+    // empty follower journal anchored at its fence (and no pending checkpoint).
+    assert!(root.join("live.redb.riffjournal").exists());
+    assert!(!root.join("live.redb.riffjournal.checkpoint").exists());
     let flag = Arc::new(AtomicBool::new(false));
     let mut session = riffdb_storage_redb::RedbFollowerStore::open(&live)
         .unwrap()
@@ -120,7 +123,7 @@ async fn receiver_job_resumes_real_pages_and_construction_before_checked_publica
     assert!(crate::startup::open_redb_follower_startup_cancellable(&live, inputs(), flag).is_err());
     let reopened = crate::startup::open_redb_follower_startup(&live, inputs()).unwrap();
     assert_eq!(
-        reopened.applier.durable_history().unwrap(),
+        reopened.applier.journal_tail_history().unwrap(),
         manifest.fence().history()
     );
     drop(reopened);

@@ -21,7 +21,7 @@ use riffdb_storage_api::{
 };
 
 use crate::{
-    changelog_v3_write::{check_predecessor, value_error},
+    changelog_v3_write::value_error,
     error::{codec_error, storage_error},
     keys::encode_application_sequence_key,
 };
@@ -122,6 +122,14 @@ pub(crate) fn validate_received_prefixes(
     tables: &std::collections::BTreeSet<&'static str>,
     receipt: &AuthoritativeTransactionV3,
 ) -> Result<(), StorageError> {
+    validate_received_prefixes_on_view(transaction, tables, receipt)
+}
+
+pub(crate) fn validate_received_prefixes_on_view(
+    view: &dyn crate::follower_validation_view::AuthoritativeReadView,
+    tables: &std::collections::BTreeSet<&'static str>,
+    receipt: &AuthoritativeTransactionV3,
+) -> Result<(), StorageError> {
     // Retention can re-encode an old segment without advancing its commands.
     // Its retained prefix frontiers belong to the original command receipt,
     // not the administrative transaction that rewrites the segment.
@@ -184,17 +192,17 @@ pub(crate) fn validate_received_prefixes(
         .flat_map(|segment| segment.commands())
         .map(|command| command.prefix_evidence().ok_or_else(corrupt))
         .collect::<Result<Vec<_>, _>>()?;
-    validate_independent_prefixes(transaction, tables, &evidence, receipt)?;
+    validate_independent_prefixes(view, tables, &evidence, receipt)?;
     if !tables.contains(N::ContractBundles.table()) {
         return Err(corrupt());
     }
-    catalog::validate_received_catalog_images(
-        transaction,
+    catalog::validate_received_catalog_images_on_view(
+        view,
         tables,
         segments.iter().flat_map(|segment| segment.commands()),
     )?;
-    predecessor::validate_commands(
-        transaction,
+    predecessor::validate_commands_on_view(
+        view,
         tables,
         segments.iter().flat_map(|segment| segment.commands()),
     )
@@ -203,7 +211,7 @@ pub(crate) fn validate_received_prefixes(
 fn validate_independent_prefixes<
     P: std::borrow::Borrow<riffdb_storage_api::CommandPrefixEvidenceV1>,
 >(
-    transaction: &WriteTransaction,
+    view: &dyn crate::follower_validation_view::AuthoritativeReadView,
     tables: &std::collections::BTreeSet<&'static str>,
     evidence: &[P],
     receipt: &AuthoritativeTransactionV3,
@@ -214,7 +222,7 @@ fn validate_independent_prefixes<
         }
         // Includes keys with no net mutation in the receipt. Merely checking
         // the receipt's preconditions would leave these false histories hidden.
-        check_predecessor(transaction, first)?;
+        crate::follower_validation_view::check_predecessor_on_view(view, first)?;
     }
     Ok(())
 }

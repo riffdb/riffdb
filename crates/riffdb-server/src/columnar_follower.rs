@@ -121,7 +121,7 @@ impl FollowerColumnarRuntime {
                 // is published yet so columnar starts empty and rebinds once
                 // `CutoverHeld` publishes the successor view.
                 let history = reads
-                    .durable_history()
+                    .journal_tail_history()
                     .ok_or_else(ColumnarRegistrationError::synchronization)?;
                 (Vec::new(), history.lineage())
             }

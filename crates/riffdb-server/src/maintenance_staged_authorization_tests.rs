@@ -220,7 +220,10 @@ async fn staged_authorization_case(approval_required: bool) {
     drop(granted);
     receiver.close().await.unwrap();
     let startup = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-    assert_eq!(startup.applier.durable_history().unwrap(), revoked_history);
+    assert_eq!(
+        startup.applier.journal_tail_history().unwrap(),
+        revoked_history
+    );
     let (_, snapshot) = startup.applier.capture_read_snapshot().unwrap();
     assert!(authorize(snapshot, database).is_err());
     startup.applier.close().unwrap();

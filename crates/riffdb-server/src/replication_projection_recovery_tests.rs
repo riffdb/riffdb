@@ -312,6 +312,7 @@ fn exercise_recovery(crash: Option<&str>, mode: ReplayMode) {
                     let Some(position) = receiver.advance(&peer).await.unwrap() else {
                         break;
                     };
+                    receiver.drain_and_publish_for_test().await.unwrap();
                     let view = readers.changed().await.unwrap();
                     if view
                         .snapshot()
@@ -375,7 +376,7 @@ fn exercise_recovery(crash: Option<&str>, mode: ReplayMode) {
         // ADR-0248: do not pin stored control findings. Catch-up is proved by
         // derived rows matching the source, then a clean follower startup.
         let checked = crate::startup::open_redb_follower_startup(&target, inputs()).unwrap();
-        assert_eq!(checked.applier.durable_history().unwrap(), history);
+        assert_eq!(checked.applier.journal_tail_history().unwrap(), history);
         assert_eq!(
             checked.applier.read_apply_snapshot(&rows_request).unwrap(),
             source_rows
@@ -415,6 +416,12 @@ fn exercise_recovery(crash: Option<&str>, mode: ReplayMode) {
         }
         let changes = tail.plan(&decoded).unwrap();
         applier.apply_frame(frame.as_bytes()).unwrap();
+        if matches!(
+            mode,
+            ReplayMode::Direct | ReplayMode::Rebuild | ReplayMode::Snapshots
+        ) {
+            applier.drain_journal().unwrap();
+        }
         if matches!(mode, ReplayMode::Snapshots) {
             let (_, snapshot) = applier.capture_read_snapshot().unwrap();
             if snapshot.read_apply_snapshot(&rows_request).unwrap() != source_rows {
@@ -441,7 +448,7 @@ fn exercise_recovery(crash: Option<&str>, mode: ReplayMode) {
             applier.read_apply_snapshot(&rows_request).unwrap(),
             source_rows
         );
-        assert_eq!(applier.durable_history().unwrap(), history);
+        assert_eq!(applier.journal_tail_history().unwrap(), history);
         if let Some(initial) = initial_snapshot {
             assert_eq!(
                 initial
@@ -487,7 +494,7 @@ fn exercise_recovery(crash: Option<&str>, mode: ReplayMode) {
         // source's rebuild-candidate generation to exist on the follower.
         return;
     }
-    assert_eq!(applier.durable_history().unwrap(), history);
+    assert_eq!(applier.journal_tail_history().unwrap(), history);
     let empty_request =
         ProjectionApplySnapshotRequest::new(schema.clone(), ProjectionGeneration::first(), vec![])
             .unwrap();
@@ -512,7 +519,7 @@ fn exercise_recovery(crash: Option<&str>, mode: ReplayMode) {
         assert_eq!(status.code(), Some(93), "{edge}");
     }
     let checked = crate::startup::open_redb_follower_startup(&target, inputs()).unwrap();
-    assert_eq!(checked.applier.durable_history().unwrap(), history);
+    assert_eq!(checked.applier.journal_tail_history().unwrap(), history);
     assert_eq!(
         checked.applier.read_apply_snapshot(&rows_request).unwrap(),
         source_rows,

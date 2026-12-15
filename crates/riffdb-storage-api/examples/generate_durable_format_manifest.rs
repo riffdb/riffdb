@@ -242,6 +242,9 @@ fn render_fixture_inventory(
         // outbox frames.
         "fixtures/compatibility/journal-frame-v7-outbox-transition-64.hex",
         "fixtures/compatibility/journal-frame-v7-outbox-success-and-claim.hex",
+        // `ADR-0422` decision 2: the frozen follower ReceivedReceipts (kind 8,
+        // version 8) journal frame.
+        "fixtures/compatibility/journal-frame-v8-received-receipts.hex",
         // `ADR-0420` decision 10 and Amendment 1: the pending-outbox index rows
         // and the prune frame with locator and pending-outbox deletes.
         "fixtures/compatibility/outbox-pending-v1.hex",

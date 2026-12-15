@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 /// Frame-bounded catalog change. Projection list and catch-up target come from
 /// the active catalog and the follower's own durable frontier (ADR-0248), not
 /// from replicated ProjectionFrontier mutations.
+#[derive(Clone, Copy)]
 pub(super) struct ProjectionTailChanges {
     catalog_changed: bool,
 }
@@ -21,6 +22,10 @@ impl ProjectionTailChanges {
         Self {
             catalog_changed: true,
         }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.catalog_changed |= other.catalog_changed;
     }
 }
 
@@ -121,7 +126,7 @@ impl FollowerProjectionTail {
             }
         }
         let head = owner
-            .durable_history()?
+            .materialized_history()?
             .tail()
             .frontier()
             .application()

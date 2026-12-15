@@ -1,6 +1,8 @@
 //! Separate follower construction and the sole frame-transaction owner.
 //! No application, administration, journal, or maintenance writer is released.
 
+#[path = "store_follower_journal.rs"]
+pub(super) mod journal;
 #[path = "store_follower_projection.rs"]
 mod projection;
 #[path = "store_follower_recovery.rs"]
@@ -53,8 +55,35 @@ impl RedbFollowerStore {
     /// unsupported-format refusal and no marker is advanced. Creation and
     /// offline staged bootstrap have separate owners; this never initializes
     /// or repairs missing replication metadata, replays a source journal, or
-    /// promotes.
+    /// promotes. Uses the production `Standard` commit and extent profiles.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with_profile_and_extent_profile(
+            path,
+            RedbCommitProfile::Standard,
+            crate::journal::JournalExtentProfile::Standard,
+        )
+    }
+
+    /// Opens an already attached follower with an explicit commit profile and
+    /// the standard journal extent profile.
+    pub fn open_with_commit_profile(
+        path: impl AsRef<Path>,
+        commit_profile: RedbCommitProfile,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_profile_and_extent_profile(
+            path,
+            commit_profile,
+            crate::journal::JournalExtentProfile::Standard,
+        )
+    }
+
+    /// Opens an already attached follower with explicit commit and journal
+    /// extent profiles (`ADR-0422` decision 1 and decision 2).
+    pub fn open_with_profile_and_extent_profile(
+        path: impl AsRef<Path>,
+        commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
+    ) -> Result<Self, StorageError> {
         let path = path.as_ref();
         crate::complete_interrupted_follower_online_migration_cutover_if_needed(path)?;
         let preflight =
@@ -70,6 +99,8 @@ impl RedbFollowerStore {
             path,
             namespace,
             backend,
+            commit_profile,
+            extent_profile,
             engine_open::EngineRepairPolicy::Recover,
         )
     }
@@ -83,7 +114,13 @@ impl RedbFollowerStore {
             return Err(storage_error(StorageErrorKind::IncompatibleFormat));
         }
         let namespace = crate::maintenance::FollowerNamespace::open(path)?;
-        Self::open_with_namespace(path, namespace, engine_open::EngineRepairPolicy::Refuse)
+        Self::open_with_namespace(
+            path,
+            namespace,
+            RedbCommitProfile::Hardened,
+            crate::journal::JournalExtentProfile::Standard,
+            engine_open::EngineRepairPolicy::Refuse,
+        )
     }
 
     pub(crate) fn from_owned_archive_preparation(
@@ -105,34 +142,53 @@ impl RedbFollowerStore {
     pub(crate) fn open_with_failed_namespace_sync(path: &Path) -> Result<Self, StorageError> {
         let mut namespace = crate::maintenance::FollowerNamespace::open(path)?;
         namespace.fail_directory_sync();
-        Self::open_with_namespace(path, namespace, engine_open::EngineRepairPolicy::Recover)
+        Self::open_with_namespace(
+            path,
+            namespace,
+            RedbCommitProfile::Standard,
+            crate::journal::JournalExtentProfile::Standard,
+            engine_open::EngineRepairPolicy::Recover,
+        )
     }
 
     fn open_with_namespace(
         path: &Path,
         namespace: crate::maintenance::FollowerNamespace,
+        commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
         repair_policy: engine_open::EngineRepairPolicy,
     ) -> Result<Self, StorageError> {
         let backend = namespace.backend()?;
-        Self::open_with_namespace_and_backend(path, namespace, backend, repair_policy)
+        Self::open_with_namespace_and_backend(
+            path,
+            namespace,
+            backend,
+            commit_profile,
+            extent_profile,
+            repair_policy,
+        )
     }
 
     fn open_with_namespace_and_backend(
         path: &Path,
         namespace: crate::maintenance::FollowerNamespace,
         backend: redb::backends::FileBackend,
+        commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
         repair_policy: engine_open::EngineRepairPolicy,
     ) -> Result<Self, StorageError> {
-        let store = RedbStore::open_after_format_preflight_with_repair_policy(
+        let store = RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
             OpenMode::Follower,
             path,
-            RedbCommitProfile::Hardened,
+            commit_profile,
+            extent_profile,
             None,
             default_changelog_port(),
             None,
             Some(Box::new(backend)),
             Arc::new(RealJournalMedia),
             repair_policy,
+            None,
         )?;
         Self::finish_with_namespace(store, namespace)
     }
@@ -144,12 +200,59 @@ impl RedbFollowerStore {
         // The actual engine lock remains held during both syncs. A publisher's
         // lost/failed final sync can never be mistaken for a durable pathname.
         namespace.synchronize()?;
+        if store.shared.open_mode == OpenMode::Follower
+            && store.shared.application_commit_profile == RedbCommitProfile::Standard
+        {
+            journal::recover_follower_durability_journal(&store.shared)?;
+            store.cache_verified_retention_watermark()?;
+            store.shared.open_deferred_rows()?;
+        }
         *store
             .shared
             .follower_namespace
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))? = Some(namespace);
         Ok(Self(store))
+    }
+
+    pub(crate) fn materialize_journal_if_present(path: &Path) -> Result<(), StorageError> {
+        journal::materialize_follower_journal_if_present(path)
+    }
+
+    pub(crate) fn advance_journal_anchor_after_promotion(
+        path: &Path,
+        promoted: ChangelogHistoryStateV3,
+    ) -> Result<(), StorageError> {
+        journal::advance_follower_journal_anchor_after_promotion(path, promoted)
+    }
+
+    pub(crate) fn reanchor_journal_after_crossing(
+        path: &Path,
+        anchor: ChangelogHistoryStateV3,
+        extent_profile: Option<crate::journal::JournalExtentProfile>,
+    ) -> Result<(), StorageError> {
+        journal::reanchor_follower_journal_after_crossing(path, anchor, extent_profile)
+    }
+
+    pub(crate) fn verify_journal_empty_at_frontier(
+        path: &Path,
+        history: ChangelogHistoryStateV3,
+    ) -> Result<(), StorageError> {
+        journal::verify_journal_empty_at_frontier(path, history)
+    }
+
+    pub(crate) fn reconcile_journal_empty_at_or_before_frontier(
+        path: &Path,
+        history: ChangelogHistoryStateV3,
+    ) -> Result<(), StorageError> {
+        journal::reconcile_journal_empty_at_or_before_frontier(path, history)
+    }
+
+    pub(crate) fn journal_tail_history_from_disk(
+        path: &Path,
+        redb_history: ChangelogHistoryStateV3,
+    ) -> Result<ChangelogHistoryStateV3, StorageError> {
+        journal::journal_tail_history_from_disk(path, redb_history)
     }
 }
 
@@ -168,6 +271,25 @@ pub(crate) fn validate_open(
     database: &impl ReadableDatabase,
     path: &Path,
     media: &dyn JournalMedia,
+    commit_profile: RedbCommitProfile,
+) -> Result<(), StorageError> {
+    validate_open_inner(database, path, media, false, commit_profile)
+}
+
+pub(crate) fn validate_offline_scrub_open(
+    database: &impl ReadableDatabase,
+    path: &Path,
+    media: &dyn JournalMedia,
+) -> Result<(), StorageError> {
+    validate_open_inner(database, path, media, true, RedbCommitProfile::Hardened)
+}
+
+fn validate_open_inner(
+    database: &impl ReadableDatabase,
+    path: &Path,
+    media: &dyn JournalMedia,
+    offline_scrub: bool,
+    commit_profile: RedbCommitProfile,
 ) -> Result<(), StorageError> {
     let read = database.begin_read().map_err(transaction_error)?;
     // The physical schema is shared; source-only populations are not.
@@ -193,18 +315,26 @@ pub(crate) fn validate_open(
     )? {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
-    // Followers commit frames directly. A source suffix cannot be replayed or
-    // discarded as part of this open: bootstrap must publish a complete engine.
-    for journal in [
-        crate::journal::journal_path(path),
-        crate::journal::checkpoint_journal_path(path),
-        crate::journal::spare_journal_path(path),
-    ] {
-        if media
-            .try_exists(&journal)
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-        {
-            return Err(storage_error(StorageErrorKind::CorruptData));
+    // Under Hardened (and private archive validation), followers keep no
+    // journal. Under Standard, follower journal sidecars carrying
+    // `ReceivedReceipts` frames are recovered immediately after open
+    // (ADR-0422 decisions 1 and 6), where any source journal frame is refused.
+    // Offline integrity scrubs (`OfflineFollower`) permit an empty anchored
+    // Standard follower extent and refuse any unmaterialized or source journal.
+    if offline_scrub {
+        journal::verify_journal_empty_at_frontier_with_media(media, path, history)?;
+    } else if commit_profile == RedbCommitProfile::Hardened {
+        for journal in [
+            crate::journal::journal_path(path),
+            crate::journal::checkpoint_journal_path(path),
+            crate::journal::spare_journal_path(path),
+        ] {
+            if media
+                .try_exists(&journal)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+            {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
         }
     }
     Ok(())
@@ -245,13 +375,14 @@ impl RedbDormantPorts {
     }
 }
 
-/// Sole, move-only follower writer. One batch of complete received frames is
-/// one hardened Immediate transaction; cancellation or an error cannot
-/// publish a partial prefix or a partly applied batch.
-/// The in-memory frame chain is connection-local; durable receipt hashes bind
-/// the shared history across reconnects. Any apply failure fences this handle.
+/// Sole, move-only follower writer. Under `Standard` (`ADR-0422`), one batch
+/// of complete received frames is checked against the composite view and synced
+/// in the follower's journal, then materialized into redb by in-place
+/// checkpoints. Under `Hardened` (`ADR-0415`), one batch is one immediate redb
+/// transaction. Any failure aborts the whole batch and fuses this handle.
 pub struct RedbFollowerApplier {
     pub(super) shared: Arc<SharedRedb>,
+    journal: Option<journal::FollowerJournalRuntime>,
     prior_frame_hash: [u8; 32],
     last_frame_hash: Option<[u8; 32]>,
     failed: bool,
@@ -276,7 +407,7 @@ impl RedbFollowerApplier {
         &mut self,
         repository: &crate::RedbBootstrapReceiverRepository,
     ) -> Result<(), StorageError> {
-        let history = self.durable_history()?;
+        let history = self.journal_tail_history()?;
         let mut namespace = self
             .shared
             .follower_namespace
@@ -416,18 +547,36 @@ impl RedbFollowerApplier {
             history.lineage().history_incarnation(),
         )?;
         drop(read);
+        let journal = if shared.application_commit_profile == RedbCommitProfile::Standard {
+            Some(journal::FollowerJournalRuntime::open(
+                Arc::clone(&shared),
+                history,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             shared,
+            journal,
             prior_frame_hash: history.tail().history_hash(),
             last_frame_hash: None,
             failed: false,
         })
     }
 
-    /// Locally durable applied position, without claiming an upstream
-    /// acknowledgement or serving readiness. Fenced handles release no progress.
-    pub fn durable_position(&self) -> Result<ChangelogHistoryPointV3, StorageError> {
-        Ok(self.durable_history()?.tail())
+    /// ADR-0422 decision 4: synced journal tail position (or materialized redb
+    /// position under `Hardened`). Acknowledgements, frontier reports, resume
+    /// handshakes, vote-mapped frozen frontiers, and bootstrap fences read only
+    /// this point.
+    pub fn journal_tail_position(&self) -> Result<ChangelogHistoryPointV3, StorageError> {
+        Ok(self.journal_tail_history()?.tail())
+    }
+
+    /// ADR-0422 decision 4: materialized redb position. Follower reads, causal
+    /// waits (`REP-004`), projection replay, and read-view publication read
+    /// only this point.
+    pub fn materialized_position(&self) -> Result<ChangelogHistoryPointV3, StorageError> {
+        Ok(self.materialized_history()?.tail())
     }
 
     pub(crate) fn verify_database_file(&self, file: &std::fs::File) -> Result<(), StorageError> {
@@ -441,10 +590,84 @@ impl RedbFollowerApplier {
             .verify_database_file(file)
     }
 
-    /// Exact durable lineage and applied history roots for startup/handshake
-    /// binding. This does not grant source allocation or retention authority.
-    pub fn durable_history(&self) -> Result<ChangelogHistoryStateV3, StorageError> {
+    /// ADR-0422 decision 4: exact lineage and synced journal tail history roots.
+    pub fn journal_tail_history(&self) -> Result<ChangelogHistoryStateV3, StorageError> {
         self.ensure_live()?;
+        if let Some(ref journal) = self.journal {
+            return journal.journal_tail_history();
+        }
+        self.read_redb_history()
+    }
+
+    /// ADR-0422 decision 4: exact lineage and materialized redb history roots.
+    pub fn materialized_history(&self) -> Result<ChangelogHistoryStateV3, StorageError> {
+        self.ensure_live()?;
+        if let Some(ref journal) = self.journal {
+            return journal.materialized_history();
+        }
+        self.read_redb_history()
+    }
+
+    /// Registers a wakeup callback invoked whenever an in-place follower
+    /// checkpoint commits to redb.
+    pub fn set_materialized_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(ref journal) = self.journal {
+            journal.set_materialized_waker(waker);
+        }
+    }
+
+    /// Monotonic version counter that advances on each materialization into redb.
+    pub fn materialized_version(&self) -> u64 {
+        if let Some(ref journal) = self.journal {
+            journal.materialized_version()
+        } else {
+            self.shared.durable_commit_epoch()
+        }
+    }
+
+    /// Blocks up to `timeout` waiting for `materialized_version()` to advance
+    /// past `since`.
+    pub fn wait_materialized_change(&self, since: u64, timeout: std::time::Duration) -> u64 {
+        if let Some(ref journal) = self.journal {
+            journal.wait_materialized_change(since, timeout)
+        } else {
+            self.shared.durable_commit_epoch()
+        }
+    }
+
+    /// Configured commit profile of this follower applier (`Standard` or `Hardened`).
+    #[must_use]
+    pub fn commit_profile(&self) -> RedbCommitProfile {
+        self.shared.application_commit_profile
+    }
+
+    /// Configured journal extent profile of this follower applier (`Standard` or `Compact`).
+    #[must_use]
+    pub fn extent_profile(&self) -> crate::journal::JournalExtentProfile {
+        self.shared.extent_profile
+    }
+
+    /// Maximum logical journal frame size admitted under this follower's profile,
+    /// or `None` under `Hardened` (which keeps no journal).
+    #[must_use]
+    pub fn journal_max_frame_bytes(&self) -> Option<usize> {
+        self.journal
+            .as_ref()
+            .map(|_| self.shared.extent_profile.max_frame_bytes())
+    }
+
+    /// Blocks until every frame synced in the follower's journal has been
+    /// materialized into redb (`ADR-0422` decisions 7 and 8). No-op on Hardened.
+    pub fn drain_journal(&mut self) -> Result<ChangelogHistoryStateV3, StorageError> {
+        self.ensure_live()?;
+        if let Some(ref mut journal) = self.journal {
+            journal.drain_journal()
+        } else {
+            self.read_redb_history()
+        }
+    }
+
+    fn read_redb_history(&self) -> Result<ChangelogHistoryStateV3, StorageError> {
         let read = self
             .shared
             .database
@@ -460,10 +683,10 @@ impl RedbFollowerApplier {
         Ok(history)
     }
 
-    /// Starts a new frame chain at the exact durable receipt position used in
-    /// the next authenticated source handshake. No local receipt is allocated.
+    /// Starts a new frame chain at the exact durable journal tail position used
+    /// in the next authenticated source handshake. No local receipt is allocated.
     pub fn resume_stream(&mut self) -> Result<ChangelogHistoryPointV3, StorageError> {
-        let position = self.durable_position()?;
+        let position = self.journal_tail_position()?;
         self.prior_frame_hash = position.history_hash();
         self.last_frame_hash = None;
         Ok(position)
@@ -559,6 +782,42 @@ impl RedbFollowerApplier {
     }
 
     fn apply_inner(&mut self, frames: &[&[u8]]) -> Result<ChangelogHistoryPointV3, StorageError> {
+        if self.journal.is_some() {
+            let decoded = Self::decode_batch(frames)?;
+            let outcome = self
+                .journal
+                .as_mut()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
+                .apply_batch(
+                    &decoded,
+                    &mut self.prior_frame_hash,
+                    &mut self.last_frame_hash,
+                )?;
+            match outcome {
+                journal::FollowerJournalApplyOutcome::Synced(covered) => return Ok(covered),
+                journal::FollowerJournalApplyOutcome::NeedsHardenedSingleReceipt => {
+                    // ADR-0422 decision 2: a single receipt larger than the
+                    // follower's journal frame ceiling drains the journal and
+                    // takes the Hardened path alone.
+                    if let Some(ref mut j) = self.journal {
+                        j.drain_journal()?;
+                    }
+                    let covered = self.apply_hardened_inner(frames)?;
+                    let new_history = self.read_redb_history()?;
+                    if let Some(ref mut j) = self.journal {
+                        j.sync_after_hardened_commit(new_history)?;
+                    }
+                    return Ok(covered);
+                }
+            }
+        }
+        self.apply_hardened_inner(frames)
+    }
+
+    fn apply_hardened_inner(
+        &mut self,
+        frames: &[&[u8]],
+    ) -> Result<ChangelogHistoryPointV3, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let decoded = Self::decode_batch(frames)?;
         let _lease = self.shared.mutation_gate.acquire()?;
@@ -777,6 +1036,11 @@ impl RedbFollowerApplier {
         &mut self,
     ) -> Result<ChangelogHistoryPointV3, StorageError> {
         self.ensure_live()?;
+        if self.journal.is_some() {
+            // ADR-0422 decisions 1 and 4: under Standard, the synced journal
+            // tail is already durable; no redb write occurs on reconnect.
+            return self.journal_tail_position();
+        }
         self.failed = true;
         let result = self.acknowledge_inner();
         if result.is_ok() {

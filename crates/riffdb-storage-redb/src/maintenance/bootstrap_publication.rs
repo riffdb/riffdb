@@ -143,7 +143,8 @@ impl RedbValidatedBootstrapCandidate {
         let name = path.file_name().ok_or_else(corrupt)?.to_os_string();
         let marker_path = crate::durable_format_marker_path(path);
         let marker_name = marker_path.file_name().ok_or_else(corrupt)?.to_os_string();
-        if primary.is_none() {
+        let target_exists = parent.regular_file_length(&name)?.is_some();
+        if primary.is_none() && !target_exists {
             reject_source_sidecars(&parent, path)?;
         }
         let mut marker = self
@@ -230,7 +231,7 @@ impl RedbValidatedBootstrapCandidate {
         publication_edge("publication-prepared");
         parent.verify()?;
         self.owner.verify()?;
-        if primary.is_none() {
+        if primary.is_none() && old.is_none() && !same {
             reject_source_sidecars(&parent, path)?;
         }
         let target_matches = if same {
@@ -267,7 +268,10 @@ impl RedbValidatedBootstrapCandidate {
         parent.rename(&marker_temporary, &marker_name)?;
         publication_edge("publication-marker-renamed");
         parent.sync()?;
-        if primary.is_some() {
+        if primary.is_some() || old.is_some() {
+            // ADR-0422 decision 8: a rebootstrap discards the old follower's
+            // journal with the old store (and primary demotion retires source
+            // sidecars).
             retire_primary_sidecars(&parent, path)?;
         }
         let published = RedbPublishedBootstrapCandidate {
@@ -331,9 +335,17 @@ fn lock_target(
         return Err(corrupt());
     }
     let database = read_only_target(&file)?;
-    crate::store::validate_follower_open(&database, path, &crate::media::RealJournalMedia)?;
+    crate::store::validate_follower_open(
+        &database,
+        path,
+        &crate::media::RealJournalMedia,
+        crate::RedbCommitProfile::Standard,
+    )?;
     let read = database.begin_read().map_err(unavailable)?;
-    let old = crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?;
+    let redb_old = crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?;
+    // ADR-0422 decision 8: rebootstrap permission is decided against the
+    // existing follower's journal tail (which also rejects non-follower sidecars).
+    let old = crate::RedbFollowerStore::journal_tail_history_from_disk(path, redb_old)?;
     let new = manifest.fence().history();
     // Within one incarnation the target may be at an earlier epoch: a
     // follower stopped behind a lossless switchover anchor, which keeps the
@@ -396,6 +408,9 @@ fn retire_primary_sidecars(parent: &PinnedDirectory, path: &Path) -> Result<(), 
         crate::journal::journal_path(path),
         crate::journal::checkpoint_journal_path(path),
         crate::journal::spare_journal_path(path),
+        crate::journal::sealing_journal_path(path),
+        crate::journal::recycled_journal_path(path),
+        crate::journal::preparing_spare_journal_path(path),
     ] {
         names.push(sidecar.file_name().ok_or_else(corrupt)?.to_os_string());
     }
@@ -460,6 +475,9 @@ fn reject_source_sidecars(parent: &PinnedDirectory, path: &Path) -> Result<(), S
         crate::journal::journal_path(path),
         crate::journal::checkpoint_journal_path(path),
         crate::journal::spare_journal_path(path),
+        crate::journal::sealing_journal_path(path),
+        crate::journal::recycled_journal_path(path),
+        crate::journal::preparing_spare_journal_path(path),
     ] {
         if parent
             .regular_file_length(sidecar.file_name().ok_or_else(corrupt)?)?

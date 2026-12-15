@@ -1,7 +1,7 @@
 //! Atomic compact export heads and append-only page evidence (ADR-0232).
 
 mod replication;
-pub(crate) use replication::validate_received;
+pub(crate) use replication::{validate_received, validate_received_on_view};
 
 use redb::{ReadTransaction, ReadableTable};
 use riffdb_storage_api::{

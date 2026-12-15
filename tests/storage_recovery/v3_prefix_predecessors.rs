@@ -664,7 +664,7 @@ fn follower_joins_prefix_facts_to_physical_and_intra_group_predecessors() {
                 assert_eq!(applier.apply_frame(&frame).unwrap(), expected);
                 drop(applier);
                 assert_eq!(
-                    open_follower(&path).durable_history().unwrap().tail(),
+                    open_follower(&path).journal_tail_history().unwrap().tail(),
                     expected
                 );
             } else {
@@ -673,11 +673,14 @@ fn follower_joins_prefix_facts_to_physical_and_intra_group_predecessors() {
                     "count {count}, case {case}"
                 );
                 assert!(
-                    applier.durable_history().is_err(),
+                    applier.journal_tail_history().is_err(),
                     "refusal fences the handle"
                 );
                 drop(applier);
-                assert_eq!(open_follower(&path).durable_history().unwrap(), baseline);
+                assert_eq!(
+                    open_follower(&path).journal_tail_history().unwrap(),
+                    baseline
+                );
             }
         }
     }
@@ -858,7 +861,10 @@ fn follower_refuses_invalid_prior_index_even_when_next_command_keeps_its_bytes()
             let mut applier = open_follower(&path);
             assert!(applier.apply_frame(&frame).is_err(), "missing {missing}");
             drop(applier);
-            assert_eq!(open_follower(&path).durable_history().unwrap(), baseline);
+            assert_eq!(
+                open_follower(&path).journal_tail_history().unwrap(),
+                baseline
+            );
         }
     }
 }

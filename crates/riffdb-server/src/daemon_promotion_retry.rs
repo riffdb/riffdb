@@ -71,7 +71,10 @@ pub(super) async fn await_retry(
         .await
         .map_err(|_| DaemonError::MaintenanceDriver)?
         .map_err(DaemonError::MaintenanceStorage)?;
-        let jobs = BootstrapReceiverJobs::from_repository(repository);
+        let jobs = BootstrapReceiverJobs::from_repository(repository).with_storage_profiles(
+            config.redb_commit_profile(),
+            database.limits().extent_profile(),
+        );
         let opened = tokio::select! {
             biased;
             stopped = signal.received() => {

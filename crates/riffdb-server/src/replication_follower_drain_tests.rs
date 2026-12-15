@@ -65,7 +65,7 @@ async fn follower_stop_drains_complete_received_frame_before_engine_release() {
             StorageErrorKind::Unavailable
         );
         let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-        assert_eq!(checked.applier.durable_position().unwrap(), expected);
+        assert_eq!(checked.applier.journal_tail_position().unwrap(), expected);
         let reopened_view = FollowerProjectionTail::default()
             .capture_read_view(&checked.applier)
             .unwrap();
@@ -134,7 +134,7 @@ async fn follower_stop_does_not_hide_a_received_corrupt_frame() {
         crate::runtime_support::RuntimeStopReason::CoordinatorFenced
     );
     let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-    assert_eq!(checked.applier.durable_position().unwrap(), before);
+    assert_eq!(checked.applier.journal_tail_position().unwrap(), before);
 }
 
 struct PendingReceivePeer {
@@ -183,7 +183,7 @@ async fn follower_stop_interrupts_pending_receive_without_inventing_progress() {
     worker.shutdown().await.unwrap();
     assert_eq!(fixture.jobs.capacity.available_permits(), 1);
     let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-    assert_eq!(checked.applier.durable_position().unwrap(), before);
+    assert_eq!(checked.applier.journal_tail_position().unwrap(), before);
 }
 
 #[tokio::test]
@@ -201,7 +201,7 @@ async fn follower_stop_before_first_poll_never_opens_a_source() {
     assert!(peer.requests.lock().unwrap().is_empty());
     assert_eq!(fixture.jobs.capacity.available_permits(), 1);
     let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-    assert_eq!(checked.applier.durable_position().unwrap(), before);
+    assert_eq!(checked.applier.journal_tail_position().unwrap(), before);
 }
 
 struct PendingOpenPeer {
@@ -233,5 +233,5 @@ async fn follower_stop_interrupts_pending_open_without_inventing_progress() {
     worker.shutdown().await.unwrap();
     assert_eq!(fixture.jobs.capacity.available_permits(), 1);
     let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-    assert_eq!(checked.applier.durable_position().unwrap(), before);
+    assert_eq!(checked.applier.journal_tail_position().unwrap(), before);
 }

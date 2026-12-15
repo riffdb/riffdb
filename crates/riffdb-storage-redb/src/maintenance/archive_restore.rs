@@ -327,7 +327,7 @@ impl RedbArchiveRestoreStage {
         cancelled(cancellation)?;
         self.verify()?;
         applier.verify_database_file(&self.file)?;
-        if applier.durable_history()? != self.history {
+        if applier.materialized_history()? != self.history {
             return Err(corrupt());
         }
         for item in self
@@ -338,7 +338,7 @@ impl RedbArchiveRestoreStage {
             cancelled(cancellation)?;
             self.verify()?;
             let (manifest, bytes) = item.map_err(invalid_archive)?;
-            if applier.durable_position()? != manifest.before() {
+            if applier.materialized_position()? != manifest.before() {
                 return Err(corrupt());
             }
             let reconnect = ChangelogFrameV3::decode(&bytes)
@@ -350,7 +350,7 @@ impl RedbArchiveRestoreStage {
                 return Err(corrupt());
             }
             if applier.apply_frame(&bytes)? != manifest.covered()
-                || applier.durable_history()?.lineage() != manifest.lineage()
+                || applier.materialized_history()?.lineage() != manifest.lineage()
             {
                 return Err(corrupt());
             }
@@ -359,7 +359,7 @@ impl RedbArchiveRestoreStage {
         cancelled(cancellation)?;
         self.verify()?;
         applier.verify_database_file(&self.file)?;
-        let history = applier.durable_history()?;
+        let history = applier.materialized_history()?;
         let selected_end = match self.selection.suffix() {
             ArchiveRestoreSuffixV3::Empty => self.selection.backup_fence(),
             ArchiveRestoreSuffixV3::Terminal(terminal) => terminal.covered(),

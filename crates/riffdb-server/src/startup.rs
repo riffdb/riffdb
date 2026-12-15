@@ -814,6 +814,7 @@ impl CheckedRedbFollowerStartup {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn open_redb_follower_startup(
     path: &Path,
     inputs: StartupValidationInputs,
@@ -825,14 +826,35 @@ pub(crate) fn open_redb_follower_startup(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn open_redb_follower_startup_cancellable(
     path: &Path,
     inputs: StartupValidationInputs,
     cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<CheckedRedbFollowerStartup, RedbStartupError> {
+    open_redb_follower_startup_with_profiles_cancellable(
+        path,
+        inputs,
+        RedbCommitProfile::Standard,
+        riffdb_storage_redb::JournalExtentProfile::Standard,
+        cancellation,
+    )
+}
+
+pub(crate) fn open_redb_follower_startup_with_profiles_cancellable(
+    path: &Path,
+    inputs: StartupValidationInputs,
+    commit_profile: RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
+    cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<CheckedRedbFollowerStartup, RedbStartupError> {
     crate::replication_bootstrap::check_cancel(&cancellation)?;
     let store = crate::replication_bootstrap::recover_follower_projections(
-        riffdb_storage_redb::RedbFollowerStore::open(path)?,
+        riffdb_storage_redb::RedbFollowerStore::open_with_profile_and_extent_profile(
+            path,
+            commit_profile,
+            extent_profile,
+        )?,
         inputs.clone(),
         std::sync::Arc::clone(&cancellation),
     )?;
@@ -858,7 +880,7 @@ pub(crate) fn open_redb_follower_startup_cancellable(
             riffdb_storage_redb::sweep_orphaned_follower_online_migration_stages(path, &active_ops);
         // A marker whose store has moved past its P, or whose operation is no
         // longer active, is removed (`ADR-0380` decisions 12 and 16).
-        if let Ok(history) = applier.durable_history() {
+        if let Ok(history) = applier.journal_tail_history() {
             riffdb_storage_redb::sweep_stale_follower_prepared_markers(path, &history, &active_ops)
                 .map_err(RedbStartupError::Storage)?;
         }

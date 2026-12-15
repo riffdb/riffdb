@@ -232,7 +232,7 @@ fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authori
         first
     );
     assert_eq!(applier.local_commit_epoch_for_test(), 1);
-    assert_eq!(applier.durable_history().unwrap(), history);
+    assert_eq!(applier.materialized_history().unwrap(), history);
     let (successor_history, successor) = applier.capture_read_snapshot().unwrap();
     assert_eq!(successor_history, original_history);
     assert!(
@@ -250,7 +250,7 @@ fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authori
         .rebuild_projection_commit(&control, &request(2, 3))
         .unwrap();
     observe(&applier, 2, 3);
-    assert_eq!(applier.durable_history().unwrap(), history);
+    assert_eq!(applier.materialized_history().unwrap(), history);
     assert_eq!(applier.local_commit_epoch_for_test(), 1);
     drop(applier);
     assert_eq!(authority(&path.0), before);

@@ -10,7 +10,7 @@ use crate::{
     layout::{META, META_CLEAN_CLOSE_LIFECYCLE},
     promotion_cutover::{corrupt, decode_control, retirement_of, retirement_receipt},
 };
-use redb::{Durability, ReadableTable};
+use redb::{Durability, ReadableDatabase, ReadableTable};
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, PromotionReceiptEvidenceV1,
     ReplicationPromotionPhaseV1 as Phase, StoredPromotionAdministrationV1 as Record,
@@ -104,23 +104,37 @@ impl RedbMaintenanceStorage {
         evidence: PromotionReceiptEvidenceV1,
         placement: Placement,
     ) -> Result<(Retirement, PromotionRetirementOutcomeV1), StorageError> {
-        // The tail read below must be the store's complete recovered tail.
-        for path in [
-            crate::journal::journal_path(&self.database_file),
-            crate::journal::checkpoint_journal_path(&self.database_file),
-            crate::journal::spare_journal_path(&self.database_file),
-        ] {
-            if path.try_exists().map_err(io_unavailable)? {
-                return Err(storage_error(StorageErrorKind::Unavailable));
-            }
-        }
         let (file, marker) = self.open_promotion_files()?;
         let inspection = InspectionEngine::open(&file)?;
         self.verify_promotion_files(&file, &marker)?;
+        // The tail read below must be the store's complete recovered tail:
+        // permit a Standard promoted follower's empty anchored journal extent,
+        // and refuse any non-empty/unrecovered journal as Unavailable.
+        {
+            let read = inspection.begin_read()?;
+            let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
+            crate::RedbFollowerStore::reconcile_journal_empty_at_or_before_frontier(
+                &self.database_file,
+                history,
+            )
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        }
         let database = inspection.into_writable(&file)?;
-        commit_promotion_retirement(&database, record, evidence, placement, &|| {
-            self.verify_promotion_files(&file, &marker)
-        })
+        let (retirement, outcome) =
+            commit_promotion_retirement(&database, record, evidence, placement, &|| {
+                self.verify_promotion_files(&file, &marker)
+            })?;
+        if matches!(outcome, PromotionRetirementOutcomeV1::Retired) {
+            let read = database.begin_read().map_err(transaction_error)?;
+            if let Some(after) = crate::changelog_v3_roots::read_checkpoint_roots(&read)? {
+                crate::RedbFollowerStore::advance_journal_anchor_after_promotion(
+                    &self.database_file,
+                    after,
+                )?;
+            }
+        }
+        Ok((retirement, outcome))
     }
 }
 

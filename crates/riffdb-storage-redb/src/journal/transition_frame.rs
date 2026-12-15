@@ -523,7 +523,8 @@ impl TransitionFrameShape {
             | JournalFrameKind::ServiceAudit
             | JournalFrameKind::RetentionPrune
             | JournalFrameKind::SourceReclamation
-            | JournalFrameKind::SagaTransition => false,
+            | JournalFrameKind::SagaTransition
+            | JournalFrameKind::ReceivedReceipts => false,
         }
     }
 }

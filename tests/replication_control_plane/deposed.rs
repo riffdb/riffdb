@@ -38,7 +38,7 @@ pub(super) async fn applied_by_both(voters: &Voters, written: u64, deadline: Ins
 pub(super) fn attached_in_incarnation_of(voters: &Voters, id: u64, designee: u64, sequence: u64) {
     let lineage = super::failover::primary_lineage(voters, designee);
     let history = super::oracle::follower(&voters.fixture.database(name(id)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         history.lineage().history_incarnation(),

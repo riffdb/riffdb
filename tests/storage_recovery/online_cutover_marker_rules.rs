@@ -38,7 +38,7 @@ fn a_marker_behind_the_store_is_swept_and_its_stage_is_not_renamed_over_the_stor
     follower
         .prepare_follower_cutover(&store, &[], &prepared)
         .expect("prepare at P");
-    let at_p = store.durable_history().unwrap();
+    let at_p = store.journal_tail_history().unwrap();
     // A store at P keeps a current marker, whether or not it is active.
     assert!(!discard_stale_follower_prepared_marker(&layout.follower, operation, &at_p).unwrap());
     assert_eq!(
@@ -69,7 +69,7 @@ fn a_marker_behind_the_store_is_swept_and_its_stage_is_not_renamed_over_the_stor
     assert_eq!(refused.kind(), StorageErrorKind::InvariantViolation);
     assert!(follower_online_migration_stage_path(&layout.follower, operation).exists());
     let store = open_follower_applier(&layout.follower);
-    let history = store.durable_history().unwrap();
+    let history = store.journal_tail_history().unwrap();
     assert_eq!(
         history.tail(),
         past,
@@ -117,7 +117,7 @@ fn a_marker_of_an_operation_no_longer_active_is_swept_and_a_current_one_is_kept(
     follower
         .prepare_follower_cutover(&store, &[], &marker(&composed, 1, &follower))
         .expect("prepare at P");
-    let history = store.durable_history().unwrap();
+    let history = store.journal_tail_history().unwrap();
     drop(follower.into_ports());
     drop(store);
 

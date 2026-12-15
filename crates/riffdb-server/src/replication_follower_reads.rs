@@ -55,12 +55,22 @@ impl std::fmt::Debug for FollowerReadView {
         f.write_str("FollowerReadView([redacted])")
     }
 }
+/// Atomic observation of the follower's durable journal tail and the validated
+/// source head carried by that exact batch (`ADR-0422` decisions 4 and 5).
+/// Keeping both in one watch slot ensures health and statistics never observe
+/// an advanced journal tail paired with a stale source head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DurableJournalObservation {
+    pub(crate) history: ChangelogHistoryStateV3,
+    pub(crate) source_head: Option<riffdb_service::ReplicationSourceHead>,
+}
+
 /// Cloneable observation only. Publication failure/withdrawal is fail-closed even
 /// if an older immutable pin remains alive in an already admitted request.
 #[derive(Clone)]
 pub struct FollowerReadSnapshots {
     receiver: watch::Receiver<Option<Arc<FollowerReadView>>>,
-    durable: watch::Receiver<Option<ChangelogHistoryStateV3>>,
+    durable: watch::Receiver<Option<DurableJournalObservation>>,
     source_stalled: Arc<AtomicBool>,
 }
 impl FollowerReadSnapshots {
@@ -75,16 +85,21 @@ impl FollowerReadSnapshots {
     pub fn latest(&self) -> Result<Arc<FollowerReadView>, StorageError> {
         self.receiver.borrow().clone().ok_or_else(unavailable)
     }
-    /// The follower's durable received history, which a publication may
-    /// trail: a frame is durable before its projections replay and its view
-    /// publishes, and a cutover pending backfill publishes only its prefix.
-    /// Control-plane frontier reports describe this (ADR-0387 annex 4.1).
-    /// Never a read pin; `None` once publication is withdrawn.
-    pub fn durable_history(&self) -> Option<ChangelogHistoryStateV3> {
+    /// ADR-0422 decision 4: the follower's synced journal tail history, which
+    /// materialized read views may trail. Control-plane frontier reports
+    /// describe this (`ADR-0387` annex 4.1). Never a read pin; `None` once
+    /// publication is withdrawn.
+    pub fn journal_tail_history(&self) -> Option<ChangelogHistoryStateV3> {
         // Before the first frame since start, the published view is the
         // durable state; withdrawal clears both.
-        let durable = *self.durable.borrow();
+        let durable = (*self.durable.borrow()).map(|obs| obs.history);
         durable.or_else(|| self.latest().ok().map(|view| view.history))
+    }
+
+    /// Explicitly recorded atomic `(journal_tail, source_head)` observation
+    /// since start (`None` before any batch or initial view has been recorded).
+    pub(crate) fn recorded_journal_observation(&self) -> Option<DurableJournalObservation> {
+        *self.durable.borrow()
     }
     /// Register before checking a freshness condition; watch retains changes
     /// across cancellation and never requires a polling sleep to avoid lost wakeups.
@@ -213,24 +228,59 @@ impl CapabilityReader for FollowerReadSnapshots {
 pub(super) struct Publication {
     projections: Option<ProjectionPublication>,
     sender: watch::Sender<Option<Arc<FollowerReadView>>>,
-    durable: watch::Sender<Option<ChangelogHistoryStateV3>>,
+    durable: watch::Sender<Option<DurableJournalObservation>>,
     source_stalled: Arc<AtomicBool>,
 }
 
-/// Records the follower's durable history as each frame becomes durable,
-/// ahead of its publication; owned by the receiver's apply step.
+/// Records the follower's durable history and its validated source head
+/// atomically as each batch becomes durable, ahead of its read publication;
+/// owned by the receiver's apply step.
 #[derive(Clone)]
-pub(super) struct DurableHistoryRecorder(watch::Sender<Option<ChangelogHistoryStateV3>>);
+pub(super) struct DurableHistoryRecorder(watch::Sender<Option<DurableJournalObservation>>);
 
 impl DurableHistoryRecorder {
-    /// Keeps the latest durable history: a later point, or the same point
-    /// after an applied epoch step; never an earlier one.
-    pub(super) fn record(&self, history: ChangelogHistoryStateV3) {
+    /// Keeps the latest durable history and its paired validated source head:
+    /// a later point, or the same point after an applied epoch step; never an
+    /// earlier one.
+    pub(super) fn record(
+        &self,
+        history: ChangelogHistoryStateV3,
+        source_head: Option<riffdb_service::ReplicationSourceHead>,
+    ) {
         self.0.send_if_modified(|current| {
-            if current.is_some_and(|current| !succeeds(current, history) || current == history) {
+            if let Some(existing) = current {
+                if !succeeds(existing.history, history) {
+                    return false;
+                }
+                if existing.history == history && existing.source_head == source_head {
+                    return false;
+                }
+            }
+            *current = Some(DurableJournalObservation {
+                history,
+                source_head,
+            });
+            true
+        });
+    }
+
+    /// Seeds or advances durable history from a materialized read view without
+    /// overwriting an existing observation at the same or a later journal tail.
+    fn record_from_published(
+        &self,
+        history: ChangelogHistoryStateV3,
+        source_head: Option<riffdb_service::ReplicationSourceHead>,
+    ) {
+        self.0.send_if_modified(|current| {
+            if let Some(existing) = current
+                && (!succeeds(existing.history, history) || existing.history == history)
+            {
                 return false;
             }
-            *current = Some(history);
+            *current = Some(DurableJournalObservation {
+                history,
+                source_head,
+            });
             true
         });
     }
@@ -331,7 +381,8 @@ impl Publication {
             }
         }
         // A published view is durable; the recorder is usually ahead.
-        self.durable_recorder().record(view.history);
+        self.durable_recorder()
+            .record_from_published(view.history, view.source_head);
         drop(self.sender.send_replace(Some(Arc::new(view))));
         if let Some(projections) = &self.projections {
             for identity in changed {
@@ -447,27 +498,27 @@ mod publication_order_tests {
         let publication = Publication::new();
         let reads = publication.readers();
         let recorder = publication.durable_recorder();
-        assert_eq!(reads.durable_history(), None);
-        recorder.record(history(1, 1, 5));
+        assert_eq!(reads.journal_tail_history(), None);
+        recorder.record(history(1, 1, 5), None);
         assert_eq!(
-            reads.durable_history(),
+            reads.journal_tail_history(),
             Some(history(1, 1, 5)),
             "trails publication"
         );
-        recorder.record(history(1, 1, 4));
+        recorder.record(history(1, 1, 4), None);
         assert_eq!(
-            reads.durable_history(),
+            reads.journal_tail_history(),
             Some(history(1, 1, 5)),
             "never back"
         );
-        recorder.record(history(1, 2, 6));
+        recorder.record(history(1, 2, 6), None);
         assert_eq!(
-            reads.durable_history(),
+            reads.journal_tail_history(),
             Some(history(1, 2, 6)),
             "after a step"
         );
         publication.withdraw();
-        assert_eq!(reads.durable_history(), None);
+        assert_eq!(reads.journal_tail_history(), None);
     }
 
     fn a_view_after_an_epoch_step_succeeds_the_view_before_it_inner() {

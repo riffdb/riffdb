@@ -210,7 +210,7 @@ async fn continuous_receiver_attaches_after_local_ack_and_reconnects_without_idl
     receiver.close().await.unwrap();
     assert_eq!(fixture.jobs.capacity.available_permits(), 1);
     let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-    assert_eq!(reopened.applier.durable_position().unwrap(), applied);
+    assert_eq!(reopened.applier.journal_tail_position().unwrap(), applied);
 }
 
 /// CPC-006 and decision 6a: once its persisted vote maps above the stream's
@@ -264,7 +264,7 @@ async fn a_member_refuses_frames_and_acknowledgements_of_an_epoch_below_its_vote
     receiver.close().await.unwrap();
     let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
     assert_eq!(
-        reopened.applier.durable_position().unwrap(),
+        reopened.applier.journal_tail_position().unwrap(),
         applied,
         "frames durable before the vote stay; none after it is applied"
     );
@@ -368,7 +368,7 @@ async fn continuous_receiver_cancellation_recovers_a_lost_attachment_reply_from_
             .as_ref()
             .unwrap()
             .value
-            .durable_position()
+            .journal_tail_position()
             .unwrap(),
         fixture.manifest.fence().history().tail()
     );
@@ -465,7 +465,7 @@ async fn continuous_receiver_wrong_phase_or_corrupt_frame_fuses_without_advancin
         assert_eq!(fixture.jobs.capacity.available_permits(), 1);
         let opened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
         assert_eq!(
-            opened.applier.durable_position().unwrap(),
+            opened.applier.journal_tail_position().unwrap(),
             fixture.manifest.fence().history().tail()
         );
     }
@@ -587,7 +587,7 @@ async fn continuous_receiver_refuses_a_reserved_catalog_frame_as_an_unsupported_
         drop(current);
         let opened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
         assert_eq!(
-            opened.applier.durable_position().unwrap(),
+            opened.applier.journal_tail_position().unwrap(),
             fixture.manifest.fence().history().tail(),
             "a refused frame applies nothing"
         );
@@ -679,7 +679,7 @@ async fn continuous_receiver_cancelled_blocking_apply_retains_the_sole_writer_un
             .as_ref()
             .unwrap()
             .value
-            .durable_position()
+            .journal_tail_position()
             .unwrap(),
         applied
     );
@@ -793,7 +793,7 @@ async fn follower_worker_retries_transient_source_failure_and_drains_on_shutdown
     assert_eq!(fixture.jobs.capacity.available_permits(), 1);
     let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
     assert_eq!(
-        checked.applier.durable_history().unwrap(),
+        checked.applier.journal_tail_history().unwrap(),
         peer.peer.history()
     );
 }
@@ -905,7 +905,7 @@ async fn a_control_plane_follower_behind_a_step_reconnects_and_only_a_foreign_li
         assert_eq!(fixture.jobs.capacity.available_permits(), 1);
         let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
         assert_eq!(
-            checked.applier.durable_history().unwrap(),
+            checked.applier.journal_tail_history().unwrap(),
             peer.peer.history()
         );
     }
@@ -1016,7 +1016,7 @@ async fn a_control_plane_follower_refused_mid_stream_as_stale_epoch_reconnects()
         assert_eq!(fixture.jobs.capacity.available_permits(), 1);
         let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
         assert_eq!(
-            checked.applier.durable_history().unwrap(),
+            checked.applier.journal_tail_history().unwrap(),
             peer.peer.history()
         );
     }
@@ -1043,7 +1043,7 @@ async fn dropping_follower_worker_requests_stop_and_preserves_drain_custody() {
     let drained = fixture.jobs.capacity.acquire().await.unwrap();
     let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
     assert_eq!(
-        checked.applier.durable_history().unwrap(),
+        checked.applier.journal_tail_history().unwrap(),
         peer.peer.history()
     );
     drop(drained);

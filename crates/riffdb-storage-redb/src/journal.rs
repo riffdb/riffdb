@@ -7,6 +7,8 @@
 
 #[path = "journal_offline_integrity.rs"]
 mod offline_integrity;
+#[path = "journal/received_receipts.rs"]
+pub(crate) mod received_receipts;
 #[path = "journal_recovery_memory.rs"]
 mod recovery_memory;
 #[path = "journal_recovery_stream.rs"]
@@ -35,7 +37,8 @@ use redb::{
 use riffdb_storage_api::{
     DURABILITY_JOURNAL_EXTENT_VERSION as EXTENT_FORMAT_VERSION,
     DURABILITY_JOURNAL_FRAME_VERSION as FORMAT_VERSION,
-    DURABILITY_JOURNAL_FRAME_VERSION_V3 as FRAME_VERSION_V3, SAGA_JOURNAL_FRAME_VERSION,
+    DURABILITY_JOURNAL_FRAME_VERSION_V3 as FRAME_VERSION_V3,
+    RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION, SAGA_JOURNAL_FRAME_VERSION,
     TRANSITION_JOURNAL_FRAME_VERSION,
 };
 use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId};
@@ -71,7 +74,7 @@ const EXTENT_HEADER_VERSION_V3: u16 = 3;
 const SEALED_FOOTER_MAGIC: [u8; 8] = *b"RDBJSF04";
 const EXTENT_HEADER_SLOT_BYTES: usize = 4 * 1024;
 const EXTENT_HEADER_SLOT_COUNT: usize = 2;
-const EXTENT_DATA_OFFSET: usize = EXTENT_HEADER_SLOT_BYTES * EXTENT_HEADER_SLOT_COUNT;
+pub(crate) const EXTENT_DATA_OFFSET: usize = EXTENT_HEADER_SLOT_BYTES * EXTENT_HEADER_SLOT_COUNT;
 /// Compact journal extent data capacity (8 MiB, ADR-0317).
 pub const COMPACT_EXTENT_DATA_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum logical frame bytes in the compact journal extent profile (4 MiB, ADR-0317).
@@ -279,11 +282,11 @@ const FRAME_HEADER_BYTES_V2: usize =
 /// changelog sequences, prior history hash, and catalog digest.
 const FRAME_BINDING_BYTES: usize = 8 + 8 + 8 + 8 + HASH_BYTES + HASH_BYTES;
 /// Fixed header of the current (version 3) logical frame.
-const FRAME_HEADER_BYTES: usize = FRAME_HEADER_BYTES_V2 + FRAME_BINDING_BYTES;
+pub(crate) const FRAME_HEADER_BYTES: usize = FRAME_HEADER_BYTES_V2 + FRAME_BINDING_BYTES;
 const FRAME_VERSION_V2: u16 = 2;
 const FRAME_VERSION_V4: u16 = 4;
 const FRAME_VERSION_V5: u16 = 5;
-const FRAME_FOOTER_BYTES: usize = 8 + 8 + HASH_BYTES;
+pub(crate) const FRAME_FOOTER_BYTES: usize = 8 + 8 + HASH_BYTES;
 const MUTATION_HEADER_BYTES: usize = 1 + 1 + 1 + 1 + 4 + 4 + HASH_BYTES;
 
 /// Journal mutations a command epoch adds once beside its commands' rows:
@@ -831,6 +834,7 @@ pub(crate) enum JournalFrameKind {
     SagaTransition = 5,
     OutboxTransition = 6,
     EventConsumerTransition = 7,
+    ReceivedReceipts = 8,
 }
 
 impl JournalFrameKind {
@@ -843,6 +847,7 @@ impl JournalFrameKind {
             5 => Ok(Self::SagaTransition),
             6 => Ok(Self::OutboxTransition),
             7 => Ok(Self::EventConsumerTransition),
+            8 => Ok(Self::ReceivedReceipts),
             _ => Err(JournalCodecError::UnknownVersion),
         }
     }
@@ -853,20 +858,22 @@ impl JournalFrameKind {
     }
 
     /// The one frame version this kind is written at: kinds 1 to 4 keep the
-    /// current version, sagas are version 6 and transitions version 7.
+    /// current version, sagas are version 6, transitions version 7, and
+    /// follower received receipts version 8.
     const fn written_version(self) -> u16 {
         match self {
             Self::SagaTransition => SAGA_JOURNAL_FRAME_VERSION,
             Self::OutboxTransition | Self::EventConsumerTransition => {
                 TRANSITION_JOURNAL_FRAME_VERSION
             }
+            Self::ReceivedReceipts => RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION,
             Self::Command | Self::ServiceAudit | Self::RetentionPrune | Self::SourceReclamation => {
                 FORMAT_VERSION
             }
         }
     }
 
-    /// Whether a frame of this kind may carry `version`: versions 6 and 7
+    /// Whether a frame of this kind may carry `version`: versions 6, 7, and 8
     /// belong to exactly their kinds.
     const fn admits_version(self, version: u16) -> bool {
         match self {
@@ -874,8 +881,11 @@ impl JournalFrameKind {
             Self::OutboxTransition | Self::EventConsumerTransition => {
                 version == TRANSITION_JOURNAL_FRAME_VERSION
             }
+            Self::ReceivedReceipts => version == RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION,
             Self::Command | Self::ServiceAudit | Self::RetentionPrune | Self::SourceReclamation => {
-                version != SAGA_JOURNAL_FRAME_VERSION && version != TRANSITION_JOURNAL_FRAME_VERSION
+                version != SAGA_JOURNAL_FRAME_VERSION
+                    && version != TRANSITION_JOURNAL_FRAME_VERSION
+                    && version != RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION
             }
         }
     }
@@ -1355,6 +1365,7 @@ impl JournalMutationBuffer {
                         || self.audit_put_count != audit_count
                         || !self.service_audit_closed
                 }
+                JournalFrameKind::ReceivedReceipts => true,
             }
         {
             return Err(JournalCodecError::InvalidValue);
@@ -1863,6 +1874,7 @@ pub(crate) struct JournalFrame {
     mutations: Vec<JournalMutation>,
     changelog: Option<FrameChangelogBinding>,
     source_reclamation: Option<SourceReclamationProof>,
+    received_receipts: Vec<Box<[u8]>>,
 }
 
 /// The V3 changelog binding a journaled frame's receipt is derived with, beyond
@@ -2362,6 +2374,7 @@ impl JournalFrame {
                         || mutation_put_count(&mutations, JournalTable::Audit)? != audit_count
                         || !mutations.iter().all(service_audit_mutation_is_closed)
                 }
+                JournalFrameKind::ReceivedReceipts => true,
             }
         {
             return Err(JournalCodecError::InvalidValue);
@@ -2381,6 +2394,7 @@ impl JournalFrame {
             mutations,
             changelog: None,
             source_reclamation: None,
+            received_receipts: Vec::new(),
         };
         if frame.encoded_len()? > MAX_JOURNAL_FRAME_BYTES {
             return Err(JournalCodecError::LimitExceeded);
@@ -2416,7 +2430,8 @@ impl JournalFrame {
             | FRAME_VERSION_V4
             | FRAME_VERSION_V5
             | SAGA_JOURNAL_FRAME_VERSION
-            | TRANSITION_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
+            | TRANSITION_JOURNAL_FRAME_VERSION
+            | RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -2479,6 +2494,12 @@ impl JournalFrame {
                     .to_be_bytes(),
             );
             bytes.extend_from_slice(&proof);
+        }
+        if self.kind == JournalFrameKind::ReceivedReceipts {
+            if !self.mutations.is_empty() || self.changelog.is_some() {
+                return Err(JournalCodecError::InvalidValue);
+            }
+            received_receipts::encode_payload(&self.received_receipts, &mut bytes)?;
         }
         for mutation in &self.mutations {
             bytes.push(mutation.table() as u8);
@@ -2571,7 +2592,8 @@ impl JournalFrame {
             | FRAME_VERSION_V4
             | FRAME_VERSION_V5
             | SAGA_JOURNAL_FRAME_VERSION
-            | TRANSITION_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
+            | TRANSITION_JOURNAL_FRAME_VERSION
+            | RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -2767,7 +2789,8 @@ impl JournalFrame {
             | FRAME_VERSION_V4
             | FRAME_VERSION_V5
             | SAGA_JOURNAL_FRAME_VERSION
-            | TRANSITION_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
+            | TRANSITION_JOURNAL_FRAME_VERSION
+            | RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -2995,7 +3018,8 @@ impl JournalFrame {
             | FRAME_VERSION_V4
             | FRAME_VERSION_V5
             | SAGA_JOURNAL_FRAME_VERSION
-            | TRANSITION_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
+            | TRANSITION_JOURNAL_FRAME_VERSION
+            | RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION => FRAME_HEADER_BYTES,
             FRAME_VERSION_V2 => FRAME_HEADER_BYTES_V2,
             _ => return Err(JournalCodecError::UnknownVersion),
         };
@@ -3054,6 +3078,27 @@ impl JournalFrame {
             return Err(JournalCodecError::InvalidValue);
         }
         let mut cursor = header_bytes;
+        if kind == JournalFrameKind::ReceivedReceipts {
+            if mutation_count != 0 || changelog.is_some() {
+                return Err(JournalCodecError::InvalidValue);
+            }
+            let received = received_receipts::decode_payload(bytes, cursor, footer)?;
+            let database_id = DatabaseId::from_bytes(read_array::<16>(bytes, 10)?)
+                .map_err(|_| JournalCodecError::InvalidValue)?;
+            let frame = received_receipts::build_frame(
+                database_id,
+                CommitSequence::new(read_u64(bytes, 28)?),
+                CommitSequence::new(read_u64(bytes, 36)?),
+                AdministrationSequence::new(read_u64(bytes, 44)?),
+                AdministrationSequence::new(read_u64(bytes, 52)?),
+                read_u16(bytes, 60)?,
+                read_u16(bytes, 62)?,
+                read_u16(bytes, 64)?,
+                read_array::<HASH_BYTES>(bytes, 76)?,
+                received,
+            )?;
+            return Ok((frame, frame_hash));
+        }
         let source_reclamation = if kind == JournalFrameKind::SourceReclamation {
             if read_u16(bytes, 8)? < FRAME_VERSION_V5 {
                 return Err(JournalCodecError::UnknownVersion);
@@ -3192,6 +3237,7 @@ impl JournalFrame {
                     mutations: Vec::new(),
                     changelog,
                     source_reclamation: None,
+                    received_receipts: Vec::new(),
                 },
                 frame_hash,
             ));
@@ -3306,6 +3352,9 @@ impl JournalFrame {
     }
 
     fn payload_len(&self) -> Result<usize, JournalCodecError> {
+        if self.kind == JournalFrameKind::ReceivedReceipts {
+            return received_receipts::payload_len(&self.received_receipts);
+        }
         let proof_bytes = self
             .source_reclamation
             .as_ref()
@@ -3381,6 +3430,40 @@ impl JournalFrame {
         &self.mutations
     }
 
+    pub(crate) fn received_receipts(&self) -> &[Box<[u8]>] {
+        &self.received_receipts
+    }
+
+    /// Builds an ADR-0422 `ReceivedReceipts` (kind 8, version 8) follower
+    /// journal frame carrying one or more consecutive verbatim V3 receipts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches JournalFrame header fields directly without an intermediate wrapper"
+    )]
+    pub(crate) fn received_receipts_frame(
+        database_id: DatabaseId,
+        predecessor_sequence: Option<CommitSequence>,
+        covered_sequence: Option<CommitSequence>,
+        predecessor_administration_sequence: Option<AdministrationSequence>,
+        covered_administration_sequence: Option<AdministrationSequence>,
+        transition_count: u16,
+        previous_hash: [u8; HASH_BYTES],
+        receipts: Vec<Box<[u8]>>,
+    ) -> Result<Self, JournalCodecError> {
+        received_receipts::build_frame(
+            database_id,
+            predecessor_sequence,
+            covered_sequence,
+            predecessor_administration_sequence,
+            covered_administration_sequence,
+            transition_count,
+            0,
+            0,
+            previous_hash,
+            receipts,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn composite(
         &self,
@@ -3407,6 +3490,9 @@ impl JournalFrame {
             }
             JournalFrameKind::EventConsumerTransition => {
                 riffdb_storage_api::CompositeFrameKindV1::EventConsumerTransition
+            }
+            JournalFrameKind::ReceivedReceipts => {
+                return Err(riffdb_storage_api::StorageValueError::InvalidShape);
             }
         };
         let mutations = self
@@ -3647,6 +3733,10 @@ pub(crate) enum JournalIoError {
 
 struct JournalSubmission {
     frame: EncodedJournalFrame,
+    /// Additional frames that MUST flush in the exact same `write_all_at` +
+    /// `sync_data` batch (ADR-0422 decision 2: a follower batch split across
+    /// multiple `ReceivedReceipts` frames is still one group append and one sync).
+    extra_frames: Vec<EncodedJournalFrame>,
     completion: Arc<JournalFenceCompletion>,
     submitted_at: Instant,
 }
@@ -3784,6 +3874,7 @@ pub(crate) struct JournalLane {
     durable_flushes: Arc<AtomicU64>,
     /// Generation of the extent this lane appends to; a history stub names it.
     generation: u64,
+    initial_next_position: usize,
     file_identity: Option<JournalFileIdentity>,
 }
 
@@ -3848,6 +3939,7 @@ impl JournalLane {
         let state =
             initialize_or_validate_file_with_media_and_capacity(media, path, header, data_bytes)?;
         let generation = state.header.generation;
+        let initial_next_position = state.next_position;
         let file = media
             .open_read_write(path)
             .map_err(|_| JournalIoError::Io)?;
@@ -3874,6 +3966,7 @@ impl JournalLane {
             worker: Some(worker),
             durable_flushes,
             generation,
+            initial_next_position,
             file_identity,
         })
     }
@@ -3918,6 +4011,12 @@ impl JournalLane {
         self.generation
     }
 
+    /// Physical extent write offset immediately after the last complete frame
+    /// when this lane opened.
+    pub(crate) const fn initial_next_position(&self) -> usize {
+        self.initial_next_position
+    }
+
     pub(crate) fn submit(
         &self,
         frame: EncodedJournalFrame,
@@ -3931,6 +4030,33 @@ impl JournalLane {
             .ok_or(JournalIoError::Stopped)?
             .send(JournalSubmission {
                 frame,
+                extra_frames: Vec::new(),
+                completion: Arc::clone(&completion),
+                submitted_at: Instant::now(),
+            })
+            .map_err(|_| JournalIoError::Stopped)?;
+        Ok(JournalFenceReceipt { completion })
+    }
+
+    /// Submits one or more frames that MUST coalesce into a single extent write
+    /// and a single `fdatasync` (ADR-0422 decision 2).
+    pub(crate) fn submit_batch(
+        &self,
+        frames: Vec<EncodedJournalFrame>,
+    ) -> Result<JournalFenceReceipt, JournalIoError> {
+        let mut iter = frames.into_iter();
+        let first = iter.next().ok_or(JournalIoError::Corrupt)?;
+        let extra_frames: Vec<EncodedJournalFrame> = iter.collect();
+        let completion = Arc::new(JournalFenceCompletion {
+            command_bearing: first.command_count() > 0,
+            ..JournalFenceCompletion::default()
+        });
+        self.sender
+            .as_ref()
+            .ok_or(JournalIoError::Stopped)?
+            .send(JournalSubmission {
+                frame: first,
+                extra_frames,
                 completion: Arc::clone(&completion),
                 submitted_at: Instant::now(),
             })
@@ -4026,7 +4152,7 @@ fn journal_worker(
     let hold_enabled = true;
     let mut coalesced = Vec::new();
     loop {
-        let first = match deferred.take() {
+        let mut first = match deferred.take() {
             Some(value) => value,
             None => match receiver.recv() {
                 Ok(value) => value,
@@ -4035,12 +4161,44 @@ fn journal_worker(
         };
         let mut transition_count = usize::from(first.frame.transition_count());
         let mut byte_count = first.frame.as_bytes().len();
-        let mut batch = vec![first];
-        while batch.len() < MAX_JOURNAL_TRANSITIONS {
+        let first_extra = std::mem::take(&mut first.extra_frames);
+        let first_is_multi = !first_extra.is_empty();
+        let mut batch = Vec::with_capacity(1 + first_extra.len());
+        if first_extra.is_empty() {
+            batch.push(first);
+        } else {
+            let real_completion = std::mem::replace(
+                &mut first.completion,
+                Arc::new(JournalFenceCompletion::default()),
+            );
+            let submitted_at = first.submitted_at;
+            batch.push(first);
+            let last_extra_index = first_extra.len().saturating_sub(1);
+            for (idx, extra) in first_extra.into_iter().enumerate() {
+                transition_count =
+                    transition_count.saturating_add(usize::from(extra.transition_count()));
+                byte_count = byte_count.saturating_add(extra.as_bytes().len());
+                batch.push(JournalSubmission {
+                    frame: extra,
+                    extra_frames: Vec::new(),
+                    completion: if idx == last_extra_index {
+                        Arc::clone(&real_completion)
+                    } else {
+                        Arc::new(JournalFenceCompletion::default())
+                    },
+                    submitted_at,
+                });
+            }
+        }
+        while !first_is_multi && batch.len() < MAX_JOURNAL_TRANSITIONS {
             let next = match receiver.try_recv() {
                 Ok(value) => value,
                 Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
             };
+            if !next.extra_frames.is_empty() {
+                deferred = Some(next);
+                break;
+            }
             let next_transitions =
                 transition_count.saturating_add(usize::from(next.frame.transition_count()));
             let next_bytes = byte_count.saturating_add(next.frame.as_bytes().len());
@@ -4129,6 +4287,18 @@ fn journal_worker(
             coalesced.resize(coalesced.len() + tail_zero_bytes, 0);
         }
         let encode_elapsed = encode_started.elapsed();
+        #[cfg(feature = "test-fixtures")]
+        if encode_error.is_none()
+            && batch
+                .iter()
+                .any(|entry| entry.frame.kind() == JournalFrameKind::ReceivedReceipts)
+            && received_receipts::FollowerJournalFailpoint::MidAppendTorn.is_armed()
+        {
+            let torn_len = (coalesced.len() / 2).max(16).min(coalesced.len());
+            let _ = file.write_all_at(&coalesced[..torn_len], batch_start);
+            let _ = file.sync_data();
+            received_receipts::FollowerJournalFailpoint::MidAppendTorn.trigger_if_armed();
+        }
         let write_started = Instant::now();
         let positional_write = if let Some(error) = encode_error {
             Err(error)
@@ -5739,7 +5909,7 @@ fn inspect_extent_with_media(
     Ok(state)
 }
 
-fn scan_extent_journal_with_media(
+pub(crate) fn scan_extent_journal_with_media(
     media: &dyn JournalMedia,
     path: &Path,
     expected_database: DatabaseId,

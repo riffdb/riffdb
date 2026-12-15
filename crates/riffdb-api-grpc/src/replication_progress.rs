@@ -34,6 +34,8 @@ pub(crate) fn encode_statistics(
         registered_followers: value.registered_followers(),
         application_lag_sequences: value.application_lag_sequences(),
         administration_lag_sequences: value.administration_lag_sequences(),
+        journal_application_lag_sequences: value.journal_application_lag_sequences(),
+        journal_administration_lag_sequences: value.journal_administration_lag_sequences(),
     }
 }
 

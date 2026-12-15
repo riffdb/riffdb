@@ -271,7 +271,11 @@ async fn start_inner(
             .await
             .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
             .map_err(|error| DaemonError::Replication(storage(error)))?;
-            let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
+            let jobs = BootstrapReceiverJobs::from_repository(repository.clone())
+                .with_storage_profiles(
+                    config.redb_commit_profile(),
+                    database.limits().extent_profile(),
+                );
             let opening = open_managed_with_maintenance(
                 &jobs,
                 repository,

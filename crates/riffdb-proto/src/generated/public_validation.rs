@@ -3007,20 +3007,31 @@ fn validate_replication_statistics(value: &v1::ReplicationStatistics) -> Result<
     let applied = replication_frontier_pair(value.applied_frontier.as_ref().ok_or(PublicWireError::MissingRequiredField)?)?;
     let source = value.source_frontier.as_ref().map(replication_frontier_pair).transpose()?;
     let ack = value.acknowledged_frontier.as_ref().map(replication_frontier_pair).transpose()?;
-    if ack.is_some_and(|ack| ack.0 > applied.0 || ack.1 > applied.1) {
-        return Err(PublicWireError::NonCanonical);
-    }
-    let target = match v1::ReplicationRole::try_from(value.role) {
+    let (target, expected_journal) = match v1::ReplicationRole::try_from(value.role) {
         Ok(v1::ReplicationRole::Primary) => {
+            if ack.is_some_and(|ack| ack.0 > applied.0 || ack.1 > applied.1) {
+                return Err(PublicWireError::NonCanonical);
+            }
             let count = value.registered_followers.ok_or(PublicWireError::MissingRequiredField)?;
             if source != Some(applied) || (count == 0) != ack.is_none() {
                 return Err(PublicWireError::NonCanonical);
             }
-            ack
+            (ack, None)
         }
         Ok(v1::ReplicationRole::Follower) => {
             if value.registered_followers.is_some() { return Err(PublicWireError::NonCanonical); }
-            Some(applied)
+            if let Some(ack) = ack {
+                let ack_covers_applied = ack.0 >= applied.0 && ack.1 >= applied.1;
+                let applied_covers_ack = applied.0 >= ack.0 && applied.1 >= ack.1;
+                if !ack_covers_applied && !applied_covers_ack {
+                    return Err(PublicWireError::NonCanonical);
+                }
+            }
+            let journal_lag = source.zip(ack).map(|(head, ack)| {
+                Ok::<_, PublicWireError>((head.0.checked_sub(ack.0).ok_or(PublicWireError::NonCanonical)?,
+                    head.1.checked_sub(ack.1).ok_or(PublicWireError::NonCanonical)?))
+            }).transpose()?;
+            (Some(applied), journal_lag)
         }
         _ => return Err(PublicWireError::InvalidEnum),
     };
@@ -3029,7 +3040,9 @@ fn validate_replication_statistics(value: &v1::ReplicationStatistics) -> Result<
             head.1.checked_sub(target.1).ok_or(PublicWireError::NonCanonical)?))
     }).transpose()?;
     if value.application_lag_sequences != expected.map(|lag| lag.0)
-        || value.administration_lag_sequences != expected.map(|lag| lag.1) {
+        || value.administration_lag_sequences != expected.map(|lag| lag.1)
+        || value.journal_application_lag_sequences != expected_journal.map(|lag| lag.0)
+        || value.journal_administration_lag_sequences != expected_journal.map(|lag| lag.1) {
         return Err(PublicWireError::NonCanonical);
     }
     Ok(())

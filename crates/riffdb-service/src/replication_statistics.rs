@@ -22,6 +22,8 @@ pub struct ReplicationStatistics {
     registered_followers: Option<u32>,
     application_lag_sequences: Option<u64>,
     administration_lag_sequences: Option<u64>,
+    journal_application_lag_sequences: Option<u64>,
+    journal_administration_lag_sequences: Option<u64>,
 }
 
 impl ReplicationStatistics {
@@ -47,25 +49,33 @@ impl ReplicationStatistics {
             registered_followers: Some(follower_count),
             application_lag_sequences,
             administration_lag_sequences,
+            journal_application_lag_sequences: None,
+            journal_administration_lag_sequences: None,
         })
     }
 
-    /// Follower lag measures its applied head against the last validated source
-    /// report. Local acknowledgement must be within the applied history. The
-    /// storage adapter owns physical-sequence checks and lineage binding of the
-    /// source report to the stream handshake before supplying these frontiers.
+    /// Follower read lag measures its materialized applied head against the
+    /// last validated source report, while journal lag measures its synced
+    /// journal tail (`acknowledged`) against the source report (`ADR-0422`
+    /// decision 5). On a Standard follower `acknowledged` may lead `applied`
+    /// while checkpoints catch up; on a Hardened follower `acknowledged` stays
+    /// at or below `applied`. Both must be within `source_frontier`.
     pub fn follower(
         applied: DualFrontier,
         acknowledged: Option<DualFrontier>,
         source_frontier: Option<DualFrontier>,
     ) -> Result<Self, ServiceDtoError> {
-        if acknowledged.is_some_and(|ack| !covers(applied, ack))
-            || source_frontier.is_some_and(|head| !covers(head, applied))
+        if acknowledged.is_some_and(|ack| !covers(ack, applied) && !covers(applied, ack))
+            || source_frontier.is_some_and(|head| {
+                !covers(head, applied) || acknowledged.is_some_and(|ack| !covers(head, ack))
+            })
         {
             return Err(ServiceDtoError::OutOfRange);
         }
         let (application_lag_sequences, administration_lag_sequences) =
             lag(source_frontier, Some(applied));
+        let (journal_application_lag_sequences, journal_administration_lag_sequences) =
+            lag(source_frontier, acknowledged);
         Ok(Self {
             role: ReplicationRole::Follower,
             source_frontier,
@@ -74,6 +84,8 @@ impl ReplicationStatistics {
             registered_followers: None,
             application_lag_sequences,
             administration_lag_sequences,
+            journal_application_lag_sequences,
+            journal_administration_lag_sequences,
         })
     }
     /// Local configured role, with no node-selection authority.
@@ -112,6 +124,18 @@ impl ReplicationStatistics {
     #[must_use]
     pub const fn administration_lag_sequences(self) -> Option<u64> {
         self.administration_lag_sequences
+    }
+    /// Follower-only application sequence distance from the synced journal tail
+    /// to the observed source head (`ADR-0422` decision 5).
+    #[must_use]
+    pub const fn journal_application_lag_sequences(self) -> Option<u64> {
+        self.journal_application_lag_sequences
+    }
+    /// Follower-only administration sequence distance from the synced journal
+    /// tail to the observed source head (`ADR-0422` decision 5).
+    #[must_use]
+    pub const fn journal_administration_lag_sequences(self) -> Option<u64> {
+        self.journal_administration_lag_sequences
     }
     /// Both logical frontiers are known to match. Control-only transactions
     /// allocate neither logical frontier and do not invent lag.

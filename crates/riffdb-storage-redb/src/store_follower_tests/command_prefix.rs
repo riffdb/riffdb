@@ -117,7 +117,7 @@ fn follower_refuses_opaque_prefix_images_even_when_the_original_net_matches() {
         let mut applier = isolated_applier(read_store);
         assert!(applier.apply_frame(&bytes).is_err());
         assert_eq!(applier.shared.durable_commit_epoch(), 0);
-        assert!(applier.durable_history().is_err());
+        assert!(applier.journal_tail_history().is_err());
         let read = applier.shared.database.begin_read().unwrap();
         assert_eq!(
             crate::changelog_v3_roots::read_checkpoint_roots(&read).unwrap(),

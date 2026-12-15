@@ -210,7 +210,7 @@ fn native_archive_replay_uses_original_follower_join_and_applies_every_selected_
         .stage
         .open_archive_follower(inputs(), &AtomicBool::new(false))
         .expect("native archive replay must preserve the original follower proof join");
-    assert_eq!(applier.durable_history().unwrap(), history);
+    assert_eq!(applier.materialized_history().unwrap(), history);
     crate::maintenance::probe_restore_custody(stage.staged_database_file(), true);
     let replayed = stage.replay(applier, &AtomicBool::new(false)).unwrap();
     assert_eq!(replayed.history().tail(), last);

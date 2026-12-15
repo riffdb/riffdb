@@ -129,14 +129,18 @@ impl InspectionEngine {
     }
 
     /// The follower open invariants, checked without a writable engine.
-    pub(super) fn validate_follower_open(&self, path: &Path) -> Result<(), StorageError> {
+    pub(super) fn validate_follower_open(
+        &self,
+        path: &Path,
+        commit_profile: crate::RedbCommitProfile,
+    ) -> Result<(), StorageError> {
         let media = crate::media::RealJournalMedia;
         match self {
             Self::ReadOnly(database) => {
-                crate::store::validate_follower_open(database, path, &media)
+                crate::store::validate_follower_open(database, path, &media, commit_profile)
             }
             Self::Repairing(database) => {
-                crate::store::validate_follower_open(database, path, &media)
+                crate::store::validate_follower_open(database, path, &media, commit_profile)
             }
         }
     }

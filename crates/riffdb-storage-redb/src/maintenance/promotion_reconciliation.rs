@@ -849,15 +849,19 @@ impl RedbMaintenanceStorage {
                 binding.validate(&read)?;
                 if validates {
                     binding.require_initial_cutover(&read)?;
-                    for path in [
-                        crate::journal::journal_path(&self.database_file),
-                        crate::journal::checkpoint_journal_path(&self.database_file),
-                        crate::journal::spare_journal_path(&self.database_file),
-                    ] {
-                        if path.try_exists().map_err(io_unavailable)? {
-                            return Err(corrupt());
-                        }
-                    }
+                    let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+                        .ok_or_else(corrupt)?;
+                    // ADR-0422 decision 7: a promoted Standard follower retains
+                    // its anchored active journal extent (empty past the
+                    // promoted frontier) so the promoted primary continues in
+                    // the same extent. If a crash occurred between the redb
+                    // promotion commit and advancing the empty extent anchor,
+                    // reconcile the anchor idempotently; any non-empty or
+                    // ahead-of-redb journal still fails closed.
+                    crate::RedbFollowerStore::reconcile_journal_empty_at_or_before_frontier(
+                        &self.database_file,
+                        history,
+                    )?;
                 }
             }
             self.verify_admissible_promotion_files(&file, &marker)?;

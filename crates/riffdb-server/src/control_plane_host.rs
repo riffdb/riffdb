@@ -3297,6 +3297,10 @@ impl ControlFrontierSource for HistoryFrontier {
         let lineage = history.lineage();
         let tail = history.tail();
         advance_external_acked_tail(lineage.leadership_epoch().get(), tail.sequence().get());
+        #[cfg(feature = "test-fixtures")]
+        fixture::observe_frontier_report(
+            tail.frontier().application().map_or(0, |head| head.get()),
+        );
         Some(ControlFrontierPosition {
             leadership_epoch: lineage.leadership_epoch().get(),
             transaction_sequence: tail.sequence().get(),
@@ -3391,6 +3395,11 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
             let Some(promoter) = self.graph.promoter() else {
                 return false;
             };
+            #[cfg(feature = "test-fixtures")]
+            fixture::observe(&format!(
+                "promotion-submitted\t{}",
+                designation.node_id.get()
+            ));
             let Ok(outcome) =
                 promoter.submit_designation(crate::promotion_admission::DesignatedPromotion {
                     cluster_id,
@@ -4492,6 +4501,14 @@ pub(crate) mod fixture {
     pub(crate) fn observe_applied(head: u64) {
         if std::env::var_os("RIFFDB_TEST_OBSERVE_APPLIED").is_some() {
             observe(&format!("member-applied\t{head}"));
+        }
+    }
+
+    /// Reports the application commit head carried by a `FrontierReport`, only
+    /// when the test asked for it with `RIFFDB_TEST_OBSERVE_FRONTIER_REPORT`.
+    pub(crate) fn observe_frontier_report(head: u64) {
+        if std::env::var_os("RIFFDB_TEST_OBSERVE_FRONTIER_REPORT").is_some() {
+            observe(&format!("frontier-report\t{head}"));
         }
     }
 

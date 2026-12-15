@@ -108,7 +108,7 @@ async fn receiver_connection_recovers_exact_durable_pages_and_requires_source_eo
         .publish_and_activate(root.join("follower.redb"))
         .await
         .unwrap();
-    assert_eq!(applier.durable_history().unwrap(), history);
+    assert_eq!(applier.journal_tail_history().unwrap(), history);
     assert_eq!(
         applier.acknowledge_durable_position().unwrap(),
         manifest.fence().history().tail()

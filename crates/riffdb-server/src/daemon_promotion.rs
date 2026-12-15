@@ -386,6 +386,8 @@ async fn execute(
     }
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
     let path = database.database_path().to_path_buf();
+    let commit_profile = config.redb_commit_profile();
+    let extent_profile = database.limits().extent_profile();
     let inputs = prepared.startup_inputs.clone();
     let capability = authorization.principal().capability_id();
     let (state, current, dropped_cutover) = riffdb_commit::seam_ports::spawn_blocking(move || {
@@ -394,10 +396,22 @@ async fn execute(
         // before promoting (retaining the marker so the promoted primary arms
         // its new-epoch activation hold until `min(K, |S|)` hold `C`).
         if let Some(marker) = matching_prepared_marker {
-            designated::commit_follower_prepared_marker_closed(&path, inputs.clone(), &marker)?;
+            designated::commit_follower_prepared_marker_closed(
+                &path,
+                inputs.clone(),
+                commit_profile,
+                extent_profile,
+                &marker,
+            )?;
         }
-        let checked = crate::startup::open_redb_follower_startup(&path, inputs)
-            .map_err(|_| Failure::ValidationFailed)?;
+        let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
+            &path,
+            inputs,
+            commit_profile,
+            extent_profile,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .map_err(|_| Failure::ValidationFailed)?;
         let dropped_cutover = if let Some(op_id) = dropped_cutover_op {
             let candidate_hash = checked
                 .applier

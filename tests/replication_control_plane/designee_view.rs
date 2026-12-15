@@ -133,7 +133,7 @@ async fn an_empty_joiner_retries_while_members_have_not_applied_the_new_designat
     voters.stop(5 - designee);
     voters.stop(designee);
     let history = super::oracle::follower(&voters.fixture.database(name(LEARNER)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert!(history.lineage().history_incarnation() > voters.lineage.history_incarnation());
     assert!(

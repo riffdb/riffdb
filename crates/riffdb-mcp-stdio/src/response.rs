@@ -2840,6 +2840,10 @@ struct ReplicationStatistics {
     application_lag_sequences: Option<McpPresentedU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     administration_lag_sequences: Option<McpPresentedU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_application_lag_sequences: Option<McpPresentedU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_administration_lag_sequences: Option<McpPresentedU64>,
 }
 impl TryFrom<v1::ReplicationStatistics> for ReplicationStatistics {
     type Error = ResponseConversionError;
@@ -2866,6 +2870,12 @@ impl TryFrom<v1::ReplicationStatistics> for ReplicationStatistics {
             application_lag_sequences: value.application_lag_sequences.map(McpPresentedU64::new),
             administration_lag_sequences: value
                 .administration_lag_sequences
+                .map(McpPresentedU64::new),
+            journal_application_lag_sequences: value
+                .journal_application_lag_sequences
+                .map(McpPresentedU64::new),
+            journal_administration_lag_sequences: value
+                .journal_administration_lag_sequences
                 .map(McpPresentedU64::new),
         })
     }
@@ -3215,6 +3225,8 @@ mod tests {
                     acknowledged_frontier: known.then_some(start),
                     application_lag_sequences: known.then_some(u64::MAX),
                     administration_lag_sequences: known.then_some(0),
+                    journal_application_lag_sequences: known.then_some(u64::MAX),
+                    journal_administration_lag_sequences: known.then_some(0),
                     registered_followers: None,
                 }),
                 promotion_receipt: None,

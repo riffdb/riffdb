@@ -158,7 +158,9 @@ fn follower_batch_is_one_durable_transaction_that_records_the_acknowledgement() 
     let first = chain.frame(vec![put(b"first"), replace(b"first", b"second")]);
     let second = chain.frame(vec![replace(b"second", b"third")]);
     let third = chain.frame(vec![vec![]]);
-    let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+    let mut applier = isolated_applier(
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap(),
+    );
     assert_eq!(recorded(&applier), (original.tail(), None));
 
     let applied = applier.apply_batch(&[&first, &second, &third]).unwrap();
@@ -178,8 +180,10 @@ fn follower_batch_is_one_durable_transaction_that_records_the_acknowledgement() 
     assert_eq!(recorded(&applier), (next, Some(next)));
     applier.close().unwrap();
 
-    let reopened = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-    assert_eq!(reopened.durable_position().unwrap(), next);
+    let reopened = isolated_applier(
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap(),
+    );
+    assert_eq!(reopened.journal_tail_position().unwrap(), next);
     assert_eq!(recorded(&reopened), (next, Some(next)));
     assert_eq!(row(&reopened).as_deref(), Some(b"fourth".as_slice()));
 }
@@ -226,8 +230,9 @@ fn follower_batch_second_frame_failure_commits_nothing_and_fuses_the_applier() {
         // A reopened applier resumes at the pre-batch point, where the valid
         // first frame alone still applies.
         let mut reopened = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-        assert_eq!(reopened.durable_position().unwrap(), original.tail());
+        assert_eq!(reopened.journal_tail_position().unwrap(), original.tail());
         reopened.apply_batch(&[&first]).unwrap();
+        reopened.drain_journal().unwrap();
         assert_eq!(row(&reopened).as_deref(), Some(b"first".as_slice()));
     }
 }
@@ -427,7 +432,8 @@ fn follower_batch_refuses_more_than_its_bounds_and_a_retry_inside_it() {
                 )
             }
         };
-        let expected = applier.durable_position().unwrap();
+        let expected = applier.journal_tail_position().unwrap();
+        applier.drain_journal().unwrap();
         let epoch = applier.shared.durable_commit_epoch();
         let frames = frames.iter().map(Vec::as_slice).collect::<Vec<_>>();
         assert_eq!(
@@ -439,7 +445,7 @@ fn follower_batch_refuses_more_than_its_bounds_and_a_retry_inside_it() {
         assert_eq!(row(&applier).is_some(), arm == "retry", "{arm}");
         drop(applier);
         let reopened = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-        assert_eq!(reopened.durable_position().unwrap(), expected, "{arm}");
+        assert_eq!(reopened.journal_tail_position().unwrap(), expected, "{arm}");
     }
 }
 
@@ -466,6 +472,7 @@ fn follower_batch_of_one_applies_the_first_frame_of_a_new_header_epoch() {
     );
     let applied = applier.apply_batch(&[&stepped]).unwrap();
     assert_eq!(applied, chain.history.tail());
+    applier.drain_journal().unwrap();
     assert_eq!(recorded(&applier), (applied, Some(applied)));
     assert_eq!(row(&applier).as_deref(), Some(b"second".as_slice()));
     let following = chain.build_with(
@@ -487,6 +494,7 @@ fn follower_batch_of_one_applies_the_first_frame_of_a_new_header_epoch() {
         )],
     );
     applier.apply_batch(&[&following, &more]).unwrap();
+    applier.drain_journal().unwrap();
     assert_eq!(row(&applier).as_deref(), Some(b"fourth".as_slice()));
     applier.close().unwrap();
 }
@@ -526,7 +534,8 @@ fn follower_batch_process_child() {
     let Some(path) = std::env::var_os("RIFFDB_FOLLOWER_BATCH_DATABASE") else {
         return;
     };
-    let store = RedbFollowerStore::open(&path).unwrap();
+    let store =
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap();
     let history = crate::changelog_v3_roots::validate_retained_history(
         &store.0.shared.database.begin_read().unwrap(),
     )
@@ -576,7 +585,10 @@ fn follower_batch_crash_at_each_edge_reopens_at_the_pre_batch_point() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(93), "edge {edge}");
-        let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+        let mut applier = isolated_applier(
+            RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened)
+                .unwrap(),
+        );
         if edge == "committed" {
             // The whole batch and its acknowledgement are durable together.
             let applied = chain.history.tail();

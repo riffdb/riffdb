@@ -65,7 +65,7 @@ fn follower_refuses_a_frame_whose_lineage_names_a_reserved_catalog() {
         );
         drop(applier);
         assert_eq!(
-            open_follower(&follower).durable_history().unwrap(),
+            open_follower(&follower).journal_tail_history().unwrap(),
             baseline
         );
     }
@@ -100,7 +100,7 @@ fn follower_refuses_a_frame_whose_lineage_names_a_reserved_catalog() {
         );
         drop(applier);
         assert_eq!(
-            open_follower(&follower).durable_history().unwrap(),
+            open_follower(&follower).journal_tail_history().unwrap(),
             baseline,
             "a refused frame applies nothing"
         );

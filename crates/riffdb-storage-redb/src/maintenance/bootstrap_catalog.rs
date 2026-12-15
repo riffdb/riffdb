@@ -36,8 +36,11 @@ impl RedbBootstrapCandidate {
             ..
         } = self;
         drop(database);
-        let session =
-            crate::RedbFollowerStore::open(&owner.path)?.begin_offline_bootstrap_scrub(inputs)?;
+        let session = crate::RedbFollowerStore::open_with_commit_profile(
+            &owner.path,
+            crate::RedbCommitProfile::Hardened,
+        )?
+        .begin_offline_bootstrap_scrub(inputs)?;
         owner.verify()?;
         Ok(RedbBootstrapCatalogSession {
             session,

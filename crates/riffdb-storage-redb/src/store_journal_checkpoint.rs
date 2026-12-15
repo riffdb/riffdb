@@ -136,6 +136,9 @@ impl SharedRedb {
                     crate::journal::JournalFrameKind::RetentionPrune => {
                         ChangelogAttributionV3::RetentionPrune
                     }
+                    crate::journal::JournalFrameKind::ReceivedReceipts => {
+                        return Err(storage_error(StorageErrorKind::CorruptData));
+                    }
                 };
                 if frame.changelog_binding != Some(binding) {
                     return Err(storage_error(StorageErrorKind::CorruptData));

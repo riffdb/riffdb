@@ -202,6 +202,8 @@ impl BootstrapReceiverJobs {
                 owner: Some(owner),
                 requested: Some(crate::replication_source::request_lineage(&request)?),
                 stated: Some(stated),
+                commit_profile: self.commit_profile,
+                extent_profile: self.extent_profile,
             }),
             stream: Some(stream),
             stated,

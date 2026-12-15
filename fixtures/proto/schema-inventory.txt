@@ -3729,7 +3729,7 @@ messages
     1 transaction_sequence optional uint64
     2 application_frontier optional .riffdb.v1.FrontierPosition
     3 administration_frontier optional .riffdb.v1.FrontierPosition
-  riffdb.v1.ReplicationStatistics fields=7
+  riffdb.v1.ReplicationStatistics fields=9
     1 role optional .riffdb.v1.ReplicationRole
     2 source_frontier optional .riffdb.v1.ReplicationFrontier
     3 applied_frontier optional .riffdb.v1.ReplicationFrontier
@@ -3737,6 +3737,8 @@ messages
     5 registered_followers optional uint32 proto3-optional oneof=_registered_followers
     6 application_lag_sequences optional uint64 proto3-optional oneof=_application_lag_sequences
     7 administration_lag_sequences optional uint64 proto3-optional oneof=_administration_lag_sequences
+    8 journal_application_lag_sequences optional uint64 proto3-optional oneof=_journal_application_lag_sequences
+    9 journal_administration_lag_sequences optional uint64 proto3-optional oneof=_journal_administration_lag_sequences
   riffdb.v1.ReplicationStreamRequest fields=2
     1 open optional .riffdb.v1.StreamChangelogRequest oneof=request
     2 acknowledgement optional .riffdb.v1.ReplicationAcknowledgement oneof=request

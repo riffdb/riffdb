@@ -69,7 +69,7 @@ fn frame_at(
 
 fn applied_epoch(applier: &RedbFollowerApplier) -> u64 {
     applier
-        .durable_history()
+        .journal_tail_history()
         .unwrap()
         .lineage()
         .leadership_epoch()
@@ -93,7 +93,7 @@ fn a_lagging_follower_reports_the_old_epoch_until_it_applies_the_step() {
         .apply_frame(&frame_at(history, designated, vec![before_step]))
         .unwrap();
     assert_eq!(applied_epoch(&applier), base);
-    assert_eq!(applier.durable_position().unwrap(), lagging.tail());
+    assert_eq!(applier.journal_tail_position().unwrap(), lagging.tail());
 
     // The step and a later write arrive: applying the step moves the
     // follower's lineage, meta and follower state to the designated epoch in
@@ -109,7 +109,7 @@ fn a_lagging_follower_reports_the_old_epoch_until_it_applies_the_step() {
         ))
         .unwrap();
     assert_eq!(applied_epoch(&applier), designated);
-    assert!(applier.durable_history().unwrap() == current);
+    assert!(applier.journal_tail_history().unwrap() == current);
     drop(applier);
 
     // Reopen: startup validation accepts the stepped follower.
@@ -169,7 +169,7 @@ fn a_follower_refuses_frames_below_its_lineage_and_steps_above_the_frame() {
         drop(applier);
         // Nothing was written by the refused frame.
         let applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-        assert!(applier.durable_history().unwrap() == at, "arm {arm}");
+        assert!(applier.journal_tail_history().unwrap() == at, "arm {arm}");
     }
 }
 
@@ -217,7 +217,7 @@ fn a_follower_refuses_a_promotion_or_restore_anchor_inside_a_frame() {
         drop(applier);
         let applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
         assert!(
-            applier.durable_history().unwrap() == history,
+            applier.journal_tail_history().unwrap() == history,
             "{attribution:?}: nothing was written"
         );
     }
@@ -271,7 +271,7 @@ fn an_epoch_step_is_applied_only_as_a_batch_of_one() {
     );
     drop(applier);
     let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-    assert_eq!(applier.durable_position().unwrap(), history.tail());
+    assert_eq!(applier.journal_tail_position().unwrap(), history.tail());
     assert_eq!(applied_epoch(&applier), base);
 
     applier.apply_batch(&[&first]).unwrap();
@@ -285,5 +285,5 @@ fn an_epoch_step_is_applied_only_as_a_batch_of_one() {
         applier.apply_batch(&[&third, &fourth]).unwrap(),
         after_two.tail()
     );
-    assert!(applier.durable_history().unwrap() == after_two);
+    assert!(applier.journal_tail_history().unwrap() == after_two);
 }

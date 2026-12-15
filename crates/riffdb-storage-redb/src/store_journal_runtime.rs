@@ -1254,6 +1254,9 @@ impl SharedRedb {
                 JournalFrameKind::EventConsumerTransition => {
                     CompositeFrameKindV1::EventConsumerTransition
                 }
+                JournalFrameKind::ReceivedReceipts => {
+                    return Err(storage_error(StorageErrorKind::CorruptData));
+                }
             };
             let stage = self.rebuild_composite_stage_for_frame(&view, &frame.encoded)?;
             let (next, _) = stage.seal_encoded_frame_with_mutations(

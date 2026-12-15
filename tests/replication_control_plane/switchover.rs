@@ -297,7 +297,7 @@ async fn a_switchover_hands_over_without_loss_and_the_former_primary_attaches() 
     // its store, whose admission row went with the conversion, starts at
     // that anchor, directly after `S_handoff`.
     let crossed = super::oracle::follower(&voters.fixture.database(name(1)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         crossed.lineage().history_incarnation(),
@@ -534,7 +534,7 @@ async fn a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_agai
                 );
             } else {
                 let crossed = super::oracle::follower(&voters.fixture.database(name(1)))
-                    .durable_history()
+                    .journal_tail_history()
                     .unwrap();
                 assert!(
                     crossed.lineage().leadership_epoch().get() > epoch,

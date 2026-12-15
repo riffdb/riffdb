@@ -34,7 +34,7 @@ use riffdb_storage_redb::{
 use riffdb_types::{ContractMigrationOperationId, ProjectionId};
 
 use crate::projection_worker::MigrationProjectionBuilder;
-use crate::startup::{RedbStartupError, open_redb_follower_startup_cancellable};
+use crate::startup::{RedbStartupError, open_redb_follower_startup_with_profiles_cancellable};
 
 /// Maximum backfill batches executed inside one follower step (non-cutover or
 /// pending-cutover) so frame acknowledgements, lease renewals, and
@@ -368,7 +368,7 @@ impl FollowerOnlineMigrationTracker {
     /// advances the follower store.
     pub(crate) fn prepare_proposed_cutover_frame(
         &mut self,
-        applier: &RedbFollowerApplier,
+        applier: &mut RedbFollowerApplier,
         frame: &ChangelogFrameV3,
         stream_epoch: riffdb_types::LeadershipEpochV1,
         vote: Option<&riffdb_commit::ControlVoteCell>,
@@ -383,7 +383,7 @@ impl FollowerOnlineMigrationTracker {
             }
         }
         let operation_id = cutover_op.ok_or_else(corrupt)?;
-        let history = applier.durable_history()?;
+        let history = applier.drain_journal()?;
         let durable_pos = history.tail();
         let prepare = applier
             .read_online_migration_prepare_sync(operation_id)?
@@ -467,7 +467,7 @@ impl FollowerOnlineMigrationTracker {
     /// publishes reads, and only then acknowledges `C`.
     pub(crate) fn apply_cutover_held_notice(
         &mut self,
-        applier: RedbFollowerApplier,
+        mut applier: RedbFollowerApplier,
         held: CutoverAttemptV1,
         vote: Option<&riffdb_commit::ControlVoteCell>,
         startup_inputs: &StartupValidationInputs,
@@ -486,7 +486,7 @@ impl FollowerOnlineMigrationTracker {
             return Ok(FollowerHeldApplyOutcome::NotPrepared(applier));
         }
         let notice = CutoverHeldNoticeV1::new(marker.operation_id(), marker.attempt(), pos);
-        let durable_pos = applier.durable_position()?;
+        let durable_pos = applier.drain_journal()?.tail();
         // Silent-at-`C` follower learning `C` is held (`ADR-0380` decision 14):
         // check the vote under the report lock and let caller replay/delete
         // marker/publish reads.
@@ -558,7 +558,9 @@ impl FollowerOnlineMigrationTracker {
         };
         let active = self.active.take().ok_or_else(corrupt)?;
         let _ = active.stage.into_ports();
-        let verified_store = applier.durable_history()?;
+        let commit_profile = applier.commit_profile();
+        let extent_profile = applier.extent_profile();
+        let verified_store = applier.drain_journal()?;
         applier.close()?;
         riffdb_storage_redb::publish_follower_online_migration_stage_at_history(
             &follower_db_path,
@@ -569,9 +571,11 @@ impl FollowerOnlineMigrationTracker {
         if std::env::var("RIFFDB_ONLINE_CUTOVER_EDGE").as_deref() == Ok("follower-after-rename") {
             std::process::exit(91);
         }
-        let reopened = open_redb_follower_startup_cancellable(
+        let reopened = open_redb_follower_startup_with_profiles_cancellable(
             &follower_db_path,
             startup_inputs.clone(),
+            commit_profile,
+            extent_profile,
             Arc::clone(cancellation),
         )
         .map_err(map_startup_err)?;
@@ -620,7 +624,7 @@ impl FollowerOnlineMigrationTracker {
         )? {
             BackfillAdvanceOutcome::InProgress => Ok(true),
             BackfillAdvanceOutcome::ReadyForCatchUp => {
-                let target = applier.durable_position()?;
+                let target = applier.journal_tail_position()?;
                 if !drain_pending_delta_receipts(active, target, cancellation)? {
                     let op_id = active.prepare.operation_id();
                     self.active = None;
@@ -671,7 +675,7 @@ impl FollowerOnlineMigrationTracker {
                 return Err(corrupt());
             }
         }
-        let pre_frame_point = applier.durable_position()?;
+        let pre_frame_point = applier.journal_tail_position()?;
         let applied = applier.apply_batch(bytes)?;
         check_cancel(cancellation)?;
         // The batch carries no cutover, so it ends the attempt a prepared
@@ -857,7 +861,7 @@ impl FollowerOnlineMigrationTracker {
         }
 
         let Some((cutover_idx, cutover)) = cutover_in_frame else {
-            let pre_frame_point = applier.durable_position()?;
+            let pre_frame_point = applier.journal_tail_position()?;
             let applied = applier.apply_frame(bytes)?;
             check_cancel(cancellation)?;
             // Any transaction after P other than C ends the attempt a prepared
@@ -881,6 +885,7 @@ impl FollowerOnlineMigrationTracker {
                     abort_idx > prep_idx && op_id == prepare.operation_id()
                 });
                 if !aborted_after_prepare {
+                    applier.drain_journal()?;
                     let (mut stage, _) =
                         open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)?;
                     match advance_follower_backfill(
@@ -967,7 +972,7 @@ impl FollowerOnlineMigrationTracker {
             };
 
         if self.active.is_none() {
-            let pre_cutover_point = applier.durable_position()?;
+            let pre_cutover_point = applier.drain_journal()?.tail();
             let prefix_receipts_slice = &frame.receipts()[..cutover_idx];
             let prefix_applied = if cutover_idx > 0 {
                 let prefix_frame =
@@ -975,6 +980,7 @@ impl FollowerOnlineMigrationTracker {
                         .map_err(|_| corrupt())?;
                 let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
                 let applied = applier.apply_frame(&prefix_bytes)?;
+                applier.drain_journal()?;
                 applied_prefix_point = Some(applied);
                 applied
             } else {
@@ -1055,7 +1061,7 @@ impl FollowerOnlineMigrationTracker {
                 return Err(corrupt());
             }
             if !active.backfill_complete {
-                let pre_cutover_point = applier.durable_position()?;
+                let pre_cutover_point = applier.journal_tail_position()?;
                 let prefix_applied = if cutover_idx > 0 {
                     let prefix_receipts_slice = &frame.receipts()[..cutover_idx];
                     let prefix_frame =
@@ -1063,6 +1069,7 @@ impl FollowerOnlineMigrationTracker {
                             .map_err(|_| corrupt())?;
                     let prefix_bytes = prefix_frame.encode().map_err(|_| corrupt())?;
                     let applied = applier.apply_frame(&prefix_bytes)?;
+                    let _ = applier.drain_journal()?;
                     active.buffer_delta_receipts(prefix_receipts_slice)?;
                     applied_prefix_point = Some(applied);
                     applied
@@ -1145,7 +1152,9 @@ impl FollowerOnlineMigrationTracker {
         // otherwise refuse a C that arrived as a frame (`ADR-0380` decision 12).
         discard_stale_markers_after_frame(&applier, std::iter::once(cutover.operation_id()))?;
         // Close v1 applier, atomically swap stage -> follower_db, and reopen validated v2 follower applier.
-        let verified_store = applier.durable_history()?;
+        let commit_profile = applier.commit_profile();
+        let extent_profile = applier.extent_profile();
+        let verified_store = applier.drain_journal()?;
         applier.close()?;
         riffdb_storage_redb::publish_follower_online_migration_stage_at_history(
             &follower_db_path,
@@ -1153,9 +1162,11 @@ impl FollowerOnlineMigrationTracker {
             verified_store,
         )?;
 
-        let reopened = open_redb_follower_startup_cancellable(
+        let reopened = open_redb_follower_startup_with_profiles_cancellable(
             &follower_db_path,
             startup_inputs.clone(),
+            commit_profile,
+            extent_profile,
             Arc::clone(cancellation),
         )
         .map_err(map_startup_err)?;
@@ -1182,10 +1193,9 @@ impl FollowerOnlineMigrationTracker {
             let tail_bytes = tail_frame.encode().map_err(|_| corrupt())?;
             covered = new_applier.apply_frame(&tail_bytes)?;
         }
-        // ADR-0415 decision 3: the stage's cutover commit, or the tail
-        // frame's apply, recorded the acknowledged point with the applied
-        // one; the swap writes no further transaction.
-        if new_applier.recorded_acknowledgement()? != Some(covered) {
+        // ADR-0415 decision 3 / ADR-0422 decision 4: the stage's cutover commit,
+        // or the tail frame's journal sync, binds the durable tail to `covered`.
+        if new_applier.journal_tail_position()? != covered {
             return Err(corrupt());
         }
         Ok(FollowerMigrationApplyOutcome::Applied {
@@ -1202,7 +1212,7 @@ fn discard_stale_markers_after_frame(
     applier: &RedbFollowerApplier,
     operations: impl Iterator<Item = riffdb_types::ContractMigrationOperationId>,
 ) -> Result<(), StorageError> {
-    let history = applier.durable_history()?;
+    let history = applier.journal_tail_history()?;
     for operation in operations {
         let _ =
             discard_stale_follower_prepared_marker(applier.database_path(), operation, &history)?;
@@ -1256,7 +1266,10 @@ fn open_or_create_follower_stage(
     if let Some((resumed_path, resolved_anchor)) =
         try_resume_follower_online_migration_stage(applier.database_path(), &prepare)?
     {
-        let store = RedbFollowerStore::open(&resumed_path)?;
+        let store = RedbFollowerStore::open_with_commit_profile(
+            &resumed_path,
+            riffdb_storage_redb::RedbCommitProfile::Hardened,
+        )?;
         let candidate_stage =
             RedbContractMigrationStage::open_follower_online(store, &prepare, resolved_anchor)?;
         let stage_seq = candidate_stage
@@ -1294,7 +1307,10 @@ fn open_or_create_follower_stage(
                 applier.database_path(),
                 prepare.operation_id(),
             )?;
-            let store = RedbFollowerStore::open(&created)?;
+            let store = RedbFollowerStore::open_with_commit_profile(
+                &created,
+                riffdb_storage_redb::RedbCommitProfile::Hardened,
+            )?;
             RedbContractMigrationStage::open_follower_online(store, &prepare, applied_point)?
         }
     };

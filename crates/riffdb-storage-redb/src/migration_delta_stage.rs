@@ -1036,7 +1036,10 @@ pub fn try_resume_follower_online_migration_stage(
         return Ok(None);
     }
     let inspect = (|| -> Result<Option<ChangelogHistoryPointV3>, StorageError> {
-        let store = crate::RedbFollowerStore::open(&stage_path)?;
+        let store = crate::RedbFollowerStore::open_with_commit_profile(
+            &stage_path,
+            crate::RedbCommitProfile::Hardened,
+        )?;
         let ports = store.into_follower_migration_stage_ports();
         let transaction = ports.begin_read()?;
         let active = read_active(&transaction)?;
@@ -1361,6 +1364,19 @@ fn finalize_published_follower_online_migration_sidecars(
         // must be kept.
         remove_file_if_present(&target_derived)?;
     }
+    // ADR-0422 decision 8: discard any predecessor follower journal sidecars
+    // and any stage journal sidecars so no frame from before the stage cutover
+    // can survive to replay against the migrated store.
+    crate::journal::received_receipts::remove_all_follower_journal_files_with_media(
+        &crate::media::RealJournalMedia,
+        follower_db_path,
+    )
+    .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    crate::journal::received_receipts::remove_all_follower_journal_files_with_media(
+        &crate::media::RealJournalMedia,
+        stage_path,
+    )
+    .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     observe(FollowerCutoverStep::DerivedSettled)?;
     // F-65: sync parent directory before renaming the format marker so the
     // marker cannot become durable ahead of derived-sidecar replacement.
@@ -1493,6 +1509,11 @@ fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     }
     crate::store::discard_replaced_derived_sidecar(stage_path)?;
+    crate::journal::received_receipts::remove_all_follower_journal_files_with_media(
+        &crate::media::RealJournalMedia,
+        stage_path,
+    )
+    .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     crate::backup::remove_sealed_extents_beside(stage_path)?;
     // Remove the format marker before the base `.stage` file so an interrupted
     // discard can never look like an interrupted post-rename cutover

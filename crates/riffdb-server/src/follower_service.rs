@@ -196,7 +196,7 @@ impl RunningFollowerService {
             // published yet so all application reads are refused, while
             // durable history still proves lineage identity.
             let history = reads
-                .durable_history()
+                .journal_tail_history()
                 .ok_or(ProductionGraphBuildError::CurrentView)?;
             if history.lineage().database_id() != startup.database_id
                 || history.lineage().history_incarnation()
@@ -346,7 +346,7 @@ impl RunningFollowerService {
             crate::control_plane_host::attach(
                 &lifecycle,
                 policy.clone(),
-                Arc::new(move || reads.durable_history()),
+                Arc::new(move || reads.journal_tail_history()),
                 None,
                 promotion.clone(),
                 None,
@@ -645,9 +645,8 @@ impl FollowerOperationalStatus {
                         HealthComponentStatus::Degraded
                     },
                 ),
-                ComponentHealth::replication(follower_replication_statistics(
-                    &view,
-                    source.source_stalled(),
+                ComponentHealth::replication(follower_replication_statistics_from_reads(
+                    &view, &source,
                 )?),
             ])
             .and_then(|snapshot| {
@@ -681,17 +680,39 @@ impl FollowerOperationalStatus {
                 None,
                 count,
             )
-            .with_replication(follower_replication_statistics(
-                &view,
-                reads.source_stalled(),
-            )?))
+            .with_replication(follower_replication_statistics_from_reads(&view, &reads)?))
         });
         Self { health, statistics }
     }
 }
+pub(crate) fn follower_replication_statistics_from_reads(
+    view: &crate::replication_bootstrap::FollowerReadView,
+    reads: &FollowerReadSnapshots,
+) -> Result<riffdb_service::ReplicationStatistics, OperationalStatusError> {
+    let applied = view.history().tail().frontier();
+    let (acknowledged, observed_source_head) = match reads.recorded_journal_observation() {
+        Some(observation) => (
+            Some(observation.history.tail().frontier()),
+            observation.source_head,
+        ),
+        None => (
+            view.acknowledged().map(|point| point.frontier()),
+            view.source_head(),
+        ),
+    };
+    let source_frontier = if reads.source_stalled() {
+        None
+    } else {
+        observed_source_head.map(|head| head.frontier())
+    };
+    riffdb_service::ReplicationStatistics::follower(applied, acknowledged, source_frontier)
+        .map_err(|_| OperationalStatusError::Integrity)
+}
+
 /// A follower whose source stalled it (`source_stalled`) reports its source
 /// head unknown: the source refuses it, so its lag cannot be measured and its
 /// replication component is degraded (hazard (b) of WP-983).
+#[cfg(test)]
 pub(crate) fn follower_replication_statistics(
     view: &crate::replication_bootstrap::FollowerReadView,
     source_stalled: bool,

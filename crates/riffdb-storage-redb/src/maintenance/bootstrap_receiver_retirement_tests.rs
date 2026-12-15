@@ -63,7 +63,7 @@ fn receiver_retirement_preserves_live_bytes_and_exclusion_through_exact_retry() 
         assert!(!scope.join("receiver/transfer").exists());
         assert!(RedbFollowerStore::open(&path).is_err());
         assert_eq!(
-            applier.durable_position().unwrap(),
+            applier.journal_tail_position().unwrap(),
             manifest.fence().history().tail()
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -92,7 +92,7 @@ fn receiver_retirement_after_an_applied_epoch_step_retires_the_scratch() {
     let scope = crate::test_path::ScopedDirectory::new("receiver-retirement-step");
     let (repository, manifest) = fixture(&scope);
     let mut applier = physical_applier(&scope.join("live.redb"));
-    let before = applier.durable_history().unwrap();
+    let before = applier.journal_tail_history().unwrap();
     assert_eq!(before.tail(), manifest.fence().history().tail());
     let lineage = before.lineage();
     let to = lineage.leadership_epoch().checked_next().unwrap();
@@ -113,13 +113,13 @@ fn receiver_retirement_after_an_applied_epoch_step_retires_the_scratch() {
     .encode()
     .unwrap();
     applier.apply_frame(&frame).unwrap();
-    let stepped = applier.durable_history().unwrap();
+    let stepped = applier.journal_tail_history().unwrap();
     assert_eq!(stepped.lineage().leadership_epoch(), to);
     assert!(lineage.continues_into(stepped.lineage()));
     applier.retire_bootstrap_scratch(&repository).unwrap();
     assert!(!scope.join("receiver/candidate").exists());
     assert!(!scope.join("receiver/transfer").exists());
-    assert_eq!(applier.durable_history().unwrap(), stepped);
+    assert_eq!(applier.journal_tail_history().unwrap(), stepped);
     applier.close().unwrap();
 }
 
@@ -233,7 +233,7 @@ fn receiver_retirement_repeated_process_crashes_resume_without_losing_the_live_f
                 .run_follower()
                 .unwrap();
             assert_eq!(
-                physical_applier(&path).durable_position().unwrap(),
+                physical_applier(&path).journal_tail_position().unwrap(),
                 manifest.fence().history().tail()
             );
             assert!(path.exists());

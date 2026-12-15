@@ -101,6 +101,7 @@ async fn a_vote_refused_frame_ends_the_batch_with_the_frames_before_it_durable()
         ))
     );
     let durable = Point::from_receipt(&peer.receipts[3]).unwrap();
+    receiver.drain_and_publish_for_test().await.unwrap();
     assert_eq!(readers.latest().unwrap().history().tail(), durable);
     assert_eq!(
         receiver
@@ -108,13 +109,13 @@ async fn a_vote_refused_frame_ends_the_batch_with_the_frames_before_it_durable()
             .as_ref()
             .unwrap()
             .value
-            .durable_position()
+            .journal_tail_position()
             .unwrap(),
         durable
     );
     receiver.close().await.unwrap();
     let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-    assert_eq!(reopened.applier.durable_position().unwrap(), durable);
+    assert_eq!(reopened.applier.journal_tail_position().unwrap(), durable);
 }
 
 /// A frame whose header epoch differs from the batch's ends the batch and
@@ -170,7 +171,7 @@ async fn frames_a_split_leaves_behind_are_applied_in_order_on_the_same_stream() 
     receiver.close().await.unwrap();
     let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
     assert_eq!(
-        reopened.applier.durable_position().unwrap(),
+        reopened.applier.journal_tail_position().unwrap(),
         Point::from_receipt(&peer.receipts[599]).unwrap()
     );
 }
@@ -253,7 +254,7 @@ async fn a_repeated_frame_is_never_applied_with_a_batch() {
         drop(receiver);
         let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
         assert_eq!(
-            reopened.applier.durable_position().unwrap(),
+            reopened.applier.journal_tail_position().unwrap(),
             first,
             "repeat {repeat}"
         );
@@ -373,7 +374,7 @@ fn a_batch_ends_before_a_frame_applied_alone_or_past_the_frame_ceilings() {
     let kept = |frames: Vec<riffdb_service::ReplicationFrame>| {
         let mut batch = frames;
         let total = batch.len();
-        let (frames, leftover) = split_batch(&mut batch, epoch).unwrap();
+        let (frames, leftover) = split_batch(&mut batch, epoch, None).unwrap();
         assert_eq!(frames.len(), batch.len());
         assert_eq!(frames.len() + leftover.len(), total);
         frames.len()
@@ -398,7 +399,7 @@ fn a_batch_ends_before_a_frame_applied_alone_or_past_the_frame_ceilings() {
     // A frame whose decoded header epoch is not the batch's is corrupt.
     let mut other = vec![ordinary()];
     assert_eq!(
-        split_batch(&mut other, Some(2)).unwrap_err().kind(),
+        split_batch(&mut other, Some(2), None).unwrap_err().kind(),
         StorageErrorKind::CorruptData
     );
 }

@@ -88,6 +88,10 @@ mod columnar_projection_control;
 mod command_authority;
 mod command_locator_read;
 mod command_locators;
+mod follower_validation_view;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use journal::received_receipts::FollowerJournalFailpoint;
 
 /// The last command segment one bounded request decoded, reused only for
 /// identical row bytes (`ADR-0286`), so a request reading many events or

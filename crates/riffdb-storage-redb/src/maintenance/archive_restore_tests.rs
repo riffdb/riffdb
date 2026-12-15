@@ -309,7 +309,7 @@ fn a_backup_after_an_epoch_step_restores_and_validates() {
         .begin_archive_replay(repository, &AtomicBool::new(false))
         .unwrap();
     let applier = validated_applier(&path);
-    assert_eq!(applier.durable_history().unwrap(), stepped);
+    assert_eq!(applier.materialized_history().unwrap(), stepped);
     let replayed = stage.replay(applier, &AtomicBool::new(false)).unwrap();
     assert_eq!(replayed.history().lineage(), stepped.lineage());
     crate::startup::RedbOfflineIntegrityScrub::from_inputs(&path, inputs())
@@ -451,7 +451,7 @@ fn archive_restore_replays_current_v2_source_without_transferring_primary_admiss
     assert_eq!(authority(&path, true), before);
     assert!(crate::RedbStore::open(&path).is_err());
     let applier = validated_applier(&path);
-    assert_eq!(applier.durable_history().unwrap(), original);
+    assert_eq!(applier.materialized_history().unwrap(), original);
     let replayed = stage.replay(applier, &AtomicBool::new(false)).unwrap();
     assert_eq!(replayed.history().tail(), last);
     // Replay keeps the current source catalog: V2 by default, V3 on the leg.
@@ -489,7 +489,7 @@ fn archive_restore_replays_verified_full_backup_through_the_real_follower_applie
     );
     assert!(crate::RedbStore::open(&path).is_err());
     let applier = validated_applier(stage.staged_database_file());
-    assert_eq!(applier.durable_history().unwrap(), original);
+    assert_eq!(applier.materialized_history().unwrap(), original);
     let replayed = stage.replay(applier, &AtomicBool::new(false)).unwrap();
     assert_eq!(replayed.history().tail(), last);
     let after = authority(&path, true);
@@ -594,7 +594,7 @@ fn archive_restore_rejects_an_applier_for_another_file_even_with_the_same_histor
     let applier = validated_applier(second.staged_database_file());
     assert!(stage.replay(applier, &AtomicBool::new(false)).is_err());
     let unaffected = validated_applier(second.staged_database_file());
-    assert_eq!(unaffected.durable_history().unwrap(), history);
+    assert_eq!(unaffected.materialized_history().unwrap(), history);
     unaffected.close().unwrap();
     assert!(!scope.join("stage").exists());
 }

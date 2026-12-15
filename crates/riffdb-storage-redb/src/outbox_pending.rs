@@ -100,7 +100,7 @@ pub(crate) fn state_for_status(status: Option<&[u8]>) -> Result<Option<u8>, Stor
 }
 
 /// The row a prior status row (or its absence) names.
-fn prior_state(prior: Option<&[u8]>) -> Result<Option<u8>, StorageError> {
+pub(crate) fn prior_state(prior: Option<&[u8]>) -> Result<Option<u8>, StorageError> {
     prior.map_or(Ok(Some(STATE_PENDING)), state_of)
 }
 

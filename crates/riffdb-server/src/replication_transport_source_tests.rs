@@ -343,7 +343,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         );
         drop(tail);
     }
-    let locally_durable = applier.durable_position().unwrap();
+    let locally_durable = applier.journal_tail_position().unwrap();
     applier.close().unwrap();
     // Commit one real post-reopen source transaction so the reopened follower
     // advances past `locally_durable` without relying on idle hold-receipt churn.

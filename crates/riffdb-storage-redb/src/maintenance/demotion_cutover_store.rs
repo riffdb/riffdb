@@ -166,6 +166,7 @@ impl RedbMaintenanceStorage {
             &database,
             &self.database_file,
             &crate::media::RealJournalMedia,
+            crate::RedbCommitProfile::Hardened,
         )?;
         Ok(anchor.point)
     }
@@ -327,6 +328,7 @@ impl RedbMaintenanceStorage {
             &database,
             &self.database_file,
             &crate::media::RealJournalMedia,
+            crate::RedbCommitProfile::Hardened,
         )?;
         Ok(new_lineage)
     }
@@ -390,6 +392,9 @@ impl RedbMaintenanceStorage {
             crate::journal::journal_path(&self.database_file),
             crate::journal::checkpoint_journal_path(&self.database_file),
             crate::journal::spare_journal_path(&self.database_file),
+            crate::journal::sealing_journal_path(&self.database_file),
+            crate::journal::recycled_journal_path(&self.database_file),
+            crate::journal::preparing_spare_journal_path(&self.database_file),
         ] {
             if sidecar.exists() {
                 let _ = fs::remove_file(sidecar);
@@ -447,7 +452,8 @@ impl RedbMaintenanceStorage {
         };
         self.cleanup_demoted_follower_artifacts()?;
         edge("retired");
-        inspection.validate_follower_open(&self.database_file)?;
+        inspection
+            .validate_follower_open(&self.database_file, crate::RedbCommitProfile::Hardened)?;
         Ok(Some(history))
     }
 
@@ -475,7 +481,14 @@ impl RedbMaintenanceStorage {
         if !crate::follower_lifecycle::is_attached(&read)? {
             return Ok(None);
         }
-        crate::changelog_v3_roots::read_checkpoint_roots(&read)
+        let Some(redb_history) = crate::changelog_v3_roots::read_checkpoint_roots(&read)? else {
+            return Ok(None);
+        };
+        drop(read);
+        drop(inspection);
+        drop(file);
+        crate::RedbFollowerStore::journal_tail_history_from_disk(&self.database_file, redb_history)
+            .map(Some)
     }
 
     /// The durable `ChangelogHistoryStateV3` of a closed primary store, read
@@ -546,6 +559,9 @@ impl RedbMaintenanceStorage {
     ) -> Result<ChangelogHistoryPointV3, StorageError> {
         self.verify_path_custody()?;
         let anchor = SwitchoverAnchor::decode(new_lineage, encoded_promotion_anchor_receipt)?;
+        // ADR-0422 decision 8: decide crossing permission against the journal
+        // tail by materializing any pending follower journal suffix first.
+        crate::RedbFollowerStore::materialize_journal_if_present(&self.database_file)?;
         let (file, mut marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
         let plan = plan_anchor_advance(&inspection.begin_read()?, new_lineage, &anchor)?;
@@ -620,11 +636,24 @@ impl RedbMaintenanceStorage {
         self.require_pinned_store(&file)?;
         super::super::path_guard::check_admissible_marker(&mut marker)?;
         transaction.commit().map_err(commit_error)?;
-
+        // ADR-0422 decision 8: reanchor the follower journal at the anchor in a
+        // fresh synced extent (preserving Compact vs Standard extent profile)
+        // so no journaled frame past the anchor survives.
+        crate::RedbFollowerStore::reanchor_journal_after_crossing(
+            &self.database_file,
+            after,
+            None,
+        )?;
+        let post_profile = if crate::journal::journal_path(&self.database_file).exists() {
+            crate::RedbCommitProfile::Standard
+        } else {
+            crate::RedbCommitProfile::Hardened
+        };
         crate::store::validate_follower_open(
             &database,
             &self.database_file,
             &crate::media::RealJournalMedia,
+            post_profile,
         )?;
         Ok(anchor.point)
     }
@@ -658,6 +687,9 @@ impl RedbMaintenanceStorage {
         }
         let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
         let new_lineage = anchor.successor;
+        // ADR-0422 decision 8: decide crossing permission against the journal
+        // tail by materializing any pending follower journal suffix first.
+        crate::RedbFollowerStore::materialize_journal_if_present(&self.database_file)?;
         let (file, mut marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
         let before = {
@@ -752,10 +784,24 @@ impl RedbMaintenanceStorage {
         self.require_pinned_store(&file)?;
         super::super::path_guard::check_admissible_marker(&mut marker)?;
         transaction.commit().map_err(commit_error)?;
+        // ADR-0422 decision 8: reanchor the follower journal at the fork anchor
+        // in a fresh synced extent (preserving Compact vs Standard extent
+        // profile) so no journaled frame past the anchor survives.
+        crate::RedbFollowerStore::reanchor_journal_after_crossing(
+            &self.database_file,
+            after,
+            None,
+        )?;
+        let post_profile = if crate::journal::journal_path(&self.database_file).exists() {
+            crate::RedbCommitProfile::Standard
+        } else {
+            crate::RedbCommitProfile::Hardened
+        };
         crate::store::validate_follower_open(
             &database,
             &self.database_file,
             &crate::media::RealJournalMedia,
+            post_profile,
         )?;
         Ok(new_lineage)
     }

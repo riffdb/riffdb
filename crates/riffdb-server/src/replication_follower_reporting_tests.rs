@@ -200,6 +200,7 @@ async fn continuous_receiver_reports_after_bounded_batches_and_flushes_progress_
             applied,
             Point::from_receipt(&peer.receipts[through - 1]).unwrap()
         );
+        receiver.drain_and_publish_for_test().await.unwrap();
         let view = readers.latest().unwrap();
         assert_eq!(view.history().tail(), applied);
         let head = view.source_head().unwrap();
@@ -242,7 +243,7 @@ async fn continuous_receiver_reports_after_bounded_batches_and_flushes_progress_
     receiver.close().await.unwrap();
     let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
     assert_eq!(
-        reopened.applier.durable_position().unwrap(),
+        reopened.applier.journal_tail_position().unwrap(),
         Point::from_receipt(peer.receipts.last().unwrap()).unwrap()
     );
 }
@@ -297,6 +298,7 @@ async fn source_head_mismatch_or_regression_refuses_before_apply_and_withdraws_r
                 Some(first)
             );
             // Source progress never substitutes for actual durable apply.
+            receiver.drain_and_publish_for_test().await.unwrap();
             assert_eq!(readers.latest().unwrap().history().tail(), first);
             assert_eq!(readers.latest().unwrap().source_head(), Some(far));
             assert_eq!(
@@ -348,7 +350,7 @@ async fn source_head_mismatch_or_regression_refuses_before_apply_and_withdraws_r
         );
         drop(receiver);
         let opened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
-        assert_eq!(opened.applier.durable_position().unwrap(), expected);
+        assert_eq!(opened.applier.journal_tail_position().unwrap(), expected);
     }
 }
 
@@ -547,7 +549,7 @@ async fn continuous_receiver_terminal_refusals_require_validated_reopen() {
         );
         let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
         assert_eq!(
-            reopened.applier.durable_position().unwrap(),
+            reopened.applier.journal_tail_position().unwrap(),
             fixture.manifest.fence().history().tail()
         );
     }
@@ -635,7 +637,7 @@ async fn after_an_epoch_step_the_acknowledging_reopen_is_not_paced() {
             .as_ref()
             .unwrap()
             .value
-            .durable_position()
+            .journal_tail_position()
             .unwrap(),
         applied
     );

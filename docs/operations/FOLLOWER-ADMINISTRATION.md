@@ -161,7 +161,32 @@ riffdb --config ./operator.toml --output json follower status
 `replication` component and `ReplicationStatistics` (`role`,
 `history_incarnation`, `source_frontier`, `applied_frontier`,
 `acknowledged_frontier`, `registered_followers`, `application_lag_sequences`,
-and `administration_lag_sequences`).
+`administration_lag_sequences`, `journal_application_lag_sequences`, and
+`journal_administration_lag_sequences`).
+
+Under the default `standard` commit profile (`redb_commit_profile = "standard"`),
+a follower acknowledges a batch once every validation check passes and the batch
+is synced (`fdatasync`) in its own durability journal, then materializes it into
+redb lazily through continuous in-place checkpoints:
+
+- `acknowledged_frontier` reports the follower's synced journal tail;
+  `journal_application_lag_sequences` and `journal_administration_lag_sequences`
+  measure the sequence distance from the observed `source_frontier` to that
+  journal tail (**journal lag**).
+- `applied_frontier` reports the follower's materialized point in redb (the
+  applied frontier served by `REP-004` reads and `Causal` waits);
+  `application_lag_sequences` and `administration_lag_sequences` measure the
+  sequence distance from the observed `source_frontier` to that materialized
+  point (**read lag**).
+- Under `redb_commit_profile = "hardened"`, a follower keeps no journal and
+  commits each received batch directly into redb before acknowledging, so its
+  journal lag and read lag coincide once acknowledged.
+
+A Standard follower's durability journal shares the database file's directory
+and adds an active extent plus a lazily prepared spare extent (about 256 MiB
+under `extent_profile = "standard"`, or 16 MiB under `extent_profile = "compact"`).
+Retired follower extents wholly at or below the materialized anchor are removed
+immediately.
 
 A follower whose source keeps refusing it keeps retrying. Once the refusals
 have lasted 20 seconds it logs `RDB-LOG-0309` (`replication`, warning) naming
@@ -197,17 +222,19 @@ A follower serves `QueryProjection` and `GetProjectionStatus` for every
 projection in its active contract, with the same capability permissions
 (`QueryProjection`, `ReadProjectionStatus`) as the primary. No follower
 configuration is required. The follower computes the projection rows itself from
-the commits it has applied. It replays every projection through each batch of
-received commits once the batch is durable, before it publishes those commits
-to readers. So once `Stats` or the
-`replication` component reports an applied frontier of `N`, a projection query
+the commits it has materialized into redb. Under the default `standard` commit
+profile, received frames synced in the follower's journal are materialized by
+continuous in-place checkpoints before projections replay and before those
+commits are published to readers, so follower reads never observe an
+unmaterialized frame. Once `Stats` or the
+`replication` component reports an `applied_frontier` of `N`, a projection query
 with `required_sequence` at or below `N` answers `Ready` at frontier `N`, with
 the rows the primary serves at sequence `N`. A larger `required_sequence` waits
-for replication within the request's `wait_nanos` and then returns
-`WaitTimedOut` with the follower's current frontier. On a follower,
-`GetProjectionStatus` reports `Ready` with the published frontier at the applied
-frontier. The follower's generation is its own, and it can differ from the
-primary's.
+for materialization and replay within the request's `wait_nanos` and then returns
+`WaitTimedOut` with the follower's current materialized frontier. On a follower,
+`GetProjectionStatus` reports `Ready` with the published frontier at the
+materialized `applied_frontier`. The follower's generation is its own, and it
+can differ from the primary's.
 
 ## Primary fencing, promotion, and quorum durability
 

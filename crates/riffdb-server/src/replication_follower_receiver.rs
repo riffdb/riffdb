@@ -133,6 +133,8 @@ impl BootstrapReceiverJobs {
         };
         let repository = owner.repository.clone();
         let receiver_inputs = inputs.clone();
+        let commit_profile = self.commit_profile;
+        let extent_profile = self.extent_profile;
         let owner = run_step(owner, move |(), cancellation| {
             // A bootstrap installs the source's current state, which may be
             // the configured lineage after epoch steps (ADR-0403 decision
@@ -148,16 +150,18 @@ impl BootstrapReceiverJobs {
             // follower's stage before crashing prior to rename, finish the
             // rename now (retaining the prepared marker -> silent-at-`C`).
             crate::follower_online_migration::resolve_follower_prepared_cutover_at_startup(&path)?;
-            let checked = crate::startup::open_redb_follower_startup_cancellable(
+            let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
                 &path,
                 inputs,
+                commit_profile,
+                extent_profile,
                 Arc::clone(cancellation),
             )
             .map_err(|error| match error {
                 crate::startup::RedbStartupError::Storage(error) => error,
                 _ => corrupt(),
             })?;
-            let history = checked.applier.durable_history()?;
+            let history = checked.applier.journal_tail_history()?;
             let retained = repository
                 .as_ref()
                 .map(|repository| repository.attachment_manifest())
@@ -250,6 +254,18 @@ pub struct FollowerReceiver {
     applied_header_epoch: Option<u64>,
     projection: Option<FollowerProjectionTail>,
     reads: reads::Publication,
+    /// Zero-polling notification fired by `FollowerJournalRuntime` whenever an
+    /// in-place follower checkpoint commits to redb (`ADR-0422` decision 5).
+    materialized_notify: Arc<tokio::sync::Notify>,
+    /// Last `RedbFollowerApplier::materialized_version()` published into `reads`.
+    published_materialized_version: u64,
+    /// Coalesced projection tail changes for journaled batches awaiting their
+    /// in-place checkpoint commit into redb (`ADR-0422` decision 5).
+    pending_projection_changes:
+        Option<crate::replication_bootstrap::projection_tail::ProjectionTailChanges>,
+    /// True if a silent-at-`C` marker was cleared on a journaled batch whose
+    /// read view will publish once materialized.
+    pending_cleared_silent_marker: bool,
     startup: Option<crate::startup::FollowerStartupEvidence>,
     source_head: Option<riffdb_service::ReplicationSourceHead>,
     pending_cutover: Option<(Vec<u8>, Option<riffdb_service::ReplicationSourceHead>)>,
@@ -372,6 +388,10 @@ impl FollowerReceiver {
             deadline,
         } = owner;
         let (applier, startup) = value.into_parts();
+        let materialized_notify = Arc::new(tokio::sync::Notify::new());
+        let notify_waker = Arc::clone(&materialized_notify);
+        applier.set_materialized_waker(Arc::new(move || notify_waker.notify_one()));
+        let published_materialized_version = applier.materialized_version();
         let owner = Custody {
             value: applier,
             repository,
@@ -410,6 +430,10 @@ impl FollowerReceiver {
             applied_header_epoch: None,
             projection: Some(FollowerProjectionTail::default()),
             reads: reads::Publication::new(),
+            materialized_notify,
+            published_materialized_version,
+            pending_projection_changes: None,
+            pending_cleared_silent_marker: false,
         }
     }
 
@@ -570,7 +594,8 @@ impl FollowerReceiver {
         owner.deadline = seam_ports::now() + LIFETIME;
         let mut projection = self.projection.take().ok_or_else(unavailable)?;
         let returned = run_step(owner, move |applier, _| {
-            let history = applier.durable_history()?;
+            let history = applier.journal_tail_history()?;
+            let version = applier.materialized_version();
             let marker =
                 riffdb_storage_redb::read_active_follower_prepared_marker(applier.database_path())?;
             let silent_marker = marker
@@ -590,12 +615,20 @@ impl FollowerReceiver {
             };
             Ok((
                 applier,
-                (projection, history, view, silent_marker, prepared_marker),
+                (
+                    projection,
+                    history,
+                    view,
+                    silent_marker,
+                    prepared_marker,
+                    version,
+                ),
             ))
         })
         .await?;
-        let (owner, (projection, history, view, silent_marker, prepared_marker)) =
+        let (owner, (projection, history, view, silent_marker, prepared_marker, version)) =
             returned.separate();
+        self.published_materialized_version = version;
         self.silent_unheld_cutover = silent_marker;
         self.prepared_marker = prepared_marker;
         if let Some(view) = view {
@@ -605,7 +638,7 @@ impl FollowerReceiver {
             // for frontier reports while keeping read views unpublished so
             // every application read is refused until `C` is held or
             // abandoned.
-            self.reads.durable_recorder().record(history);
+            self.reads.durable_recorder().record(history, None);
         }
         self.projection = Some(projection);
         self.owner = Some(owner);
@@ -648,6 +681,7 @@ impl FollowerReceiver {
             let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
             let startup_inputs = self.startup_inputs.clone();
             let durable = self.reads.durable_recorder();
+            let materialized_notify_cutover = Arc::clone(&self.materialized_notify);
             let returned = run_step(owner, move |applier, cancellation| {
                 refuse_reserved_catalog(&pending_bytes)?;
                 let frame = ChangelogFrameV3::decode(&pending_bytes).map_err(|_| corrupt())?;
@@ -668,8 +702,12 @@ impl FollowerReceiver {
                         swapped_generation,
                     } => {
                         drop(frame);
-                        durable.record(applier.durable_history()?);
+                        durable.record(applier.journal_tail_history()?, pending_head);
                         check_cancel(cancellation)?;
+                        if swapped_generation {
+                            let notify_waker = Arc::clone(&materialized_notify_cutover);
+                            applier.set_materialized_waker(Arc::new(move || notify_waker.notify_one()));
+                        }
                         let changed = if swapped_generation {
                             projection = FollowerProjectionTail::default();
                             projection.replay(
@@ -686,10 +724,11 @@ impl FollowerReceiver {
                         }
                         let mut view = projection.capture_read_view(&applier)?;
                         view.source_head = pending_head;
+                        let version = applier.materialized_version();
                         Ok((
                             applier,
                             (
-                                Some((applied, swapped_generation, view, changed)),
+                                Some((applied, swapped_generation, view, changed, version)),
                                 None,
                                 projection,
                                 online_migration,
@@ -702,7 +741,7 @@ impl FollowerReceiver {
                         pending_cutover_bytes,
                     } => Ok((
                         {
-                            durable.record(applier.durable_history()?);
+                            durable.record(applier.journal_tail_history()?, pending_head);
                             applier
                         },
                         (
@@ -728,8 +767,11 @@ impl FollowerReceiver {
                 publication_attempt.complete();
                 return Ok(None);
             }
-            let (applied, swapped_generation, view, changed) =
+            let (applied, swapped_generation, view, changed, version) =
                 completed.ok_or_else(|| storage(corrupt()))?;
+            self.published_materialized_version = version;
+            self.pending_projection_changes = None;
+            self.pending_cleared_silent_marker = false;
             if let Some(mut stream) = stream {
                 if stream.claim_pending {
                     owner = retire_scratch(owner).await.map_err(storage)?;
@@ -775,6 +817,7 @@ impl FollowerReceiver {
             crate::follower_online_migration::FollowerOnlineMigrationTracker::has_pending_backfill,
         );
         let base_deadline = stream.deadline;
+        let mut acknowledgement_deadline = None;
         let result = loop {
             if self.under_control_plane()
                 && crate::control_plane_host::designee_identity() != stream.designee
@@ -785,11 +828,21 @@ impl FollowerReceiver {
                 return Ok(None);
             }
             // ADR-0413 decision 1: at most 32 durable frames wait for one
-            // acknowledgement, sent on this open stream.
-            if stream.frames >= REPORT_FRAMES
-                && let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await
+            // acknowledgement, sent on this open stream (checked before
+            // projection replay so due acknowledgements are never delayed).
+            if stream.frames >= REPORT_FRAMES {
+                if let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await {
+                    return self.acknowledgement_failed(owner, error, publication_attempt);
+                }
+                acknowledgement_deadline = None;
+            }
+            if self.pending_projection_changes.is_some()
+                && owner.value.materialized_version() != self.published_materialized_version
             {
-                return self.acknowledgement_failed(owner, error, publication_attempt);
+                owner = self
+                    .publish_materialized_if_advanced(owner)
+                    .await
+                    .map_err(storage)?;
             }
             // An item a previous batch already took from the transport is
             // next, without waiting.
@@ -800,6 +853,12 @@ impl FollowerReceiver {
             // frames that arrive within it share it.
             let acknowledgement_owed = self.acknowledgement_sendable(&stream);
             let reopen_owed = self.stream_cannot_acknowledge(&stream);
+            if acknowledgement_owed || reopen_owed {
+                acknowledgement_deadline
+                    .get_or_insert_with(|| seam_ports::now() + ACKNOWLEDGEMENT_QUIET);
+            } else {
+                acknowledgement_deadline = None;
+            }
             let item_deadline = if has_pending_backfill {
                 base_deadline.min(seam_ports::now() + Duration::from_millis(200))
             } else {
@@ -810,38 +869,81 @@ impl FollowerReceiver {
             } else {
                 item_deadline
             };
-            let item_deadline = if acknowledgement_owed || reopen_owed {
-                item_deadline.min(seam_ports::now() + ACKNOWLEDGEMENT_QUIET)
+            let item_deadline = if let Some(ack_deadline) = acknowledgement_deadline {
+                item_deadline.min(ack_deadline)
             } else {
                 item_deadline
             };
+            let waiting_materialization = self.pending_projection_changes.is_some();
+            enum WaitOutcome {
+                Item(Result<Option<ReplicationItem>, Failure>),
+                TimedOut,
+                Materialized,
+                #[cfg(feature = "test-fixtures")]
+                GenerationRestart,
+            }
             let received = if seam_ports::now() >= item_deadline {
-                Some(None)
+                Some(WaitOutcome::TimedOut)
             } else {
                 // A pending pull dropped at its deadline keeps the stream.
+                let materialized_notify = Arc::clone(&self.materialized_notify);
                 stop.network(async {
                     let item = seam_ports::timeout_at(item_deadline, stream.source.next_item());
-                    // A test's generation restart ends the quiet window as
-                    // its deadline does.
+                    // A test's generation restart or an in-place follower
+                    // checkpoint commit ends the wait promptly without polling.
                     #[cfg(feature = "test-fixtures")]
-                    let item = async {
+                    let outcome = async {
                         tokio::select! {
                             biased;
-                            item = item => item.ok(),
-                            () = crate::control_plane_host::fixture::generation_restart_pending() => None,
+                            item = item => match item {
+                                Ok(res) => WaitOutcome::Item(res),
+                                Err(_) => WaitOutcome::TimedOut,
+                            },
+                            () = crate::control_plane_host::fixture::generation_restart_pending() => {
+                                WaitOutcome::GenerationRestart
+                            }
+                            () = materialized_notify.notified(), if waiting_materialization => {
+                                WaitOutcome::Materialized
+                            }
                         }
                     };
                     #[cfg(not(feature = "test-fixtures"))]
-                    let item = async { item.await.ok() };
-                    item.await
+                    let outcome = async {
+                        tokio::select! {
+                            biased;
+                            item = item => match item {
+                                Ok(res) => WaitOutcome::Item(res),
+                                Err(_) => WaitOutcome::TimedOut,
+                            },
+                            () = materialized_notify.notified(), if waiting_materialization => {
+                                WaitOutcome::Materialized
+                            }
+                        }
+                    };
+                    outcome.await
                 })
                 .await
             };
             match received {
-                Some(Some(result)) => break Some(result),
+                Some(WaitOutcome::Item(result)) => break Some(result),
                 // Stopped: the owner returns; the stream closes.
                 None => break None,
-                Some(None) => {}
+                Some(WaitOutcome::Materialized) => {
+                    if self.pending_projection_changes.is_some()
+                        && owner.value.materialized_version() != self.published_materialized_version
+                    {
+                        owner = self
+                            .publish_materialized_if_advanced(owner)
+                            .await
+                            .map_err(storage)?;
+                    }
+                    if seam_ports::now() < item_deadline {
+                        continue;
+                    }
+                }
+                #[cfg(feature = "test-fixtures")]
+                Some(WaitOutcome::GenerationRestart) => {}
+                Some(WaitOutcome::TimedOut) => {}
             }
             if self.under_control_plane()
                 && crate::control_plane_host::designee_identity() != stream.designee
@@ -857,6 +959,7 @@ impl FollowerReceiver {
                 if let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await {
                     return self.acknowledgement_failed(owner, error, publication_attempt);
                 }
+                acknowledgement_deadline = None;
                 if !has_pending_backfill && seam_ports::now() < base_deadline {
                     continue;
                 }
@@ -896,7 +999,7 @@ impl FollowerReceiver {
                 {
                     Ok(_) => {
                         let ready = applier
-                            .durable_position()
+                            .journal_tail_position()
                             .ok()
                             .and_then(|pos| online_migration.stage_ready_operation_id(pos));
                         Ok((applier, (online_migration, Ok(()), ready)))
@@ -963,6 +1066,7 @@ impl FollowerReceiver {
                 let startup_inputs = self.startup_inputs.clone();
                 let vote = self.vote.clone();
                 let durable = self.reads.durable_recorder();
+                let materialized_notify_held = Arc::clone(&self.materialized_notify);
                 let returned = run_step(owner, move |applier, cancellation| {
                     use crate::follower_online_migration::FollowerHeldApplyOutcome as Outcome;
                     match online_migration.apply_cutover_held_notice(
@@ -983,8 +1087,12 @@ impl FollowerReceiver {
                             covered,
                             operation_id,
                         } => {
-                            let applied_history = applier.durable_history()?;
-                            durable.record(applied_history);
+                            let notify_waker = Arc::clone(&materialized_notify_held);
+                            applier.set_materialized_waker(Arc::new(move || {
+                                notify_waker.notify_one()
+                            }));
+                            let applied_history = applier.journal_tail_history()?;
+                            durable.record(applied_history, None);
                             projection = FollowerProjectionTail::default();
                             let changed = projection.replay(
                                 &mut applier,
@@ -992,6 +1100,7 @@ impl FollowerReceiver {
                                 cancellation,
                             )?;
                             let view = projection.capture_read_view(&applier)?;
+                            let version = applier.materialized_version();
                             riffdb_storage_redb::discard_follower_prepared_marker(
                                 applier.database_path(),
                                 operation_id,
@@ -999,7 +1108,13 @@ impl FollowerReceiver {
                             Ok((
                                 applier,
                                 (
-                                    Some((covered, applied_history.lineage(), view, changed)),
+                                    Some((
+                                        covered,
+                                        applied_history.lineage(),
+                                        view,
+                                        changed,
+                                        version,
+                                    )),
                                     projection,
                                     online_migration,
                                     false,
@@ -1014,7 +1129,10 @@ impl FollowerReceiver {
                     returned.separate();
                 self.projection = Some(projection);
                 self.online_migration = Some(online_migration);
-                if let Some((covered, applied_lineage, view, changed)) = activated {
+                if let Some((covered, applied_lineage, view, changed, version)) = activated {
+                    self.published_materialized_version = version;
+                    self.pending_projection_changes = None;
+                    self.pending_cleared_silent_marker = false;
                     self.prepared_marker = None;
                     self.silent_unheld_cutover = None;
                     self.prepare_refused = None;
@@ -1104,9 +1222,9 @@ impl FollowerReceiver {
             owner.deadline = seam_ports::now() + LIFETIME;
             let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
             let vote = self.vote.clone();
-            let returned = run_step(owner, move |applier, _| {
+            let returned = run_step(owner, move |mut applier, _| {
                 let outcome = online_migration.prepare_proposed_cutover_frame(
-                    &applier,
+                    &mut applier,
                     &decoded_frame,
                     stream_epoch,
                     vote.as_deref(),
@@ -1182,9 +1300,15 @@ impl FollowerReceiver {
             .as_ref()
             .map(|marker| (marker.operation_id(), marker.cutover().position()));
         let durable = self.reads.durable_recorder();
+        let published_materialized_version = self.published_materialized_version;
+        let prior_pending_changes = self.pending_projection_changes.take();
+        let prior_cleared_silent = std::mem::take(&mut self.pending_cleared_silent_marker);
+        let materialized_notify_batch = Arc::clone(&self.materialized_notify);
         let returned = run_step(owner, move |applier, cancellation| {
-            let (frames, leftover) = split_batch(&mut batch, frame_epoch)?;
-            let durable_point = applier.durable_position()?;
+            let max_journal_frame_bytes = applier.journal_max_frame_bytes();
+            let (frames, leftover) =
+                split_batch(&mut batch, frame_epoch, max_journal_frame_bytes)?;
+            let durable_point = applier.journal_tail_position()?;
             let (mut covered, mut source_head) = (durable_point, previous_head);
             for (frame, bytes) in frames.iter().zip(&batch) {
                 let point = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
@@ -1196,7 +1320,10 @@ impl FollowerReceiver {
                 covered = point;
                 source_head = bytes.source_head();
             }
-            let changes = projection.plan_batch(&frames)?;
+            let mut changes = projection.plan_batch(&frames)?;
+            if let Some(prev) = prior_pending_changes {
+                changes.merge(prev);
+            }
             let touches_offline_migration = frames.iter().any(|frame| {
                 frame.receipts().iter().any(|receipt| {
                     matches!(
@@ -1224,10 +1351,15 @@ impl FollowerReceiver {
                     covered: applied,
                     swapped_generation,
                 } => {
-                    let applied_history = applier.durable_history()?;
-                    durable.record(applied_history);
+                    if swapped_generation {
+                        let notify_waker = Arc::clone(&materialized_notify_batch);
+                        applier.set_materialized_waker(Arc::new(move || notify_waker.notify_one()));
+                    }
+                    let applied_history = applier.journal_tail_history()?;
+                    durable.record(applied_history, source_head);
                     check_cancel(cancellation)?;
-                    // The apply recorded the local acknowledgement.
+                    // The apply recorded the local durability boundary (journal
+                    // tail on Standard, redb commit on Hardened).
                     if applied != covered {
                         return Err(corrupt());
                     }
@@ -1249,28 +1381,50 @@ impl FollowerReceiver {
                     let offline_in_flight = if swapped_generation {
                         false
                     } else if prior_offline_migration_in_flight || touches_offline_migration {
+                        applier.drain_journal()?;
                         applier.has_incomplete_offline_migration_journal()?
                     } else {
                         false
                     };
-                    let published_view = if offline_in_flight || still_silent {
-                        None
-                    } else {
-                        // Once per batch, after it is durable (decision 4).
-                        let changed = if swapped_generation || cleared_silent_marker {
-                            projection = FollowerProjectionTail::default();
-                            projection.replay(
-                                &mut applier,
-                                crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
-                                cancellation,
-                            )?
+                    let current_version = applier.materialized_version();
+                    let materialized_advanced = swapped_generation
+                        || current_version != published_materialized_version;
+                    let any_cleared_silent = cleared_silent_marker || prior_cleared_silent;
+                    let (published_view, next_version, next_pending, next_cleared_silent) =
+                        if offline_in_flight || still_silent {
+                            (None, published_materialized_version, None, false)
+                        } else if materialized_advanced {
+                            // Materialization committed into redb: replay
+                            // projections and publish the materialized read view
+                            // (ADR-0422 decision 5).
+                            let changed = if swapped_generation || any_cleared_silent {
+                                projection = FollowerProjectionTail::default();
+                                projection.replay(
+                                    &mut applier,
+                                    crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
+                                    cancellation,
+                                )?
+                            } else {
+                                projection.replay(&mut applier, changes, cancellation)?
+                            };
+                            let mut view = projection.capture_read_view(&applier)?;
+                            view.source_head = source_head;
+                            let post_version = applier.materialized_version();
+                            let still_lagging = applier.materialized_position()? != applied;
+                            let remaining = still_lagging.then_some(changes);
+                            (Some((view, changed)), post_version, remaining, false)
                         } else {
-                            projection.replay(&mut applier, changes, cancellation)?
+                            // ADR-0422 decisions 1 and 5: batch is synced in the
+                            // follower journal while the in-place checkpoint
+                            // catches up asynchronously; acknowledge immediately
+                            // without blocking on materialization or reads.
+                            (
+                                None,
+                                published_materialized_version,
+                                Some(changes),
+                                any_cleared_silent,
+                            )
                         };
-                        let mut view = projection.capture_read_view(&applier)?;
-                        view.source_head = source_head;
-                        Some((view, changed))
-                    };
                     let now_ready = online_migration.stage_ready_operation_id(applied);
                     Ok((
                         applier,
@@ -1283,6 +1437,9 @@ impl FollowerReceiver {
                                 published_view,
                                 cleared_silent_marker,
                                 now_ready,
+                                next_version,
+                                next_pending,
+                                next_cleared_silent,
                             )),
                             None,
                             projection,
@@ -1296,9 +1453,9 @@ impl FollowerReceiver {
                     prefix_applied,
                     pending_cutover_bytes,
                 } => {
-                    durable.record(applier.durable_history()?);
+                    durable.record(applier.journal_tail_history()?, source_head);
                     let prefix_view = if let Some(prefix_point) = prefix_applied {
-                        if applier.durable_position()? != prefix_point {
+                        if applier.journal_tail_position()? != prefix_point {
                             return Err(corrupt());
                         }
                         let mut view = projection.capture_read_view(&applier)?;
@@ -1363,7 +1520,13 @@ impl FollowerReceiver {
             published_view,
             cleared_silent_marker,
             now_ready,
+            next_version,
+            next_pending,
+            next_cleared_silent,
         ) = completed.ok_or_else(|| storage(corrupt()))?;
+        self.published_materialized_version = next_version;
+        self.pending_projection_changes = next_pending;
+        self.pending_cleared_silent_marker = next_cleared_silent;
         self.offline_migration_in_flight = offline_in_flight;
         if cleared_silent_marker || swapped_generation {
             self.silent_unheld_cutover = None;
@@ -1525,6 +1688,9 @@ impl FollowerReceiver {
                 stream.owed = None;
                 stream.frames = 0;
                 self.reopened_promptly = false;
+                // OBL-0422-1 kill step 4: immediately after acknowledgement sent.
+                #[cfg(feature = "test-fixtures")]
+                riffdb_storage_redb::FollowerJournalFailpoint::AfterAckSent.trigger_if_armed();
                 Ok(())
             }
             Some(Ok(Err(error))) => Err(error),
@@ -1577,6 +1743,70 @@ impl FollowerReceiver {
         self.reads.publish(view, &changed)
     }
 
+    /// Replays projections and publishes a fresh read view once the background
+    /// in-place follower checkpoint has materialized a newer suffix into redb
+    /// (`ADR-0422` decision 5). Never delays acknowledgements or closes the
+    /// stream.
+    async fn publish_materialized_if_advanced(
+        &mut self,
+        mut owner: Custody<RedbFollowerApplier>,
+    ) -> Result<Custody<RedbFollowerApplier>, StorageError> {
+        if self.offline_migration_in_flight || self.silent_unheld_cutover.is_some() {
+            return Ok(owner);
+        }
+        let Some(changes) = self.pending_projection_changes.take() else {
+            return Ok(owner);
+        };
+        let cleared_silent = std::mem::take(&mut self.pending_cleared_silent_marker);
+        let mut projection = self.projection.take().ok_or_else(unavailable)?;
+        let source_head = self.source_head;
+        owner.deadline = seam_ports::now() + LIFETIME;
+        let returned = run_step(owner, move |mut applier, cancellation| {
+            let changed = if cleared_silent {
+                projection = FollowerProjectionTail::default();
+                projection.replay(
+                    &mut applier,
+                    crate::replication_bootstrap::projection_tail::ProjectionTailChanges::catalog_changed(),
+                    cancellation,
+                )?
+            } else {
+                projection.replay(&mut applier, changes, cancellation)?
+            };
+            let mut view = projection.capture_read_view(&applier)?;
+            view.source_head = source_head;
+            let version = applier.materialized_version();
+            let still_lagging =
+                applier.materialized_position()? != applier.journal_tail_position()?;
+            Ok((applier, (projection, view, changed, version, still_lagging)))
+        })
+        .await?;
+        let (owner, (projection, view, changed, version, still_lagging)) = returned.separate();
+        self.projection = Some(projection);
+        self.published_materialized_version = version;
+        if still_lagging {
+            self.pending_projection_changes = Some(changes);
+        }
+        self.publish_received(view, changed)?;
+        Ok(owner)
+    }
+
+    /// Test-only helper: waits for the Standard follower journal to materialize
+    /// into redb and publishes the resulting materialized read view.
+    #[cfg(test)]
+    pub(crate) async fn drain_and_publish_for_test(&mut self) -> Result<(), StorageError> {
+        let mut owner = self.owner.take().ok_or_else(unavailable)?;
+        owner.deadline = seam_ports::now() + LIFETIME;
+        let returned = run_step(owner, |mut applier, _| {
+            applier.drain_journal()?;
+            Ok((applier, ()))
+        })
+        .await?;
+        let (owner, ()) = returned.separate();
+        let owner = self.publish_materialized_if_advanced(owner).await?;
+        self.owner = Some(owner);
+        Ok(())
+    }
+
     /// Publishes a view a test's publication hold kept back, once released.
     #[cfg(feature = "test-fixtures")]
     fn release_held_publication(&mut self) -> Result<(), StorageError> {
@@ -1614,7 +1844,7 @@ impl FollowerReceiver {
         let attachment = self.attachment;
         let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
         let returned = run_step(owner, move |mut applier, flag| {
-            let history = applier.durable_history()?;
+            let history = applier.journal_tail_history()?;
             // The receiver's lineage, or it after epoch steps applied since
             // (ADR-0403 decision 6). Requests carry the applied lineage.
             // A pending attachment's store is its manifest's fence, or a
@@ -1628,6 +1858,13 @@ impl FollowerReceiver {
                 return Err(corrupt());
             }
             let position = applier.resume_stream()?;
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe_frontier_report(
+                position
+                    .frontier()
+                    .application()
+                    .map_or(0, |head| head.get()),
+            );
             check_cancel(flag)?;
             if applier.acknowledge_durable_position()? != position {
                 return Err(corrupt());
@@ -1788,6 +2025,7 @@ impl FollowerReceiver {
 fn split_batch(
     batch: &mut Vec<riffdb_service::ReplicationFrame>,
     epoch: Option<u64>,
+    max_journal_frame_bytes: Option<usize>,
 ) -> Result<(Vec<ChangelogFrameV3>, Vec<riffdb_service::ReplicationFrame>), StorageError> {
     let mut frames = Vec::with_capacity(batch.len());
     let (mut receipts, mut transitions) = (0_usize, 0_u64);
@@ -1797,10 +2035,13 @@ fn split_batch(
         if Some(frame.binding().leadership_epoch()) != epoch {
             return Err(corrupt());
         }
-        let alone = frame
-            .receipts()
-            .iter()
-            .any(|receipt| receipt.attribution() == ChangelogAttributionV3::EpochStep)
+        let oversized_for_journal =
+            max_journal_frame_bytes.is_some_and(|ceiling| bytes.len() > ceiling);
+        let alone = oversized_for_journal
+            || frame
+                .receipts()
+                .iter()
+                .any(|receipt| receipt.attribution() == ChangelogAttributionV3::EpochStep)
             || crate::follower_online_migration::carries_online_migration_event(&frame)?;
         receipts = receipts.saturating_add(frame.receipts().len());
         transitions = frame.receipts().iter().fold(transitions, |total, receipt| {

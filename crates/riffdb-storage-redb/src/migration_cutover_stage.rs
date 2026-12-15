@@ -201,8 +201,10 @@ impl RedbContractMigrationStage {
         {
             return Err(MigrationStageError::Integrity);
         }
-        let store_history = store.durable_history().map_err(stage_error)?;
-        if store_history.lineage() != marker.lineage()
+        let store_history = store.materialized_history().map_err(stage_error)?;
+        let journal_tail = store.journal_tail_history().map_err(stage_error)?;
+        if store_history != journal_tail
+            || store_history.lineage() != marker.lineage()
             || store_history.tail() != marker.cutover().predecessor()
         {
             return Err(MigrationStageError::Integrity);

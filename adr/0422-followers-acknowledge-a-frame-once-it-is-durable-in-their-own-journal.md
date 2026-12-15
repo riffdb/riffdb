@@ -14,15 +14,31 @@ amends:
 supersedes: []
 requirements: [REP-002, REP-004, REP-005, REP-006, REP-008]
 packages: [WP-1019]
-# No proof exists before WP-1019 builds. Each obligation below is declared by
-# WP-1019 when its proof lands, as ADR-0419 and ADR-0420 do.
-obligations: []
-# OBL-0422-1 (owner WP-1019, proof a_quorum_acknowledged_frame_survives_a_follower_kill_at_every_journal_step): decision 6, real daemons, tests/replication_control_plane/.
-# OBL-0422-2 (owner WP-1019, proof a_designee_with_an_unmaterialized_suffix_replays_it_before_it_serves): decision 7, real daemons.
-# OBL-0422-3 (owner WP-1019, proof follower_reports_and_resumes_from_its_journal_tail_after_restart): decisions 4 and 6.
-# OBL-0422-4 (owner WP-1019, proof follower_reads_never_see_a_frame_before_it_is_materialized): decision 5.
-# OBL-0422-5 (owner WP-1019, proof a_fork_crossing_discards_the_journal_suffix_past_its_anchor): decision 8.
-# OBL-0422-6 (owner WP-1019, proof measure_follower_write_throughput, quorum arm): the Checks gate.
+obligations:
+  - id: OBL-0422-1
+    package: WP-1019
+    proof: a_quorum_acknowledged_frame_survives_a_follower_kill_at_every_journal_step
+    says: Decision 6; a follower killed at every journal and checkpoint step loses no quorum-released write across two reopens and promotion.
+  - id: OBL-0422-2
+    package: WP-1019
+    proof: a_designee_with_an_unmaterialized_suffix_replays_it_before_it_serves
+    says: Decision 7; a designee with an unmaterialized suffix replays its full journal before serving reads or admitting writes under Fork, Continue, and mid-replay crash recovery.
+  - id: OBL-0422-3
+    package: WP-1019
+    proof: follower_reports_and_resumes_from_its_journal_tail_after_restart
+    says: Decisions 4 and 6; a restarted follower recovers its journal and reports and resumes at or above its journal tail.
+  - id: OBL-0422-4
+    package: WP-1019
+    proof: follower_reads_never_see_a_frame_before_it_is_materialized
+    says: Decision 5; follower entity reads, projected reads, and causal waits never expose unmaterialized journaled frames while health reports journal lag separately from read lag.
+  - id: OBL-0422-5
+    package: WP-1019
+    proof: a_fork_crossing_discards_the_journal_suffix_past_its_anchor
+    says: Decision 8; a Fork crossing materializes up to the anchor and reanchors the journal so no frame past the anchor survives to replay.
+  - id: OBL-0422-6
+    package: WP-1019
+    proof: measure_follower_write_throughput
+    says: The Checks gate; measures quorum-released writes per second, latencies, journal and read lag, Hardened followers, and promotion replay time.
 review_triggers:
   - A follower acknowledges, reports or resumes from a point not synced in its journal or committed in its store, or from redb's materialized point where its journal tail is higher.
   - A follower serves a read, or a designee admits a write or writes its promotion or epoch-step receipt, before every journaled frame below that point is materialized.

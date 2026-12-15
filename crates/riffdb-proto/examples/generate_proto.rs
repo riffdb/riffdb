@@ -1076,7 +1076,7 @@ const DISCOVERY_PAGE_BOUNDARIES: [(&str, usize, bool, &str); 4] = [
     ("limit-500-exact-end", 500, false, "exact_end"),
 ];
 
-const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 31] = [
+const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 33] = [
     (
         "riffdb.v1.AuthenticatedHealth.storage_scrub",
         "AdminService.Health:response:authenticated",
@@ -1216,6 +1216,16 @@ const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 31] = [
         "riffdb.v1.ReplicationStatistics.administration_lag_sequences",
         "AdminService.Stats:response:replication-unknown",
         "AdminService.Stats:response:replication-primary",
+    ),
+    (
+        "riffdb.v1.ReplicationStatistics.journal_application_lag_sequences",
+        "AdminService.Stats:response:replication-unknown",
+        "AdminService.Stats:response:replication-follower",
+    ),
+    (
+        "riffdb.v1.ReplicationStatistics.journal_administration_lag_sequences",
+        "AdminService.Stats:response:replication-unknown",
+        "AdminService.Stats:response:replication-follower",
     ),
     (
         "riffdb.v1.ContractDescriptor.serving_floor_version",
@@ -6208,15 +6218,19 @@ fn public_replication_statistics() -> [(&'static str, v1::ReplicationStatistics)
         registered_followers: Some(2),
         application_lag_sequences: Some(2),
         administration_lag_sequences: Some(1),
+        journal_application_lag_sequences: None,
+        journal_administration_lag_sequences: None,
     };
     let follower = v1::ReplicationStatistics {
         role: v1::ReplicationRole::Follower as i32,
         source_frontier: Some(pair(12, 5)),
         applied_frontier: Some(pair(10, 3)),
-        acknowledged_frontier: Some(pair(9, 2)),
+        acknowledged_frontier: Some(pair(11, 4)),
         registered_followers: None,
         application_lag_sequences: Some(2),
         administration_lag_sequences: Some(2),
+        journal_application_lag_sequences: Some(1),
+        journal_administration_lag_sequences: Some(1),
     };
     [
         ("replication-unknown", unknown),

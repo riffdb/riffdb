@@ -51,6 +51,8 @@ fn replication_statistics_wire_preserves_unknown_progress_and_rejects_false_lag(
         acknowledged_frontier: Some(pair(8, 2)),
         application_lag_sequences: Some(2),
         administration_lag_sequences: Some(1),
+        journal_application_lag_sequences: Some(4),
+        journal_administration_lag_sequences: Some(2),
         ..unknown
     };
     let caught_up = v1::ReplicationStatistics {
@@ -58,6 +60,17 @@ fn replication_statistics_wire_preserves_unknown_progress_and_rejects_false_lag(
         acknowledged_frontier: Some(pair(10, 3)),
         application_lag_sequences: Some(0),
         administration_lag_sequences: Some(0),
+        journal_application_lag_sequences: Some(0),
+        journal_administration_lag_sequences: Some(0),
+        ..unknown
+    };
+    let journal_ahead = v1::ReplicationStatistics {
+        source_frontier: Some(pair(12, 4)),
+        acknowledged_frontier: Some(pair(12, 4)),
+        application_lag_sequences: Some(2),
+        administration_lag_sequences: Some(1),
+        journal_application_lag_sequences: Some(0),
+        journal_administration_lag_sequences: Some(0),
         ..unknown
     };
     let primary = v1::ReplicationStatistics {
@@ -93,6 +106,7 @@ fn replication_statistics_wire_preserves_unknown_progress_and_rejects_false_lag(
         Some(unknown),
         Some(lagged),
         Some(caught_up),
+        Some(journal_ahead),
         Some(primary),
         Some(no_followers),
         Some(before_first),
@@ -2229,6 +2243,8 @@ fn health_and_subscription_closed_bounds_are_checked() {
                 registered_followers: Some(1),
                 application_lag_sequences: Some(0),
                 administration_lag_sequences: Some(0),
+                journal_application_lag_sequences: None,
+                journal_administration_lag_sequences: None,
             }),
             true,
         ),

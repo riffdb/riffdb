@@ -768,6 +768,7 @@ fn check_journal_frame_binding(
         JournalFrameKind::EventConsumerTransition => {
             ChangelogAttributionV3::EventConsumerTransition
         }
+        JournalFrameKind::ReceivedReceipts => return Err(ChangelogV3Error::InvalidEncoding),
     })
 }
 

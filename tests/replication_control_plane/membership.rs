@@ -279,7 +279,7 @@ async fn a_replaced_dead_voter_lets_the_cluster_survive_a_second_primary_loss() 
     let lineage = super::failover::primary_lineage(&voters, second);
     let history =
         super::oracle::follower(&voters.fixture.database(super::failover::name(survivor)))
-            .durable_history()
+            .journal_tail_history()
             .unwrap();
     assert_eq!(
         history.lineage().history_incarnation(),

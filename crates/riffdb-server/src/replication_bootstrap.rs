@@ -120,11 +120,28 @@ impl BootstrapPublishedCandidate {
         inputs: StartupValidationInputs,
         cancellation: Arc<AtomicBool>,
     ) -> Result<crate::startup::CheckedRedbFollowerStartup, StorageError> {
+        self.activate_with_profiles_cancellable(
+            inputs,
+            riffdb_storage_redb::RedbCommitProfile::Standard,
+            riffdb_storage_redb::JournalExtentProfile::Standard,
+            cancellation,
+        )
+    }
+
+    fn activate_with_profiles_cancellable(
+        self,
+        inputs: StartupValidationInputs,
+        commit_profile: riffdb_storage_redb::RedbCommitProfile,
+        extent_profile: riffdb_storage_redb::JournalExtentProfile,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<crate::startup::CheckedRedbFollowerStartup, StorageError> {
         check_cancel(&cancellation)?;
         let manifest = self.candidate.release_for_startup()?;
-        let checked = crate::startup::open_redb_follower_startup_cancellable(
+        let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
             &self.path,
             inputs,
+            commit_profile,
+            extent_profile,
             Arc::clone(&cancellation),
         )
         .map_err(|error| match error {
@@ -133,7 +150,7 @@ impl BootstrapPublishedCandidate {
         })?;
         check_cancel(&cancellation)?;
         if checked.database_id != manifest.fence().history().lineage().database_id()
-            || checked.applier.durable_history()? != manifest.fence().history()
+            || checked.applier.journal_tail_history()? != manifest.fence().history()
         {
             return Err(corrupt());
         }
@@ -481,12 +498,12 @@ pub(crate) fn rebuild_follower_projection_session(
     }
     let mut owner = session.finish_preflight(end)?;
     if owner.catalog_validation_session() != session_id
-        || owner.durable_history()?.lineage().database_id() != database
+        || owner.materialized_history()?.lineage().database_id() != database
     {
         return Err(corrupt());
     }
     let head = owner
-        .durable_history()?
+        .materialized_history()?
         .tail()
         .frontier()
         .application()
@@ -808,7 +825,7 @@ pub(crate) mod tests {
         drop(recovered);
         let checked = crate::startup::open_redb_follower_startup(&target, inputs()).unwrap();
         assert_eq!(
-            checked.applier.durable_history().unwrap(),
+            checked.applier.journal_tail_history().unwrap(),
             manifest.fence().history()
         );
         assert_eq!(

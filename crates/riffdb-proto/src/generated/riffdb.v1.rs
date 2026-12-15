@@ -47,6 +47,10 @@ pub struct ReplicationStatistics {
     pub application_lag_sequences: ::core::option::Option<u64>,
     #[prost(uint64, optional, tag = "7")]
     pub administration_lag_sequences: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "8")]
+    pub journal_application_lag_sequences: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "9")]
+    pub journal_administration_lag_sequences: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BuildInfo {

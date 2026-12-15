@@ -87,6 +87,7 @@ fn a_follower_applies_transition_receipts_through_its_one_applier() {
     let point = applier.apply_frame(&bytes).unwrap();
     assert_eq!(point.sequence().get(), history.tail().sequence().get() + 3);
     assert_eq!(point.frontier(), history.tail().frontier());
+    applier.drain_journal().unwrap();
     let read = applier.shared.database.begin_read().unwrap();
     let value = |table: redb::TableDefinition<&'static [u8], &'static [u8]>, key: &[u8]| {
         read.open_table(table)

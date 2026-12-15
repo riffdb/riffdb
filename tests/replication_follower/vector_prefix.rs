@@ -195,7 +195,7 @@ async fn follower_refuses_resealed_vector_inventory_and_counter_corruption() {
     wait_for_commit(&fixture, &admin, first).await;
     stop(&mut follower);
     let applier = oracle::follower(&fixture.database("follower"));
-    let baseline = applier.durable_history().unwrap();
+    let baseline = applier.journal_tail_history().unwrap();
     let second = columnar_reads::write(
         &mut client,
         &caller,
@@ -255,7 +255,7 @@ async fn follower_refuses_resealed_vector_inventory_and_counter_corruption() {
         drop(applier);
         assert_eq!(
             oracle::follower(&fixture.database("follower"))
-                .durable_history()
+                .journal_tail_history()
                 .unwrap(),
             baseline
         );
@@ -266,7 +266,7 @@ async fn follower_refuses_resealed_vector_inventory_and_counter_corruption() {
     drop(reopened);
     assert_eq!(
         oracle::follower(&fixture.database("follower"))
-            .durable_history()
+            .journal_tail_history()
             .unwrap()
             .tail(),
         applied

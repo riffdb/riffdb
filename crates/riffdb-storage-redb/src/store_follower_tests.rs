@@ -180,13 +180,15 @@ fn follower_frame_is_one_durable_transaction_and_repeated_receipts_are_read_only
             vec![Mutation::replace(N::OutboxStatus, b"key", b"first", b"second").unwrap()],
         ],
     );
-    let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+    let mut applier = isolated_applier(
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap(),
+    );
     let point = applier.apply_frame(&bytes).unwrap();
     assert_eq!(point.sequence().get(), history.tail().sequence().get() + 2);
     assert_eq!(applier.shared.durable_commit_epoch(), 1);
     assert_eq!(applier.apply_frame(&bytes).unwrap(), point);
     assert_eq!(applier.shared.durable_commit_epoch(), 1);
-    assert_eq!(applier.durable_position().unwrap(), point);
+    assert_eq!(applier.journal_tail_position().unwrap(), point);
     let read = applier.shared.database.begin_read().unwrap();
     assert_eq!(
         read.open_table(OUTBOX_STATUS)
@@ -206,8 +208,10 @@ fn follower_frame_is_one_durable_transaction_and_repeated_receipts_are_read_only
     );
     drop(read);
     applier.close().unwrap();
-    let mut reopened = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-    assert_eq!(reopened.durable_position().unwrap(), point);
+    let mut reopened = isolated_applier(
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap(),
+    );
+    assert_eq!(reopened.journal_tail_position().unwrap(), point);
     assert_eq!(reopened.apply_frame(&bytes).unwrap(), point);
     assert_eq!(reopened.shared.durable_commit_epoch(), 0);
 }
@@ -243,7 +247,7 @@ fn follower_late_predecessor_failure_aborts_all_rows_and_fuses_the_applier() {
     assert!(applier.apply_frame(&frame(history, vec![vec![]])).is_err());
     drop(applier);
     let reopened = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-    assert_eq!(reopened.durable_position().unwrap(), history.tail());
+    assert_eq!(reopened.journal_tail_position().unwrap(), history.tail());
 }
 
 #[test]
@@ -251,7 +255,8 @@ fn follower_apply_process_child() {
     let Some(path) = std::env::var_os("RIFFDB_FOLLOWER_APPLY_DATABASE") else {
         return;
     };
-    let store = RedbFollowerStore::open(&path).unwrap();
+    let store =
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap();
     let history = crate::changelog_v3_roots::validate_retained_history(
         &store.0.shared.database.begin_read().unwrap(),
     )
@@ -310,10 +315,13 @@ fn follower_process_crashes_preserve_whole_frames_and_exact_retry_positions() {
             .unwrap();
         assert_eq!(status.code(), Some(93), "edge {edge}");
         for attempt in 0..3 {
-            let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+            let mut applier = isolated_applier(
+                RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened)
+                    .unwrap(),
+            );
             let committed = edge == "committed" || attempt > 0;
             assert_eq!(
-                applier.durable_position().unwrap(),
+                applier.journal_tail_position().unwrap(),
                 if committed { expected } else { original.tail() }
             );
             let read = applier.shared.database.begin_read().unwrap();
@@ -353,7 +361,10 @@ fn follower_acknowledgement_crashes_never_allocate_or_rewrite_source_receipts() 
             .unwrap();
         assert_eq!(status.code(), Some(93), "edge {edge}");
         for attempt in 0..3 {
-            let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+            let mut applier = isolated_applier(
+                RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened)
+                    .unwrap(),
+            );
             let read = applier.shared.database.begin_read().unwrap();
             let history = crate::changelog_v3_roots::validate_retained_history(&read)
                 .unwrap()
@@ -466,7 +477,7 @@ fn follower_refuses_substituted_frames_lineage_epoch_and_sequence_without_mutati
         assert!(applier.apply_frame(&original).is_err());
         drop(applier);
         let applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-        assert_eq!(applier.durable_position().unwrap(), history.tail());
+        assert_eq!(applier.journal_tail_position().unwrap(), history.tail());
     }
 }
 
@@ -489,7 +500,7 @@ fn follower_consumer_port_preserves_durable_position_across_reconnect() {
     assert_eq!(next.sequence(), applied.sequence().checked_next().unwrap());
     port.close().unwrap();
     let reopened = isolated_applier(RedbFollowerStore::open(&path).unwrap());
-    assert_eq!(reopened.durable_position().unwrap(), next);
+    assert_eq!(reopened.journal_tail_position().unwrap(), next);
 }
 
 #[test]
@@ -716,13 +727,17 @@ fn follower_export_ledger_applies_complete_prefix_and_survives_exact_retry_resta
         ],
         ChangelogAttributionV3::ApplicationExportOperation,
     );
-    let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+    let mut applier = isolated_applier(
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap(),
+    );
     let point = applier.apply_frame(&bytes).unwrap();
     assert_eq!(applier.shared.durable_commit_epoch(), 1);
     assert_eq!(applier.apply_frame(&bytes).unwrap(), point);
     assert_eq!(applier.shared.durable_commit_epoch(), 1);
     applier.close().unwrap();
-    let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+    let mut applier = isolated_applier(
+        RedbFollowerStore::open_with_commit_profile(&path, RedbCommitProfile::Hardened).unwrap(),
+    );
     assert_eq!(applier.apply_frame(&bytes).unwrap(), point);
     assert_eq!(applier.shared.durable_commit_epoch(), 0);
     let read = applier.shared.database.begin_read().unwrap();

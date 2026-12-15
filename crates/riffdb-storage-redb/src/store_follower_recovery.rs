@@ -94,10 +94,10 @@ impl RedbFollowerProjectionRecovery {
         self.catalog_session
     }
 
-    /// Exact source history read under this exclusive owner; it is never advanced.
-    pub fn durable_history(&self) -> Result<ChangelogHistoryStateV3, StorageError> {
+    /// Exact materialized source history read under this exclusive owner; it is never advanced.
+    pub fn materialized_history(&self) -> Result<ChangelogHistoryStateV3, StorageError> {
         self.check_live()?;
-        self.applier.durable_history()
+        self.applier.materialized_history()
     }
 
     /// Reuses the sole applier's bounded derived-only transaction boundary.

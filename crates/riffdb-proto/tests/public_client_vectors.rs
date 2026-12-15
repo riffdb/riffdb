@@ -2108,6 +2108,16 @@ fn expected_optional_registry() -> BTreeSet<String> {
             "AdminService.Stats:response:replication-primary",
         ),
         (
+            "riffdb.v1.ReplicationStatistics.journal_application_lag_sequences",
+            "AdminService.Stats:response:replication-unknown",
+            "AdminService.Stats:response:replication-follower",
+        ),
+        (
+            "riffdb.v1.ReplicationStatistics.journal_administration_lag_sequences",
+            "AdminService.Stats:response:replication-unknown",
+            "AdminService.Stats:response:replication-follower",
+        ),
+        (
             "riffdb.v1.CommandToolDiscoveryPage.next_cursor",
             "ContractService.DiscoverCommandTools:response:full-boundary-empty-exact-end",
             "ContractService.DiscoverCommandTools:response:full-boundary-limit-500-continuation",
@@ -2388,6 +2398,12 @@ fn optional_field_present(field: &str, vector: &FixtureVector<'_>) -> bool {
                 }
                 "riffdb.v1.ReplicationStatistics.administration_lag_sequences" => {
                     progress.administration_lag_sequences.is_some()
+                }
+                "riffdb.v1.ReplicationStatistics.journal_application_lag_sequences" => {
+                    progress.journal_application_lag_sequences.is_some()
+                }
+                "riffdb.v1.ReplicationStatistics.journal_administration_lag_sequences" => {
+                    progress.journal_administration_lag_sequences.is_some()
                 }
                 _ => unreachable!("closed replication optional registry"),
             }

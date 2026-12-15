@@ -38,6 +38,8 @@ mod failover;
 mod fault_matrix;
 #[path = "replication_control_plane/fences.rs"]
 mod fences;
+#[path = "replication_control_plane/follower_journal.rs"]
+mod follower_journal;
 #[path = "replication_control_plane/hold_persistence.rs"]
 mod hold_persistence;
 #[path = "replication_control_plane/member_streams.rs"]

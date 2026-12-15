@@ -725,7 +725,7 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
             let (database_id, session_id, _, dormant) = opened.into_parts();
             assert!(catalog.matches(database_id, session_id));
             let applier = dormant.into_follower_after_catalog_validation().unwrap();
-            assert_eq!(applier.durable_position().unwrap(), history.tail());
+            assert_eq!(applier.journal_tail_position().unwrap(), history.tail());
             assert_eq!(shared.durable_commit_epoch(), 0);
             let read = shared.database.begin_read().unwrap();
             assert_eq!(
@@ -822,7 +822,7 @@ fn newly_materialized_follower_preserves_validated_prefix_and_reopens_with_uncha
         assert!(catalog.matches(database, session_id));
         let applier = dormant.into_follower_after_catalog_validation().unwrap();
         assert_eq!(
-            applier.durable_position().unwrap(),
+            applier.journal_tail_position().unwrap(),
             manifest.fence().history().tail()
         );
         assert_eq!(shared.durable_commit_epoch(), 0);

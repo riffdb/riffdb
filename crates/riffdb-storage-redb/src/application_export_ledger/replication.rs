@@ -2,13 +2,22 @@
 
 use std::collections::BTreeSet;
 
-use redb::{ReadableTable, TableHandle, WriteTransaction};
+use redb::{TableHandle, WriteTransaction};
 use riffdb_storage_api::{AuthoritativeNamespaceV1 as N, AuthoritativeTransactionV3};
 
 use super::*;
+use crate::follower_validation_view::AuthoritativeReadView;
 
 pub(crate) fn validate_received(
     transaction: &WriteTransaction,
+    tables: &BTreeSet<&'static str>,
+    receipt: &AuthoritativeTransactionV3,
+) -> Result<(), StorageError> {
+    validate_received_on_view(transaction, tables, receipt)
+}
+
+pub(crate) fn validate_received_on_view(
+    view: &dyn AuthoritativeReadView,
     tables: &BTreeSet<&'static str>,
     receipt: &AuthoritativeTransactionV3,
 ) -> Result<(), StorageError> {
@@ -38,11 +47,9 @@ pub(crate) fn validate_received(
     let mutation = head_mutation.ok_or_else(corrupt)?;
     let value = mutation.value().ok_or_else(corrupt)?;
     let next = decode_head(mutation.key(), value)?;
-    let heads = transaction.open_table(HEADS).map_err(table_error)?;
-    let prior = heads
-        .get(mutation.key())
-        .map_err(precommit_storage_error)?
-        .map(|value| decode_head(mutation.key(), value.value()))
+    let prior = view
+        .get_table_row(HEADS.name(), mutation.key())?
+        .map(|value| decode_head(mutation.key(), &value))
         .transpose()?;
     let Head::Compact(next) = next else {
         if page_mutation.is_some() || matches!(prior, Some(Head::Compact(_))) {
@@ -77,8 +84,10 @@ pub(crate) fn validate_received(
     )
     .map_err(|_| corrupt())?;
     if prior.is_none() {
-        let pages = transaction.open_table(PAGES).map_err(table_error)?;
-        require_empty(next.operation_id(), &pages)?;
+        let end = operation_end(next.operation_id())?;
+        if view.has_any_in_range(PAGES.name(), next.operation_id().as_bytes(), &end)? {
+            return Err(corrupt());
+        }
     }
     Ok(())
 }

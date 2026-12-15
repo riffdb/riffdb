@@ -109,6 +109,16 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
+        // ADR-0422 decision 7: replay any unmaterialized Standard follower
+        // journal frames before checking cutover state or writing the promotion
+        // receipt.
+        crate::RedbFollowerStore::materialize_journal_if_present(&self.database_file)?;
+        if !self
+            .database_parent_guard
+            .regular_file_matches(name, &file)?
+        {
+            return Err(corrupt());
+        }
         // Every refusal is decided before the store is opened for writing: a
         // cleanly closed store is inspected read-only and a refusal writes no
         // byte of it; only a store needing engine repair is opened writable
@@ -252,6 +262,13 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         transaction.commit().map_err(commit_error)?;
+        // ADR-0422 decision 7: advance the existing follower journal extent's
+        // anchor to the promoted tail so the promoted primary continues in the
+        // same extent after the anchor.
+        crate::RedbFollowerStore::advance_journal_anchor_after_promotion(
+            &self.database_file,
+            after,
+        )?;
         edge("committed");
         self.verify_path_custody()?;
         if !self
@@ -279,11 +296,12 @@ fn inspect_cutover(
     path: &Path,
     record: &StoredPromotionAdministrationV1,
 ) -> Result<(ChangelogHistoryStateV3, Option<Vec<u8>>), StorageError> {
-    engine.validate_follower_open(path)?;
+    engine.validate_follower_open(path, crate::RedbCommitProfile::Standard)?;
     let transaction = engine.begin_read()?;
     let before =
         crate::changelog_v3_roots::validate_retained_history_for_registry_completion(&transaction)?
             .ok_or_else(corrupt)?;
+    crate::RedbFollowerStore::verify_journal_empty_at_frontier(path, before)?;
     let selected = record.attempt().selection().ok_or_else(corrupt)?;
     let catalog = before.lineage().catalog_digest();
     if before.lineage() != selected.evidence().source_history().lineage()

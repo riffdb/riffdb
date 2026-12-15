@@ -126,7 +126,10 @@ fn follower_state_rewrites_and_the_online_migration_stage_keep_the_store_instanc
     publish_follower_online_migration_stage(&follower, operation).unwrap();
     assert_eq!(identity(&follower), (database_id, bootstrapped()));
     assert_eq!(
-        open_follower(&follower).durable_history().unwrap().tail(),
+        open_follower(&follower)
+            .journal_tail_history()
+            .unwrap()
+            .tail(),
         applied
     );
 }

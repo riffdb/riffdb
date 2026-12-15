@@ -124,7 +124,7 @@ async fn an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_retur
         voters.stop(id);
     }
     let history = super::oracle::follower(&voters.fixture.database(name(LEARNER)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert!(
         history

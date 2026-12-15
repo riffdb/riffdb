@@ -455,25 +455,25 @@
         {
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
-          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(8);"
+          "literal": "const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(9);"
         }
       ],
       "readable_identities": [
-        "epoch-2/writer-8"
+        "epoch-2/writer-9"
       ],
       "writable_identities": [
-        "epoch-2/writer-8"
+        "epoch-2/writer-9"
       ],
       "current_identities": [
-        "epoch-2/writer-8"
+        "epoch-2/writer-9"
       ],
       "writer_policy": "single_current",
-      "compatibility_rule": "A store opens only when its v1 fence marker and v2 marker equal this release's exact pair (epoch 2, layout 1, writer 8, minimum reader 8) and its catalog is V3 with a FreshV3 origin; every inventory carrying another release's or build's markers, or no marker, is refused before any engine open as unsupported_format with the action create_new_database; this release's own markers without the full pair, as an interrupted restore leaves them, are refused as an ambiguous inventory whose action is a rerun or operator review (AFC-003); nothing is changed (ADR-0399).",
+      "compatibility_rule": "A store opens only when its v1 fence marker and v2 marker equal this release's exact pair (epoch 2, layout 1, writer 9, minimum reader 9) and its catalog is V3 with a FreshV3 origin; every inventory carrying another release's or build's markers, or no marker, is refused before any engine open as unsupported_format with the action create_new_database; this release's own markers without the full pair, as an interrupted restore leaves them, are refused as an ambiguous inventory whose action is a rerun or operator review (AFC-003); nothing is changed (ADR-0399).",
       "breaking_when": "Any change to the epoch, layout, writer or minimum reader of the marker pair. Before 1.0.0 such a release refuses every earlier store and provides no upgrade (ADR-0399 decision 13).",
-      "supported_release_posture": "Only epoch-2 writer 8 is readable. Stores, backups and archives written by 0.2.5 or any earlier build, including epoch-2 writers 4, 5, 6 and 7, are refused typed and unchanged; no conversion, online advance or offline upgrade exists.",
+      "supported_release_posture": "Only epoch-2 writer 9 is readable. Stores, backups and archives written by 0.2.5 or any earlier build, including epoch-2 writers 4, 5, 6, 7 and 8, are refused typed and unchanged; no conversion, online advance or offline upgrade exists.",
       "lifecycle": {
         "active": [
-          "epoch-2/writer-8"
+          "epoch-2/writer-9"
         ],
         "read_only": [],
         "retirement_candidate": [],
@@ -490,7 +490,8 @@
           "epoch-2/writer-4",
           "epoch-2/writer-5",
           "epoch-2/writer-6",
-          "epoch-2/writer-7"
+          "epoch-2/writer-7",
+          "epoch-2/writer-8"
         ]
       },
       "retirement_evidence": {
@@ -603,12 +604,21 @@
           "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
         },
         "epoch-2/writer-7": {
-          "no_supported_writer": "ADR-0429 decision 5: this release writes only epoch-2 writer 8 and no supported release emits earlier writers; writer 7 was never released.",
+          "no_supported_writer": "ADR-0429 decision 5: writer 8 superseded writer 7 and no supported release emits earlier writers; writer 7 was never released.",
           "prior_release_notice": "ADR-0399 decision 13 and release/RELEASE_NOTES.md announce that no earlier database is upgraded before 1.0.0.",
           "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and tests/grpc/capability_lineage_outcomes.rs refuse each earlier inventory before open without changing a byte.",
           "frozen_and_refusal_fixtures": "fixtures/compatibility/earlier-formats-v1.hex and fixtures/compatibility/release-format-markers-v1.hex.",
           "release_notes": "Documented in release/RELEASE_NOTES.md and docs/upgrade-removal.md.",
           "identifiers_reserved": "Epoch 2 writers 0..=7 and epoch 1 writers 0..=5 remain permanently reserved and never reused.",
+          "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
+        },
+        "epoch-2/writer-8": {
+          "no_supported_writer": "ADR-0422 decision 11: this release writes only epoch-2 writer 9 and no supported release emits earlier writers; writer 8 was never released.",
+          "prior_release_notice": "ADR-0399 decision 13 and release/RELEASE_NOTES.md announce that no earlier database is upgraded before 1.0.0.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and tests/replication_follower/refused_start.rs refuse each earlier inventory before open without changing a byte.",
+          "frozen_and_refusal_fixtures": "fixtures/compatibility/earlier-formats-v1.hex and fixtures/compatibility/release-format-markers-v1.hex.",
+          "release_notes": "Documented in release/RELEASE_NOTES.md and docs/upgrade-removal.md.",
+          "identifiers_reserved": "Epoch 2 writers 0..=8 and epoch 1 writers 0..=5 remain permanently reserved and never reused.",
           "atomic_registry_update": "Updated atomically with crates/riffdb-storage-api/src/durable_format.rs and release/durable-format-manifest-v1.json."
         }
       },
@@ -623,11 +633,11 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "ADR-0429 decision 5 replaces writer 7 with writer 8 and minimum reader 8 for capability-lineage outcomes, pending and execution-failed reservations, capabilities, command capsules, and segments; no earlier identity remains readable and no upgrade edge exists."
+        "decision": "ADR-0422 decision 11 replaces writer 8 with writer 9 and minimum reader 9 for Standard follower journals and ReceivedReceipts (kind 8, version 8) frames; no earlier identity remains readable and no upgrade edge exists."
       },
       "manifest_scalar_assertions": {
         "alpha_epoch": 2,
-        "writer": 8,
+        "writer": 9,
         "minimum_supported_source_release": "0.2.5",
         "maximum_supported_source_release": "0.2.5"
       }
@@ -1491,6 +1501,11 @@
           "kind": "literal",
           "path": "crates/riffdb-storage-api/src/durable_format.rs",
           "literal": "pub const TRANSITION_JOURNAL_FRAME_VERSION: u16 = 7;"
+        },
+        {
+          "kind": "literal",
+          "path": "crates/riffdb-storage-api/src/durable_format.rs",
+          "literal": "pub const RECEIVED_RECEIPTS_JOURNAL_FRAME_VERSION: u16 = 8;"
         }
       ],
       "readable_identities": [
@@ -1499,27 +1514,31 @@
         "4",
         "5",
         "6",
-        "7"
+        "7",
+        "8"
       ],
       "writable_identities": [
         "5",
         "6",
-        "7"
+        "7",
+        "8"
       ],
       "current_identities": [
         "5",
         "6",
-        "7"
+        "7",
+        "8"
       ],
       "writer_policy": "multi_current",
       "compatibility_rule": "Frames are bounded, checksummed, position-bound, and replayed only after validation.",
       "breaking_when": "Frame bytes or replay semantics change under a previously published logical version.",
-      "supported_release_posture": "V5 remains writable for existing transitions. V6 writes the closed Standard saga transition after the local reader floor advances. V7 writes the closed Standard outbox and event-consumer transitions. Frozen V2 through V4 frames remain readable.",
+      "supported_release_posture": "V5 remains writable for existing transitions. V6 writes the closed Standard saga transition after the local reader floor advances. V7 writes the closed Standard outbox and event-consumer transitions. V8 writes Standard follower ReceivedReceipts frames carrying verbatim V3 receipts. Frozen V2 through V4 frames remain readable.",
       "lifecycle": {
         "active": [
           "5",
           "6",
-          "7"
+          "7",
+          "8"
         ],
         "read_only": [
           "2",
@@ -1540,14 +1559,15 @@
         "fixtures/compatibility/journal-frame-v7-outbox-transition.hex",
         "fixtures/compatibility/journal-frame-v7-event-consumer-transition.hex",
         "fixtures/compatibility/journal-frame-v7-outbox-transition-64.hex",
-        "fixtures/compatibility/journal-frame-v7-outbox-success-and-claim.hex"
+        "fixtures/compatibility/journal-frame-v7-outbox-success-and-claim.hex",
+        "fixtures/compatibility/journal-frame-v8-received-receipts.hex"
       ],
       "checks": [
         "./scripts/check-durable-format-manifest"
       ],
       "last_change": {
         "classification": "writer_transition",
-        "decision": "ADR-0418 adds the closed outbox and event-consumer transitions with unchanged application and administration frontiers"
+        "decision": "ADR-0422 adds ReceivedReceipts (kind 8, version 8) carrying consecutive verbatim V3 receipts in Standard follower journals"
       },
       "durable_manifest": {
         "readable_key": "readable_journal_frame_versions",

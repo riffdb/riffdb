@@ -294,7 +294,7 @@ async fn a_member_refuses_a_frame_delivered_after_its_vote_and_acknowledges_none
     // acknowledgement of it from node 2: of its two followers only one,
     // node 3, acknowledged the write.
     let follower = super::oracle::follower(&voters.fixture.database(name(2)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert!(follower.tail().frontier().application().map(|s| s.get()) < Some(written));
     let progress = open_primary(&voters.fixture.database(name(1)))
@@ -534,7 +534,7 @@ async fn a_followers_report_and_acknowledgement_use_its_durable_frontier_while_p
 
     // Nothing was reported or released beyond node 2's durable frontier.
     let durable = super::oracle::follower(&voters.fixture.database(name(2)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     let tail = durable.tail();
     assert!(
@@ -768,7 +768,7 @@ async fn a_startup_promotion_retry_under_a_control_plane_is_refused_before_drain
     assert!(super::support::current_promotion(&owner).is_none());
     drop(owner);
     let follower = super::oracle::follower(&voters.fixture.database(name(2)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap()
         .lineage();
     assert_eq!(follower, lineage, "an intact follower of the old lineage");

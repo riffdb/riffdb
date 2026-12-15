@@ -1118,7 +1118,7 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
     // It opens, fully validated, as an attached follower of the designee's
     // incarnation, holding every released commit (CPC-007).
     let history = super::oracle::follower(&voters.fixture.database(name(other)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     let follower = history.lineage();
     assert_eq!(follower.database_id(), voters.lineage.database_id());
@@ -1238,7 +1238,7 @@ async fn a_manual_promotion_on_a_follower_behind_a_fork_anchor_is_refused_as_con
 
     let lineage = assert_promoted_once(&voters, 2);
     let history = super::oracle::follower(&voters.fixture.database(name(3)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         history.lineage().history_incarnation(),
@@ -1394,7 +1394,7 @@ async fn a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it() {
     // The rebuilt store is the designee's incarnation, holding every
     // released commit.
     let history = super::oracle::follower(&voters.fixture.database(name(other)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         history.lineage().history_incarnation(),
@@ -1545,7 +1545,7 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     // incarnation and lost no quorum-acknowledged commit.
     for member in [5 - designee, LEARNER] {
         let history = super::oracle::follower(&voters.fixture.database(name(member)))
-            .durable_history()
+            .journal_tail_history()
             .unwrap();
         assert_eq!(
             history.lineage().history_incarnation(),
@@ -2296,7 +2296,7 @@ async fn a_continued_primary_writes_after_a_leadership_blip_without_reattaching_
             "follower {id} was never bootstrapped again"
         );
         let history = super::oracle::follower(&voters.fixture.database(name(id)))
-            .durable_history()
+            .journal_tail_history()
             .unwrap();
         assert_eq!(
             history.lineage().history_incarnation(),
@@ -2443,7 +2443,7 @@ async fn a_joiner_whose_vote_moves_before_it_attaches_tails_across_the_step_then
         .lineage();
     assert!(primary.leadership_epoch() > voters.lineage.leadership_epoch());
     let history = super::oracle::follower(&voters.fixture.database(name(2)))
-        .durable_history()
+        .journal_tail_history()
         .unwrap();
     assert_eq!(
         history.lineage().leadership_epoch(),
@@ -2533,7 +2533,9 @@ async fn a_joiner_restarted_after_tailing_across_a_step_with_its_attachment_pend
         .unwrap()
         .unwrap()
         .store_instance;
-    let tailed = super::oracle::follower(&store).durable_history().unwrap();
+    let tailed = super::oracle::follower(&store)
+        .journal_tail_history()
+        .unwrap();
     assert!(
         tailed.lineage().leadership_epoch() > voters.lineage.leadership_epoch(),
         "node 2 tailed across the step before it was stopped"
@@ -2764,7 +2766,9 @@ async fn a_member_with_its_attachment_pending_crosses_a_fork_and_restarts_its_fo
         .read_replication_primary_admission()
         .unwrap()
         .lineage();
-    let crossed = super::oracle::follower(&store).durable_history().unwrap();
+    let crossed = super::oracle::follower(&store)
+        .journal_tail_history()
+        .unwrap();
     assert_eq!(
         crossed.lineage().history_incarnation(),
         designee.history_incarnation(),

@@ -650,7 +650,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "startup_v3_tests.rs",
         "follower_uses_existing_structural_and_catalog_validators_without_local_receipts",
         1,
-        &["883897d75af0553d675d1b8fc08c64c3524fb58a3e0c9a87ee6783f323119740"],
+        &["afc5d39d8aac43ab24f5f0522a37e2443e9ead2730d3ad216f533d4c07f2999f"],
     ),
     (
         // Renewed for WP-978 (ADR-0399): the verified-CLEAN predecessor
@@ -1017,11 +1017,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1016: the off-lease headroom check prepares a
         // checkpoint only when rotation names are free. The actual write
         // obtains the same lease and performs the same authoritative writes.
-        // Renewed for WP-1026 (ADR-0427). The crate-private provider visitor
-        // re-export uses an existing read-only table and captured overlay.
+        // Renewed for WP-1026 (ADR-0427) and WP-1040 (ADR-0435). The
+        // crate-private provider visitor re-export and V4 journal extent
+        // wiring use existing read-only tables and captured overlays.
         // The Source-absence and Fresh-guard arguments continue to apply.
         "store.rs",
-        "d55e051501d83730e5a50041ce3e796a49c344618ca18829c5ca47dcbc727fce",
+        "d77b38450f4ed56970748591b8f9d6aad6b5cc42954c296302731bdc63480f0c",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
@@ -1041,7 +1042,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // overrides, `Vec<Entry>` staging and `Stage::staged_point`; no
         // source-table recipe changed.
         "deferred_rows.rs",
-        "6677b74a3360dd1a3ccd3ea4d5af3715a4db1352ce22e6a7f609fb6afd673e98",
+        "86660a1ea2fbd72e60e50dc7e92070f15b228ba58d8f09ad972ba61cc5bda28e",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

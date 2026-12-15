@@ -22385,6 +22385,8 @@ query GetDocument(
                             registered_followers: None,
                             application_lag_sequences: Some(3),
                             administration_lag_sequences: Some(0),
+                            journal_application_lag_sequences: Some(3),
+                            journal_administration_lag_sequences: Some(0),
                         }),
                         promotion_receipt: None,
                     }],

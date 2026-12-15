@@ -4,7 +4,7 @@
   "status": "alpha",
   "durable_format": {
     "path": "release/durable-format-manifest-v1.json",
-    "sha256": "1db0147f58bd498cbad95f5e7c86b79805f3f9f11c4ffa20051c073ef19d7b05"
+    "sha256": "24f09f9109516902d39aba01e2945edbdea90680fd8cd9fd9a17259ad941d538"
   },
   "platforms": [
     {

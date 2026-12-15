@@ -53,13 +53,21 @@ pub(crate) fn designation_ingress(principal: &AuditPrincipalV1) -> ServiceIngres
 pub(super) fn commit_follower_prepared_marker_closed(
     db_path: &std::path::Path,
     inputs: riffdb_storage_api::StartupValidationInputs,
+    commit_profile: riffdb_storage_redb::RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
     marker: &riffdb_storage_api::OnlineMigrationPreparedMarkerV1,
 ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, Failure> {
-    let checked = crate::startup::open_redb_follower_startup(db_path, inputs)
-        .map_err(|_| Failure::ValidationFailed)?;
+    let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
+        db_path,
+        inputs,
+        commit_profile,
+        extent_profile,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .map_err(|_| Failure::ValidationFailed)?;
     let current_pos = checked
         .applier
-        .durable_position()
+        .journal_tail_position()
         .map_err(|_| Failure::StorageUnavailable)?;
     if current_pos.sequence() >= marker.cutover().position().sequence() {
         checked.applier.close().map_err(|_| Failure::DrainFailed)?;
@@ -76,8 +84,11 @@ pub(super) fn commit_follower_prepared_marker_closed(
         riffdb_storage_redb::try_resume_follower_online_migration_stage(db_path, &prepare)
             .map_err(|_| Failure::StorageUnavailable)?
             .ok_or(Failure::ValidationFailed)?;
-    let store = riffdb_storage_redb::RedbFollowerStore::open(&stage_path)
-        .map_err(|_| Failure::StorageUnavailable)?;
+    let store = riffdb_storage_redb::RedbFollowerStore::open_with_commit_profile(
+        &stage_path,
+        riffdb_storage_redb::RedbCommitProfile::Hardened,
+    )
+    .map_err(|_| Failure::StorageUnavailable)?;
     let stage = riffdb_storage_redb::RedbContractMigrationStage::open_follower_online(
         store,
         &prepare,
@@ -178,9 +189,17 @@ pub(super) async fn drain_prepared_cutover(
 
     let drain_path = path.clone();
     let inputs = prepared.startup_inputs.clone();
+    let commit_profile = config.redb_commit_profile();
+    let extent_profile = database.limits().extent_profile();
     let marker_clone = marker.clone();
     let drained = riffdb_commit::seam_ports::spawn_blocking(move || {
-        commit_follower_prepared_marker_closed(&drain_path, inputs, &marker_clone)
+        commit_follower_prepared_marker_closed(
+            &drain_path,
+            inputs,
+            commit_profile,
+            extent_profile,
+            &marker_clone,
+        )
     })
     .await
     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -567,10 +586,18 @@ async fn execute(
     let owner = maintenance.storage();
     take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
     let path = database.database_path().to_path_buf();
+    let commit_profile = config.redb_commit_profile();
+    let extent_profile = database.limits().extent_profile();
     let inputs = prepared.startup_inputs.clone();
     let (history, state) = riffdb_commit::seam_ports::spawn_blocking(move || {
-        let checked = crate::startup::open_redb_follower_startup(&path, inputs)
-            .map_err(|_| Failure::ValidationFailed)?;
+        let checked = crate::startup::open_redb_follower_startup_with_profiles_cancellable(
+            &path,
+            inputs,
+            commit_profile,
+            extent_profile,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .map_err(|_| Failure::ValidationFailed)?;
         let (history, state, snapshot) = checked
             .applier
             .capture_read_progress_snapshot()
