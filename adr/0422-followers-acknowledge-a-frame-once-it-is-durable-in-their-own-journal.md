@@ -5,11 +5,12 @@ status: accepted
 tier: guarantee
 date: 2026-12-04
 accepted: "2026-12-04"
-acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at 58648050c'
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at 58648050c; Amendment 1 accepted in session, 2026-12-15'
 requires: [ADR-0413, ADR-0415, ADR-0417, ADR-0420, ADR-0387, ADR-0403, ADR-0408, ADR-0410, ADR-0399, ADR-0239]
 amends:
   - ADR-0415 decisions 1 and 3 under the Standard profile, by making a batch durable in the follower's journal instead of one redb transaction, and recording the acknowledged point as the journal tail (decisions 1 and 4).
   - ADR-0417 decision 10's "Followers have no journal (REP-002)", by giving a Standard follower its own journal and in-place checkpoints (decision 2).
+  - ADR-0413 decision 1's 20 ms quiet wait on acknowledging open streams, by acknowledging each durable batch immediately on the open stream while retaining 32-frame batch coalescing under backlog and the 20 ms bound for streams that must reopen (Amendment 1 decision 1).
   - SPEC REP-002, REP-005 and REP-006 (decision 11).
 supersedes: []
 requirements: [REP-002, REP-004, REP-005, REP-006, REP-008]
@@ -166,6 +167,58 @@ reads it (`replication_follower_receiver.rs:90-1140`). A journal moves that poin
    acknowledgement sentence: "An acknowledgement or frontier report MUST name a point synced in the
    follower's journal or committed in its store, and after a restart MUST be sent only once journal
    recovery completes." `REP-004` and `REP-008` are unchanged.
+
+### Amendment 1: immediate per-batch stream acknowledgements and paced follower checkpoints (accepted 2026-12-15)
+
+On the two-host C3D trial (`8 vCPU, AMD EPYC 9B14`, 750 GB `pd-balanced` × 2, `K = 1`, 32 clients),
+WP-1019 reached 1,086 ops/s against 972 ops/s on pre-WP-1019 `main` (`1.117×`, p50 29.38 ms vs
+32.76 ms), missing the 1.8× exit gate. Two mechanisms capped throughput:
+
+1. When 32 quorum writers batch into one changelog frame on the primary (`stream.frames = 1 < 32`),
+   all 32 clients block awaiting quorum while the follower waits the full `ACKNOWLEDGEMENT_QUIET =
+   20 ms` (68% of wave latency) for frames that cannot arrive. Because `ADR-0413` Amendment 1 counts
+   acknowledgements in memory and `ADR-0415` decision 1 already batches up to 32 already-delivered
+   frames before each sync, waiting 20 ms on an acknowledging open stream buys nothing and
+   serializes quorum writers.
+2. Once the 20 ms stall is removed, starting an in-place checkpoint immediately after every previous
+   checkpoint completes drives ~80 checkpoints/s (~240 `fdatasync`s/s of two-phase `Immediate` redb
+   commits and `.riffjournal` anchor syncs on the same device and journal inode), cutting local
+   single-host throughput from 3,640 to 2,770 ops/s and raising p50 from 7.87 to 10.80 ms.
+
+This amends decisions 1 and 5. All other decisions, formats, safety invariants, and `SPEC.md`
+`REP-002`, `REP-004`, `REP-005`, `REP-006`, and `REP-008` remain unchanged.
+
+1. **Immediate per-batch acknowledgement on the open stream (amends decision 1).** Once a received
+   batch (coalesced non-blockingly up to 32 frames under `ADR-0415` decision 1) is durable in the
+   follower's journal (Standard) or store (Hardened), an acknowledging open stream sends its
+   `ReplicationAcknowledgement` immediately, under the unchanged vote gate and report lock, without
+   waiting for `ACKNOWLEDGEMENT_QUIET` or further transport frames. Projection replay and read-view
+   publication run after the acknowledgement is queued on the stream so they never delay quorum
+   release. A stream that cannot carry an acknowledgement (for example, one awaiting reopen after an
+   epoch step or lacking an acknowledgement half) retains the 20 ms quiet bound before reopening.
+   This stays strictly within `SPEC` `REP-006`'s upper bound ("within 32 frames or 20 ms of quiet").
+2. **Paced consecutive follower checkpoints (amends decision 5).** A Standard follower starts an
+   in-place checkpoint immediately when its suffix becomes non-empty after at least 50 ms without a
+   checkpoint, or whenever a drain (promotion, crossing, truncation, Hardened fallback,
+   online-migration stage swap, extent rotation, or shutdown) is requested, or whenever the
+   unmaterialized suffix reaches 4,096 transitions or 16 MiB of encoded frames. Between consecutive
+   checkpoints under sustained load below those triggers, the checkpoint worker waits at most 50 ms
+   after the previous checkpoint finished before starting the next checkpoint over the whole
+   published suffix. Low-rate and idle follower causal reads incur zero added delay; sustained-load
+   read lag adds at most 50 ms plus one in-flight checkpoint. All decision 9 suffix ceilings,
+   decision 6 recovery rules, and decision 7 promotion replay guarantees are unchanged.
+3. **Design tests.** Interface safety: no application, CLI, MCP, SDK, or configuration surface
+   changes; no caller can acknowledge before the sync, bypass the vote gate or report lock, expose
+   an unmaterialized frame to reads, or bypass the suffix ceilings. Scale: at most one
+   acknowledgement per durable batch (coalesced up to 32 frames under backlog), at most 16 streams,
+   and follower suffix bounds remain capped at decision 9's ceilings with drain/promotion waking
+   checkpoints immediately.
+4. **Checks.** Existing `OBL-0422-1` to `OBL-0422-6` pass unchanged, plus unit/regression coverage
+   proving: (a) an acknowledging open stream acknowledges a durable batch immediately without
+   waiting 20 ms while still coalescing an already-delivered 32-frame backlog into one batch, and
+   (b) a follower drain (`drain_journal`) bypasses the 50 ms inter-checkpoint spacing immediately.
+   The C3D two-host gate passes at 1.8 times pre-WP-1019 `main` or better, and reports Standard
+   against Hardened on the same revision.
 
 ## Options considered
 
