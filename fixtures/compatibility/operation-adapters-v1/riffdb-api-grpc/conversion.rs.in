@@ -4577,6 +4577,27 @@ pub fn health_result_to_proto(
                 } as i32,
                 incident_id: scrub.incident_id().map(|incident| incident.into_bytes().to_vec()),
             });
+            let projection_source_findings = report
+                .projection_source_findings()
+                .iter()
+                .map(|finding| v1::ProjectionSourceFinding {
+                    contract_lineage: finding.identity().contract_lineage().as_str().to_owned(),
+                    projection_id: finding.identity().projection_id().get(),
+                    projection_plan_hash: finding.identity().plan_hash().as_bytes().to_vec(),
+                    kind: match finding.kind() {
+                        riffdb_service::ProjectionSourceFindingKind::SelectedSourceBudgetExceeded => {
+                            v1::ProjectionSourceFindingKind::SelectedSourceBudgetExceeded
+                        }
+                        riffdb_service::ProjectionSourceFindingKind::TotalSourceTableBudgetExceeded => {
+                            v1::ProjectionSourceFindingKind::TotalSourceTableBudgetExceeded
+                        }
+                        riffdb_service::ProjectionSourceFindingKind::SourceUnavailable => {
+                            v1::ProjectionSourceFindingKind::SourceUnavailable
+                        }
+                    } as i32,
+                    budget_limit_bytes: finding.budget_limit_bytes(),
+                })
+                .collect();
             let started_at = report.started_at();
             let build = report.build();
             let lineage = report
@@ -4588,6 +4609,7 @@ pub fn health_result_to_proto(
                     leadership_epoch: epoch.get(),
                 }),
                 storage_scrub,
+                projection_source_findings,
                 status: status as i32,
                 active_contract_version: report.active_contract_version().map(ContractVersion::get),
                 last_commit_sequence: report.last_commit_sequence().map(CommitSequence::get),

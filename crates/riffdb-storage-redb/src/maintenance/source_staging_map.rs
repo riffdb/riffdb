@@ -29,7 +29,7 @@ mod cursor;
 pub(crate) use cursor::{SourceStageCursor, SourceStagedRow};
 
 pub(crate) const REDB_WORKING_BYTES: u64 = 40 * 1024 * 1024;
-const CACHE_BYTES: usize = 64 * 1024;
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("source_rows_v1");
 const PROGRESS: TableDefinition<u8, u64> = TableDefinition::new("source_progress_v1");
 
@@ -110,7 +110,7 @@ impl<'stage, 'work, 'schema> SourceStageMap<'stage, 'work, 'schema> {
         {
             let mut write = database.begin_write().map_err(|_| unavailable())?;
             write
-                .set_durability(Durability::Immediate)
+                .set_durability(Durability::None)
                 .map_err(|_| unavailable())?;
             {
                 let _rows = write.open_table(ROWS).map_err(|_| unavailable())?;
@@ -138,6 +138,117 @@ impl<'stage, 'work, 'schema> SourceStageMap<'stage, 'work, 'schema> {
         })
     }
 
+    /// Preloads all canonical rows of a verified prior published source object
+    /// into this empty staging map in bounded 128-row / 4 MiB pages, verifying
+    /// the prior object's complete `ProjectionSourceRowRootV1` before advancing
+    /// the staging map's applied frontier to `prior.descriptor().applied_through()`.
+    pub(crate) fn preload_prior_source_rows(
+        &mut self,
+        ports: &crate::RedbOperationalPorts,
+        prior: &riffdb_storage_api::ProjectionSourceObjectV1,
+    ) -> Result<(), StorageError> {
+        use std::ops::Deref as _;
+        if self.applied.is_some() || self.rows != 0 || self.encoded_bytes != 0 {
+            return Err(integrity());
+        }
+        let descriptor = prior.descriptor();
+        if prior.lifecycle() != riffdb_storage_api::ProjectionSourceLifecycleV1::Published
+            || descriptor.reference().identity() != self.schema.identity()
+            || descriptor.applied_through() > self.prefix.captured_through()
+        {
+            return Err(integrity());
+        }
+        let access = ports.begin_composite_read()?;
+        // Verify complete integrity of the prior source object before trusting
+        // any of its rows to seed the next incremental candidate (ADR-0324 D6).
+        crate::source_reader::verify_source_object_integrity(
+            access.deref(),
+            descriptor,
+            self.schema,
+            &self.budget,
+        )?;
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = crate::source_reader::scan_source_rows_page(
+                access.deref(),
+                descriptor,
+                self.schema,
+                &self.budget,
+                after.as_deref(),
+                usize::from(riffdb_storage_api::MAX_PROJECTION_SOURCE_STEP_ROWS),
+                usize::try_from(riffdb_storage_api::MAX_PROJECTION_SOURCE_STEP_BYTES)
+                    .unwrap_or(4 * 1024 * 1024),
+            )?;
+            if !page.rows.is_empty() {
+                let schema = self.schema;
+                let tentative_locator = self.tentative_locator;
+                let budget = self.budget.clone();
+                let mut update = self.begin_update()?;
+                for entry in &page.rows {
+                    let key_val = schema
+                        .group_key(ProjectionGeneration::first(), entry.row.group_values())
+                        .map_err(|_| integrity())?;
+                    let restamped = ProjectionSourceRowV1::new(
+                        schema,
+                        tentative_locator,
+                        descriptor.applied_through(),
+                        key_val.clone(),
+                        entry.row.measures().clone(),
+                        entry.row.last_changed_sequence(),
+                    )
+                    .map_err(|_| integrity())?;
+                    let row_bound = ProjectionSourceRowV1::stored_parts_work_bound_v1(
+                        restamped.group_values(),
+                        restamped.measures(),
+                    )
+                    .map_err(|_| limit())?;
+                    let work = budget.reserve(row_bound).map_err(|_| unavailable())?;
+                    let allocated = work.settle_shared_value(restamped).map_err(|_| limit())?;
+                    let key_work = ProjectionSourceRowV1::stored_parts_work_bound_v1(
+                        allocated.group_values(),
+                        allocated.measures(),
+                    )
+                    .map_err(|_| limit())?;
+                    let key_res = budget.reserve(key_work).map_err(|_| unavailable())?;
+                    let key_alloc = key_res.settle_shared_value(key_val).map_err(|_| limit())?;
+                    if !update.can_fit_put(&key_alloc, &allocated)? {
+                        update.finish(None)?;
+                        update = self.begin_update()?;
+                    }
+                    update.put(&allocated)?;
+                }
+                update.finish(None)?;
+            }
+            if page.complete {
+                break;
+            }
+            after = page.rows.last().map(|r| r.raw_key.clone());
+        }
+        // Record the preloaded prior source frontier in PROGRESS.
+        let applied = descriptor.applied_through();
+        {
+            let mut write = self.active()?.begin_write().map_err(|_| unavailable())?;
+            write
+                .set_durability(Durability::None)
+                .map_err(|_| unavailable())?;
+            {
+                let mut progress = write.open_table(PROGRESS).map_err(|_| unavailable())?;
+                progress
+                    .insert(0, applied.get())
+                    .map_err(|_| unavailable())?;
+                progress
+                    .insert(1, u64::from(self.rows))
+                    .map_err(|_| unavailable())?;
+                progress
+                    .insert(2, self.encoded_bytes)
+                    .map_err(|_| unavailable())?;
+            }
+            write.commit().map_err(|_| unavailable())?;
+        }
+        self.applied = Some(applied);
+        Ok(())
+    }
+
     pub(crate) fn begin_update(
         &mut self,
     ) -> Result<SourceStageUpdate<'_, 'stage, 'work, 'schema>, StorageError> {
@@ -146,7 +257,7 @@ impl<'stage, 'work, 'schema> SourceStageMap<'stage, 'work, 'schema> {
             .and_then(|database| database.begin_write().map_err(|_| unavailable()))
             .and_then(|mut transaction| {
                 transaction
-                    .set_durability(Durability::Immediate)
+                    .set_durability(Durability::None)
                     .map_err(|_| unavailable())?;
                 Ok(transaction)
             });

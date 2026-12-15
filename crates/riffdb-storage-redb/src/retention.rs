@@ -568,9 +568,6 @@ impl RedbOfflineRetention {
                 &initial_read,
                 target_inclusive.min(max_perm),
             )?;
-            let durable_head = fencing
-                .durable_application_head
-                .and_then(CommitSequence::new);
             drop(initial_read);
 
             let mut current = initial_current;
@@ -667,9 +664,6 @@ impl RedbOfflineRetention {
                         .map_err(crate::error::codec_error)?;
                     meta.insert(META_RETENTION_WATERMARK, encoded.as_bytes())
                         .map_err(precommit_storage_error)?;
-                }
-                if let (Some(derived_read), Some(max_seq)) = (derived_read.as_ref(), durable_head) {
-                    write.flush_derived_projection_checkpoints(derived_read, max_seq, true)?;
                 }
                 self.before_commit(RedbTestOperation::RetentionPruneSubrange)?;
                 let write = write.finish()?;
@@ -1240,9 +1234,11 @@ fn collect_fencing_inputs_checked(
         .open_table(EVENT_CONSUMERS)
         .map_err(table_error)?;
     let consumer_low_water = retention_low_water_from_table(&consumers, database_id)?;
+    let min_source_closure = min_projection_source_closure(transaction, &detached)?;
     Ok(RetentionFencingInputs {
         durable_application_head: Some(head),
         min_projection_durable_frontier: min_projection,
+        min_projection_source_closure: min_source_closure,
         min_operator_hold_sequence: min_hold,
         undelivered_outbox_low_water: undelivered,
         staged_migration_frozen_frontier: staged,
@@ -1260,6 +1256,149 @@ fn collect_fencing_inputs_checked(
             None => follower_low_water(transaction, outbox)?,
         },
     })
+}
+
+/// Independently reads the active catalog from primary storage and computes the
+/// minimum published authoritative source frontier across every non-detached
+/// active history projection (`ADR-0324` D11 / `ADR-0392` D6).
+///
+/// Returns `Ok(None)` when no active catalog exists or the active catalog defines
+/// no non-detached history projections. Returns `Ok(Some(0))` when any active
+/// non-detached history projection lacks a valid selected published source.
+pub(crate) fn min_projection_source_closure(
+    transaction: &redb::ReadTransaction,
+    detached: &BTreeSet<String>,
+) -> Result<Option<u64>, StorageError> {
+    let active_table = transaction
+        .open_table(crate::layout::CATALOG_ACTIVE)
+        .map_err(table_error)?;
+    let Some(active_value) = active_table
+        .get(crate::layout::CATALOG_ACTIVE_KEY.as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Ok(None);
+    };
+    let pointer = crate::codec::decode_active_catalog_pointer_v1(active_value.value())?
+        .into_parts()
+        .0;
+    drop(active_value);
+    drop(active_table);
+    let bundles_table = transaction
+        .open_table(crate::layout::CONTRACT_BUNDLES)
+        .map_err(table_error)?;
+    let stored_bundle = crate::administration::read_contract_bundle_from_table(
+        &bundles_table,
+        pointer.lineage(),
+        pointer.contract_version(),
+    )?
+    .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    drop(bundles_table);
+    if !pointer.matches_bundle(&stored_bundle) {
+        return Err(storage_error(StorageErrorKind::CorruptData));
+    }
+    let validated =
+        riffdb_catalog::ValidatedContractBundle::decode(stored_bundle.canonical_bytes())
+            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+    let bundle = validated.bundle();
+    if bundle.projections().is_empty() {
+        return Ok(None);
+    }
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    let mut min_closure: Option<u64> = None;
+    for projection in bundle.projections() {
+        let id_key = projection.projection_id().get().to_string();
+        if detached.contains(&id_key) {
+            continue;
+        }
+        let schema = bundle
+            .bound_projection_group_schema(projection.projection_id())
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let closure = match crate::source_reader::read_selected_source(
+            transaction,
+            schema.identity(),
+            &budget,
+        )? {
+            Some((_root, object)) => object.descriptor().applied_through().get(),
+            None => 0,
+        };
+        min_closure = Some(min_closure.map_or(closure, |existing| existing.min(closure)));
+    }
+    Ok(min_closure)
+}
+
+/// Minimum persisted `GenerationSourceBaseV1::applied_through` (0 if unseeded)
+/// across all non-detached published generations in the derived sidecar.
+pub(crate) fn derived_projection_live_base_floor(
+    derived: &redb::ReadTransaction,
+    detached: &BTreeSet<String>,
+    budget: &riffdb_types::ProjectionSourceWorkingBudgetV1,
+) -> Result<Option<u64>, StorageError> {
+    let controls = derived
+        .open_table(PROJECTION_FRONTIER)
+        .map_err(table_error)?;
+    let mut min_base: Option<u64> = None;
+    for entry in controls.iter().map_err(precommit_storage_error)? {
+        let (_, encoded) = entry.map_err(precommit_storage_error)?;
+        let control = decode_projection_control_v1(encoded.value())
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .into_parts()
+            .0;
+        let id_key = control.identity().projection_id().get().to_string();
+        if detached.contains(&id_key) {
+            continue;
+        }
+        if let Some(published) = control.published() {
+            let base_seq = crate::derived::source_base::read_read(
+                derived,
+                control.identity(),
+                published.generation(),
+                published.frontier(),
+                budget,
+            )?
+            .map_or(0, |base| base.applied_through().get());
+            min_base = Some(min_base.map_or(base_seq, |cur| cur.min(base_seq)));
+        }
+    }
+    Ok(min_base)
+}
+
+/// Applies in-process generation-closure pins and persisted live generation
+/// bases to `fences.min_projection_source_closure` for online retention, and
+/// records `retention_rollover_demand` when `target` exceeds the current closure.
+pub(crate) fn apply_online_source_closure_pins(
+    shared: &crate::store::SharedRedb,
+    derived: &redb::ReadTransaction,
+    holds: &StoredRetentionHoldsV1,
+    incarnation: u64,
+    target: u64,
+    fences: &mut RetentionFencingInputs,
+) -> Result<(), StorageError> {
+    if let Some(pin_floor) = shared.source_pins.min_generation_tail_floor(incarnation) {
+        fences.min_projection_source_closure = Some(
+            fences
+                .min_projection_source_closure
+                .map_or(pin_floor, |cur| cur.min(pin_floor)),
+        );
+    }
+    if fences.min_projection_source_closure.is_some() {
+        let detached = detached_projection_ids(holds);
+        let budget = shared.database.source_working_budget();
+        if let Some(base_floor) = derived_projection_live_base_floor(derived, &detached, budget)? {
+            fences.min_projection_source_closure = Some(
+                fences
+                    .min_projection_source_closure
+                    .map_or(base_floor, |cur| cur.min(base_floor)),
+            );
+        }
+    }
+    if let Some(closure) = fences.min_projection_source_closure
+        && target > closure
+    {
+        shared
+            .retention_rollover_demand
+            .fetch_max(target, std::sync::atomic::Ordering::Release);
+    }
+    Ok(())
 }
 
 /// A decoded acknowledgement alone is not a retention permit. Validate its
@@ -1376,7 +1515,7 @@ pub(crate) fn derived_projection_durable_frontier(
         .open_table(PROJECTION_FRONTIER)
         .map_err(table_error)?;
     let mut min_frontier: Option<u64> = None;
-    let any = fold_projection_controls(&controls, detached, &mut min_frontier, Some(derived))?;
+    let any = fold_projection_controls(&controls, detached, &mut min_frontier)?;
     Ok(if any { min_frontier } else { None })
 }
 
@@ -1384,7 +1523,6 @@ fn fold_projection_controls(
     controls: &impl ReadableTable<&'static [u8], &'static [u8]>,
     detached: &BTreeSet<String>,
     min_frontier: &mut Option<u64>,
-    derived: Option<&redb::ReadTransaction>,
 ) -> Result<bool, StorageError> {
     let mut any = false;
     for entry in controls.iter().map_err(precommit_storage_error)? {
@@ -1396,9 +1534,6 @@ fn fold_projection_controls(
         let id_key = control.identity().projection_id().get().to_string();
         if detached.contains(&id_key) {
             continue;
-        }
-        if let Some(derived) = derived {
-            crate::derived::source_base::require_unseeded_control(derived, &control)?;
         }
         any = true;
         let frontier = control
@@ -1424,7 +1559,7 @@ pub(crate) fn min_projection_durable_frontier(
         .open_table(PROJECTION_FRONTIER)
         .map_err(table_error)?;
     let mut min_frontier: Option<u64> = None;
-    let mut any = fold_projection_controls(&controls, detached, &mut min_frontier, None)?;
+    let mut any = fold_projection_controls(&controls, detached, &mut min_frontier)?;
     let columnar_controls = transaction
         .open_table(crate::layout::COLUMNAR_PROJECTION_CONTROLS)
         .map_err(table_error)?;

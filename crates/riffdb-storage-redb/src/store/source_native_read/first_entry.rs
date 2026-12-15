@@ -53,6 +53,9 @@ impl OriginalNativeBase<'_, '_> {
             _ => None,
         }
     }
+    pub(in crate::store) fn read_access(&self) -> Option<&RedbReadAccess> {
+        self.access.as_ref()
+    }
     pub(in crate::store) fn open(&self) -> Result<SourceNativeReadTransaction<'_>, StorageError> {
         let capture = if self.access.is_some() {
             redb::ReadTransaction::read_context_plan_capture_bytes()
@@ -94,26 +97,80 @@ impl OriginalNativeBase<'_, '_> {
             }
             None => {
                 let engine = &self.context.ports().shared.database;
-                let plan = engine
-                    .plan_current_read_context()
-                    .map_err(native_read_error)?;
-                absorb_peak(self.context, &mut reservation, capture, plan.peak_bytes())?;
-                let numeric = NumericOwner::new(reservation);
-                let base = ActualBaseReadCustody(Some(Arc::new(ActualBaseReadData {
-                    _access: ActualBaseAccess::Current {
-                        _engine: engine.clone(),
-                    },
-                    _numeric: numeric.share()?,
-                })));
-                let inner = engine
-                    .begin_planned_read_context(plan)
-                    .map_err(native_read_error)?;
-                Ok(SourceNativeReadTransaction {
-                    inner,
-                    _source: None,
-                    _base: Some(base),
-                    _numeric: numeric,
-                })
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+                let mut attempt = 0_u32;
+                let mut current_reservation = reservation;
+                let mut current_reserved = capture;
+                loop {
+                    let plan = match engine.plan_current_read_context() {
+                        Ok(plan) => plan,
+                        Err(ReadOnlyReopenError::Capacity | ReadOnlyReopenError::Stale)
+                            if std::time::Instant::now() < deadline
+                                && self.context.ports().shared.is_source_mode()
+                                && !self
+                                    .context
+                                    .ports()
+                                    .shared
+                                    .write_fenced
+                                    .load(std::sync::atomic::Ordering::Acquire) =>
+                        {
+                            attempt = attempt.saturating_add(1);
+                            if attempt <= 4 {
+                                std::thread::yield_now();
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            continue;
+                        }
+                        Err(err) => return Err(native_read_error(err)),
+                    };
+                    let peak = plan.peak_bytes();
+                    if peak > current_reserved {
+                        absorb_peak(
+                            self.context,
+                            &mut current_reservation,
+                            current_reserved,
+                            peak,
+                        )?;
+                        current_reserved = peak;
+                    }
+                    match engine.begin_planned_read_context(plan) {
+                        Ok(inner) => {
+                            let numeric = NumericOwner::new(current_reservation);
+                            let base = ActualBaseReadCustody(Some(Arc::new(ActualBaseReadData {
+                                _access: ActualBaseAccess::Current {
+                                    _engine: engine.clone(),
+                                },
+                                _numeric: numeric.share()?,
+                            })));
+                            return Ok(SourceNativeReadTransaction {
+                                inner,
+                                _source: None,
+                                _base: Some(base),
+                                _numeric: numeric,
+                            });
+                        }
+                        Err(ReadOnlyReopenError::Capacity | ReadOnlyReopenError::Stale)
+                            if std::time::Instant::now() < deadline
+                                && self.context.ports().shared.is_source_mode()
+                                && !self
+                                    .context
+                                    .ports()
+                                    .shared
+                                    .write_fenced
+                                    .load(std::sync::atomic::Ordering::Acquire) =>
+                        {
+                            attempt = attempt.saturating_add(1);
+                            if attempt <= 4 {
+                                std::thread::yield_now();
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            continue;
+                        }
+                        Err(err) => return Err(native_read_error(err)),
+                    }
+                }
             }
         }
     }

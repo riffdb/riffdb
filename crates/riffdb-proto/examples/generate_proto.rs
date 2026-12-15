@@ -4716,6 +4716,30 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
         "riffdb.v1.HealthResponse",
         &scrub_failed,
     );
+    // ADR-0392 Decision 3: a projection source whose charge exceeds the fixed
+    // selected-source budget reports a typed finding naming the budget and
+    // degrades overall health while retaining readiness.
+    let mut source_budget_exceeded = public_authenticated_health();
+    if let Some(v1::health_response::Result::Authenticated(health)) =
+        source_budget_exceeded.result.as_mut()
+    {
+        health.status = v1::HealthStatus::Degraded as i32;
+        health.projection_source_findings = vec![v1::ProjectionSourceFinding {
+            contract_lineage: "LegalSpend".to_owned(),
+            projection_id: 1,
+            projection_plan_hash: vec![0x42; 32],
+            kind: v1::ProjectionSourceFindingKind::SelectedSourceBudgetExceeded as i32,
+            budget_limit_bytes: 256 * 1024 * 1024,
+        }];
+    }
+    append_client_vector(
+        &mut output,
+        "AdminService.Health",
+        "response",
+        "projection-source-budget-exceeded",
+        "riffdb.v1.HealthResponse",
+        &source_budget_exceeded,
+    );
     // ADR-0379 decision 11: a retired promotion's missing receipt degrades
     // only its own component; readiness is kept. An acknowledged loss leaves
     // the component healthy.
@@ -6954,6 +6978,7 @@ fn public_authenticated_health() -> v1::HealthResponse {
                 }),
                 history_incarnation: 1,
                 storage_scrub: None,
+                projection_source_findings: Vec::new(),
             },
         )),
         database_alias: "default".to_owned(),
@@ -8581,6 +8606,7 @@ fn response_charge_authenticated_health() -> v1::HealthResponse {
                 }),
                 history_incarnation: 1,
                 storage_scrub: None,
+                projection_source_findings: Vec::new(),
             },
         )),
         database_alias: "d".repeat(64),

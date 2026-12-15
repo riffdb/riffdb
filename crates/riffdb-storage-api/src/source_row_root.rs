@@ -1,10 +1,7 @@
 //! Streaming structural row commitments. A digest never proves evaluation,
 //! pinned source closure, staging custody or coordinator publication.
 
-use crate::{
-    MAX_PROJECTION_SOURCE_OBJECT_BYTES, MAX_PROJECTION_SOURCE_ROWS, ProjectionSourceRowV1,
-    StorageValueError,
-};
+use crate::{MAX_PROJECTION_SOURCE_TABLE_BYTES, ProjectionSourceRowV1, StorageValueError};
 use riffdb_types::{
     CommitSequence, ContentDigest, ContentHasher, HashDomain, MAX_KEY_BYTES, ProjectionGeneration,
     ProjectionGroupKey, ProjectionIdentity, ProjectionSourceLocatorV1,
@@ -88,8 +85,7 @@ impl<'identity> ProjectionSourceRowRootV1<'identity> {
         rows: u32,
         semantic_bytes: u64,
     ) -> Result<Self, StorageValueError> {
-        if rows > MAX_PROJECTION_SOURCE_ROWS || semantic_bytes > MAX_PROJECTION_SOURCE_OBJECT_BYTES
-        {
+        if semantic_bytes > MAX_PROJECTION_SOURCE_TABLE_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
         if (rows == 0) != (semantic_bytes == 0)

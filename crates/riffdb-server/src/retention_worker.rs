@@ -136,6 +136,7 @@ pub(crate) const fn fence_name(binding: Option<RetentionFenceBinding>) -> &'stat
         Some(RetentionFenceBinding::FollowerLowWater) => "follower_low_water",
         Some(RetentionFenceBinding::Unbounded) => "unbounded",
         Some(RetentionFenceBinding::SourcePrefixClosure) => "source_prefix_closure",
+        Some(RetentionFenceBinding::ProjectionSourceClosure) => "projection_source_closure",
     }
 }
 
@@ -171,10 +172,13 @@ const fn to_telemetry_fence(
         Some(RetentionFenceBinding::SourcePrefixClosure) => {
             riffdb_observability::OnlineRetentionTelemetryFence::SourcePrefixClosure
         }
+        Some(RetentionFenceBinding::ProjectionSourceClosure) => {
+            riffdb_observability::OnlineRetentionTelemetryFence::ProjectionSourceClosure
+        }
     }
 }
 
-const FENCE_BINDINGS: [RetentionFenceBinding; 9] = [
+const FENCE_BINDINGS: [RetentionFenceBinding; 10] = [
     RetentionFenceBinding::DurableApplicationHead,
     RetentionFenceBinding::ProjectionDurableFrontier,
     RetentionFenceBinding::OperatorHold,
@@ -184,6 +188,7 @@ const FENCE_BINDINGS: [RetentionFenceBinding; 9] = [
     RetentionFenceBinding::FollowerLowWater,
     RetentionFenceBinding::Unbounded,
     RetentionFenceBinding::SourcePrefixClosure,
+    RetentionFenceBinding::ProjectionSourceClosure,
 ];
 
 /// The lane's bounded, redaction-safe work observation for the shutdown

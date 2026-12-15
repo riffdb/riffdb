@@ -83,6 +83,19 @@ pub struct HealthDatabaseLineage {
     #[prost(uint64, tag = "2")]
     pub leadership_epoch: u64,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProjectionSourceFinding {
+    #[prost(string, tag = "1")]
+    pub contract_lineage: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub projection_id: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub projection_plan_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(enumeration = "ProjectionSourceFindingKind", tag = "4")]
+    pub kind: i32,
+    #[prost(uint64, tag = "5")]
+    pub budget_limit_bytes: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AuthenticatedHealth {
     #[prost(enumeration = "HealthStatus", tag = "1")]
@@ -103,6 +116,8 @@ pub struct AuthenticatedHealth {
     pub storage_scrub: ::core::option::Option<StorageScrubHealth>,
     #[prost(message, optional, tag = "9")]
     pub database_lineage: ::core::option::Option<HealthDatabaseLineage>,
+    #[prost(message, repeated, tag = "10")]
+    pub projection_source_findings: ::prost::alloc::vec::Vec<ProjectionSourceFinding>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HealthResponse {
@@ -1739,6 +1754,50 @@ impl StorageScrubHealthState {
             "STORAGE_SCRUB_HEALTH_STATE_COMPLETE" => Some(Self::Complete),
             "STORAGE_SCRUB_HEALTH_STATE_FAILED" => Some(Self::Failed),
             "STORAGE_SCRUB_HEALTH_STATE_CANCELLED" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProjectionSourceFindingKind {
+    Unspecified = 0,
+    SelectedSourceBudgetExceeded = 1,
+    TotalSourceTableBudgetExceeded = 2,
+    SourceUnavailable = 3,
+}
+impl ProjectionSourceFindingKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROJECTION_SOURCE_FINDING_KIND_UNSPECIFIED",
+            Self::SelectedSourceBudgetExceeded => {
+                "PROJECTION_SOURCE_FINDING_KIND_SELECTED_SOURCE_BUDGET_EXCEEDED"
+            }
+            Self::TotalSourceTableBudgetExceeded => {
+                "PROJECTION_SOURCE_FINDING_KIND_TOTAL_SOURCE_TABLE_BUDGET_EXCEEDED"
+            }
+            Self::SourceUnavailable => {
+                "PROJECTION_SOURCE_FINDING_KIND_SOURCE_UNAVAILABLE"
+            }
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROJECTION_SOURCE_FINDING_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROJECTION_SOURCE_FINDING_KIND_SELECTED_SOURCE_BUDGET_EXCEEDED" => {
+                Some(Self::SelectedSourceBudgetExceeded)
+            }
+            "PROJECTION_SOURCE_FINDING_KIND_TOTAL_SOURCE_TABLE_BUDGET_EXCEEDED" => {
+                Some(Self::TotalSourceTableBudgetExceeded)
+            }
+            "PROJECTION_SOURCE_FINDING_KIND_SOURCE_UNAVAILABLE" => {
+                Some(Self::SourceUnavailable)
+            }
             _ => None,
         }
     }

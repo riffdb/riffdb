@@ -707,10 +707,21 @@ target, the maximum permissible watermark and the fencing input that binds it,
 only when the store shows the target is beyond that maximum. The fencing input
 is the `fence_binding` field of `retention status`, of a successful `retention
 prune` and of the `retention_prune_refused` refusal. It is one of these stable
-codes: `DurableApplicationHead`, `ProjectionDurableFrontier`, `OperatorHold`,
-`UndeliveredOutboxLowWater`, `StagedMigrationFrozenFrontier`,
-`ConsumerLowWater`, `FollowerLowWater`, `SourcePrefixClosure` or `Unbounded`.
-Online retention telemetry names its fences separately, in snake_case. Any
+codes: `DurableApplicationHead`, `ProjectionDurableFrontier`,
+`ProjectionSourceClosure`, `OperatorHold`, `UndeliveredOutboxLowWater`,
+`StagedMigrationFrozenFrontier`, `ConsumerLowWater`, `FollowerLowWater`,
+`SourcePrefixClosure` or `Unbounded`.
+Online retention telemetry names its fences separately, in snake_case.
+
+History projections on catalog V3 publish authoritative replay sources in the
+primary database under the shared maintenance pacing owner, bounded by the
+database's fixed 256 MiB selected-source and 512 MiB total source-table charge
+budgets (with no configuration knob to raise them). Retention cannot prune
+past the minimum published source frontier across active history projections
+(`ProjectionSourceClosure`), and a projection whose source would exceed a
+charge budget reports a typed `projection_source_findings` entry in
+authenticated health (`degraded` overall status, readiness retained) while
+holding retention. Any
 other prune failure is `retention_prune_failed` with the typed cause above and
 `prune_progress`: `requested_target`, `watermark_before`, `watermark_after`
 and `history_pruned`. Each sub-range commits atomically, so a prune that fails

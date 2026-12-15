@@ -75,6 +75,15 @@ mod outbox_frame_census;
 mod outbox_pending;
 mod outbox_ports;
 mod outbox_stage_census;
+#[cfg(feature = "projection-source-driver")]
+mod source_driver_entry;
+#[cfg(feature = "projection-source-driver")]
+#[doc(hidden)]
+pub use source_driver_entry::{
+    ProjectionSourceScheduleSnapshot, SourceD10StepOutcome, SourcePublicationOutcome,
+};
+mod source_pins;
+mod source_reader;
 mod source_validation_pin;
 mod source_validation_read;
 pub use outbox_frame_census::{OUTBOX_FRAME_CENSUS_FIELDS_V1, OUTBOX_FRAME_CENSUS_LABELS_V1};
@@ -742,7 +751,7 @@ mod source_usage_architecture_tests;
 #[cfg(any(test, feature = "projection-source-driver"))]
 mod source_staging_backend;
 
-#[cfg(any(test, feature = "projection-source-driver"))]
+#[cfg(test)]
 mod source_staging_virtual;
 
 #[cfg(any(test, feature = "projection-source-driver"))]

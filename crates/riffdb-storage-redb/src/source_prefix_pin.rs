@@ -2,9 +2,10 @@
 //! Registration/final prune occur under the existing coordinator gate. This
 //! domain grants retention protection only; it does not validate a plan, source
 //! object, captured prefix or publication. The closed capture owner does that.
+#[cfg(any(test, feature = "projection-source-driver"))]
+use riffdb_storage_api::ChangelogHistoryStateV3;
 use riffdb_storage_api::{
-    ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3, StorageError,
-    StorageErrorKind,
+    ChangelogHistoryPointV3, ChangelogLineageV3, StorageError, StorageErrorKind,
 };
 use riffdb_types::exact_provider_budget_v1::{
     PreparedSharedPhysicalOwnership, ProjectionSourceWorkReservationV1,
@@ -24,6 +25,7 @@ struct Position {
 #[derive(Default)]
 struct State {
     active: Option<Position>,
+    #[cfg(any(test, feature = "projection-source-driver"))]
     next_token: u64,
     reserved_floor: Option<(u64, u64)>,
     reservation_token: u64,
@@ -36,6 +38,7 @@ struct State {
 pub(crate) struct SourcePrefixPins(OwnedCapacitySharedV1<SourcePrefixPinsInner>);
 pub(crate) struct SourcePrefixPinsInner {
     state: Mutex<State>,
+    #[cfg(any(test, feature = "projection-source-driver"))]
     budget: ProjectionSourceWorkingBudgetV1,
     provider: SharedPhysicalOwnershipCell,
     _control: ProjectionSourceWorkReservationV1,
@@ -52,6 +55,7 @@ impl SourcePrefixPins {
         let control = budget.reserve(bytes).map_err(|_| unavailable())?;
         Ok(Self(OwnedCapacitySharedV1::new(SourcePrefixPinsInner {
             state: Mutex::new(State::default()),
+            #[cfg(any(test, feature = "projection-source-driver"))]
             budget: budget.clone(),
             provider: SharedPhysicalOwnershipCell::new(),
             _control: control,
@@ -93,6 +97,7 @@ impl SourcePrefixPins {
     ) -> Result<OwnedCapacitySharedV1<SourcePrefixPin>, StorageError> {
         self.try_register_position(lineage, base_through, captured_through, None)
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn try_register_captured(
         &self,
         history: ChangelogHistoryStateV3,
@@ -110,6 +115,7 @@ impl SourcePrefixPins {
             Some(history.minimum_resume()),
         )
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     fn try_register_position(
         &self,
         lineage: ChangelogLineageV3,
@@ -325,6 +331,7 @@ impl SourcePrefixPin {
     pub(crate) const fn captured_through(&self) -> CommitSequence {
         self.position.captured_through
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn belongs_to_owner(&self, owner: &SourcePrefixPins) -> bool {
         self.owner.0.same_allocation(&owner.0)
     }

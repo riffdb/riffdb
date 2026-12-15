@@ -91,10 +91,9 @@ impl<B: SourceCheckpointDriverBackend> SourceCheckpointMaintenanceCoordinator
             let response = native.apply(instruction)?;
             let observation = response.pacing_observation();
             let stale = response.is_known_pre_submit_stale();
-            // Keep preparation failure until after the actual gate's mandatory
-            // rest. Native also charges its existing owner on apply Err/unknown;
-            // an absent success response cannot erase that obligation.
-            let continuation = response.prepare_next();
+            // Always honor the gate's mandatory rest before preparing the next
+            // step so no prepared state or lease spans a rest window, and any
+            // preparation error or cancellation cannot erase that obligation.
             if let Some(observation) = observation {
                 native.await_maintenance_turn(observation)?;
             }
@@ -110,7 +109,10 @@ impl<B: SourceCheckpointDriverBackend> SourceCheckpointMaintenanceCoordinator
                 steps += 1;
                 reprepares = 0;
             }
-            match continuation? {
+            if native.cancellation_requested() {
+                return Err(SourceDriverError::SourceUnavailable);
+            }
+            match response.prepare_next()? {
                 SourceCheckpointContinuation::Instruction(next) => instruction = next,
                 SourceCheckpointContinuation::Published(confirmation) => return Ok(confirmation),
             }

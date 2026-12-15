@@ -5353,6 +5353,78 @@ impl StorageScrubHealth {
     }
 }
 
+/// Maximum bounded projection source findings reported in authenticated health.
+pub const MAX_PROJECTION_SOURCE_HEALTH_FINDINGS: usize = 64;
+
+/// Closed finding kind for an authoritative projection source that exceeded a
+/// fixed charge budget or is unavailable after retention pruning (ADR-0392 D3, D7).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ProjectionSourceFindingKind {
+    /// Fixed 256 MiB selected-source charge budget exceeded.
+    SelectedSourceBudgetExceeded,
+    /// Fixed 512 MiB total source-table charge budget exceeded.
+    TotalSourceTableBudgetExceeded,
+    /// Authoritative source unavailable after retention pruning.
+    SourceUnavailable,
+}
+
+/// Redaction-safe typed projection source finding carried in authenticated health.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ProjectionSourceFinding {
+    identity: riffdb_types::ProjectionIdentity,
+    kind: ProjectionSourceFindingKind,
+    budget_limit_bytes: u64,
+}
+
+impl ProjectionSourceFinding {
+    /// Constructs a validated finding; budget kinds require a non-zero byte ceiling
+    /// while `SourceUnavailable` requires zero.
+    pub fn new(
+        identity: riffdb_types::ProjectionIdentity,
+        kind: ProjectionSourceFindingKind,
+        budget_limit_bytes: u64,
+    ) -> Result<Self, ServiceDtoError> {
+        let expects_budget = !matches!(kind, ProjectionSourceFindingKind::SourceUnavailable);
+        if (budget_limit_bytes > 0) != expects_budget {
+            return Err(ServiceDtoError::OutOfRange);
+        }
+        Ok(Self {
+            identity,
+            kind,
+            budget_limit_bytes,
+        })
+    }
+
+    /// Returns the affected projection identity.
+    #[must_use]
+    pub const fn identity(&self) -> &riffdb_types::ProjectionIdentity {
+        &self.identity
+    }
+
+    /// Returns the closed finding classification.
+    #[must_use]
+    pub const fn kind(&self) -> ProjectionSourceFindingKind {
+        self.kind
+    }
+
+    /// Returns the fixed budget ceiling in bytes, or zero for `SourceUnavailable`.
+    #[must_use]
+    pub const fn budget_limit_bytes(&self) -> u64 {
+        self.budget_limit_bytes
+    }
+}
+
+impl fmt::Debug for ProjectionSourceFinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProjectionSourceFinding")
+            .field("projection_id", &self.identity.projection_id())
+            .field("kind", &self.kind)
+            .field("budget_limit_bytes", &self.budget_limit_bytes)
+            .finish()
+    }
+}
+
 /// Complete authenticated health result from the specification.
 #[derive(Clone, Eq, PartialEq)]
 pub struct HealthReport {
@@ -5362,6 +5434,7 @@ pub struct HealthReport {
     components: Vec<ComponentHealth>,
     storage_scrub: Option<StorageScrubHealth>,
     database_lineage: Option<(riffdb_types::DatabaseId, u64, riffdb_types::LeadershipEpochV1)>,
+    projection_source_findings: Vec<ProjectionSourceFinding>,
     started_at: Timestamp,
     build: BuildInfo,
 }
@@ -5377,8 +5450,15 @@ impl HealthReport {
     ) -> Self {
         let storage_scrub = operational.storage_scrub();
         let database_lineage = operational.database_lineage;
-        let components = operational.into_components();
-        let status = classify_health(active_contract_version, &components, storage_scrub);
+        let projection_source_findings = operational.projection_source_findings;
+        let components = operational.components;
+        let status = classify_health_for_role(
+            crate::ReplicationRole::Primary,
+            active_contract_version,
+            &components,
+            storage_scrub,
+            !projection_source_findings.is_empty(),
+        );
         Self {
             status,
             active_contract_version,
@@ -5386,6 +5466,7 @@ impl HealthReport {
             components,
             storage_scrub,
             database_lineage,
+            projection_source_findings,
             started_at,
             build,
         }
@@ -5399,6 +5480,7 @@ impl HealthReport {
             self.active_contract_version,
             &self.components,
             self.storage_scrub,
+            !self.projection_source_findings.is_empty(),
         );
         self
     }
@@ -5431,6 +5513,11 @@ impl HealthReport {
     #[must_use]
     pub const fn database_lineage(&self) -> Option<(riffdb_types::DatabaseId, u64, riffdb_types::LeadershipEpochV1)> {
         self.database_lineage
+    }
+    /// Borrows bounded canonical projection source findings.
+    #[must_use]
+    pub fn projection_source_findings(&self) -> &[ProjectionSourceFinding] {
+        &self.projection_source_findings
     }
     /// Returns process start time.
     #[must_use]
@@ -5469,13 +5556,53 @@ pub struct OperationalHealthSnapshot {
     components: Vec<ComponentHealth>,
     storage_scrub: Option<StorageScrubHealth>,
     database_lineage: Option<(riffdb_types::DatabaseId, u64, riffdb_types::LeadershipEpochV1)>,
+    projection_source_findings: Vec<ProjectionSourceFinding>,
 }
 
 impl OperationalHealthSnapshot {
     /// Canonicalizes closed component signals without classifying overall readiness.
     pub fn new(mut components: Vec<ComponentHealth>) -> Result<Self, ServiceDtoError> {
         canonicalize_health_components(&mut components)?;
-        Ok(Self { components, storage_scrub: None, database_lineage: None })
+        Ok(Self {
+            components,
+            storage_scrub: None,
+            database_lineage: None,
+            projection_source_findings: Vec::new(),
+        })
+    }
+    /// Attaches canonical, bounded projection source findings (at most 64, strictly
+    /// ordered by projection identity).
+    pub fn with_projection_source_findings(
+        mut self,
+        mut findings: Vec<ProjectionSourceFinding>,
+    ) -> Result<Self, ServiceDtoError> {
+        if findings.len() > MAX_PROJECTION_SOURCE_HEALTH_FINDINGS {
+            return Err(ServiceDtoError::OutOfRange);
+        }
+        findings.sort_by(|left, right| {
+            (
+                left.identity.contract_lineage().as_str(),
+                left.identity.projection_id().get(),
+                left.identity.plan_hash().as_bytes(),
+            )
+                .cmp(&(
+                    right.identity.contract_lineage().as_str(),
+                    right.identity.projection_id().get(),
+                    right.identity.plan_hash().as_bytes(),
+                ))
+        });
+        for pair in findings.windows(2) {
+            if pair[0].identity == pair[1].identity {
+                return Err(ServiceDtoError::OutOfRange);
+            }
+        }
+        self.projection_source_findings = findings;
+        Ok(self)
+    }
+    /// Borrows attached projection source findings.
+    #[must_use]
+    pub fn projection_source_findings(&self) -> &[ProjectionSourceFinding] {
+        &self.projection_source_findings
     }
     /// Attaches a checked local history observation taken with the component signals.
     #[must_use]
@@ -5555,6 +5682,7 @@ fn canonicalize_health_components(
     Ok(())
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "helper used by unit tests alongside classify_health_for_role"))]
 fn classify_health(
     active_contract_version: Option<ContractVersion>,
     components: &[ComponentHealth],
@@ -5565,6 +5693,7 @@ fn classify_health(
         active_contract_version,
         components,
         storage_scrub,
+        false,
     )
 }
 
@@ -5573,6 +5702,7 @@ fn classify_health_for_role(
     active_contract_version: Option<ContractVersion>,
     components: &[ComponentHealth],
     storage_scrub: Option<StorageScrubHealth>,
+    has_projection_source_findings: bool,
 ) -> HealthStatus {
     let component_ready = |kind| components.iter().any(|component| {
         component.component() == kind && component.status() == HealthComponentStatus::Healthy
@@ -5603,7 +5733,7 @@ fn classify_health_for_role(
     {
         return HealthStatus::NotReady;
     }
-    if storage_scrub_degraded || components.iter().any(|component| {
+    if storage_scrub_degraded || has_projection_source_findings || components.iter().any(|component| {
         matches!(component.component(),
             HealthComponentKind::Projection | HealthComponentKind::Outbox
                 | HealthComponentKind::VectorStaleness | HealthComponentKind::Replication

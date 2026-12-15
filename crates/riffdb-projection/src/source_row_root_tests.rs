@@ -219,15 +219,21 @@ fn source_row_root_empty_input_is_exact_and_source_limits_are_checked() {
         HashDomain::ProjectionSourceRows
     );
     assert!(ProjectionSourceRowRootV1::new(schema.identity(), None, frontier, 0, 1).is_err());
+    let test_locator = ProjectionSourceLocatorV1::new(
+        DatabaseId::from_unix_milliseconds_and_random(42, [1; 10]).unwrap(),
+        1,
+        ProjectionCheckpointOrdinal::first(),
+    )
+    .unwrap();
     assert!(
         ProjectionSourceRowRootV1::new(
             schema.identity(),
-            None,
+            Some(test_locator),
             frontier,
-            MAX_PROJECTION_SOURCE_ROWS + 1,
-            1
+            70_000,
+            70_000 * 64
         )
-        .is_err()
+        .is_ok()
     );
     assert!(
         ProjectionSourceRowRootV1::new(
@@ -235,7 +241,7 @@ fn source_row_root_empty_input_is_exact_and_source_limits_are_checked() {
             None,
             frontier,
             1,
-            MAX_PROJECTION_SOURCE_OBJECT_BYTES + 1
+            MAX_PROJECTION_SOURCE_TABLE_BYTES + 1
         )
         .is_err()
     );

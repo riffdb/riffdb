@@ -465,7 +465,7 @@ fn source_capacity_reserves_full_candidate_without_releasing_selected_or_pinned_
     assert!(
         empty
             .after_candidate_allocation(
-                MAX_PROJECTION_SOURCE_ROWS,
+                70_000,
                 MAX_PROJECTION_SOURCE_OBJECT_BYTES - 4096,
                 4096,
                 4096
@@ -473,17 +473,12 @@ fn source_capacity_reserves_full_candidate_without_releasing_selected_or_pinned_
             .is_ok()
     );
     assert_eq!(
-        empty.after_candidate_allocation(
-            MAX_PROJECTION_SOURCE_ROWS + 1,
-            MAX_PROJECTION_SOURCE_OBJECT_BYTES - 4096,
-            4096,
-            4096
-        ),
+        empty.after_candidate_allocation(1, MAX_PROJECTION_SOURCE_OBJECT_BYTES - 4095, 4096, 4096),
         Err(StorageValueError::LimitExceeded)
     );
     assert_eq!(
-        empty.after_candidate_allocation(1, MAX_PROJECTION_SOURCE_OBJECT_BYTES - 4095, 4096, 4096),
-        Err(StorageValueError::LimitExceeded)
+        empty.candidate_budget_exceeded(MAX_PROJECTION_SOURCE_OBJECT_BYTES - 4095, 4096, 4096),
+        Some(ProjectionSourceBudgetKind::SelectedSourceBytes)
     );
 }
 

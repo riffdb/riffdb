@@ -15,6 +15,7 @@ impl Drop for OriginalCapturedRead<'_, '_> {
     fn drop(&mut self) {}
 }
 impl<'ports> OriginalSourceReadContext<'ports> {
+    #[cfg(test)]
     pub(crate) fn begin_existing_native_captured_read(
         &self,
     ) -> Result<OriginalCapturedRead<'_, 'ports>, StorageError> {
@@ -55,6 +56,7 @@ impl OriginalCapturedRead<'_, '_> {
         self.native_existing_base && matches!(&self.access, RedbReadAccess::Composite(_))
     }
 }
+#[cfg(any(test, feature = "projection-source-driver"))]
 pub(super) fn source_record_error(
     error: riffdb_storage_api::ProjectionSourceRecordDecodeErrorV1,
 ) -> StorageError {

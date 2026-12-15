@@ -1377,7 +1377,7 @@ fn source_prefix_closure_fence_roundtrips_distinctly_through_status_and_telemetr
     let obs = Arc::new(Observability::new(Arc::new(FixedIncidents), 16).expect("observability"));
     let status =
         RetentionLaneStatus::with_observability(RetentionLaneState::Idle, Some(Arc::clone(&obs)));
-    assert_eq!(FENCE_BINDINGS.len(), 9);
+    assert_eq!(FENCE_BINDINGS.len(), 10);
     for (index, binding) in FENCE_BINDINGS.into_iter().enumerate() {
         status.note_fence(Some(binding));
         assert_eq!(status.observation().fence, Some(binding));

@@ -1044,10 +1044,10 @@ pub(crate) fn read_backup_v3_history(
 }
 
 fn materialize_online_backup_database(
-    shared: &std::sync::Arc<crate::store::SharedRedb>,
+    _shared: &std::sync::Arc<crate::store::SharedRedb>,
     source_path: &Path,
     checkpoint_root: &redb::ReadTransaction,
-    source_facts: &DatabaseFacts,
+    _source_facts: &DatabaseFacts,
     artifact_path: &Path,
 ) -> Result<(), StorageError> {
     use redb::TableHandle as _;
@@ -1100,11 +1100,6 @@ fn materialize_online_backup_database(
                     .map_err(precommit_storage_error)?;
             }
         }
-    }
-    if let Some(max_seq) = source_facts.last_commit_sequence {
-        crate::derived::checkpoint::flush_shared_to_primary_write(
-            shared, &write_tx, max_seq, true,
-        )?;
     }
     write_tx.commit().map_err(commit_error)?;
     drop(dest_db);

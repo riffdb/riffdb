@@ -21,7 +21,7 @@ use std::{
 };
 
 pub(crate) const PHYSICAL_PREFIX_BYTES: u64 =
-    MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES - 2 * 1024 * 1024;
+    MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES - 4 * 1024 * 1024;
 // redb grows by max(2*old_usable, old_usable+2*required_allocation).
 // The future closed row map must prove its largest allocation is <=4 MiB
 // against the sealed readable-record bound. V3 fresh files have no region
@@ -59,37 +59,6 @@ impl SourceVirtualStagingBackend {
             file,
             cancellation,
             engine,
-            PHYSICAL_PREFIX_BYTES,
-        )?;
-        Ok(Self {
-            inner,
-            length: Mutex::new(0),
-            #[cfg(test)]
-            growth_pause: None,
-            _control: control,
-        })
-    }
-
-    pub(crate) fn admit_control(
-        budget: &riffdb_types::ProjectionSourceWorkingBudgetV1,
-    ) -> Result<ProjectionSourceWorkReservationV1, StorageError> {
-        let bytes = u64::try_from(std::mem::size_of::<Self>())
-            .ok()
-            .and_then(|n| n.checked_add(4096 + 128))
-            .ok_or_else(unavailable)?;
-        budget.reserve(bytes).map_err(|_| unavailable())
-    }
-
-    pub(crate) fn from_admitted_prefix(
-        file: File,
-        cancellation: Arc<AtomicBool>,
-        budget: &riffdb_types::ProjectionSourceWorkingBudgetV1,
-        control: ProjectionSourceWorkReservationV1,
-    ) -> Result<Self, StorageError> {
-        let inner = SourceStagingBackend::from_preallocated_working_prefix(
-            file,
-            cancellation,
-            budget,
             PHYSICAL_PREFIX_BYTES,
         )?;
         Ok(Self {

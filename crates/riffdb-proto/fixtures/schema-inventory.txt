@@ -2563,7 +2563,7 @@ messages
     2 stop_at_sequence optional uint64 proto3-optional oneof=_stop_at_sequence
     3 backup_frontier optional .riffdb.v1.ArchiveBackupFrontier
     4 restored_frontier optional .riffdb.v1.ReplicationFrontier
-  riffdb.v1.AuthenticatedHealth fields=9
+  riffdb.v1.AuthenticatedHealth fields=10
     1 status optional .riffdb.v1.HealthStatus
     2 active_contract_version optional uint64 proto3-optional oneof=_active_contract_version
     3 last_commit_sequence optional uint64 proto3-optional oneof=_last_commit_sequence
@@ -2573,6 +2573,7 @@ messages
     7 history_incarnation optional uint64
     8 storage_scrub optional .riffdb.v1.StorageScrubHealth proto3-optional oneof=_storage_scrub
     9 database_lineage optional .riffdb.v1.HealthDatabaseLineage
+    10 projection_source_findings repeated .riffdb.v1.ProjectionSourceFinding
   riffdb.v1.AvailableContextualReaction fields=4
     1 name optional string
     2 command_name optional string
@@ -3578,6 +3579,12 @@ messages
   riffdb.v1.ProjectionRow fields=2
     1 group repeated .riffdb.v1.Value
     2 values optional .riffdb.v1.ValueRecord
+  riffdb.v1.ProjectionSourceFinding fields=5
+    1 contract_lineage optional string
+    2 projection_id optional uint32
+    3 projection_plan_hash optional bytes
+    4 kind optional .riffdb.v1.ProjectionSourceFindingKind
+    5 budget_limit_bytes optional uint64
   riffdb.v1.ProjectionStatus fields=7
     1 identity optional .riffdb.v1.ProjectionIdentity
     2 lifecycle optional .riffdb.v1.ProjectionLifecycle
@@ -4970,6 +4977,11 @@ enums
     4 PROJECTION_LIFECYCLE_DEGRADED
     5 PROJECTION_LIFECYCLE_REBUILDING
     6 PROJECTION_LIFECYCLE_INVALID
+  riffdb.v1.ProjectionSourceFindingKind values=4
+    0 PROJECTION_SOURCE_FINDING_KIND_UNSPECIFIED
+    1 PROJECTION_SOURCE_FINDING_KIND_SELECTED_SOURCE_BUDGET_EXCEEDED
+    2 PROJECTION_SOURCE_FINDING_KIND_TOTAL_SOURCE_TABLE_BUDGET_EXCEEDED
+    3 PROJECTION_SOURCE_FINDING_KIND_SOURCE_UNAVAILABLE
   riffdb.v1.PromotionReceiptFinding values=3
     0 PROMOTION_RECEIPT_FINDING_UNSPECIFIED
     1 PROMOTION_RECEIPT_FINDING_PROMOTION_RECEIPT_MISSING

@@ -178,6 +178,14 @@ impl PreparedPrune {
         if current >= target {
             return Ok(PrepareOutcome::Held(OnlineRetentionHold::TargetReached));
         }
+        apply_online_source_closure_pins(
+            &ports.shared,
+            &derived.transaction,
+            &holds,
+            incarnation,
+            target,
+            &mut fences,
+        )?;
         let (limit, mut binding) = compute_max_permissible_watermark(&fences);
         let mut limit = limit.unwrap_or(0).min(target);
         if let Some(floor) = ports

@@ -84,6 +84,7 @@ const fn no_inputs() -> RetentionFencingInputs {
     RetentionFencingInputs {
         durable_application_head: None,
         min_projection_durable_frontier: None,
+        min_projection_source_closure: None,
         min_operator_hold_sequence: None,
         undelivered_outbox_low_water: None,
         staged_migration_frozen_frontier: None,

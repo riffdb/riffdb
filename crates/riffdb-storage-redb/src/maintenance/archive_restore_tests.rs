@@ -65,7 +65,8 @@ fn authority(path: &Path, attached: bool) -> Vec<AuthoritativeStateRowV3> {
 }
 
 fn validated_applier(path: &Path) -> crate::RedbFollowerApplier {
-    crate::startup::open_validated_follower_fixture(path, inputs())
+    crate::startup::open_validated_archive_follower(path, inputs(), &AtomicBool::new(false))
+        .unwrap()
 }
 
 pub(super) fn archive(

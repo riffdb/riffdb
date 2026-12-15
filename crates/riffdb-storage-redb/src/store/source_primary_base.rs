@@ -51,6 +51,7 @@ impl SharedRedb {
             .map(|root| RedbReadAccess::Durable(root.clone())))
     }
 
+    #[cfg(test)]
     pub(super) fn try_clone_existing_source_base(
         &self,
     ) -> Result<Option<RedbReadAccess>, StorageError> {

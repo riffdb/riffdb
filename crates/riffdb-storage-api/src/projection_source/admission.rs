@@ -4,10 +4,10 @@ use crate::StorageValueError;
 
 /// Maximum selected exact projection identities in one database.
 pub const MAX_PROJECTION_SOURCE_ROOTS: u16 = 64;
-/// Maximum canonical rows in one authoritative source object.
-pub const MAX_PROJECTION_SOURCE_ROWS: u32 = 65_536;
-/// Maximum complete canonical source key/value bytes per object.
-pub const MAX_PROJECTION_SOURCE_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum complete canonical source key/value bytes per object (ADR-0392
+/// Decision 3: bounded only by the fixed selected-source budget, with no
+/// separate per-object row cap).
+pub const MAX_PROJECTION_SOURCE_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum selected authoritative source bytes per database.
 pub const MAX_PROJECTION_SELECTED_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum all source-table bytes, including candidates, pins and retirement.
@@ -17,10 +17,11 @@ pub use riffdb_types::MAX_PROJECTION_SOURCE_CONTROL_BYTES;
 /// Aggregate incremental worker memory, including staging cache and all scratch.
 pub const MAX_PROJECTION_SOURCE_WORKING_BYTES: u64 =
     riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES;
-/// Maximum encoded private staging bytes.
-pub const MAX_PROJECTION_SOURCE_STAGING_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum physically allocated private staging disk bytes.
-pub const MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum encoded private staging bytes (matches the 256 MiB object budget).
+pub const MAX_PROJECTION_SOURCE_STAGING_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum physically allocated private staging disk bytes (redb B-tree overhead
+/// over a 256 MiB encoded source while RAM stays bounded at 64 MiB).
+pub const MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum row mutations in one source copy or collection step.
 pub const MAX_PROJECTION_SOURCE_STEP_ROWS: u16 = 128;
 /// Maximum complete row bytes per step, before tighter existing V3/write ceilings.
@@ -29,6 +30,78 @@ pub const MAX_PROJECTION_SOURCE_STEP_BYTES: u64 = 4 * 1024 * 1024;
 pub const PROJECTION_SOURCE_ROLLOVER_TAIL: u64 = 32_768;
 /// Further derived apply refuses at this individually applied tail length.
 pub const MAX_PROJECTION_GENERATION_TAIL: u64 = 131_072;
+
+/// Closed database source charge budget exceeded when evaluating or allocating a
+/// projection source (ADR-0392 Decision 3).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ProjectionSourceBudgetKind {
+    /// Fixed 256 MiB selected-source charge budget.
+    SelectedSourceBytes,
+    /// Fixed 512 MiB total source-table charge budget.
+    TotalSourceTableBytes,
+}
+
+impl ProjectionSourceBudgetKind {
+    /// Stable closed budget identifier for typed diagnostics and health findings.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SelectedSourceBytes => "selected_source_bytes",
+            Self::TotalSourceTableBytes => "total_source_table_bytes",
+        }
+    }
+
+    /// Fixed byte ceiling of this budget.
+    #[must_use]
+    pub const fn limit_bytes(self) -> u64 {
+        match self {
+            Self::SelectedSourceBytes => MAX_PROJECTION_SELECTED_SOURCE_BYTES,
+            Self::TotalSourceTableBytes => MAX_PROJECTION_SOURCE_TABLE_BYTES,
+        }
+    }
+
+    /// Effective byte ceiling enforced for this budget (identical to
+    /// `limit_bytes()` in production; test-fixtures builds may lower it via
+    /// `RIFFDB_TEST_SELECTED_SOURCE_BUDGET_BYTES` /
+    /// `RIFFDB_TEST_SOURCE_TABLE_BUDGET_BYTES` to exercise budget exhaustion).
+    #[must_use]
+    pub fn effective_limit_bytes(self) -> u64 {
+        match self {
+            Self::SelectedSourceBytes => effective_projection_selected_source_bytes(),
+            Self::TotalSourceTableBytes => effective_projection_source_table_bytes(),
+        }
+    }
+}
+
+/// Active selected-source byte ceiling. Always the fixed 256 MiB constant in
+/// shipped builds; under `test-fixtures`, may only be lowered.
+#[must_use]
+pub fn effective_projection_selected_source_bytes() -> u64 {
+    #[cfg(feature = "test-fixtures")]
+    {
+        if let Ok(raw) = std::env::var("RIFFDB_TEST_SELECTED_SOURCE_BUDGET_BYTES")
+            && let Ok(parsed) = raw.parse::<u64>()
+        {
+            return parsed.clamp(1, MAX_PROJECTION_SELECTED_SOURCE_BYTES);
+        }
+    }
+    MAX_PROJECTION_SELECTED_SOURCE_BYTES
+}
+
+/// Active total source-table byte ceiling. Always the fixed 512 MiB constant in
+/// shipped builds; under `test-fixtures`, may only be lowered.
+#[must_use]
+pub fn effective_projection_source_table_bytes() -> u64 {
+    #[cfg(feature = "test-fixtures")]
+    {
+        if let Ok(raw) = std::env::var("RIFFDB_TEST_SOURCE_TABLE_BUDGET_BYTES")
+            && let Ok(parsed) = raw.parse::<u64>()
+        {
+            return parsed.clamp(1, MAX_PROJECTION_SOURCE_TABLE_BYTES);
+        }
+    }
+    MAX_PROJECTION_SOURCE_TABLE_BYTES
+}
 
 /// Structural native source-table accounting observation, not a reservation owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,8 +192,7 @@ impl ProjectionSourceTableUsageV1 {
         if self.candidate_reserved_bytes.is_some() {
             return Err(StorageValueError::InvalidShape);
         }
-        if rows > MAX_PROJECTION_SOURCE_ROWS
-            || canonical_row_bytes > MAX_PROJECTION_SOURCE_OBJECT_BYTES
+        if canonical_row_bytes > MAX_PROJECTION_SOURCE_OBJECT_BYTES
             || object_control_bytes > MAX_PROJECTION_SOURCE_CONTROL_BYTES as u64
             || root_maintenance_allocator_bytes > 3 * MAX_PROJECTION_SOURCE_CONTROL_BYTES as u64
         {
@@ -133,8 +205,8 @@ impl ProjectionSourceTableUsageV1 {
         {
             return Err(StorageValueError::InvalidShape);
         }
-        // The per-object cap includes that object's complete descriptor/control;
-        // it is never a 64-MiB rows allowance plus uncounted object metadata.
+        // The object charge includes that object's complete descriptor/control;
+        // it is bounded by the fixed 256 MiB selected-source budget.
         let object_charge = canonical_row_bytes
             .checked_add(object_control_bytes)
             .ok_or(StorageValueError::SizeOverflow)?;
@@ -154,6 +226,29 @@ impl ProjectionSourceTableUsageV1 {
             total,
             Some(charge),
         )
+    }
+
+    /// Classifies which database source charge budget a candidate allocation
+    /// would exceed, if any.
+    #[must_use]
+    pub fn candidate_budget_exceeded(
+        self,
+        canonical_row_bytes: u64,
+        object_control_bytes: u64,
+        root_maintenance_allocator_bytes: u64,
+    ) -> Option<ProjectionSourceBudgetKind> {
+        let object_charge = canonical_row_bytes.saturating_add(object_control_bytes);
+        if object_charge > effective_projection_selected_source_bytes() {
+            return Some(ProjectionSourceBudgetKind::SelectedSourceBytes);
+        }
+        let total = self
+            .total_bytes
+            .saturating_add(object_charge)
+            .saturating_add(root_maintenance_allocator_bytes);
+        if total > effective_projection_source_table_bytes() {
+            return Some(ProjectionSourceBudgetKind::TotalSourceTableBytes);
+        }
+        None
     }
 }
 

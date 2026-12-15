@@ -9,10 +9,10 @@ pub(crate) mod state;
 
 #[path = "changelog_v3_source_capture.rs"]
 mod source_capture;
+pub(crate) use source_capture::capture_history_position_v1;
 #[cfg(any(test, feature = "projection-source-driver"))]
-pub(crate) use source_capture::history_source_admitted_v1;
 pub(crate) use source_capture::{
-    capture_history_position_v1, capture_history_position_v1_from_composite,
+    capture_history_position_v1_from_composite, history_source_admitted_v1,
     validate_source_composite_suffix_v1,
 };
 

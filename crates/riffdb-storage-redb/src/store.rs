@@ -54,9 +54,10 @@ pub(crate) use retention_admission::RetentionWriteBegin;
 pub(crate) use source_native_read::SourceOwnedNativeRead;
 #[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) use source_original_cursor::OriginalSourceCursor;
+#[cfg(any(test, feature = "projection-source-driver"))]
+pub(crate) use source_original_retention::RetainedOriginalSourceInputs;
 pub(crate) use source_original_retention::{
-    OriginalLogicalRead, OriginalPrefixRetentionLease, OriginalSourceReadContext,
-    RetainedOriginalSourceInputs, SourceReadWork,
+    OriginalLogicalRead, OriginalPrefixRetentionLease, OriginalSourceReadContext, SourceReadWork,
 };
 #[cfg(test)]
 pub(crate) use source_original_retention::{
@@ -64,7 +65,7 @@ pub(crate) use source_original_retention::{
 };
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -543,12 +544,8 @@ pub(crate) struct SharedRedb {
     /// creator requires the stopped database. The absence therefore stays true
     /// until `derived` is set, and a read need not stat the file again.
     derived_absent: AtomicBool,
-    pub(crate) projection_checkpoints: Mutex<
-        BTreeMap<
-            riffdb_types::ProjectionIdentity,
-            crate::derived::checkpoint::CachedProjectionCheckpoint,
-        >,
-    >,
+    pub(crate) source_pins: crate::source_pins::SourcePins,
+    pub(crate) retention_rollover_demand: AtomicU64,
     pub(crate) module_version_cache: Mutex<crate::administration::ModuleVersionCache>,
     path: PathBuf,
     /// The journal media port serving every side-file operation of this
@@ -5321,10 +5318,6 @@ impl RedbDurabilityEpoch {
 }
 
 impl SharedRedb {
-    pub(crate) fn derived_if_open(&self) -> Option<&OwnedCapacitySharedV1<EngineOwner<Database>>> {
-        self.derived.get()
-    }
-
     pub(crate) fn checkpoint_published_journal_suffix_for_barrier(
         self: &Arc<Self>,
     ) -> Result<(), StorageError> {
@@ -5392,18 +5385,6 @@ impl SharedRedb {
             }
         };
         footprint.combine(self.carried_hold_footprint(&carried));
-        if let Some(max_seq) = runtime.last_sequence
-            && let Err(error) = crate::derived::checkpoint::flush_shared_to_primary_write(
-                self,
-                &transaction,
-                max_seq,
-                false,
-            )
-        {
-            let _ = transaction.abort();
-            self.restore_journal_runtime(runtime)?;
-            return Err(error);
-        }
         if online_source {
             changelog_source_control::crash_edge("source-drain-staged");
         }

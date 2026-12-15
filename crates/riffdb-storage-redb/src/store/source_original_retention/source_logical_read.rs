@@ -5,10 +5,9 @@
 use super::*;
 use crate::store::source_native_read::{OriginalNativeBase, SourceNativeReadTransaction};
 use redb::TableHandle;
-use riffdb_storage_api::{
-    BorrowedOverlayPointV1, ChangelogHistoryStateV3, NativeCatalogOriginReferenceV1,
-    ProjectionSourceCommandReadV1,
-};
+use riffdb_storage_api::{BorrowedOverlayPointV1, ProjectionSourceCommandReadV1};
+#[cfg(any(test, feature = "projection-source-driver"))]
+use riffdb_storage_api::{ChangelogHistoryStateV3, NativeCatalogOriginReferenceV1};
 
 pub(crate) struct ScalarBytes {
     bytes: [u8; 512],
@@ -71,15 +70,18 @@ impl OriginalLogicalRead<'_, '_, '_> {
             .transpose();
         result
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn checkpoint_meta_present(&mut self, key: &str) -> Result<bool, StorageError> {
         self.visit()?;
         let mut table = self.native.open_str_table(META.name())?;
         Ok(table.get(key)?.is_some())
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn checkpoint_table_present(&mut self, name: &str) -> Result<bool, StorageError> {
         self.visit()?;
         Ok(self.native.optional_bytes_table(name)?.is_some())
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn checkpoint_table_empty(&mut self, name: &str) -> Result<bool, StorageError> {
         self.visit()?;
         let mut table = self.native.open_bytes_table(name)?;
@@ -102,6 +104,24 @@ impl OriginalLogicalRead<'_, '_, '_> {
         }
         self.checkpoint_meta(key)
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
+    pub(in crate::store) fn selected_source_object(
+        &mut self,
+        identity: &riffdb_types::ProjectionIdentity,
+    ) -> Result<
+        Option<(
+            riffdb_storage_api::ProjectionSourceRootV1,
+            riffdb_storage_api::ProjectionSourceObjectV1,
+        )>,
+        StorageError,
+    > {
+        let budget = self.context().budget();
+        if let Some(access) = self.base.read_access() {
+            return crate::source_reader::read_selected_source(access.deref(), identity, budget);
+        }
+        let access = self.context().ports().begin_composite_read()?;
+        crate::source_reader::read_selected_source(access.deref(), identity, budget)
+    }
     pub(in crate::store) fn watermark(&mut self) -> Result<u64, StorageError> {
         self.logical_meta(crate::layout::META_RETENTION_WATERMARK)?
             .map(|row| {
@@ -112,6 +132,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
             .transpose()
             .map(|v| v.unwrap_or(0))
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(in crate::store) fn history_position(
         &mut self,
     ) -> Result<ChangelogHistoryStateV3, StorageError> {
@@ -127,6 +148,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
         .map(|d| *d.value())
         .map_err(crate::error::codec_error)
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(in crate::store) fn verified_history(
         &mut self,
     ) -> Result<ChangelogHistoryStateV3, StorageError> {
@@ -142,6 +164,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
             Ok(checkpoint)
         }
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(in crate::store) fn tentative_locator(
         &mut self,
         history: ChangelogHistoryStateV3,
@@ -168,6 +191,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
         )
         .ok_or_else(unavailable)
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(in crate::store) fn pointer(
         &mut self,
         admitted: riffdb_storage_api::proto_codec::ProjectionSourceActiveCatalogDecodeAdmissionV1,
@@ -187,6 +211,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
             .map(|d| d.into_parts().0)
             .map_err(super::source_original_metadata::source_record_error)
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(in crate::store) fn checked_origin(
         &mut self,
     ) -> Result<NativeCatalogOriginReferenceV1, StorageError> {
@@ -219,6 +244,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
             epoch.value(),
         )
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn validate_checkpoint_source_allocator(
         &mut self,
         catalog: [u8; 32],
@@ -236,6 +262,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
             row.as_ref().map(|v| v.value()),
         )
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn checkpoint_admission(
         &mut self,
     ) -> Result<Option<riffdb_storage_api::ReplicationPrimaryAdmissionV1>, StorageError> {
@@ -251,6 +278,7 @@ impl OriginalLogicalRead<'_, '_, '_> {
             .transpose();
         result
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn validate_checkpoint_terminal(
         &mut self,
         history: ChangelogHistoryStateV3,
@@ -310,10 +338,34 @@ impl OriginalLogicalRead<'_, '_, '_> {
         {
             return Err(unavailable());
         }
-        if self.watermark()? != 0 {
+        if self.watermark()? > prefix.base_through() {
             return Err(storage_error(StorageErrorKind::HistoryPruned));
         }
         Ok(())
+    }
+    pub(in crate::store) fn command_covering(
+        &mut self,
+        target: CommitSequence,
+    ) -> Result<(CommitSequence, ProjectionSourceCommandReadV1), StorageError> {
+        let upper = target.get().saturating_add(1).to_be_bytes();
+        let owned_access;
+        let access = match self.base.read_access() {
+            Some(access) => access,
+            None => {
+                owned_access = self.context().ports().begin_composite_read()?;
+                &owned_access
+            }
+        };
+        let mut rows =
+            access.read_range_reverse(crate::journal::JournalTable::Commits, &[], &upper, 1)?;
+        let (raw_key, raw_value) = rows.pop().ok_or_else(corrupt)?;
+        let physical =
+            crate::keys::decode_application_sequence_key(&raw_key).map_err(|_| corrupt())?;
+        if physical > target {
+            return Err(corrupt());
+        }
+        let graph = self.context().decode_command_at(&raw_value, physical)?;
+        Ok((physical, graph))
     }
     pub(in crate::store) fn command(
         &mut self,

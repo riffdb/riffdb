@@ -584,6 +584,12 @@ impl ReplicationSourceControl {
         self.charge_source_work_excluding_wait(started, 0);
     }
 
+    pub(crate) fn charge_source_work_duration(&mut self, work: std::time::Duration) {
+        if let Some(pacing) = self.source_pacing.as_mut() {
+            pacing.charge(std::time::Instant::now(), work);
+        }
+    }
+
     pub(crate) fn charge_source_work_excluding_wait(
         &mut self,
         started: std::time::Instant,
@@ -665,6 +671,288 @@ impl ReplicationSourceControl {
             self.accounting.check_qualification(current);
         }
         Ok(())
+    }
+
+    /// Executes one bounded D10 source maintenance step (`Copying -> Aborting -> Removed`
+    /// for an interrupted/crashed candidate, or `Superseded -> Collecting -> Removed`
+    /// for an unpinned superseded object), committing through the authoritative V3
+    /// changelog transaction path (`ADR-0324` D10, `ADR-0392` D4) under D25 pacing.
+    #[cfg(feature = "projection-source-driver")]
+    pub(crate) fn step_d10_source_maintenance(
+        &mut self,
+        ports: &RedbOperationalPorts,
+    ) -> Result<crate::SourceD10StepOutcome, StorageError> {
+        use redb::{ReadableTable, TableDefinition};
+        use riffdb_storage_api::proto_codec::{
+            ProjectionSourceRecordDecodeErrorV1, decode_projection_source_object_admitted_v1,
+            encode_projection_source_object_admitted_v1,
+        };
+        use riffdb_storage_api::{
+            AuthoritativeMutationV3, AuthoritativeNamespaceV3 as N3,
+            MAX_PROJECTION_SOURCE_STEP_BYTES, MAX_PROJECTION_SOURCE_STEP_ROWS,
+            ProjectionSourceLifecycleV1 as Life,
+        };
+        use std::ops::Deref as _;
+
+        if self.shared.is_follower_mode() || self.shared.write_fenced.load(Ordering::Acquire) {
+            return Ok(crate::SourceD10StepOutcome::Idle);
+        }
+        let pending_wait = self.source_work_wait();
+        if !pending_wait.is_zero() {
+            return Ok(crate::SourceD10StepOutcome::PacedWait(pending_wait));
+        }
+        let budget = self.shared.database.source_working_budget();
+        let candidates = {
+            let root = self.shared.capture_checkpoint_root()?;
+            crate::source_reader::scan_collectible_or_aborted_objects(root.deref(), budget, 64)?
+        };
+        if candidates.is_empty() {
+            return Ok(crate::SourceD10StepOutcome::Idle);
+        }
+        let live_bases = {
+            let derived = ports.begin_derived_read()?;
+            crate::source_reader::live_derived_base_locators(&derived.transaction, budget)?
+        };
+        // Pick an interrupted Copying/Aborting candidate first (to unblock new
+        // publications after a crash), otherwise an unpinned Superseded/Collecting object.
+        let target = candidates
+            .iter()
+            .find(|obj| matches!(obj.lifecycle(), Life::Copying | Life::Aborting))
+            .or_else(|| {
+                candidates.iter().find(|obj| {
+                    let loc = obj.descriptor().reference().locator();
+                    matches!(obj.lifecycle(), Life::Superseded | Life::Collecting)
+                        && !self.shared.source_pins.is_object_pinned(loc)
+                        && !live_bases.contains(&loc)
+                })
+            });
+        let Some(target) = target.cloned() else {
+            return Ok(crate::SourceD10StepOutcome::Idle);
+        };
+        let locator = target.descriptor().reference().locator();
+        let started = std::time::Instant::now();
+        let barrier = Barrier::acquire(Arc::clone(&self.shared))?;
+        let usage_pub = self
+            .shared
+            .database
+            .source_usage_domain()
+            .begin_unaccounted_publication()?;
+        // Re-check pins FIRST, then fail-closed live derived bases, under the
+        // barrier before mutating. Seeders hold the pin until after `<db>.derived`
+        // commits `BASES`, so checking pin before derived bases eliminates TOCTOU.
+        if matches!(target.lifecycle(), Life::Superseded | Life::Collecting) {
+            if self.shared.source_pins.is_object_pinned(locator) {
+                drop(usage_pub);
+                drop(barrier);
+                return Ok(crate::SourceD10StepOutcome::Idle);
+            }
+            let derived = ports.begin_derived_read()?;
+            let current_live_bases =
+                crate::source_reader::live_derived_base_locators(&derived.transaction, budget)?;
+            drop(derived);
+            if current_live_bases.contains(&locator) {
+                drop(usage_pub);
+                drop(barrier);
+                return Ok(crate::SourceD10StepOutcome::Idle);
+            }
+        }
+        let objects_def: TableDefinition<&[u8], &[u8]> =
+            TableDefinition::new(N3::ProjectionSourceObjects.table());
+        let rows_def: TableDefinition<&[u8], &[u8]> =
+            TableDefinition::new(N3::ProjectionSourceRows.table());
+        let maint_def: TableDefinition<&[u8], &[u8]> =
+            TableDefinition::new(N3::ProjectionSourceMaintenance.table());
+
+        let obj_key = crate::source_keys::source_object_key(locator);
+        let maint_key = crate::source_keys::source_maintenance_key(locator);
+        let row_prefix = crate::source_keys::source_row_prefix(locator);
+
+        let write = barrier.begin()?;
+        let tx = write.transaction()?;
+        let old_obj_bytes = {
+            let objects = tx.open_table(objects_def).map_err(table_error)?;
+            objects
+                .get(obj_key.as_slice())
+                .map_err(precommit_storage_error)?
+                .map(|v| v.value().to_vec())
+        };
+        let Some(old_obj_bytes) = old_obj_bytes else {
+            drop(write);
+            drop(usage_pub);
+            return Ok(crate::SourceD10StepOutcome::Idle);
+        };
+        // Decode the live object row under the barrier instead of trusting the
+        // pre-barrier snapshot.
+        let current_obj = decode_projection_source_object_admitted_v1(&old_obj_bytes, budget)
+            .map_err(|error| match error {
+                ProjectionSourceRecordDecodeErrorV1::AdmissionUnavailable => {
+                    storage_error(StorageErrorKind::Unavailable)
+                }
+                ProjectionSourceRecordDecodeErrorV1::Codec(error) => {
+                    crate::error::codec_error(error)
+                }
+            })?
+            .into_parts()
+            .0;
+        let current_obj = (*current_obj).clone();
+        if current_obj.descriptor().reference().locator() != locator
+            || current_obj.lifecycle() != target.lifecycle()
+        {
+            drop(write);
+            drop(usage_pub);
+            return Ok(crate::SourceD10StepOutcome::Idle);
+        }
+        let old_maint_bytes = if matches!(current_obj.lifecycle(), Life::Copying | Life::Aborting) {
+            let maint = tx.open_table(maint_def).map_err(table_error)?;
+            maint
+                .get(maint_key.as_slice())
+                .map_err(precommit_storage_error)?
+                .map(|v| v.value().to_vec())
+        } else {
+            None
+        };
+        // Collect up to 128 rows / 4 MiB under `row_prefix` to delete in this step.
+        let mut to_delete: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut deleted_bytes = 0_u64;
+        let mut has_more_rows = false;
+        {
+            let rows = tx.open_table(rows_def).map_err(table_error)?;
+            let mut range = rows
+                .range(row_prefix.as_slice()..)
+                .map_err(precommit_storage_error)?;
+            for entry in &mut range {
+                let (k, v) = entry.map_err(precommit_storage_error)?;
+                if !k.value().starts_with(&row_prefix) {
+                    break;
+                }
+                let kv_len = (k.value().len() as u64).saturating_add(v.value().len() as u64);
+                if !to_delete.is_empty()
+                    && (to_delete.len() >= usize::from(MAX_PROJECTION_SOURCE_STEP_ROWS)
+                        || deleted_bytes.saturating_add(kv_len) > MAX_PROJECTION_SOURCE_STEP_BYTES)
+                {
+                    has_more_rows = true;
+                    break;
+                }
+                deleted_bytes = deleted_bytes.saturating_add(kv_len);
+                to_delete.push((k.value().to_vec(), v.value().to_vec()));
+            }
+        }
+        let next_lifecycle = match (current_obj.lifecycle(), has_more_rows) {
+            (Life::Copying | Life::Aborting, true) => Life::Aborting,
+            (Life::Copying | Life::Aborting, false) => Life::Removed,
+            (Life::Superseded | Life::Collecting, true) => Life::Collecting,
+            (Life::Superseded | Life::Collecting, false) => Life::Removed,
+            _ => {
+                drop(write);
+                drop(usage_pub);
+                return Ok(crate::SourceD10StepOutcome::Idle);
+            }
+        };
+        let next_obj = if next_lifecycle == current_obj.lifecycle() {
+            current_obj.clone()
+        } else if current_obj.lifecycle() == Life::Copying && next_lifecycle == Life::Removed {
+            current_obj
+                .transition(Life::Aborting)
+                .and_then(|o| o.transition(Life::Removed))
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+        } else if current_obj.lifecycle() == Life::Superseded && next_lifecycle == Life::Removed {
+            current_obj
+                .transition(Life::Collecting)
+                .and_then(|o| o.transition(Life::Removed))
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+        } else {
+            current_obj
+                .transition(next_lifecycle)
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+        };
+        let next_obj_bytes = encode_projection_source_object_admitted_v1(&next_obj, budget)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+
+        let mut mutations = Vec::with_capacity(to_delete.len() + 2);
+        for (k, v) in &to_delete {
+            mutations.push(
+                AuthoritativeMutationV3::delete_matching(
+                    N3::ProjectionSourceRows,
+                    k.as_slice(),
+                    v.as_slice(),
+                )
+                .map_err(value_error)?,
+            );
+        }
+        if next_obj_bytes.as_bytes() != old_obj_bytes.as_slice() {
+            mutations.push(
+                AuthoritativeMutationV3::replace(
+                    N3::ProjectionSourceObjects,
+                    obj_key.as_slice(),
+                    old_obj_bytes.as_slice(),
+                    next_obj_bytes.as_bytes(),
+                )
+                .map_err(value_error)?,
+            );
+        }
+        let remove_maint = next_lifecycle == Life::Removed && old_maint_bytes.is_some();
+        if remove_maint && let Some(old_m) = old_maint_bytes {
+            mutations.push(
+                AuthoritativeMutationV3::delete_matching(
+                    N3::ProjectionSourceMaintenance,
+                    maint_key.as_slice(),
+                    old_m.as_slice(),
+                )
+                .map_err(value_error)?,
+            );
+        }
+        if mutations.is_empty() {
+            drop(write);
+            drop(usage_pub);
+            return Ok(crate::SourceD10StepOutcome::Idle);
+        }
+        let (sequence, _) = write
+            .history()
+            .expected_allocator()
+            .allocate_one()
+            .map_err(value_error)?;
+        let receipt_tx = AuthoritativeTransactionV3::new_for_catalog(
+            AuthoritativeTransactionBindingV3 {
+                database_id: write.history().lineage().database_id(),
+                history_incarnation: write.history().lineage().history_incarnation(),
+                predecessor: Some(write.history().tail().sequence()),
+                sequence,
+                predecessor_frontier: write.history().tail().frontier(),
+                covered_frontier: write.history().tail().frontier(),
+                prior_history_hash: write.history().tail().history_hash(),
+            },
+            Source::ProjectionSourceMaintenance,
+            mutations,
+            write.history().lineage().catalog_digest(),
+        )
+        .map_err(value_error)?;
+        let prepared_advance = PreparedHistoryAdvance::prepare(tx, &receipt_tx)?;
+        {
+            let mut rows = tx.open_table(rows_def).map_err(table_error)?;
+            for (k, _) in &to_delete {
+                let _ = rows.remove(k.as_slice()).map_err(precommit_storage_error)?;
+            }
+        }
+        {
+            let mut objects = tx.open_table(objects_def).map_err(table_error)?;
+            let _ = objects
+                .insert(obj_key.as_slice(), next_obj_bytes.as_bytes())
+                .map_err(precommit_storage_error)?;
+        }
+        if remove_maint {
+            let mut maint = tx.open_table(maint_def).map_err(table_error)?;
+            let _ = maint
+                .remove(maint_key.as_slice())
+                .map_err(precommit_storage_error)?;
+        }
+        prepared_advance.stage(tx)?;
+        write.validate()?;
+        write.commit()?;
+        drop(usage_pub);
+        self.charge_source_work(started);
+        Ok(crate::SourceD10StepOutcome::Applied {
+            rest: self.source_work_wait(),
+        })
     }
 
     /// Exact registration retries allocate no receipt; replacement is refused.

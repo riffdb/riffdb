@@ -118,6 +118,23 @@ and observe the printed operation with `riffdb backup operation`; it takes the
 database offline for the pass. Do not edit lifecycle metadata or invoke
 internal storage APIs as a substitute.
 
+## Health reports `degraded` with `projection_source_findings`
+
+When authenticated health includes one or more `projection_source_findings`
+entries, the primary source worker could not publish or cover an authoritative
+projection source for the named projection identity (`contract_lineage`,
+`projection_id`, `projection_plan_hash`):
+
+- `selected_source_budget_exceeded` / `total_source_table_budget_exceeded`: the
+  projection's authoritative source exceeded the database's fixed 256 MiB
+  selected-source or 512 MiB total source-table charge budget
+  (`budget_limit_bytes`). Authoritative readiness is kept, and retention stays
+  held at `ProjectionSourceClosure` until the projection's cardinality is
+  reduced or replaced via a contract deployment.
+- `source_unavailable`: the projection's pruned input has no exact covering
+  source; retention stays held until a contract deployment removes or replaces
+  the projection.
+
 ## Health reports `degraded` with a failed storage scrub
 
 The background scrub found a row that fails validation. The `storage_scrub`

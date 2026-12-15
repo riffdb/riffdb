@@ -41766,6 +41766,36 @@ work_packages:
   - A cached row, frontier or marker hash seeds, validates or certifies anything.
   - Source evaluation reads a changelog history row.
   - Any verify-first item in ADR-0392 Consequences proves false.
+  closure:
+    status: complete
+    completed_at: '2026-12-15'
+    requirements_satisfied: [REC-003, PRJ-003, PRJ-004]
+    evidence: >-
+      All 4 WP-991 public-boundary proofs in tests/projection_sources_v3.rs passed
+      (retention_is_held_without_authoritative_source_closure,
+      a_removed_sidecar_is_rebuilt_from_the_authoritative_source_after_a_prune on both
+      Hardened and Standard, a_source_republished_after_a_prune_equals_a_full_evaluation_on_an_unpruned_twin,
+      and a_source_above_one_seed_publishes_and_seeds_in_bounded_steps covering 65,920 groups
+      in 515 bounded 128-row steps plus lowered 64-byte budget-finding health degradation and
+      ProjectionSourceClosure retention hold). Counterbalanced ABBA write-interference harness
+      (scripts/check-source-publication-interference --measure + --self-test 7/7) passed on
+      16-core AMD Ryzen 9 7950X with strictly new Phase-2 publications on both profiles
+      (Standard: throughput_ratio=1.141, p99_ratio=0.940; Hardened: throughput_ratio=1.111,
+      p99_ratio=0.770; evidence banked in release/evidence/wp-991/source-publication-interference.json
+      and recorded in ADR-0392 Decision 4). cargo clippy --workspace --all-targets --all-features -- -D warnings,
+      cargo check -p riffdb-storage-redb --no-default-features, cargo fmt --all -- --check,
+      riffdb-storage-api, riffdb-projection, riffdb-storage-redb (589/589 including
+      source_usage_architecture_tests, archive_tests, v3_retention), riffdb-proto public_messages
+      (43/43), riffdb-cli retention_prune_cause (3/3), check-allowed-paths, check-requirement-coverage,
+      check-adr-obligations, check-dead-code-allowances, check-production-prints, check-file-size-guard,
+      check-acceptance-commits, check-shipped-binary-features, and cargo deny check licenses bans sources
+      all passed.
+    decisions_taken:
+    - Reordered SourceCheckpointCoordinator::maintain so await_maintenance_turn runs before response.prepare_next, keeping off-gate preparation fresh and ensuring no mutation lease ever spans a rest window.
+    - Kept prepare_maintenance_step 100% off-gate whenever drained and uncontended, taking the exclusive source lease across journal drain and fixed-metadata binding only when a Standard journal suffix needs draining or a prior off-gate prepare yielded to saturating writers (retry_with_lease), charging every nanosecond held to SourcePacing.
+    - Added metadata-only ProjectionRecoveryRepository::read_generation_source_base_frontier for the 25ms Ready rollover poll while keeping full two-pass streaming source integrity verification on D14 startup validation and seeding.
+    - Added bounded (<= 64), canonically ordered ProjectionSourceFinding (with 32-byte projection_plan_hash matching ProjectionIdentity) to AuthenticatedHealth, degrading HealthStatus::Ready to Degraded while keeping readiness intact.
+    - Enforced D25 pacing and fail-closed TOCTOU-free pin-before-derived-base checking in step_d10_source_maintenance, decoding the live object row under Barrier before transitioning.
 
 - id: WP-992
   name: Sidecar binding and stores pruned before sources

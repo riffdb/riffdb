@@ -584,6 +584,55 @@ impl<R: ProjectionRecoveryRepository> ProjectionRecoveryRepository for Cancellab
         check_cancel(self.cancellation)?;
         self.candidate.validate_projection_recovery_page(request)
     }
+    fn read_generation_source_base(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_storage_api::GenerationSourceBaseV1>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.candidate
+            .read_generation_source_base(schema, generation)
+    }
+    fn read_generation_source_base_frontier(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.candidate
+            .read_generation_source_base_frontier(schema, generation)
+    }
+    fn read_generation_source_row(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        group_key: &riffdb_types::ProjectionGroupKey,
+    ) -> Result<Option<riffdb_storage_api::StoredProjectionStateV1>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.candidate
+            .read_generation_source_row(schema, generation, group_key)
+    }
+    fn scan_generation_source_rows_page(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        after: Option<&[u8]>,
+    ) -> Result<riffdb_storage_api::ProjectionSourceSeedRowPageV1, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.candidate
+            .scan_generation_source_rows_page(schema, generation, after)
+    }
+    fn read_selected_source_applied_through(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        check_cancel(self.cancellation)?;
+        self.candidate
+            .read_selected_source_applied_through(identity)
+    }
+    fn retention_rollover_demand(&self) -> u64 {
+        self.candidate.retention_rollover_demand()
+    }
 }
 
 #[cfg(test)]

@@ -5050,7 +5050,18 @@ fn checkpointable_history_rows(
     Vec<StoredEntityRecordV1>,
     Vec<StoredCommitRecordV1>,
 ) {
-    let bundle = stored_bundle("checkpoint-history", 1, b"checkpoint-history-bundle");
+    let compiled = riffdb_contract_compiler::compile_contract_source(
+        r#"
+contract CheckpointHistory version 1 {
+    event Ping { id: uuid }
+}
+"#,
+    )
+    .expect("compile minimal zero-projection contract");
+    let bundle = riffdb_catalog::ValidatedContractBundle::from_compiler_bundle(compiled)
+        .expect("validate minimal contract bundle")
+        .to_stored()
+        .expect("store minimal contract bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
         bundle.contract_version(),

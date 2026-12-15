@@ -25,10 +25,9 @@ use riffdb_storage_api::{
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, AdmittedActorContext, AggregateTypeId,
     CanonicalInputHash, CanonicalRecord, CanonicalValue, CapabilityId, CommandId, CommitSequence,
-    ContractLineage, ContractVersion, DatabaseId, DigestKeyId, EntityKeyBuilder,
-    EntityTransitionHash, EntityTypeId, EntityVersion, Environment, FieldId, LogicalTime,
-    OutcomeId, PartitionKeyBuilder, PlanHash, ProvenanceId, RequestId, TenantScope, Timestamp,
-    hash_contract_bundle, hash_partition_key,
+    DatabaseId, DigestKeyId, EntityKeyBuilder, EntityTransitionHash, EntityTypeId, EntityVersion,
+    Environment, FieldId, LogicalTime, OutcomeId, PartitionKeyBuilder, PlanHash, ProvenanceId,
+    RequestId, TenantScope, Timestamp, hash_partition_key,
 };
 
 use crate::changelog_v3_write::CapturedImmediateWrite;
@@ -50,6 +49,7 @@ pub fn prunable_history_store_fixture(
     path: &Path,
     database_id: DatabaseId,
     commits: u64,
+    bundle: StoredContractBundleV1,
 ) -> Result<(), StorageError> {
     if !(1..=250).contains(&commits) {
         return Err(storage_error(StorageErrorKind::LimitExceeded));
@@ -62,13 +62,6 @@ pub fn prunable_history_store_fixture(
             return Err(invalid());
         }
     }
-    let bundle = StoredContractBundleV1::new(
-        ContractLineage::new("checkpoint-history").fx()?,
-        ContractVersion::new(1).fx()?,
-        hash_contract_bundle(b"checkpoint-history-bundle"),
-        b"checkpoint-history-bundle".to_vec(),
-    )
-    .fx()?;
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
         bundle.contract_version(),

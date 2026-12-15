@@ -247,6 +247,7 @@ fn validate_admission_presence(
     }
     Ok(Some(admission))
 }
+#[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) fn validate_unfenced_source_admission_v1(
     admission: Option<ReplicationPrimaryAdmissionV1>,
     history: ChangelogHistoryStateV3,

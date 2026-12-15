@@ -29,7 +29,7 @@ fn initial(with_prior: bool, wide_prior: bool) -> ProjectionSourceMaintenanceV1 
         captured_source: base.captured_source(),
         origin: base.reference().origin(),
         prior_source_digest: prior.as_ref().map(|p| p.reference().digest()),
-        row_count: crate::MAX_PROJECTION_SOURCE_ROWS,
+        row_count: 100_000,
         canonical_row_bytes: crate::MAX_PROJECTION_SOURCE_OBJECT_BYTES,
         row_root: base.row_root(),
     })
@@ -65,14 +65,8 @@ fn future_maintenance_capacity_bounds_every_intermediate_counter_and_key_varint_
                 (128, 16_384),
                 (16_383, 2_097_151),
                 (16_384, 2_097_152),
-                (
-                    crate::MAX_PROJECTION_SOURCE_ROWS - 1,
-                    crate::MAX_PROJECTION_SOURCE_OBJECT_BYTES - 1,
-                ),
-                (
-                    crate::MAX_PROJECTION_SOURCE_ROWS,
-                    crate::MAX_PROJECTION_SOURCE_OBJECT_BYTES,
-                ),
+                (100_000 - 1, crate::MAX_PROJECTION_SOURCE_OBJECT_BYTES - 1),
+                (100_000, crate::MAX_PROJECTION_SOURCE_OBJECT_BYTES),
             ];
             for (rows, bytes) in states {
                 for length in [1, maximum] {
@@ -90,7 +84,7 @@ fn future_maintenance_capacity_bounds_every_intermediate_counter_and_key_varint_
                     .unwrap();
                     let encoded = encode_projection_source_maintenance_v1(&progress).unwrap();
                     assert!(encoded.as_bytes().len() <= bound.get());
-                    if rows == crate::MAX_PROJECTION_SOURCE_ROWS && length == maximum {
+                    if rows == 100_000 && length == maximum {
                         assert_eq!(encoded.as_bytes().len(), bound.get());
                     }
                 }

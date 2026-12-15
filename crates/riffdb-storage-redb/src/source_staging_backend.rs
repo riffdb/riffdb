@@ -62,19 +62,13 @@ impl SourceStagingBackend {
         )
     }
 
-    pub(crate) fn from_preallocated_working_prefix(
+    pub(crate) fn from_working_limit(
         file: File,
         cancellation: Arc<AtomicBool>,
         budget: &ProjectionSourceWorkingBudgetV1,
-        physical_prefix_bytes: u64,
+        maximum_file_bytes: u64,
     ) -> Result<Self, StorageError> {
-        Self::with_limit(
-            file,
-            cancellation,
-            budget,
-            physical_prefix_bytes,
-            physical_prefix_bytes,
-        )
+        Self::with_limit(file, cancellation, budget, maximum_file_bytes, 0)
     }
 
     fn with_limit(

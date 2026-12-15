@@ -9,7 +9,7 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{ProjectionSourceWorkAllocationV1, ProjectionSourceWorkingBudgetV1};
 
-pub(super) const BASES: TableDefinition<&[u8], &[u8]> =
+pub(crate) const BASES: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("projection_generation_source_base");
 
 struct BaseKey {
@@ -58,7 +58,7 @@ pub(super) fn exists(
     Ok(present)
 }
 
-pub(super) fn read_read(
+pub(crate) fn read_read(
     transaction: &redb::ReadTransaction,
     identity: &ProjectionIdentity,
     generation: ProjectionGeneration,
@@ -146,18 +146,29 @@ fn read<T: ReadableTable<&'static [u8], &'static [u8]>>(
     Ok(Some(base))
 }
 
-pub(crate) fn require_unseeded_control(
-    transaction: &redb::ReadTransaction,
-    control: &StoredProjectionControlV1,
+/// Deletes every `GenerationSourceBaseV1` row belonging to `identity`.
+pub(super) fn delete_identity_bases(
+    transaction: &redb::WriteTransaction,
+    identity: &ProjectionIdentity,
 ) -> Result<(), StorageError> {
-    for position in [control.published(), control.candidate()]
-        .into_iter()
-        .flatten()
+    if !transaction
+        .list_tables()
+        .map_err(precommit_storage_error)?
+        .any(|table| table.name() == "projection_generation_source_base")
     {
-        if exists(transaction, control.identity(), position.generation())? {
-            // A scalar cache frontier/Base is not D11 authoritative closure.
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
+        return Ok(());
     }
+    let mut prefix = [0_u8; riffdb_types::MAX_KEY_BYTES];
+    let key_len = crate::source_keys::encode_generation_source_base_key_slice_into(
+        &mut prefix,
+        identity,
+        ProjectionGeneration::first(),
+    )
+    .map_err(|_| corrupt())?;
+    let identity_prefix = &prefix[..key_len - std::mem::size_of::<u64>()];
+    let mut table = transaction.open_table(BASES).map_err(table_error)?;
+    table
+        .retain(|key, _| !key.starts_with(identity_prefix))
+        .map_err(precommit_storage_error)?;
     Ok(())
 }

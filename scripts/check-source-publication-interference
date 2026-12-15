@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# req: PRJ-004
+"""Fail-closed referee and measurement driver for ADR-0392 Decision 4
+(WP-991): authoritative projection source publication write-interference check.
+
+Verifies the banked summary (`release/evidence/wp-991/source-publication-interference.json`)
+across both commit profiles (`standard` and `hardened`):
+- counterbalanced ABBA cells (`idle`, `active`, `active`, `idle`) per profile;
+- every idle cell published zero authoritative projection sources;
+- every active cell published at least one authoritative projection source;
+- medians and ratios (`throughput_ratio`, `p99_ratio`) re-derive exactly from
+  the cells and stay within the declared interference bounds;
+- host metadata carries hardware specifications only (never IPs, hostnames,
+  emails, or developer home paths).
+
+Modes:
+  (default)     Validate the banked summary JSON.
+  --self-test   Run negative and positive referee checks in memory.
+  --measure     Run the counterbalanced measurement harness in release mode
+                and write the refreshed summary JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import re
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+REPOSITORY = Path(__file__).resolve().parent.parent
+DEFAULT_SUMMARY = (
+    REPOSITORY / "release" / "evidence" / "wp-991" / "source-publication-interference.json"
+)
+SCHEMA = "riffdb.wp-991-source-publication-interference/v1"
+ORDER = ["idle", "active", "active", "idle"]
+REQUIRED_PROFILES = ("standard", "hardened")
+MAX_SUMMARY_BYTES = 256 * 1024
+MIN_ALLOWED_THROUGHPUT_BOUND = 0.70
+MAX_ALLOWED_P99_BOUND = 2.50
+
+FORBIDDEN_PATTERNS = (
+    re.compile(r"/home/[^/\s\"']+"),
+    re.compile(r"/Users/[^/\s\"']+"),
+    re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+)
+
+
+class RefereeError(Exception):
+    pass
+
+
+def refuse(message: str) -> None:
+    raise RefereeError(message)
+
+
+def mapping(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        refuse(f"{label} is not an object")
+    return value
+
+
+def count(value: Any, label: str, positive: bool = False) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < (1 if positive else 0):
+        refuse(f"{label} is not a {'positive' if positive else 'nonnegative'} integer")
+    return value
+
+
+def number(value: Any, label: str, positive: bool = False) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        refuse(f"{label} is not a number")
+    result = float(value)
+    if not math.isfinite(result) or (positive and result <= 0.0) or (not positive and result < 0.0):
+        refuse(f"{label} is out of range ({value})")
+    return result
+
+
+def close(observed: Any, expected: float, label: str) -> None:
+    value = number(observed, label)
+    if not math.isclose(value, expected, rel_tol=1e-4, abs_tol=1e-4):
+        refuse(f"{label} does not re-derive from cells ({value} != {expected})")
+
+
+def check_public_hygiene(raw_text: str) -> None:
+    for pattern in FORBIDDEN_PATTERNS:
+        if pattern.search(raw_text):
+            refuse(f"summary contains forbidden public-repo disclosure matching {pattern.pattern}")
+
+
+def validate_summary(summary: dict[str, Any], raw_text: str | None = None) -> None:
+    if raw_text is not None:
+        check_public_hygiene(raw_text)
+    if summary.get("schema") != SCHEMA:
+        refuse(f"unexpected schema {summary.get('schema')!r}")
+
+    method = mapping(summary.get("method"), "method")
+    if method.get("design") != "counterbalanced_abba_idle_vs_active_publication":
+        refuse("method.design is not the qualifying counterbalanced ABBA design")
+    count(method.get("clients"), "method.clients", positive=True)
+    count(method.get("duration_secs"), "method.duration_secs", positive=True)
+    count(method.get("warmup_secs"), "method.warmup_secs", positive=False)
+    if count(method.get("pacing_duty_cycle_percent"), "method.pacing_duty_cycle_percent", True) > 10:
+        refuse("method.pacing_duty_cycle_percent exceeds bounded 10% ceiling")
+
+    host = mapping(summary.get("host"), "host")
+    count(host.get("logical_cpus"), "host.logical_cpus", positive=True)
+    for field in ("cpu_model", "os", "arch"):
+        val = host.get(field)
+        if not isinstance(val, str) or not val.strip():
+            refuse(f"host.{field} must be a non-empty specification string")
+
+    profiles = mapping(summary.get("profiles"), "profiles")
+    for profile_name in REQUIRED_PROFILES:
+        if profile_name not in profiles:
+            refuse(f"missing required commit profile {profile_name!r}")
+        profile = mapping(profiles[profile_name], f"profiles.{profile_name}")
+        if profile.get("order") != ORDER:
+            refuse(f"profiles.{profile_name}.order must be {ORDER}")
+        count(profile.get("clients"), f"profiles.{profile_name}.clients", positive=True)
+        count(profile.get("duration_secs"), f"profiles.{profile_name}.duration_secs", positive=True)
+
+        cells = profile.get("cells")
+        if not isinstance(cells, list) or len(cells) != len(ORDER):
+            refuse(f"profiles.{profile_name}.cells must contain exactly {len(ORDER)} cells")
+        reps = {"idle": 0, "active": 0}
+        for idx, (cell_raw, expected_arm) in enumerate(zip(cells, ORDER)):
+            label = f"profiles.{profile_name}.cells[{idx}]"
+            cell = mapping(cell_raw, label)
+            reps[expected_arm] += 1
+            if cell.get("arm") != expected_arm or cell.get("rep") != reps[expected_arm]:
+                refuse(f"{label} breaks counterbalanced ABBA arm/rep order")
+            count(cell.get("commands_committed"), f"{label}.commands_committed", positive=True)
+            count(cell.get("duration_secs"), f"{label}.duration_secs", positive=True)
+            number(cell.get("throughput_ops_s"), f"{label}.throughput_ops_s", positive=True)
+            p50 = count(cell.get("p50_us"), f"{label}.p50_us", positive=True)
+            p99 = count(cell.get("p99_us"), f"{label}.p99_us", positive=True)
+            if p99 < p50:
+                refuse(f"{label}.p99_us ({p99}) < p50_us ({p50})")
+            published = count(cell.get("sources_published"), f"{label}.sources_published")
+            if expected_arm == "idle" and published != 0:
+                refuse(f"{label} idle arm unexpectedly published {published} sources")
+            if expected_arm == "active" and published < 1:
+                refuse(f"{label} active arm published zero authoritative sources")
+
+        def median_for(arm: str, key: str) -> float:
+            return float(statistics.median(float(c[key]) for c in cells if c["arm"] == arm))
+
+        idle_tp = median_for("idle", "throughput_ops_s")
+        active_tp = median_for("active", "throughput_ops_s")
+        idle_p99 = median_for("idle", "p99_us")
+        active_p99 = median_for("active", "p99_us")
+        tp_ratio = active_tp / idle_tp
+        p99_ratio = active_p99 / idle_p99
+
+        comp = mapping(profile.get("comparison"), f"profiles.{profile_name}.comparison")
+        close(comp.get("idle_median_throughput_ops_s"), idle_tp, f"{profile_name}.idle_median_throughput_ops_s")
+        close(comp.get("active_median_throughput_ops_s"), active_tp, f"{profile_name}.active_median_throughput_ops_s")
+        close(comp.get("throughput_ratio"), tp_ratio, f"{profile_name}.throughput_ratio")
+        close(comp.get("idle_median_p99_us"), idle_p99, f"{profile_name}.idle_median_p99_us")
+        close(comp.get("active_median_p99_us"), active_p99, f"{profile_name}.active_median_p99_us")
+        close(comp.get("p99_ratio"), p99_ratio, f"{profile_name}.p99_ratio")
+
+        bound = mapping(profile.get("bound"), f"profiles.{profile_name}.bound")
+        min_tp = number(bound.get("minimum_throughput_ratio"), f"{profile_name}.bound.minimum_throughput_ratio", True)
+        max_p99 = number(bound.get("maximum_p99_ratio"), f"{profile_name}.bound.maximum_p99_ratio", True)
+        if min_tp < MIN_ALLOWED_THROUGHPUT_BOUND or min_tp > 1.0:
+            refuse(f"{profile_name}.bound.minimum_throughput_ratio ({min_tp}) outside qualifying range")
+        if max_p99 < 1.0 or max_p99 > MAX_ALLOWED_P99_BOUND:
+            refuse(f"{profile_name}.bound.maximum_p99_ratio ({max_p99}) outside qualifying range")
+        if tp_ratio < min_tp:
+            refuse(
+                f"{profile_name} active/idle throughput ratio {tp_ratio:.4f} fell below bound {min_tp:.4f}"
+            )
+        if p99_ratio > max_p99:
+            refuse(
+                f"{profile_name} active/idle p99 ratio {p99_ratio:.4f} exceeded bound {max_p99:.4f}"
+            )
+
+
+def run_self_test() -> None:
+    def make_profile() -> dict[str, Any]:
+        return {
+            "order": list(ORDER),
+            "clients": 8,
+            "duration_secs": 5,
+            "cells": [
+                {"arm": "idle", "rep": 1, "commands_committed": 5000, "duration_secs": 5, "throughput_ops_s": 1000.0, "p50_us": 4000, "p99_us": 9000, "sources_published": 0},
+                {"arm": "active", "rep": 1, "commands_committed": 4800, "duration_secs": 5, "throughput_ops_s": 960.0, "p50_us": 4100, "p99_us": 9500, "sources_published": 1},
+                {"arm": "active", "rep": 2, "commands_committed": 4900, "duration_secs": 5, "throughput_ops_s": 980.0, "p50_us": 4050, "p99_us": 9300, "sources_published": 2},
+                {"arm": "idle", "rep": 2, "commands_committed": 5100, "duration_secs": 5, "throughput_ops_s": 1020.0, "p50_us": 3950, "p99_us": 8800, "sources_published": 0},
+            ],
+            "comparison": {
+                "idle_median_throughput_ops_s": 1010.0,
+                "active_median_throughput_ops_s": 970.0,
+                "throughput_ratio": 970.0 / 1010.0,
+                "idle_median_p99_us": 8900.0,
+                "active_median_p99_us": 9400.0,
+                "p99_ratio": 9400.0 / 8900.0,
+            },
+            "bound": {
+                "minimum_throughput_ratio": 0.80,
+                "maximum_p99_ratio": 1.50,
+            },
+        }
+
+    valid = {
+        "schema": SCHEMA,
+        "method": {
+            "design": "counterbalanced_abba_idle_vs_active_publication",
+            "clients": 8,
+            "duration_secs": 5,
+            "warmup_secs": 1,
+            "pacing_duty_cycle_percent": 5,
+        },
+        "host": {
+            "logical_cpus": 8,
+            "cpu_model": "AMD EPYC 9B14",
+            "os": "linux",
+            "arch": "x86_64",
+        },
+        "profiles": {
+            "standard": make_profile(),
+            "hardened": make_profile(),
+        },
+    }
+    validate_summary(valid, json.dumps(valid))
+
+    negatives: list[tuple[str, Any]] = []
+    missing_hardened = copy.deepcopy(valid)
+    del missing_hardened["profiles"]["hardened"]
+    negatives.append(("missing_hardened_profile", missing_hardened))
+
+    zero_active_sources = copy.deepcopy(valid)
+    zero_active_sources["profiles"]["standard"]["cells"][1]["sources_published"] = 0
+    negatives.append(("zero_active_sources", zero_active_sources))
+
+    nonzero_idle_sources = copy.deepcopy(valid)
+    nonzero_idle_sources["profiles"]["hardened"]["cells"][0]["sources_published"] = 1
+    negatives.append(("nonzero_idle_sources", nonzero_idle_sources))
+
+    tampered_ratio = copy.deepcopy(valid)
+    tampered_ratio["profiles"]["standard"]["comparison"]["throughput_ratio"] = 0.99
+    negatives.append(("tampered_ratio", tampered_ratio))
+
+    violated_bound = copy.deepcopy(valid)
+    violated_bound["profiles"]["hardened"]["cells"][1]["throughput_ops_s"] = 500.0
+    violated_bound["profiles"]["hardened"]["cells"][2]["throughput_ops_s"] = 500.0
+    violated_bound["profiles"]["hardened"]["comparison"]["active_median_throughput_ops_s"] = 500.0
+    violated_bound["profiles"]["hardened"]["comparison"]["throughput_ratio"] = 500.0 / 1010.0
+    negatives.append(("violated_throughput_bound", violated_bound))
+
+    leaked_path = copy.deepcopy(valid)
+    leaked_path["host"]["cpu_model"] = "/home/dev/machine"
+    negatives.append(("leaked_home_path", leaked_path))
+
+    for name, candidate in negatives:
+        try:
+            validate_summary(candidate, json.dumps(candidate))
+        except RefereeError:
+            continue
+        raise SystemExit(f"self-test failed: negative case {name!r} was unexpectedly accepted")
+
+    print("check-source-publication-interference self-test: ok (7/7 checks)")
+
+
+def run_measure(summary_path: Path, cell_secs: int) -> None:
+    env = os.environ.copy()
+    env["RIFFDB_INTERFERENCE_EVIDENCE_OUT"] = str(summary_path)
+    env["RIFFDB_INTERFERENCE_CELL_SECS"] = str(cell_secs)
+    cmd = [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "riffdb-server",
+        "--test",
+        "projection_sources_v3",
+        "--features",
+        "test-fixtures",
+        "measure_source_publication_interference",
+        "--",
+        "--ignored",
+        "--exact",
+        "--nocapture",
+    ]
+    subprocess.run(cmd, cwd=REPOSITORY, env=env, check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--summary", type=Path, default=DEFAULT_SUMMARY)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--measure", action="store_true")
+    parser.add_argument("--cell-secs", type=int, default=5)
+    args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    if args.measure:
+        run_measure(args.summary, args.cell_secs)
+
+    if not args.summary.is_file():
+        print(
+            f"wp991_source_publication_interference_invalid: missing summary {args.summary}",
+            file=sys.stderr,
+        )
+        return 1
+    raw = args.summary.read_text(encoding="utf-8")
+    if len(raw.encode("utf-8")) > MAX_SUMMARY_BYTES:
+        print(
+            "wp991_source_publication_interference_invalid: summary exceeds 256 KiB bound",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        summary = json.loads(raw)
+        validate_summary(summary, raw)
+    except (json.JSONDecodeError, RefereeError) as exc:
+        print(f"wp991_source_publication_interference_invalid: {exc}", file=sys.stderr)
+        return 1
+
+    std = summary["profiles"]["standard"]["comparison"]
+    hrd = summary["profiles"]["hardened"]["comparison"]
+    print(
+        f"check-source-publication-interference: ok "
+        f"(standard tp={std['throughput_ratio']:.3f} p99={std['p99_ratio']:.3f}; "
+        f"hardened tp={hrd['throughput_ratio']:.3f} p99={hrd['p99_ratio']:.3f})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

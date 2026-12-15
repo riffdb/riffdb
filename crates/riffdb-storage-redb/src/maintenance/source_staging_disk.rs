@@ -25,12 +25,15 @@ use std::{
 const DIRECTORY: &str = "source-staging-v1";
 const FILE: &str = "map.redb";
 const MAX_PARENT_PATH_BYTES: usize = 4096;
-const DATA_FILE_BYTES: u64 = MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES - 2 * 1024 * 1024;
+const DATA_FILE_BYTES: u64 = MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES - 4 * 1024 * 1024;
 const WORK_CONTROL_BYTES: u64 = 128 * 1024;
+#[cfg(test)]
 const EXT4_MAGIC: u64 = 0xef53;
+#[cfg(test)]
 const EXTENTS_FLAG: u32 = 0x0008_0000;
 // Compressed, encrypted, verity, inline-data and DAX scratch require a separate
 // allocation envelope. Preserve all flags; refuse rather than clear these.
+#[cfg(test)]
 const UNSUPPORTED_INODE_FLAGS: u32 =
     0x0000_0004 | 0x0000_0800 | 0x0010_0000 | 0x1000_0000 | 0x0200_0000;
 
@@ -143,11 +146,14 @@ impl<'work> SourceStagingDiskJob<'work> {
             .directory
             .open_file_read_write(OsStr::new(FILE))?
             .into_std();
-        let plan = admit_ext4(&file)?;
+        let plan = admit_fresh_private_file(&file)?;
         cancelled(&self.cancellation)?;
-        preallocate(&file, self)?;
-        file.sync_all().map_err(|_| unavailable())?;
-        verify_allocated_consistency(&file, plan)?;
+        #[cfg(test)]
+        if self.cancel_after_first_block {
+            self.first_block_written = true;
+            self.cancellation.store(true, Ordering::Release);
+            cancelled(&self.cancellation)?;
+        }
         Ok(SourceStagingDiskOwner {
             file,
             custody,
@@ -199,10 +205,40 @@ impl SourceStagingDiskOwner<'_, '_> {
 #[derive(Clone, Copy, Debug)]
 struct DiskPlan {
     maximum_allocated_bytes: u64,
+    #[cfg(test)]
     initial_allocated_bytes: u64,
+    #[cfg(test)]
     block_bytes: u64,
 }
 
+fn admit_fresh_private_file(file: &File) -> Result<DiskPlan, StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(|_| unavailable())?;
+        if !metadata.is_file() || metadata.len() != 0 || metadata.nlink() != 1 {
+            return Err(integrity());
+        }
+        let initial = allocated_bytes(file)?;
+        if initial > MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES {
+            return Err(limit());
+        }
+        Ok(DiskPlan {
+            maximum_allocated_bytes: MAX_PROJECTION_SOURCE_STAGING_ALLOCATED_BYTES,
+            #[cfg(test)]
+            initial_allocated_bytes: initial,
+            #[cfg(test)]
+            block_bytes: 4096,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(unsupported())
+    }
+}
+
+#[cfg(test)]
 fn disk_plan(filesystem: u64, block: u64, initial: u64) -> Result<DiskPlan, StorageError> {
     if filesystem != EXT4_MAGIC || !block.is_power_of_two() || !(1024..=65536).contains(&block) {
         return Err(unsupported());
@@ -225,6 +261,7 @@ fn disk_plan(filesystem: u64, block: u64, initial: u64) -> Result<DiskPlan, Stor
     })
 }
 
+#[cfg(test)]
 fn indirect_metadata_bytes(bytes: u64, block: u64) -> Result<u64, StorageError> {
     if bytes > DATA_FILE_BYTES || !block.is_power_of_two() || !(1024..=65536).contains(&block) {
         return Err(limit());
@@ -252,7 +289,7 @@ fn indirect_metadata_bytes(bytes: u64, block: u64) -> Result<u64, StorageError> 
     metadata_blocks.checked_mul(block).ok_or_else(limit)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn admit_ext4(file: &File) -> Result<DiskPlan, StorageError> {
     use rustix::fs::{IFlags, fstatfs, ioctl_getflags, ioctl_setflags};
     use std::os::unix::fs::MetadataExt;
@@ -278,11 +315,6 @@ fn admit_ext4(file: &File) -> Result<DiskPlan, StorageError> {
     Ok(plan)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn admit_ext4(_: &File) -> Result<DiskPlan, StorageError> {
-    Err(unsupported())
-}
-
 #[cfg(unix)]
 fn allocated_bytes(file: &File) -> Result<u64, StorageError> {
     use std::os::unix::fs::MetadataExt;
@@ -296,42 +328,6 @@ fn allocated_bytes(file: &File) -> Result<u64, StorageError> {
 #[cfg(not(unix))]
 fn allocated_bytes(_: &File) -> Result<u64, StorageError> {
     Err(unsupported())
-}
-
-fn preallocate(file: &File, job: &mut SourceStagingDiskJob<'_>) -> Result<(), StorageError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        // Indirect files do not support fallocate. Populate the fixed backing
-        // prefix once; the future redb backend changes only a logical length,
-        // never truncating or extending this pre-admitted physical mapping.
-        let zero = [0_u8; 4096];
-        for offset in (0..DATA_FILE_BYTES).step_by(zero.len()) {
-            cancelled(&job.cancellation)?;
-            file.write_all_at(&zero, offset)
-                .map_err(|_| unavailable())?;
-            #[cfg(test)]
-            if offset == 0 && job.cancel_after_first_block {
-                job.first_block_written = true;
-                job.cancellation.store(true, Ordering::Release);
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (file, job);
-        Err(unsupported())
-    }
-}
-
-fn verify_allocated_consistency(file: &File, plan: DiskPlan) -> Result<(), StorageError> {
-    if file.metadata().map_err(|_| unavailable())?.len() != DATA_FILE_BYTES
-        || allocated_bytes(file)? > plan.maximum_allocated_bytes
-    {
-        return Err(integrity());
-    }
-    Ok(())
 }
 
 fn cancelled(cancellation: &AtomicBool) -> Result<(), StorageError> {
@@ -357,21 +353,20 @@ fn limit() -> StorageError {
 // 'static; keep the independently owned backend and its borrowed disk custody
 // together, backend first. A future admitted map is a private child module.
 pub(crate) struct SourceOwnedStagingBackend<'stage, 'work> {
-    backend: crate::source_staging_virtual::SourceVirtualStagingBackend,
+    backend: crate::source_staging_backend::SourceStagingBackend,
     disk: SourceStagingDiskOwner<'stage, 'work>,
 }
 
 impl<'stage, 'work> SourceOwnedStagingBackend<'stage, 'work> {
     pub(crate) fn new(disk: SourceStagingDiskOwner<'stage, 'work>) -> Result<Self, StorageError> {
-        use crate::source_staging_virtual::SourceVirtualStagingBackend;
-        let control = SourceVirtualStagingBackend::admit_control(&disk._job.budget)?;
+        use crate::source_staging_backend::SourceStagingBackend;
         disk.custody.directory.verify_private()?;
         let file = disk.file.try_clone().map_err(|_| unavailable())?;
-        let backend = SourceVirtualStagingBackend::from_admitted_prefix(
+        let backend = SourceStagingBackend::from_working_limit(
             file,
             Arc::clone(&disk._job.cancellation),
             &disk._job.budget,
-            control,
+            DATA_FILE_BYTES,
         )?;
         Ok(Self { backend, disk })
     }

@@ -1035,6 +1035,7 @@ impl ProductionGraphBuilder {
         // shared by its worker and the authenticated health it reports into.
         let scrub_status = crate::scrub_worker::BackgroundScrubStatus::new();
         let archive_status = crate::archive_worker::ArchiveWorkersStatus::new();
+        let source_worker_status = crate::source_worker::SourceWorkerStatus::new();
         let operational: Arc<dyn OperationalStatusPort> = Arc::new(
             ProductionOperationalStatusPort::new_with_vector_storage(
                 allocator_capacity,
@@ -1047,6 +1048,7 @@ impl ProductionGraphBuilder {
             )
             .with_storage_scrub(scrub_status.clone())
             .with_archive_status(archive_status.clone())
+            .with_source_worker_status(source_worker_status.clone())
             .with_promotion_receipt_finding(maintenance.promotion_receipt_finding())
             .with_replication_counting(
                 replication_observations,
@@ -1697,6 +1699,34 @@ impl ProductionGraphBuilder {
                     return Err(ProductionGraphBuildError::CurrentView);
                 }
             };
+        let mut retention_lane = retention_lane;
+        // ADR-0392 Decisions 1-4: designated-primary authoritative projection
+        // source publication and D10 collection worker under the shared pacing
+        // owner. Followers never build RunningProductionGraph and never run this.
+        let source_worker = match crate::source_worker::RunningSourceWorker::start_with_status(
+            storage.shared_read_ports(),
+            &database_path,
+            source_worker_status,
+        ) {
+            Ok(worker) => worker,
+            Err(_) => {
+                lifecycle.stop();
+                let _ = retention_lane.shutdown();
+                let _ = scrub_worker.shutdown();
+                registration_worker.shutdown();
+                saga_worker.shutdown();
+                archive_workers.shutdown();
+                let _ = cleanup_unpublished_graph(
+                    exact_worker,
+                    columnar_worker,
+                    projection_worker,
+                    coordinator,
+                    blocking,
+                    &notifications,
+                );
+                return Err(ProductionGraphBuildError::CurrentView);
+            }
+        };
         let outbox_worker = outbox_destination.map(|config| {
             crate::outbox_worker::RunningLocalOutbox::start(
                 config,
@@ -1741,6 +1771,7 @@ impl ProductionGraphBuilder {
             storage: shutdown_storage,
             scrub_worker,
             retention_lane,
+            source_worker,
             outbox_worker,
             telemetry_exporter,
             exact_worker: Some(exact_worker),
@@ -1849,6 +1880,7 @@ pub(crate) struct RunningProductionGraph {
     storage: SharedRedbOperationalPorts,
     scrub_worker: crate::scrub_worker::RunningScrubWorker,
     retention_lane: crate::retention_worker::RunningRetentionLane,
+    source_worker: crate::source_worker::RunningSourceWorker,
     outbox_worker: Option<crate::outbox_worker::RunningLocalOutbox>,
     telemetry_exporter: crate::telemetry_exporter::RunningTelemetryExporter,
     exact_worker: Option<RunningExactTextWorker>,
@@ -1903,6 +1935,7 @@ impl Drop for RunningProductionGraph {
             worker.shutdown();
         }
         let _ = self.retention_lane.shutdown();
+        self.source_worker.shutdown();
         let _ = self.scrub_worker.shutdown();
         drop(self.raw_service.take());
         self.registration_worker.shutdown();
@@ -2068,6 +2101,7 @@ impl RunningProductionGraph {
         let mut holds = vec![
             self.saga_worker.writer_hold(),
             self.retention_lane.writer_hold(),
+            self.source_worker.writer_hold(),
             self.registration_worker.writer_hold(),
         ];
         holds.extend(
@@ -2238,6 +2272,7 @@ impl RunningProductionGraph {
         // so no step overlaps the coordinator drain or the graceful close. A
         // step in progress completes as one atomic transition first.
         let _retention_stop = self.retention_lane.shutdown();
+        self.source_worker.shutdown();
         // The background scrub is read-only and cancellable at any page
         // boundary; it stops first so the drain below observes a settled
         // health classification.
@@ -2378,6 +2413,7 @@ impl RunningProductionGraph {
             worker.shutdown_for_maintenance();
         }
         let _retention_stop = self.retention_lane.shutdown_for_maintenance();
+        self.source_worker.shutdown_for_maintenance();
         let _scrub_stop = self.scrub_worker.shutdown();
         drop(self.raw_service.take());
         self.registration_worker.shutdown();
@@ -2489,6 +2525,7 @@ impl RunningProductionGraph {
         // shutdown. Join them before draining the coordinator or declaring
         // DrainComplete; field Drop after CLEAN is too late.
         let _retention_stop = self.retention_lane.shutdown_for_maintenance();
+        self.source_worker.shutdown_for_maintenance();
         let _scrub_stop = self.scrub_worker.shutdown();
         let started = Instant::now();
         drop(self.raw_service.take());
@@ -2569,7 +2606,7 @@ impl RunningProductionGraph {
             self.outbox_worker
                 .as_ref()
                 .is_none_or(crate::outbox_worker::RunningLocalOutbox::is_joined),
-            self.retention_lane.is_joined(),
+            self.retention_lane.is_joined() && self.source_worker.is_joined(),
             self.scrub_worker.is_joined(),
         ]);
         recovery.reached(

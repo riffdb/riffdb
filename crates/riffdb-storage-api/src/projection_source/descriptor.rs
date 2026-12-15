@@ -7,7 +7,7 @@ use riffdb_types::{
 
 use super::{
     MAX_PROJECTION_SOURCE_CONTROL_BYTES, MAX_PROJECTION_SOURCE_OBJECT_BYTES,
-    MAX_PROJECTION_SOURCE_ROWS, ProjectionSourceLifecycleV1,
+    ProjectionSourceLifecycleV1,
 };
 use crate::{
     AuthoritativeTransactionBindingV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3,
@@ -116,9 +116,7 @@ impl ProjectionSourceDescriptorV1 {
         {
             return Err(StorageValueError::IdentityMismatch);
         }
-        if parts.row_count > MAX_PROJECTION_SOURCE_ROWS
-            || parts.canonical_row_bytes > MAX_PROJECTION_SOURCE_OBJECT_BYTES
-        {
+        if parts.canonical_row_bytes > MAX_PROJECTION_SOURCE_OBJECT_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
         if (parts.row_count == 0) != (parts.canonical_row_bytes == 0)

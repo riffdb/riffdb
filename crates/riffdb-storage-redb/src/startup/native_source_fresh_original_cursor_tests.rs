@@ -277,13 +277,15 @@ fn fresh_runtime_original_cursor_survives_real_extent_rotation_and_fences_reclam
         crate::OnlineRetentionStep::Held(crate::OnlineRetentionHold::Fenced(_))
     ));
     drop(prefix);
+    // ADR-0392 decision 6: releasing the prefix lease drops SourcePrefixClosure,
+    // while ProjectionSourceClosure continues to fence retention because the
+    // active history projection has no published authoritative source yet.
     assert!(matches!(
         ports
             .online_retention_step(NonZeroU64::MIN, NonZeroU64::MIN)
             .unwrap(),
-        crate::OnlineRetentionStep::Advanced {
-            through: 1,
-            sequences: 1
-        }
+        crate::OnlineRetentionStep::Held(crate::OnlineRetentionHold::Fenced(
+            riffdb_storage_api::RetentionFenceBinding::ProjectionSourceClosure
+        ))
     ));
 }

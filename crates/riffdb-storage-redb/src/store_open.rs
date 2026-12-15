@@ -681,7 +681,8 @@ impl RedbStore {
                 derived_open: std::sync::Mutex::new(()),
                 derived_in_memory: false,
                 derived_absent: AtomicBool::new(false),
-                projection_checkpoints: Mutex::new(std::collections::BTreeMap::new()),
+                source_pins: crate::source_pins::SourcePins::new(),
+                retention_rollover_demand: AtomicU64::new(0),
                 module_version_cache: Mutex::new(
                     crate::administration::ModuleVersionCache::default(),
                 ),

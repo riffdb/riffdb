@@ -53,11 +53,6 @@ struct SourceInputObligation {
 }
 #[cfg(not(any(test, feature = "projection-source-driver")))]
 struct SourceInputObligation {
-    #[expect(
-        dead_code,
-        reason = "RAII custody retains original source inputs in non-source-driver builds"
-    )]
-    inputs: crate::store::RetainedOriginalSourceInputs,
     unresolved_intent: Option<()>,
 }
 #[derive(Clone, Copy)]
@@ -604,10 +599,12 @@ fn limit() -> StorageError {
     StorageError::new(StorageErrorKind::LimitExceeded, None)
 }
 
+#[cfg(any(test, feature = "projection-source-driver"))]
 #[path = "source_usage_census.rs"]
 mod census;
-#[cfg(test)]
+#[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) use census::SourceUsageCensus;
+#[cfg(test)]
 pub(crate) use census::SourceUsageReconstruction;
 
 #[path = "source_usage_fresh.rs"]

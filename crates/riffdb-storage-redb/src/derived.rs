@@ -1,11 +1,11 @@
 //! Durable outbox and projection ports over the frozen redb layout.
 
 mod batch;
-pub(crate) mod checkpoint;
 mod outbox_claim_group;
 mod outbox_success_and_claim;
 mod outbox_success_group;
 mod outbox_write;
+mod seeder;
 pub(crate) mod source_base;
 
 use std::ops::Bound::{Excluded, Unbounded};
@@ -689,7 +689,7 @@ where
 // after every operational/shared ports owner has physically retired. No raw
 // read, table, range, guard, callback, Clone or Deref escapes this boundary.
 pub(crate) struct DerivedReadAccess {
-    transaction: redb::ReadTransaction,
+    pub(crate) transaction: redb::ReadTransaction,
     _engine: riffdb_types::OwnedCapacitySharedV1<crate::engine_owner::EngineOwner<redb::Database>>,
 }
 impl DerivedReadAccess {
@@ -705,14 +705,6 @@ impl DerivedReadAccess {
             transaction,
             _engine: engine,
         })
-    }
-    pub(crate) fn snapshot_into_checkpoint_cache(
-        &self,
-        cache: &std::sync::Mutex<
-            std::collections::BTreeMap<ProjectionIdentity, checkpoint::CachedProjectionCheckpoint>,
-        >,
-    ) -> Result<(), StorageError> {
-        checkpoint::snapshot_derived_into_cache(&self.transaction, cache)
     }
     pub(crate) fn read_apply_snapshot(
         &self,
@@ -874,7 +866,10 @@ impl ProjectionMutationRepository for RedbOperationalPorts {
         };
         if let Some(seed) = &base {
             if control_disagrees_with_head(&current_control, primary_head) {
-                return Err(storage_error(StorageErrorKind::Unavailable));
+                drop(base);
+                discard_projection_identity(transaction, request.identity())?;
+                access.commit_for(RedbTestOperation::ProjectionMutation)?;
+                return Ok(ProjectionApplyResult::StateChanged);
             }
             if request.sequence() <= seed.applied_through() {
                 let applied_through = seed.applied_through();
@@ -914,11 +909,13 @@ impl ProjectionMutationRepository for RedbOperationalPorts {
             access.abort()?;
             return Ok(ProjectionApplyResult::AlreadyApplied(marker));
         }
-        if base.is_some() {
-            // No genuine selected canonical Source/full-tail owner is joined
-            // here yet. Historical markers above F keep their exact equality
-            // semantics, but a Base DTO cannot authorize a new suffix mutation.
-            return Err(storage_error(StorageErrorKind::Unavailable));
+        let base_seq = base.as_ref().map_or(0, |b| b.applied_through().get());
+        drop(base);
+        if request.sequence().get().saturating_sub(base_seq)
+            > riffdb_storage_api::MAX_PROJECTION_GENERATION_TAIL
+        {
+            access.abort()?;
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
         if !current_control.permits_application(request.generation())
             || retained != request.expected_frontier()
@@ -1077,44 +1074,10 @@ impl ProjectionMutationRepository for RedbOperationalPorts {
         }
         let result = evaluate_projection_control_operation(current.as_ref(), &operation, head)
             .map_err(request_value_error)?;
-        let ProjectionControlResult::Updated(mut updated) = result else {
+        let ProjectionControlResult::Updated(updated) = result else {
             access.abort()?;
             return Ok(result);
         };
-        let watermark = crate::retention::watermark_at_access(&primary)?;
-        if matches!(
-            operation,
-            ProjectionControlOperation::StartInitialScan { .. }
-                | ProjectionControlOperation::RecoverDegraded { .. }
-                | ProjectionControlOperation::AllocateRebuild { .. }
-        ) && watermark > 0
-            && let Some(candidate) = updated.candidate()
-            && candidate.frontier() == FrontierPosition::BeforeFirst
-            && let Some(seeded_seq) = checkpoint::seed_candidate_from_checkpoint(
-                &primary,
-                &self.shared.projection_checkpoints,
-                transaction,
-                current.as_ref(),
-                &identity,
-                candidate.generation(),
-                watermark,
-                head,
-            )?
-        {
-            updated = StoredProjectionControlV1::new(
-                updated.identity().clone(),
-                updated.highest_allocated_generation(),
-                updated.published(),
-                Some(riffdb_storage_api::ProjectionGenerationPosition::new(
-                    candidate.generation(),
-                    FrontierPosition::AppliedThrough(seeded_seq),
-                )),
-                updated.published_apply_mode(),
-                updated.lifecycle(),
-                updated.failure().cloned(),
-            )
-            .map_err(stored_value_error)?;
-        }
         let encoded = encode_projection_control_v1(&updated)?;
         {
             let key = ProjectionFrontierKey::new(identity);
@@ -1141,17 +1104,22 @@ impl ProjectionMutationRepository for RedbOperationalPorts {
             }
         }
         access.commit_for(RedbTestOperation::ProjectionMutation)?;
-        if matches!(
-            operation,
-            ProjectionControlOperation::PublishCandidate { .. }
-        ) && let Ok(derived) = self.begin_derived_read()
-        {
-            let _ = checkpoint::snapshot_derived_into_cache(
-                &derived.transaction,
-                &self.shared.projection_checkpoints,
-            );
-        }
         Ok(ProjectionControlResult::Updated(updated))
+    }
+
+    fn seed_candidate_from_authoritative_source(
+        &mut self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        expected: &StoredProjectionControlV1,
+    ) -> Result<riffdb_storage_api::ProjectionSeedResult, StorageError> {
+        seeder::seed_candidate_from_authoritative_source(self, schema, expected)
+    }
+
+    fn collect_retired_projection_generations(
+        &mut self,
+        identity: &ProjectionIdentity,
+    ) -> Result<bool, StorageError> {
+        seeder::collect_retired_projection_generations(self, identity)
     }
 }
 
@@ -1325,15 +1293,13 @@ fn query_projection_with_control(
     let rows = transaction
         .open_table(PROJECTION_STATE)
         .map_err(table_error)?;
+    let mut seeded_base_through = None;
     if matches!(control.lifecycle(), ProjectionLifecycleV1::Ready)
         && let Some(published) = control.published()
         && source_base::exists(transaction, control.identity(), published.generation())?
     {
         if let Some(budget) = budget {
-            // This exact EngineOwner retains the original paired ledger through
-            // the complete decoder/allocation drop. Validation is structural;
-            // it does not manufacture the missing canonical Source owner.
-            let _base = source_base::read_read(
+            let base = source_base::read_read(
                 transaction,
                 control.identity(),
                 published.generation(),
@@ -1341,12 +1307,15 @@ fn query_projection_with_control(
                 budget,
             )?
             .ok_or_else(corrupt)?;
+            seeded_base_through = Some(base.applied_through());
+        } else {
+            return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        return Err(storage_error(StorageErrorKind::Unavailable));
     }
     if matches!(control.lifecycle(), ProjectionLifecycleV1::Ready)
         && let Some(published) = control.published()
         && let FrontierPosition::AppliedThrough(sequence) = published.frontier()
+        && seeded_base_through != Some(sequence)
     {
         let markers = transaction
             .open_table(PROJECTION_APPLIED)
@@ -1403,6 +1372,14 @@ fn query_projection_with_control(
         ProjectionLifecycleV1::Ready => query_ready_projection(&rows, request, control),
     }
 }
+#[cfg(any(test, feature = "projection-source-driver"))]
+pub(crate) fn read_projection_control_for_schedule(
+    controls: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    identity: &ProjectionIdentity,
+) -> Result<Option<StoredProjectionControlV1>, StorageError> {
+    read_projection_control(controls, identity)
+}
+
 pub(crate) fn read_projection_status_at(
     transaction: &crate::store::RedbReadAccess,
     identity: &ProjectionIdentity,
@@ -1452,20 +1429,46 @@ impl ProjectionRecoveryRepository for RedbOperationalPorts {
         let derived = self.begin_derived_read()?;
         derived.validate_projection_recovery_page(&primary, request)
     }
-    fn read_projection_recovery_checkpoint(
+    fn read_generation_source_base(
         &self,
         schema: &riffdb_storage_api::CheckedProjectionSchema,
         generation: ProjectionGeneration,
-    ) -> Result<Option<(CommitSequence, Vec<StoredProjectionStateV1>)>, StorageError> {
-        let primary = self.begin_composite_read()?;
-        let derived = self.begin_derived_read()?;
-        checkpoint::read_recovery_checkpoint_from(
-            &primary,
-            &self.shared.projection_checkpoints,
-            &derived.transaction,
-            schema,
-            generation,
-        )
+    ) -> Result<Option<riffdb_storage_api::GenerationSourceBaseV1>, StorageError> {
+        seeder::read_generation_source_base(self, schema, generation)
+    }
+    fn read_generation_source_base_frontier(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: ProjectionGeneration,
+    ) -> Result<Option<CommitSequence>, StorageError> {
+        seeder::read_generation_source_base_frontier(self, schema, generation)
+    }
+    fn read_generation_source_row(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: ProjectionGeneration,
+        key: &ProjectionGroupKey,
+    ) -> Result<Option<StoredProjectionStateV1>, StorageError> {
+        seeder::read_generation_source_row(self, schema, generation, key)
+    }
+    fn scan_generation_source_rows_page(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: ProjectionGeneration,
+        after_raw_key: Option<&[u8]>,
+    ) -> Result<riffdb_storage_api::ProjectionSourceSeedRowPageV1, StorageError> {
+        seeder::scan_generation_source_rows_page(self, schema, generation, after_raw_key)
+    }
+    fn read_selected_source_applied_through(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<Option<CommitSequence>, StorageError> {
+        seeder::read_selected_source_applied_through(self, identity)
+    }
+    fn retention_rollover_demand(&self) -> u64 {
+        self.shared
+            .retention_rollover_demand
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 pub(crate) fn scan_projection_controls_at(
@@ -1559,21 +1562,34 @@ fn validate_projection_recovery_page_from(
         return Ok(ProjectionRecoveryValidationResultV1::FenceChanged);
     }
 
-    if source_base::exists(derived, request.schema().identity(), request.generation())? {
-        // D14 requires the exact canonical Source owner plus contiguous tail.
-        // This ordinary request carries neither; a Base DTO cannot grant it.
-        return Err(storage_error(StorageErrorKind::Unavailable));
-    }
+    let base_applied_through =
+        if source_base::exists(derived, request.schema().identity(), request.generation())? {
+            let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+            let base = source_base::read_read(
+                derived,
+                request.schema().identity(),
+                request.generation(),
+                request.expected_position().frontier(),
+                &budget,
+            )?
+            .ok_or_else(corrupt)?;
+            Some(base.applied_through())
+        } else {
+            None
+        };
     if request.expected_position().frontier() == FrontierPosition::BeforeFirst {
-        if projection_marker_namespace_has_any(
-            &markers,
-            request.schema().identity(),
-            request.generation(),
-        )? || projection_state_namespace_has_any(
-            &rows,
-            request.schema().identity(),
-            request.generation(),
-        )? {
+        if base_applied_through.is_some()
+            || projection_marker_namespace_has_any(
+                &markers,
+                request.schema().identity(),
+                request.generation(),
+            )?
+            || projection_state_namespace_has_any(
+                &rows,
+                request.schema().identity(),
+                request.generation(),
+            )?
+        {
             return Ok(redb_projection_recovery_finding(
                 request,
                 ProjectionRecoveryFindingCodeV1::BeforeFirstNotEmpty,
@@ -1590,11 +1606,22 @@ fn validate_projection_recovery_page_from(
 
     match request.expected_page() {
         ProjectionRecoveryExpectedPageV1::Markers(expected) => {
-            validate_redb_projection_marker_page(&markers, primary, request, expected)
+            validate_redb_projection_marker_page(
+                &markers,
+                primary,
+                request,
+                expected,
+                base_applied_through,
+            )
         }
-        ProjectionRecoveryExpectedPageV1::Rows(expected) => {
-            validate_redb_projection_state_page(&rows, &markers, primary, request, expected)
-        }
+        ProjectionRecoveryExpectedPageV1::Rows(expected) => validate_redb_projection_state_page(
+            &rows,
+            &markers,
+            primary,
+            request,
+            expected,
+            base_applied_through,
+        ),
     }
 }
 
@@ -1603,6 +1630,7 @@ fn validate_redb_projection_marker_page<M>(
     primary: &RedbReadAccess,
     request: &ProjectionRecoveryValidationRequestV1,
     expected: &[StoredProjectionApplyV1],
+    base_applied_through: Option<CommitSequence>,
 ) -> Result<ProjectionRecoveryValidationResultV1, StorageError>
 where
     M: ReadableTable<&'static [u8], &'static [u8]>,
@@ -1616,6 +1644,37 @@ where
     };
     let prefix =
         projection_marker_namespace_prefix(request.schema().identity(), request.generation());
+    // D12: a seeded generation must have NO fabricated individual markers at or
+    // below its base frontier.
+    if let Some(base_seq) = base_applied_through
+        && after == Some(base_seq)
+    {
+        let mut early = markers
+            .range((std::ops::Bound::Included(prefix.as_slice()), Unbounded))
+            .map_err(precommit_storage_error)?;
+        if let Some(entry) = early.next() {
+            let (physical_key, _) = entry.map_err(precommit_storage_error)?;
+            if physical_key.value().starts_with(&prefix) {
+                let key = match riffdb_types::ProjectionApplyKey::from_bytes(
+                    physical_key.value().to_vec(),
+                ) {
+                    Ok(key) => key,
+                    Err(_) => {
+                        return Ok(redb_projection_recovery_finding(
+                            request,
+                            ProjectionRecoveryFindingCodeV1::MalformedDerivedRecord,
+                        ));
+                    }
+                };
+                if key.commit_sequence() <= base_seq {
+                    return Ok(redb_projection_recovery_finding(
+                        request,
+                        ProjectionRecoveryFindingCodeV1::MarkerSequenceMismatch,
+                    ));
+                }
+            }
+        }
+    }
     let lower = after.map(|sequence| {
         ProjectionApplyKey::new(
             request.schema().identity().clone(),
@@ -1744,6 +1803,7 @@ where
         .or(after);
     if actual.is_empty()
         && let Some(after_seq) = after
+        && base_applied_through != Some(after_seq)
     {
         let anchor_key = ProjectionApplyKey::new(
             request.schema().identity().clone(),
@@ -1787,6 +1847,7 @@ fn validate_redb_projection_state_page<S, M>(
     primary: &RedbReadAccess,
     request: &ProjectionRecoveryValidationRequestV1,
     expected: &[StoredProjectionStateV1],
+    base_applied_through: Option<CommitSequence>,
 ) -> Result<ProjectionRecoveryValidationResultV1, StorageError>
 where
     S: ReadableTable<&'static [u8], &'static [u8]>,
@@ -1878,34 +1939,38 @@ where
                 ProjectionRecoveryFindingCodeV1::StateLinkMismatch,
             ));
         }
-        let marker_key = ProjectionApplyKey::new(
-            request.schema().identity().clone(),
-            request.generation(),
-            actual.last_changed_sequence(),
-        );
-        match read_projection_marker(markers, &marker_key) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return Ok(redb_projection_recovery_finding(
-                    request,
-                    ProjectionRecoveryFindingCodeV1::StateLinkMismatch,
-                ));
+        let covered_by_seed =
+            base_applied_through.is_some_and(|base| actual.last_changed_sequence() <= base);
+        if !covered_by_seed {
+            let marker_key = ProjectionApplyKey::new(
+                request.schema().identity().clone(),
+                request.generation(),
+                actual.last_changed_sequence(),
+            );
+            match read_projection_marker(markers, &marker_key) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Ok(redb_projection_recovery_finding(
+                        request,
+                        ProjectionRecoveryFindingCodeV1::StateLinkMismatch,
+                    ));
+                }
+                Err(error) if error.kind() == StorageErrorKind::CorruptData => {
+                    return Ok(redb_projection_recovery_finding(
+                        request,
+                        ProjectionRecoveryFindingCodeV1::MalformedDerivedRecord,
+                    ));
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == StorageErrorKind::CorruptData => {
-                return Ok(redb_projection_recovery_finding(
-                    request,
-                    ProjectionRecoveryFindingCodeV1::MalformedDerivedRecord,
-                ));
+            if commit_at_access(primary, actual.last_changed_sequence())?.is_none()
+                && !crate::retention::sequence_covered_by_watermark(
+                    actual.last_changed_sequence().get(),
+                    crate::retention::watermark_at_access(primary)?,
+                )
+            {
+                return Err(corrupt());
             }
-            Err(error) => return Err(error),
-        }
-        if commit_at_access(primary, actual.last_changed_sequence())?.is_none()
-            && !crate::retention::sequence_covered_by_watermark(
-                actual.last_changed_sequence().get(),
-                crate::retention::watermark_at_access(primary)?,
-            )
-        {
-            return Err(corrupt());
         }
         if actual != expected {
             return Ok(redb_projection_recovery_finding(
@@ -1940,6 +2005,16 @@ where
             validated_rows,
         ),
     ))
+}
+
+fn projection_state_namespace_prefix(
+    identity: &ProjectionIdentity,
+    generation: ProjectionGeneration,
+) -> Vec<u8> {
+    riffdb_types::ProjectionGroupPrefixBuilder::new(identity.clone(), generation)
+        .finish()
+        .as_bytes()
+        .to_vec()
 }
 
 fn projection_marker_namespace_prefix(
@@ -2270,6 +2345,7 @@ pub(super) fn discard_projection_identity(
         rows.retain(|key, _| !key.starts_with(&state_prefix))
             .map_err(precommit_storage_error)?;
     }
+    source_base::delete_identity_bases(transaction, identity)?;
     Ok(())
 }
 
@@ -3279,163 +3355,6 @@ contract Recovery version 1 {
         assert_eq!(
             ports.read_outbox_status(event_id).expect("read status"),
             OutboxStatusReadResultV1::Status(OutboxStatusObservationV1::Present(status))
-        );
-    }
-
-    // req: PRJ-003, PRJ-004, REC-002
-    #[test]
-    fn primary_projection_checkpoint_rebuilds_wiped_derived_store_after_reopen() {
-        let (path, mut ports) = operational("primary-projection-checkpoint");
-        let sequence_1 = CommitSequence::first();
-        let sequence_2 = CommitSequence::new(2).expect("second sequence");
-        seed_command(&ports, sequence_1, 0);
-        seed_command(&ports, sequence_2, 0);
-        let schema = recovery_projection_schema();
-        let generation = ProjectionGeneration::first();
-        let initial = StoredProjectionControlV1::new(
-            schema.identity().clone(),
-            generation,
-            None,
-            Some(riffdb_storage_api::ProjectionGenerationPosition::new(
-                generation,
-                FrontierPosition::BeforeFirst,
-            )),
-            None,
-            ProjectionLifecycleV1::CatchingUp,
-            None,
-        )
-        .expect("catching-up control");
-        install_control(&ports, schema.identity(), &initial);
-        let key = schema
-            .group_key(
-                generation,
-                &[CanonicalValue::string("group-a").expect("group value")],
-            )
-            .expect("projection group key");
-        let measures_1 = recovery_measures(1);
-        let apply_1 = ProjectionApplyRequestV1::new(
-            schema.clone(),
-            generation,
-            sequence_1,
-            FrontierPosition::BeforeFirst,
-            vec![
-                ProjectionRowUpdateV1::new(
-                    &schema,
-                    key.clone(),
-                    ProjectionRowPrior::Absent,
-                    measures_1,
-                )
-                .expect("projection update 1"),
-            ],
-        )
-        .expect("projection apply 1");
-        assert!(matches!(
-            ports
-                .apply_projection(&apply_1)
-                .expect("apply projection 1"),
-            ProjectionApplyResult::Applied { .. }
-        ));
-        let measures_2 = recovery_measures(2);
-        let apply_2 = ProjectionApplyRequestV1::new(
-            schema.clone(),
-            generation,
-            sequence_2,
-            FrontierPosition::AppliedThrough(sequence_1),
-            vec![
-                ProjectionRowUpdateV1::new(
-                    &schema,
-                    key.clone(),
-                    ProjectionRowPrior::Present(sequence_1),
-                    measures_2.clone(),
-                )
-                .expect("projection update 2"),
-            ],
-        )
-        .expect("projection apply 2");
-        let ProjectionApplyResult::Applied { control, .. } = ports
-            .apply_projection(&apply_2)
-            .expect("apply projection 2")
-        else {
-            panic!("projection apply 2 must advance candidate");
-        };
-        assert!(matches!(
-            ports
-                .transition_projection_control(ProjectionControlOperation::PublishCandidate {
-                    expected: control,
-                })
-                .expect("publish candidate"),
-            ProjectionControlResult::Updated(_)
-        ));
-        let _ = ports.complete_graceful_close();
-        drop(ports);
-
-        crate::retention::RedbOfflineRetention::bind(&path.0)
-            .prune_to(1)
-            .expect("prune commit 1 while projection is at sequence 2");
-
-        let derived_path = PathBuf::from(format!("{}.derived", path.0.display()));
-        std::fs::remove_file(&derived_path)
-            .expect("remove derived sidecar to simulate backup restore");
-        assert!(!derived_path.exists());
-
-        let store = RedbStore::open(&path.0).expect("reopen store after derived wipe");
-        let dormant = crate::store::RedbDormantPorts {
-            shared: store.shared,
-        };
-        let mut reopened = dormant
-            .into_operational_after_catalog_validation()
-            .expect("activate reopened projection store");
-        let expected_row = StoredProjectionStateV1::new(&schema, key, measures_2, sequence_2)
-            .expect("expected row");
-        let fresh_initial = StoredProjectionControlV1::initial(schema.identity().clone());
-        install_control(&reopened, schema.identity(), &fresh_initial);
-        let ProjectionControlResult::Updated(seeded) = reopened
-            .transition_projection_control(ProjectionControlOperation::StartInitialScan {
-                expected: fresh_initial,
-            })
-            .expect("start initial scan seeds candidate from primary checkpoint")
-        else {
-            panic!("initial scan must seed candidate");
-        };
-        assert_eq!(
-            seeded.candidate(),
-            Some(riffdb_storage_api::ProjectionGenerationPosition::new(
-                generation,
-                FrontierPosition::AppliedThrough(sequence_2),
-            ))
-        );
-        let (ckpt_seq, ckpt_rows) = reopened
-            .read_projection_recovery_checkpoint(&schema, generation)
-            .expect("read primary recovery checkpoint")
-            .expect("primary checkpoint must be present after prune and derived wipe");
-        assert_eq!(ckpt_seq, sequence_2);
-        assert_eq!(ckpt_rows, vec![expected_row.clone()]);
-        assert!(matches!(
-            reopened
-                .transition_projection_control(ProjectionControlOperation::PublishCandidate {
-                    expected: seeded,
-                })
-                .expect("publish seeded candidate"),
-            ProjectionControlResult::Updated(_)
-        ));
-        let selector =
-            ProjectionQuerySelector::new(schema.clone(), Vec::new()).expect("query selector");
-        let query =
-            ProjectionQueryRequest::new(selector, NonZeroU16::MIN, None).expect("projection query");
-        let expected_encoded =
-            encode_projection_state_v1(&expected_row).expect("encode expected row");
-        let expected_item = decode_projection_state_v1(expected_encoded.as_bytes(), &schema)
-            .expect("decode expected item");
-        assert_eq!(
-            reopened
-                .query_projection(&query)
-                .expect("query restored projection"),
-            ProjectionQueryResult::Ready {
-                generation,
-                frontier: FrontierPosition::AppliedThrough(sequence_2),
-                rows: vec![expected_item],
-                next: None,
-            }
         );
     }
 }

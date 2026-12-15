@@ -101,11 +101,9 @@ fn original_map_whole_redb_admission_refuses_before_header_write_and_releases_cu
     let result = SourceStageMap::new_structural(owned, &schema, captured, locator);
     assert!(matches!(&result, Err(error) if error.kind() == StorageErrorKind::Unavailable));
     drop(result);
-    use std::os::unix::fs::FileExt;
-    let mut header = [1; 4096];
-    file.read_exact_at(&mut header, 0).unwrap();
     assert_eq!(
-        header, [0; 4096],
+        file.metadata().unwrap().len(),
+        0,
         "redb must not allocate/write before admission"
     );
     drop(file); // Keep the disk-job claim until this private probe is gone.

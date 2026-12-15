@@ -48,6 +48,10 @@ pub struct NativeSourceSessionBrand<'work> {
     prefix: &'work OriginalPrefixRetentionLease,
     plan: &'work SourceDriverPlan<'work>,
     private_parent: &'work Path,
+    auto_drain: bool,
+    retry_with_lease: AtomicBool,
+    cancellation: &'work AtomicBool,
+    worker_control: Option<std::sync::Arc<crate::RedbJoinedMaintenanceWorkerControl>>,
     _nonzero: u8,
 }
 #[doc(hidden)]
@@ -83,6 +87,7 @@ struct NativeSourceMaintenanceState<'work> {
     // No public mutation or confirmation constructor is available here.
     prefix: &'work OriginalPrefixRetentionLease,
     cancellation: &'work AtomicBool,
+    worker_control: Option<std::sync::Arc<crate::RedbJoinedMaintenanceWorkerControl>>,
 }
 #[doc(hidden)]
 pub struct NativeSourceMaintenancePort<'session, 'work> {
@@ -128,9 +133,10 @@ impl<'work> PreparedStepKind<'work> {
 #[doc(hidden)]
 pub struct NativeSourcePreparedStep<'work> {
     intent: NativeSourceStepIntent,
-    usage: NativePreparedSourceUsage<'work>,
-    controls: PreparedSourceHistoryControls<'work>,
+    usage: Option<NativePreparedSourceUsage<'work>>,
+    controls: Option<PreparedSourceHistoryControls<'work>>,
     step: PreparedStepKind<'work>,
+    held_lease: Option<(crate::gate::ExclusiveLease, Instant)>,
 }
 impl SourceNativePreparedStepEvidence for NativeSourcePreparedStep<'_> {
     fn observed_history(&self) -> ChangelogHistoryStateV3 {
@@ -155,13 +161,41 @@ impl SourceNativePublicationEvidence for NativeSourcePublicationEvidence {
         self.values.root()
     }
 }
-#[cfg(test)]
 impl<'work> NativeSourceCheckpointBackend<'work> {
+    #[cfg(test)]
     pub(crate) fn capture(
         ports: &'work RedbOperationalPorts,
         work: &'work mut crate::source_evaluation_work::SourceEvaluationWorkOwner,
         plan: &'work SourceDriverPlan<'work>,
         private_parent: &'work Path,
+    ) -> Result<Self, SourceDriverError> {
+        Self::capture_inner(ports, work, plan, private_parent, false, None)
+    }
+
+    pub(crate) fn capture_production(
+        ports: &'work RedbOperationalPorts,
+        work: &'work mut crate::source_evaluation_work::SourceEvaluationWorkOwner,
+        plan: &'work SourceDriverPlan<'work>,
+        private_parent: &'work Path,
+        worker_control: std::sync::Arc<crate::RedbJoinedMaintenanceWorkerControl>,
+    ) -> Result<Self, SourceDriverError> {
+        Self::capture_inner(
+            ports,
+            work,
+            plan,
+            private_parent,
+            true,
+            Some(worker_control),
+        )
+    }
+
+    fn capture_inner(
+        ports: &'work RedbOperationalPorts,
+        work: &'work mut crate::source_evaluation_work::SourceEvaluationWorkOwner,
+        plan: &'work SourceDriverPlan<'work>,
+        private_parent: &'work Path,
+        auto_drain: bool,
+        worker_control: Option<std::sync::Arc<crate::RedbJoinedMaintenanceWorkerControl>>,
     ) -> Result<Self, SourceDriverError> {
         let (prefix, stages) = work.split_session();
         if !prefix.belongs_to_ports(ports)
@@ -179,6 +213,10 @@ impl<'work> NativeSourceCheckpointBackend<'work> {
                 prefix,
                 plan,
                 private_parent,
+                auto_drain,
+                retry_with_lease: AtomicBool::new(false),
+                cancellation,
+                worker_control: worker_control.clone(),
                 _nonzero: 1,
             },
             input: NativeSourceInput {
@@ -190,6 +228,7 @@ impl<'work> NativeSourceCheckpointBackend<'work> {
             maintenance: NativeSourceMaintenanceState {
                 prefix,
                 cancellation,
+                worker_control,
             },
         })
     }
@@ -276,46 +315,190 @@ impl<'work> SourceCheckpointDriverBackend for NativeSourceCheckpointBackend<'wor
         if checked.prepared_step().is_some() {
             return Err(SourceDriverError::InputChanged);
         }
-        if let Some(previous) = previous {
+        let mut prior_observation = if let Some(previous) = previous {
             previous.step.validate_for(&checked)?;
-            drop(previous);
-        }
-        let (intent, step) = match checked.operation() {
-            SourceCheckpointOperationKind::Allocate => {
-                let intent = intent::prepare_allocation_intent(&checked)?;
-                let progress = intent::step_evidence::prepare_step_progress(&checked, &intent)?;
-                (intent, PreparedStepKind::Progress(progress))
+            match previous.step {
+                PreparedStepKind::Publish(publication) => Some(publication.into_observation()?),
+                PreparedStepKind::Progress(_) => None,
             }
-            SourceCheckpointOperationKind::Copy => {
-                let intent = intent::prepare_copy_intent(&checked)?;
-                let progress = intent::step_evidence::prepare_step_progress(&checked, &intent)?;
-                (intent, PreparedStepKind::Progress(progress))
-            }
-            SourceCheckpointOperationKind::Publish => {
-                let observation = publication::verify_publication_copy(&checked)?;
-                let publication =
-                    intent::publication_recipe::prepare_publication_intent(&checked, observation)?;
-                let intent = publication.intent().clone();
-                (intent, PreparedStepKind::Publish(publication))
-            }
-            _ => return Err(SourceDriverError::InputChanged),
+        } else {
+            None
         };
-        if intent.is_final_abort() {
-            return Err(SourceDriverError::InputChanged);
+        // Run full copied-row publication verification off-gate before taking
+        // any mutation lease so writer throughput is never blocked by row scans.
+        let mut publish_observation =
+            if checked.operation() == SourceCheckpointOperationKind::Publish {
+                let observation = match prior_observation.take() {
+                    Some(observation) => {
+                        observation.validate_for(&checked)?;
+                        observation
+                    }
+                    None => publication::verify_publication_copy(&checked)?,
+                };
+                Some(observation)
+            } else {
+                None
+            };
+        let max_attempts = if actual.auto_drain { 16 } else { 1 };
+        let mut last_unavailable: Option<riffdb_storage_api::StorageError> = None;
+        for _ in 0..max_attempts {
+            // Keep preparation 100% off-gate whenever the store is already
+            // drained and uncontended so gate holds (and 19x D25 rest windows)
+            // stay minimal. Take the exclusive source lease across drain +
+            // fixed-metadata binding into `apply()` only when a Standard journal
+            // suffix needs draining or a prior off-gate prepare yielded to
+            // saturating writers (`retry_with_lease`). Every nanosecond held is
+            // charged to SourcePacing in `apply()` (or on retry/error drop).
+            let needs_lease = actual.auto_drain
+                && (actual.retry_with_lease.load(Ordering::Acquire)
+                    || !crate::store::changelog_source_control::drained_for_validation(
+                        &actual.ports.shared,
+                    )?);
+            let held_lease = if needs_lease {
+                let lease = acquire_source_lease_for(
+                    actual.ports,
+                    actual.cancellation,
+                    actual.worker_control.as_deref(),
+                )?;
+                let started = Instant::now();
+                let drain_result = (|| -> Result<(), riffdb_storage_api::StorageError> {
+                    if !crate::store::changelog_source_control::drained_for_validation(
+                        &actual.ports.shared,
+                    )? {
+                        actual.ports.shared.publish_pending_journal_prefix()?;
+                        actual
+                            .ports
+                            .shared
+                            .checkpoint_published_journal_suffix_for_barrier()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = drain_result {
+                    release_and_charge_held_lease(actual, Some((lease, started)));
+                    return Err(err.into());
+                }
+                Some((lease, started))
+            } else {
+                None
+            };
+            let (intent, step) = match checked.operation() {
+                SourceCheckpointOperationKind::Allocate => {
+                    match intent::prepare_allocation_intent(&checked) {
+                        Ok(intent) => {
+                            let progress =
+                                intent::step_evidence::prepare_step_progress(&checked, &intent)?;
+                            (intent, PreparedStepKind::Progress(progress))
+                        }
+                        Err(err) if err.kind() == StorageErrorKind::Unavailable => {
+                            release_and_charge_held_lease(actual, held_lease);
+                            last_unavailable = Some(err);
+                            continue;
+                        }
+                        Err(err) => {
+                            release_and_charge_held_lease(actual, held_lease);
+                            return Err(err.into());
+                        }
+                    }
+                }
+                SourceCheckpointOperationKind::Copy => {
+                    match intent::prepare_copy_intent(&checked) {
+                        Ok(intent) => {
+                            let progress =
+                                intent::step_evidence::prepare_step_progress(&checked, &intent)?;
+                            (intent, PreparedStepKind::Progress(progress))
+                        }
+                        Err(err) if err.kind() == StorageErrorKind::Unavailable => {
+                            release_and_charge_held_lease(actual, held_lease);
+                            last_unavailable = Some(err);
+                            continue;
+                        }
+                        Err(err) => {
+                            release_and_charge_held_lease(actual, held_lease);
+                            return Err(err.into());
+                        }
+                    }
+                }
+                SourceCheckpointOperationKind::Publish => {
+                    if publish_observation.is_none() {
+                        release_and_charge_held_lease(actual, held_lease);
+                        return Err(SourceDriverError::InputChanged);
+                    }
+                    match intent::publication_recipe::prepare_publication_intent_preserving_observation(
+                        &checked,
+                        &mut publish_observation,
+                    ) {
+                        Ok(publication) => {
+                            let intent = publication.intent().clone();
+                            (intent, PreparedStepKind::Publish(publication))
+                        }
+                        Err(err) if err.kind() == StorageErrorKind::Unavailable => {
+                            release_and_charge_held_lease(actual, held_lease);
+                            last_unavailable = Some(err);
+                            continue;
+                        }
+                        Err(err) => {
+                            release_and_charge_held_lease(actual, held_lease);
+                            return Err(err.into());
+                        }
+                    }
+                }
+                _ => {
+                    release_and_charge_held_lease(actual, held_lease);
+                    return Err(SourceDriverError::InputChanged);
+                }
+            };
+            if intent.is_final_abort() {
+                release_and_charge_held_lease(actual, held_lease);
+                return Err(SourceDriverError::InputChanged);
+            }
+            let usage = match prepare_native_source_usage(&checked, intent.clone()) {
+                Ok(usage) => usage,
+                Err(err) if err.kind() == StorageErrorKind::Unavailable => {
+                    release_and_charge_held_lease(actual, held_lease);
+                    if let PreparedStepKind::Publish(publication) = step {
+                        publish_observation = publication.into_observation().ok();
+                    }
+                    last_unavailable = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    release_and_charge_held_lease(actual, held_lease);
+                    return Err(err.into());
+                }
+            };
+            let controls = match PreparedSourceHistoryControls::prepare(&checked, intent.clone()) {
+                Ok(controls) => controls,
+                Err(err) if err.kind() == StorageErrorKind::Unavailable => {
+                    drop(usage);
+                    release_and_charge_held_lease(actual, held_lease);
+                    if let PreparedStepKind::Publish(publication) = step {
+                        publish_observation = publication.into_observation().ok();
+                    }
+                    last_unavailable = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    drop(usage);
+                    release_and_charge_held_lease(actual, held_lease);
+                    return Err(err.into());
+                }
+            };
+            drop(checked);
+            return request.attach(
+                actual,
+                stage,
+                NativeSourcePreparedStep {
+                    intent,
+                    usage: Some(usage),
+                    controls: Some(controls),
+                    step,
+                    held_lease,
+                },
+            );
         }
-        let usage = prepare_native_source_usage(&checked, intent.clone())?;
-        let controls = PreparedSourceHistoryControls::prepare(&checked, intent.clone())?;
-        drop(checked);
-        request.attach(
-            actual,
-            stage,
-            NativeSourcePreparedStep {
-                intent,
-                usage,
-                controls,
-                step,
-            },
-        )
+        Err(last_unavailable
+            .unwrap_or_else(|| crate::error::storage_error(StorageErrorKind::Unavailable))
+            .into())
     }
 
     fn prepare_copy_batch<'prepare, 'session, 'stage, 'slot>(
@@ -345,7 +528,7 @@ impl<'work> SourceCheckpointDriverBackend for NativeSourceCheckpointBackend<'wor
                 .captured_native_origin()
                 .ok_or(SourceDriverError::SourceUnavailable)?,
         );
-        SourceCheckpointSession::attach(
+        SourceCheckpointSession::attach_with_prior(
             &self.brand,
             &mut self.input,
             &mut self.stages,
@@ -355,6 +538,9 @@ impl<'work> SourceCheckpointDriverBackend for NativeSourceCheckpointBackend<'wor
                 state: &mut self.maintenance,
             },
             metadata,
+            prefix
+                .prior_source()
+                .map(|prior| prior.descriptor().applied_through()),
         )
     }
 }
@@ -427,16 +613,15 @@ impl<'session, 'work>
                     usage,
                     controls,
                     step,
+                    held_lease,
                 } = prepared.ok_or(SourceDriverError::InputChanged)?;
+                let usage = usage.ok_or(SourceDriverError::InputChanged)?;
+                let controls = controls.ok_or(SourceDriverError::InputChanged)?;
                 step.validate_for(&checked)?;
-                let started = Instant::now();
-                let lease = self
-                    .brand
-                    .ports
-                    .shared
-                    .mutation_gate
-                    .acquire_source()?
-                    .ok_or(SourceDriverError::SourceUnavailable)?;
+                let (lease, started) = match held_lease {
+                    Some(held) => held,
+                    None => (self.acquire_source_lease_waiting()?, Instant::now()),
+                };
                 enum ApplyOutcome {
                     Submitted,
                     NoSubmission(riffdb_storage_api::StorageError),
@@ -486,15 +671,29 @@ impl<'session, 'work>
                 match turn_outcome {
                     GateTurnOutcome::Yielded => {
                         drop(lease);
+                        self.brand.retry_with_lease.store(true, Ordering::Release);
                         let pacing = pacing_from(started)?;
                         drop(checked);
-                        drop(step);
-                        drop(intent);
+                        let carried = match step {
+                            PreparedStepKind::Publish(publication) => {
+                                Some(NativeSourcePreparedStep {
+                                    intent,
+                                    usage: None,
+                                    controls: None,
+                                    step: PreparedStepKind::Publish(publication),
+                                    held_lease: None,
+                                })
+                            }
+                            PreparedStepKind::Progress(_) => {
+                                drop(intent);
+                                None
+                            }
+                        };
                         continuation.known_pre_submit_stale(
                             self.brand,
                             stage,
                             NativeSourcePreSubmitRefusalEvidence { _private: () },
-                            None,
+                            carried,
                             pacing,
                         )
                     }
@@ -519,6 +718,7 @@ impl<'session, 'work>
                     }
                     GateTurnOutcome::Submitted(mutation) => {
                         drop(lease);
+                        self.brand.retry_with_lease.store(false, Ordering::Release);
                         let gate_nanos = elapsed_nanos(started);
                         drop(checked);
                         let observed = intent::inspect_physical_source_image(
@@ -526,14 +726,8 @@ impl<'session, 'work>
                             &mutation,
                             &intent,
                         )?;
+                        let reconcile_lease = self.acquire_source_lease_waiting()?;
                         let reconcile_started = Instant::now();
-                        let reconcile_lease = self
-                            .brand
-                            .ports
-                            .shared
-                            .mutation_gate
-                            .acquire_source()?
-                            .ok_or(SourceDriverError::SourceUnavailable)?;
                         let verified = observed.into_verified(&reconcile_lease)?;
                         let domain = self.brand.ports.shared.database.source_usage_domain();
                         match step {
@@ -585,17 +779,97 @@ impl<'session, 'work>
         if self.cancellation_requested() || !self.state.prefix.belongs_to_ports(self.brand.ports) {
             return Err(SourceDriverError::SourceUnavailable);
         }
-        let _ = observation.gate_cost_nanos();
-        let _ = observation.rest_nanos();
+        let gate_work = std::time::Duration::from_nanos(observation.gate_cost_nanos());
         let control = self.brand.ports.shared_source_control()?;
-        let mut guard = control
-            .lock()
-            .map_err(|_| SourceDriverError::SourceUnavailable)?;
-        guard.bind_source_scheduler();
-        if !guard.source_work_wait().is_zero() {
-            return Err(SourceDriverError::SourceUnavailable);
+        let wait = {
+            let mut guard = control
+                .lock()
+                .map_err(|_| SourceDriverError::SourceUnavailable)?;
+            guard.bind_source_scheduler();
+            if self.state.worker_control.is_some() && !gate_work.is_zero() {
+                guard.charge_source_work_duration(gate_work);
+            }
+            guard.source_work_wait()
+        };
+        let Some(worker_control) = self.state.worker_control.as_ref() else {
+            if !wait.is_zero() {
+                return Err(SourceDriverError::SourceUnavailable);
+            }
+            return Ok(());
+        };
+        let mut remaining = wait;
+        while !remaining.is_zero() {
+            if self.cancellation_requested() {
+                return Err(SourceDriverError::SourceUnavailable);
+            }
+            let slice = remaining.min(std::time::Duration::from_millis(100));
+            let (stopped, _) = worker_control.pause_observation_slice(slice);
+            if stopped || self.cancellation_requested() {
+                return Err(SourceDriverError::SourceUnavailable);
+            }
+            let guard = control
+                .lock()
+                .map_err(|_| SourceDriverError::SourceUnavailable)?;
+            remaining = guard.source_work_wait();
         }
         Ok(())
+    }
+}
+
+impl NativeSourceMaintenancePort<'_, '_> {
+    fn acquire_source_lease_waiting(
+        &self,
+    ) -> Result<crate::gate::ExclusiveLease, SourceDriverError> {
+        acquire_source_lease_for(
+            self.brand.ports,
+            self.state.cancellation,
+            self.state.worker_control.as_deref(),
+        )
+    }
+}
+
+fn acquire_source_lease_for(
+    ports: &RedbOperationalPorts,
+    cancellation: &AtomicBool,
+    worker_control: Option<&crate::RedbJoinedMaintenanceWorkerControl>,
+) -> Result<crate::gate::ExclusiveLease, SourceDriverError> {
+    loop {
+        if cancellation.load(Ordering::Acquire)
+            || ports.shared.write_fenced.load(Ordering::Acquire)
+            || !ports.shared.is_source_mode()
+        {
+            return Err(SourceDriverError::SourceUnavailable);
+        }
+        if let Some(lease) = ports.shared.mutation_gate.acquire_source()? {
+            return Ok(lease);
+        }
+        let Some(worker_control) = worker_control else {
+            return Err(SourceDriverError::SourceUnavailable);
+        };
+        let (stopped, _) =
+            worker_control.pause_observation_slice(std::time::Duration::from_millis(10));
+        if stopped || cancellation.load(Ordering::Acquire) {
+            return Err(SourceDriverError::SourceUnavailable);
+        }
+    }
+}
+
+fn release_and_charge_held_lease(
+    actual: &NativeSourceSessionBrand<'_>,
+    held_lease: Option<(crate::gate::ExclusiveLease, Instant)>,
+) {
+    let Some((lease, started)) = held_lease else {
+        return;
+    };
+    drop(lease);
+    let elapsed = started.elapsed();
+    if actual.worker_control.is_some()
+        && !elapsed.is_zero()
+        && let Ok(control) = actual.ports.shared_source_control()
+        && let Ok(mut guard) = control.lock()
+    {
+        guard.bind_source_scheduler();
+        guard.charge_source_work_duration(elapsed);
     }
 }
 
@@ -673,17 +947,15 @@ impl<'work> NativeSourcePreparedStep<'work> {
         Option<intent::step_evidence::NativePreparedStepProgress<'work>>,
         Option<intent::publication_recipe::NativePreparedPublication<'work>>,
     ) {
+        let usage = self.usage.expect("prepared step carries usage");
+        let controls = self.controls.expect("prepared step carries controls");
         match self.step {
             PreparedStepKind::Progress(progress) => {
-                (self.intent, self.usage, self.controls, Some(progress), None)
+                (self.intent, usage, controls, Some(progress), None)
             }
-            PreparedStepKind::Publish(publication) => (
-                self.intent,
-                self.usage,
-                self.controls,
-                None,
-                Some(publication),
-            ),
+            PreparedStepKind::Publish(publication) => {
+                (self.intent, usage, controls, None, Some(publication))
+            }
         }
     }
 }

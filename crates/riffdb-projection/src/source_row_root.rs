@@ -2,8 +2,7 @@
 //! This primitive grants no evaluation, custody or publication authority.
 #[cfg(test)]
 use riffdb_storage_api::{
-    MAX_PROJECTION_SOURCE_OBJECT_BYTES, MAX_PROJECTION_SOURCE_ROWS, ProjectionSourceRowV1,
-    StorageValueError,
+    MAX_PROJECTION_SOURCE_TABLE_BYTES, ProjectionSourceRowV1, StorageValueError,
 };
 pub use riffdb_storage_api::{
     ProjectionSourceRowRootV1, projection_source_row_preimage_bytes_v1,

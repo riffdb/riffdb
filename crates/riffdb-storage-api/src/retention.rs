@@ -619,6 +619,8 @@ pub enum RetentionFenceBinding {
     FollowerLowWater,
     /// Complete application prefix retained by an active native source worker.
     SourcePrefixClosure,
+    /// Authoritative projection source closure (ADR-0324 D11 / ADR-0392 D6).
+    ProjectionSourceClosure,
     /// No fencing inputs constrained the watermark (unbounded / open).
     Unbounded,
 }
@@ -638,6 +640,7 @@ impl RetentionFenceBinding {
             Self::ConsumerLowWater => "ConsumerLowWater",
             Self::FollowerLowWater => "FollowerLowWater",
             Self::SourcePrefixClosure => "SourcePrefixClosure",
+            Self::ProjectionSourceClosure => "ProjectionSourceClosure",
             Self::Unbounded => "Unbounded",
         }
     }
@@ -657,6 +660,9 @@ pub struct RetentionFencingInputs {
     pub durable_application_head: Option<u64>,
     /// Minimum durable frontier across non-detached projections, when any exist.
     pub min_projection_durable_frontier: Option<u64>,
+    /// Minimum authoritative projection source closure across active non-detached
+    /// history projections and active generation-tail pins (`ADR-0392` D6).
+    pub min_projection_source_closure: Option<u64>,
     /// Minimum operator hold sequence, when any holds exist.
     pub min_operator_hold_sequence: Option<u64>,
     /// Lowest undelivered outbox event commit sequence, when any undelivered exist.
@@ -712,6 +718,12 @@ pub fn compute_max_permissible_watermark(
         &mut binding,
         inputs.min_projection_durable_frontier,
         RetentionFenceBinding::ProjectionDurableFrontier,
+    );
+    consider(
+        &mut min_value,
+        &mut binding,
+        inputs.min_projection_source_closure,
+        RetentionFenceBinding::ProjectionSourceClosure,
     );
     consider(
         &mut min_value,
@@ -819,6 +831,7 @@ mod tests {
         RetentionFencingInputs {
             durable_application_head: None,
             min_projection_durable_frontier: None,
+            min_projection_source_closure: None,
             min_operator_hold_sequence: None,
             undelivered_outbox_low_water: None,
             staged_migration_frozen_frontier: None,
@@ -844,6 +857,14 @@ mod tests {
         let (v, b) = compute_max_permissible_watermark(&only_proj);
         assert_eq!(v, Some(10));
         assert_eq!(b, RetentionFenceBinding::ProjectionDurableFrontier);
+
+        let only_source_closure = RetentionFencingInputs {
+            min_projection_source_closure: Some(6),
+            ..no_inputs()
+        };
+        let (v, b) = compute_max_permissible_watermark(&only_source_closure);
+        assert_eq!(v, Some(6));
+        assert_eq!(b, RetentionFenceBinding::ProjectionSourceClosure);
 
         let only_hold = RetentionFencingInputs {
             min_operator_hold_sequence: Some(7),
@@ -916,6 +937,7 @@ mod tests {
         let inputs = RetentionFencingInputs {
             durable_application_head: Some(80),
             min_projection_durable_frontier: Some(100),
+            min_projection_source_closure: Some(90),
             min_operator_hold_sequence: Some(50),
             undelivered_outbox_low_water: Some(75),
             staged_migration_frozen_frontier: Some(60),
@@ -932,6 +954,7 @@ mod tests {
         let inputs = RetentionFencingInputs {
             durable_application_head: Some(1),
             min_projection_durable_frontier: Some(100),
+            min_projection_source_closure: Some(100),
             min_operator_hold_sequence: Some(100),
             undelivered_outbox_low_water: Some(100),
             staged_migration_frozen_frontier: Some(100),

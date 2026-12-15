@@ -29,7 +29,10 @@ impl<'source> OriginalSourceCursor<'source> {
             .reserve(bytes)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         Ok(Self {
-            prefix_state: SourceCommandPrefixV1::new(Some(prefix.captured_through())),
+            prefix_state: SourceCommandPrefixV1::new_from(
+                prefix.start_commit(),
+                Some(prefix.captured_through()),
+            ),
             ports,
             prefix,
             _control: control,
@@ -37,10 +40,13 @@ impl<'source> OriginalSourceCursor<'source> {
     }
     pub(crate) fn next_commit(&mut self) -> Result<Option<&StoredCommitRecordV1>, StorageError> {
         // Drop an exhausted prior graph BEFORE capture work, and preserve EOF.
-        if self.prefix_state.prepare_next().is_none() {
+        let Some((_, exhausted)) = self.prefix_state.prepare_next() else {
             return Ok(None);
+        };
+        if !exhausted {
+            return self.prefix_state.next_buffered_commit();
         }
-        // Preserve the same actual-origin check for every primary command read.
+        // Preserve the same actual-origin check for every primary segment read.
         let context = OriginalSourceReadContext::admit(self.ports)?;
         let base = context.begin_native_base()?;
         let mut access = base.logical()?;

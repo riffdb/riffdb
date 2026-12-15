@@ -1,11 +1,11 @@
 //! Crate-private Original-prefix retention custody only. This is not a verified
 //! projection plan, checkpoint source, read cursor or publication capability.
 //! It keeps no redb read transaction while unrelated commands advance.
-#![cfg_attr(not(test), allow(dead_code))]
 use super::*;
 use riffdb_types::exact_provider_budget_v1::ProjectionSourceWorkReservationV1;
 #[path = "source_original_retention/source_original_metadata.rs"]
 mod source_original_metadata;
+#[cfg(any(test, feature = "projection-source-driver"))]
 use riffdb_storage_api::proto_codec::ProjectionSourceActiveCatalogDecodeAdmissionV1;
 pub(super) use source_original_metadata::OriginalCapturedRead;
 #[path = "source_original_retention/source_logical_read.rs"]
@@ -17,11 +17,16 @@ pub(crate) struct OriginalPrefixRetentionLease {
     _engine: riffdb_types::OwnedCapacitySharedV1<EngineOwner<Database>>,
     pin: riffdb_types::OwnedCapacitySharedV1<crate::source_prefix_pin::SourcePrefixPin>,
     captured_history: riffdb_storage_api::ChangelogHistoryStateV3,
+    #[cfg(any(test, feature = "projection-source-driver"))]
     active_catalog: Option<
         riffdb_types::ProjectionSourceWorkAllocationV1<riffdb_storage_api::ActiveCatalogPointerV1>,
     >,
+    #[cfg(any(test, feature = "projection-source-driver"))]
     native_origin: Option<riffdb_storage_api::NativeCatalogOriginReferenceV1>,
+    #[cfg(any(test, feature = "projection-source-driver"))]
     tentative_source_locator: Option<riffdb_types::ProjectionSourceLocatorV1>,
+    prior_source: Option<riffdb_storage_api::ProjectionSourceObjectV1>,
+    _prior_object_pin: Option<crate::source_pins::SourceObjectPin>,
     _worker: riffdb_types::exact_provider_budget_v1::ProjectionSourceWorkerOwnershipV1,
     // Header allowance outlives every graph, pin, engine and worker destructor.
     _control: ProjectionSourceWorkReservationV1,
@@ -38,20 +43,38 @@ impl OriginalPrefixRetentionLease {
         self.captured_history
     }
     // A checked stored Next expectation only, never allocation authority.
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn tentative_source_locator(
         &self,
     ) -> Option<riffdb_types::ProjectionSourceLocatorV1> {
         self.tentative_source_locator
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn captured_active_catalog_pointer(
         &self,
     ) -> Option<&riffdb_storage_api::ActiveCatalogPointerV1> {
         self.active_catalog.as_deref()
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn captured_native_origin(
         &self,
     ) -> Option<riffdb_storage_api::NativeCatalogOriginReferenceV1> {
         self.native_origin
+    }
+    #[cfg(any(test, feature = "projection-source-driver"))]
+    pub(crate) fn prior_source(&self) -> Option<&riffdb_storage_api::ProjectionSourceObjectV1> {
+        self.prior_source.as_ref()
+    }
+    pub(crate) fn base_through(&self) -> u64 {
+        self.prior_source
+            .as_ref()
+            .map_or(0, |object| object.descriptor().applied_through().get())
+    }
+    pub(crate) fn start_commit(&self) -> Option<CommitSequence> {
+        match self.prior_source.as_ref() {
+            None => Some(CommitSequence::first()),
+            Some(object) => object.descriptor().applied_through().checked_next(),
+        }
     }
     pub(crate) fn belongs_to_ports(&self, ports: &RedbOperationalPorts) -> bool {
         self._engine.same_allocation(&ports.shared.database)
@@ -64,6 +87,7 @@ impl OriginalPrefixRetentionLease {
     // validates session/stage/engine affinity before requesting this owner.
     // Shared-owner cloning retains the existing registration; it never
     // registers a second worker/pin or recaptures a later root.
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(crate) fn retain_original_source_inputs(
         &self,
     ) -> Result<RetainedOriginalSourceInputs, StorageError> {
@@ -76,6 +100,7 @@ impl OriginalPrefixRetentionLease {
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         Ok(RetainedOriginalSourceInputs {
             pin: self.pin.clone(),
+            #[cfg(test)]
             captured_history: self.captured_history,
             captured_locator: locator,
             _control: control,
@@ -87,17 +112,22 @@ impl OriginalPrefixRetentionLease {
 // back reference can be retained by the engine-owned usage slot through it.
 // All original application/receipt/extent floors stay registered until its
 // final physical pin reference dies; a numerical census cannot release it.
+#[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) struct RetainedOriginalSourceInputs {
     pin: riffdb_types::OwnedCapacitySharedV1<crate::source_prefix_pin::SourcePrefixPin>,
+    #[cfg(test)]
     captured_history: riffdb_storage_api::ChangelogHistoryStateV3,
     captured_locator: riffdb_types::ProjectionSourceLocatorV1,
     // Last: actual pin/control ownership dies before this Source64 admission.
     _control: ProjectionSourceWorkReservationV1,
 }
+#[cfg(any(test, feature = "projection-source-driver"))]
 impl Drop for RetainedOriginalSourceInputs {
     fn drop(&mut self) {}
 }
+#[cfg(any(test, feature = "projection-source-driver"))]
 impl RetainedOriginalSourceInputs {
+    #[cfg(test)]
     pub(crate) fn captured_history(&self) -> riffdb_storage_api::ChangelogHistoryStateV3 {
         self.captured_history
     }
@@ -114,12 +144,18 @@ impl RetainedOriginalSourceInputs {
 
 // No externally callable raw-worker constructor exists. The ordinary path
 // acquires its own claim; only the sealed reconstruction can transfer a claim.
+#[cfg(any(test, feature = "projection-source-driver"))]
 enum OriginalCaptureClaim<'ports> {
     Direct(riffdb_types::exact_provider_budget_v1::ProjectionSourceWorkerOwnershipV1),
+    #[cfg(test)]
     Reconstructed(crate::source_usage_domain::SourceUsageReconstruction<'ports>),
+    #[cfg(not(test))]
+    _Marker(std::marker::PhantomData<&'ports ()>),
 }
 
+#[cfg(any(test, feature = "projection-source-driver"))]
 impl RedbOperationalPorts {
+    #[cfg(test)]
     pub(crate) fn capture_original_prefix_retention(
         &self,
     ) -> Result<OriginalPrefixRetentionLease, StorageError> {
@@ -132,22 +168,49 @@ impl RedbOperationalPorts {
             .source_working_budget()
             .try_acquire_worker()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        self.capture_original_prefix_with_claim(OriginalCaptureClaim::Direct(worker))
+        self.capture_original_prefix_with_claim(OriginalCaptureClaim::Direct(worker), None)
+    }
+
+    /// Captures a source evaluation prefix for `identity`: starts from commit 1
+    /// when `watermark == 0`, or from `identity`'s selected published source
+    /// when `watermark > 0` and that prior source covers `watermark` (ADR-0392 D2).
+    pub(crate) fn capture_source_prefix_retention_for_identity(
+        &self,
+        identity: &riffdb_types::ProjectionIdentity,
+    ) -> Result<OriginalPrefixRetentionLease, StorageError> {
+        if !self.shared.is_source_mode() || self.shared.write_fenced.load(Ordering::Acquire) {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let worker = self
+            .shared
+            .database
+            .source_working_budget()
+            .try_acquire_worker()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        self.capture_original_prefix_with_claim(
+            OriginalCaptureClaim::Direct(worker),
+            Some(identity),
+        )
     }
 
     // The census handoff is a numerical reconstruction, never source closure.
     // Resolve its existing claim only under the same actual Source lease/read
     // admission that observes the pinned original history below.
+    #[cfg(test)]
     pub(crate) fn capture_original_prefix_from_usage(
         &self,
         reconstruction: crate::source_usage_domain::SourceUsageReconstruction<'_>,
     ) -> Result<OriginalPrefixRetentionLease, StorageError> {
-        self.capture_original_prefix_with_claim(OriginalCaptureClaim::Reconstructed(reconstruction))
+        self.capture_original_prefix_with_claim(
+            OriginalCaptureClaim::Reconstructed(reconstruction),
+            None,
+        )
     }
 
     fn capture_original_prefix_with_claim(
         &self,
         claim: OriginalCaptureClaim<'_>,
+        incremental_identity: Option<&riffdb_types::ProjectionIdentity>,
     ) -> Result<OriginalPrefixRetentionLease, StorageError> {
         if !self.shared.is_source_mode() || self.shared.write_fenced.load(Ordering::Acquire) {
             return Err(storage_error(StorageErrorKind::Unavailable));
@@ -193,8 +256,13 @@ impl RedbOperationalPorts {
         }
         let worker = match claim {
             OriginalCaptureClaim::Direct(worker) => worker,
+            #[cfg(test)]
             OriginalCaptureClaim::Reconstructed(reconstruction) => {
                 reconstruction.into_worker_for_original_capture(self, &_lease)?
+            }
+            #[cfg(not(test))]
+            OriginalCaptureClaim::_Marker(_) => {
+                return Err(storage_error(StorageErrorKind::Unavailable));
             }
         };
         // Admit fixed scalar/root work before copied metadata or decoding.
@@ -202,10 +270,27 @@ impl RedbOperationalPorts {
         // No full receipt hash, frame I/O or mutation fold runs under this gate.
         let captured = context.begin_native_base()?;
         let mut read = captured.logical()?;
-        if read.watermark()? != 0 {
-            return Err(storage_error(StorageErrorKind::HistoryPruned));
-        }
+        let watermark = read.watermark()?;
         let history = read.history_position()?;
+        let (prior_source, prior_object_pin, base_through) = if watermark == 0 {
+            (None, None, 0_u64)
+        } else {
+            let Some(identity) = incremental_identity else {
+                return Err(storage_error(StorageErrorKind::HistoryPruned));
+            };
+            let Some((_, prior_object)) = read.selected_source_object(identity)? else {
+                return Err(storage_error(StorageErrorKind::HistoryPruned));
+            };
+            let covered = prior_object.descriptor().applied_through().get();
+            if covered < watermark {
+                return Err(storage_error(StorageErrorKind::HistoryPruned));
+            }
+            let object_pin = self
+                .shared
+                .source_pins
+                .pin_source_object(prior_object.descriptor().reference().locator());
+            (Some(prior_object), Some(object_pin), covered)
+        };
 
         let catalog = history.lineage().catalog_digest();
         let v3 = catalog == riffdb_storage_api::AuthoritativeStateCatalogV3.digest();
@@ -222,7 +307,7 @@ impl RedbOperationalPorts {
             .shared
             .database
             .source_prefix_pins()
-            .try_register_captured(history, 0)?;
+            .try_register_captured(history, base_through)?;
         // The conservative logical floors are installed before releasing the
         // gate. Full verification then uses this identical immutable read.
         drop(_lease);
@@ -252,6 +337,8 @@ impl RedbOperationalPorts {
             tentative_source_locator,
             active_catalog,
             native_origin,
+            prior_source,
+            _prior_object_pin: prior_object_pin,
             _worker: worker,
             _control: control,
         })
@@ -363,6 +450,7 @@ pub(crate) fn pause_original_fold_for_test() -> Result<(), StorageError> {
 }
 
 #[cfg(test)]
+#[cfg(any(test, feature = "projection-source-driver"))]
 impl RedbOperationalPorts {
     pub(crate) fn original_proof_writer_gate_available_for_test(
         &self,
@@ -393,6 +481,7 @@ impl OriginalSourceReadContext<'_> {
     }
 }
 #[cfg(test)]
+#[cfg(any(test, feature = "projection-source-driver"))]
 impl RedbOperationalPorts {
     pub(crate) fn checkpoint_original_cursor_fixture_for_test(&self) -> Result<(), StorageError> {
         let gate = self.shared.mutation_gate.acquire()?;

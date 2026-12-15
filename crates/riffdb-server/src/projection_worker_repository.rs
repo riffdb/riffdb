@@ -10,28 +10,11 @@ use std::sync::atomic::Ordering;
 pub(super) struct ProjectionWorkerRepository<R> {
     inner: R,
     stop: Arc<StopState>,
-    #[cfg(feature = "test-fixtures")]
-    checkpoint_read_observer: Option<crate::projection_checkpoint_probe::CheckpointReadObserver>,
 }
 
 impl<R> ProjectionWorkerRepository<R> {
     pub(super) fn new(inner: R, stop: Arc<StopState>) -> Self {
-        Self {
-            inner,
-            stop,
-            #[cfg(feature = "test-fixtures")]
-            checkpoint_read_observer: None,
-        }
-    }
-
-    /// Carries a fixture observer of completed recovery checkpoint reads.
-    #[cfg(feature = "test-fixtures")]
-    pub(super) fn with_checkpoint_read_observer(
-        mut self,
-        observer: Option<crate::projection_checkpoint_probe::CheckpointReadObserver>,
-    ) -> Self {
-        self.checkpoint_read_observer = observer;
-        self
+        Self { inner, stop }
     }
 
     fn before_call(&self) -> Result<(), api::StorageError> {
@@ -164,6 +147,22 @@ impl<R: api::ProjectionMutationRepository> api::ProjectionMutationRepository
         self.before_call()?;
         self.inner.transition_projection_control(operation)
     }
+    fn seed_candidate_from_authoritative_source(
+        &mut self,
+        schema: &api::CheckedProjectionSchema,
+        expected: &api::StoredProjectionControlV1,
+    ) -> Result<api::ProjectionSeedResult, api::StorageError> {
+        self.before_call()?;
+        self.inner
+            .seed_candidate_from_authoritative_source(schema, expected)
+    }
+    fn collect_retired_projection_generations(
+        &mut self,
+        identity: &ProjectionIdentity,
+    ) -> Result<bool, api::StorageError> {
+        self.before_call()?;
+        self.inner.collect_retired_projection_generations(identity)
+    }
 }
 
 impl<R: api::ProjectionQueryReader> api::ProjectionQueryReader for ProjectionWorkerRepository<R> {
@@ -201,27 +200,51 @@ impl<R: api::ProjectionRecoveryRepository> api::ProjectionRecoveryRepository
         self.before_call()?;
         self.inner.validate_projection_recovery_page(request)
     }
-    fn read_projection_recovery_checkpoint(
+    fn read_generation_source_base(
         &self,
         schema: &api::CheckedProjectionSchema,
         generation: riffdb_types::ProjectionGeneration,
-    ) -> Result<
-        Option<(
-            riffdb_types::CommitSequence,
-            Vec<api::StoredProjectionStateV1>,
-        )>,
-        api::StorageError,
-    > {
+    ) -> Result<Option<api::GenerationSourceBaseV1>, api::StorageError> {
         self.before_call()?;
-        let checkpoint = self
-            .inner
-            .read_projection_recovery_checkpoint(schema, generation)?;
-        // Validation holds this result while it starts its replay scan; a
-        // fixture may run a retention step in exactly that interval.
-        #[cfg(feature = "test-fixtures")]
-        if let Some(observer) = &self.checkpoint_read_observer {
-            observer(checkpoint.as_ref().map(|(frontier, _)| *frontier));
-        }
-        Ok(checkpoint)
+        self.inner.read_generation_source_base(schema, generation)
+    }
+    fn read_generation_source_base_frontier(
+        &self,
+        schema: &api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_types::CommitSequence>, api::StorageError> {
+        self.before_call()?;
+        self.inner
+            .read_generation_source_base_frontier(schema, generation)
+    }
+    fn read_generation_source_row(
+        &self,
+        schema: &api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        group_key: &riffdb_types::ProjectionGroupKey,
+    ) -> Result<Option<api::StoredProjectionStateV1>, api::StorageError> {
+        self.before_call()?;
+        self.inner
+            .read_generation_source_row(schema, generation, group_key)
+    }
+    fn scan_generation_source_rows_page(
+        &self,
+        schema: &api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        after: Option<&[u8]>,
+    ) -> Result<api::ProjectionSourceSeedRowPageV1, api::StorageError> {
+        self.before_call()?;
+        self.inner
+            .scan_generation_source_rows_page(schema, generation, after)
+    }
+    fn read_selected_source_applied_through(
+        &self,
+        identity: &ProjectionIdentity,
+    ) -> Result<Option<riffdb_types::CommitSequence>, api::StorageError> {
+        self.before_call()?;
+        self.inner.read_selected_source_applied_through(identity)
+    }
+    fn retention_rollover_demand(&self) -> u64 {
+        self.inner.retention_rollover_demand()
     }
 }

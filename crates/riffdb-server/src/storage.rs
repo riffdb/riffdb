@@ -2955,6 +2955,27 @@ impl ProjectionMutationRepository for SharedRedbOperationalPorts {
             ProjectionMutationRepository::transition_projection_control(ports, operation)
         })
     }
+
+    fn seed_candidate_from_authoritative_source(
+        &mut self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        expected: &riffdb_storage_api::StoredProjectionControlV1,
+    ) -> Result<riffdb_storage_api::ProjectionSeedResult, StorageError> {
+        self.cell.with_mut(|ports| {
+            ProjectionMutationRepository::seed_candidate_from_authoritative_source(
+                ports, schema, expected,
+            )
+        })
+    }
+
+    fn collect_retired_projection_generations(
+        &mut self,
+        identity: &riffdb_types::ProjectionIdentity,
+    ) -> Result<bool, StorageError> {
+        self.cell.with_mut(|ports| {
+            ProjectionMutationRepository::collect_retired_projection_generations(ports, identity)
+        })
+    }
 }
 
 impl ProjectionQueryReader for SharedRedbOperationalPorts {
@@ -2989,22 +3010,63 @@ impl ProjectionRecoveryRepository for SharedRedbOperationalPorts {
         ProjectionRecoveryRepository::validate_projection_recovery_page(&self.shared, request)
     }
 
-    fn read_projection_recovery_checkpoint(
+    fn read_generation_source_base(
         &self,
         schema: &riffdb_storage_api::CheckedProjectionSchema,
         generation: riffdb_types::ProjectionGeneration,
-    ) -> Result<
-        Option<(
-            riffdb_types::CommitSequence,
-            Vec<riffdb_storage_api::StoredProjectionStateV1>,
-        )>,
-        StorageError,
-    > {
-        ProjectionRecoveryRepository::read_projection_recovery_checkpoint(
+    ) -> Result<Option<riffdb_storage_api::GenerationSourceBaseV1>, StorageError> {
+        ProjectionRecoveryRepository::read_generation_source_base(&self.shared, schema, generation)
+    }
+
+    fn read_generation_source_base_frontier(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        ProjectionRecoveryRepository::read_generation_source_base_frontier(
             &self.shared,
             schema,
             generation,
         )
+    }
+
+    fn read_generation_source_row(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        group_key: &riffdb_types::ProjectionGroupKey,
+    ) -> Result<Option<riffdb_storage_api::StoredProjectionStateV1>, StorageError> {
+        ProjectionRecoveryRepository::read_generation_source_row(
+            &self.shared,
+            schema,
+            generation,
+            group_key,
+        )
+    }
+
+    fn scan_generation_source_rows_page(
+        &self,
+        schema: &riffdb_storage_api::CheckedProjectionSchema,
+        generation: riffdb_types::ProjectionGeneration,
+        after: Option<&[u8]>,
+    ) -> Result<riffdb_storage_api::ProjectionSourceSeedRowPageV1, StorageError> {
+        ProjectionRecoveryRepository::scan_generation_source_rows_page(
+            &self.shared,
+            schema,
+            generation,
+            after,
+        )
+    }
+
+    fn read_selected_source_applied_through(
+        &self,
+        identity: &riffdb_types::ProjectionIdentity,
+    ) -> Result<Option<riffdb_types::CommitSequence>, StorageError> {
+        ProjectionRecoveryRepository::read_selected_source_applied_through(&self.shared, identity)
+    }
+
+    fn retention_rollover_demand(&self) -> u64 {
+        ProjectionRecoveryRepository::retention_rollover_demand(&self.shared)
     }
 }
 

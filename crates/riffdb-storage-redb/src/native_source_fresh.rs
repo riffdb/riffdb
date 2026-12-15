@@ -568,6 +568,7 @@ pub(crate) fn checked_origin_row(
 // Select only the already-installed context's fixed Audit key on this actual
 // engine. The scalar is neither origin validation nor Source authority; callers
 // must still verify the exact retained bytes and lineage through the sole checker.
+#[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) fn source_origin_anchor_key_v1(
     owner: &crate::engine_owner::EngineOwner<Database>,
 ) -> Result<[u8; 9], StorageError> {
@@ -653,6 +654,7 @@ fn checked_origin_controls(
 }
 // Called only by the fields-private actual logical Source read. Fixed reference
 // inspection reuses the same policy and existing owner proof; it cannot mint one.
+#[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) fn checked_source_origin_controls_v1(
     owner: &crate::engine_owner::EngineOwner<Database>,
     key: &[u8],

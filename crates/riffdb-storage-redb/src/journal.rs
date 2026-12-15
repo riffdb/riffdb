@@ -7449,8 +7449,8 @@ fn replay_frames(
 
 fn replay_frames_for_path(
     database: &Database,
-    path: &Path,
-    last_sequence: Option<CommitSequence>,
+    _path: &Path,
+    _last_sequence: Option<CommitSequence>,
     frames: &[JournalFrame],
     locators: &[Option<StubLocator>],
 ) -> Result<(), JournalIoError> {
@@ -7481,19 +7481,6 @@ fn replay_frames_for_path(
     chain
         .finish(&transaction)
         .map_err(|_| JournalIoError::Corrupt)?;
-    if let Some(max_seq) = last_sequence
-        && let Some(derived_path) = crate::derived::checkpoint::derived_path_for_journal_path(path)
-        && derived_path.is_file()
-        && let Ok(derived_db) = redb::Database::open(&derived_path)
-        && let Ok(derived_read) = derived_db.begin_read()
-    {
-        crate::derived::checkpoint::flush_optional_derived_for_recovery(
-            &derived_read,
-            &transaction,
-            max_seq,
-        )
-        .map_err(|_| JournalIoError::Io)?;
-    }
     #[cfg(test)]
     crate::changelog_v3_journal::recovery_crash_edge("staged");
     transaction.commit().map_err(|_| JournalIoError::Io)?;

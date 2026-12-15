@@ -850,14 +850,20 @@ impl RedbOperationalPorts {
                 riffdb_storage_api::ApplicationSequenceAllocator::Exhausted => u64::MAX,
             },
         );
+        let target = fences
+            .durable_application_head
+            .unwrap_or(0)
+            .saturating_sub(retain.get());
+        apply_online_source_closure_pins(
+            &self.shared,
+            &derived.transaction,
+            &holds,
+            prepared.incarnation,
+            target,
+            &mut fences,
+        )?;
         let (limit, binding) = compute_max_permissible_watermark(&fences);
-        if limit.unwrap_or(0) < prepared.last
-            || fences
-                .durable_application_head
-                .unwrap_or(0)
-                .saturating_sub(retain.get())
-                < prepared.last
-        {
+        if limit.unwrap_or(0) < prepared.last || target < prepared.last {
             phases.plan_us = elapsed_us(validating, std::time::Instant::now());
             access.abort()?;
             return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::Fenced(
@@ -883,7 +889,6 @@ impl RedbOperationalPorts {
             access.abort()?;
             return Ok(OnlineRetentionStep::Held(OnlineRetentionHold::RowBoundary));
         }
-        let _ = derived.snapshot_into_checkpoint_cache(&self.shared.projection_checkpoints);
         drop(derived);
         drop(read);
         let submitting = std::time::Instant::now();
@@ -1031,7 +1036,6 @@ impl RedbOperationalPorts {
                 return Err(error);
             }
         };
-        let _ = derived_read.snapshot_into_checkpoint_cache(&self.shared.projection_checkpoints);
         drop(derived_read);
         drop(read);
         let digesting = std::time::Instant::now();
@@ -1112,9 +1116,6 @@ impl RedbOperationalPorts {
                     encode_retention_watermark_v1(&watermark).map_err(crate::error::codec_error)?;
                 meta.insert(META_RETENTION_WATERMARK, encoded.as_bytes())
                     .map_err(precommit_storage_error)?;
-            }
-            if let Some(max_seq) = CommitSequence::new(u64::MAX) {
-                write.flush_shared_projection_checkpoints(&self.shared, max_seq, false)?;
             }
             Ok(())
         })();
@@ -1211,12 +1212,21 @@ fn plan_step(
         .map(|watermark| watermark.watermark_sequence())
         .unwrap_or(0);
     let holds = load_holds(read)?;
-    let fencing = derived.collect_online_retention_fencing_inputs(read, &holds)?;
+    let incarnation = load_history_incarnation(read)?;
+    let mut fencing = derived.collect_online_retention_fencing_inputs(read, &holds)?;
     let head = fencing.durable_application_head.unwrap_or(0);
     let target = head.saturating_sub(retain_sequences.get());
     if current >= target {
         return Ok(Err(OnlineRetentionHold::TargetReached));
     }
+    apply_online_source_closure_pins(
+        shared,
+        &derived.transaction,
+        &holds,
+        incarnation,
+        target,
+        &mut fencing,
+    )?;
     let (max_permissible, binding) = compute_max_permissible_watermark(&fencing);
     let max_permissible = max_permissible.unwrap_or(0);
     if max_permissible <= current {

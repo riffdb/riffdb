@@ -2,8 +2,8 @@
 use super::*;
 use redb::{ReadableTable, WriteTransaction};
 use riffdb_storage_api::{
-    MAX_PROJECTION_SOURCE_ROWS, MAX_PROJECTION_SOURCE_STAGING_BYTES,
-    MAX_PROJECTION_SOURCE_STEP_BYTES, MAX_PROJECTION_SOURCE_STEP_ROWS,
+    MAX_PROJECTION_SOURCE_STAGING_BYTES, MAX_PROJECTION_SOURCE_STEP_BYTES,
+    MAX_PROJECTION_SOURCE_STEP_ROWS,
     proto_codec::{
         encode_projection_source_row_v1, projection_source_row_encode_work_bound_v1,
         projection_source_row_encoded_charge_v1, projection_source_row_max_encoded_bytes_v1,
@@ -329,9 +329,8 @@ impl<'update, 'stage, 'work, 'schema> SourceStageUpdate<'update, 'stage, 'work, 
         Ok(())
     }
 
-    fn admit_mutation(&self, bytes: u64, rows: u32, total: u64) -> Result<(), StorageError> {
-        if rows > MAX_PROJECTION_SOURCE_ROWS
-            || total > MAX_PROJECTION_SOURCE_STAGING_BYTES
+    fn admit_mutation(&self, bytes: u64, _rows: u32, total: u64) -> Result<(), StorageError> {
+        if total > MAX_PROJECTION_SOURCE_STAGING_BYTES
             || self.step_rows >= MAX_PROJECTION_SOURCE_STEP_ROWS
             || self
                 .step_bytes

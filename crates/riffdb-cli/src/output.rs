@@ -1689,6 +1689,10 @@ pub(crate) fn render_health(response: &v1::HealthResponse) -> Terminal {
                         .map(|lineage| lineage.leadership_epoch.to_string()),
                     components: HealthComponents(&health.components),
                     storage_scrub: health.storage_scrub.as_ref().map(StorageScrubDto),
+                    projection_source_findings: (!health.projection_source_findings.is_empty())
+                        .then_some(ProjectionSourceFindingsDto(
+                            &health.projection_source_findings,
+                        )),
                     started_at: TimestampDto(started_at),
                     build: BuildDto(build),
                 },
@@ -3974,6 +3978,8 @@ struct AuthenticatedHealth<'a> {
     components: HealthComponents<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_scrub: Option<StorageScrubDto<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection_source_findings: Option<ProjectionSourceFindingsDto<'a>>,
     started_at: TimestampDto<'a>,
     build: BuildDto<'a>,
 }
@@ -4000,6 +4006,47 @@ impl Serialize for StorageScrubDto<'_> {
                 .and_then(|bytes| riffdb_types::IncidentId::from_bytes(bytes).ok())
                 .ok_or_else(|| S::Error::custom("storage scrub incident"))?;
             map.serialize_entry("incident_id", &incident.to_string())?;
+        }
+        map.end()
+    }
+}
+
+struct ProjectionSourceFindingsDto<'a>(&'a [v1::ProjectionSourceFinding]);
+
+impl Serialize for ProjectionSourceFindingsDto<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for finding in self.0 {
+            seq.serialize_element(&ProjectionSourceFindingDto(finding))?;
+        }
+        seq.end()
+    }
+}
+
+struct ProjectionSourceFindingDto<'a>(&'a v1::ProjectionSourceFinding);
+
+impl Serialize for ProjectionSourceFindingDto<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let kind = match v1::ProjectionSourceFindingKind::try_from(self.0.kind) {
+            Ok(v1::ProjectionSourceFindingKind::SelectedSourceBudgetExceeded) => {
+                "selected_source_budget_exceeded"
+            }
+            Ok(v1::ProjectionSourceFindingKind::TotalSourceTableBudgetExceeded) => {
+                "total_source_table_budget_exceeded"
+            }
+            Ok(v1::ProjectionSourceFindingKind::SourceUnavailable) => "source_unavailable",
+            _ => return Err(S::Error::custom("projection source finding kind")),
+        };
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("contract_lineage", &self.0.contract_lineage)?;
+        map.serialize_entry("projection_id", &self.0.projection_id)?;
+        map.serialize_entry(
+            "projection_plan_hash",
+            &LowerHex(&self.0.projection_plan_hash),
+        )?;
+        map.serialize_entry("kind", kind)?;
+        if self.0.budget_limit_bytes > 0 {
+            map.serialize_entry("budget_limit_bytes", &self.0.budget_limit_bytes.to_string())?;
         }
         map.end()
     }
@@ -5876,6 +5923,7 @@ mod tests {
                 build: Some(build(&value["build"])),
                 history_incarnation: optional_u64_string(value, "history_incarnation").unwrap_or(1),
                 storage_scrub: None,
+                projection_source_findings: Vec::new(),
             })
         };
         v1::HealthResponse {

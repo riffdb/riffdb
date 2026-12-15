@@ -246,6 +246,7 @@ impl OriginContextCellV1 {
             .map(|context| (context.value.original_origin, context.value.lineage))
             .ok_or_else(corrupt)
     }
+    #[cfg(any(test, feature = "projection-source-driver"))]
     pub(super) fn checked_origin_reference(
         &self,
         key: &[u8],

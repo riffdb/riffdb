@@ -741,10 +741,13 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         // carried follower hold advances, source-only rows, in the same
         // transaction before its lifecycle record; its one durable commit
         // and its Source absence are unchanged.
+        // Renewed for WP-991 (ADR-0392 decision 6): removed the obsolete
+        // cache-copy projection checkpoint flush; its one durable commit and
+        // its Source absence are unchanged.
         "store_graceful_close.rs",
         "write_final_clean_close_lifecycle_after_barrier",
         1,
-        &["6de72c497468fb2de190424092e52269d700c0f95fd0816c002d53f684c35d16"],
+        &["e94efc10fa296475b684d225509f878c2532c5d30682ddddcc6949ce5cf44d0e"],
     ),
     (
         "validated_prefix.rs",
@@ -839,8 +842,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // `deferred` and advances the `META` fold watermark to the materialized
         // head, and deferring locator reads probe only `stage.staged_point`
         // before merging over the begin root; no source-table recipe changed.
+        // Renewed for WP-991 (ADR-0392 decision 6): deleted the obsolete
+        // cache-copy projection checkpoint flush helpers; no source-table
+        // recipe changed.
         "changelog_v3_write.rs",
-        "a35935c024a540e8f4af41bdd8a22fb4d61b8db33fc2d16761a9c08c9729ee03",
+        "5b54dd7ddc47c5f650eb1e80c07487e32ae9978de235dbc097a97bf79d9ba4fd",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -867,8 +873,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // write transaction or table open, so the argument is unchanged.
         // Renewed for WP-1014 (ADR-0419): imports `redb::ReadableTable as _`;
         // no table recipe changed.
+        // Renewed for WP-991 (ADR-0392): gated two read-only source origin
+        // helpers behind `#[cfg(any(test, feature = "projection-source-driver"))]`;
+        // no table recipe changed.
         "native_source_fresh.rs",
-        "323df72fcd15d1b406b60a239b09734306a29a833c7bb85a2e9484d40bf71557",
+        "3a8c7d741b0dc4ad3c99f231b630b81f09907f065befc989255b6b992848d869",
     ),
     (
         "source_usage_fresh.rs",
@@ -1021,8 +1030,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // crate-private provider visitor re-export and V4 journal extent
         // wiring use existing read-only tables and captured overlays.
         // The Source-absence and Fresh-guard arguments continue to apply.
+        // Renewed for WP-991 (ADR-0392 decision 6): replaced in-memory
+        // `projection_checkpoints` map and checkpoint flush with `source_pins`
+        // and `retention_rollover_demand`; no source-table write recipe added.
         "store.rs",
-        "d77b38450f4ed56970748591b8f9d6aad6b5cc42954c296302731bdc63480f0c",
+        "f006903b548259add8169bf83cccf90947e86af668be4feaf79f268d30b5712a",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
@@ -1068,8 +1080,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for ADR-0420 Amendment 5: the close barrier folds every
         // deferred row through the pinned fold writer before the lifecycle
         // record; no table recipe here changed.
+        // Renewed for WP-991 (ADR-0392 decision 6): deleted the obsolete
+        // cache-copy projection checkpoint flush; no table recipe changed.
         "store_graceful_close.rs",
-        "5cc4fbd9b4ef46c8633c6d05482dc2dec1453c43479ac04010311a1178b649b0",
+        "d166b8ce57c87e23c8f77f03ab14700a00f468ac29e74166d6c012913286ffb2",
     ),
     (
         // Renewed for WP-1014 (ADR-0419): `std::convert::identity` drops the

@@ -820,8 +820,10 @@ fn root_namespace(
 }
 #[path = "changelog_v3_roots/ordinary.rs"]
 mod ordinary;
+#[cfg(any(test, feature = "projection-source-driver"))]
 #[path = "changelog_v3_roots/source_native.rs"]
 mod source_native;
+#[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) use source_native::read_native_source_roots;
 
 fn validate_root_evidence(

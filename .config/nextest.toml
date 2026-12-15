@@ -262,6 +262,15 @@ threads-required = 4
 filter = 'binary_id(=riffdb-testkit-server::multi_node_endurance) & test(=multi_node_endurance_validator_rejects_every_failure_class)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# ADR-0392 WP-991 daemon proofs: one seals a 16 MiB Standard extent and rebuilds
+# after prune (~165 s); the other publishes >65,536 projection groups in 515 bounded
+# 128-row steps under 5% duty-cycle pacing and rebuilds after prune (~245 s).
+filter = 'binary_id(=riffdb-server::projection_sources_v3) & (test(=a_removed_sidecar_is_rebuilt_from_the_authoritative_source_after_a_prune) | test(=a_source_above_one_seed_publishes_and_seeds_in_bounded_steps))'
+threads-required = "num-test-threads"
+priority = 100
+slow-timeout = { period = "30s", terminate-after = 14, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"

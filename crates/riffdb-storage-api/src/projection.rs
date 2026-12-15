@@ -2397,6 +2397,50 @@ pub enum ProjectionRecoveryValidationResultV1 {
 }
 
 /// Specialized synchronous projection recovery repository.
+/// One bounded page of canonical source rows for a verified generation source base
+/// (`ADR-0324` D14, `ADR-0392` D3/D5).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectionSourceSeedRowPageV1 {
+    /// Decoded projection state rows stamped with the target generation, in
+    /// strict canonical key order.
+    pub rows: Vec<StoredProjectionStateV1>,
+    /// Last raw source row key in this page, used as the opaque cursor for the next page.
+    pub last_raw_key: Option<Vec<u8>>,
+    /// True when no further rows remain for the source object.
+    pub complete: bool,
+}
+
+impl ProjectionSourceSeedRowPageV1 {
+    /// Empty completed page.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            last_raw_key: None,
+            complete: true,
+        }
+    }
+}
+
+/// Result of attempting to seed a candidate generation at `BeforeFirst` from
+/// the projection identity's selected published authoritative source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProjectionSeedResult {
+    /// Candidate generation was seeded in bounded pages and atomically bound
+    /// to its `GenerationSourceBaseV1` at `applied_through`.
+    Seeded {
+        /// Updated control post-image with candidate frontier at `applied_through`.
+        control: StoredProjectionControlV1,
+        /// Authoritative source frontier bound to this generation.
+        applied_through: CommitSequence,
+    },
+    /// No selected published authoritative source exists for this identity.
+    NoSource,
+    /// Control changed concurrently before the seed committed.
+    StateChanged,
+}
+
+/// Bounded read-only projection recovery validation port.
 pub trait ProjectionRecoveryRepository {
     /// Enumerates complete projection controls in bounded physical-key order.
     fn scan_projection_controls(
@@ -2411,15 +2455,71 @@ pub trait ProjectionRecoveryRepository {
         request: &ProjectionRecoveryValidationRequestV1,
     ) -> Result<ProjectionRecoveryValidationResultV1, StorageError>;
 
-    /// Reads an optional checkpointed recovery base `(checkpoint_frontier, base_rows)`
-    /// for `schema` and `generation` when a prefix of history up to `checkpoint_frontier`
-    /// is covered by a durable checkpoint.
-    fn read_projection_recovery_checkpoint(
+    /// Reads and verifies the persisted `GenerationSourceBaseV1` for `(schema, generation)`.
+    ///
+    /// Returns `Ok(None)` when `generation` is unseeded (`BeforeFirst` base).
+    /// Returns `Err(StorageErrorKind::HistoryPruned)` if `generation` has a
+    /// persisted base whose authoritative source object is absent or already
+    /// collecting/removed (closure lost -> D20 rebuild).
+    /// Returns `Err(StorageErrorKind::CorruptData)` if the authoritative source
+    /// object or its row-root integrity check fails (authoritative corruption).
+    fn read_generation_source_base(
         &self,
         _schema: &CheckedProjectionSchema,
         _generation: ProjectionGeneration,
-    ) -> Result<Option<(CommitSequence, Vec<StoredProjectionStateV1>)>, StorageError> {
+    ) -> Result<Option<crate::GenerationSourceBaseV1>, StorageError> {
         Ok(None)
+    }
+
+    /// Reads only the persisted `applied_through` frontier of `GenerationSourceBaseV1`
+    /// from derived metadata without re-verifying the authoritative source rows.
+    /// Used by the periodic rollover poll (`ADR-0324` D17/D18); startup validation
+    /// and seeding always use `read_generation_source_base` for full D14 verification.
+    fn read_generation_source_base_frontier(
+        &self,
+        _schema: &CheckedProjectionSchema,
+        _generation: ProjectionGeneration,
+    ) -> Result<Option<CommitSequence>, StorageError> {
+        Ok(None)
+    }
+
+    /// Looks up one group row from the authoritative source object bound to
+    /// `(schema, generation)` (used during D14 tail replay without loading the
+    /// full source into RAM).
+    fn read_generation_source_row(
+        &self,
+        _schema: &CheckedProjectionSchema,
+        _generation: ProjectionGeneration,
+        _key: &ProjectionGroupKey,
+    ) -> Result<Option<StoredProjectionStateV1>, StorageError> {
+        Ok(None)
+    }
+
+    /// Scans one bounded page (<= 128 rows / <= 4 MiB) of rows from the
+    /// authoritative source object bound to `(schema, generation)` in canonical
+    /// group order strictly after `after_raw_key`.
+    fn scan_generation_source_rows_page(
+        &self,
+        _schema: &CheckedProjectionSchema,
+        _generation: ProjectionGeneration,
+        _after_raw_key: Option<&[u8]>,
+    ) -> Result<ProjectionSourceSeedRowPageV1, StorageError> {
+        Ok(ProjectionSourceSeedRowPageV1::empty())
+    }
+
+    /// Reads the `applied_through` frontier of the currently selected published
+    /// authoritative source for `identity`, if one exists.
+    fn read_selected_source_applied_through(
+        &self,
+        _identity: &ProjectionIdentity,
+    ) -> Result<Option<CommitSequence>, StorageError> {
+        Ok(None)
+    }
+
+    /// Returns the retention rollover demand sequence (if online retention
+    /// needs generations to roll over onto newer published sources past this sequence).
+    fn retention_rollover_demand(&self) -> u64 {
+        0
     }
 }
 
@@ -2513,8 +2613,8 @@ enum ProjectionControlEvaluationV1<'a> {
 // A real caller must still own selected Published acquisition, the complete
 // canonical seed stream, original ledger and transaction-current CAS/commit.
 // This function supplies no such owner, mutation permission or completion.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn evaluate_projection_source_seed_control(
+#[doc(hidden)]
+pub fn evaluate_projection_source_seed_control(
     current: Option<&StoredProjectionControlV1>,
     expected: &StoredProjectionControlV1,
     selected: &crate::ProjectionSourceRootV1,
@@ -2879,6 +2979,27 @@ pub trait ProjectionMutationRepository {
         &mut self,
         operation: ProjectionControlOperation,
     ) -> Result<ProjectionControlResult, StorageError>;
+
+    /// Seeds `expected`'s `BeforeFirst` candidate generation in bounded pages
+    /// from the projection identity's selected published authoritative source
+    /// and atomically binds `GenerationSourceBaseV1` + updated control (D12).
+    fn seed_candidate_from_authoritative_source(
+        &mut self,
+        _schema: &CheckedProjectionSchema,
+        _expected: &StoredProjectionControlV1,
+    ) -> Result<ProjectionSeedResult, StorageError> {
+        Ok(ProjectionSeedResult::NoSource)
+    }
+
+    /// Boundedly deletes rows, markers, and `BASES` entries belonging to
+    /// retired generations of `identity` (`!= published` and `!= candidate`, D16/D17).
+    /// Returns `Ok(true)` when no retired generation bytes remain.
+    fn collect_retired_projection_generations(
+        &mut self,
+        _identity: &ProjectionIdentity,
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
 }
 
 /// Least-authority projection query and status read port.

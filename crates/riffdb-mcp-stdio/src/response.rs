@@ -3525,6 +3525,7 @@ mod tests {
                     }),
                     history_incarnation: 1,
                     storage_scrub: None,
+                    projection_source_findings: Vec::new(),
                 },
             )),
             database_alias: "ea".to_owned(),

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use riffdb_storage_api::RetentionFenceBinding;
 
-const BINDINGS: [RetentionFenceBinding; 9] = [
+const BINDINGS: [RetentionFenceBinding; 10] = [
     RetentionFenceBinding::DurableApplicationHead,
     RetentionFenceBinding::ProjectionDurableFrontier,
     RetentionFenceBinding::OperatorHold,
@@ -15,6 +15,7 @@ const BINDINGS: [RetentionFenceBinding; 9] = [
     RetentionFenceBinding::ConsumerLowWater,
     RetentionFenceBinding::FollowerLowWater,
     RetentionFenceBinding::SourcePrefixClosure,
+    RetentionFenceBinding::ProjectionSourceClosure,
     RetentionFenceBinding::Unbounded,
 ];
 
@@ -30,6 +31,7 @@ const fn pinned(binding: RetentionFenceBinding) -> &'static str {
         RetentionFenceBinding::ConsumerLowWater => "ConsumerLowWater",
         RetentionFenceBinding::FollowerLowWater => "FollowerLowWater",
         RetentionFenceBinding::SourcePrefixClosure => "SourcePrefixClosure",
+        RetentionFenceBinding::ProjectionSourceClosure => "ProjectionSourceClosure",
         RetentionFenceBinding::Unbounded => "Unbounded",
     }
 }

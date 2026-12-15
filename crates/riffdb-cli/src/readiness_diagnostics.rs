@@ -278,6 +278,7 @@ mod tests {
             result: Some(v1::health_response::Result::Authenticated(
                 v1::AuthenticatedHealth {
                     database_lineage: None,
+                    projection_source_findings: Vec::new(),
                     status: v1::HealthStatus::NotReady as i32,
                     components: vec![
                         v1::HealthComponent {

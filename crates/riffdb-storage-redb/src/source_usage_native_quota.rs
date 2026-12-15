@@ -525,9 +525,8 @@ fn allocation_candidate(
         return Err(limit());
     }
     // Numeric full-object and metadata limits remain the existing public limits.
-    if object.descriptor().row_count() > riffdb_storage_api::MAX_PROJECTION_SOURCE_ROWS
-        || add(object.descriptor().canonical_row_bytes(), object_bytes)?
-            > riffdb_storage_api::MAX_PROJECTION_SOURCE_OBJECT_BYTES
+    if add(object.descriptor().canonical_row_bytes(), object_bytes)?
+        > riffdb_storage_api::MAX_PROJECTION_SOURCE_OBJECT_BYTES
         || add(add(future_root, maximum_maintenance)?, allocator)?
             > 3 * riffdb_storage_api::MAX_PROJECTION_SOURCE_CONTROL_BYTES as u64
     {

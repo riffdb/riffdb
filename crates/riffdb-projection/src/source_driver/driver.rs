@@ -7,9 +7,9 @@ use crate::{
     projection_source_row_preimage_bytes_v1, projection_source_row_scratch_bytes_v1,
 };
 use riffdb_storage_api::{
-    ChangelogHistoryStateV3, EncodedPageItem, MAX_PROJECTION_SOURCE_OBJECT_BYTES,
-    MAX_PROJECTION_SOURCE_ROWS, NativeCatalogOriginReferenceV1, ProjectionSourceDescriptorV1,
-    ProjectionSourceRootV1, StorageValueError,
+    ChangelogHistoryStateV3, EncodedPageItem, NativeCatalogOriginReferenceV1,
+    ProjectionSourceBudgetKind, ProjectionSourceDescriptorV1, ProjectionSourceRootV1,
+    StorageValueError,
 };
 use riffdb_types::{
     CommitSequence, ContentDigest, ProjectionSourceLocatorV1, owned_allocation_capacity_bound_v1,
@@ -107,6 +107,7 @@ pub(super) struct SourceCapturedMetadata {
     pub(super) locator: ProjectionSourceLocatorV1,
     pub(super) origin: NativeCatalogOriginReferenceV1,
     pub(super) frontier: CommitSequence,
+    pub(super) prior_applied_through: Option<CommitSequence>,
 }
 impl<'session, B: SourceCheckpointDriverBackend> SourceCheckpointSession<'session, B> {
     /// Called only by the concrete backend's closed factory after engine/pin,
@@ -124,12 +125,33 @@ impl<'session, B: SourceCheckpointDriverBackend> SourceCheckpointSession<'sessio
             NativeCatalogOriginReferenceV1,
         ),
     ) -> Result<Self, SourceDriverError> {
+        Self::attach_with_prior(actual, input, stages, plan, native, captured, None)
+    }
+
+    /// Attaches a native session optionally starting incrementally after a
+    /// verified prior published source at `prior_applied_through` (ADR-0392 D2).
+    pub fn attach_with_prior(
+        actual: &'session B::Brand,
+        input: &'session mut B::Input,
+        stages: &'session mut B::Factory,
+        plan: &'session SourceDriverPlan<'session>,
+        native: B::MaintenancePort<'session>,
+        captured: (
+            ChangelogHistoryStateV3,
+            ProjectionSourceLocatorV1,
+            NativeCatalogOriginReferenceV1,
+        ),
+        prior_applied_through: Option<CommitSequence>,
+    ) -> Result<Self, SourceDriverError> {
         let (history, locator, origin) = captured;
         let frontier = history
             .tail()
             .frontier()
             .application()
             .ok_or(SourceDriverError::SourceUnavailable)?;
+        if prior_applied_through.is_some_and(|prior| prior > frontier) {
+            return Err(SourceDriverError::InputChanged);
+        }
         if history.lineage().database_id() != locator.database_id()
             || history.lineage().history_incarnation() != locator.allocation_history_incarnation()
         {
@@ -146,6 +168,7 @@ impl<'session, B: SourceCheckpointDriverBackend> SourceCheckpointSession<'sessio
                 locator,
                 origin,
                 frontier,
+                prior_applied_through,
             },
         })
     }
@@ -372,7 +395,10 @@ where
         brand: stage_brand,
         mut stage,
     } = session;
-    let mut expected = Some(CommitSequence::first());
+    let mut expected = match metadata.prior_applied_through {
+        None => Some(CommitSequence::first()),
+        Some(base) => base.checked_next(),
+    };
     loop {
         let response = B::read_command(
             input,
@@ -548,11 +574,15 @@ where
             native_bytes = native_bytes
                 .checked_add(native)
                 .ok_or(SourceDriverError::InputChanged)?;
-            if rows > MAX_PROJECTION_SOURCE_ROWS
-                || native_bytes > MAX_PROJECTION_SOURCE_OBJECT_BYTES
-                || semantic_bytes > MAX_PROJECTION_SOURCE_OBJECT_BYTES
-            {
-                return Err(SourceDriverError::SourceUnavailable);
+            if native_bytes > riffdb_storage_api::effective_projection_selected_source_bytes() {
+                return Err(SourceDriverError::BudgetExceeded(
+                    ProjectionSourceBudgetKind::SelectedSourceBytes,
+                ));
+            }
+            if semantic_bytes > riffdb_storage_api::effective_projection_source_table_bytes() {
+                return Err(SourceDriverError::BudgetExceeded(
+                    ProjectionSourceBudgetKind::TotalSourceTableBytes,
+                ));
             }
         }
     }

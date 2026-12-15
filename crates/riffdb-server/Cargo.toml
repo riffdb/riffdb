@@ -91,7 +91,7 @@ riffdb-query-module = { version = "0.2.5", path = "../riffdb-query-module", defa
 riffdb-replication = { version = "0.2.5", path = "../riffdb-replication", default-features = false }
 riffdb-service = { version = "0.2.5", path = "../riffdb-service", default-features = false }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false }
-riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false }
+riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false, features = ["projection-source-driver"] }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 rustls-pki-types = { version = "=1.15.1", default-features = false, features = ["std"] }
 rustls-webpki = { version = "=0.103.16", default-features = false, features = ["std"] }
@@ -286,14 +286,14 @@ name = "riffdbd-online-cutover-fixture"
 path = "tests/fixtures/online_cutover_daemon.rs"
 required-features = ["test-fixtures"]
 
-[[bin]]
-name = "riffdbd-projection-checkpoint-fixture"
-path = "tests/fixtures/projection_checkpoint_daemon.rs"
-required-features = ["test-fixtures"]
-
 [[test]]
 name = "projection_validation_retention"
 path = "../../tests/projection_validation_retention.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "projection_sources_v3"
+path = "../../tests/projection_sources_v3.rs"
 required-features = ["test-fixtures"]
 
 [[test]]

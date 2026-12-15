@@ -139,6 +139,26 @@ message HealthDatabaseLineage {
   uint64 leadership_epoch = 2;
 }
 
+// ADR-0392 Decisions 3 and 7: closed typed findings for authoritative
+// projection sources whose publication exceeded a fixed charge budget or whose
+// source object is unavailable after retention pruning. Retention stays held
+// whenever a finding is present.
+enum ProjectionSourceFindingKind {
+  PROJECTION_SOURCE_FINDING_KIND_UNSPECIFIED = 0;
+  PROJECTION_SOURCE_FINDING_KIND_SELECTED_SOURCE_BUDGET_EXCEEDED = 1;
+  PROJECTION_SOURCE_FINDING_KIND_TOTAL_SOURCE_TABLE_BUDGET_EXCEEDED = 2;
+  PROJECTION_SOURCE_FINDING_KIND_SOURCE_UNAVAILABLE = 3;
+}
+
+message ProjectionSourceFinding {
+  string contract_lineage = 1;
+  uint32 projection_id = 2;
+  bytes projection_plan_hash = 3;
+  ProjectionSourceFindingKind kind = 4;
+  // Fixed byte ceiling of the exceeded charge budget; zero for SOURCE_UNAVAILABLE.
+  uint64 budget_limit_bytes = 5;
+}
+
 message AuthenticatedHealth {
   HealthStatus status = 1;
   optional uint64 active_contract_version = 2;
@@ -156,6 +176,10 @@ message AuthenticatedHealth {
   // Present as a pair from the checked local history observation. These
   // fields identify the observed lineage and confer no replication authority.
   HealthDatabaseLineage database_lineage = 9;
+  // ADR-0392 Decisions 3 and 7: bounded (at most 64) typed findings for
+  // authoritative projection sources that exceeded a fixed charge budget or
+  // are unavailable after retention pruning.
+  repeated ProjectionSourceFinding projection_source_findings = 10;
 }
 
 message HealthResponse {

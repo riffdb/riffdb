@@ -3,7 +3,7 @@
 //! Generic backends cannot convert their invariant instructions to the actual
 //! native backend, obtain its private instance brand, or mint its confirmation.
 use crate::ProjectionEvaluationError;
-use riffdb_storage_api::StorageError;
+use riffdb_storage_api::{ProjectionSourceBudgetKind, StorageError};
 
 mod complete_input;
 mod driver;
@@ -45,6 +45,8 @@ pub enum SourceDriverError {
     InputChanged,
     /// Exact end was asserted before the complete pinned application prefix.
     IncompleteInput,
+    /// Source exceeds a fixed database source charge budget (ADR-0392 D3).
+    BudgetExceeded(ProjectionSourceBudgetKind),
     /// Native bounded physical operation failed.
     Storage(StorageError),
     /// Existing complete-command projection interpretation refused.
@@ -57,6 +59,14 @@ impl std::fmt::Display for SourceDriverError {
             Self::ForeignCustody => "source custody mismatch",
             Self::InputChanged => "source input changed",
             Self::IncompleteInput => "source input incomplete",
+            Self::BudgetExceeded(budget) => match budget {
+                ProjectionSourceBudgetKind::SelectedSourceBytes => {
+                    "source exceeds selected_source_bytes budget"
+                }
+                ProjectionSourceBudgetKind::TotalSourceTableBytes => {
+                    "source exceeds total_source_table_bytes budget"
+                }
+            },
             Self::Storage(_) => "source storage unavailable",
             Self::Evaluation(_) => "source projection evaluation refused",
         })

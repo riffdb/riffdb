@@ -266,10 +266,12 @@ pub enum OnlineRetentionTelemetryFence {
     Unbounded = 8,
     /// An actual Source worker retains its captured history prefix (`source_prefix_closure`).
     SourcePrefixClosure = 9,
+    /// Authoritative projection source closure (`projection_source_closure`).
+    ProjectionSourceClosure = 10,
 }
 
 impl OnlineRetentionTelemetryFence {
-    /// Returns the numeric gauge code (`0..=9`).
+    /// Returns the numeric gauge code (`0..=10`).
     #[must_use]
     pub const fn code(self) -> u64 {
         self as u64
@@ -288,6 +290,7 @@ impl OnlineRetentionTelemetryFence {
             7 => Self::FollowerLowWater,
             8 => Self::Unbounded,
             9 => Self::SourcePrefixClosure,
+            10 => Self::ProjectionSourceClosure,
             _ => Self::None,
         }
     }
@@ -306,6 +309,7 @@ impl OnlineRetentionTelemetryFence {
             Self::FollowerLowWater => "follower_low_water",
             Self::Unbounded => "unbounded",
             Self::SourcePrefixClosure => "source_prefix_closure",
+            Self::ProjectionSourceClosure => "projection_source_closure",
         }
     }
 }

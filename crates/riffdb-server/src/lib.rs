@@ -81,8 +81,6 @@ mod port_driver;
 mod prepared_cutover_hold;
 mod process_graph;
 mod projection_adapter;
-#[cfg(feature = "test-fixtures")]
-mod projection_checkpoint_probe;
 mod projection_read_source;
 mod projection_worker;
 mod promotion_admission;
@@ -118,6 +116,7 @@ mod server_generation;
 mod shutdown_census;
 #[cfg(test)]
 mod source_task_scaffold;
+mod source_worker;
 mod startup;
 mod startup_census;
 mod storage;
@@ -175,10 +174,6 @@ pub mod test_fixtures {
     pub use crate::notifications::install_commit_notification_read_probe;
     pub use crate::online_cutover_probe::{
         OnlineCutoverTestPoint, credit_cutover_park, install_online_cutover_probe,
-    };
-    pub use crate::projection_checkpoint_probe::{
-        ProjectionCheckpointRead, ProjectionProbeRetentionStep, ProjectionValidationEvent,
-        install_projection_checkpoint_read_probe, install_projection_validation_probe,
     };
 
     /// Configures the fixture daemon's control plane from its environment

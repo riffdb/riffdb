@@ -107,7 +107,18 @@ fn a_prune_failing_after_a_committed_sub_range_reports_history_pruned() {
     let database = root.path().join("database.redb");
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(2, [0x43; 10]).expect("database ID");
-    riffdb_storage_redb::prunable_history_store_fixture(&database, database_id, 3)
+    let compiled = riffdb_contract_compiler::compile_contract_source(
+        "contract CheckpointHistory version 1 { event Ping { id: uuid } }",
+    )
+    .expect("compile minimal zero-projection contract");
+    let bundle = riffdb_storage_api::StoredContractBundleV1::new(
+        compiled.lineage().clone(),
+        compiled.contract_version(),
+        compiled.bundle_hash(),
+        compiled.canonical_bytes().to_vec(),
+    )
+    .expect("stored contract bundle");
+    riffdb_storage_redb::prunable_history_store_fixture(&database, database_id, 3, bundle)
         .expect("plant three prunable commands");
 
     let (exit, json) = riffdb_cli::test_fixtures::retention_prune_with_test_controller(

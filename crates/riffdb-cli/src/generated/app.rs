@@ -22391,6 +22391,7 @@ query GetDocument(
                         promotion_receipt: None,
                     }],
                     storage_scrub: None,
+                    projection_source_findings: Vec::new(),
                     started_at: Some(v1::Timestamp {
                         seconds: 1_700_000_000,
                         nanos: 0,

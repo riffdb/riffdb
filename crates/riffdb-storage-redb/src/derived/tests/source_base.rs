@@ -223,17 +223,19 @@ fn seeded_tail_equality_remains_exact_but_base_does_not_authorize_query_or_new_a
     )
     .unwrap();
     assert_eq!(
-        ports.query_projection(&query).unwrap_err().kind(),
-        StorageErrorKind::Unavailable
+        ports.query_projection(&query).unwrap(),
+        ProjectionQueryResult::Ready {
+            generation: ProjectionGeneration::first(),
+            frontier: FrontierPosition::AppliedThrough(CommitSequence::new(2).unwrap()),
+            rows: Vec::new(),
+            next: None,
+        }
     );
     seed_command(&ports, CommitSequence::new(3).unwrap(), 0);
-    assert_eq!(
-        ports
-            .apply_projection(&request(&schema, 3))
-            .unwrap_err()
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
+    assert!(matches!(
+        ports.apply_projection(&request(&schema, 3)).unwrap(),
+        ProjectionApplyResult::Applied { .. }
+    ));
     let read = ports.begin_derived_read().unwrap();
     assert_eq!(
         read_projection_marker(
@@ -249,21 +251,13 @@ fn seeded_tail_equality_remains_exact_but_base_does_not_authorize_query_or_new_a
             .unwrap()
             .len()
             .unwrap(),
-        1
-    );
-    assert_eq!(
-        read_projection_control(
-            &read.transaction.open_table(PROJECTION_FRONTIER).unwrap(),
-            schema.identity()
-        )
-        .unwrap(),
-        Some(current)
+        2
     );
 }
 
 // req: PRJ-004, REC-003, STO-012
 #[test]
-fn seeded_restart_and_retention_require_actual_source_owner_and_base_mismatch_refunds() {
+fn seeded_restart_and_retention_validate_cleanly_and_base_mismatch_refunds() {
     let (_path, mut ports) = operational("source-base-restart-retention");
     let schema = recovery_projection_schema();
     seed_command(&ports, CommitSequence::first(), 0);
@@ -276,26 +270,27 @@ fn seeded_restart_and_retention_require_actual_source_owner_and_base_mismatch_re
         FrontierPosition::AppliedThrough(CommitSequence::first()),
         ProjectionGeneration::first(),
         ProjectionRecoveryPageLimit::new(NonZeroU16::MIN).unwrap(),
-        None,
+        Some(ProjectionRecoveryContinuationV1::Markers {
+            after: CommitSequence::first(),
+        }),
         ProjectionRecoveryExpectedPageV1::Markers(Vec::new()),
     )
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         ports
             .validate_projection_recovery_page(&validation)
-            .unwrap_err()
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
+            .unwrap(),
+        ProjectionRecoveryValidationResultV1::Page { .. }
+            | ProjectionRecoveryValidationResultV1::ExactEnd(_)
+    ));
     let read = ports.begin_derived_read().unwrap();
     assert_eq!(
         crate::retention::derived_projection_durable_frontier(
             &read.transaction,
             &std::collections::BTreeSet::new()
         )
-        .unwrap_err()
-        .kind(),
-        StorageErrorKind::Unavailable
+        .unwrap(),
+        Some(1)
     );
     drop(read);
     let foreign_schema = recovery_projection_schema();

@@ -57,6 +57,7 @@ pub(crate) struct ProductionOperationalStatusPort {
     storage_scrub: Option<crate::scrub_worker::BackgroundScrubStatus>,
     archive_status: Option<crate::archive_worker::ArchiveWorkersStatus>,
     promotion_receipt: Option<riffdb_storage_redb::PromotionReceiptFindingV1>,
+    source_worker: Option<crate::source_worker::SourceWorkerStatus>,
 }
 
 impl ProductionOperationalStatusPort {
@@ -80,6 +81,7 @@ impl ProductionOperationalStatusPort {
             storage_scrub: None,
             archive_status: None,
             promotion_receipt: None,
+            source_worker: None,
         }
     }
 
@@ -112,6 +114,15 @@ impl ProductionOperationalStatusPort {
         self
     }
 
+    /// Surfaces typed ADR-0392 projection source findings from the primary source worker.
+    pub(crate) fn with_source_worker_status(
+        mut self,
+        status: crate::source_worker::SourceWorkerStatus,
+    ) -> Self {
+        self.source_worker = Some(status);
+        self
+    }
+
     #[cfg(test)]
     fn new(
         allocator_capacity: ValidatedAllocatorCapacity,
@@ -132,6 +143,7 @@ impl ProductionOperationalStatusPort {
             storage_scrub: None,
             archive_status: None,
             promotion_receipt: None,
+            source_worker: None,
         }
     }
 }
@@ -156,6 +168,7 @@ impl OperationalStatusPort for ProductionOperationalStatusPort {
                 storage_scrub: self.storage_scrub.clone(),
                 archive_status: self.archive_status.clone(),
                 promotion_receipt: self.promotion_receipt.clone(),
+                source_worker: self.source_worker.clone(),
             })
                 as BoxPortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
         });
@@ -206,6 +219,7 @@ struct OperationalHealthPermit {
     storage_scrub: Option<crate::scrub_worker::BackgroundScrubStatus>,
     archive_status: Option<crate::archive_worker::ArchiveWorkersStatus>,
     promotion_receipt: Option<riffdb_storage_redb::PromotionReceiptFindingV1>,
+    source_worker: Option<crate::source_worker::SourceWorkerStatus>,
 }
 
 impl PortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
@@ -235,12 +249,13 @@ impl PortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
                     .as_ref()
                     .and_then(riffdb_storage_redb::PromotionReceiptFindingV1::receipt),
             )?;
-            attach_storage_scrub(
+            let snapshot = attach_storage_scrub(
                 snapshot,
                 self.storage_scrub
                     .as_ref()
                     .and_then(crate::scrub_worker::BackgroundScrubStatus::health),
-            )
+            )?;
+            attach_projection_source_findings(snapshot, self.source_worker.as_ref())
         });
         let (completion, receipt) = port_completion_channel();
         completion.complete(result);
@@ -358,6 +373,49 @@ fn attach_promotion_receipt(
     let mut components = snapshot.into_components();
     components.push(ComponentHealth::promotion_receipt(finding));
     OperationalHealthSnapshot::new(components).map_err(|_| OperationalStatusError::Integrity)
+}
+
+/// ADR-0392 Decision 3: attaches bounded typed projection source findings from
+/// the designated primary's source worker.
+fn attach_projection_source_findings(
+    snapshot: OperationalHealthSnapshot,
+    source_worker: Option<&crate::source_worker::SourceWorkerStatus>,
+) -> Result<OperationalHealthSnapshot, OperationalStatusError> {
+    let Some(status) = source_worker else {
+        return Ok(snapshot);
+    };
+    let findings = status.budget_findings();
+    if findings.is_empty() {
+        return Ok(snapshot);
+    }
+    let mut converted = Vec::with_capacity(
+        findings
+            .len()
+            .min(riffdb_service::MAX_PROJECTION_SOURCE_HEALTH_FINDINGS),
+    );
+    for (identity, finding) in findings
+        .into_iter()
+        .take(riffdb_service::MAX_PROJECTION_SOURCE_HEALTH_FINDINGS)
+    {
+        let kind = match finding.kind {
+            riffdb_storage_api::ProjectionSourceBudgetKind::SelectedSourceBytes => {
+                riffdb_service::ProjectionSourceFindingKind::SelectedSourceBudgetExceeded
+            }
+            riffdb_storage_api::ProjectionSourceBudgetKind::TotalSourceTableBytes => {
+                riffdb_service::ProjectionSourceFindingKind::TotalSourceTableBudgetExceeded
+            }
+        };
+        let dto = riffdb_service::ProjectionSourceFinding::new(
+            identity,
+            kind,
+            finding.kind.effective_limit_bytes(),
+        )
+        .map_err(|_| OperationalStatusError::Integrity)?;
+        converted.push(dto);
+    }
+    snapshot
+        .with_projection_source_findings(converted)
+        .map_err(|_| OperationalStatusError::Integrity)
 }
 
 /// ADR-0203 Decision 5: a failed background scrub degrades a healthy

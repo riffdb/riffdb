@@ -1,0 +1,64 @@
+{
+  "schema": "riffdb.wp-991-source-publication-interference/v1",
+  "method": {
+    "design": "counterbalanced_abba_idle_vs_active_publication",
+    "clients": 8,
+    "duration_secs": 5,
+    "warmup_secs": 1,
+    "pacing_duty_cycle_percent": 5
+  },
+  "host": {
+    "logical_cpus": 32,
+    "cpu_model": "AMD Ryzen 9 7950X 16-Core Processor",
+    "os": "linux",
+    "arch": "x86_64"
+  },
+  "profiles": {
+    "standard": {
+      "order": ["idle", "active", "active", "idle"],
+      "clients": 8,
+      "duration_secs": 5,
+      "cells": [
+        {"arm":"idle","rep":1,"commands_committed":30544,"duration_secs":5,"throughput_ops_s":6108.800000,"p50_us":1222,"p99_us":2182,"sources_published":0},
+        {"arm":"active","rep":1,"commands_committed":33377,"duration_secs":5,"throughput_ops_s":6675.400000,"p50_us":1171,"p99_us":2122,"sources_published":1},
+        {"arm":"active","rep":2,"commands_committed":36345,"duration_secs":5,"throughput_ops_s":7269.000000,"p50_us":1027,"p99_us":2083,"sources_published":1},
+        {"arm":"idle","rep":2,"commands_committed":30563,"duration_secs":5,"throughput_ops_s":6112.600000,"p50_us":1222,"p99_us":2292,"sources_published":0}
+      ],
+      "comparison": {
+        "idle_median_throughput_ops_s": 6110.700000,
+        "active_median_throughput_ops_s": 6972.200000,
+        "throughput_ratio": 1.140982,
+        "idle_median_p99_us": 2237.000000,
+        "active_median_p99_us": 2102.500000,
+        "p99_ratio": 0.939875
+      },
+      "bound": {
+        "minimum_throughput_ratio": 0.80,
+        "maximum_p99_ratio": 1.50
+      }
+    },
+    "hardened": {
+      "order": ["idle", "active", "active", "idle"],
+      "clients": 8,
+      "duration_secs": 5,
+      "cells": [
+        {"arm":"idle","rep":1,"commands_committed":10763,"duration_secs":5,"throughput_ops_s":2152.600000,"p50_us":3300,"p99_us":17543,"sources_published":0},
+        {"arm":"active","rep":1,"commands_committed":12026,"duration_secs":5,"throughput_ops_s":2405.200000,"p50_us":3265,"p99_us":11812,"sources_published":3},
+        {"arm":"active","rep":2,"commands_committed":12182,"duration_secs":5,"throughput_ops_s":2436.400000,"p50_us":3082,"p99_us":12852,"sources_published":3},
+        {"arm":"idle","rep":2,"commands_committed":11019,"duration_secs":5,"throughput_ops_s":2203.800000,"p50_us":3301,"p99_us":14479,"sources_published":0}
+      ],
+      "comparison": {
+        "idle_median_throughput_ops_s": 2178.200000,
+        "active_median_throughput_ops_s": 2420.800000,
+        "throughput_ratio": 1.111376,
+        "idle_median_p99_us": 16011.000000,
+        "active_median_p99_us": 12332.000000,
+        "p99_ratio": 0.770220
+      },
+      "bound": {
+        "minimum_throughput_ratio": 0.80,
+        "maximum_p99_ratio": 1.50
+      }
+    }
+  }
+}

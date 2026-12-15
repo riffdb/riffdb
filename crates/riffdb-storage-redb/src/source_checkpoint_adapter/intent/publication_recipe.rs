@@ -50,20 +50,25 @@ pub(crate) struct NativePreparedPublication<'work> {
     actual: &'work RedbOperationalPorts,
     intent: NativeSourceStepIntent,
     values: Option<ProjectionSourceWorkAllocationV1<NativeSourcePublicationValues>>,
-    observation: NativeSourcePublicationObservation<'work>,
+    observation: Option<NativeSourcePublicationObservation<'work>>,
     step: Option<super::step_evidence::NativePreparedPublicationStep<'work>>,
 }
 impl Drop for NativePreparedPublication<'_> {
     fn drop(&mut self) {}
 }
-impl NativePreparedPublication<'_> {
+impl<'work> NativePreparedPublication<'work> {
     pub(crate) fn intent(&self) -> &NativeSourceStepIntent {
         &self.intent
+    }
+    pub(crate) fn into_observation(
+        mut self,
+    ) -> Result<NativeSourcePublicationObservation<'work>, StorageError> {
+        self.observation.take().ok_or_else(corrupt)
     }
     /// Retains the private complete physical-copy witness through preinstallation.
     /// An ordinary head change may need a new receipt proposal; Source/stage
     /// changes invalidate this witness before quota/input installation.
-    pub(crate) fn validate_for<'request, 'candidate, 'stage, 'slot, 'session, 'work>(
+    pub(crate) fn validate_for<'request, 'candidate, 'stage, 'slot, 'session>(
         &self,
         request: &NativeSourceCheckpointRequest<
             'request,
@@ -80,7 +85,10 @@ impl NativePreparedPublication<'_> {
         'slot: 'stage,
         'stage: 'candidate,
     {
-        self.observation.validate_for(request)?;
+        self.observation
+            .as_ref()
+            .ok_or_else(corrupt)?
+            .validate_for(request)?;
         if !std::ptr::eq(self.actual, request.actual_ports())
             || self.intent.locator() != request.captured_locator()
             || self.intent.operation() != K::Publish
@@ -114,6 +122,7 @@ impl NativePreparedPublication<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_publication_intent<'request, 'candidate, 'stage, 'slot, 'session, 'work>(
     request: &NativeSourceCheckpointRequest<'request, 'candidate, 'stage, 'slot, 'session, 'work>,
     observation: NativeSourcePublicationObservation<'work>,
@@ -124,7 +133,31 @@ where
     'slot: 'stage,
     'stage: 'candidate,
 {
-    observation.validate_for(request)?;
+    let mut slot = Some(observation);
+    prepare_publication_intent_preserving_observation(request, &mut slot)
+}
+
+pub(crate) fn prepare_publication_intent_preserving_observation<
+    'request,
+    'candidate,
+    'stage,
+    'slot,
+    'session,
+    'work,
+>(
+    request: &NativeSourceCheckpointRequest<'request, 'candidate, 'stage, 'slot, 'session, 'work>,
+    observation: &mut Option<NativeSourcePublicationObservation<'work>>,
+) -> Result<NativePreparedPublication<'work>, StorageError>
+where
+    'work: 'session,
+    'session: 'slot,
+    'slot: 'stage,
+    'stage: 'candidate,
+{
+    observation
+        .as_ref()
+        .ok_or_else(corrupt)?
+        .validate_for(request)?;
     if request.operation() != K::Publish
         || request.after_progress().is_some()
         || request.copy_batch().is_some()
@@ -277,6 +310,7 @@ where
         )?;
     }
     read.finish()?;
+    let observation = observation.take().ok_or_else(corrupt)?;
     observation.validate_for(request)?;
     let intent = builder.finish()?;
     let step = super::step_evidence::prepare_publication_step(request, &intent)?;
@@ -284,7 +318,7 @@ where
         actual,
         intent,
         values: Some(values),
-        observation,
+        observation: Some(observation),
         step: Some(step),
     })
 }

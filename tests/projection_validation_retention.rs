@@ -1,18 +1,11 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![forbid(unsafe_code)]
-//! A real `riffdbd` whose projection validation meets pruned replay history.
+//! Follower start-up after a replicated retention prune (`ADR-0392` WP-993).
 //!
-//! Validation reads a recovery checkpoint and then replays commits from it.
-//! The fixture daemon runs one real online retention step between those two
-//! reads, or the projection sidecar is put back to an older copy while the
-//! daemon is stopped, so that the checkpoint in the primary store is ahead of
-//! the sidecar. Every assertion on the projection itself is made through the
-//! public API; the fixture's evidence file only says which reads and
-//! validation results the worker went through.
-//!
-//! A follower runs no projection worker; it replays and validates its local
-//! projection generations once, at start-up. The last case covers a follower
-//! that received a retention prune through replication.
+//! The obsolete primary cache-copy checkpoint and deferred-validation tests
+//! were removed with `derived/checkpoint.rs` (`ADR-0392` decision 6); primary
+//! authoritative projection source proofs live in `tests/projection_sources_v3.rs`.
+
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;
@@ -25,18 +18,15 @@ use riffdb_client_rust::{
     generate_request_id, v1,
 };
 use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::time::{Duration, Instant};
 use support::{Fixture, seed_primary, stop};
 
 const CONTRACT: &str = include_str!("../contracts/examples/budget.riff");
 const ORG: [u8; 16] = [0x31; 16];
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// Commits whose `BudgetAllocated` events give the projection its row. They
-/// follow the event-free prefix, because an undelivered outbox event fences
-/// retention at its own sequence.
 const ALLOCATIONS: u64 = 3;
-/// The pause between projection status polls while the worker catches up.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug)]
@@ -70,34 +60,20 @@ struct Database {
 }
 
 impl Database {
-    fn evidence_path(&self) -> PathBuf {
-        self.fixture
-            .database("primary")
-            .with_extension("probe-evidence")
+    fn configure_retention(&self, retained_sequences: u64, per_epoch: u64) {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(self.fixture.config("primary"))
+            .unwrap();
+        writeln!(
+            file,
+            "\n[maintenance.retention]\nretained_sequences = {retained_sequences}\nsequences_per_epoch = {per_epoch}"
+        )
+        .unwrap();
     }
 
-    fn sidecar(&self) -> PathBuf {
-        let mut name = self.fixture.database("primary").into_os_string();
-        name.push(".derived");
-        PathBuf::from(name)
-    }
-
-    fn saved_sidecar(&self) -> PathBuf {
-        self.fixture
-            .database("primary")
-            .with_extension("saved-sidecar")
-    }
-
-    /// Spawns the production daemon, or the fixture daemon when `steps` is
-    /// given: after each listed checkpoint read it runs one retention step,
-    /// and it aborts after the read numbered `abort_after`.
-    fn spawn(&self, steps: Option<&str>, abort_after: Option<u64>) -> ChildProcessController {
-        let executable = if steps.is_some() {
-            env!("CARGO_BIN_EXE_riffdbd-projection-checkpoint-fixture")
-        } else {
-            env!("CARGO_BIN_EXE_riffdbd")
-        };
-        let mut spec = ChildProcessSpec::new(executable)
+    fn spawn(&self) -> ChildProcessController {
+        let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
             .unwrap()
             .clear_environment()
             .arg("--config")
@@ -108,92 +84,47 @@ impl Database {
             .unwrap()
             .arg(self.profile.argument())
             .unwrap();
-        if let Some(steps) = steps {
-            spec = spec
-                .env("RIFFDB_PROJECTION_PROBE_EVIDENCE", self.evidence_path())
-                .unwrap();
-            if !steps.is_empty() {
-                spec = spec.env("RIFFDB_PROJECTION_PROBE_STEPS", steps).unwrap();
-            }
-            if let Some(ordinal) = abort_after {
-                spec = spec
-                    .env("RIFFDB_PROJECTION_PROBE_ABORT", ordinal.to_string())
-                    .unwrap();
-            }
-        }
         ChildProcessController::spawn(&spec).unwrap()
     }
 
-    fn start(&self, steps: Option<&str>) -> ChildProcessController {
-        let process = self.spawn(steps, None);
+    fn start(&self) -> ChildProcessController {
+        let process = self.spawn();
         let readiness = process.wait_for_readiness("riffdbd-", TIMEOUT).unwrap();
         assert!(readiness.starts_with("riffdbd-ready-v1\t"), "{readiness}");
         process
     }
 
-    fn evidence(&self) -> Vec<String> {
-        std::fs::read_to_string(self.evidence_path())
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-
-    /// Returns once the worker has recorded that validation settled. The
-    /// worker publishes nothing public at that moment, so this observes the
-    /// fixture's own record of it.
-    async fn validation_settled(&self) {
-        let started = Instant::now();
-        while !self.evidence().iter().any(|line| line == "validated") {
-            assert!(
-                started.elapsed() < TIMEOUT,
-                "validation never settled: {:?}",
-                self.evidence()
-            );
-            tokio::task::yield_now().await;
-        }
-    }
-
-    fn sealed_extent_exists(&self) -> bool {
-        sealed_extent_in(self.fixture.database("primary").parent().unwrap())
-    }
-
-    /// Commits event-free commands until the profile can prune them. Hardened
-    /// prunes directly from the engine. Standard prunes only commands whose
-    /// journal extent is sealed, so it loads until the background checkpoint
-    /// has sealed one.
     async fn commit_prunable_prefix(&self, client: &mut RiffDbClient, writer: &CallMetadata) {
         match self.profile {
             Profile::Hardened => {
                 for index in 0..8 {
-                    let _ = create(client, writer, 1_000 + index).await;
+                    let _ = create(client, writer, index).await;
                 }
             }
             Profile::Standard => {
+                let directory = self
+                    .fixture
+                    .database("primary")
+                    .parent()
+                    .unwrap()
+                    .to_path_buf();
                 let mut lanes = tokio::task::JoinSet::new();
-                for lane in 0..16_u64 {
+                for lane in 0..12_u64 {
                     let mut client = self.fixture.client("primary").await;
                     let writer = writer.clone();
-                    let directory = self
-                        .fixture
-                        .database("primary")
-                        .parent()
-                        .unwrap()
-                        .to_owned();
+                    let directory = directory.clone();
                     let _ = lanes.spawn(async move {
                         for index in 0..4_096_u64 {
-                            let _ =
-                                create(&mut client, &writer, 1_000_000 * (lane + 1) + index).await;
+                            let _ = create(&mut client, &writer, lane * 10_000 + index).await;
                             if index % 32 == 31 && sealed_extent_in(&directory) {
                                 return;
                             }
                         }
                     });
                 }
-                while let Some(lane) = lanes.join_next().await {
-                    lane.unwrap();
+                while let Some(joined) = lanes.join_next().await {
+                    joined.unwrap();
                 }
-                assert!(self.sealed_extent_exists(), "no journal extent was sealed");
             }
         }
     }
@@ -209,24 +140,6 @@ fn sealed_extent_in(directory: &std::path::Path) -> bool {
     })
 }
 
-/// Creates the database, deploys the contract, and commits the one budget the
-/// allocations draw on. Returns the running daemon and the writer capability.
-async fn bootstrap(profile: Profile) -> (Database, ChildProcessController, CallMetadata) {
-    let database = Database {
-        fixture: Fixture::new(),
-        profile,
-    };
-    let mut process = database.start(None);
-    stop(&mut process);
-    let (_, admin, _) = seed_primary(&database.fixture.database("primary"));
-    let process = database.start(None);
-    let mut client = database.fixture.client("primary").await;
-    let writer = deploy_and_authorize(&mut client, &admin).await;
-    (database, process, writer)
-}
-
-/// Deploys the contract, creates the writer capability, and commits the one
-/// budget the allocations draw on.
 async fn deploy_and_authorize(client: &mut RiffDbClient, admin: &CallMetadata) -> CallMetadata {
     let deployed = client
         .deploy_contract(
@@ -296,7 +209,7 @@ async fn deploy_and_authorize(client: &mut RiffDbClient, admin: &CallMetadata) -
     let created = client
         .execute_generated(
             &CreateBudget {
-                idempotency_key: "projection-base".into(),
+                idempotency_key: "projection-base-budget".into(),
                 organization_id: ORG,
                 fiscal_year: 2027,
                 approved_amount: Amount::from_minor_units(1_000_000).unwrap(),
@@ -310,7 +223,6 @@ async fn deploy_and_authorize(client: &mut RiffDbClient, admin: &CallMetadata) -
     writer
 }
 
-/// Commits one command that emits no event; returns its commit sequence.
 async fn create(client: &mut RiffDbClient, writer: &CallMetadata, index: u64) -> u64 {
     client
         .execute_generated(
@@ -329,7 +241,6 @@ async fn create(client: &mut RiffDbClient, writer: &CallMetadata, index: u64) ->
         .commit_sequence
 }
 
-/// Commits one command whose event the projection aggregates.
 async fn allocate(client: &mut RiffDbClient, writer: &CallMetadata, index: u64) -> u64 {
     client
         .execute_generated(
@@ -384,15 +295,6 @@ async fn query(
         .expect("projection query result")
 }
 
-/// Requires the projection to answer a query at `sequence` with `rows` rows:
-/// it is still published, and it has applied through `sequence`.
-///
-/// The Standard prefix commits about 10,000 commands faster than the worker
-/// applies them, and one bounded query wait refuses as `StorageUnavailable`
-/// once the projection has advanced 64 times without reaching its required
-/// sequence. So this first waits, through the public status, until the
-/// published generation has applied through `sequence`, and only then
-/// queries; the query's own result is asserted exactly as before.
 async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u64, rows: usize) {
     let started = Instant::now();
     loop {
@@ -410,8 +312,6 @@ async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u
             started.elapsed() < TIMEOUT,
             "projection never applied through {sequence}: {published:?}"
         );
-        // Load shaping between status polls, not synchronization: the loop
-        // synchronizes on the published frontier under TIMEOUT.
         tokio::time::sleep(STATUS_POLL_INTERVAL).await;
     }
     loop {
@@ -449,30 +349,6 @@ async fn status(client: &mut RiffDbClient, writer: &CallMetadata) -> v1::Project
     status
 }
 
-/// The first generation is still the published one, Ready and without a
-/// recorded failure, applied through `sequence`.
-async fn assert_first_generation_ready_at(
-    client: &mut RiffDbClient,
-    writer: &CallMetadata,
-    sequence: u64,
-) {
-    let status = status(client, writer).await;
-    assert_eq!(
-        status.lifecycle,
-        v1::ProjectionLifecycle::Ready as i32,
-        "{status:?}"
-    );
-    assert_eq!(status.failure, None);
-    assert_eq!(status.candidate, None);
-    let published = status.published.expect("published generation");
-    assert_eq!(published.generation, 1);
-    assert_eq!(
-        published.frontier.and_then(|frontier| frontier.position),
-        Some(v1::frontier_position::Position::AppliedThrough(sequence))
-    );
-}
-
-/// Whether a public commit scan from the first commit is refused as pruned.
 async fn first_commit_is_pruned(client: &mut RiffDbClient, writer: &CallMetadata) -> bool {
     let scan = client
         .scan_commits(
@@ -500,277 +376,6 @@ async fn first_commit_is_pruned(client: &mut RiffDbClient, writer: &CallMetadata
     }
 }
 
-/// The watermark the fixture's retention step advanced to. The step removes
-/// whole command rows, so under group commit it may stop short of its budget.
-fn advanced_through(line: &str) -> u64 {
-    line.strip_prefix("read\tcheckpoint=none\tstep=advanced:")
-        .unwrap_or_else(|| panic!("the retention step did not advance: {line}"))
-        .parse()
-        .unwrap()
-}
-
-/// A retention step runs after validation read "no checkpoint" (nothing was
-/// pruned yet) and before it scans from the first commit, which that step has
-/// just pruned. The projection must stay Ready on its first generation: the
-/// worker re-reads the checkpoint the step wrote and validates from it.
-async fn retention_step_between_checkpoint_read_and_replay(profile: Profile) {
-    let (database, mut process, writer) = bootstrap(profile).await;
-    let mut client = database.fixture.client("primary").await;
-    database.commit_prunable_prefix(&mut client, &writer).await;
-    let head = allocate_all(&mut client, &writer).await;
-    served_at(&mut client, &writer, head, 1).await;
-    assert!(!first_commit_is_pruned(&mut client, &writer).await);
-    drop(client);
-    stop(&mut process);
-
-    let mut process = database.start(Some("1:3"));
-    let mut client = database.fixture.client("primary").await;
-    database.validation_settled().await;
-    assert!(first_commit_is_pruned(&mut client, &writer).await);
-    served_at(&mut client, &writer, head, 1).await;
-    assert_first_generation_ready_at(&mut client, &writer, head).await;
-    let next = allocate(&mut client, &writer, ALLOCATIONS).await;
-    assert_eq!(next, head + 1);
-    served_at(&mut client, &writer, next, 1).await;
-    assert_first_generation_ready_at(&mut client, &writer, next).await;
-    drop(client);
-    stop(&mut process);
-
-    let evidence = database.evidence();
-    assert!(advanced_through(&evidence[0]) < head, "{evidence:?}");
-    let covering = format!("read\tcheckpoint={head}\tstep=none");
-    let (last, rereads) = evidence[1..].split_last().unwrap();
-    assert!(!rereads.is_empty(), "{evidence:?}");
-    assert!(rereads.iter().all(|line| *line == covering), "{evidence:?}");
-    assert_eq!(last, "validated", "{evidence:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standard_retention_step_between_checkpoint_read_and_replay_keeps_the_projection_ready() {
-    retention_step_between_checkpoint_read_and_replay(Profile::Standard).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hardened_retention_step_between_checkpoint_read_and_replay_keeps_the_projection_ready() {
-    retention_step_between_checkpoint_read_and_replay(Profile::Hardened).await;
-}
-
-/// The process is killed as soon as the retention step returns, before
-/// validation continues and before any clean close. The restarted daemon
-/// must find the watermark advanced together with a checkpoint that covers
-/// it: validation neither meets pruned replay nor defers.
-async fn abort_right_after_the_retention_step(profile: Profile) {
-    let (database, mut process, writer) = bootstrap(profile).await;
-    let mut client = database.fixture.client("primary").await;
-    database.commit_prunable_prefix(&mut client, &writer).await;
-    let head = allocate_all(&mut client, &writer).await;
-    served_at(&mut client, &writer, head, 1).await;
-    drop(client);
-    stop(&mut process);
-
-    let mut process = database.spawn(Some("1:3"), Some(1));
-    assert!(!process.wait_for_exit(TIMEOUT).unwrap().status.success());
-    let evidence = database.evidence();
-    assert_eq!(evidence.len(), 1, "{evidence:?}");
-    assert!(advanced_through(&evidence[0]) < head);
-    std::fs::remove_file(database.evidence_path()).unwrap();
-
-    let mut process = database.start(Some(""));
-    let mut client = database.fixture.client("primary").await;
-    database.validation_settled().await;
-    assert!(first_commit_is_pruned(&mut client, &writer).await);
-    served_at(&mut client, &writer, head, 1).await;
-    assert_first_generation_ready_at(&mut client, &writer, head).await;
-    drop(client);
-    stop(&mut process);
-    assert_eq!(
-        database.evidence(),
-        [
-            format!("read\tcheckpoint={head}\tstep=none"),
-            "validated".to_owned()
-        ]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standard_abort_right_after_the_retention_step_restarts_with_a_covering_checkpoint() {
-    abort_right_after_the_retention_step(Profile::Standard).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hardened_abort_right_after_the_retention_step_restarts_with_a_covering_checkpoint() {
-    abort_right_after_the_retention_step(Profile::Hardened).await;
-}
-
-/// The sidecar is put back to a copy older than the recovery checkpoint in
-/// the primary store but not older than the retention watermark. No
-/// checkpoint covers that generation and its replay is pruned, yet its next
-/// commit is retained: validation is deferred, the projection applies forward
-/// and is served throughout, and it validates once it reaches the checkpoint.
-async fn sidecar_behind_the_recovery_checkpoint(profile: Profile) {
-    let (database, mut process, writer) = bootstrap(profile).await;
-    let mut client = database.fixture.client("primary").await;
-    database.commit_prunable_prefix(&mut client, &writer).await;
-    let head = allocate_all(&mut client, &writer).await;
-    served_at(&mut client, &writer, head, 1).await;
-    drop(client);
-    stop(&mut process);
-
-    // Prune the first commits; a clean stop leaves the checkpoint at the
-    // head. The sidecar copied here is the one restored below.
-    let mut process = database.start(Some("1:3"));
-    database.validation_settled().await;
-    stop(&mut process);
-    assert!(advanced_through(&database.evidence()[0]) < head);
-    std::fs::copy(database.sidecar(), database.saved_sidecar()).unwrap();
-
-    // Commit further, so the next clean stop moves the checkpoint past it.
-    let mut process = database.start(None);
-    let mut client = database.fixture.client("primary").await;
-    let mut top = head;
-    for index in 0..4 {
-        top = create(&mut client, &writer, 500 + index).await;
-    }
-    assert_eq!(top, head + 4);
-    served_at(&mut client, &writer, top, 1).await;
-    drop(client);
-    stop(&mut process);
-
-    std::fs::copy(database.saved_sidecar(), database.sidecar()).unwrap();
-    std::fs::remove_file(database.evidence_path()).unwrap();
-    let mut process = database.start(Some(""));
-    let mut client = database.fixture.client("primary").await;
-    database.validation_settled().await;
-    served_at(&mut client, &writer, top, 1).await;
-    assert_first_generation_ready_at(&mut client, &writer, top).await;
-    let next = allocate(&mut client, &writer, ALLOCATIONS).await;
-    assert_eq!(next, top + 1);
-    served_at(&mut client, &writer, next, 1).await;
-    assert_first_generation_ready_at(&mut client, &writer, next).await;
-    drop(client);
-    stop(&mut process);
-
-    // The first pass read no covering checkpoint twice and deferred. Only a
-    // projection that went on applying while deferred can reach the read that
-    // returns the checkpoint at `top`, and only that read validates.
-    let evidence = database.evidence();
-    let uncovered = "read\tcheckpoint=none\tstep=none";
-    assert_eq!(
-        evidence[..3],
-        [uncovered, uncovered, "deferred"],
-        "{evidence:?}"
-    );
-    assert_eq!(
-        evidence[evidence.len() - 2..],
-        [
-            format!("read\tcheckpoint={top}\tstep=none"),
-            "validated".to_owned()
-        ],
-        "{evidence:?}"
-    );
-    assert!(
-        evidence[3..evidence.len() - 2]
-            .iter()
-            .all(|line| line == uncovered || line == "deferred"),
-        "{evidence:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standard_sidecar_behind_the_recovery_checkpoint_defers_validation_and_applies_forward() {
-    sidecar_behind_the_recovery_checkpoint(Profile::Standard).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hardened_sidecar_behind_the_recovery_checkpoint_defers_validation_and_applies_forward() {
-    sidecar_behind_the_recovery_checkpoint(Profile::Hardened).await;
-}
-
-/// The sidecar is put back to a copy older than the retention watermark: the
-/// commit its published generation applies next is pruned, so nothing can
-/// bring it forward. It must reach Invalid at once rather than stay deferred.
-async fn sidecar_behind_the_retention_watermark(profile: Profile) {
-    let (database, mut process, writer) = bootstrap(profile).await;
-    let mut client = database.fixture.client("primary").await;
-    let mut stale = 1;
-    for index in 0..3 {
-        stale = create(&mut client, &writer, index).await;
-    }
-    assert_eq!(stale, 4);
-    // No event has produced a row yet; the projection is published through
-    // the event-free prefix all the same.
-    served_at(&mut client, &writer, stale, 0).await;
-    assert_first_generation_ready_at(&mut client, &writer, stale).await;
-    drop(client);
-    stop(&mut process);
-    std::fs::copy(database.sidecar(), database.saved_sidecar()).unwrap();
-
-    let mut process = database.start(None);
-    let mut client = database.fixture.client("primary").await;
-    database.commit_prunable_prefix(&mut client, &writer).await;
-    let head = allocate_all(&mut client, &writer).await;
-    served_at(&mut client, &writer, head, 1).await;
-    drop(client);
-    stop(&mut process);
-
-    let mut process = database.start(Some("1:256"));
-    database.validation_settled().await;
-    stop(&mut process);
-    let watermark = advanced_through(&database.evidence()[0]);
-    assert!(watermark > stale, "watermark {watermark}");
-
-    std::fs::copy(database.saved_sidecar(), database.sidecar()).unwrap();
-    std::fs::remove_file(database.evidence_path()).unwrap();
-    let mut process = database.start(Some(""));
-    let mut client = database.fixture.client("primary").await;
-    let started = Instant::now();
-    let invalid = loop {
-        let status = status(&mut client, &writer).await;
-        if status.lifecycle == v1::ProjectionLifecycle::Invalid as i32 {
-            break status;
-        }
-        assert!(started.elapsed() < TIMEOUT, "never Invalid: {status:?}");
-        tokio::task::yield_now().await;
-    };
-    assert_eq!(
-        invalid.failure.map(|failure| failure.code),
-        Some(v1::ProjectionFailureCode::MissingCommit as i32)
-    );
-    assert_eq!(
-        query(&mut client, &writer, head).await,
-        v1::query_projection_response::Result::Invalid(v1::QueryProjectionInvalid {
-            reason: v1::ProjectionFailureCode::MissingCommit as i32,
-        })
-    );
-    // The authoritative path is unaffected by the unusable projection.
-    assert_eq!(create(&mut client, &writer, 900).await, head + 1);
-    drop(client);
-    stop(&mut process);
-
-    // One uncovered read decided it; the worker never deferred or retried.
-    let evidence = database.evidence();
-    assert_eq!(
-        evidence
-            .iter()
-            .filter(|line| line.starts_with("read\t"))
-            .collect::<Vec<_>>(),
-        ["read\tcheckpoint=none\tstep=none"],
-        "{evidence:?}"
-    );
-    assert!(!evidence.iter().any(|line| line == "deferred"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standard_sidecar_behind_the_retention_watermark_reaches_invalid_without_deferring() {
-    sidecar_behind_the_retention_watermark(Profile::Standard).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hardened_sidecar_behind_the_retention_watermark_reaches_invalid_without_deferring() {
-    sidecar_behind_the_retention_watermark(Profile::Hardened).await;
-}
-
-/// Waits until the follower has durably applied through `sequence`.
 async fn follower_applied(reader: &mut RiffDbClient, admin: &CallMetadata, sequence: u64) {
     let started = Instant::now();
     loop {
@@ -799,24 +404,18 @@ async fn follower_applied(reader: &mut RiffDbClient, admin: &CallMetadata, seque
 }
 
 /// The primary prunes while a follower is attached, and the prune reaches the
-/// follower as an ordinary changelog transaction: its watermark advances with
-/// no local retention step and no local recovery checkpoint. The follower
-/// must still restart, and must not hold its projection Invalid.
-///
-/// Only the Hardened profile runs here. A Standard primary must first commit
-/// about 10,000 commands to seal an extent, and a follower's first start over
-/// them takes well over the harness's start-up bound in a debug build; run by
-/// hand it ends in the same refusal.
+/// follower as an ordinary changelog transaction. The follower must restart
+/// cleanly and validate its projection against the replicated authoritative source.
 async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let database = Database {
         fixture: Fixture::new(),
         profile,
     };
     let fixture = &database.fixture;
-    let mut process = database.start(None);
+    let mut process = database.start();
     stop(&mut process);
     let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
-    let mut primary = database.start(None);
+    let mut primary = database.start();
     let mut client = fixture.client("primary").await;
     let token = support::create_replication_capability(&mut client, &admin).await;
     fixture.configure_follower(lineage, &token);
@@ -829,27 +428,29 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
     let mut reader = fixture.client("follower").await;
     follower_applied(&mut reader, &admin, head).await;
 
-    // Prune on the primary with the follower attached and acknowledged, then
-    // commit once more: the follower applies the prune before that commit.
+    // Restart primary with online retention enabled so commit 1 prunes with the
+    // follower attached and acknowledged.
     drop(client);
     stop(&mut primary);
-    let mut primary = database.start(Some("1:256"));
+    database.configure_retention(4, 256);
+    let mut primary = database.start();
     let mut client = fixture.client("primary").await;
-    database.validation_settled().await;
-    let watermark = advanced_through(&database.evidence()[0]);
+    let started = Instant::now();
+    while !first_commit_is_pruned(&mut client, &writer).await {
+        assert!(started.elapsed() < TIMEOUT, "primary never pruned commit 1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let next = allocate(&mut client, &writer, ALLOCATIONS).await;
     assert_eq!(next, head + 1);
     follower_applied(&mut reader, &admin, next).await;
     drop(reader);
     stop(&mut follower);
-    assert_eq!(
+    let follower_watermark =
         riffdb_storage_redb::RedbOfflineRetention::bind(fixture.database("follower"))
             .status()
             .map(|status| status.watermark_sequence)
-            .ok(),
-        Some(watermark),
-        "the prune was not replicated"
-    );
+            .unwrap();
+    assert!(follower_watermark >= 1, "the prune was not replicated");
 
     let mut follower = fixture.spawn("follower", Some("follower"));
     let readiness = follower.wait_for_readiness("riffdbd-", TIMEOUT).unwrap();
@@ -871,7 +472,13 @@ async fn follower_restarts_after_a_replicated_prune(profile: Profile) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known defect: follower start-up validates each projection by full replay with no recovery checkpoint, meets the replicated watermark as HistoryPruned, and refuses to start (CorruptHistory)"]
+#[ignore = "ADR-0392 WP-993: follower sidecar generations and post-prune restart"]
 async fn hardened_follower_restarts_after_a_replicated_retention_prune() {
     follower_restarts_after_a_replicated_prune(Profile::Hardened).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0392 WP-993: follower sidecar generations and post-prune restart (Standard twin)"]
+async fn standard_follower_restarts_after_a_replicated_retention_prune() {
+    follower_restarts_after_a_replicated_prune(Profile::Standard).await;
 }

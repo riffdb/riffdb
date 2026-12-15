@@ -113,9 +113,6 @@ pub(super) fn apply(
         return Ok(ProjectionApplyBatchResult::StateChanged);
     };
     if super::control_disagrees_with_head(&current, primary_head) {
-        if has_base {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
         super::discard_projection_identity(transaction, first.identity())?;
         access.commit_for(RedbTestOperation::ProjectionMutation)?;
         return Ok(ProjectionApplyBatchResult::StateChanged);
@@ -180,8 +177,14 @@ pub(super) fn apply(
         access.abort()?;
         return Ok(ProjectionApplyBatchResult::AlreadyApplied);
     }
-    if base.is_some() {
-        return Err(storage_error(StorageErrorKind::Unavailable));
+    let base_seq = base.as_ref().map_or(0, |b| b.applied_through().get());
+    drop(base);
+    if let Some(last_member) = batch.members().last()
+        && last_member.sequence().get().saturating_sub(base_seq)
+            > riffdb_storage_api::MAX_PROJECTION_GENERATION_TAIL
+    {
+        access.abort()?;
+        return Err(storage_error(StorageErrorKind::LimitExceeded));
     }
     if historical != 0 || &current != batch.expected() {
         access.abort()?;

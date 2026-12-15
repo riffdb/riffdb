@@ -593,12 +593,6 @@ pub(crate) fn decode_projection_state_structural_v1(
     storage::decode_projection_state_structural_v1(encoded).map_err(codec_error)
 }
 
-pub(crate) fn encode_projection_state_structural_v1(
-    value: &storage::StructurallyDecodedProjectionStateV1,
-) -> Result<storage::CanonicalStoredEnvelopeV1, storage::StorageError> {
-    storage::encode_projection_state_structural_v1(value).map_err(codec_error)
-}
-
 pub(crate) fn decode_projection_state_v1(
     encoded: &[u8],
     schema: &storage::CheckedProjectionSchema,

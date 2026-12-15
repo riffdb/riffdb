@@ -126,8 +126,12 @@ impl<'work> SourceCheckpointStagingBackend for NativeSourceCheckpointBackend<'wo
         'slot: 'stage,
     {
         request.check_before_create(actual)?;
-        let owned = SourceOwnedStagingBackend::new(job.disk.prepare(actual.private_parent)?)?;
-        let inner = SourceStageMap::new(owned, actual.plan.schema(), actual.prefix)?;
+        let disk = job.disk.prepare(actual.private_parent)?;
+        let owned = SourceOwnedStagingBackend::new(disk)?;
+        let mut inner = SourceStageMap::new(owned, actual.plan.schema(), actual.prefix)?;
+        if let Some(prior) = actual.prefix.prior_source() {
+            inner.preload_prior_source_rows(actual.ports, prior)?;
+        }
         request.attach(
             actual,
             &job.brand,

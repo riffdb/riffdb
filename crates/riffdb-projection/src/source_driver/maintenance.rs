@@ -12,8 +12,9 @@ use riffdb_types::{DatabaseId, ProjectionSourceLocatorV1, ProjectionSourceWorkRe
 use std::mem::size_of;
 
 /// Complete finite operation bound, including bounded abort/removal work.
+/// Bounded by the fixed 256 MiB selected-source charge ceiling in 128-row steps.
 pub const MAX_SOURCE_CHECKPOINT_STEPS: usize =
-    2 * riffdb_storage_api::MAX_PROJECTION_SOURCE_ROWS as usize + 6;
+    2 * (riffdb_storage_api::MAX_PROJECTION_SELECTED_SOURCE_BYTES as usize / 128) + 6;
 /// Closed fixed physical role; no arbitrary source mutation callback exists.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceCheckpointOperationKind {
@@ -775,7 +776,7 @@ where
 
 /// Maximum actual known-pre-submit stale preparations per one durable step.
 /// This scheduling bound grants no keep-up claim and never converts uncertainty.
-pub const MAX_SOURCE_STEP_REPREPARES: usize = 8;
+pub const MAX_SOURCE_STEP_REPREPARES: usize = 32;
 impl<'candidate, 'stage, 'slot, 'session, B: SourceCheckpointDriverBackend>
     SourceCheckpointResponse<'candidate, 'stage, 'slot, 'session, B>
 where

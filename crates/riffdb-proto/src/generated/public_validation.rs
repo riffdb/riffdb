@@ -58,6 +58,7 @@ const MAX_DIAGNOSTICS: usize = 32;
 const MAX_EXPECTED_TOKENS: usize = 16;
 const MAX_BUILD_FEATURES: usize = 64;
 const MAX_AUTHENTICATED_HEALTH_COMPONENTS: usize = 9;
+const MAX_PROJECTION_SOURCE_HEALTH_FINDINGS: usize = 64;
 const MAX_BUILD_STRING_BYTES: usize = 128;
 const MAX_COMMAND_EXPLAIN_ITEMS: usize = 4_096;
 const MAX_COMMAND_BATCH_ITEMS: usize = 16;
@@ -2954,10 +2955,60 @@ fn validate_health_response(message: &v1::HealthResponse) -> Result<(), PublicWi
             if let Some(scrub) = &health.storage_scrub {
                 validate_storage_scrub_health(scrub, health)?;
             }
+            validate_projection_source_findings(&health.projection_source_findings)?;
             validate_timestamp(health.started_at.as_ref())?;
             validate_build_info(health.build.as_ref())
         }
     }
+}
+
+/// ADR-0392 Decisions 3 and 7: bounded (at most 64), strictly ordered by
+/// projection identity, with budget_limit_bytes non-zero iff kind is a budget finding.
+fn validate_projection_source_findings(
+    findings: &[v1::ProjectionSourceFinding],
+) -> Result<(), PublicWireError> {
+    if findings.len() > MAX_PROJECTION_SOURCE_HEALTH_FINDINGS {
+        return Err(PublicWireError::TooManyItems);
+    }
+    let mut previous: Option<(&str, u32, &[u8])> = None;
+    for finding in findings {
+        if finding.contract_lineage.is_empty()
+            || finding.contract_lineage.len() > MAX_CONTRACT_LINEAGE_BYTES
+            || ContractLineage::new(finding.contract_lineage.clone()).is_err()
+            || finding.projection_id == 0
+            || finding.projection_plan_hash.len() != 32
+        {
+            return Err(PublicWireError::InvalidIdentity);
+        }
+        let key = (
+            finding.contract_lineage.as_str(),
+            finding.projection_id,
+            finding.projection_plan_hash.as_slice(),
+        );
+        if previous.is_some_and(|prior| key <= prior) {
+            return Err(PublicWireError::NonCanonical);
+        }
+        previous = Some(key);
+        let kind = v1::ProjectionSourceFindingKind::try_from(finding.kind)
+            .map_err(|_| PublicWireError::InvalidEnum)?;
+        match kind {
+            v1::ProjectionSourceFindingKind::SelectedSourceBudgetExceeded
+            | v1::ProjectionSourceFindingKind::TotalSourceTableBudgetExceeded => {
+                if finding.budget_limit_bytes == 0 {
+                    return Err(PublicWireError::InconsistentFields);
+                }
+            }
+            v1::ProjectionSourceFindingKind::SourceUnavailable => {
+                if finding.budget_limit_bytes != 0 {
+                    return Err(PublicWireError::InconsistentFields);
+                }
+            }
+            v1::ProjectionSourceFindingKind::Unspecified => {
+                return Err(PublicWireError::InvalidEnum);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// ADR-0203 Decisions 4 and 5: exactly one non-UNSPECIFIED state; the checked
@@ -7876,17 +7927,32 @@ fn preflight_authenticated_health(input: &[u8]) -> Result<(), PublicWireError> {
                 field: 9,
                 preflight: preflight_health_database_lineage,
             },
+            NestedRule {
+                field: 10,
+                preflight: preflight_projection_source_finding,
+            },
         ],
-        &[RepeatedRule {
-            field: 4,
-            maximum: MAX_AUTHENTICATED_HEALTH_COMPONENTS,
-            wire: RepeatedWire::LengthDelimited,
-        }],
+        &[
+            RepeatedRule {
+                field: 4,
+                maximum: MAX_AUTHENTICATED_HEALTH_COMPONENTS,
+                wire: RepeatedWire::LengthDelimited,
+            },
+            RepeatedRule {
+                field: 10,
+                maximum: MAX_PROJECTION_SOURCE_HEALTH_FINDINGS,
+                wire: RepeatedWire::LengthDelimited,
+            },
+        ],
     )
 }
 
 fn preflight_health_database_lineage(input: &[u8]) -> Result<(), PublicWireError> {
     preflight_nested_message(input, 2, &[], &[], &[], &[])
+}
+
+fn preflight_projection_source_finding(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 5, &[], &[], &[], &[])
 }
 
 fn preflight_health_response(input: &[u8]) -> Result<(), PublicWireError> {

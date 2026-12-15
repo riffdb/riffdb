@@ -276,36 +276,19 @@ where
             ProjectionRecoveryErrorKind::Integrity,
         ));
     }
-    let requires_mean_accumulators =
-        resolved.projection_plan().measures().iter().any(|measure| {
-            measure.aggregation() == riffdb_contract_ir::ProjectionAggregation::Mean
-        });
-    let mut inexact_mean_checkpoint = false;
-    let checkpoint = repository
-        .read_projection_recovery_checkpoint(&schema, generation)
-        .map_err(map_storage_error)?
-        .and_then(|(seq, rows)| {
-            if FrontierPosition::AppliedThrough(seq) > retained_frontier {
-                return None;
-            }
-            // Legacy V1 checkpoints without exact mean accumulators cannot
-            // certify exact mean totals (`ADR-0360`); discard the checkpoint
-            // and fall back to full replay from commit 1.
-            if requires_mean_accumulators
-                && rows.iter().any(|row| row.mean_accumulators().is_empty())
-            {
-                inexact_mean_checkpoint = true;
-                return None;
-            }
-            let mut map = BTreeMap::new();
-            for row in rows {
-                map.insert(row.key().clone(), row);
-            }
-            Some((seq, map))
-        });
-    let mut continuation = checkpoint
-        .as_ref()
-        .map(|(seq, _)| ProjectionRecoveryContinuationV1::Markers { after: *seq });
+    let source_base = repository
+        .read_generation_source_base(&schema, generation)
+        .map_err(map_replay_scan_error)?
+        .map(|base| base.applied_through());
+    if let Some(base_seq) = source_base
+        && FrontierPosition::AppliedThrough(base_seq) > retained_frontier
+    {
+        return Err(ProjectionRecoveryError::new(
+            ProjectionRecoveryErrorKind::Integrity,
+        ));
+    }
+    let mut continuation =
+        source_base.map(|seq| ProjectionRecoveryContinuationV1::Markers { after: seq });
     let mut replay = FencedReplay::new(
         repository,
         resolved,
@@ -313,7 +296,7 @@ where
         generation,
         expected_authoritative_head,
         retained_frontier,
-        checkpoint,
+        source_base,
     );
 
     loop {
@@ -322,27 +305,13 @@ where
                 .marker_page(continuation.as_ref(), marker_page_limit)
                 .map(ProjectionRecoveryExpectedPageV1::markers),
             Some(ProjectionRecoveryContinuationV1::Rows { after, .. }) => replay
-                .next_state_row(after.as_ref())
-                .map(|row| ProjectionRecoveryExpectedPageV1::rows(row.into_iter().collect())),
+                .next_state_row_page(after.as_ref(), marker_page_limit)
+                .map(ProjectionRecoveryExpectedPageV1::rows),
         };
         let expected_page = match expected_page {
             Ok(page) => page,
             Err(ReplayError::InitialFenceChanged) => {
                 return Ok(ProjectionGenerationValidationOutcome::FenceChanged);
-            }
-            // A mean-bearing generation whose only checkpoint is inexact can
-            // be certified from complete history alone. Once that history is
-            // pruned the generation stays unavailable (`ADR-0360` decision 3):
-            // the required commits are missing for good, not merely uncovered
-            // by the checkpoint this attempt happened to read.
-            Err(ReplayError::Recovery(error))
-                if inexact_mean_checkpoint
-                    && error.kind() == ProjectionRecoveryErrorKind::HistoryPruned =>
-            {
-                return Err(ProjectionEvaluationError::new(
-                    ProjectionEvaluationErrorKind::MissingCommit,
-                )
-                .into());
             }
             Err(ReplayError::Recovery(error)) => return Err(error),
         };
@@ -350,7 +319,9 @@ where
             ProjectionRecoveryExpectedPageV1::Markers(markers) => {
                 nonempty_recovery_limit(markers.len(), marker_page_limit)?
             }
-            ProjectionRecoveryExpectedPageV1::Rows(_) => one_recovery_limit()?,
+            ProjectionRecoveryExpectedPageV1::Rows(rows) => {
+                nonempty_recovery_limit(rows.len(), marker_page_limit)?
+            }
         };
         let request = ProjectionRecoveryValidationRequestV1::new(
             schema.clone(),
@@ -418,11 +389,13 @@ struct FencedReplay<'a, R> {
     generation: ProjectionGeneration,
     expected_authoritative_head: FrontierPosition,
     retained_frontier: FrontierPosition,
-    checkpoint: Option<(
-        CommitSequence,
-        BTreeMap<ProjectionGroupKey, StoredProjectionStateV1>,
-    )>,
+    source_base: Option<CommitSequence>,
+    // Streaming bounded page buffer over the authoritative source base (<= 128 rows / 4 MiB).
+    source_page_buffer: VecDeque<StoredProjectionStateV1>,
+    source_page_after_raw_key: Option<Vec<u8>>,
+    source_page_exhausted: bool,
     // Single-pass streaming accumulator (P-08) capped at `running_byte_limit`.
+    // For seeded generations, holds only groups touched by tail commits after `source_base`.
     running_state: BTreeMap<ProjectionGroupKey, RunningGroupState>,
     running_frontier: FrontierPosition,
     running_bytes: usize,
@@ -446,7 +419,7 @@ fn estimate_running_entry_bytes(key: &ProjectionGroupKey, state: &RunningGroupSt
 
 impl<'a, R> FencedReplay<'a, R>
 where
-    R: AuthoritativeScanReader,
+    R: AuthoritativeScanReader + ProjectionRecoveryRepository,
 {
     #[allow(clippy::mutable_key_type)]
     fn new(
@@ -456,33 +429,10 @@ where
         generation: ProjectionGeneration,
         expected_authoritative_head: FrontierPosition,
         retained_frontier: FrontierPosition,
-        checkpoint: Option<(
-            CommitSequence,
-            BTreeMap<ProjectionGroupKey, StoredProjectionStateV1>,
-        )>,
+        source_base: Option<CommitSequence>,
     ) -> Self {
-        let mut running_state = BTreeMap::new();
-        let mut running_bytes = 0usize;
-        let mut running_capped = false;
-        let running_frontier = match &checkpoint {
-            Some((seq, rows)) => {
-                for (key, row) in rows {
-                    let entry = (
-                        row.measures().clone(),
-                        row.mean_accumulators().to_vec(),
-                        row.last_changed_sequence(),
-                    );
-                    running_bytes =
-                        running_bytes.saturating_add(estimate_running_entry_bytes(key, &entry));
-                    if running_bytes > MAX_RUNNING_RECOVERY_STATE_BYTES {
-                        running_capped = true;
-                        running_state.clear();
-                        break;
-                    }
-                    running_state.insert(key.clone(), entry);
-                }
-                FrontierPosition::AppliedThrough(*seq)
-            }
+        let running_frontier = match source_base {
+            Some(seq) => FrontierPosition::AppliedThrough(seq),
             None => FrontierPosition::BeforeFirst,
         };
         Self {
@@ -492,17 +442,73 @@ where
             generation,
             expected_authoritative_head,
             retained_frontier,
-            checkpoint,
-            running_state,
+            source_base,
+            source_page_buffer: VecDeque::new(),
+            source_page_after_raw_key: None,
+            source_page_exhausted: source_base.is_none(),
+            running_state: BTreeMap::new(),
             running_frontier,
-            running_bytes,
+            running_bytes: 0,
             running_byte_limit: MAX_RUNNING_RECOVERY_STATE_BYTES,
-            running_capped,
+            running_capped: false,
             scan_buffer: VecDeque::new(),
             scan_next_request: None,
             scan_started: false,
             scan_exhausted: false,
         }
+    }
+
+    fn peek_source_row_after(
+        &mut self,
+        after: Option<&ProjectionGroupKey>,
+    ) -> Result<Option<&StoredProjectionStateV1>, ReplayError> {
+        loop {
+            while let Some(front) = self.source_page_buffer.front() {
+                if after.is_some_and(|after_key| front.key() <= after_key) {
+                    self.source_page_buffer.pop_front();
+                } else {
+                    return Ok(self.source_page_buffer.front());
+                }
+            }
+            if self.source_page_exhausted {
+                return Ok(None);
+            }
+            let page = self
+                .repository
+                .scan_generation_source_rows_page(
+                    self.schema,
+                    self.generation,
+                    self.source_page_after_raw_key.as_deref(),
+                )
+                .map_err(map_replay_scan_error)?;
+            self.source_page_after_raw_key = page.last_raw_key;
+            if page.complete || page.rows.is_empty() {
+                self.source_page_exhausted = true;
+            }
+            self.source_page_buffer.extend(page.rows);
+        }
+    }
+
+    fn lookup_prior_in_running_or_source(
+        &self,
+        key: &ProjectionGroupKey,
+    ) -> Result<Option<RunningGroupState>, ReplayError> {
+        if let Some(existing) = self.running_state.get(key) {
+            return Ok(Some(existing.clone()));
+        }
+        if self.source_base.is_some()
+            && let Some(base_row) = self
+                .repository
+                .read_generation_source_row(self.schema, self.generation, key)
+                .map_err(map_replay_scan_error)?
+        {
+            return Ok(Some((
+                base_row.measures().clone(),
+                base_row.mean_accumulators().to_vec(),
+                base_row.last_changed_sequence(),
+            )));
+        }
+        Ok(None)
     }
 
     fn record_running_update(&mut self, key: &ProjectionGroupKey, next: RunningGroupState) {
@@ -564,9 +570,9 @@ where
             }
             let request = if !self.scan_started {
                 self.scan_started = true;
-                match (&self.checkpoint, self.expected_authoritative_head) {
-                    (Some((ckpt_seq, _)), FrontierPosition::AppliedThrough(inclusive_upper)) => {
-                        CommitScanRequest::continuing(*ckpt_seq, inclusive_upper, limit)
+                match (self.source_base, self.expected_authoritative_head) {
+                    (Some(base_seq), FrontierPosition::AppliedThrough(inclusive_upper)) => {
+                        CommitScanRequest::continuing(base_seq, inclusive_upper, limit)
                             .map_err(map_storage_value_error)?
                     }
                     _ => CommitScanRequest::initial(limit),
@@ -637,12 +643,13 @@ where
             let commit = self.next_streamed_commit(next_seq)?;
             let evaluated = self.evaluate(&commit)?;
             for (key, delta) in evaluated.grouped_deltas() {
-                let (measures, mean_accumulators) = match self.running_state.get(key) {
-                    None => (delta.clone(), evaluated.group_mean_accumulators(key)?),
-                    Some((prior_measures, prior_means, _)) => {
-                        evaluated.combine_with_prior(key, prior_measures, prior_means)?
-                    }
-                };
+                let (measures, mean_accumulators) =
+                    match self.lookup_prior_in_running_or_source(key)? {
+                        None => (delta.clone(), evaluated.group_mean_accumulators(key)?),
+                        Some((prior_measures, prior_means, _)) => {
+                            evaluated.combine_with_prior(key, &prior_measures, &prior_means)?
+                        }
+                    };
                 self.record_running_update(key, (measures, mean_accumulators, next_seq));
             }
             self.running_frontier = FrontierPosition::AppliedThrough(next_seq);
@@ -683,6 +690,44 @@ where
         Ok(markers)
     }
 
+    fn next_state_row_page(
+        &mut self,
+        after: Option<&ProjectionGroupKey>,
+        limit: ProjectionRecoveryPageLimit,
+    ) -> Result<Vec<StoredProjectionStateV1>, ReplayError> {
+        let max_rows = usize::from(limit.get().get()).min(128);
+        let max_bytes = 2 * 1024 * 1024_usize;
+        let mut page = Vec::new();
+        let mut bytes = 0_usize;
+        let mut cursor = after.cloned();
+        while page.len() < max_rows {
+            let Some(row) = self.next_state_row(cursor.as_ref())? else {
+                break;
+            };
+            let row_bytes = row
+                .key()
+                .as_bytes()
+                .len()
+                .saturating_add(
+                    riffdb_types::canonical_record_encoded_len(row.measures()).unwrap_or(256),
+                )
+                .saturating_add(128);
+            if !page.is_empty() && bytes.saturating_add(row_bytes) > max_bytes {
+                // Re-insert into source buffer only if we didn't consume it; easier:
+                // only stop after pushing so we never drop a popped row!
+                page.push(row);
+                break;
+            }
+            bytes = bytes.saturating_add(row_bytes);
+            cursor = Some(row.key().clone());
+            page.push(row);
+            if bytes >= max_bytes {
+                break;
+            }
+        }
+        Ok(page)
+    }
+
     fn next_state_row(
         &mut self,
         after: Option<&ProjectionGroupKey>,
@@ -690,27 +735,80 @@ where
         if !self.running_capped {
             self.advance_running_through(self.retained_frontier)?;
             if !self.running_capped {
-                let next_entry = match after {
+                let tail_next = match after {
                     None => self.running_state.iter().next(),
                     Some(after_key) => self
                         .running_state
                         .range((Bound::Excluded(after_key), Bound::Unbounded))
                         .next(),
-                };
-                return match next_entry {
-                    None => Ok(None),
-                    Some((key, (measures, mean_accumulators, last_changed))) => {
+                }
+                .map(|(k, v)| (k.clone(), v.clone()));
+                if self.source_base.is_none() {
+                    return match tail_next {
+                        None => Ok(None),
+                        Some((key, (measures, mean_accumulators, last_changed))) => {
+                            StoredProjectionStateV1::new_with_mean_accumulators(
+                                self.schema,
+                                key,
+                                measures,
+                                last_changed,
+                                mean_accumulators,
+                            )
+                            .map(Some)
+                            .map_err(map_storage_value_error)
+                            .map_err(ReplayError::from)
+                        }
+                    };
+                }
+                let source_next_key = self
+                    .peek_source_row_after(after)?
+                    .map(|row| row.key().clone());
+                return match (source_next_key, tail_next) {
+                    (None, None) => Ok(None),
+                    (Some(_), None) => Ok(self.source_page_buffer.pop_front()),
+                    (None, Some((key, (measures, mean_accumulators, last_changed)))) => {
                         StoredProjectionStateV1::new_with_mean_accumulators(
                             self.schema,
-                            key.clone(),
-                            measures.clone(),
-                            *last_changed,
-                            mean_accumulators.clone(),
+                            key,
+                            measures,
+                            last_changed,
+                            mean_accumulators,
                         )
                         .map(Some)
                         .map_err(map_storage_value_error)
                         .map_err(ReplayError::from)
                     }
+                    (
+                        Some(src_key),
+                        Some((tail_key, (measures, mean_accumulators, last_changed))),
+                    ) => match src_key.cmp(&tail_key) {
+                        std::cmp::Ordering::Less => Ok(self.source_page_buffer.pop_front()),
+                        std::cmp::Ordering::Equal => {
+                            let _ = self.source_page_buffer.pop_front();
+                            StoredProjectionStateV1::new_with_mean_accumulators(
+                                self.schema,
+                                tail_key,
+                                measures,
+                                last_changed,
+                                mean_accumulators,
+                            )
+                            .map(Some)
+                            .map_err(map_storage_value_error)
+                            .map_err(ReplayError::from)
+                        }
+                        std::cmp::Ordering::Greater => {
+                            StoredProjectionStateV1::new_with_mean_accumulators(
+                                self.schema,
+                                tail_key,
+                                measures,
+                                last_changed,
+                                mean_accumulators,
+                            )
+                            .map(Some)
+                            .map_err(map_storage_value_error)
+                            .map_err(ReplayError::from)
+                        }
+                    },
                 };
             }
         }
@@ -737,19 +835,12 @@ where
     }
 
     fn next_group_key(
-        &self,
+        &mut self,
         after: Option<&ProjectionGroupKey>,
     ) -> Result<Option<ProjectionGroupKey>, ReplayError> {
-        let mut next: Option<ProjectionGroupKey> = None;
-        if let Some((_, rows)) = &self.checkpoint {
-            for key in rows.keys() {
-                if after.is_none_or(|after| key > after)
-                    && next.as_ref().is_none_or(|candidate| key < candidate)
-                {
-                    next = Some(key.clone());
-                }
-            }
-        }
+        let mut next: Option<ProjectionGroupKey> = self
+            .peek_source_row_after(after)?
+            .map(|row| row.key().clone());
         self.scan_through(self.retained_frontier, |commit| {
             let evaluated = self.evaluate(commit)?;
             for key in evaluated.grouped_deltas().keys() {
@@ -776,7 +867,9 @@ where
                 let evaluated = self.evaluate(&commit)?;
                 let mut updates = Vec::with_capacity(evaluated.changed_group_count());
                 for (key, delta) in evaluated.grouped_deltas() {
-                    let (prior, measures, mean_accumulators) = match self.running_state.get(key) {
+                    let (prior, measures, mean_accumulators) = match self
+                        .lookup_prior_in_running_or_source(key)?
+                    {
                         None => (
                             ProjectionRowPrior::Absent,
                             delta.clone(),
@@ -784,9 +877,9 @@ where
                         ),
                         Some((prior_measures, prior_means, last_changed)) => {
                             let (combined, combined_means) =
-                                evaluated.combine_with_prior(key, prior_measures, prior_means)?;
+                                evaluated.combine_with_prior(key, &prior_measures, &prior_means)?;
                             (
-                                ProjectionRowPrior::Present(*last_changed),
+                                ProjectionRowPrior::Present(last_changed),
                                 combined,
                                 combined_means,
                             )
@@ -895,12 +988,13 @@ where
             Vec<riffdb_storage_api::ProjectionMeanAccumulatorV1>,
             CommitSequence,
         )> = None;
-        if let Some((seq, rows)) = &self.checkpoint
-            && frontier >= FrontierPosition::AppliedThrough(*seq)
-            && let Some(row) = rows.get(key)
+        if let Some(base_seq) = self.source_base
+            && frontier >= FrontierPosition::AppliedThrough(base_seq)
+            && let Some(row) = self
+                .repository
+                .read_generation_source_row(self.schema, self.generation, key)
+                .map_err(map_replay_scan_error)?
         {
-            // Legacy V1 checkpoints without exact mean accumulators cannot
-            // certify exact mean totals (`ADR-0360`).
             if requires_mean_accumulators && row.mean_accumulators().is_empty() {
                 return Err(ReplayError::from(ProjectionRecoveryError::new(
                     ProjectionRecoveryErrorKind::Integrity,
@@ -966,16 +1060,16 @@ where
                 ProjectionRecoveryErrorKind::Integrity,
             )));
         }
-        if let Some((ckpt_seq, _)) = &self.checkpoint
-            && target <= FrontierPosition::AppliedThrough(*ckpt_seq)
+        if let Some(base_seq) = self.source_base
+            && target <= FrontierPosition::AppliedThrough(base_seq)
         {
             return Ok(());
         }
         let limit = StorageScanLimit::new(REPLAY_SCAN_PAGE_ROWS)
             .ok_or_else(|| ProjectionRecoveryError::new(ProjectionRecoveryErrorKind::Integrity))?;
-        let mut request = match (&self.checkpoint, self.expected_authoritative_head) {
-            (Some((ckpt_seq, _)), FrontierPosition::AppliedThrough(inclusive_upper)) => {
-                CommitScanRequest::continuing(*ckpt_seq, inclusive_upper, limit)
+        let mut request = match (self.source_base, self.expected_authoritative_head) {
+            (Some(base_seq), FrontierPosition::AppliedThrough(inclusive_upper)) => {
+                CommitScanRequest::continuing(base_seq, inclusive_upper, limit)
                     .map_err(map_storage_value_error)?
             }
             _ => CommitScanRequest::initial(limit),
@@ -1060,12 +1154,6 @@ fn nonempty_recovery_limit(
         .and_then(NonZeroU16::new)
         .ok_or_else(|| ProjectionRecoveryError::new(ProjectionRecoveryErrorKind::Integrity))?;
     ProjectionRecoveryPageLimit::new(count)
-        .map_err(map_storage_value_error)
-        .map_err(ProjectionRecoveryError::from)
-}
-
-fn one_recovery_limit() -> Result<ProjectionRecoveryPageLimit, ProjectionRecoveryError> {
-    ProjectionRecoveryPageLimit::new(NonZeroU16::MIN)
         .map_err(map_storage_value_error)
         .map_err(ProjectionRecoveryError::from)
 }
@@ -1186,6 +1274,23 @@ mod p08_tests {
             _request: AuthoritativeIndexScanRequest,
         ) -> Result<AuthoritativeIndexScanPage, StorageError> {
             unreachable!("not used by recovery replay")
+        }
+    }
+
+    impl ProjectionRecoveryRepository for MemCommitScan {
+        fn scan_projection_controls(
+            &self,
+            _after: Option<&ProjectionIdentity>,
+            _limit: ProjectionRecoveryPageLimit,
+        ) -> Result<riffdb_storage_api::ProjectionControlScanV1, StorageError> {
+            unreachable!("not used by replay unit test")
+        }
+
+        fn validate_projection_recovery_page(
+            &self,
+            _request: &ProjectionRecoveryValidationRequestV1,
+        ) -> Result<ProjectionRecoveryValidationResultV1, StorageError> {
+            unreachable!("not used by replay unit test")
         }
     }
 

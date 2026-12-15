@@ -403,7 +403,7 @@ impl SourceCommitmentKernelV1 {
         let descriptor = self.descriptor()?;
         if self.measured_rows > descriptor.row_count()
             || self.measured_native_bytes > descriptor.canonical_row_bytes()
-            || self.measured_semantic_bytes > riffdb_storage_api::MAX_PROJECTION_SOURCE_OBJECT_BYTES
+            || self.measured_semantic_bytes > riffdb_storage_api::MAX_PROJECTION_SOURCE_TABLE_BYTES
         {
             return Err(corrupt());
         }

@@ -1,8 +1,13 @@
 # Projection sources on catalog V3: SPEC text
 
-Annex to proposed ADR-0392. The text of this page at the revision the
-maintainer accepts is part of that record. It holds the exact `SPEC.md` text
-that the record's acceptance commit installs; no package applies SPEC wording
+> **Status: Superseded by `SPEC.md`.** ADR-0392 was accepted and its verbatim
+> normative passages from section 1 below were installed into `SPEC.md` in the
+> acceptance commit. `SPEC.md` is authoritative; this page is retained only as
+> historical reference.
+
+Annex to accepted ADR-0392. The text of this page at the revision the
+maintainer accepted is part of that record. It held the exact `SPEC.md` text
+that the record's acceptance commit installed; no package applies SPEC wording
 for this record later.
 
 ## Acceptance-commit mechanics

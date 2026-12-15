@@ -119,6 +119,8 @@ impl ProductionOperationalStatusPort {
                     .as_ref()
                     .and_then(crate::scrub_worker::BackgroundScrubStatus::health),
             )?;
+            let snapshot =
+                attach_projection_source_findings(snapshot, base.source_worker.as_ref())?;
             Ok(match lineage {
                 Some(lineage) => snapshot.with_database_lineage(
                     lineage.database_id(),
